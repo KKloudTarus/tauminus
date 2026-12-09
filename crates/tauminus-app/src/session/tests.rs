@@ -652,6 +652,67 @@ async fn a_lagging_view_can_reattach_to_the_latest_tail() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lagging_device_recovers_output_without_changing_the_controller() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    h.sessions
+        .set_device_authorizer(Arc::new(Paired {
+            shared: id,
+            own: id,
+        }))
+        .unwrap();
+    let (_, mut phone) = h.sessions.attach_authorized_device(11, id).unwrap();
+    let (_, mut tablet) = h.sessions.attach_authorized_device(12, id).unwrap();
+    phone.take_control().unwrap();
+
+    for byte in 0..70u8 {
+        output(&remote, &[byte]).await;
+        assert_eq!(&*tablet.next_output().await.unwrap(), &[byte]);
+    }
+    assert!(matches!(
+        phone.next_output().await,
+        Err(DeviceSessionError::Output(
+            broadcast::error::RecvError::Lagged(_)
+        ))
+    ));
+    assert_eq!(
+        phone.recover_output().unwrap(),
+        (0..70u8).collect::<Vec<_>>()
+    );
+    output(&remote, b"live").await;
+    assert_eq!(&*phone.next_output().await.unwrap(), b"live");
+    assert_eq!(&*tablet.next_output().await.unwrap(), b"live");
+
+    // Recovery of a watcher must leave the current controller's grant intact.
+    assert!(tablet.recover_output().unwrap().ends_with(b"live"));
+    assert!(matches!(
+        tablet.resize(TerminalSize::default()).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    let size = TerminalSize::new(79, 23).unwrap();
+    phone.write(b"after gap".to_vec()).await.unwrap();
+    phone.resize(size).await.unwrap();
+    for operation in [
+        TerminalInput::Data(b"after gap".to_vec()),
+        TerminalInput::Resize(size),
+    ] {
+        assert_eq!(
+            remote.input.recv().await.unwrap().at_writer().unwrap().0,
+            operation
+        );
+    }
+    tablet.take_control().unwrap();
+    // A superseded grant cannot become valid by recovering its output.
+    phone.recover_output().unwrap();
+    assert!(matches!(
+        phone.write(b"old".to_vec()).await,
+        Err(DeviceSessionError::Session(SessionError::Watching))
+    ));
+    assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
     let h = Harness::new(config());
     let (id, mut remote) = h.open_ok();
@@ -869,6 +930,10 @@ async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_on
     }
 
     lock(&bindings.0).remove(&(reconnected, id));
+    assert!(matches!(
+        phone.recover_output(),
+        Err(DeviceSessionError::NotAuthorized)
+    ));
     assert!(matches!(
         phone.write(b"closed".to_vec()).await,
         Err(DeviceSessionError::NotAuthorized)

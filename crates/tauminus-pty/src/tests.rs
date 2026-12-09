@@ -125,6 +125,97 @@ mod unix {
     use super::*;
 
     #[tokio::test]
+    async fn recovered_device_control_reaches_the_same_native_pty() {
+        use tauminus_app::ports::{OutputSink, SinkClosed};
+        use tauminus_app::{
+            DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError, LocalShells,
+            SessionConfig, SessionError, SessionManager,
+        };
+        use tauminus_domain::SessionId;
+
+        struct Desktop;
+        impl OutputSink for Desktop {
+            fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+        }
+        #[derive(Debug)]
+        struct Authorized(SessionId);
+        impl DeviceAuthorizer for Authorized {
+            fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess> {
+                (session == self.0 && matches!(connection, 1 | 2))
+                    .then_some(DeviceAccess::MayTakeControl)
+            }
+        }
+        async fn read_line(device: &mut DeviceSession, mut bytes: Vec<u8>) -> String {
+            tokio::time::timeout(TIMEOUT, async {
+                while !bytes.ends_with(b"\n") {
+                    bytes.extend_from_slice(&device.next_output().await.unwrap());
+                }
+            })
+            .await
+            .expect("the running shell reported a line");
+            String::from_utf8(bytes).unwrap().trim_end().to_owned()
+        }
+
+        let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+        let shells = LocalShells::new(Arc::new(NativePtyLauncher), Arc::clone(&manager));
+        let script = "stty -echo || exit 1; echo ready; while IFS= read -r line; do printf '%s %s ' \"$$\" \"$line\"; stty size; done";
+        let id = shells
+            .open(
+                &shell("/bin/sh", &["-c", script]),
+                TerminalSize::default(),
+                Desktop,
+            )
+            .unwrap();
+        manager
+            .set_device_authorizer(Arc::new(Authorized(id)))
+            .unwrap();
+        let (tail, mut first) = manager.attach_authorized_device(1, id).unwrap();
+        assert_eq!(read_line(&mut first, tail).await, "ready");
+        first.take_control().unwrap();
+        let (_, mut second) = manager.attach_authorized_device(2, id).unwrap();
+
+        // A refresh must keep the holder's lease. Observe both operations at the child.
+        assert!(first.recover_output().unwrap().ends_with(b"ready\r\n"));
+        first
+            .resize(TerminalSize::new(83, 27).unwrap())
+            .await
+            .unwrap();
+        first.write(b"first\n".to_vec()).await.unwrap();
+        let report = read_line(&mut second, Vec::new()).await;
+        let pid = report
+            .strip_suffix(" first 27 83")
+            .expect("child saw input and size")
+            .parse::<u32>()
+            .unwrap();
+        assert_ne!(pid, 0);
+
+        second.take_control().unwrap();
+        let tail = first.recover_output().unwrap();
+        assert!(String::from_utf8(tail).unwrap().contains(&report));
+        assert!(matches!(
+            first.write(b"old\n".to_vec()).await,
+            Err(DeviceSessionError::Session(SessionError::Watching))
+        ));
+        assert!(matches!(
+            first.resize(TerminalSize::default()).await,
+            Err(DeviceSessionError::Session(SessionError::Watching))
+        ));
+        second
+            .resize(TerminalSize::new(71, 19).unwrap())
+            .await
+            .unwrap();
+        second.write(b"second\n".to_vec()).await.unwrap();
+        assert_eq!(
+            read_line(&mut first, Vec::new()).await,
+            format!("{pid} second 19 71")
+        );
+        manager.close_and_wait(id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn reports_output_and_exit_code() {
         let mut handle = NativePtyLauncher
             .launch(

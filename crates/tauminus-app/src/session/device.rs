@@ -114,8 +114,20 @@ impl SessionManager {
 }
 
 impl DeviceSession {
-    /// Each call observes this device's next chunk. Lag is explicit: reattach
-    /// for a fresh tail after a gap. Closing the runtime closes the subscription.
+    /// Restarts this view's output at the bounded terminal tail after a gap.
+    /// The replacement subscription starts at the end of the returned tail.
+    /// Keep the same authenticated handle so recovery neither gives a watcher
+    /// control nor discards the current holder's grant.
+    pub fn recover_output(&mut self) -> Result<Vec<u8>, DeviceSessionError> {
+        self.sessions.device_access(self.connection, self.id)?;
+        let (tail, output) = self.sessions.subscribe_output(self.id)?;
+        self.sessions.device_access(self.connection, self.id)?;
+        self.output = output;
+        Ok(tail)
+    }
+
+    /// Each call observes this device's next chunk. On lag, call
+    /// [`Self::recover_output`] for a fresh tail. Closing the runtime ends the subscription.
     /// The transport must cancel pending reads on disconnect or revocation.
     /// Dropping the read future consumes no frame.
     pub async fn next_output(&mut self) -> Result<Arc<[u8]>, DeviceSessionError> {
