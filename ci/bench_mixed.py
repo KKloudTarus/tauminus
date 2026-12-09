@@ -458,7 +458,14 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
     if windows:
         webview_data = home / "webview2"
         webview_data.mkdir()
-        env.update(USERPROFILE=str(home), WEBVIEW2_USER_DATA_FOLDER=str(webview_data))
+        env.update(
+            USERPROFILE=str(home),
+            WEBVIEW2_USER_DATA_FOLDER=str(webview_data),
+            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
+                "--disable-background-networking --disable-component-update "
+                "--disable-domain-reliability --disable-sync --no-first-run"
+            ),
+        )
     else:
         env["SHELL"] = "/bin/bash"
     if macos:
@@ -483,6 +490,7 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
         configure_desktop(home, user, port, scratch / "client")
         pre_existing = macos_webkit_snapshot() if macos else frozenset()
         with running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
+            measured_pids = {app.pid, server.pid}
             if macos:
                 threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
             try:
@@ -496,11 +504,14 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                         # The webview has not started or has disappeared. Record the gap.
                         sample = [round(time.time() * 1000), 0, 0, ""]
                     else:
+                        for pid, _ in (*backend, *web):
+                            measured_pids.add(pid)
                         ids = ",".join(f"{pid}/{start}" for pid, start in sorted(web))
                         sample = [round(time.time() * 1000), rss_kib(backend), rss_kib(web), ids]
                     report["samples"].append(sample)
                     time.sleep(1)
             finally:
+                report["measuredPids"] = sorted(measured_pids)
                 if windows and app.poll() is None:
                     best_effort_command(["taskkill", "/PID", str(app.pid), "/T", "/F"])
                     if app.poll() is None:
@@ -555,21 +566,28 @@ def check_macos_network_log(text):
         raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
 
 
-def check_windows_firewall_log(text):
+def check_windows_firewall_log(text, measured_pids=None):
     if "#Software: Microsoft Windows Firewall" not in text:
         raise RuntimeError("missing Microsoft Windows Firewall log header")
+    pids = set(measured_pids) if measured_pids is not None else None
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         fields = stripped.split()
-        if len(fields) > 2 and fields[2] == "DROP" and (len(fields) <= 16 or fields[16].upper() == "SEND"):
-            try:
-                dst = ipaddress.ip_address(fields[5])
-            except (IndexError, ValueError) as error:
-                raise RuntimeError(f"blocked outbound non-loopback Windows packet: {stripped}") from error
-            if not dst.is_loopback:
-                raise RuntimeError(f"blocked outbound non-loopback Windows packet: {stripped}")
+        if len(fields) <= 2 or fields[2].upper() != "ALLOW":
+            continue
+        if len(fields) > 16 and fields[16].upper() != "SEND":
+            continue
+        pid = int(fields[17]) if len(fields) > 17 and fields[17].isdigit() else None
+        if pids is not None and pid not in pids:
+            continue
+        try:
+            dst = ipaddress.ip_address(fields[5])
+        except (IndexError, ValueError) as error:
+            raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}") from error
+        if not dst.is_loopback:
+            raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}")
 
 
 def main():
@@ -580,14 +598,24 @@ def main():
     parser.add_argument("--sftp-server", type=Path, default=None)
     parser.add_argument("--verify-macos-network", type=Path, default=None)
     parser.add_argument("--verify-windows-firewall", type=Path, default=None)
+    parser.add_argument("--mixed-json", type=Path, default=None)
     args = parser.parse_args()
     if args.verify_macos_network is not None or args.verify_windows_firewall is not None:
         try:
             if args.verify_macos_network is not None:
                 check_macos_network_log(args.verify_macos_network.read_text(encoding="utf-8", errors="replace"))
             if args.verify_windows_firewall is not None:
-                check_windows_firewall_log(args.verify_windows_firewall.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, RuntimeError) as error:
+                measured_pids = None
+                if args.mixed_json is not None:
+                    data = json.loads(args.mixed_json.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict) or not data.get("measuredPids"):
+                        raise RuntimeError("mixed report missing measuredPids")
+                    measured_pids = {int(pid) for pid in data["measuredPids"]}
+                check_windows_firewall_log(
+                    args.verify_windows_firewall.read_text(encoding="utf-8", errors="replace"),
+                    measured_pids=measured_pids,
+                )
+        except (OSError, ValueError, TypeError, RuntimeError) as error:
             print(error, file=sys.stderr)
             return 1
         return 0

@@ -290,26 +290,33 @@ class NetworkAuditTest(unittest.TestCase):
                 "12:00:00.100 (lo0, proc tauminus-deskto:100) IP 127.0.0.1.50000 > 1.1.1.1.443: Flags [S]"
             )
 
-    def test_windows_firewall_log_accepts_valid_header_and_inbound_drops(self):
+    def test_windows_firewall_log_accepts_loopback_and_blocked_measured_pids(self):
         log = "\n".join((
             "#Version: 1.5",
             "#Software: Microsoft Windows Firewall",
-            "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path",
-            "2026-12-08 12:00:00 DROP TCP 198.51.100.2 10.0.0.2 12345 445 52 S 0 0 8192 - - - RECEIVE",
-            "2026-12-08 12:00:01 ALLOW TCP 127.0.0.1 127.0.0.1 50000 2222 52 S 0 0 8192 - - - SEND",
-            "2026-12-08 12:00:02 DROP TCP 127.0.0.1 127.0.0.1 50001 2223 52 S 0 0 8192 - - - SEND",
+            "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid",
+            "2026-12-08 12:00:00 DROP TCP 198.51.100.2 10.0.0.2 12345 445 52 S 0 0 8192 - - - RECEIVE 4",
+            "2026-12-08 12:00:01 ALLOW TCP 10.0.0.2 168.63.129.16 50000 443 52 S 0 0 8192 - - - SEND 4076",
+            "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 2222 52 S 0 0 8192 - - - SEND 7720",
+            "2026-12-08 12:00:03 ALLOW TCP ::1 ::1 50002 2222 52 S 0 0 8192 - - - SEND 7720",
+            "2026-12-08 12:00:04 DROP TCP 10.0.0.2 93.184.216.34 50003 443 52 S 0 0 8192 - - - SEND 7720",
         ))
-        check_windows_firewall_log(log)
+        check_windows_firewall_log(log, measured_pids={7720})
 
-    def test_windows_firewall_log_rejects_missing_header_and_outbound_public_drops(self):
+    def test_windows_firewall_log_rejects_missing_header_and_allowed_non_loopback_for_measured_pids(self):
         with self.assertRaisesRegex(RuntimeError, "header"):
-            check_windows_firewall_log("2026-12-08 12:00:00 ALLOW TCP 127.0.0.1 127.0.0.1 1 2 0 - - - - - - - SEND")
-        log = "\n".join((
-            "#Software: Microsoft Windows Firewall",
-            "2026-12-08 12:00:00 DROP TCP 10.0.0.2 93.184.216.34 50000 443 52 S 0 0 8192 - - - SEND",
-        ))
-        with self.assertRaisesRegex(RuntimeError, "blocked outbound"):
-            check_windows_firewall_log(log)
+            check_windows_firewall_log(
+                "2026-12-08 12:00:00 ALLOW TCP 127.0.0.1 127.0.0.1 1 2 0 - - - - - - - SEND 7720",
+                measured_pids={7720},
+            )
+        for pid in (7720, 100):
+            with self.subTest(pid=pid):
+                log = "\n".join((
+                    "#Software: Microsoft Windows Firewall",
+                    f"2026-12-08 12:00:00 ALLOW TCP 10.0.0.2 150.171.22.17 50000 443 52 S 0 0 8192 - - - SEND {pid}",
+                ))
+                with self.assertRaisesRegex(RuntimeError, "allowed outbound non-loopback"):
+                    check_windows_firewall_log(log, measured_pids={7720, 100})
 
 
 if __name__ == "__main__":

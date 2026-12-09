@@ -150,7 +150,14 @@ export async function mixedLoad<T>(
       // oxlint-disable-next-line no-await-in-loop -- wait for native list evidence from this process
       await sleep(100);
     }
-    if (!working()) throw new Error("The fixture agent did not report Working through its PTY");
+    if (!working()) {
+      const snapshot = shell.agentSessions
+        ?.getSnapshot()
+        .rows.find((r) => agentKeyId(r.key) === agent);
+      throw new Error(
+        `The fixture agent did not report Working through its PTY (exited=${exited}, outputBytes=${outputBytes}, row=${JSON.stringify(snapshot ?? null)})`,
+      );
+    }
     const opened = await files.open(host.id, async () => ({ kind: "cancel" }));
     sftp = opened.id;
     transfer = await files.copyFile({
