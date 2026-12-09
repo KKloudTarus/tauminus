@@ -27,6 +27,7 @@ pub type HPCON = HANDLE;
 pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
+#[allow(dead_code)]
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
 shared_library!(ConPtyFuncs,
@@ -78,31 +79,17 @@ impl Drop for PsuedoCon {
 impl PsuedoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
-        let flags = PSUEDOCONSOLE_INHERIT_CURSOR
-            | PSEUDOCONSOLE_RESIZE_QUIRK
-            | PSEUDOCONSOLE_WIN32_INPUT_MODE;
-        // Request passthrough mode so custom OSC sequences (e.g. OSC 7501) survive
-        // Windows 11 / Server 2025 ConPTY; fall back on older Windows 10 hosts that reject it.
-        let mut result = unsafe {
+        let result = unsafe {
             (CONPTY.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
-                flags | PSEUDOCONSOLE_PASSTHROUGH_MODE,
+                PSUEDOCONSOLE_INHERIT_CURSOR
+                    | PSEUDOCONSOLE_RESIZE_QUIRK
+                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
                 &mut con,
             )
         };
-        if result != S_OK {
-            result = unsafe {
-                (CONPTY.CreatePseudoConsole)(
-                    size,
-                    input.as_raw_handle() as _,
-                    output.as_raw_handle() as _,
-                    flags,
-                    &mut con,
-                )
-            };
-        }
         ensure!(
             result == S_OK,
             "failed to create psuedo console: HRESULT {}",

@@ -4,17 +4,24 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import bench_mixed
 from bench_mixed import (
     check,
     check_macos_network_log,
     check_windows_firewall_log,
     configure_desktop,
+    macos_descendant_pids,
+    macos_webkit_owners,
     parse_macos_ps,
     read_ready_file,
     select_windows_processes,
+    windows_descendant_pids,
 )
 
 
@@ -262,6 +269,74 @@ class MacosProcessTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "ambiguous"):
                     parse_macos_ps(10, "\n".join((self.desktop, self.network, self.content, extra)))
 
+    def test_shared_root_owner_preserves_desktop_webkit_and_isolates_safari(self):
+        safari_net = f"  21  1 {self.start} 512 /XPC/com.apple.WebKit.Networking /XPC/com.apple.WebKit.Networking"
+        safari_web = f"  22  1 {self.start} 2048 WebContent /XPC/com.apple.WebKit.WebContent"
+        # Desktop (10) and its WebKit helpers (11, 12) share ancestor responsible PID 5 (CI runner),
+        # while Safari's helpers (21, 22) belong to PID 20.
+        owners = {10: 5, 11: 5, 12: 5, 21: 20, 22: 20}
+        backend, webview = parse_macos_ps(
+            10,
+            "\n".join((self.desktop, self.network, self.content, safari_net, safari_web)),
+            pre_existing=frozenset({(21, self.start), (22, self.start)}),
+            owners=owners,
+        )
+        self.assertEqual(backend, {(10, self.start): (0, 512, "/tmp/tauminus-desktop")})
+        self.assertEqual(webview, {
+            (11, self.start): (0, 768, "/XPC/com.apple.WebKit.Networking"),
+            (12, self.start): (0, 1024, "WebContent"),
+        })
+
+    def test_shared_root_owner_still_enforces_ambiguity_checks(self):
+        extra_content = f"  14  1 {self.start} 1024 WebContent /XPC/com.apple.WebKit.WebContent"
+        owners = {10: 5, 11: 5, 12: 5, 14: 5}
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            parse_macos_ps(
+                10,
+                "\n".join((self.desktop, self.network, self.content, extra_content)),
+                owners=owners,
+            )
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            parse_macos_ps(
+                10,
+                "\n".join((self.desktop, self.network, self.content)),
+                pre_existing=frozenset({(12, self.start)}),
+                owners={10: 5, 11: 5, 12: 5},
+            )
+
+    def test_macos_webkit_owners_falls_back_to_sudo_launchctl(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[0] == "launchctl" and argv[-1] == "11":
+                return subprocess.CompletedProcess(argv, 0, stdout="responsible pid = 10\n", stderr="")
+            if argv[0] == "launchctl" and argv[-1] == "12":
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="perm denied")
+            if argv[:2] == ["sudo", "-n"] and argv[-1] == "12":
+                return subprocess.CompletedProcess(argv, 0, stdout="responsible pid = 5\n", stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+
+        with mock.patch.object(bench_mixed.subprocess, "run", side_effect=fake_run):
+            owners = macos_webkit_owners([11, 12, 13])
+        self.assertEqual(owners, {11: 10, 12: 5})
+        self.assertEqual(
+            calls,
+            [
+                ["launchctl", "procinfo", "11"],
+                ["launchctl", "procinfo", "12"],
+                ["sudo", "-n", "launchctl", "procinfo", "12"],
+                ["launchctl", "procinfo", "13"],
+                ["sudo", "-n", "launchctl", "procinfo", "13"],
+            ],
+        )
+
+    def test_macos_descendant_pids_collects_full_process_tree(self):
+        child = f"  14 13 {self.start} 256 /tmp/mixed-agent /tmp/mixed-agent"
+        other = f"  99  1 {self.start} 256 /usr/bin/Runner.Worker /usr/bin/Runner.Worker"
+        ps_text = "\n".join((self.desktop, self.unrelated, child, other))
+        self.assertEqual(macos_descendant_pids(10, ps_text), {10, 13, 14})
+
 
 class WindowsProcessTest(unittest.TestCase):
     desktop = (10, 10, "tauminus-desktop.exe", 100, 512)
@@ -301,6 +376,11 @@ class WindowsProcessTest(unittest.TestCase):
         )
         self.assertEqual(backend, {(10, 100): (0, 512, "tauminus-desktop.exe")})
         self.assertEqual(webview, {(12, 120): (0, 1024, "MSEdgeWebView2.EXE")})
+
+    def test_windows_descendant_pids_collects_children_even_without_webview(self):
+        agent = (14, 11, "mixed-agent.exe", 0, 0)
+        entries = (self.desktop, self.shell, agent, self.unrelated)
+        self.assertEqual(windows_descendant_pids(10, entries), {10, 11, 14})
 
 
 class NetworkAuditTest(unittest.TestCase):
@@ -356,6 +436,121 @@ class NetworkAuditTest(unittest.TestCase):
                 ))
                 with self.assertRaisesRegex(RuntimeError, "allowed outbound non-loopback"):
                     check_windows_firewall_log(log, measured_pids={7720, 100})
+
+    def test_macos_network_log_rejects_runner_only_capture(self):
+        log = "\n".join((
+            "12:00:00.100 (en0, proc Runner.Worker:200, svc BE, out) IP 10.0.0.2.50002 > 140.82.114.4.443: Flags [P.]",
+            "12:00:00.200 (en0, proc nsurlsessiond:201, svc BE, out) IP 10.0.0.2.50003 > 17.253.144.10.443: Flags [S]",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "no audited workload packets"):
+            check_macos_network_log(log, measured_pids={100, 101}, sftp_port=2222)
+
+    def test_macos_network_log_requires_sftp_port_when_specified(self):
+        log = (
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) "
+            "IP 127.0.0.1.50000 > 127.0.0.1.9999: Flags [S]"
+        )
+        with self.assertRaisesRegex(RuntimeError, "SFTP port 2222"):
+            check_macos_network_log(log, measured_pids={100}, sftp_port=2222)
+
+    def test_macos_network_log_rejects_workload_child_by_name_or_measured_pid(self):
+        xtask_log = (
+            "12:00:00.100 (en0, proc xtask:300, svc BE, out) "
+            "IP 10.0.0.2.50000 > 93.184.216.34.443: Flags [S]"
+        )
+        with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+            check_macos_network_log(xtask_log)
+
+        pid_log = (
+            "12:00:00.100 (en0, proc curl:400, svc BE, out) "
+            "IP 10.0.0.2.50000 > 1.1.1.1.443: Flags [S]"
+        )
+        with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+            check_macos_network_log(pid_log, measured_pids={100, 400})
+
+    def test_macos_network_log_accepts_loopback_with_sftp_port_and_ignores_sharingd(self):
+        log = "\n".join((
+            "12:00:00.050 (awdl0, proc sharingd:88, svc BE, out) IP6 fe80::1.5353 > ff02::fb.5353: UDP",
+            "12:00:00.100 (lo0, proc tauminus-deskto:100, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.62433: Flags [S]",
+            "12:00:00.200 (lo0, proc paced_sftp:102, svc BE, in) IP 127.0.0.1.62433 > 127.0.0.1.50000: Flags [S.]",
+        ))
+        check_macos_network_log(log, measured_pids={100, 102}, sftp_port=62433)
+
+    def test_windows_firewall_log_rejects_header_only_and_runner_only(self):
+        header_only = "\n".join((
+            "#Version: 1.5",
+            "#Software: Microsoft Windows Firewall",
+            "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "no allowed workload packets"):
+            check_windows_firewall_log(header_only, measured_pids={7720}, sftp_port=2222)
+
+        runner_only = "\n".join((
+            header_only,
+            "2026-12-08 12:00:01 ALLOW TCP 10.0.0.2 168.63.129.16 50000 443 52 S 0 0 8192 - - - SEND 4076",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "no allowed workload packets"):
+            check_windows_firewall_log(runner_only, measured_pids={7720}, sftp_port=2222)
+
+    def test_windows_firewall_log_rejects_external_receive_and_missing_sftp_port(self):
+        ext_receive = "\n".join((
+            "#Software: Microsoft Windows Firewall",
+            "2026-12-08 12:00:02 ALLOW TCP 198.51.100.9 10.0.0.2 443 50001 52 S 0 0 8192 - - - RECEIVE 7720",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+            check_windows_firewall_log(ext_receive, measured_pids={7720})
+
+        no_port = "\n".join((
+            "#Software: Microsoft Windows Firewall",
+            "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 9999 52 S 0 0 8192 - - - SEND 7720",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "SFTP port 2222"):
+            check_windows_firewall_log(no_port, measured_pids={7720}, sftp_port=2222)
+
+    def test_windows_firewall_log_accepts_loopback_with_sftp_port(self):
+        log = "\n".join((
+            "#Software: Microsoft Windows Firewall",
+            "2026-12-08 12:00:01 ALLOW TCP 10.0.0.2 168.63.129.16 50000 443 52 S 0 0 8192 - - - SEND 4076",
+            "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 62433 52 S 0 0 8192 - - - SEND 7720",
+        ))
+        check_windows_firewall_log(log, measured_pids={7720}, sftp_port=62433)
+
+    def test_cli_verify_extracts_measured_pids_and_sftp_port_from_mixed_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mac_log = root / "mac.log"
+            win_log = root / "win.log"
+            mixed_json = root / "mixed.json"
+            mac_log.write_text(
+                "12:00:00.100 (lo0, proc custom-child:7720, svc BE, out) IP 127.0.0.1.50001 > 127.0.0.1.62433: Flags [S]\n",
+                encoding="utf-8",
+            )
+            win_log.write_text(
+                "#Software: Microsoft Windows Firewall\n"
+                "2026-12-08 12:00:02 ALLOW TCP 127.0.0.1 127.0.0.1 50001 62433 52 S 0 0 8192 - - - SEND 7720\n",
+                encoding="utf-8",
+            )
+            mixed_json.write_text(
+                json.dumps({"measuredPids": [7720], "sftpPort": 62433, "downloadVerified": True}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                sys, "argv", ["bench_mixed.py", "--verify-macos-network", str(mac_log), "--mixed-json", str(mixed_json)],
+            ):
+                self.assertEqual(bench_mixed.main(), 0)
+            with mock.patch.object(
+                sys, "argv", ["bench_mixed.py", "--verify-windows-firewall", str(win_log), "--mixed-json", str(mixed_json)],
+            ):
+                self.assertEqual(bench_mixed.main(), 0)
+
+            mixed_json.write_text(
+                json.dumps({"measuredPids": [7720], "downloadVerified": True}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                sys, "argv", ["bench_mixed.py", "--verify-macos-network", str(mac_log), "--mixed-json", str(mixed_json)],
+            ):
+                self.assertEqual(bench_mixed.main(), 1)
 
 
 if __name__ == "__main__":

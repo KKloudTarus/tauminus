@@ -81,20 +81,36 @@ def macos_webkit_snapshot(text=None):
     return frozenset(rows)
 
 
+def _macos_procinfo(pid):
+    """Query launchctl procinfo (falling back to non-interactive sudo) for one PID."""
+    attempts = (
+        ["launchctl", "procinfo", str(pid)],
+        ["sudo", "-n", "launchctl", "procinfo", str(pid)],
+    )
+    notes = []
+    for argv in attempts:
+        try:
+            listing = subprocess.run(
+                argv, capture_output=True, text=True, errors="replace", timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            notes.append(f"$ {' '.join(argv)}\nerror: {error}\n")
+            continue
+        notes.append(f"$ {' '.join(argv)} (rc={listing.returncode})\n{listing.stdout}{listing.stderr}")
+        if listing.returncode == 0:
+            match = re.search(r"responsible pid = (\d+)", listing.stdout)
+            if match:
+                return int(match.group(1)), "\n".join(notes)
+    return None, "\n".join(notes)
+
+
 def macos_webkit_owners(pids):
     """Ask launchctl which app is responsible for each WebKit helper PID."""
     owners = {}
     for pid in pids:
-        try:
-            listing = subprocess.run(
-                ["launchctl", "procinfo", str(pid)], capture_output=True, text=True,
-                errors="replace", timeout=5, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        match = re.search(r"responsible pid = (\d+)", listing.stdout)
-        if match:
-            owners[pid] = int(match.group(1))
+        owner, _ = _macos_procinfo(pid)
+        if owner is not None:
+            owners[pid] = owner
     return owners
 
 
@@ -104,6 +120,7 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
     web_content = False
     foreign = False
     unattributed = defaultdict(int)
+    root_owner = owners.get(root_pid) if owners is not None else None
     for line in text.splitlines():
         match = MACOS_PS_ROW.match(line)
         if not match:
@@ -120,11 +137,12 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
         if "com.apple.WebKit" not in comm and "com.apple.WebKit" not in args:
             continue
         if owners is not None and pid in owners:
-            if owners[pid] != root_pid:
+            if owners[pid] == root_pid:
+                webview[(pid, start)] = (0, int(rss), comm)
+                web_content |= "WebContent" in comm or "WebContent" in args
+                continue
+            if root_owner is None or owners[pid] != root_owner:
                 continue  # Owned by another app, not this benchmark's desktop.
-            webview[(pid, start)] = (0, int(rss), comm)
-            web_content |= "WebContent" in comm or "WebContent" in args
-            continue
         role = "Networking" if "Networking" in row else ("GPU" if "GPU" in row else "WebContent")
         unattributed[role] += 1
         if (pid, start) in pre_existing:
@@ -138,6 +156,88 @@ def parse_macos_ps(root_pid, text, pre_existing=frozenset(), owners=None):
     if not web_content:
         raise RuntimeError("no live WebKit WebContent process")
     return backend, webview
+
+
+def _descendant_pids(root_pid, edges, present):
+    if root_pid not in present:
+        return set()
+    seen = {root_pid}
+    todo = edges[root_pid].copy()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        todo.extend(edges[pid])
+    return seen
+
+
+def macos_descendant_pids(root_pid, text):
+    children = defaultdict(list)
+    present = set()
+    for line in text.splitlines():
+        match = MACOS_PS_ROW.match(line)
+        if match:
+            pid, ppid, *_ = match.groups()
+            pid_int, ppid_int = int(pid), int(ppid)
+            children[ppid_int].append(pid_int)
+            present.add(pid_int)
+    return _descendant_pids(root_pid, children, present)
+
+
+def windows_descendant_pids(root_pid, entries):
+    children = defaultdict(list)
+    present = set()
+    for pid, ppid, *_ in entries:
+        children[ppid].append(pid)
+        present.add(pid)
+    return _descendant_pids(root_pid, children, present)
+
+
+def linux_descendant_pids(root_pid):
+    children = defaultdict(list)
+    present = set()
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return set()
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(errors="replace")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        _, fields = stat.rsplit(")", 1)
+        ppid = int(fields.split()[1])
+        pid = int(entry.name)
+        children[ppid].append(pid)
+        present.add(pid)
+    return _descendant_pids(root_pid, children, present)
+
+
+def _write_macos_ps_debug(path, root_pid):
+    with suppress(OSError):
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
+                env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace", timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            ps_out = f"ps failed: {error}\n"
+        pids = [root_pid]
+        for line in ps_out.splitlines():
+            match = MACOS_PS_ROW.match(line)
+            if match:
+                pid, _, _, _, comm, args = match.groups()
+                if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
+                    pid_int = int(pid)
+                    if pid_int not in pids:
+                        pids.append(pid_int)
+        sections = [ps_out.rstrip("\n")]
+        for pid in pids:
+            _, detail = _macos_procinfo(pid)
+            sections.append(f"=== launchctl procinfo {pid} ===\n{detail.rstrip()}")
+        path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
 
 
 def select_windows_processes(root_pid, entries):
@@ -252,14 +352,18 @@ def windows_process_entries(root_pid):
     return entries
 
 
-def sample_processes(root_pid, pre_existing=frozenset()):
+def sample_processes(root_pid, pre_existing=frozenset(), collected_pids=None):
     if sys.platform == "linux":
+        if collected_pids is not None:
+            collected_pids.update(linux_descendant_pids(root_pid))
         return process_sample(root_pid)
     if sys.platform == "darwin":
         listing = subprocess.check_output(
             ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
             env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace",
         )
+        if collected_pids is not None:
+            collected_pids.update(macos_descendant_pids(root_pid, listing))
         webkit_pids = []
         for line in listing.splitlines():
             match = MACOS_PS_ROW.match(line)
@@ -267,10 +371,15 @@ def sample_processes(root_pid, pre_existing=frozenset()):
                 pid, _, _, _, comm, args = match.groups()
                 if "com.apple.WebKit" in comm or "com.apple.WebKit" in args:
                     webkit_pids.append(int(pid))
-        owners = macos_webkit_owners(webkit_pids)
+        owners = macos_webkit_owners([root_pid, *webkit_pids])
+        if collected_pids is not None:
+            collected_pids.update(pid for pid, owner in owners.items() if owner == root_pid)
         return parse_macos_ps(root_pid, listing, pre_existing=pre_existing, owners=owners)
     if sys.platform == "win32":
-        return select_windows_processes(root_pid, windows_process_entries(root_pid))
+        entries = windows_process_entries(root_pid)
+        if collected_pids is not None:
+            collected_pids.update(windows_descendant_pids(root_pid, entries))
+        return select_windows_processes(root_pid, entries)
     raise ValueError(f"mixed-load sampling is unsupported on {sys.platform}")
 
 
@@ -506,28 +615,23 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
             port = read_ready_file(ready, server.pid)
             key = (scratch / "host.pub").read_bytes()
             (home / ".ssh" / "known_hosts").write_bytes(f"[127.0.0.1]:{port} ".encode("ascii") + key)
+        report["sftpPort"] = port
         configure_desktop(home, user, port, scratch / "client")
         pre_existing = macos_webkit_snapshot() if macos else frozenset()
         with running([binary], out / "mixed-app.log", env=env, cwd=home) as app:
             measured_pids = {app.pid, server.pid}
             if macos:
                 threading.Thread(target=focus_macos, args=(app,), daemon=True).start()
+            last_sample_error = None
             try:
                 deadline = time.monotonic() + 360
-                last_sample_error = None
                 while not raw.exists():
                     if app.poll() is not None or time.monotonic() >= deadline:
-                        if last_sample_error:
-                            report["lastSampleError"] = last_sample_error
-                        if macos:
-                            with suppress(OSError), (out / "macos-ps-debug.txt").open("wb") as debug:
-                                best_effort_command(
-                                    ["ps", "-ww", "-axo", "pid=,ppid=,lstart=,rss=,comm=,args="],
-                                    debug,
-                                )
                         raise RuntimeError(f"mixed report missing, desktop exit {app.poll()}")
                     try:
-                        backend, web = sample_processes(app.pid, pre_existing)
+                        backend, web = sample_processes(
+                            app.pid, pre_existing, collected_pids=measured_pids,
+                        )
                     except RuntimeError as error:
                         last_sample_error = str(error)
                         # The webview has not started or has disappeared. Record the gap.
@@ -541,6 +645,11 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
                     time.sleep(1)
             finally:
                 report["measuredPids"] = sorted(measured_pids)
+                no_web_samples = not any(s[2] > 0 for s in report["samples"])
+                if last_sample_error and (not raw.exists() or no_web_samples):
+                    report["lastSampleError"] = last_sample_error
+                if macos and (not raw.exists() or (last_sample_error and no_web_samples)):
+                    _write_macos_ps_debug(out / "macos-ps-debug.txt", app.pid)
                 if windows and app.poll() is None:
                     best_effort_command(["taskkill", "/PID", str(app.pid), "/T", "/F"])
                     if app.poll() is None:
@@ -557,7 +666,17 @@ def measure(binary, xtask, out, scratch, report, sftp_server=None):
 
 
 MACOS_PKTAP_LINE = re.compile(r"\(([^,\s)]+),\s*proc\s+([^:)]+):(\d+)")
-MACOS_AUDITED_PROCS = ("tauminus", "paced_sftp", "mixed-agent", "com.apple.webk", "webkit")
+MACOS_AUDITED_PROCS = (
+    "tauminus", "paced_sftp", "mixed-agent", "com.apple.webk", "webkit", "xtask", "zsh", "bash", "sh",
+)
+
+
+def _is_audited_macos_proc(proc):
+    proc_lower = proc.lower()
+    return any(
+        proc_lower in ("sh", "-sh") if name == "sh" else name in proc_lower
+        for name in MACOS_AUDITED_PROCS
+    )
 
 
 def _parse_tcpdump_ip(token):
@@ -577,28 +696,65 @@ def _parse_tcpdump_ip(token):
     return None
 
 
-def check_macos_network_log(text):
+def _is_loopback_port_token(token, port):
+    candidate = token.rstrip(":,")
+    port_text = str(port)
+    for sep in (".", ":"):
+        if sep not in candidate:
+            continue
+        host, tok_port = candidate.rsplit(sep, 1)
+        if tok_port != port_text:
+            continue
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        if not host:
+            continue
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def check_macos_network_log(text, measured_pids=None, sftp_port=None):
+    pids = set(measured_pids) if measured_pids is not None else None
     matched = 0
+    audited = 0
+    sftp_seen = False
     for line in text.splitlines():
         match = MACOS_PKTAP_LINE.search(line)
         if not match:
             continue
         matched += 1
-        iface, proc, _ = match.groups()
-        if any(name in proc.lower() for name in MACOS_AUDITED_PROCS):
-            rest = line[match.end():]
-            payload = rest.split(")", 1)[1] if ")" in rest else ""
-            endpoints = [addr for token in payload.split() if (addr := _parse_tcpdump_ip(token)) is not None]
-            if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
-                raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
+        iface, proc, pid_text = match.groups()
+        pid = int(pid_text)
+        if not ((pids is not None and pid in pids) or _is_audited_macos_proc(proc)):
+            continue
+        audited += 1
+        rest = line[match.end():]
+        payload = rest.split(")", 1)[1] if ")" in rest else ""
+        tokens = payload.split()
+        endpoints = [addr for token in tokens if (addr := _parse_tcpdump_ip(token)) is not None]
+        if iface != "lo0" or any(not addr.is_loopback for addr in endpoints):
+            raise RuntimeError(f"non-loopback macOS packet: {line.strip()}")
+        if sftp_port is not None and any(_is_loopback_port_token(token, sftp_port) for token in tokens):
+            sftp_seen = True
     if not matched:
         raise RuntimeError("macOS network log contained no tcpdump pktap metadata")
+    if not audited:
+        raise RuntimeError("macOS network log contained no audited workload packets")
+    if sftp_port is not None and not sftp_seen:
+        raise RuntimeError(f"macOS network log missing loopback traffic on SFTP port {sftp_port}")
 
 
-def check_windows_firewall_log(text, measured_pids=None):
+def check_windows_firewall_log(text, measured_pids=None, sftp_port=None):
     if "#Software: Microsoft Windows Firewall" not in text:
         raise RuntimeError("missing Microsoft Windows Firewall log header")
     pids = set(measured_pids) if measured_pids is not None else None
+    workload_allow = 0
+    sftp_seen = False
+    port_text = str(sftp_port) if sftp_port is not None else None
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -606,17 +762,44 @@ def check_windows_firewall_log(text, measured_pids=None):
         fields = stripped.split()
         if len(fields) <= 2 or fields[2].upper() != "ALLOW":
             continue
-        if len(fields) > 16 and fields[16].upper() != "SEND":
-            continue
         pid = int(fields[17]) if len(fields) > 17 and fields[17].isdigit() else None
         if pids is not None and pid not in pids:
             continue
-        try:
-            dst = ipaddress.ip_address(fields[5])
-        except (IndexError, ValueError) as error:
-            raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}") from error
-        if not dst.is_loopback:
-            raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}")
+        path = fields[16].upper() if len(fields) > 16 else ""
+        if path == "SEND":
+            try:
+                dst = ipaddress.ip_address(fields[5])
+            except (IndexError, ValueError) as error:
+                raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}") from error
+            if not dst.is_loopback:
+                raise RuntimeError(f"allowed outbound non-loopback Windows packet: {stripped}")
+        elif path == "RECEIVE":
+            try:
+                src = ipaddress.ip_address(fields[4])
+            except (IndexError, ValueError) as error:
+                raise RuntimeError(f"allowed inbound non-loopback Windows packet: {stripped}") from error
+            if not src.is_loopback:
+                raise RuntimeError(f"allowed inbound non-loopback Windows packet: {stripped}")
+        else:
+            continue
+        workload_allow += 1
+        if port_text is not None:
+            try:
+                src_ip = ipaddress.ip_address(fields[4])
+                dst_ip = ipaddress.ip_address(fields[5])
+            except (IndexError, ValueError):
+                continue
+            if (
+                src_ip.is_loopback
+                and dst_ip.is_loopback
+                and len(fields) > 7
+                and port_text in (fields[6], fields[7])
+            ):
+                sftp_seen = True
+    if not workload_allow:
+        raise RuntimeError("Windows firewall log contained no allowed workload packets")
+    if sftp_port is not None and not sftp_seen:
+        raise RuntimeError(f"Windows firewall log missing loopback traffic on SFTP port {sftp_port}")
 
 
 def main():
@@ -631,18 +814,31 @@ def main():
     args = parser.parse_args()
     if args.verify_macos_network is not None or args.verify_windows_firewall is not None:
         try:
+            measured_pids = None
+            sftp_port = None
+            if args.mixed_json is not None:
+                data = json.loads(args.mixed_json.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not data.get("measuredPids"):
+                    raise RuntimeError("mixed report missing measuredPids")
+                measured_pids = {int(pid) for pid in data["measuredPids"]}
+                raw_port = data.get("sftpPort")
+                if raw_port is not None:
+                    if type(raw_port) is not int or not 1 <= raw_port <= 65535:
+                        raise RuntimeError("mixed report has invalid sftpPort")
+                    sftp_port = raw_port
+                elif data.get("downloadVerified") is not None or data.get("scenario") is not None:
+                    raise RuntimeError("mixed report missing sftpPort")
             if args.verify_macos_network is not None:
-                check_macos_network_log(args.verify_macos_network.read_text(encoding="utf-8", errors="replace"))
+                check_macos_network_log(
+                    args.verify_macos_network.read_text(encoding="utf-8", errors="replace"),
+                    measured_pids=measured_pids,
+                    sftp_port=sftp_port,
+                )
             if args.verify_windows_firewall is not None:
-                measured_pids = None
-                if args.mixed_json is not None:
-                    data = json.loads(args.mixed_json.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict) or not data.get("measuredPids"):
-                        raise RuntimeError("mixed report missing measuredPids")
-                    measured_pids = {int(pid) for pid in data["measuredPids"]}
                 check_windows_firewall_log(
                     args.verify_windows_firewall.read_text(encoding="utf-8", errors="replace"),
                     measured_pids=measured_pids,
+                    sftp_port=sftp_port,
                 )
         except (OSError, ValueError, TypeError, RuntimeError) as error:
             print(error, file=sys.stderr)

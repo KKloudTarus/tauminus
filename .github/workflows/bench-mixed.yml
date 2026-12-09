@@ -126,6 +126,12 @@ jobs:
           foreach ($webview in $webviews) {
             $programs.Add($webview.FullName)
           }
+          if ($env:ComSpec -and (Test-Path -LiteralPath $env:ComSpec -PathType Leaf)) {
+            $comSpecPath = (Resolve-Path -LiteralPath $env:ComSpec -ErrorAction Stop).Path
+            if (-not ($programs | Where-Object { $_ -ieq $comSpecPath })) {
+              $programs.Add($comSpecPath)
+            }
+          }
           foreach ($prog in $programs) {
             Write-Host "Blocking outbound traffic for $prog"
           }
@@ -155,8 +161,12 @@ jobs:
           }
 
           $firewallExit = 0
-          if ($benchExit -eq 0) {
-            python -B ci/bench_mixed.py --verify-windows-firewall mixed-out\windows-firewall.log --mixed-json mixed-out\mixed.json
+          if ((Test-Path 'mixed-out\mixed.json') -or ($benchExit -eq 0)) {
+            $verifyArgs = @('-B', 'ci/bench_mixed.py', '--verify-windows-firewall', 'mixed-out\windows-firewall.log')
+            if (Test-Path 'mixed-out\mixed.json') {
+              $verifyArgs += @('--mixed-json', 'mixed-out\mixed.json')
+            }
+            python @verifyArgs
             $firewallExit = $LASTEXITCODE
           }
           if ($benchExit -ne 0 -or $firewallExit -ne 0) {
@@ -238,8 +248,14 @@ jobs:
             cp "$RUNNER_TEMP/macos-tcpdump.err" mixed-out/macos-tcpdump.err
           fi
 
-          python3 -B ci/bench_mixed.py --verify-macos-network mixed-out/macos-network.log
+          set +e
+          if [ -f mixed-out/mixed.json ]; then
+            python3 -B ci/bench_mixed.py --verify-macos-network mixed-out/macos-network.log --mixed-json mixed-out/mixed.json
+          else
+            python3 -B ci/bench_mixed.py --verify-macos-network mixed-out/macos-network.log
+          fi
           NET_RC=$?
+          set -e
           if [ "$BENCH_RC" -ne 0 ] || [ "$NET_RC" -ne 0 ]; then
             echo "bench exit=$BENCH_RC, network verification exit=$NET_RC"
             exit 1

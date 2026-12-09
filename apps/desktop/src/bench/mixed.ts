@@ -31,6 +31,28 @@ export function remotePayloadPath(remoteHome: string): string {
   return `${remoteHome.replace(/\/+$/, "")}/source/payload.bin`;
 }
 
+const CURSOR_QUERY = "\x1b[6n";
+
+/** Count DSR cursor-position queries across an output chunk and retain the max-3-char split tail. */
+export function consumeCursorQueries(
+  previousTail: string,
+  chunk: string,
+): { queries: number; tail: string } {
+  const text = `${previousTail}${chunk}`;
+  let queries = 0;
+  let searchFrom = 0;
+  while (true) {
+    const match = text.indexOf(CURSOR_QUERY, searchFrom);
+    if (match === -1) break;
+    queries += 1;
+    searchFrom = match + CURSOR_QUERY.length;
+  }
+  return {
+    queries,
+    tail: text.slice(searchFrom).slice(-(CURSOR_QUERY.length - 1)),
+  };
+}
+
 async function scratchHome(files: Pick<FilesClient, "localHome">) {
   const home = await files.localHome();
   const posix = /^(?:\/(?:.+\/)?)tauminus-mixed-[\w-]+\/home$/;
@@ -137,11 +159,9 @@ export async function mixedLoad<T>(
       {
         onOutput(data) {
           outputBytes += data.byteLength;
-          outputTail = `${outputTail}${decoder.decode(data, { stream: true })}`.slice(-16);
-          while (outputTail.includes("\x1b[6n")) {
-            cursorQueries += 1;
-            outputTail = outputTail.replace("\x1b[6n", "");
-          }
+          const next = consumeCursorQueries(outputTail, decoder.decode(data, { stream: true }));
+          cursorQueries += next.queries;
+          outputTail = next.tail;
           answerCursorQueries();
         },
         onExit() {

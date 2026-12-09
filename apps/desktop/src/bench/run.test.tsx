@@ -8,6 +8,7 @@ import { Workbench } from "@/app/workbench.ts";
 import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import {
+  consumeCursorQueries,
   isWindowsHome,
   joinLocalPath,
   mixedAgentCommand,
@@ -383,6 +384,42 @@ it.each([
   ["/fixture/home", "/fixture/home/source/payload.bin"],
 ])("joins the SFTP payload to remote home %s", (home, expected) => {
   expect(remotePayloadPath(home)).toBe(expected);
+});
+
+it("counts coalesced cursor queries even when followed by >16 trailing characters", () => {
+  expect(consumeCursorQueries("", "\x1b[6n0123456789abcdefghij")).toEqual({
+    queries: 1,
+    tail: "hij",
+  });
+});
+
+it("counts multiple cursor queries in a single chunk", () => {
+  expect(consumeCursorQueries("", "pre\x1b[6nmid\x1b[6npost\x1b[6")).toEqual({
+    queries: 2,
+    tail: "\x1b[6",
+  });
+});
+
+it("counts cursor queries split across chunks without double-counting", () => {
+  const twoPart1 = consumeCursorQueries("", "abc\x1b[");
+  expect(twoPart1).toEqual({ queries: 0, tail: "c\x1b[" });
+  const twoPart2 = consumeCursorQueries(twoPart1.tail, "6n trailing");
+  expect(twoPart2).toEqual({ queries: 1, tail: "ing" });
+  expect(consumeCursorQueries(twoPart2.tail, " more text")).toEqual({
+    queries: 0,
+    tail: "ext",
+  });
+
+  const threePart1 = consumeCursorQueries("", "\x1b");
+  expect(threePart1).toEqual({ queries: 0, tail: "\x1b" });
+  const threePart2 = consumeCursorQueries(threePart1.tail, "[6");
+  expect(threePart2).toEqual({ queries: 0, tail: "\x1b[6" });
+  const threePart3 = consumeCursorQueries(threePart2.tail, "n-done");
+  expect(threePart3).toEqual({ queries: 1, tail: "one" });
+  expect(consumeCursorQueries(threePart3.tail, " after")).toEqual({
+    queries: 0,
+    tail: "ter",
+  });
 });
 
 it("excludes a finished flood pane even while its old y lines remain on screen", async () => {
