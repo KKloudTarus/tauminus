@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { expect, it, vi } from "vitest";
+import { assert, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import type { LocalDeviceViewClient, LocalDeviceViewTarget } from "@/ipc/device-view.ts";
 import { DeviceViewDialog } from "./DeviceViewDialog.tsx";
@@ -31,7 +31,8 @@ it("captures only the chosen device and ignores a late frame from a previous sel
   await picker.selectOptions("ios:sim-1");
   const image = view.getByRole("img", { name: "Screen of iPhone" });
   await expect.element(image).toHaveAttribute("src", "data:image/png;base64," + pixel);
-  const screen = image.element() as HTMLImageElement;
+  const screen = image.element();
+  assert(screen instanceof HTMLImageElement);
   await screen.decode();
   expect([screen.naturalWidth, screen.naturalHeight]).toEqual([1, 1]);
   finishAndroid("stale");
@@ -59,7 +60,8 @@ it("recovers a busy selection automatically and offers retry for unreadable scre
   await view.getByRole("button", { name: "Retry capture" }).click();
   const image = view.getByRole("img", { name: "Screen of Pixel" });
   await expect.element(image).toBeVisible();
-  const screen = image.element() as HTMLImageElement;
+  const screen = image.element();
+  assert(screen instanceof HTMLImageElement);
   await screen.decode();
   expect(screen.naturalWidth).toBe(1);
   expect(capture).toHaveBeenCalledTimes(3);
