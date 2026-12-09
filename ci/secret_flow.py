@@ -89,10 +89,12 @@ def missing_browser(browser, name=DIAGNOSTICS, filename=DIAGNOSTICS_FILE):
         case for case in browser.iter("testcase")
         if case.get("name") == name and case.get("classname") == filename
     ]
-    if len(cases) != 1 or any(
-        cases[0].find(status) is not None for status in ("failure", "error", "skipped")
-    ):
+    if len(cases) != 1:
         return [name]
+    # Playwright can report an expected failure with only a testcase annotation.
+    for marker in ("failure", "error", "skipped", "properties/property[@name='fail']"):
+        if cases[0].find(marker) is not None:
+            return [name]
     return []
 
 
