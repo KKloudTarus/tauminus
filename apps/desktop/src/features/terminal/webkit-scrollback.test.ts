@@ -183,3 +183,21 @@ test("a reset installs recycling on the replacement ring and trims the correct m
     for (const term of terminals) term.dispose();
   }
 });
+
+test("wrapping a wide character in a one-row pane preserves the cleared history cell", async () => {
+  const options = { cols: 4, rows: 1, scrollback: 8, allowProposedApi: true };
+  const control = new HeadlessTerminal(options);
+  const candidate = new HeadlessTerminal(options);
+  optimizeWebKitScrollback(candidate);
+  try {
+    await Promise.all([control, candidate].map(write("abcd\r\nabcd\x1b[4G\u754c")));
+    expect(historySnapshot(control).slice(0, 2)).toEqual([
+      ["abcd", false],
+      ["abc", false],
+    ]);
+    expect(historySnapshot(candidate)).toEqual(historySnapshot(control));
+  } finally {
+    control.dispose();
+    candidate.dispose();
+  }
+});

@@ -313,6 +313,8 @@ function reuseHistory(service: BufferService, initial: Line): void {
     const { lines, scrollTop, scrollBottom, ybase } = buffer;
     if (
       buffer !== buffers.normal ||
+      // xterm clears the previous line after scrolling a wide glyph across the margin.
+      (wrapped === true && service.rows === 1) ||
       scrollTop !== 0 ||
       ybase + scrollBottom !== lines.length - 1 ||
       lines.maxLength <= lines.length - ybase ||
