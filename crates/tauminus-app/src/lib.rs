@@ -99,7 +99,8 @@ pub use projects::{
 };
 pub use serial::SerialSessions;
 pub use session::{
-    RECENT_OUTPUT, SessionConfig, SessionError, SessionLease, SessionManager, SessionSlot, TapKind,
+    DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError, RECENT_OUTPUT,
+    SessionConfig, SessionError, SessionLease, SessionManager, SessionSlot, TapKind,
 };
 pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};
 pub use ssh::{SshOpenError, SshSessions};

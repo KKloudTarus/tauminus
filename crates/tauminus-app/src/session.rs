@@ -13,7 +13,7 @@ use tauminus_domain::{
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -121,6 +121,7 @@ pub struct SessionManager {
     /// Where file transfers ask and keep files; none, and output is shown
     /// as it is.
     transfers: std::sync::OnceLock<Arc<dyn TransferHost>>,
+    device_authorizer: std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>,
 }
 
 #[derive(Debug)]
@@ -156,6 +157,8 @@ impl SessionEntry {
 /// Signals from the manager to one session's pump.
 #[derive(Debug, Default)]
 struct SessionControl {
+    /// Created on first device attach; existing desktop sessions need no output queue.
+    device_output: std::sync::OnceLock<broadcast::Sender<Arc<[u8]>>>,
     /// Managed input queued or in flight at the physical writer.
     pending_writes: Arc<AtomicUsize>,
     /// The pump has ended and the session's permit is back.
@@ -360,6 +363,7 @@ impl SessionManager {
             slots: Arc::new(Semaphore::new(config.max_sessions)),
             sessions: Arc::default(),
             transfers: std::sync::OnceLock::new(),
+            device_authorizer: std::sync::OnceLock::new(),
         }
     }
 
@@ -505,7 +509,9 @@ impl SessionManager {
         let pump = Pump {
             id,
             events,
-            sink,
+            sink: Some(sink),
+            desktop_pending: Vec::new(),
+            desktop_drawn_at: None,
             control,
             terminator,
             batcher: OutputBatcher::new(self.config.flush_bytes),
@@ -968,7 +974,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Pump<S> {
     id: SessionId,
     events: mpsc::Receiver<TerminalEvent>,
-    sink: S,
+    sink: Option<S>,
+    desktop_pending: Vec<u8>,
+    desktop_drawn_at: Option<usize>,
     control: Arc<SessionControl>,
     terminator: Box<dyn Terminator>,
     batcher: OutputBatcher,
@@ -1064,8 +1072,8 @@ impl<S: OutputSink> Pump<S> {
                     let acked = self.control.acked_bytes.swap(0, Ordering::Relaxed);
                     if self.flow.record_ack(acked) == FlowSignal::Resume {
                         debug!(id = %self.id, "output resumed");
-                    }
-                    Step::Continue
+                        self.flush_desktop_backlog()
+                    } else { Step::Continue }
                 }
                 () = &mut timer, if timer_armed => {
                     timer_armed = false;
@@ -1098,7 +1106,14 @@ impl<S: OutputSink> Pump<S> {
     }
 
     fn accepting(&self) -> bool {
-        self.closing || !self.flow.is_paused()
+        self.closing || self.sink.is_none() || !self.flow.is_paused() || self.has_devices()
+    }
+
+    fn has_devices(&self) -> bool {
+        self.control
+            .device_output
+            .get()
+            .is_some_and(|sender| sender.receiver_count() != 0)
     }
 
     fn offered(&self) -> bool {
@@ -1169,14 +1184,23 @@ impl<S: OutputSink> Pump<S> {
                 }
                 Some(TerminalEvent::Lost) => {
                     self.flush_output();
-                    self.sink.send_lost();
+                    if let Some(sink) = &self.sink {
+                        sink.send_lost();
+                    }
                     Step::Stop
                 }
                 // In order with the output: the screen before it goes first.
                 Some(TerminalEvent::Drawn) => {
                     let step = self.flush();
-                    if !matches!(step, Step::Stop) {
-                        self.sink.send_drawn();
+                    if !matches!(step, Step::Stop)
+                        && let Some(sink) = &self.sink
+                    {
+                        if self.desktop_pending.is_empty() {
+                            sink.send_drawn();
+                        } else {
+                            self.desktop_drawn_at
+                                .get_or_insert(self.desktop_pending.len());
+                        }
                     }
                     step
                 }
@@ -1241,6 +1265,15 @@ impl<S: OutputSink> Pump<S> {
                 .received
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
             recent.push(&chunk);
+            // Subscribe and snapshot under this same lock to avoid either losing
+            // or replaying output arriving during attachment.
+            if let Some(devices) = self.control.device_output.get()
+                && devices.receiver_count() != 0
+            {
+                for frame in chunk.chunks(RECENT_OUTPUT) {
+                    let _ = devices.send(Arc::from(frame));
+                }
+            }
         }
         for batch in self.batcher.push(chunk) {
             if matches!(self.deliver(batch), Step::Stop) {
@@ -1278,7 +1311,55 @@ impl<S: OutputSink> Pump<S> {
         self.tap(&batch);
         let len = batch.len();
         self.last_flush = Some(Instant::now());
-        if self.sink.send_output(batch).is_err() {
+        if self.flow.is_paused() && self.has_devices() && self.sink.is_some() {
+            // A delayed ACK must not disconnect a healthy desktop. Bound the extra
+            // copy independently of the device stream.
+            if len <= RECENT_OUTPUT.saturating_sub(self.desktop_pending.len()) {
+                self.desktop_pending.extend_from_slice(&batch);
+            } else {
+                if let Some(sink) = self.sink.take() {
+                    sink.send_lost();
+                }
+                self.desktop_pending.clear();
+                self.desktop_drawn_at = None;
+            }
+            return Step::Continue;
+        }
+        self.send_desktop(batch)
+    }
+
+    fn flush_desktop_backlog(&mut self) -> Step {
+        if self.desktop_pending.is_empty() {
+            return Step::Continue;
+        }
+        let mut batch = std::mem::take(&mut self.desktop_pending);
+        if let Some(at) = self.desktop_drawn_at.take() {
+            let after = batch.split_off(at);
+            if matches!(self.send_desktop(batch), Step::Stop) {
+                return Step::Stop;
+            }
+            if let Some(sink) = &self.sink {
+                sink.send_drawn();
+            }
+            batch = after;
+        }
+        if batch.is_empty() {
+            Step::Continue
+        } else {
+            self.send_desktop(batch)
+        }
+    }
+
+    fn send_desktop(&mut self, batch: Vec<u8>) -> Step {
+        let len = batch.len();
+        let Some(sink) = &self.sink else {
+            return Step::Continue;
+        };
+        if sink.send_output(batch).is_err() {
+            if self.has_devices() {
+                self.sink = None;
+                return Step::Continue;
+            }
             warn!(id = %self.id, "view closed; terminating session");
             self.terminator.terminate();
             return Step::Stop;
@@ -1291,17 +1372,24 @@ impl<S: OutputSink> Pump<S> {
 
     fn finish(&mut self, code: Option<u32>) {
         self.flush_output();
-        self.sink.send_exit(code);
+        if let Some(sink) = &self.sink {
+            sink.send_exit(code);
+        }
     }
 
     fn flush_output(&mut self) {
+        self.flush_desktop_backlog();
         if let Some(batch) = self.batcher.take() {
             self.tap(&batch);
-            let _ = self.sink.send_output(batch);
+            if let Some(sink) = &self.sink {
+                let _ = sink.send_output(batch);
+            }
         }
     }
 }
 
+mod device;
+pub use device::{DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError};
 mod transfer;
 
 #[cfg(test)]

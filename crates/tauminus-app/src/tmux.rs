@@ -361,6 +361,8 @@ enum Pending {
     Conditional(Arc<crate::ports::WriteDecision>, Box<Pending>),
     Ignore,
     Reply(oneshot::Sender<Reply>),
+    /// A managed resize keeps its session busy until tmux answers refresh-client.
+    Resize(crate::ports::InputDelivery),
     /// The windows, again: after one was added (`targeted` false), or after a
     /// shown pane went from its layout or was refused (`targeted`). Either way
     /// every window whose pane changed is followed.
@@ -398,7 +400,7 @@ enum Pending {
 }
 
 enum Outgoing {
-    Keys(TmuxCommand, crate::ports::InputDelivery),
+    Input(TmuxCommand, crate::ports::InputDelivery),
     Command(TmuxCommand, Option<oneshot::Sender<Reply>>),
     /// A command on a pane, carrying the generation of the pane it was decided
     /// for. The reader writes it only while that is still the pane's: one
@@ -1976,11 +1978,13 @@ impl Reader {
             return;
         }
         self.pending_for(pending, delivery);
-        let _ = self.input.send(line);
+        if self.input.send(line).is_err() {
+            self.broken = Some("tmux control writer closed");
+        }
     }
 
-    /// Writes `command`'s lines. Keys under `delivery` exist in `fifo` only
-    /// if the transport sends their guarded line.
+    /// Managed input keeps its delivery through the native write. A resize also
+    /// holds it until tmux replies, even when no completion callback was requested.
     fn write_command(
         &mut self,
         mut command: TmuxCommand,
@@ -2026,18 +2030,21 @@ impl Reader {
             // One reply per line; the waiter takes the last one's.
             let pending = match (lines.peek(), reply.take()) {
                 (None, Some(reply)) => Pending::Reply(reply),
+                (None, None) if matches!(command, TmuxCommand::Size { .. }) => {
+                    delivery.map_or(Pending::Ignore, |d| Pending::Resize(d.clone()))
+                }
                 (_, taken) => {
                     reply = taken;
                     Pending::Ignore
                 }
             };
-            self.line(line, pending);
+            self.line_for(line, pending, delivery);
         }
     }
 
     fn write(&mut self, request: Outgoing) {
         match request {
-            Outgoing::Keys(mut command, delivery) => {
+            Outgoing::Input(mut command, delivery) => {
                 // The client's writer is shared by every pane and control
                 // command: an interrupt behind any line not yet answered
                 // would be queued, so it is skipped. Every line written
@@ -2215,6 +2222,13 @@ impl Reader {
     fn handle_reply(&mut self, control: &Control, ok: bool, lines: Vec<String>) {
         let (popped, relist) = self.next_reply();
         match popped {
+            Some(Pending::Resize(delivery)) => {
+                if ok {
+                    delivery.finished();
+                } else {
+                    delivery.failed_tail();
+                }
+            }
             Some(Pending::Reply(tx)) => {
                 let _ = tx.send(Reply { ok, lines });
             }
@@ -2361,6 +2375,7 @@ impl Reader {
             Pending::Ignore
             | Pending::Conditional(..)
             | Pending::Reply(_)
+            | Pending::Resize(_)
             | Pending::Windows { .. }
             | Pending::Panes { .. }
             | Pending::Ack(..) => {}
@@ -2681,16 +2696,17 @@ async fn keys(
                 let Some(control) = control.upgrade() else {
                     return;
                 };
-                let _ = control
-                    .outgoing
-                    .send(Outgoing::Command(
-                        TmuxCommand::Size {
-                            cols: size.cols(),
-                            rows: size.rows(),
-                        },
-                        None,
-                    ))
-                    .await;
+                let command = TmuxCommand::Size {
+                    cols: size.cols(),
+                    rows: size.rows(),
+                };
+                let request = match delivery {
+                    Some(delivery) => Outgoing::Input(command, delivery),
+                    None => Outgoing::Command(command, None),
+                };
+                if control.outgoing.send(request).await.is_err() {
+                    return;
+                }
                 continue;
             }
         };
@@ -2739,10 +2755,10 @@ async fn keys(
             Some(delivery) if delivery.is_nonblocking() => {
                 if let Err(full) = control
                     .outgoing
-                    .try_send(Outgoing::Keys(command, delivery.clone()))
+                    .try_send(Outgoing::Input(command, delivery.clone()))
                 {
-                    let (mpsc::error::TrySendError::Full(Outgoing::Keys(mut command, _))
-                    | mpsc::error::TrySendError::Closed(Outgoing::Keys(mut command, _))) = full
+                    let (mpsc::error::TrySendError::Full(Outgoing::Input(mut command, _))
+                    | mpsc::error::TrySendError::Closed(Outgoing::Input(mut command, _))) = full
                     else {
                         unreachable!("sent keys come back as keys");
                     };
@@ -2753,7 +2769,7 @@ async fn keys(
             Some(delivery) => {
                 let _ = control
                     .outgoing
-                    .send(Outgoing::Keys(command, delivery))
+                    .send(Outgoing::Input(command, delivery))
                     .await;
             }
             None => {
