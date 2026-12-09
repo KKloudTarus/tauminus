@@ -670,8 +670,29 @@ impl Projects {
         if !saved.is_some_and(|p| p.host == *host && p.path == root) {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        let (pins, directory) =
+        let (mut pins, directory) =
             checkout_pins(bound.as_ref(), &root, &checked, Some(local_identity)).await?;
+        let repository = self
+            .verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
+            .await?;
+        for dir in [&repository.common_dir, &repository.git_dir] {
+            pins.push(directory_pin(bound.as_ref(), dir).await?);
+        }
+        for name in ["gitdir", "commondir"] {
+            let path = git_path(&repository.git_dir, name)?;
+            pins.push(file_pin(
+                &path,
+                &inspect_git_file(bound.as_ref(), &path).await?,
+            ));
+        }
+        pins.push(
+            selected_head_pin(
+                bound.as_ref(),
+                &repository.git_dir,
+                &format!("refs/heads/{branch}"),
+            )
+            .await?,
+        );
         self.verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
             .await?;
         Ok((
@@ -679,6 +700,7 @@ impl Projects {
             crate::ports::TaskAgentPin {
                 directory,
                 connection,
+                registration: pins,
             },
         ))
     }

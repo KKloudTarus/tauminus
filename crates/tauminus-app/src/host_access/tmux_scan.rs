@@ -1321,7 +1321,7 @@ impl SshHosts {
                 "the saved host link was removed".into(),
             ));
         }
-        if let Some(pin) = expected.and_then(|link| link.1) {
+        if let Some(pin) = expected.and_then(|link| link.1.as_ref()) {
             if pin.connection
                 != Some(
                     self.exec_channels(&lease.host, &lease.connection)
@@ -1332,7 +1332,7 @@ impl SshHosts {
                     "The selected SSH connection changed.".into(),
                 ));
             }
-            lease.task_checkout = Some(pin);
+            lease.task_checkout = Some(pin.clone());
         }
         Ok(lease)
     }
@@ -1422,7 +1422,7 @@ impl SshHosts {
                      nothing was started, start again"
                         .into(),
                 )),
-                started = self.start_agent_session(&link.host, &link.connection, start, link.task_checkout, &sent, &fence) => {
+                started = self.start_agent_session(&link.host, &link.connection, start, link.task_checkout.clone(), &sent, &fence) => {
                     started
                 }
             }

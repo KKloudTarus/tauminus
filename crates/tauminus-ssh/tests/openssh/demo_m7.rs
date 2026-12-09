@@ -281,21 +281,24 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     access.set_agent_admission(permit.clone());
     new_access.set_agent_admission(permit);
     let (lifetime, lease) = tokio::sync::watch::channel(());
-    let lease = tauminus_app::ports::AgentLink(lease, Some(pin));
+    let lease = tauminus_app::ports::AgentLink(lease, Some(pin.clone()));
     let marker = repo.client.scratch.path("agent-cwd");
-    let argv = pin.posix_argv(&[
-        "/bin/sh".into(),
-        "-c".into(),
-        r#"pwd -P >> "$1""#.into(),
-        "fixture".into(),
-        marker.display().to_string(),
-    ]);
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let command = format!(
-        "cd -- {} && exec {}",
-        quote(added.path.as_str()),
-        argv.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
-    );
+    let command_for = |pin: &tauminus_app::ports::TaskAgentPin| {
+        let argv = pin.posix_argv(&[
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"{ pwd -P; git symbolic-ref HEAD; } >> "$1""#.into(),
+            "fixture".into(),
+            marker.display().to_string(),
+        ]);
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        format!(
+            "cd -- {} && exec {}",
+            quote(added.path.as_str()),
+            argv.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+        )
+    };
+    let command = command_for(&pin);
     assert!(
         new_access
             .open_plain_agent(host, Some(&lease), SIZE(), &command, None)
@@ -322,7 +325,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     })
     .await
     .unwrap();
-    let expected = format!("{}\n", added.path);
+    let expected = format!("{}\nrefs/heads/task/chosen\n", added.path);
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
     let tmux_start = |name: &str, byte: u8, hold: &Path| tauminus_app::ports::AgentTmuxStart {
         name: tauminus_domain::SessionName::parse(name).unwrap(),
@@ -333,7 +336,8 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         argv: vec![
             "/bin/sh".into(),
             "-c".into(),
-            r#"pwd -P >> "$1"; while test -e "$2"; do sleep 1; done"#.into(),
+            r#"{ pwd -P; git symbolic-ref HEAD; } >> "$1"; while test -e "$2"; do sleep 1; done"#
+                .into(),
             "fixture".into(),
             marker.display().to_string(),
             hold.display().to_string(),
@@ -352,11 +356,65 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         let start = tmux_start("selected-agent", 7, &gate);
         assert!(new_access.start(host, Some(&lease), &start).await.is_err());
         access.start(host, Some(&lease), &start).await.unwrap();
-        expected.push_str(&format!("{}\n", added.path));
+        expected.push_str(&format!("{}\nrefs/heads/task/chosen\n", added.path));
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
         std::fs::remove_file(&gate).unwrap();
     }
-    // Replace the directory after the application checked its selection, before remote exec.
+    repo.git(&[
+        "-C",
+        added.path.as_str(),
+        "switch",
+        "-c",
+        "other-selected-branch",
+    ])
+    .await;
+    let before = repo.git(&["rev-parse", "other-selected-branch"]).await;
+    let mut refused = access
+        .open_plain_agent(host, Some(&lease), SIZE(), &command, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while refused.events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    if tmux_available {
+        let start = tmux_start("wrong-branch-agent", 31, &gate);
+        assert!(access.start(host, Some(&lease), &start).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
+    assert_eq!(
+        repo.git(&["-C", added.path.as_str(), "symbolic-ref", "HEAD"])
+            .await
+            .trim_end(),
+        "refs/heads/other-selected-branch"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "other-selected-branch"]).await,
+        before
+    );
+    assert!(
+        repo.git(&["-C", added.path.as_str(), "status", "--porcelain"])
+            .await
+            .is_empty()
+    );
+    repo.git(&["-C", added.path.as_str(), "switch", "task/chosen"])
+        .await;
+    let (guard, fresh_pin) = projects
+        .task_agent_target(
+            &id,
+            host,
+            root,
+            &added.branch,
+            added.path.as_str(),
+            identity,
+        )
+        .await
+        .unwrap();
+    drop(guard);
+    let command = command_for(&fresh_pin);
+    let lease = tauminus_app::ports::AgentLink(lease.0.clone(), Some(fresh_pin));
+    // Replace the directory after checking the restored branch, before remote exec.
     let moved_task = repo.client.scratch.path("selected-task-before-replacement");
     std::fs::rename(added.path.as_str(), &moved_task).unwrap();
     std::fs::create_dir(added.path.as_str()).unwrap();
