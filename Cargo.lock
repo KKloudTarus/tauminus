@@ -6101,16 +6101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-plugin-picked-document"
-version = "0.0.0"
-dependencies = [
- "serde",
- "tauri",
- "tauri-plugin",
- "tempfile",
-]
-
-[[package]]
 name = "tauri-plugin-dialog"
 version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6170,6 +6160,16 @@ dependencies = [
  "time",
  "url",
  "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-picked-document"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
+ "tempfile",
 ]
 
 [[package]]

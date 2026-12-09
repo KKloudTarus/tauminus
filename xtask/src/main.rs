@@ -337,6 +337,7 @@ const ADAPTERS: &[&str] = &[
     "tauminus-sync",
     "tauminus-team",
     "tauminus-telnet",
+    "tauri-plugin-picked-document",
 ];
 
 /// Crates with no port of their own, which any adapter may use (ADR 0003).
