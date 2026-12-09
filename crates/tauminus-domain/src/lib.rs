@@ -102,8 +102,8 @@ pub use project::{
     family_of_login_dir, from_sftp_path, to_sftp_path,
 };
 pub use recording::{
-    Bookmark, MAX_BOOKMARK_TEXT, MAX_BOOKMARKS, RecordingMeta, Utf8Carry, cast_header, cast_output,
-    cast_resize,
+    Bookmark, MAX_BOOKMARK_TEXT, MAX_BOOKMARKS, RecordingMeta, Utf8Carry, cast_header, cast_marker,
+    cast_output, cast_resize,
 };
 pub use runtime::{
     AgentRef, MAX_AGENT_REF, RuntimeError, RuntimeId, RuntimeInstance, RuntimeKind, SessionKey,

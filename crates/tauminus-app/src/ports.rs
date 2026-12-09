@@ -3861,6 +3861,13 @@ pub trait ProcessCheck: Send + Sync + 'static {
 /// bounded at [`tauminus_domain::agent_journal::EVIDENCE_CAPACITY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalItem {
+    /// A named tool from a validated PreToolUse hook. Its host report is advisory.
+    ToolCall {
+        agent: tauminus_domain::agent_launch::LaunchToken,
+        name: String,
+        observed: std::time::Instant,
+        restart: u64,
+    },
     /// A hook event of a watched agent, and the position after its line.
     Evidence {
         agent: tauminus_domain::agent_launch::LaunchToken,

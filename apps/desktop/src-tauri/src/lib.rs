@@ -845,7 +845,11 @@ fn manage_guard<R: tauri::Runtime>(
             tauminus_app::guard_broker::GuardDeps {
                 transport: Arc::new(tauminus_app::SshBroker::new(Arc::clone(saved), &device)),
                 policy: Arc::new(guard::BookPolicy(Arc::clone(hosts))),
-                audit: Arc::new(audit),
+                audit: Arc::new(tauminus_app::recording::timeline::RecordedGuard::new(
+                    Arc::new(audit),
+                    app.state::<Arc<tauminus_app::recording::Recordings>>()
+                        .inner(),
+                )),
                 helper: Arc::clone(&helpers) as Arc<dyn tauminus_app::guard_broker::ExpectedHelper>,
                 jitter: Arc::new(guard::jitter),
                 stable: tauminus_app::guard_broker::STABLE_RUN,
@@ -1086,11 +1090,18 @@ fn manage_agents<R: tauri::Runtime>(
         tauminus_agents::rules::RuleBook::built_in(),
         tauri::async_runtime::handle().inner().clone(),
     ));
-    let agent_sessions = Arc::new(tauminus_app::agents::AgentSessions::new(
-        runtime,
-        Arc::clone(sessions),
-        agents::now,
-    ));
+    let agent_sessions = Arc::new(
+        tauminus_app::agents::AgentSessions::new(runtime, Arc::clone(sessions), agents::now)
+            .with_recordings(
+                app.state::<Arc<tauminus_app::recording::Recordings>>()
+                    .inner(),
+            ),
+    );
+    let attached_agents = Arc::downgrade(&agent_sessions);
+    app.state::<Arc<tauminus_app::recording::Recordings>>()
+        .bind_guard_stream(move |host, launch| {
+            attached_agents.upgrade()?.recording_stream(host, launch)
+        });
     if let Some(guard) = &app.state::<guard::GuardState>().0 {
         tauri::async_runtime::spawn(guard.broker.follow_permissions(&agent_sessions));
     }
