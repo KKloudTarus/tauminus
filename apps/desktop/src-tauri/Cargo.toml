@@ -103,6 +103,8 @@ arboard.workspace = true
 [dev-dependencies]
 # Compile the native Wry boundary checks against the same locked platform dependencies.
 wry = { version = "=0.58.2", default-features = false, features = ["protocol-tests"] }
+# Inspect the deflated payload of an encrypted object captured by the test bucket.
+flate2 = "1.1.10"
 # The in-memory state store the inventory tests read through.
 tauminus-app = { workspace = true, features = ["testing"] }
 # The glob the Tauri runtime matches capability labels with, for the

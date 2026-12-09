@@ -824,7 +824,7 @@ pub(crate) async fn transfer_download(
 }
 
 /// Copies a local file into a remote folder under its name.
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 #[expect(
     clippy::too_many_arguments,

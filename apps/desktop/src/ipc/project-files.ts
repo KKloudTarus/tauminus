@@ -28,7 +28,7 @@ export type {
 };
 
 export type FsReadResult =
-  | (Extract<FsReadView, { kind: "text" | "image" }> & { readonly bytes: Uint8Array })
+  | (Extract<FsReadView, { kind: "text" | "image" | "pdf" }> & { readonly bytes: Uint8Array })
   | Extract<FsReadView, { kind: "readOnlyRange" }>
   | Extract<FsReadView, { kind: "metadataOnly" }>;
 
