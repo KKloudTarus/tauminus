@@ -1149,6 +1149,31 @@ describe("HostsPanel", () => {
     await expect.element(dialog).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["https://github.com/ExampleOrg/notes/issues/689#issuecomment-123", "gh-689"],
+    ["https://linear.app/example/issue/ENG-42/fix-layout/", "eng-42"],
+  ])("starts a worktree in the selected project from issue %s", async (link, name) => {
+    const { app, projects } = await setup();
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    const { added: other } = await app.projects.add({ path: "/home/me/archive", name: "Archive" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    const field = dialog.getByRole("textbox", { name: "Task name" });
+    const create = dialog.getByRole("button", { name: "Create worktree" });
+    await field.fill("https://github.com/ExampleOrg/notes/pull/689");
+    await expect.element(create).toBeDisabled();
+    await field.fill(link);
+    await expect.element(dialog.getByText(`task/${name}`, { exact: true })).toBeVisible();
+    await create.click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(await projects.taskWorktrees(added.id)).toEqual([
+      { branch: `task/${name}`, path: `/home/me/notes-task-${name}` },
+    ]);
+    expect(await projects.taskWorktrees(other.id)).toEqual([]);
+  });
+
   it("creates a worktree from the command palette in the selected local project", async () => {
     const { app, projects } = await setup();
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });

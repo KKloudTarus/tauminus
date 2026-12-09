@@ -11,6 +11,22 @@ import type { ProjectView, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
 import { projectKey } from "./tree-state.ts";
 
+/** Derive a Git-safe task name locally. No request is made to the issue tracker. */
+function taskName(input: string): string | undefined {
+  if (/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input)) return input;
+  const link = input.trim();
+  const github =
+    /^https:\/\/github\.com\/[a-z\d-]+\/[\w.-]+\/issues\/([1-9]\d{0,18})\/?(?:[?#][^\s]*)?$/i.exec(
+      link,
+    );
+  if (github) return `gh-${github[1]}`;
+  const linear =
+    /^https:\/\/linear\.app\/[\w-]+\/issue\/([a-z][a-z\d]{0,30}-[1-9]\d{0,18})(?:\/[^\s/?#]+)?\/?(?:[?#][^\s]*)?$/i.exec(
+      link,
+    );
+  return linear?.[1]?.toLowerCase();
+}
+
 export function TaskWorktreesDialog({
   shell,
   project,
@@ -23,7 +39,7 @@ export function TaskWorktreesDialog({
   revealInTree?: boolean;
 }) {
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
-  const [name, setName] = useState("");
+  const [input, setInput] = useState("");
   const [removing, setRemoving] = useState<TaskWorktreeView>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
@@ -54,9 +70,9 @@ export function TaskWorktreesDialog({
       active = false;
     };
   }, [shell, project.id]);
-  const valid = /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name);
+  const name = taskName(input);
   const create = async () => {
-    if (!entries || !valid || pending) return;
+    if (!entries || !name || pending) return;
     setPending(true);
     setError(undefined);
     setInspectPath(undefined);
@@ -183,7 +199,7 @@ export function TaskWorktreesDialog({
             variant="primary"
             type="submit"
             form="create-task-worktree"
-            disabled={!entries || !valid || pending}
+            disabled={!entries || !name || pending}
             busy={pending}
           >
             Create worktree
@@ -225,19 +241,23 @@ export function TaskWorktreesDialog({
           void create();
         }}
       >
-        <Field label="Task name">
+        <Field
+          label="Task name"
+          hint="Enter a task name or paste a GitHub or Linear issue link."
+          error={input && !name ? "Enter a valid task name or issue link." : undefined}
+        >
           {(control) => (
             <TextInput
               {...control}
               data-autofocus
-              value={name}
-              maxLength={64}
+              value={input}
+              maxLength={2048}
               placeholder="release-notes"
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => setInput(event.target.value)}
             />
           )}
         </Field>
-        {valid && (
+        {name && (
           <p>
             Branch <code>task/{name}</code> in{" "}
             <code className="break-all">
