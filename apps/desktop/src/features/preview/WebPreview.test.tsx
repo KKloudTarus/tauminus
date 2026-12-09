@@ -445,6 +445,11 @@ it("delivers the confirmed pick once to the project agent and drops a late pick 
   await buttonPick.click();
   await expect.element(page.getByText("The browser could not inspect this element.")).toBeVisible();
   expect(received).toHaveLength(1);
+  const refusal = "This element contains protected content. Pick a surrounding element.";
+  pick.mockRejectedValueOnce(new Error(refusal));
+  await buttonPick.click();
+  await expect.element(page.getByText(refusal, { exact: true })).toBeVisible();
+  expect(received).toHaveLength(1);
   let end!: (v: string) => void;
   pick.mockImplementationOnce(
     () =>

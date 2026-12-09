@@ -4,7 +4,7 @@
 // Runs only in WebKit's isolated world on the user's request. The result goes
 // to the desktop's evaluation callback; the page has no messaging capability.
 async function pickDesignElement(expectedOrigin) {
-  if (location.origin !== expectedOrigin) return "";
+  if (location.origin !== expectedOrigin) return "!origin";
   if (globalThis.cancelDesignPick) globalThis.cancelDesignPick();
   const skip = new Set([
     "SCRIPT",
@@ -64,7 +64,11 @@ async function pickDesignElement(expectedOrigin) {
     if (css.clip !== "auto") return null;
     for (let node = el; node; node = node.parentElement) {
       const style = getComputedStyle(node);
-      if (style.transform !== "none" || style.rotate !== "none" || style.scale !== "none" ||
+      if (style.transform !== "none") {
+        const matrix = new DOMMatrixReadOnly(style.transform);
+        if (!matrix.is2D || matrix.a !== 1 || matrix.b !== 0 || matrix.c !== 0 || matrix.d !== 1) return null;
+      }
+      if (style.rotate !== "none" || style.scale !== "none" ||
           (style.zoom && style.zoom !== "1" && style.zoom !== "normal")) return null;
     }
     const box = el.getBoundingClientRect();
@@ -127,13 +131,19 @@ async function pickDesignElement(expectedOrigin) {
     return false;
   }
   function snapshot(el) {
-    if (!(el instanceof HTMLElement)) return "";
+    // An SVG icon is often the hit target inside a button. Inspect its HTML
+    // container; keep the SVG itself out of the serialized markup.
+    for (let i = 0; el instanceof Element && !(el instanceof HTMLElement) && i < 32; i++) {
+      el = el.parentElement;
+    }
+    if (!(el instanceof HTMLElement)) return "!target";
     const selector = [];
     let clip;
     for (let node = el; node; node = node.parentElement) {
       const css = getComputedStyle(node);
-      if (selector.length === 32 || hidden(node, css) || skip.has(node.tagName.toUpperCase()) ||
-          (node !== el && fallbackOnly.has(node.localName))) return "";
+      if (selector.length === 32) return "!depth";
+      if (node.isContentEditable || skip.has(node.tagName.toUpperCase())) return "!protected";
+      if (hidden(node, css) || (node !== el && fallbackOnly.has(node.localName))) return "!hidden";
       clip = paintClip(node, css, clip);
       let index = 1;
       for (
@@ -141,23 +151,22 @@ async function pickDesignElement(expectedOrigin) {
         sibling;
         sibling = sibling.previousElementSibling
       ) {
-        if (++index > 2048) return "";
+        if (++index > 2048) return "!siblings";
       }
       selector.unshift(CSS.escape(node.localName.slice(0, 80)) + ":nth-child(" + index + ")");
     }
-    if (clip && !visibleInClip(el.getClientRects(), clip)) return "";
+    if (clip && !visibleInClip(el.getClientRects(), clip)) return "!hidden";
     let remaining = 4096;
     let nodes = 160;
     function html(node, depth, clip) {
       if (--nodes < 0 || remaining < 100 || depth > 12) return "";
       if (node.nodeType === Node.TEXT_NODE) {
         const raw = node.substringData(0, 180);
-        if (clip) {
-          const range = document.createRange();
-          range.setStart(node, 0);
-          range.setEnd(node, raw.length);
-          if (!visibleInClip(range.getClientRects(), clip)) return "";
-        }
+        const range = document.createRange();
+        range.setStart(node, 0);
+        range.setEnd(node, raw.length);
+        const rects = range.getClientRects();
+        if (!rects.length || (clip && !visibleInClip(rects, clip))) return "";
         const text = escape(printable(raw)).slice(0, remaining);
         remaining -= text.length;
         return text;
@@ -167,7 +176,10 @@ async function pickDesignElement(expectedOrigin) {
       if (hidden(node, css)) return "";
       clip = paintClip(node, css, clip);
       if (clip === null) return "";
-      if (clip && css.display !== "contents" && !visibleInClip(node.getClientRects(), clip)) return "";
+      if (css.display !== "contents") {
+        const rects = node.getClientRects();
+        if (!rects.length || (clip && !visibleInClip(rects, clip))) return "";
+      }
       const tag = safeTags.has(node.localName) ? node.localName : "span";
       const close = tag === "img" ? "" : "</" + tag + ">";
       let open = "<" + tag;

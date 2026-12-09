@@ -62,7 +62,18 @@ pub(super) fn pick<R: Runtime>(
                                 ));
                             }
                             let text = v.to_str();
-                            if text.is_empty() {
+                            let refusal = match text.as_str() {
+                                "!origin" => Some("The preview navigated. Pick the element again."),
+                                "!target" => Some("This element has no inspectable HTML container."),
+                                "!protected" => Some("This element contains protected content. Pick a surrounding element."),
+                                "!hidden" => Some("This element is hidden or fully clipped."),
+                                "!depth" => Some("This element is too deeply nested to identify safely."),
+                                "!siblings" => Some("This element has too many preceding siblings to identify safely."),
+                                _ => None,
+                            };
+                            if let Some(reason) = refusal {
+                                Err(PreviewHostError(reason.into()))
+                            } else if text.is_empty() {
                                 Ok(None)
                             } else if text.len() <= 24 * 1024 {
                                 Ok(Some(text.to_string()))

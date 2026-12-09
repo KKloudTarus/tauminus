@@ -16,6 +16,18 @@
 //!     -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
+//! Run the Design Mode picker fixture from the workspace root on Linux with
+//! WebKitGTK 2.40 or later, D-Bus, Xvfb and xdotool. The fixture starts its
+//! own X11 display for the trusted click and key events.
+//!
+//! ```sh
+//! picker=preview::native::design_pick_returns_only_visible_element_context_after_a_trusted_click
+//! cargo test --locked -p tauminus-desktop --lib "$picker" -- --ignored --exact --list \
+//!     | grep -Fx "$picker: test" &&
+//! dbus-run-session -- cargo test --locked -p tauminus-desktop --lib "$picker" \
+//!     -- --ignored --exact --test-threads=1 --nocapture
+//! ```
+//!
 //! To check the packaged main document's CSP on Linux, build the frontend
 //! assets first. Run from the workspace root:
 //!
@@ -317,13 +329,33 @@ fn serve(
 <span style="pointer-events:none">pointer-transparent-sample</span>
 <span style="display:inline-block;pointer-events:none;clip-path:ellipse(90% 100%)">visible-ellipse-label</span>
 <span style="position:relative;display:inline-block;width:100px;height:20px;clip-path:circle(2px at 2px 2px)"><span style="position:absolute;left:70px">unpainted-circle-corner</span></span>
+<span style="display:inline-block;overflow:hidden;transform:translate(2px,1px)">translated-visible-sample</span>
+<span style="position:absolute;clip:rect(0 0 0 0)">legacy-clip-sample</span>
+<span style="clip-path:polygon(0 0,0 0,0 0)">polygon-sample</span>
+<span style="clip-path:inset(20% round 8px)">rounded-inset-sample</span>
+<span style="clip-path:circle(45%) content-box">reference-box-sample</span>
+<div id="shadow-host">unslotted-text-sample<span>unslotted-element-sample</span></div>
 <p>Hello <strong>world</strong> again</p></section>
 <time style="position:absolute;left:160px;top:5px;width:95px;height:30px">14:30</time>
 <mark style="position:absolute;left:280px;top:5px;width:90px;height:30px">Updated</mark>
-<button id="inspect" data-presses="0" style="position:absolute;left:5px;top:55px">Inspect control</button><script>
+<button aria-label="Icon control" style="position:absolute;left:400px;top:5px;width:52px;height:36px;padding:0"><svg width="44" height="28" viewBox="0 0 44 28"><rect width="44" height="28" fill="blue"/></svg></button>
+<input id="private-field" value="never-send-sample" style="position:absolute;left:150px;top:55px;width:75px;height:25px">
+<div id="deep" style="position:absolute;left:250px;top:55px"></div>
+<div id="wide" style="position:absolute;left:380px;top:55px"></div>
+<button id="inspect" data-events="" data-presses="0" style="position:absolute;left:5px;top:55px">Inspect control</button><script>
+document.getElementById("shadow-host").attachShadow({mode:"open"}).innerHTML="<b>shadow view</b>";
+let nested=document.getElementById("deep");
+for(let i=0;i<36;i++) nested=nested.appendChild(document.createElement("div"));
+nested.appendChild(document.createElement("button")).textContent="Deep";
+const wide=document.getElementById("wide");
+for(let i=0;i<2050;i++) {const span=document.createElement("span");span.hidden=true;wide.appendChild(span);}
+wide.appendChild(document.createElement("button")).textContent="Wide";
 const control = document.getElementById("inspect");
+for (const type of ["pointerdown","mousedown","focus","click"]) {
+  window.addEventListener(type, e => { if(e.target===control) control.dataset.events += type + " "; }, true);
+}
 window.addEventListener("pointerdown", e => {
-  if (e.target === control) { control.dataset.presses = String(Number(control.dataset.presses) + 1); control.textContent = "Activated"; }
+  if (e.target === control) { control.dataset.presses = String(Number(control.dataset.presses) + 1);  }
 }, true);
 const marker = "script-sample";
 fetch('/report?who=design-ready',{method:'POST',body:'true'});
@@ -1169,7 +1201,7 @@ fn design_gesture(
     host: &TauriPreviewHost<Wry>,
     port: u16,
     point: Option<(f64, f64)>,
-) -> Option<String> {
+) -> Result<Option<String>, PreviewHostError> {
     let (send, mut receive) = tokio::sync::oneshot::channel();
     host.pick_element("preview-1", port, send).unwrap();
     let until = Instant::now() + Duration::from_secs(8);
@@ -1198,7 +1230,7 @@ fn design_gesture(
     loop {
         pump(app, 20);
         if let Ok(value) = receive.try_recv() {
-            return value.unwrap();
+            return value;
         }
         assert!(Instant::now() < until, "gesture did not finish the pick");
     }
@@ -1223,7 +1255,11 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
             )
             .unwrap();
             assert_eq!(next_report(&mut app, &fixture, "design-ready", 10), true);
-            let data = design_gesture(&mut app, &host, fixture.port, Some((35.0, 20.0))).unwrap();
+            let focus = "document.activeElement?.id || document.activeElement?.tagName";
+            let initial_focus = design_value(&mut app, &host, focus);
+            let data = design_gesture(&mut app, &host, fixture.port, Some((35.0, 20.0)))
+                .unwrap()
+                .unwrap();
             assert!(data.len() <= 24 * 1024);
             let payload: Value = serde_json::from_str(&data).unwrap();
             assert!(
@@ -1240,7 +1276,11 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
             );
             assert_eq!(payload["styles"]["color"], "rgb(12, 34, 56)");
             let html = payload["html"].as_str().unwrap();
-            assert!(html.contains("visible-ellipse-label"), "{html}");
+            assert!(
+                html.contains("visible-ellipse-label")
+                    && html.contains("translated-visible-sample"),
+                "{html}"
+            );
             assert!(html.contains("Visible summary") && html.contains("visible-expanded-content"));
             assert!(
                 html.contains("narrow-visible-sample")
@@ -1257,6 +1297,13 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "path-hidden-sample",
                 "one-axis-hidden-sample",
                 "unpainted-circle-corner",
+                "legacy-clip-sample",
+                "polygon-sample",
+                "rounded-inset-sample",
+                "reference-box-sample",
+                "unslotted-text-sample",
+                "unslotted-element-sample",
+                "never-send-sample",
                 "canvas-fallback-sample",
                 "comment-sample",
                 "script-sample",
@@ -1273,8 +1320,11 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 (170.0, 15.0, "time", "14:30"),
                 (290.0, 15.0, "mark", "Updated"),
                 (20.0, 65.0, "button", "Inspect control"),
+                (420.0, 18.0, "button", "Icon control"),
             ] {
-                let data = design_gesture(&mut app, &host, fixture.port, Some((x, y))).unwrap();
+                let data = design_gesture(&mut app, &host, fixture.port, Some((x, y)))
+                    .unwrap()
+                    .unwrap();
                 let payload: Value = serde_json::from_str(&data).unwrap();
                 assert!(
                     payload["selector"]
@@ -1289,6 +1339,18 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 );
                 assert!(!payload["styles"]["color"].as_str().unwrap().is_empty());
             }
+            for (x, y, reason) in [
+                (160.0, 66.0, "protected"),
+                (265.0, 66.0, "deeply nested"),
+                (390.0, 66.0, "preceding siblings"),
+            ] {
+                let refusal =
+                    design_gesture(&mut app, &host, fixture.port, Some((x, y))).unwrap_err();
+                assert!(refusal.0.contains(reason), "{refusal:?}");
+            }
+            let event_log = "document.getElementById('inspect').dataset.events.trim()";
+            assert_eq!(design_value(&mut app, &host, event_log), "");
+            assert_eq!(design_value(&mut app, &host, focus), initial_focus);
             let presses = "document.getElementById('inspect').dataset.presses";
             assert_eq!(design_value(&mut app, &host, presses), "0");
             let point = screen_point(&app, bounds().x + 20.0, bounds().y + 65.0);
@@ -1312,8 +1374,21 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 );
             }
 
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                pump(&mut app, 30);
+                let events = design_value(&mut app, &host, event_log);
+                if events == "pointerdown mousedown focus click" {
+                    break;
+                }
+                assert!(Instant::now() < end, "ordinary gesture events: {events}");
+            }
             app.get_webview("main").unwrap().set_focus().unwrap();
-            assert!(design_gesture(&mut app, &host, fixture.port, None).is_none());
+            assert!(
+                design_gesture(&mut app, &host, fixture.port, None)
+                    .unwrap()
+                    .is_none()
+            );
             design_value(
                 &mut app,
                 &host,
