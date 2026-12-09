@@ -12,6 +12,7 @@ type Renderer = typeof RendererModule;
 interface OpenPdf {
   document: PDFDocumentProxy;
   renderer: Renderer;
+  oversizedPages: ReadonlySet<number>;
 }
 
 export function PdfPreview({ bytes, name }: { bytes: Uint8Array; name: string }) {
@@ -27,7 +28,7 @@ export function PdfPreview({ bytes, name }: { bytes: Uint8Array; name: string })
         if (closed) return;
         handle = renderer.openPdf(bytes);
         const document = await handle.document;
-        if (!closed) setPdf({ document, renderer });
+        if (!closed) setPdf({ document, renderer, oversizedPages: handle.oversizedPages });
       } catch (cause) {
         handle?.close();
         handle = undefined;
@@ -74,7 +75,7 @@ export function PdfPreview({ bytes, name }: { bytes: Uint8Array; name: string })
 
 function PdfPage({ pdf, number }: { pdf: OpenPdf; number: number }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [state, setState] = useState<"loading" | "ready" | "error" | "image-limit">("loading");
   useEffect(() => {
     const target = canvas.current;
     let closed = false;
@@ -86,9 +87,9 @@ function PdfPage({ pdf, number }: { pdf: OpenPdf; number: number }) {
         if (closed || !target) return;
         render = pdf.renderer.paintPdfPage(page, target);
         await render.promise;
-        if (!closed) setState("ready");
+        if (!closed) setState(pdf.oversizedPages.has(number) ? "image-limit" : "ready");
       } catch {
-        if (!closed) setState("error");
+        if (!closed) setState(pdf.oversizedPages.has(number) ? "image-limit" : "error");
       }
     }
     void paint();
@@ -102,6 +103,11 @@ function PdfPage({ pdf, number }: { pdf: OpenPdf; number: number }) {
     <div className="tm-editor-pdf-page">
       {state === "loading" && <output>Rendering page…</output>}
       {state === "error" && <p role="alert">This PDF page could not be rendered.</p>}
+      {state === "image-limit" && (
+        <p role="alert">
+          This page contains an image larger than the preview limit of 16,777,216 pixels.
+        </p>
+      )}
       <canvas
         ref={canvas}
         hidden={state !== "ready"}

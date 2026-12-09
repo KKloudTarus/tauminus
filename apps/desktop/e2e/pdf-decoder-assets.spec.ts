@@ -58,3 +58,28 @@ test("paints scanned PDF pages using only bundled decoders", async ({ page, cont
   await checkPage(3);
   expect(external).toEqual([]);
 });
+
+test("explains the pixel limit for a page containing one large JPEG scan", async ({ page }) => {
+  // This sub-megabyte PDF contains a real 3,780 × 5,346 grayscale JPEG and no text layer.
+  const pdf = readFileSync(new URL("./fixtures/pdf-over-image-limit.pdf", import.meta.url));
+  expect(pdf.byteLength).toBeLessThan(1024 * 1024);
+  const seed: Seed = {
+    groups: [],
+    hosts: [],
+    projects: [],
+    files: [{ project: "home", name: "inspection.pdf", bytes: Array.from(pdf) }],
+  };
+  await page.addInitScript((value) => {
+    window.tauminusSeed = value;
+  }, seed);
+  await page.goto("/");
+  await page
+    .getByRole("region", { name: "Project Inspector" })
+    .locator('[data-file-path="inspection.pdf"]')
+    .click();
+  const preview = page.getByRole("region", { name: "PDF preview of inspection.pdf" });
+  await expect(preview.getByRole("alert")).toHaveText(
+    "This page contains an image larger than the preview limit of 16,777,216 pixels.",
+  );
+  await expect(preview.getByRole("img", { name: "PDF page 1" })).toHaveCount(0);
+});

@@ -7,10 +7,49 @@ import { AnnotationMode, getDocument, PDFWorker } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { PDFPageProxy } from "pdfjs-dist/types/src/display/api";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+// PDF.js can resolve RenderTask.promise with the operators received so far
+// when the operator stream fails after StartRenderPage. Observe that same
+// worker failure for its originating page, including during page navigation.
+class PreviewWorker extends Worker {
+  readonly #pages = new Map<number, number>();
+  readonly oversizedPages = new Set<number>();
+
+  constructor() {
+    super(workerUrl, { type: "module" });
+    this.addEventListener("message", ({ data }) => {
+      const page = this.#pages.get(data.streamId);
+      if (page === undefined || !data.stream) return;
+      if (data.reason?.message === "Image exceeded maximum allowed size and was removed.") {
+        this.oversizedPages.add(page);
+      }
+      // PDF.js closes a stream or sends a reason when it fails or is cancelled.
+      if (data.stream === 2 || data.stream === 3 || data.reason) this.#pages.delete(data.streamId);
+    });
+  }
+
+  override postMessage(message: unknown, options?: Transferable[] | StructuredSerializeOptions) {
+    if (
+      isRecord(message) &&
+      message["action"] === "GetOperatorList" &&
+      typeof message["streamId"] === "number" &&
+      isRecord(message["data"]) &&
+      typeof message["data"]["pageIndex"] === "number"
+    ) {
+      this.#pages.set(message["streamId"], message["data"]["pageIndex"] + 1);
+    }
+    if (Array.isArray(options)) super.postMessage(message, options);
+    else super.postMessage(message, options);
+  }
+}
+
 // Use a dedicated local worker even on custom-protocol WebViews. Only the
 // rasterized page reaches the work area. No viewer, forms or link layer runs.
 export function openPdf(bytes: Uint8Array) {
-  const port = new Worker(workerUrl, { type: "module" });
+  const port = new PreviewWorker();
   const worker = PDFWorker.create({ port });
   const task = getDocument({
     data: bytes.slice(),
@@ -20,6 +59,8 @@ export function openPdf(bytes: Uint8Array) {
     useWasm: false,
     enableXfa: false,
     maxImageSize: 16 * 1024 * 1024,
+    // Report skipped images through the page render task instead of accepting a blank page.
+    stopAtErrors: true,
     canvasMaxAreaInBytes: 64 * 1024 * 1024,
     verbosity: 0,
   });
@@ -35,6 +76,7 @@ export function openPdf(bytes: Uint8Array) {
   };
   return {
     document: Promise.race([task.promise, failure]),
+    oversizedPages: port.oversizedPages,
     close() {
       // An interrupted worker may never acknowledge teardown.
       const deadline = window.setTimeout(release, 1000);
