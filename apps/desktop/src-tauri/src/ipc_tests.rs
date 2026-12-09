@@ -261,6 +261,7 @@ fn sync_status_hides_the_token_of_a_saved_git_remote() {
             && event["setup"] == status["setup"]
             && event["last"]["error"] == after["last"]["error"]
     });
+    status_subscriptions::finish_status(&app, &events, &canaries, vec![]);
 }
 
 #[test]
