@@ -9,7 +9,7 @@ import type { MenuEntry } from "@/design/Menu.tsx";
 import { type Action, type Keymap, displayChord } from "@/features/keymap/keymap.ts";
 import type { Workbench } from "@/app/workbench.ts";
 
-import { isMovedAgentPane, paneAgent } from "@/features/agents/pane-agent.ts";
+import { isRelocatedAgentPane, paneAgent } from "@/features/agents/pane-agent.ts";
 import { cancelAgentAction, cancelReason } from "@/features/agents/cancel-action.tsx";
 import { HOME_PROJECT, MAX_TAB_NAME_BYTES, type Tab } from "./workspace.ts";
 
@@ -44,7 +44,7 @@ export function tabActions(
     return current && paneAgent(shell, current.focused);
   };
   const split = tab.root.kind === "split";
-  const uploadProject = isMovedAgentPane(shell.workspace.terminal(tab.focused), agent)
+  const uploadProject = isRelocatedAgentPane(shell.workspace.terminal(tab.focused), agent, tab.project)
     ? (agent.projectId ?? HOME_PROJECT)
     : tab.project;
   const uploadTarget = shell.diffNotes
