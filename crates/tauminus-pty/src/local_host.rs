@@ -1668,7 +1668,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn setup_releases_dispatch_guard_and_stops_the_process_group_on_either_status() {
-        struct Released(std::path::PathBuf);
+        struct Released(PathBuf);
         impl Drop for Released {
             fn drop(&mut self) {
                 std::fs::write(&self.0, b"released").unwrap();
@@ -1709,7 +1709,7 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            let stat = std::path::PathBuf::from(format!("/proc/{child}/stat"));
+            let stat = PathBuf::from(format!("/proc/{child}/stat"));
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     match std::fs::read_to_string(&stat) {
