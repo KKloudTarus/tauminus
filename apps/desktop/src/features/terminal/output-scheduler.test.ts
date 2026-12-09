@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { OutputScheduler } from "./output-scheduler.ts";
 
@@ -73,6 +73,21 @@ function terminal(scheduler: OutputScheduler, name: string, log: string[], clock
 const bytes = (text: string) => new TextEncoder().encode(text);
 
 describe("OutputScheduler", () => {
+  it.each([
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", 2],
+    ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15", 6],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142", 6],
+  ])("budgets bulk parse turns for %s", async (userAgent, expectedMs) => {
+    vi.stubGlobal("navigator", { userAgent });
+    try {
+      vi.resetModules();
+      const { outputScheduler } = await import("./output-scheduler.ts");
+      expect(outputScheduler.turnMs).toBe(expectedMs);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("writes a small chunk to a quiet lane at once", () => {
     const { scheduler } = setup();
     const log: string[] = [];

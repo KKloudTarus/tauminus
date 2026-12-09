@@ -332,8 +332,9 @@ function taskPoster(): (task: () => void) => void {
 }
 
 /**
- * Sizes for every terminal in the window. A 6 ms turn leaves most of a
- * 16.7 ms frame to paint and to handle input. 1 KiB chunks bound how far a
+ * Sizes for every terminal in the window. On macOS, shorter bulk turns
+ * leave WKWebView more time to deliver input and draw neighbouring panes.
+ * Other webviews use the measured 6 ms turn. 1 KiB chunks bound how far a
  * turn overshoots: on the 3-core macOS runner a 4 KiB chunk of wrapped text
  * took long enough that two in flight stretched turns past a frame, and 1 KiB
  * cost about 3% of throughput on Linux. No legitimate chunk takes 250 ms to
@@ -343,6 +344,6 @@ function taskPoster(): (task: () => void) => void {
 export const outputScheduler = new OutputScheduler({
   slice: 1024,
   direct: 4 * 1024,
-  turnMs: 6,
+  turnMs: /\bMacintosh\b/u.test(globalThis.navigator?.userAgent ?? "") ? 2 : 6,
   stallMs: 250,
 });
