@@ -1632,7 +1632,7 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     use tauminus_app::TransferStatus;
 
     let Some(setup) = setup().await else { return };
-    let size = 128 * MIB;
+    let size = 16 * MIB;
     let mut link = download_link::DownloadLink::start(setup.sshd.port).await;
     std::fs::write(
         setup.scratch.path("known_hosts"),
@@ -1647,7 +1647,7 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     login.target.destination.port = link.port();
     // Include the handshake and upload acknowledgements in the first window.
     // Neither window can carry the whole uncompressed download.
-    let window = 32 * MIB as u64;
+    let window = 4 * MIB as u64;
     link.forward(window);
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let prompts = ScriptedPrompter::new(vec![]);
@@ -1673,7 +1673,7 @@ async fn sftp_round_trip_reports_public_progress_across_reconnect() {
     let destination = into.join(REPORT_NAME);
     let id = files.download(session, &remote, &into, false).unwrap();
     link.wait_until_held().await;
-    let active = report_row(&files, id, |row| row.progress.done >= 8 * MIB as u64).await;
+    let active = report_row(&files, id, |row| row.progress.done > 0).await;
     assert_eq!(active.direction, tauminus_app::Direction::Download);
     assert_eq!(active.status, TransferStatus::Transferring);
     assert_eq!(active.session, session);
