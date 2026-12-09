@@ -11,6 +11,7 @@ const source = readFileSync(
 );
 const key = "receiver-test";
 const appUrl = "tauri://localhost/";
+const success = () => Response.json(null, { headers: { "Tauri-Response": "ok" } });
 const replyTemplate = readFileSync(
   new URL("../../src-tauri/src/ipc_bounds/dispatch-reply.js.in", import.meta.url),
   "utf8",
@@ -22,7 +23,10 @@ type Send = (options: {
   payload: unknown;
 }) => Promise<void>;
 
-function fixture(fetch: typeof globalThis.fetch) {
+function fixture(
+  fetch: typeof globalThis.fetch,
+  limits?: readonly [count: number, bytes: number, checkpoints: number],
+) {
   const runCallback = vi.fn<(id: number, value: unknown) => void>();
   const postMessage = vi.fn<(value: string) => void>();
   const api: {
@@ -33,7 +37,12 @@ function fixture(fetch: typeof globalThis.fetch) {
     convertFileSrc: (cmd) => "ipc://localhost/" + cmd,
     runCallback,
   };
-  type Pull = (ticket: string | null, offset: number, permit?: string) => string | null;
+  type Pull = (
+    ticket: string | null,
+    offset: number,
+    permit?: string,
+    checkpoint?: boolean,
+  ) => string | null;
   const window: {
     __TAURI_INTERNALS__: typeof api;
     ipc: { postMessage: typeof postMessage };
@@ -61,7 +70,15 @@ function fixture(fetch: typeof globalThis.fetch) {
     setTimeout,
     clearTimeout,
   });
-  runInContext(source.replace("__INVOKE_KEY__", JSON.stringify(key)), context);
+  const productionLimits = "})(256, 96 * 1024 * 1024, 64 * 1024 * 1024);";
+  if (limits && !source.includes(productionLimits)) throw new Error("Missing transport limits");
+  const configured = limits
+    ? source.replace(
+        "})(256, 96 * 1024 * 1024, 64 * 1024 * 1024);",
+        "})(" + limits.join(",") + ");",
+      )
+    : source;
+  runInContext(configured.replace("__INVOKE_KEY__", JSON.stringify(key)), context);
   const { __TAUMINUS_PULL__: pull, __TAUMINUS_REPLY__: reply } = window;
   if (!api.postMessage || !pull || !reply) throw new Error("transport did not initialize");
   return {
@@ -76,8 +93,12 @@ function fixture(fetch: typeof globalThis.fetch) {
   };
 }
 
-it("decodes delayed replies only in the document that issued the request", () => {
-  const origin = fixture(fetch);
+it("decodes delayed replies only in the document that issued the request", async () => {
+  const origin = fixture(async () => {
+    throw new TypeError("fixture offline");
+  });
+  await origin.send({ cmd: "hello", callback: 7, error: 17, payload: {} });
+  await origin.send({ cmd: "hello", callback: 8, error: 18, payload: {} });
   const reloaded = fixture(fetch);
   expect(reloaded.epoch).not.toBe(origin.epoch);
 
@@ -86,11 +107,11 @@ it("decodes delayed replies only in the document that issued the request", () =>
     `JSON.parse(${JSON.stringify(json)})`,
     "Uint8Array.from(atob('AQI='), c => c.charCodeAt(0)).buffer",
   ];
-  for (const value of replies) {
+  for (const [index, value] of replies.entries()) {
     const script = replyTemplate
       .replace("{url}", JSON.stringify(appUrl))
       .replace("{epoch}", JSON.stringify(origin.epoch))
-      .replace("{id}", "7")
+      .replace("{id}", String(7 + index))
       .replace("{value}", value);
     origin.evaluate(script);
     reloaded.evaluate(script);
@@ -99,7 +120,7 @@ it("decodes delayed replies only in the document that issued the request", () =>
   expect(origin.decode).toHaveBeenCalledOnce();
   expect(origin.runCallback.mock.calls).toEqual([
     [7, { message: "ready" }],
-    [7, new Uint8Array([1, 2]).buffer],
+    [8, new Uint8Array([1, 2]).buffer],
   ]);
   expect(reloaded.parse).not.toHaveBeenCalled();
   expect(reloaded.decode).not.toHaveBeenCalled();
@@ -134,7 +155,7 @@ it("fallback carries bounded raw frames and keeps checkpoint data out of metadat
     payload: { id: "a".repeat(32), checkpoints },
   });
   expect(receiver.postMessage.mock.calls).toEqual([[""]]);
-  const signed: unknown = JSON.parse(receiver.pull(null, 0) ?? "null");
+  const signed: unknown = JSON.parse(receiver.pull(null, 0, undefined, true) ?? "null");
   if (!Array.isArray(signed) || typeof signed[0] !== "string" || typeof signed[1] !== "string") {
     throw new Error("missing signed descriptor");
   }
@@ -176,15 +197,183 @@ it("fallback carries bounded raw frames and keeps checkpoint data out of metadat
     );
   }
   expect(tag).toBe(await sign(descriptor));
-  expect(receiver.pull(meta.ticket, 0)).toBeNull();
+  expect(receiver.pull(meta.ticket, 0, undefined, true)).toBeNull();
   const permit = await sign("pull:" + meta.ticket);
   let copied = "";
   for (let offset = 0; offset < meta.size; offset += 24 * 1024) {
-    const chunk = atob(receiver.pull(meta.ticket, offset, permit) ?? "");
+    const chunk = atob(receiver.pull(meta.ticket, offset, permit, true) ?? "");
     expect(chunk.length).toBeLessThanOrEqual(24 * 1024);
     copied += chunk;
   }
   expect(copied).toBe(checkpoints);
-  expect(receiver.pull(meta.ticket, -1, permit)).toBe(meta.ticket);
-  expect(receiver.pull(null, 0)).toBeNull();
+  expect(receiver.pull(meta.ticket, -1, permit, true)).toBe(meta.ticket);
+  expect(receiver.pull(null, 0, undefined, true)).toBeNull();
+});
+
+function commandAt(receiver: ReturnType<typeof fixture>, checkpoints = false) {
+  const head = receiver.pull(null, 0, undefined, checkpoints);
+  if (!head) return null;
+  const signed: unknown = JSON.parse(head);
+  if (!Array.isArray(signed) || typeof signed[0] !== "string")
+    throw new Error("Missing descriptor");
+  const meta: unknown = JSON.parse(signed[0]);
+  if (
+    typeof meta !== "object" ||
+    meta === null ||
+    !("cmd" in meta) ||
+    typeof meta.cmd !== "string" ||
+    !("ticket" in meta) ||
+    typeof meta.ticket !== "string"
+  )
+    throw new Error("Invalid descriptor");
+  return { cmd: meta.cmd, ticket: meta.ticket };
+}
+
+async function framePermit(ticket: string) {
+  const encoder = new TextEncoder();
+  const signing = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const tag = await crypto.subtle.sign("HMAC", signing, encoder.encode("pull:" + ticket));
+  return btoa(String.fromCharCode(...new Uint8Array(tag)));
+}
+
+it("dispatches two ordered acknowledgements while an admitted checkpoint has unread frames", async () => {
+  const receiver = fixture(async () => {
+    throw new TypeError("offline");
+  });
+  await receiver.send({
+    cmd: "recording_save_checkpoints",
+    callback: 1,
+    error: 2,
+    payload: { id: "a".repeat(32), checkpoints: "a".repeat(25 * 1024) },
+  });
+  const large = commandAt(receiver, true)!;
+  const permit = await framePermit(large.ticket);
+  expect(atob(receiver.pull(large.ticket, 0, permit, true)!)).toHaveLength(24 * 1024);
+  await Promise.all([
+    receiver.send({ cmd: "session_acknowledge", callback: 3, error: 4, payload: { bytes: 7 } }),
+    receiver.send({ cmd: "session_acknowledge", callback: 5, error: 6, payload: { bytes: 9 } }),
+  ]);
+  for (const bytes of [7, 9]) {
+    const ack = commandAt(receiver)!;
+    expect(ack.cmd).toBe("session_acknowledge");
+    // oxlint-disable-next-line no-await-in-loop -- each pull acknowledges its own signed ticket.
+    const token = await framePermit(ack.ticket);
+    expect(atob(receiver.pull(ack.ticket, 0, token)!)).toBe(JSON.stringify({ bytes }));
+    expect(receiver.pull(ack.ticket, -1, token)).toBe(ack.ticket);
+  }
+  expect(commandAt(receiver)).toBeNull();
+  expect(commandAt(receiver, true)?.ticket).toBe(large.ticket);
+  expect(atob(receiver.pull(large.ticket, 24 * 1024, permit, true)!)).toHaveLength(1024);
+  expect(receiver.pull(large.ticket, -1, permit, true)).toBe(large.ticket);
+});
+
+it("reserves slots before the first transport probe settles and releases them on rejection", async () => {
+  let finishProbe!: (response: Response) => void;
+  const probe = new Promise<Response>((resolve) => {
+    finishProbe = resolve;
+  });
+  const receiver = fixture(
+    async (_url, init) => {
+      if (init?.method === "HEAD") return probe;
+      throw new TypeError("request interrupted");
+    },
+    [2, 200 * 1024, 40 * 1024],
+  );
+  const first = receiver.send({ cmd: "a", callback: 1, error: 2, payload: new Uint8Array(4) });
+  const second = receiver.send({ cmd: "b", callback: 3, error: 4, payload: {} });
+  const read = vi.fn<() => number>(() => 7);
+  const rejected = [0];
+  Object.defineProperty(rejected, 0, { get: read });
+  await receiver.send({ cmd: "c", callback: 5, error: 6, payload: rejected });
+  expect(read).not.toHaveBeenCalled();
+  expect(receiver.runCallback).toHaveBeenCalledWith(6, expect.objectContaining({ code: "busy" }));
+  finishProbe(new Response(null, { status: 405 }));
+  await Promise.all([first, second]);
+  await receiver.send({ cmd: "session_acknowledge", callback: 7, error: 8, payload: {} });
+  expect(commandAt(receiver)?.cmd).toBe("session_acknowledge");
+});
+
+it("bounds queued bytes before copying and returns them when fallback expires", async () => {
+  vi.useFakeTimers();
+  try {
+    const receiver = fixture(async () => {
+      throw new Error("offline");
+    }, [4, 320 * 1024, 12]);
+    await receiver.send({
+      cmd: "recording_save_checkpoints",
+      callback: 1,
+      error: 2,
+      payload: new Uint8Array(8),
+    });
+    const read = vi.fn<() => number>(() => 1);
+    const bytes = [0, 0, 0, 0, 0];
+    Object.defineProperty(bytes, 0, { get: read });
+    await receiver.send({
+      cmd: "recording_save_checkpoints",
+      callback: 3,
+      error: 4,
+      payload: bytes,
+    });
+    expect(receiver.runCallback).toHaveBeenCalledWith(4, expect.objectContaining({ code: "busy" }));
+    expect(read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(receiver.runCallback).toHaveBeenCalledWith(
+      2,
+      expect.objectContaining({ code: "unavailable" }),
+    );
+    await receiver.send({
+      cmd: "recording_save_checkpoints",
+      callback: 5,
+      error: 6,
+      payload: new Uint8Array(12),
+    });
+    expect(commandAt(receiver, true)?.cmd).toBe("recording_save_checkpoints");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("submits checkpoint saves in order and preserves a caller-owned raw buffer", async () => {
+  const bodies: number[] = [];
+  let finishFirst!: (value: Response) => void;
+  const firstReply = new Promise<Response>((resolve) => {
+    finishFirst = resolve;
+  });
+  const receiver = fixture(async (_url, options) => {
+    if (options?.method === "HEAD") return new Response(null, { status: 405 });
+    const wire = options?.body;
+    if (!(wire instanceof Uint8Array)) throw new Error("Expected a bounded raw body");
+    bodies.push(wire[0]!);
+    return bodies.length === 1 ? firstReply : success();
+  });
+  const borrowed = Uint8Array.of(12);
+  const first = receiver.send({
+    cmd: "recording_save_checkpoints",
+    callback: 1,
+    error: 2,
+    payload: borrowed,
+  });
+  borrowed[0] = 34;
+  await receiver.send({
+    cmd: "recording_save_checkpoints",
+    callback: 3,
+    error: 4,
+    payload: borrowed,
+  });
+  await vi.waitFor(() => expect(bodies).toEqual([12]));
+  finishFirst(success());
+  await first;
+  await vi.waitFor(() =>
+    expect(receiver.runCallback.mock.calls).toEqual([
+      [1, null],
+      [3, null],
+    ]),
+  );
+  expect(bodies).toEqual([12, 34]);
 });

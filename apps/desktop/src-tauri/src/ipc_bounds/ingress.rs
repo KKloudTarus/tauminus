@@ -5,6 +5,7 @@
 //! The decoded validator remains authoritative for escapes, types and field sizes.
 
 use std::io::{self, Read};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use tauri::http::{header::CONTENT_TYPE, request::Builder};
 
@@ -13,6 +14,136 @@ use super::{
 };
 
 const CHUNK: usize = 8192;
+const SEGMENT_COST: usize = CHUNK + 3 * size_of::<Vec<u8>>();
+
+// One largest recording can grow its 32 MiB buffer to 64 MiB, and one largest
+// JSON request can hold both segments and a contiguous copy. Eight small
+// requests can still use 64 KiB each while the general pool is occupied.
+static BUDGET: LazyLock<Arc<Budget>> =
+    LazyLock::new(|| Arc::new(Budget::new(32, 128 * 1024 * 1024, 8, 64 * 1024)));
+
+#[derive(Debug, Default)]
+struct Used {
+    requests: usize,
+    controls: usize,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct Budget {
+    requests: usize,
+    bytes: usize,
+    control_slots: usize,
+    small_bytes: usize,
+    used: Mutex<Used>,
+}
+
+impl Budget {
+    fn new(requests: usize, bytes: usize, control_slots: usize, small_bytes: usize) -> Self {
+        Self {
+            requests,
+            bytes,
+            control_slots,
+            small_bytes,
+            used: Mutex::default(),
+        }
+    }
+
+    fn admit(
+        self: &Arc<Self>,
+        known_size: Option<usize>,
+        control_command: bool,
+    ) -> io::Result<Receipt> {
+        let bytes = known_size.unwrap_or(0);
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        // An unknown-size stream starts in the general pool. A small known
+        // body or a control command may instead use one fixed-size slot.
+        let control = (known_size.is_some() || control_command)
+            && bytes <= self.small_bytes
+            && used.controls < self.control_slots;
+        if control {
+            used.controls += 1;
+        } else {
+            self.reserve_general(&mut used, bytes, true)?;
+        }
+        Ok(Receipt {
+            budget: self.clone(),
+            bytes,
+            control,
+        })
+    }
+
+    fn reserve_general(
+        &self,
+        used: &mut Used,
+        additional: usize,
+        new_request: bool,
+    ) -> io::Result<()> {
+        let bytes = used.bytes.checked_add(additional).ok_or_else(refused)?;
+        if bytes > self.bytes - self.control_slots * self.small_bytes
+            || (new_request && used.requests == self.requests - self.control_slots)
+        {
+            return Err(refused());
+        }
+        used.requests += usize::from(new_request);
+        used.bytes = bytes;
+        Ok(())
+    }
+}
+
+/// Holds one request and its peak collector capacity until the responder is called
+/// or dropped. The lock covers arithmetic only, including on read/parse failures.
+#[derive(Debug)]
+pub(super) struct Receipt {
+    budget: Arc<Budget>,
+    bytes: usize,
+    control: bool,
+}
+
+impl Receipt {
+    fn ensure(&mut self, bytes: usize) -> io::Result<()> {
+        if bytes <= self.bytes {
+            return Ok(());
+        }
+        if !(self.control && bytes <= self.budget.small_bytes) {
+            let mut used = self
+                .budget
+                .used
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Promote a growing control body atomically before allocating.
+            let additional = if self.control {
+                bytes
+            } else {
+                bytes - self.bytes
+            };
+            self.budget
+                .reserve_general(&mut used, additional, self.control)?;
+            if self.control {
+                used.controls -= 1;
+                self.control = false;
+            }
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        let mut used = self
+            .budget
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.control {
+            used.controls -= 1;
+        } else {
+            used.requests -= 1;
+            used.bytes -= self.bytes;
+        }
+    }
+}
 
 fn refused() -> io::Error {
     io::Error::new(
@@ -39,6 +170,8 @@ struct JsonScan {
     depth: usize,
     frames: [Frame; MAX_JSON_DEPTH],
     items: usize,
+    arrays: usize,
+    members: usize,
     separators: usize,
 }
 
@@ -54,6 +187,8 @@ impl Default for JsonScan {
             depth: 0,
             frames: [Frame::default(); MAX_JSON_DEPTH],
             items: 0,
+            arrays: 0,
+            members: 0,
             separators: 0,
         }
     }
@@ -123,6 +258,7 @@ impl JsonScan {
                         self.string_bytes = 0;
                     }
                     b'{' | b'[' => {
+                        self.arrays += usize::from(byte == b'[');
                         let frame = self.frames.get_mut(self.depth).ok_or_else(refused)?;
                         *frame = Frame {
                             array: byte == b'[',
@@ -134,6 +270,7 @@ impl JsonScan {
                     // Bound object members and numeric/empty collection elements before serde
                     // allocates each Value. Commas in strings have already been handled above.
                     b',' | b':' => {
+                        self.members += usize::from(byte == b':');
                         if byte == b',' && self.depth != 0 {
                             self.frames[self.depth - 1].next_item = true;
                         }
@@ -148,6 +285,22 @@ impl JsonScan {
         }
         Ok(())
     }
+
+    fn decoded_charge(&self) -> usize {
+        // Allow the parser scratch and owned strings, old and new array
+        // capacities (including the initial four slots), and one map node
+        // with its keys, values and links per member. Counts come from this
+        // stream and are independently capped by its wire and grammar limits.
+        let value = size_of::<serde_json::Value>();
+        let arrays = self
+            .items
+            .saturating_add(4 * self.arrays)
+            .saturating_mul(3 * value);
+        let objects = self.members * 12 * (size_of::<String>() + value + size_of::<usize>());
+        (4 * self.total_string_bytes)
+            .saturating_add(arrays)
+            .saturating_add(objects)
+    }
 }
 
 pub(super) struct Body {
@@ -159,10 +312,19 @@ pub(super) struct Body {
     string_limit: usize,
     total_limit: usize,
     scan: JsonScan,
+    receipt: Option<Receipt>,
 }
 
 impl Body {
     pub(super) fn new(request: &Builder, known_size: Option<usize>) -> io::Result<Self> {
+        Self::new_in(request, known_size, &BUDGET)
+    }
+
+    fn new_in(
+        request: &Builder,
+        known_size: Option<usize>,
+        budget: &Arc<Budget>,
+    ) -> io::Result<Self> {
         let headers = request.headers_ref().ok_or_else(refused)?;
         if headers.len() > 64
             || headers
@@ -202,6 +364,18 @@ impl Body {
         if known_size.is_some_and(|n| n > limit) {
             return Err(refused());
         }
+        // Static assets share Wry's custom-protocol hook and have no IPC body.
+        let control = matches!(
+            command,
+            "hosts_list"
+                | "session_close"
+                | "session_resize"
+                | "recording_stop"
+                | "transfer_cancel"
+        );
+        let receipt = (uri.scheme_str() == Some("ipc"))
+            .then(|| budget.admit(known_size, control))
+            .transpose()?;
         Ok(Self {
             raw: Vec::new(),
             segments: Vec::new(),
@@ -211,6 +385,7 @@ impl Body {
             string_limit,
             total_limit,
             scan: JsonScan::default(),
+            receipt,
         })
     }
 
@@ -223,13 +398,25 @@ impl Body {
         if self.json {
             self.scan
                 .accept(chunk, self.string_limit, self.total_limit)?;
+            if !chunk.is_empty() {
+                self.reserve(size.div_ceil(CHUNK) * SEGMENT_COST)?;
+            }
             // Delay the one contiguous wire allocation until every JSON token
             // has been scanned. Even a mostly valid, oversized final string
             // can only allocate fixed-size segments while being read.
             let mut remaining = chunk;
             while !remaining.is_empty() {
                 if self.segments.last().is_none_or(|part| part.len() == CHUNK) {
-                    self.segments.push(Vec::with_capacity(CHUNK));
+                    // Explicit doubling bounds the old and replacement index together
+                    // by three descriptors per live segment, included in SEGMENT_COST.
+                    if self.segments.capacity() == self.segments.len() {
+                        self.segments
+                            .try_reserve_exact(self.segments.len().max(1))
+                            .map_err(io::Error::other)?;
+                    }
+                    let mut part = Vec::new();
+                    part.try_reserve_exact(CHUNK).map_err(io::Error::other)?;
+                    self.segments.push(part);
                 }
                 let part = self.segments.last_mut().ok_or_else(refused)?;
                 let (next, rest) = remaining.split_at(remaining.len().min(CHUNK - part.len()));
@@ -242,8 +429,10 @@ impl Body {
                     .raw
                     .capacity()
                     .saturating_mul(2)
-                    .max(size)
+                    .max(size.next_power_of_two())
                     .min(self.limit);
+                // Reallocation can retain both buffers until the copy finishes.
+                self.reserve(self.raw.capacity() + capacity)?;
                 self.raw
                     .try_reserve_exact(capacity - self.len)
                     .map_err(io::Error::other)?;
@@ -254,11 +443,23 @@ impl Body {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<Vec<u8>> {
+    fn reserve(&mut self, bytes: usize) -> io::Result<()> {
+        if let Some(receipt) = self.receipt.as_mut() {
+            receipt.ensure(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<(Vec<u8>, Option<Receipt>)> {
         if self.json {
             if self.scan.depth != 0 || self.scan.string {
                 return Err(refused());
             }
+            // The segments overlap assembly. Afterwards the wire input
+            // overlaps JSON decoding in Tauri or in the fallback receiver.
+            self.reserve(self.len.saturating_add(
+                (self.segments.len() * SEGMENT_COST).max(self.scan.decoded_charge()),
+            ))?;
             self.raw
                 .try_reserve_exact(self.len)
                 .map_err(io::Error::other)?;
@@ -266,7 +467,7 @@ impl Body {
                 self.raw.extend_from_slice(&piece);
             }
         }
-        Ok(self.raw)
+        Ok((self.raw, self.receipt))
     }
 }
 
@@ -275,8 +476,15 @@ pub(crate) fn read_body(
     request: &Builder,
     reader: &mut dyn Read,
     known_size: Option<usize>,
-) -> io::Result<Vec<u8>> {
-    let mut body = Body::new(request, known_size)?;
+) -> io::Result<wry::protocol_body::ReadBody> {
+    let (bytes, receipt) = read_from(Body::new(request, known_size)?, reader)?;
+    Ok((
+        bytes,
+        receipt.map(|r| Box::new(r) as wry::protocol_body::Receipt),
+    ))
+}
+
+fn read_from(mut body: Body, reader: &mut dyn Read) -> io::Result<(Vec<u8>, Option<Receipt>)> {
     let mut buf = [0; CHUNK];
     loop {
         let want = (body.limit - body.len + 1).min(CHUNK);
@@ -315,6 +523,95 @@ mod tests {
         Request::builder()
             .uri(format!("ipc://localhost/{cmd}"))
             .header(CONTENT_TYPE, mime)
+    }
+
+    #[test]
+    fn native_stream_and_fallback_share_admission_until_the_response_is_dropped() {
+        let budget = Arc::new(Budget::new(3, 40, 1, 8));
+        let raw = request("fs_write", "application/octet-stream");
+        let mut sample = Cursor::new([1_u8; 16]);
+        let direct = read_from(Body::new_in(&raw, None, &budget).unwrap(), &mut sample).unwrap();
+        let mut fallback = Body::new_in(&raw, Some(16), &budget).unwrap();
+        fallback.push(&[2; 16]).unwrap();
+        let fallback = fallback.finish().unwrap();
+
+        let mut refused_stream = Cursor::new([3; 16]);
+        assert!(
+            Body::new_in(&raw, None, &budget)
+                .and_then(|b| read_from(b, &mut refused_stream))
+                .is_err()
+        );
+        assert_eq!(refused_stream.position(), 0);
+        assert!(Body::new_in(&raw, Some(16), &budget).is_err());
+        let control = request("session_close", "application/json");
+        let control = Body::new_in(&control, None, &budget).unwrap();
+        drop(read_from(control, &mut io::empty()).unwrap());
+        drop(direct);
+        assert!(Body::new_in(&raw, Some(16), &budget).is_ok());
+        drop(fallback);
+        let state = budget.used.lock().unwrap();
+        assert_eq!((state.requests, state.controls, state.bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn failed_json_assembly_releases_segments_and_the_slot() {
+        let budget = Arc::new(Budget::new(1, SEGMENT_COST, 0, 0));
+        let json = request("recording_start", "application/json");
+        let mut body = Body::new_in(&json, None, &budget).unwrap();
+        body.push(b"{}").unwrap();
+        assert_eq!(budget.used.lock().unwrap().bytes, SEGMENT_COST);
+        assert!(body.finish().is_err());
+        assert_eq!(budget.used.lock().unwrap().bytes, 0);
+        assert!(Body::new_in(&json, None, &budget).is_ok());
+    }
+
+    #[test]
+    fn compact_json_accounts_for_the_decoded_array_before_dispatch() {
+        let json = request("example", "application/json");
+        let items = vec![0; 160];
+        let wire = serde_json::to_vec(&serde_json::json!({"items": items})).unwrap();
+        let budget = Arc::new(Budget::new(1, SEGMENT_COST + wire.len(), 0, 0));
+        let mut body = Body::new_in(&json, None, &budget).unwrap();
+        body.push(&wire).unwrap();
+        assert!(body.finish().is_err());
+        assert_eq!(budget.used.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn raw_reallocation_charges_the_old_buffer_before_growing() {
+        let budget = Arc::new(Budget::new(1, 11, 0, 0));
+        let raw = request("fs_write", "application/octet-stream");
+        let mut body = Body::new_in(&raw, None, &budget).unwrap();
+        body.push(b"1234").unwrap();
+        assert!(body.push(b"5").is_err());
+        assert_eq!(body.raw.capacity(), 4);
+        drop(body);
+        assert_eq!(budget.used.lock().unwrap().requests, 0);
+    }
+
+    #[test]
+    fn concurrent_admissions_grant_one_remaining_general_slot() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let budget = Arc::new(Budget::new(2, 24, 1, 8));
+        let start = Barrier::new(2);
+        let hold = Barrier::new(2);
+        let granted = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    let admitted = budget.admit(Some(16), false);
+                    granted.fetch_add(usize::from(admitted.is_ok()), Ordering::Relaxed);
+                    hold.wait();
+                    drop(admitted);
+                });
+            }
+        });
+        assert_eq!(granted.into_inner(), 1);
+        assert!(budget.admit(Some(16), false).is_ok());
     }
 
     #[test]
@@ -367,7 +664,8 @@ mod tests {
             body.push(part).unwrap();
         }
         body.push(br#""}"#).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&body.finish().unwrap()).unwrap();
+        let (bytes, _receipt) = body.finish().unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["text"].as_str().unwrap().len(), escaped.len() / 6);
         let mut raw = Body::new(
             &request("recording_save_checkpoints", "application/octet-stream"),

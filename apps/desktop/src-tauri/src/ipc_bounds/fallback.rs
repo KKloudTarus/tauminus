@@ -16,13 +16,13 @@ use tauri::http::{HeaderMap, Request, Uri};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::webview::InvokeRequest;
 use tauri::{AppHandle, Manager as _, Url, Webview, Wry};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{oneshot, watch};
 
 use super::ingress::Body;
 
 const FRAME: usize = 24 * 1024;
 const META: usize = 48 * 1024;
-static WAKE: Mutex<Option<mpsc::Sender<Url>>> = Mutex::new(None);
+static WAKE: Mutex<Option<watch::Sender<Option<Url>>>> = Mutex::new(None);
 
 pub(crate) fn configure(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     wry::protocol_body::set_reader(super::read_body, wake);
@@ -34,24 +34,32 @@ fn wake(label: &str, uri: &Uri) {
         && let Ok(url) = Url::parse(&uri.to_string())
         && let Some(sender) = WAKE.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
     {
-        let _ = sender.try_send(url);
+        sender.send_replace(Some(url));
     }
 }
 
 pub(crate) fn attach(app: &AppHandle<Wry>) {
-    let (sender, mut receiver) = mpsc::channel(1);
+    let (sender, ordinary) = watch::channel(None);
+    let checkpoints = sender.subscribe();
     *WAKE.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Some(source) = receiver.recv().await {
-            if let Some(view) = app.get_webview("main")
-                && view.url().is_ok_and(|loaded| loaded == source)
-                && app_origin(&source, &app)
-            {
-                receive(&view, source).await;
+    // Each lane has one receiver. A control wake can be served between two
+    // checkpoint frames; callbacks within each lane retain dispatch order.
+    for (checkpoint, mut receiver) in [(false, ordinary), (true, checkpoints)] {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while receiver.changed().await.is_ok() {
+                let Some(source) = receiver.borrow_and_update().clone() else {
+                    continue;
+                };
+                if let Some(view) = app.get_webview("main")
+                    && view.url().is_ok_and(|loaded| loaded == source)
+                    && app_origin(&source, &app)
+                {
+                    receive(&view, source, checkpoint).await;
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 fn app_origin(url: &Url, app: &AppHandle<Wry>) -> bool {
@@ -85,9 +93,10 @@ async fn pull(
     permit: &str,
     offset: i64,
     limit: usize,
+    checkpoint: bool,
 ) -> Option<String> {
     let script = format!(
-        "(()=>{{const s=window.__TAUMINUS_PULL__?.({ticket},{offset},{permit});return typeof s==='string'&&s.length<={limit}?s:null}})()"
+        "(()=>{{const s=window.__TAUMINUS_PULL__?.({ticket},{offset},{permit},{checkpoint});return typeof s==='string'&&s.length<={limit}?s:null}})()"
     );
     let (done, wait) = oneshot::channel();
     let done = Mutex::new(Some(done));
@@ -137,8 +146,8 @@ fn reply(view: &Webview<Wry>, source: &Url, epoch: &str, id: CallbackFn, respons
     ));
 }
 
-async fn receive(view: &Webview<Wry>, source: Url) {
-    let Some(head) = pull(view, "null", "null", 0, META).await else {
+async fn receive(view: &Webview<Wry>, source: Url, checkpoint: bool) {
+    let Some(head) = pull(view, "null", "null", 0, META, checkpoint).await else {
         return;
     };
     let Ok((descriptor, proof)) = serde_json::from_str::<(String, String)>(&head) else {
@@ -158,7 +167,8 @@ async fn receive(view: &Webview<Wry>, source: Url) {
     let Ok(meta) = serde_json::from_str::<Meta>(&descriptor) else {
         return;
     };
-    if meta.ticket.is_empty()
+    if (meta.cmd == "recording_save_checkpoints") != checkpoint
+        || meta.ticket.is_empty()
         || meta.ticket.len() > 128
         || !meta.ticket.bytes().all(|b| b == b'-' || b.is_ascii_digit())
     {
@@ -182,17 +192,21 @@ async fn receive(view: &Webview<Wry>, source: Url) {
         serde_json::Value::String(STANDARD.encode(proof.finalize().into_bytes())).to_string();
     let error = CallbackFn(meta.error);
     let result = request(view, meta, &ticket, &permit, source.clone()).await;
-    if pull(view, &ticket, &permit, -1, 128).await.as_deref() != Some(serial.as_str())
+    if pull(view, &ticket, &permit, -1, 128, checkpoint)
+        .await
+        .as_deref()
+        != Some(serial.as_str())
         || !view.url().is_ok_and(|loaded| loaded == source)
     {
         return;
     }
     match result {
-        Ok(request) => {
+        Ok((request, receipt)) => {
             let epoch = epoch.to_owned();
             view.clone().on_message(
                 request,
                 Box::new(move |view, _, response, callback, error| {
+                    let _receipt = receipt;
                     let id = if matches!(response, InvokeResponse::Err(_)) {
                         error
                     } else {
@@ -220,7 +234,7 @@ async fn request(
     ticket: &str,
     permit: &str,
     source: Url,
-) -> Result<InvokeRequest, ()> {
+) -> Result<(InvokeRequest, Option<super::ingress::Receipt>), ()> {
     if meta.cmd.len() > 256
         || !meta
             .cmd
@@ -246,6 +260,7 @@ async fn request(
             permit,
             i64::try_from(body.len).map_err(|_| ())?,
             FRAME / 3 * 4,
+            meta.cmd == "recording_save_checkpoints",
         )
         .await
         .ok_or(())?;
@@ -255,7 +270,7 @@ async fn request(
         }
         body.push(&bytes).map_err(|_| ())?;
     }
-    let bytes = body.finish().map_err(|_| ())?;
+    let (bytes, receipt) = body.finish().map_err(|_| ())?;
     if !view.url().is_ok_and(|loaded| loaded == source) {
         return Err(());
     }
@@ -266,13 +281,16 @@ async fn request(
         Some("application/octet-stream") => InvokeBody::Raw(bytes),
         _ => return Err(()),
     };
-    Ok(InvokeRequest {
-        cmd: meta.cmd,
-        callback: CallbackFn(meta.callback),
-        error: CallbackFn(meta.error),
-        body: payload,
-        headers,
-        invoke_key: view.app_handle().invoke_key().to_owned(),
-        url: source,
-    })
+    Ok((
+        InvokeRequest {
+            cmd: meta.cmd,
+            callback: CallbackFn(meta.callback),
+            error: CallbackFn(meta.error),
+            body: payload,
+            headers,
+            invoke_key: view.app_handle().invoke_key().to_owned(),
+            url: source,
+        },
+        receipt,
+    ))
 }

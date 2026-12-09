@@ -9,8 +9,11 @@ use std::{
   sync::OnceLock,
 };
 
+/// Host-owned accounting held through the custom-protocol response handoff.
+pub type Receipt = Box<dyn std::any::Any + Send + Sync>;
+pub type ReadBody = (Vec<u8>, Option<Receipt>);
 pub type BodyReader =
-  fn(&http::request::Builder, &mut dyn Read, Option<usize>) -> io::Result<Vec<u8>>;
+  fn(&http::request::Builder, &mut dyn Read, Option<usize>) -> io::Result<ReadBody>;
 pub type Wake = fn(&str, &http::Uri);
 static POLICY: OnceLock<(BodyReader, Wake)> = OnceLock::new();
 
@@ -191,7 +194,7 @@ pub(crate) fn read(
   request: &http::request::Builder,
   known_size: Option<usize>,
   next: impl FnMut(&mut [u8]) -> io::Result<usize>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<ReadBody> {
   struct Stream<F>(F);
   impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Stream<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -205,12 +208,52 @@ pub(crate) fn read(
   }
   let mut body = Vec::new();
   stream.read_to_end(&mut body)?;
-  Ok(body)
+  Ok((body, None))
+}
+
+pub(crate) fn empty(request: &http::request::Builder) -> io::Result<ReadBody> {
+  match POLICY.get() {
+    Some((reader, _)) => reader(request, &mut io::empty(), Some(0)),
+    None => Ok((Vec::new(), None)),
+  }
+}
+
+// The host can dispatch an asynchronous command or drop the response consumer.
+// The platform response callback owns the receipt in both cases.
+pub(crate) fn retain_until_response<T: 'static>(
+  respond: Box<dyn FnOnce(T)>,
+  receipt: Option<Receipt>,
+) -> Box<dyn FnOnce(T)> {
+  match receipt {
+    Some(receipt) => Box::new(move |response| {
+      let _receipt = receipt;
+      respond(response);
+    }),
+    None => respond,
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn response_owns_receipt_through_completion_or_consumer_drop() {
+    use std::sync::Arc;
+    let retained = Arc::new(());
+    for complete in [true, false] {
+      let observer = Arc::downgrade(&retained);
+      let callback = Box::new(move |()| assert_eq!(observer.strong_count(), 2));
+      let respond = retain_until_response(callback, Some(Box::new(retained.clone())));
+      assert_eq!(Arc::strong_count(&retained), 2);
+      if complete {
+        respond(());
+      } else {
+        drop(respond);
+      }
+      assert_eq!(Arc::strong_count(&retained), 1);
+    }
+  }
 
   #[cfg(any(gtk, target_vendor = "apple", target_os = "windows"))]
   #[test]

@@ -218,6 +218,10 @@ impl WebContextExt for super::WebContext {
           }
         }
 
+        if invalid_metadata {
+          responder(crate::protocol_body::refused());
+          return;
+        }
         let body;
         #[cfg(feature = "linux-body")]
         {
@@ -225,16 +229,16 @@ impl WebContextExt for super::WebContext {
 
           // Set request http body
           let cancellable: Option<&Cancellable> = None;
-          body = if invalid_metadata { Err(std::io::Error::other("Request metadata refused")) } else { match request.http_body() {
+          body = match request.http_body() {
             Some(stream) => crate::protocol_body::read(&http_request, None, |buf| {
               stream.read(buf, cancellable).map_err(std::io::Error::other)
             }),
-            None => Ok(Vec::new()),
-          }};
+            None => crate::protocol_body::empty(&http_request),
+          };
         }
         #[cfg(not(feature = "linux-body"))]
         {
-          body = Ok::<_, std::io::Error>(Vec::new());
+          body = crate::protocol_body::empty(&http_request);
         }
 
         #[cfg(feature = "tracing")]
@@ -246,10 +250,15 @@ impl WebContextExt for super::WebContext {
           .map(|id| unsafe { id.as_ref().clone() })
           .unwrap_or_default();
 
-        let Ok(http_request) = body.and_then(|bytes| http_request.body(bytes).map_err(std::io::Error::other)) else {
+        let Ok((bytes, receipt)) = body else {
           responder(crate::protocol_body::refused());
           return;
         };
+        let Ok(http_request) = http_request.body(bytes) else {
+          responder(crate::protocol_body::refused());
+          return;
+        };
+        let responder = crate::protocol_body::retain_until_response(responder, receipt);
         handler(&webview_id, http_request, RequestAsyncResponder { responder });
       } else {
         request.finish_error(&mut glib::Error::new(

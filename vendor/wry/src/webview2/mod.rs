@@ -1121,7 +1121,7 @@ impl InnerWebView {
           .iter()
           .find(|(protocol, _)| custom_protocol_workaround::is_work_around_uri(&uri, http_or_https, protocol))
         {
-          let request = match Self::prepare_request(http_or_https, custom_protocol, &webview_request, &uri)
+          let (request, receipt) = match Self::prepare_request(http_or_https, custom_protocol, &webview_request, &uri)
           {
             Ok(req) => req,
             Err(e) => {
@@ -1168,7 +1168,7 @@ impl InnerWebView {
             &webview_id,
             request,
             RequestAsyncResponder {
-              responder: async_responder,
+              responder: crate::protocol_body::retain_until_response(async_responder, receipt),
             },
           );
         }
@@ -1190,7 +1190,10 @@ impl InnerWebView {
     custom_protocol: &str,
     webview_request: &ICoreWebView2WebResourceRequest,
     webview_request_uri: &str,
-  ) -> Result<http::Request<Vec<u8>>> {
+  ) -> Result<(
+    http::Request<Vec<u8>>,
+    Option<crate::protocol_body::Receipt>,
+  )> {
     unsafe {
       let path = custom_protocol_workaround::revert_uri_work_around(
         webview_request_uri,
@@ -1239,7 +1242,7 @@ impl InnerWebView {
         headers.MoveNext(&mut has_current)?;
       }
 
-      let body = if let Ok(content) = webview_request.Content() {
+      let (body, receipt) = if let Ok(content) = webview_request.Content() {
         let stream: IStream = content.cast()?;
         crate::protocol_body::read(&request, None, |buf| {
           let mut count = 0;
@@ -1250,10 +1253,10 @@ impl InnerWebView {
           Ok(count as usize)
         })?
       } else {
-        Vec::new()
+        crate::protocol_body::empty(&request)?
       };
       let request = request.body(body)?;
-      Ok(request)
+      Ok((request, receipt))
     }
   }
 

@@ -10,6 +10,10 @@ Wry takes ownership of the bytes. The hook serves GTK's GInputStream,
 WebView2's IStream, and WKWebView's NSData and NSInputStream. An exhausted
 budget returns a Tauri error response before command dispatch.
 
+The host may return an opaque receipt with each body, including empty IPC
+requests. The backend holds it through the asynchronous response handoff.
+Completing the response or dropping the responder releases the receipt.
+
 With a policy installed, native script messages only wake the host with the
 source URI and trusted webview ID. The host pulls bounded frames. Without a
 policy, Wry retains its normal message API. The shipped Tauminus targets are

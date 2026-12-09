@@ -59,7 +59,6 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 }
 
 const decoder = new TextDecoder();
-let pendingCheckpointSave = Promise.resolve();
 
 export const tauriRecordings: RecordingsClient = {
   start: (session, size, title, host, initial, project, sessionKey) =>
@@ -92,19 +91,14 @@ export const tauriRecordings: RecordingsClient = {
     const sent = await unwrap(commands.recordingCheckpoints(id, channel));
     return sent ? text : null;
   },
-  saveCheckpoints: (id, checkpoints) => {
-    const write = pendingCheckpointSave.then(async () => {
-      try {
-        await invoke<void>("recording_save_checkpoints", new TextEncoder().encode(checkpoints), {
-          headers: { "x-tauminus-recording-id": id },
-        });
-      } catch (error) {
-        if (isCommandError(error)) throw new SessionCommandError(error);
-        throw error;
-      }
-    });
-    pendingCheckpointSave = write.catch(() => {});
-    return write;
+  saveCheckpoints: async (id, checkpoints) => {
+    try {
+      // The transport reserves capacity before encoding and preserves save order.
+      await invoke<void>("recording_save_checkpoints", { id, checkpoints });
+    } catch (error) {
+      if (isCommandError(error)) throw new SessionCommandError(error);
+      throw error;
+    }
   },
   bookmarks: (id) => unwrap(commands.recordingBookmarks(id)),
   saveBookmarks: async (id, bookmarks) => {

@@ -209,10 +209,10 @@ extern "C" fn start_task(
       stream.close();
       result
     } else {
-      Ok(Vec::new())
+      crate::protocol_body::empty(&http_request)
     };
     let refused = body.is_err();
-    let sent_form_body = body.unwrap_or_default();
+    let (sent_form_body, receipt) = body.unwrap_or_default();
 
     // send response
     match http_request.body(sent_form_body) {
@@ -354,7 +354,9 @@ extern "C" fn start_task(
         function(
           &webview_id,
           final_request,
-          RequestAsyncResponder { responder },
+          RequestAsyncResponder {
+            responder: crate::protocol_body::retain_until_response(responder, receipt),
+          },
         );
       }
       Err(_) => respond_with_404(),
