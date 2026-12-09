@@ -190,6 +190,7 @@ const COMMANDS: &[&str] = &[
     "sftp_change",
     "local_change",
     "transfer_pick",
+    "transfer_authorize",
     "transfer_local",
     "local_list",
     "transfer_existing_entries",

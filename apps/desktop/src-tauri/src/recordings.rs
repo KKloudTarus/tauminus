@@ -11,7 +11,7 @@ use specta::Type;
 use tauminus_app::recording::{RecordingError, RecordingScope, Recordings};
 use tauminus_domain::{Bookmark, MAX_BOOKMARK_TEXT, RecordingMeta};
 use tauri::State;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeBody, Request};
 
 use crate::ipc::{CommandError, ErrorCode, GridSize, OutputChunk, SessionHandle};
 
@@ -262,14 +262,43 @@ pub(crate) async fn recording_checkpoints(
 #[specta::specta]
 pub(crate) async fn recording_save_checkpoints(
     recordings: State<'_, Arc<Recordings>>,
-    id: String,
-    checkpoints: String,
+    request: Request<'_>,
 ) -> Result<(), CommandError> {
-    if checkpoints.len() > MAX_CHECKPOINTS {
-        return Err(invalid("the checkpoints are too large"));
+    let (id, bytes) = match request.body() {
+        InvokeBody::Raw(bytes) => {
+            let id = request
+                .headers()
+                .get("x-tauminus-recording-id")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| invalid("missing recording ID"))?;
+            (id, bytes.as_slice())
+        }
+        InvokeBody::Json(value) => {
+            let id = value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("missing recording ID"))?;
+            let text = value
+                .get("checkpoints")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("missing checkpoints"))?;
+            (id, text.as_bytes())
+        }
+    };
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid recording ID"));
     }
+    if bytes.len() > MAX_CHECKPOINTS || std::str::from_utf8(bytes).is_err() {
+        return Err(invalid("invalid checkpoint size or encoding"));
+    }
+    // Tauri lends the body. Keep at most one additional checkpoint buffer
+    // alive through the blocking store write; control calls use no permit.
+    static SAVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = SAVE
+        .try_acquire()
+        .map_err(|_| CommandError::new(ErrorCode::Busy, "another checkpoint save is running"))?;
     Ok(recordings
-        .save_checkpoints(id, checkpoints.into_bytes())
+        .save_checkpoints(id.to_owned(), bytes.to_vec())
         .await?)
 }
 

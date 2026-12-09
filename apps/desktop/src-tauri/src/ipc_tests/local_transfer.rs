@@ -23,11 +23,11 @@ const BODY_ONLY: &str = "fixture-228-transfer-body-only";
 const NOTE: &str = "notes.txt";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn queue_note(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
+fn queue_note(app: &App<MockRuntime>, plan: u32, source: &Path, into: &Path) -> u64 {
     call(
         app,
         "transfer_sftp_file",
-        json!({"spec": {"from": null, "path": source, "to": null, "into": into,
+        json!({"plan": plan, "spec": {"from": null, "path": source, "to": null, "into": into,
             "name": NOTE, "replace": null}}),
     )
     .unwrap()
@@ -57,6 +57,7 @@ fn expect_completion(events: &mut broadcast::Receiver<(Option<HostId>, TransferS
 
 fn copy_folder(
     app: &App<MockRuntime>,
+    plan: u32,
     source: &Path,
     into: &Path,
     events: &mut broadcast::Receiver<(Option<HostId>, TransferStatus)>,
@@ -64,7 +65,7 @@ fn copy_folder(
     let staged = call(
         app,
         "local_change",
-        json!({"change": {"kind": "transferMkdir", "parent": into, "name": "release",
+        json!({"plan": plan, "change": {"kind": "transferMkdir", "parent": into, "name": "release",
             "local_source": true, "mode": null, "modified": null}}),
     )
     .unwrap();
@@ -72,7 +73,12 @@ fn copy_folder(
     call(app, "transfer_pause", json!({"id": folder})).unwrap();
     assert_eq!(transfer_row(app, folder)["status"]["kind"], "paused");
 
-    let child = queue_note(app, source, Path::new(staged["workPath"].as_str().unwrap()));
+    let child = queue_note(
+        app,
+        plan,
+        source,
+        Path::new(staged["workPath"].as_str().unwrap()),
+    );
     expect_completion(events);
     let file = transfer_row(app, child);
     assert_eq!(file["status"]["kind"], "completed");
@@ -97,7 +103,7 @@ fn copy_folder(
     call(
         app,
         "local_change",
-        json!({"change": {"kind": "sealDirectory", "id": folder, "children": [child]}}),
+        json!({"plan": plan, "change": {"kind": "sealDirectory", "id": folder, "children": [child]}}),
     )
     .unwrap();
     expect_completion(events);
@@ -107,11 +113,11 @@ fn copy_folder(
     assert_eq!(transfer_row(app, child)["publicationPending"], false);
 }
 
-fn copy_again(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
+fn copy_again(app: &App<MockRuntime>, plan: u32, source: &Path, into: &Path) -> u64 {
     let existing = call(
         app,
         "transfer_existing_entries",
-        json!({"id": null, "folder": into, "names": [NOTE], "fingerprint": true}),
+        json!({"plan": plan, "id": null, "folder": into, "names": [NOTE], "fingerprint": true}),
     )
     .unwrap();
     assert_eq!(existing.as_array().unwrap().len(), 1);
@@ -122,7 +128,7 @@ fn copy_again(app: &App<MockRuntime>, source: &Path, into: &Path) -> u64 {
         existing[0]["digest"].as_str().map(str::len),
         replaceable.then_some(64)
     );
-    let id = queue_note(app, source, into);
+    let id = queue_note(app, plan, source, into);
     let deadline = Instant::now() + WAIT;
     let revision = loop {
         let row = transfer_row(app, id);
@@ -210,14 +216,17 @@ fn local_project_transfer_reports_progress_and_preserves_both_copies() {
     assert_eq!(note["name"], NOTE);
     assert_eq!(note["kind"], "file");
     let source = source.join(note["rawName"].as_str().unwrap());
+    // The native user selection precedes enqueue, as it does in the SFTP pane.
+    let grants = app.state::<crate::files::grants::TransferGrants>();
+    let plan = grants.selected_plan(&source, &into);
     let mut events = app.state::<Arc<Files>>().notice_events();
-    copy_folder(&app, &source, &into, &mut events);
+    copy_folder(&app, plan, &source, &into, &mut events);
 
     let folder = into.join("release");
     let original = folder.join(NOTE);
     assert_eq!(fs::read(&original).unwrap(), body.as_bytes());
     fs::write(&original, b"locally edited notes\n").unwrap();
-    let duplicate = copy_again(&app, &source, &folder);
+    let duplicate = copy_again(&app, plan, &source, &folder);
     expect_completion(&mut events);
     let copy = folder.join("notes (1).txt");
     let row = transfer_row(&app, duplicate);

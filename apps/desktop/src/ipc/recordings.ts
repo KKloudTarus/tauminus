@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { Channel } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
   type ActiveRecording,
@@ -12,6 +12,7 @@ import {
   type RecordingView,
   commands,
 } from "./bindings.ts";
+import { isCommandError } from "./command-error.ts";
 import { SessionCommandError } from "./sessions.ts";
 
 export type { BookmarkSpec, RecordingView };
@@ -58,6 +59,7 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 }
 
 const decoder = new TextDecoder();
+let pendingCheckpointSave = Promise.resolve();
 
 export const tauriRecordings: RecordingsClient = {
   start: (session, size, title, host, initial, project, sessionKey) =>
@@ -90,8 +92,19 @@ export const tauriRecordings: RecordingsClient = {
     const sent = await unwrap(commands.recordingCheckpoints(id, channel));
     return sent ? text : null;
   },
-  saveCheckpoints: async (id, checkpoints) => {
-    await unwrap(commands.recordingSaveCheckpoints(id, checkpoints));
+  saveCheckpoints: (id, checkpoints) => {
+    const write = pendingCheckpointSave.then(async () => {
+      try {
+        await invoke<void>("recording_save_checkpoints", new TextEncoder().encode(checkpoints), {
+          headers: { "x-tauminus-recording-id": id },
+        });
+      } catch (error) {
+        if (isCommandError(error)) throw new SessionCommandError(error);
+        throw error;
+      }
+    });
+    pendingCheckpointSave = write.catch(() => {});
+    return write;
   },
   bookmarks: (id) => unwrap(commands.recordingBookmarks(id)),
   saveBookmarks: async (id, bookmarks) => {

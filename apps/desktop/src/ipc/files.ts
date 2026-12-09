@@ -27,6 +27,14 @@ export interface TransferAck {
 
 /** Files on saved hosts and on this machine, and the transfers between them. */
 export interface FilesClient {
+  /** Returns the command client for one approved transfer group. */
+  forPlan?(id: number): FilesClient;
+  authorize?(
+    session: number | null,
+    paths: string[],
+    access: "read" | "write",
+    plan: number | null,
+  ): Promise<number>;
   uploadForAgent?(project: string, host: string | null): Promise<[number, string] | null>;
   open(host: string, onPrompt: PromptHandler, onClosed?: () => void): Promise<SftpHandle>;
   close(id: number): Promise<void>;
@@ -97,47 +105,152 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
   return outcome.data;
 }
 
-export const tauriFiles: FilesClient = {
-  uploadForAgent: (project, host) => unwrap(commands.agentUploadFile(project, host)),
-  open: (host, onPrompt, onClosed) => {
-    const prompts = promptChannel(onPrompt);
-    const closed = new Channel<null>(() => onClosed?.());
-    return unwrap(commands.sftpOpen(host, prompts, closed));
-  },
-  close: (id) => commands.sftpClose(id).then(() => {}),
-  list: (id, path) => unwrap(commands.sftpList(id, path)),
-  change: (id, change) => unwrap(commands.sftpChange(id, change)).then((row) => row ?? undefined),
-  localList: (path) => unwrap(commands.localList(path)),
-  localEntry: (path) => unwrap(commands.localEntry(path)),
-  existingEntries: (session, folder, names, fingerprint = false) =>
-    unwrap(commands.transferExistingEntries(session, folder, names, fingerprint)),
-  localHome: () => unwrap(commands.localHome()),
-  localChange: (change) => unwrap(commands.localChange(change)).then((row) => row ?? undefined),
-  pick: (folder) => unwrap(commands.transferPick(folder)),
-  localCopy: (path, into) => unwrap(commands.transferLocal(path, into)),
-  download: (id, remote, into, overwrite) =>
-    unwrap(commands.transferDownload(id, remote, into, overwrite)),
-  upload: (id, local, into, overwrite) =>
-    unwrap(commands.transferUpload(id, local, into, overwrite)),
-  copy: (from, path, to, into, overwrite) =>
-    unwrap(commands.transferCopy(from, path, to, into, overwrite)),
-  copyFile: (spec) => unwrap(commands.transferSftpFile(spec)),
-  resolve: (id, revision, choice, onPrompt) =>
-    unwrap(commands.transferResolve(id, revision, choice, promptChannel(onPrompt))).then(() => {}),
-  transferRecovery: () => unwrap(commands.transferRecovery()),
-  transfers: () => commands.transfersStatus(),
-  cancel: (transfer) => commands.transferCancel(transfer),
-  cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),
-  pause: (transfer) => unwrap(commands.transferPause(transfer)).then(() => {}),
-  resume: (transfer, onPrompt) =>
-    unwrap(commands.transferResume(transfer, promptChannel(onPrompt))).then(() => {}),
-  retry: (transfer, onPrompt) =>
-    unwrap(commands.transferRetry(transfer, promptChannel(onPrompt))).then(() => {}),
-  clearHistory: () => commands.transfersClearHistory(),
-  ackTransfers: (acks) => commands.transfersAck(acks.map((a) => ({ ...a }))),
-  onDrop: (onDrop) => {
-    const drops = new Channel<DroppedFiles>();
-    drops.onmessage = onDrop;
-    return commands.fileDrops(drops).then(() => {});
-  },
-};
+export interface TransferLocationRequest {
+  session: number | null;
+  paths: string[];
+  access: "read" | "write";
+}
+
+async function withPlan<T>(
+  authorize: NonNullable<FilesClient["authorize"]>,
+  requests: TransferLocationRequest[],
+  action: (plan: number) => Promise<T>,
+): Promise<T> {
+  let plan: number | null = null;
+  try {
+    for (const { session, paths, access } of requests) {
+      // oxlint-disable-next-line no-await-in-loop -- each approval extends the same native plan.
+      plan = await authorize(session, paths, access, plan);
+    }
+    if (plan === null) throw new Error("Choose a transfer location first.");
+    return await action(plan);
+  } finally {
+    if (plan !== null) await authorize(null, [], "read", plan);
+  }
+}
+
+/** The scoped client carries this plan through each probe, enqueue and stage. */
+export async function withFileAccess<T>(
+  client: FilesClient,
+  requests: TransferLocationRequest[],
+  action: (selected: FilesClient) => Promise<T>,
+): Promise<T> {
+  if (!client.authorize || !requests.length) return action(client);
+  return withPlan(client.authorize.bind(client), requests, (plan) =>
+    action(client.forPlan?.(plan) ?? client),
+  );
+}
+
+function parentOf(path: string, local: boolean) {
+  const windows = local && /^(?:[a-z]:[\\/]|\\\\)/iu.test(path);
+  const index = Math.max(path.lastIndexOf("/"), windows ? path.lastIndexOf("\\") : -1);
+  const parent = path.slice(0, index);
+  return index === 0 || (windows && /(?:^|\\)[a-z]:$/iu.test(parent))
+    ? path.slice(0, index + 1)
+    : parent;
+}
+
+function changeLocations(session: number | null, change: ChangeSpec): TransferLocationRequest[] {
+  if (change.kind === "sealDirectory" || change.kind === "transferMkdir") return [];
+  const paths = change.kind === "rename" ? [change.from, change.to] : [change.path];
+  return [
+    {
+      session,
+      paths: [...new Set(paths.map((path) => parentOf(path, session === null)))],
+      access: "write",
+    },
+  ];
+}
+
+const authorize: NonNullable<FilesClient["authorize"]> = (session, paths, access, plan) =>
+  unwrap(commands.transferAuthorize(session, paths, access, plan));
+
+function transferLocations(
+  from: number | null,
+  source: string,
+  to: number | null,
+  dest: string,
+): TransferLocationRequest[] {
+  return [
+    { session: from, paths: [source], access: "read" },
+    { session: to, paths: [dest], access: "write" },
+  ];
+}
+
+function filesClient(plan?: number): FilesClient {
+  function selected<T>(requests: TransferLocationRequest[], action: (id: number) => Promise<T>) {
+    return plan === undefined ? withPlan(authorize, requests, action) : action(plan);
+  }
+  return {
+    authorize,
+    forPlan: filesClient,
+    uploadForAgent: (project, host) => unwrap(commands.agentUploadFile(project, host)),
+    open: (host, onPrompt, onClosed) => {
+      const prompts = promptChannel(onPrompt);
+      const closed = new Channel<null>(() => onClosed?.());
+      return unwrap(commands.sftpOpen(host, prompts, closed));
+    },
+    close: (id) => commands.sftpClose(id).then(() => {}),
+    list: (id, path) => unwrap(commands.sftpList(id, path)),
+    change: (id, change) =>
+      selected(
+        changeLocations(id, change),
+        async (p) => (await unwrap(commands.sftpChange(id, change, p))) ?? undefined,
+      ),
+    localList: (path) => unwrap(commands.localList(path)),
+    localEntry: (path) => unwrap(commands.localEntry(path)),
+    existingEntries: (session, folder, names, fingerprint = false) =>
+      selected([{ session, paths: [folder], access: "write" }], (p) =>
+        unwrap(commands.transferExistingEntries(session, folder, names, fingerprint, p)),
+      ),
+    localHome: () => unwrap(commands.localHome()),
+    localChange: (change) =>
+      selected(
+        changeLocations(null, change),
+        async (p) => (await unwrap(commands.localChange(change, p))) ?? undefined,
+      ),
+    pick: (folder) => unwrap(commands.transferPick(folder)),
+    localCopy: (path, into) =>
+      selected(transferLocations(null, path, null, into), (p) =>
+        unwrap(commands.transferLocal(path, into, p)),
+      ),
+    download: (id, remote, into, overwrite) =>
+      selected(transferLocations(id, remote, null, into), (p) =>
+        unwrap(commands.transferDownload(id, remote, into, overwrite, p)),
+      ),
+    upload: (id, local, into, overwrite) =>
+      selected(transferLocations(null, local, id, into), (p) =>
+        unwrap(commands.transferUpload(id, local, into, overwrite, p)),
+      ),
+    copy: (from, path, to, into, overwrite) =>
+      selected(transferLocations(from, path, to, into), (p) =>
+        unwrap(commands.transferCopy(from, path, to, into, overwrite, p)),
+      ),
+    copyFile: (spec) =>
+      selected(transferLocations(spec.from, spec.path, spec.to, spec.into), (p) =>
+        unwrap(commands.transferSftpFile(spec, p)),
+      ),
+    resolve: (id, revision, choice, onPrompt) =>
+      unwrap(commands.transferResolve(id, revision, choice, promptChannel(onPrompt))).then(
+        () => {},
+      ),
+    transferRecovery: () => unwrap(commands.transferRecovery()),
+    transfers: () => commands.transfersStatus(),
+    cancel: (transfer) => commands.transferCancel(transfer),
+    cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),
+    pause: (transfer) => unwrap(commands.transferPause(transfer)).then(() => {}),
+    resume: (transfer, onPrompt) =>
+      unwrap(commands.transferResume(transfer, promptChannel(onPrompt))).then(() => {}),
+    retry: (transfer, onPrompt) =>
+      unwrap(commands.transferRetry(transfer, promptChannel(onPrompt))).then(() => {}),
+    clearHistory: () => commands.transfersClearHistory(),
+    ackTransfers: (acks) => commands.transfersAck(acks.map((a) => ({ ...a }))),
+    onDrop: (onDrop) => {
+      const drops = new Channel<DroppedFiles>();
+      drops.onmessage = onDrop;
+      return commands.fileDrops(drops).then(() => {});
+    },
+  };
+}
+
+export const tauriFiles = filesClient();

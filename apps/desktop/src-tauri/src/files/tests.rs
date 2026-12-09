@@ -109,11 +109,15 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
         let source = local_list(from.to_str().unwrap().into()).await.unwrap();
         let destination = local_list(into.to_str().unwrap().into()).await.unwrap();
         let path = Path::new(&source.path).join(&source.entries[0].name);
+        let grants = app.state::<TransferGrants>();
+        let plan = grants.selected_plan(&path, &into);
         let id = local::transfer_local(
+            app.state(),
             app.state(),
             app.state(),
             path.to_str().unwrap().into(),
             destination.path,
+            plan,
         )
         .unwrap();
         let files = app.state::<Arc<Files>>();
@@ -135,6 +139,8 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
         .unwrap();
     });
     assert_eq!(std::fs::read(into.join("notes.txt")).unwrap(), b"fixture");
+    app.state::<Arc<Files>>().clear_history();
+    drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -158,10 +164,13 @@ fn a_local_conflict_can_replace_or_keep_both_without_losing_the_original() {
     tauri::async_runtime::block_on(async {
         let files = app.state::<Arc<Files>>();
         let project = app.state::<Arc<ProjectFiles>>();
+        let grants = app.state::<TransferGrants>();
+        let plan = grants.selected_plan(&path, &destination);
         let queue = |approval| {
             local::transfer_local_file(
                 &files,
                 &project,
+                &grants.plan(plan).unwrap(),
                 path.to_str().unwrap(),
                 destination.to_str().unwrap(),
                 Some(("release.tar.gz", approval)),
@@ -196,6 +205,7 @@ fn a_local_conflict_can_replace_or_keep_both_without_losing_the_original() {
             local::transfer_local_file(
                 &files,
                 &project,
+                &grants.plan(plan).unwrap(),
                 path.to_str().unwrap(),
                 destination.to_str().unwrap(),
                 Some(("../out.tar.gz", None)),
@@ -549,7 +559,10 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
 
     tauri::async_runtime::block_on(async {
         let files = app.state::<Arc<Files>>();
+        let grants = app.state::<TransferGrants>();
+        let plan = grants.selected_plan(&source, &parent);
         let folder = local::local_change(
+            app.state(),
             app.state(),
             ChangeSpec::TransferMkdir {
                 parent: parent.to_str().unwrap().into(),
@@ -560,6 +573,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
                 mode: Some(mode(&source)),
                 modified: Some(1_600_000_000),
             },
+            plan,
         )
         .await
         .unwrap()
@@ -573,20 +587,25 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         let file = local::transfer_local(
             app.state(),
             app.state(),
+            app.state(),
             child.to_str().unwrap().into(),
             work.to_str().unwrap().into(),
+            plan,
         )
         .unwrap();
         files.pause(u64::from(folder)).unwrap();
         local::local_change(
             app.state(),
+            app.state(),
             ChangeSpec::SealDirectory {
                 id: folder,
                 children: vec![file],
             },
+            plan,
         )
         .await
         .unwrap();
+        grants.release_plan(Some(plan)).unwrap();
         wait_for_transfer_status(&files, file, TransferStatus::Failed).await;
         assert_eq!(mode(work), 0o700);
         std::fs::remove_file(work.join(r"work\notes")).unwrap();

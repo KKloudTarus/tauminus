@@ -1,0 +1,27 @@
+<!-- SPDX-FileCopyrightText: 2026 Tauminus contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Wry 0.58.2 custom protocols and IPC
+
+The workspace patches the already-transitive Wry 0.58.2 release from crates.io
+(Apache-2.0 OR MIT). Its public custom-protocol callback takes an owned
+`Request<Vec<u8>>`. The local hook passes the native stream to the host before
+Wry takes ownership of the bytes. The hook serves GTK's GInputStream,
+WebView2's IStream, and WKWebView's NSData and NSInputStream. An exhausted
+budget returns a Tauri error response before command dispatch.
+
+With a policy installed, native script messages only wake the host with the
+source URI and trusted webview ID. The host pulls bounded frames. Without a
+policy, Wry retains its normal message API. The shipped Tauminus targets are
+Linux, Windows and macOS. The mobile-width layout runs in the desktop webview.
+
+The same policy checks custom-protocol and wake URLs before copying native
+strings into Rust. The UTF-8 limit is 65,534 bytes, the maximum accepted by
+`http::Uri`. WebView2's HTTP(S) scheme workaround can lengthen a protocol URL
+before Wry restores it. Its intermediate representation has a separate native
+limit of three times the canonical URL limit. Windows checks COM-owned UTF-16
+buffers, macOS checks NSString lengths, and GTK borrows WebKit's C strings.
+
+The patch can be removed when both the custom protocol and script-message
+APIs expose a pre-allocation hook on all three desktop backends. Preserve the
+application's bounds and transport contract tests when updating Wry.

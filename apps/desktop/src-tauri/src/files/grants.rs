@@ -1,0 +1,998 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Only the native picker, OS file drop, or an explicit native approval adds
+//! a selection. Browsing a path and reading a journal confer no authority.
+use super::{checked, invalid, sftp_failed};
+use crate::ipc::{CommandError, ErrorCode};
+use serde::Deserialize;
+use specta::Type;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tauminus_app::Files;
+use tauminus_app::ports::{DirIdentity, EntryKind, ProjectFs, TransferLocalPath};
+use tauminus_pty::TransferDirectory;
+use tauri::{Manager, State};
+
+const MAX_SELECTIONS: usize = 1024;
+const MAX_PROMPT_PATHS: usize = 16;
+
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransferAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone)]
+enum Local {
+    Directory(TransferDirectory),
+    File {
+        parent: TransferDirectory,
+        handle: Arc<File>,
+        identity: DirIdentity,
+    },
+}
+
+#[derive(Clone)]
+enum Selection {
+    Local {
+        name: PathBuf,
+        access: TransferAccess,
+        selected: Local,
+    },
+    Remote {
+        session: u32,
+        name: String,
+        access: TransferAccess,
+        directory: bool,
+    },
+}
+
+impl Selection {
+    fn same_location(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Local {
+                    name: a, access: x, ..
+                },
+                Self::Local {
+                    name: b, access: y, ..
+                },
+            ) => a == b && x == y,
+            (
+                Self::Remote {
+                    session: a,
+                    name: x,
+                    access: p,
+                    ..
+                },
+                Self::Remote {
+                    session: b,
+                    name: y,
+                    access: q,
+                    ..
+                },
+            ) => a == b && x == y && p == q,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Plans {
+    generation: u64,
+    next: u32,
+    picked: Vec<Arc<Selection>>,
+    live: std::collections::HashMap<u32, Arc<TransferPlan>>,
+    held: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct TransferGrants {
+    plans: Mutex<Plans>,
+    // One native question at a time, including when multiple panes are planning.
+    prompt: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+pub(super) struct TransferPlan {
+    selections: Mutex<Vec<Arc<Selection>>>,
+    // A private directory belongs only to the plan that created its queue row.
+    stages: Mutex<std::collections::HashMap<u64, Option<std::sync::Weak<TransferDirectory>>>>,
+}
+
+fn unavailable() -> CommandError {
+    CommandError::new(
+        ErrorCode::InvalidArgument,
+        "Choose this transfer location in the native dialog",
+    )
+}
+
+fn local_path(path: &str) -> Result<PathBuf, CommandError> {
+    let path = Path::new(checked(path)?);
+    if !path.is_absolute() {
+        return Err(unavailable());
+    }
+    #[cfg(windows)]
+    {
+        let path = super::local::windows_transfer_root(path.to_str().ok_or_else(unavailable)?)?;
+        return Ok(PathBuf::from(path.as_str()));
+    }
+    #[cfg(not(windows))]
+    Ok(path.components().collect())
+}
+
+fn remote_path(path: &str) -> Result<&str, CommandError> {
+    let path = checked(path)?;
+    if !path.starts_with('/') || path.split('/').any(|part| part == ".") {
+        return Err(unavailable());
+    }
+    Ok(path)
+}
+
+fn under(path: &str, root: &str) -> bool {
+    path == root
+        || (root == "/" && path.starts_with('/'))
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn native_selection(path: &str, access: TransferAccess) -> Result<Selection, CommandError> {
+    let name = local_path(path)?;
+    let metadata = name.symlink_metadata().map_err(invalid)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(unavailable());
+        }
+    }
+    let selected = if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        Local::Directory(TransferDirectory::open(&name).map_err(invalid)?)
+    } else if metadata.is_file() && access == TransferAccess::Read {
+        let parent =
+            TransferDirectory::open(name.parent().ok_or_else(unavailable)?).map_err(invalid)?;
+        let pinned = parent
+            .io_path()
+            .map_err(invalid)?
+            .join(name.file_name().ok_or_else(unavailable)?);
+        let (file, identity) = tauminus_pty::open_pinned_file(&pinned).map_err(invalid)?;
+        Local::File {
+            parent,
+            handle: Arc::new(file),
+            identity,
+        }
+    } else {
+        return Err(unavailable());
+    };
+    Ok(Selection::Local {
+        name,
+        access,
+        selected,
+    })
+}
+
+impl TransferGrants {
+    fn generation(&self) -> u64 {
+        self.plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    pub(super) fn plan(&self, id: u32) -> Result<Arc<TransferPlan>, CommandError> {
+        self.plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| invalid("This transfer selection has ended"))
+    }
+
+    pub(crate) fn page_reloaded(&self) {
+        let mut plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plans.generation = plans.generation.wrapping_add(1);
+        plans.live.clear();
+        plans.picked.clear();
+        plans.held = 0;
+    }
+
+    fn retain_selection(
+        &self,
+        generation: u64,
+        plan: Option<u32>,
+        retained: Vec<Arc<Selection>>,
+        new: Vec<Selection>,
+    ) -> Result<u32, CommandError> {
+        let mut plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.generation != generation {
+            return Err(invalid("The transfer window changed"));
+        }
+        let (id, target) = if let Some(id) = plan {
+            (
+                id,
+                plans
+                    .live
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| invalid("This transfer selection has ended"))?,
+            )
+        } else {
+            if plans.live.len() >= 64 {
+                return Err(CommandError::new(
+                    ErrorCode::LimitReached,
+                    "Too many active transfer selections",
+                ));
+            }
+            (
+                plans
+                    .next
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Transfer selection IDs exhausted"))?,
+                Arc::new(TransferPlan::default()),
+            )
+        };
+
+        let mut held = target
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut additions = Vec::<Arc<Selection>>::new();
+        for selected in retained {
+            if !held
+                .iter()
+                .chain(&additions)
+                .any(|old| Arc::ptr_eq(old, &selected))
+            {
+                additions.push(selected);
+            }
+        }
+        for selected in new {
+            if held
+                .iter()
+                .chain(&additions)
+                .any(|old| old.same_location(&selected))
+            {
+                return Err(invalid(
+                    "The transfer selection contains a duplicate location",
+                ));
+            }
+            additions.push(Arc::new(selected));
+        }
+        if plans.held + additions.len() > MAX_SELECTIONS {
+            return Err(CommandError::new(
+                ErrorCode::LimitReached,
+                "Finish the active transfer selection or select a folder",
+            ));
+        }
+        // Validation is complete. Consume picker entries and install the entire batch together.
+        plans
+            .picked
+            .retain(|picked| !additions.iter().any(|entry| Arc::ptr_eq(entry, picked)));
+        plans.held += additions.len();
+        held.extend(additions);
+        drop(held);
+        if plan.is_none() {
+            plans.next = id;
+            plans.live.insert(id, target);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn release_plan(&self, plan: Option<u32>) -> Result<u32, CommandError> {
+        let id = plan.ok_or_else(|| invalid("Missing transfer selection"))?;
+        let mut plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let released = plans
+            .live
+            .remove(&id)
+            .ok_or_else(|| invalid("This transfer selection has ended"))?;
+        plans.held -= released
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        Ok(id)
+    }
+
+    pub(super) fn close(&self, session: u32) {
+        let mut plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0;
+        for plan in plans.live.values() {
+            let mut selections = plan
+                .selections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = selections.len();
+            selections.retain(|entry| !matches!(entry.as_ref(), Selection::Remote {session: id, ..} if *id == session));
+            removed += before - selections.len();
+        }
+        plans.held -= removed;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_plan(&self, source: &Path, into: &Path) -> u32 {
+        let source = source.to_str().unwrap();
+        self.picked(source).unwrap();
+        let selected = self.picked_source(&local_path(source).unwrap()).unwrap();
+        self.retain_selection(
+            self.generation(),
+            None,
+            vec![selected],
+            vec![native_selection(into.to_str().unwrap(), TransferAccess::Write).unwrap()],
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn picker_generation(&self) -> u64 {
+        self.generation()
+    }
+
+    pub(crate) fn picked_at(&self, path: &str, generation: u64) -> Result<(), CommandError> {
+        let selection = native_selection(path, TransferAccess::Read)?;
+        let mut plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.generation != generation {
+            return Err(invalid("The transfer window changed"));
+        }
+        plans
+            .picked
+            .retain(|entry| !entry.same_location(&selection));
+        if plans.picked.len() == MAX_SELECTIONS {
+            plans.picked.remove(0);
+        }
+        plans.picked.push(Arc::new(selection));
+        Ok(())
+    }
+
+    fn picked_source(&self, path: &Path) -> Option<Arc<Selection>> {
+        let selected = matching_local(
+            &self
+                .plans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .picked,
+            path,
+            TransferAccess::Read,
+        )?;
+        current_local(selected).ok()
+    }
+
+    pub(super) fn picked(&self, path: &str) -> Result<(), CommandError> {
+        self.picked_at(path, self.generation())
+    }
+
+    pub(crate) fn dropped(&self, path: &str) -> bool {
+        self.picked(path).is_ok()
+    }
+}
+
+fn matching_local(
+    known: &[Arc<Selection>],
+    path: &Path,
+    access: TransferAccess,
+) -> Option<Arc<Selection>> {
+    known
+        .iter()
+        .filter_map(|selection| {
+            let Selection::Local {
+                name,
+                access: granted,
+                selected,
+            } = selection.as_ref()
+            else {
+                return None;
+            };
+            (*granted == access
+                && (name == path
+                    || (matches!(selected, Local::Directory(_)) && path.starts_with(name))))
+            .then_some((name.components().count(), selection))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, selection)| Arc::clone(selection))
+}
+
+fn current_local(selected: Arc<Selection>) -> Result<Arc<Selection>, CommandError> {
+    let Selection::Local {
+        name,
+        selected: local,
+        ..
+    } = selected.as_ref()
+    else {
+        return Err(unavailable());
+    };
+    let current = match local {
+        Local::Directory(folder) => folder.still_named(name),
+        Local::File {
+            parent, identity, ..
+        } => {
+            name.parent().is_some_and(|path| parent.still_named(path))
+                && tauminus_pty::open_pinned_file(
+                    &parent
+                        .io_path()
+                        .map_err(invalid)?
+                        .join(name.file_name().ok_or_else(unavailable)?),
+                )
+                .is_ok_and(|(_, current)| current == *identity)
+        }
+    };
+    if !current {
+        return Err(unavailable());
+    }
+    Ok(selected)
+}
+
+impl TransferPlan {
+    fn local_grant(
+        &self,
+        path: &Path,
+        access: TransferAccess,
+    ) -> Result<Arc<Selection>, CommandError> {
+        let selection = matching_local(
+            &self
+                .selections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            path,
+            access,
+        )
+        .ok_or_else(unavailable)?;
+        current_local(selection)
+    }
+
+    fn find_local(
+        &self,
+        path: &Path,
+        access: TransferAccess,
+    ) -> Result<(PathBuf, Local), CommandError> {
+        match self.local_grant(path, access)?.as_ref() {
+            Selection::Local { name, selected, .. } => Ok((name.clone(), selected.clone())),
+            Selection::Remote { .. } => Err(unavailable()),
+        }
+    }
+
+    pub(super) fn stage(&self, files: &Files, row: u64, local: Option<&Arc<TransferDirectory>>) {
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stages.len() >= tauminus_app::MAX_QUEUED {
+            stages.retain(|&id, _| files.unsealed_directory(id));
+        }
+        stages.insert(row, local.map(Arc::downgrade));
+    }
+
+    pub(super) fn seal(
+        &self,
+        files: &Files,
+        row: u32,
+        children: Vec<u32>,
+    ) -> Result<(), CommandError> {
+        let row = u64::from(row);
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !stages.contains_key(&row) {
+            return Err(unavailable());
+        }
+        files.seal_directory(row, children.into_iter().map(u64::from).collect())?;
+        stages.remove(&row);
+        Ok(())
+    }
+
+    pub(super) fn folder(
+        &self,
+        files: &Files,
+        path: &str,
+    ) -> Result<(TransferLocalPath, TransferDirectory), CommandError> {
+        let name = local_path(path)?;
+        let directory = if let Some((row, work)) = files.transfer_stage(0, path) {
+            // Native work directories are available only while the queue owns the receipt.
+            let stage = local_path(&work)?;
+            let root = self
+                .stages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&row)
+                .and_then(Option::as_ref)
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(unavailable)?;
+            root.descend(name.strip_prefix(stage).map_err(invalid)?)
+                .map_err(invalid)?
+        } else {
+            let (root, Local::Directory(selected)) =
+                self.find_local(&name, TransferAccess::Write)?
+            else {
+                return Err(unavailable());
+            };
+            selected
+                .descend(name.strip_prefix(root).map_err(invalid)?)
+                .map_err(invalid)?
+        };
+        let io = directory.io_path().map_err(invalid)?;
+        Ok((
+            TransferLocalPath::held(name, io, Arc::new(directory.clone()), None),
+            directory,
+        ))
+    }
+
+    pub(super) fn source(
+        &self,
+        path: &str,
+    ) -> Result<(TransferLocalPath, Arc<dyn ProjectFs>), CommandError> {
+        let name = local_path(path)?;
+        let (root, selected) = self.find_local(&name, TransferAccess::Read)?;
+        let parent_path = name.parent().ok_or_else(unavailable)?;
+        let leaf = name.file_name().ok_or_else(unavailable)?;
+        let (parent, handle, identity) = match selected {
+            Local::Directory(directory) => {
+                let parent = directory
+                    .descend(parent_path.strip_prefix(root).map_err(invalid)?)
+                    .map_err(invalid)?;
+                let (file, id) =
+                    tauminus_pty::open_pinned_file(&parent.io_path().map_err(invalid)?.join(leaf))
+                        .map_err(invalid)?;
+                (parent, Arc::new(file), id)
+            }
+            Local::File {
+                parent,
+                handle,
+                identity,
+            } => (parent, handle, identity),
+        };
+        let io = parent.io_path().map_err(invalid)?.join(leaf);
+        let (opened, current) = tauminus_pty::open_pinned_file(&io).map_err(invalid)?;
+        if identity != current {
+            return Err(unavailable());
+        }
+        // The independently opened handle has its own cursor for concurrent local copies.
+        let reader = parent.project_file(name.clone(), opened);
+        let lease = Arc::new((parent, handle));
+        Ok((
+            TransferLocalPath::held(name, io, lease, Some(identity)),
+            reader,
+        ))
+    }
+
+    fn remote_grant(
+        &self,
+        session: u32,
+        path: &str,
+        access: TransferAccess,
+    ) -> Option<Arc<Selection>> {
+        let known = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.iter().find(|entry| matches!(entry.as_ref(), Selection::Remote { session: id, name, access: granted, directory }
+            if *id == session && *granted == access && (name == path || (*directory && under(path, name))))).cloned()
+    }
+
+    pub(super) async fn remote(
+        &self,
+        files: &Files,
+        session: u32,
+        path: &str,
+        access: TransferAccess,
+    ) -> Result<(), CommandError> {
+        let path = remote_path(path)?;
+        if let Some((row, _)) = files.transfer_stage(session.into(), path) {
+            if access != TransferAccess::Write
+                || !self
+                    .stages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&row)
+            {
+                return Err(unavailable());
+            }
+        } else if self.remote_grant(session, path, access).is_none() {
+            return Err(unavailable());
+        }
+        let sftp = files.sftp(session.into())?;
+        if sftp.canonicalize(path).await.map_err(sftp_failed)? != path {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    files: State<'_, Arc<Files>>,
+    id: Option<u32>,
+    paths: Vec<String>,
+    access: TransferAccess,
+    plan: Option<u32>,
+) -> Result<u32, CommandError> {
+    let grants = app.state::<TransferGrants>();
+    if paths.is_empty() {
+        if id.is_some() {
+            return Err(invalid("Release the transfer selection without a host"));
+        }
+        return grants.release_plan(plan);
+    }
+    if let Some(id) = id {
+        files.sftp(id.into())?;
+    }
+    if paths.len() > MAX_PROMPT_PATHS {
+        return Err(invalid("Select one to sixteen transfer locations"));
+    }
+    let generation = grants.generation();
+    let active = plan.map(|id| grants.plan(id)).transpose()?;
+    let _prompt = grants
+        .prompt
+        .try_lock()
+        .map_err(|_| invalid("Finish the open transfer approval first"))?;
+    let mut pending = Vec::new();
+    let mut retained = Vec::new();
+    for path in paths {
+        checked(&path)?;
+        if path.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+            return Err(invalid("The transfer location contains a control character"));
+        }
+        let known = match id {
+            Some(session) => {
+                let path = remote_path(&path)?;
+                active
+                    .as_ref()
+                    .and_then(|plan| plan.remote_grant(session, path, access))
+            }
+            None => {
+                let path = local_path(&path)?;
+                active
+                    .as_ref()
+                    .and_then(|plan| plan.local_grant(&path, access).ok())
+                    .or_else(|| {
+                        (access == TransferAccess::Read)
+                            .then(|| grants.picked_source(&path))
+                            .flatten()
+                    })
+            }
+        };
+        if let Some(known) = known {
+            retained.push(known);
+        } else {
+            pending.push(path);
+        }
+    }
+    if pending.is_empty() {
+        return grants.retain_selection(generation, plan, retained, Vec::new());
+    }
+    // Display inert text first. Opening an unapproved path could itself
+    // contact a network filesystem such as a Windows UNC share.
+    let names: Vec<_> = pending.iter().map(|path| format!("{path:?}")).collect();
+    let endpoint = match id {
+        Some(id) => files.transfer_endpoint(id.into())?,
+        None => "This computer".into(),
+    };
+    let action = match access {
+        TransferAccess::Read => "read the selected files and folder contents",
+        TransferAccess::Write => "write and manage files in the selected folders",
+    };
+    let message = format!(
+        "Allow Tauminus to {action} on {endpoint} for this transfer?\n\n{}",
+        names.join("\n")
+    );
+    let dialog = app.clone();
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        dialog
+            .dialog()
+            .message(message)
+            .title("Allow transfer access")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow".into(),
+                "Cancel".into(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .map_err(invalid)?;
+    if !approved {
+        return Err(CommandError::new(
+            ErrorCode::Cancelled,
+            "Transfer access cancelled",
+        ));
+    }
+    if let Some(id) = id {
+        files.sftp(id.into())?;
+    }
+    let mut selected_locations = Vec::new();
+    for path in pending {
+        let selected = if let Some(session) = id {
+            let sftp = files.sftp(session.into())?;
+            let canonical = sftp.canonicalize(&path).await.map_err(sftp_failed)?;
+            if canonical != path {
+                return Err(unavailable());
+            }
+            let kind = sftp
+                .snapshot_metadata(&path)
+                .await
+                .map_err(sftp_failed)?
+                .ok_or_else(unavailable)?
+                .kind;
+            let directory = kind == EntryKind::Dir;
+            if !directory && (kind != EntryKind::File || access == TransferAccess::Write) {
+                return Err(unavailable());
+            }
+            Selection::Remote {
+                session,
+                name: canonical,
+                access,
+                directory,
+            }
+        } else {
+            let selected = native_selection(&path, access)?;
+            let Selection::Local {
+                name,
+                selected: local,
+                ..
+            } = &selected
+            else {
+                return Err(unavailable());
+            };
+            let canonical = match local {
+                Local::Directory(dir) => dir.canonical().to_owned(),
+                Local::File { parent, .. } => parent
+                    .canonical()
+                    .join(name.file_name().ok_or_else(unavailable)?),
+            };
+            if local_path(canonical.to_str().ok_or_else(unavailable)?)? != *name {
+                return Err(invalid(
+                    "The selected path resolves to a different location. Choose its canonical path or use the native picker.",
+                ));
+            }
+            selected
+        };
+        selected_locations.push(selected);
+    }
+    grants.retain_selection(generation, plan, retained, selected_locations)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notes(name: &str, access: TransferAccess) -> Selection {
+        Selection::Remote {
+            session: 1,
+            name: name.into(),
+            access,
+            directory: true,
+        }
+    }
+
+    #[test]
+    fn simultaneous_plans_only_resolve_their_own_remote_locations_until_release() {
+        let grants = TransferGrants::default();
+        let add = |path, access| {
+            grants
+                .retain_selection(
+                    grants.generation(),
+                    None,
+                    Vec::new(),
+                    vec![notes(path, access)],
+                )
+                .unwrap()
+        };
+        let left = add("/notes", TransferAccess::Read);
+        let right = add("/delivery", TransferAccess::Write);
+        let resolve = |id, path, access| {
+            grants
+                .plan(id)
+                .ok()
+                .and_then(|plan| plan.remote_grant(1, path, access))
+        };
+        assert!(resolve(left, "/notes/file.txt", TransferAccess::Read).is_some());
+        assert!(resolve(left, "/delivery", TransferAccess::Write).is_none());
+        assert!(resolve(right, "/notes", TransferAccess::Read).is_none());
+        let another = add("/notes", TransferAccess::Read);
+        grants.release_plan(Some(left)).unwrap();
+        assert!(resolve(left, "/notes", TransferAccess::Read).is_none());
+        assert!(resolve(another, "/notes", TransferAccess::Read).is_some());
+        assert!(resolve(right, "/delivery", TransferAccess::Write).is_some());
+        grants.close(1);
+        assert!(resolve(another, "/notes", TransferAccess::Read).is_none());
+        assert!(resolve(right, "/delivery", TransferAccess::Write).is_none());
+    }
+
+    #[test]
+    fn failed_extension_preserves_the_plan_and_installs_no_selections() {
+        let grants = TransferGrants::default();
+        let generation = grants.generation();
+        let plan = grants
+            .retain_selection(
+                generation,
+                None,
+                Vec::new(),
+                vec![notes("/original", TransferAccess::Read)],
+            )
+            .unwrap();
+        let location = notes("/notes", TransferAccess::Write);
+        assert!(
+            grants
+                .retain_selection(
+                    generation,
+                    Some(plan),
+                    Vec::new(),
+                    vec![location.clone(), location.clone()]
+                )
+                .is_err()
+        );
+        let active = grants.plan(plan).unwrap();
+        assert!(
+            active
+                .remote_grant(1, "/notes", TransferAccess::Write)
+                .is_none()
+        );
+        let full = (0..MAX_SELECTIONS)
+            .map(|i| notes(&format!("/dir-{i}"), TransferAccess::Read))
+            .collect();
+        assert!(
+            grants
+                .retain_selection(generation, Some(plan), Vec::new(), full)
+                .is_err()
+        );
+        assert!(
+            active
+                .remote_grant(1, "/dir-0", TransferAccess::Read)
+                .is_none()
+        );
+        assert!(
+            active
+                .remote_grant(1, "/original", TransferAccess::Read)
+                .is_some()
+        );
+        grants
+            .retain_selection(generation, Some(plan), Vec::new(), vec![location])
+            .unwrap();
+        assert!(
+            active
+                .remote_grant(1, "/notes", TransferAccess::Write)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_reloaded_window_drops_plans_and_cannot_inherit_a_pending_approval() {
+        let grants = TransferGrants::default();
+        let generation = grants.generation();
+        let selection = notes("/notes", TransferAccess::Read);
+        let plan = grants
+            .retain_selection(generation, None, Vec::new(), vec![selection.clone()])
+            .unwrap();
+        grants.page_reloaded();
+        assert!(grants.release_plan(Some(plan)).is_err());
+        assert!(
+            grants
+                .retain_selection(generation, None, Vec::new(), vec![selection])
+                .is_err()
+        );
+        assert!(grants.plan(plan).is_err());
+    }
+
+    #[test]
+    fn native_selections_separate_source_destination_and_unselected_siblings() {
+        let (app, _scratch) = crate::ipc_tests::app("transfer-native-selection");
+        let files = app.state::<Arc<Files>>();
+        let grants = app.state::<TransferGrants>();
+        let work = app
+            .state::<super::super::Home>()
+            .0
+            .as_ref()
+            .unwrap()
+            .join("work");
+        let to = work.join("delivery");
+        let elsewhere = work.join("notes");
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let first = work.join("first.txt");
+        let second = work.join("second.txt");
+        std::fs::write(&first, "tea").unwrap();
+        std::fs::write(&second, "coffee").unwrap();
+        let text = |p: &Path| p.to_str().unwrap().to_owned();
+        grants.picked(&text(&first)).unwrap();
+        let picked = grants.picked_source(&first).unwrap();
+        let folder = native_selection(&text(&to), TransferAccess::Write).unwrap();
+        assert!(
+            grants
+                .retain_selection(
+                    grants.generation(),
+                    None,
+                    vec![picked],
+                    vec![folder.clone(), folder]
+                )
+                .is_err()
+        );
+        assert!(grants.picked_source(&first).is_some());
+        let unrelated = grants
+            .retain_selection(
+                grants.generation(),
+                None,
+                Vec::new(),
+                vec![notes("/remote", TransferAccess::Read)],
+            )
+            .unwrap();
+        let unrelated = grants.plan(unrelated).unwrap();
+        assert!(unrelated.folder(&files, &text(&to)).is_err());
+        assert!(unrelated.source(&text(&first)).is_err());
+        let picked = grants.picked_source(&first).unwrap();
+        let id = grants
+            .retain_selection(
+                grants.generation(),
+                None,
+                vec![picked],
+                vec![native_selection(&text(&to), TransferAccess::Write).unwrap()],
+            )
+            .unwrap();
+        let plan = grants.plan(id).unwrap();
+        assert!(grants.picked_source(&first).is_none());
+        let denied = crate::ipc_tests::call(
+            &app,
+            "transfer_local",
+            serde_json::json!({
+                "plan": id, "path": text(&second), "into": text(&to)
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(denied["code"], "invalid_argument");
+        let unauthorized = text(&elsewhere);
+        for (command, mut body) in [
+            (
+                "transfer_download",
+                serde_json::json!({"id": 1, "remote": "/meeting.txt", "into": unauthorized, "overwrite": false}),
+            ),
+            (
+                "transfer_upload",
+                serde_json::json!({"id": 1, "local": text(&second), "into": "/delivery", "overwrite": false}),
+            ),
+            (
+                "transfer_sftp_file",
+                serde_json::json!({"spec": {"from": null, "path": text(&first), "to": null, "into": unauthorized, "name": "copy.txt", "replace": null}}),
+            ),
+            (
+                "transfer_existing_entries",
+                serde_json::json!({"id": null, "folder": unauthorized, "names": ["summary.txt"], "fingerprint": true}),
+            ),
+            (
+                "local_change",
+                serde_json::json!({"change": {"kind":"mkdir", "path": text(&elsewhere.join("work"))}}),
+            ),
+        ] {
+            body["plan"] = serde_json::json!(id);
+            let denied = crate::ipc_tests::call(&app, command, body).unwrap_err();
+            assert_eq!(denied["code"], "invalid_argument", "{command}: {denied}");
+        }
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(files.transfers().is_empty());
+        let (source, _) = plan.source(&text(&first)).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"tea");
+        assert!(plan.source(&text(&second)).is_err());
+        assert!(plan.folder(&files, &text(&elsewhere)).is_err());
+        let (folder, _) = plan.folder(&files, &text(&to)).unwrap();
+        std::fs::write(folder.child("report.txt"), "report").unwrap();
+        assert_eq!(std::fs::read(to.join("report.txt")).unwrap(), b"report");
+        assert!(plan.source(&text(&to.join("report.txt"))).is_err());
+    }
+}

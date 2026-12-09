@@ -152,8 +152,40 @@ async fn a_download_lands_under_its_checked_name_in_the_folder() {
     assert_eq!(states[0].direction, Direction::Download);
     assert_eq!(states[0].progress.done, states[0].progress.total);
     let job = sftp(&connector).downloads.lock().unwrap()[0].clone();
-    assert_eq!(job.local, Path::new("/tmp/into/app.log"));
+    assert_eq!(job.local.named(), Path::new("/tmp/into/app.log"));
     assert_eq!(job.host, "db");
+}
+
+#[tokio::test]
+async fn a_native_retry_rechecks_the_reported_remote_location_before_copying() {
+    let (connector, files) = files();
+    let files = files.with_native_transfer_paths(|path| std::fs::File::open(path));
+    let session = open(&files).await;
+    let remote = sftp(&connector);
+    *remote.fail.lock().unwrap() = Some("Incomplete transfer".into());
+    let selected = "/notes/meeting.txt";
+    let transfer = files
+        .download(session, selected, Path::new("/tmp/notes"), false)
+        .unwrap();
+    until(&files, transfer, |t| t.status == TransferStatus::Failed).await;
+    assert_eq!(remote.downloads.lock().unwrap().len(), 1);
+    remote
+        .store
+        .resolves
+        .lock()
+        .unwrap()
+        .insert(selected.into(), "/archive/meeting.txt".into());
+    files.retry(transfer).unwrap();
+    until(&files, transfer, |t| t.status == TransferStatus::Failed).await;
+    assert_eq!(remote.downloads.lock().unwrap().len(), 1);
+    remote.store.resolves.lock().unwrap().remove(selected);
+    files.retry(transfer).unwrap();
+    until(&files, transfer, |t| t.status == TransferStatus::Completed).await;
+    assert_eq!(remote.downloads.lock().unwrap().len(), 2);
+    assert!(matches!(
+        files.inner.lock().items[&transfer].target,
+        QueuedTarget::Finished(_)
+    ));
 }
 
 #[tokio::test]
@@ -3160,10 +3192,12 @@ async fn a_new_upload_does_not_claim_the_old_part_file_is_gone() {
 
 #[tokio::test]
 async fn waiting_discards_are_capped_when_pushed_again_too() {
-    let (_, files) = files();
+    let (connector, files) = files();
     let id = open(&files).await;
+    // A failed row retains the target that a pending cleanup can own.
+    *sftp(&connector).fail.lock().unwrap() = Some("Incomplete transfer".into());
     let transfer = download(&files, id, "a");
-    until(&files, transfer, |t| t.status == TransferStatus::Completed).await;
+    until(&files, transfer, |t| t.status == TransferStatus::Failed).await;
     let mut state = files.inner.lock();
     for n in 0..MAX_QUEUED + 5 {
         let mut p = pending_for_state(&state, transfer);
