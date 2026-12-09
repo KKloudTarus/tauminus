@@ -9,7 +9,7 @@ use tauminus_domain::{HostPath, HostRef, ProjectId};
 use super::{Projects, TaskWorktreeError};
 use crate::ports::ExecRequest;
 
-pub type LinearIssuePage = (String, Vec<(String, String)>, Option<String>);
+type LinearIssuePage = (String, Vec<(String, String)>, Option<String>);
 
 const QUERY: &str = "query TauminusProjectIssues($id: String!, $after: String) {
   project(id: $id) {
