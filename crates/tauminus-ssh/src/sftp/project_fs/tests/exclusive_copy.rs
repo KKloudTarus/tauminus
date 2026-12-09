@@ -99,6 +99,7 @@ async fn sample(
     let mut peer = Peer::new(false, false);
     peer.extensions.copy_data = support;
     peer.read_limit = read_limit;
+    peer.max_request_len = CHUNK as usize;
     let (stop, cancelled) = watch::channel(());
     let cancel = fault == Some(PeerFailure::CancelPublicWrite);
     let partial = fault == Some(PeerFailure::CopyPartial);
