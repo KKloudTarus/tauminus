@@ -38,7 +38,9 @@ async fn change_local(
     change: ChangeSpec,
 ) -> Result<Option<super::DirectoryWork>, CommandError> {
     if let ChangeSpec::SealDirectory { id, children } = change {
-        grants.seal(files, id, children)?;
+        // Existing clients send their plan. Native admission recorded the dependencies.
+        drop(children);
+        grants.seal(files, id)?;
         return Ok(None);
     }
     let sources: Vec<_> = match &change {
@@ -75,10 +77,12 @@ async fn change_local(
         Ok(())
     };
     let mut published = None;
+    let mut parent_stage = None;
     match &mut change {
         ChangeSpec::TransferMkdir { parent, name, .. } => {
             checked(name)?;
-            let (folder, directory) = grants.folder(files, checked(parent)?)?;
+            let (folder, directory, stage) = grants.folder(files, checked(parent)?)?;
+            parent_stage = stage;
             published = Some((folder.child(name), directory));
             folder
                 .to_str()
@@ -98,7 +102,7 @@ async fn change_local(
                 .parent()
                 .and_then(Path::to_str)
                 .ok_or_else(|| invalid("Missing source folder"))?;
-            let (_, folder) = grants.folder(files, parent)?;
+            let (_, folder, _) = grants.folder(files, parent)?;
             return folder
                 .rename_child(from_path, Path::new(to))
                 .map(|()| None)
@@ -113,7 +117,13 @@ async fn change_local(
                 .to_owned();
             let directory = Arc::clone(&handle.directory);
             let handle: Arc<dyn tauminus_app::ports::CopyDirectory> = handle;
-            let id = match files.directory(0, &sources, &path, &name, Arc::clone(&handle)) {
+            let id = match files.for_destination_stage(parent_stage).directory(
+                0,
+                &sources,
+                &path,
+                &name,
+                Arc::clone(&handle),
+            ) {
                 Ok(id) => id,
                 Err(error) => {
                     handle.discard_empty().await.map_err(super::sftp_failed)?;
@@ -445,7 +455,7 @@ pub(super) fn transfer_local_file(
     checked(path)?;
     checked(into)?;
     let (selected, reader) = grants.source(path)?;
-    let folder = grants.folder(files, into)?.0;
+    let (folder, _, stage) = grants.folder(files, into)?;
     let path = selected.named();
     let parent = path
         .parent()
@@ -464,7 +474,9 @@ pub(super) fn transfer_local_file(
         root,
     };
     let project_files = Arc::new(project_files.for_transfer_source(scope.clone(), reader));
-    let id = files.download_project_selected(project_files, scope, name, &folder, choice)?;
+    let id = files
+        .for_destination_stage(stage)
+        .download_project_selected(project_files, scope, name, &folder, choice)?;
     u32::try_from(id).map_err(|_| CommandError::new(ErrorCode::Internal, "Too many transfers"))
 }
 

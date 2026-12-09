@@ -375,8 +375,10 @@ async function queuePlan(
   onDirectory?: () => void,
   choices?: ReadonlyMap<number, CopyDecision | null>,
   roots?: ReadonlyMap<number, CopyRoot>,
+  wrapper?: number,
 ) {
-  const directories: { id: number; start: number; depth: number }[] = [];
+  const directories: { id: number; start: number; depth: number }[] =
+    wrapper === undefined ? [] : [{ id: wrapper, start: ids.length, depth: -1 }];
   const parents = [dest.path];
   let skippedDepth = Number.POSITIVE_INFINITY;
   async function seal(depth: number) {
@@ -447,7 +449,7 @@ async function queuePlan(
       onDirectory?.();
       parents[depth + 1] = workPath;
     }
-    await seal(0);
+    await seal(-1);
   } catch (error) {
     // An open ancestor is incomplete. Its staged descendants cannot be published.
     const root = directories[0];
@@ -672,31 +674,27 @@ export async function restartGroup(
       !receipt.workPath ||
       canonical(receipt.workPath) === canonical(path)
     ) {
-      if (typeof receipt === "number") await client.cancelGroup([receipt]);
-      else if (receipt && typeof receipt === "object") await client.cancelGroup([receipt.id]);
-      throw new Error(
+      const failure = new Error(
         "The destination did not provide a private staging directory for this restart.",
       );
+      const id = receipt && typeof receipt === "object" ? receipt.id : receipt;
+      if (typeof id === "number") await cancelIncomplete(client, [id], failure);
+      throw failure;
     }
     const { id: wrapper, workPath: work } = receipt;
     ids.push(wrapper);
     created();
     recordRoots?.([...restarted.values()]);
-    try {
-      await queuePlan(
-        selected,
-        plan,
-        { ...destination, path: work },
-        false,
-        ids,
-        created,
-        new Map(),
-        restarted,
-      );
-      await selected.localChange({ kind: "sealDirectory", id: wrapper, children: ids.slice(1) });
-    } catch (error) {
-      await cancelIncomplete(client, ids, error);
-      throw error;
-    }
+    await queuePlan(
+      selected,
+      plan,
+      { ...destination, path: work },
+      false,
+      ids,
+      created,
+      new Map(),
+      restarted,
+      wrapper,
+    );
   });
 }

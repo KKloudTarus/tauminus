@@ -121,6 +121,12 @@ pub(crate) enum TransferReceipt {
     Failed { error: CommandError },
 }
 
+struct DestinationStage {
+    row: u64,
+    work: String,
+    local: Option<Arc<TransferDirectory>>,
+}
+
 impl TransferPlan {
     pub(super) fn begin_enqueue(&self, operation: Option<u32>) -> Result<(), CommandError> {
         let Some(operation) = operation else {
@@ -662,19 +668,16 @@ impl TransferPlan {
         if let Some(files) = files
             && !rows.is_empty()
         {
-            // Reload runs on the GUI thread. Queue cleanup needs the application runtime.
+            let abandoned =
+                files.retire_directory_admissions(&rows.into_keys().collect::<Vec<_>>());
+            // Reload runs on the GUI thread. Only cleanup needs the application runtime.
             tauri::async_runtime::spawn(async move {
-                files.cancel_unsealed_directories(&rows.into_keys().collect::<Vec<_>>());
+                files.cancel_many(&abandoned);
             });
         }
     }
 
-    pub(super) fn seal(
-        &self,
-        files: &Files,
-        row: u32,
-        children: Vec<u32>,
-    ) -> Result<(), CommandError> {
+    pub(super) fn seal(&self, files: &Files, row: u32) -> Result<(), CommandError> {
         let row = u64::from(row);
         let mut stages = self
             .stages
@@ -683,45 +686,72 @@ impl TransferPlan {
         if !stages.rows.contains_key(&row) {
             return Err(unavailable());
         }
-        files.seal_directory(row, children.into_iter().map(u64::from).collect())?;
+        files.seal_staged_directory(row)?;
         stages.rows.remove(&row);
         Ok(())
+    }
+
+    fn destination_stage(
+        &self,
+        files: &Files,
+        session: u64,
+        path: &str,
+    ) -> Result<Option<DestinationStage>, CommandError> {
+        let stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stages.retired {
+            return Err(unavailable());
+        }
+        let Some((row, work)) = files.transfer_stage(session, path) else {
+            return Ok(None);
+        };
+        let local = stages
+            .rows
+            .get(&row)
+            .ok_or_else(unavailable)?
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        Ok(Some(DestinationStage { row, work, local }))
     }
 
     pub(super) fn folder(
         &self,
         files: &Files,
         path: &str,
-    ) -> Result<(TransferLocalPath, TransferDirectory), CommandError> {
+    ) -> Result<(TransferLocalPath, TransferDirectory, Option<u64>), CommandError> {
         let name = local_path(path)?;
-        let directory = if let Some((row, work)) = files.transfer_stage(0, path) {
-            // Native work directories are available only while the queue owns the receipt.
-            let stage = local_path(&work)?;
-            let root = self
-                .stages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .rows
-                .get(&row)
-                .and_then(Option::as_ref)
-                .and_then(std::sync::Weak::upgrade)
-                .ok_or_else(unavailable)?;
-            root.descend(name.strip_prefix(stage).map_err(invalid)?)
-                .map_err(invalid)?
+        let (directory, name, row) = if let Some(stage) = self.destination_stage(files, 0, path)? {
+            let root = stage.local.ok_or_else(unavailable)?;
+            let relative = name
+                .strip_prefix(local_path(&stage.work)?)
+                .map_err(invalid)?;
+            // The queue retains the native spelling, including a Win32 verbatim prefix.
+            (
+                root.descend(relative).map_err(invalid)?,
+                Path::new(&stage.work).join(relative),
+                Some(stage.row),
+            )
         } else {
             let (root, Local::Directory(selected)) =
                 self.find_local(&name, TransferAccess::Write)?
             else {
                 return Err(unavailable());
             };
-            selected
-                .descend(name.strip_prefix(root).map_err(invalid)?)
-                .map_err(invalid)?
+            (
+                selected
+                    .descend(name.strip_prefix(root).map_err(invalid)?)
+                    .map_err(invalid)?,
+                name,
+                None,
+            )
         };
         let io = directory.io_path().map_err(invalid)?;
         Ok((
             TransferLocalPath::held(name, io, Arc::new(directory.clone()), None),
             directory,
+            row,
         ))
     }
 
@@ -783,17 +813,13 @@ impl TransferPlan {
         session: u32,
         path: &str,
         access: TransferAccess,
-    ) -> Result<(), CommandError> {
+    ) -> Result<Option<u64>, CommandError> {
         let path = remote_path(path)?;
-        if let Some((row, _)) = files.transfer_stage(session.into(), path) {
-            if access != TransferAccess::Write
-                || !self
-                    .stages
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rows
-                    .contains_key(&row)
-            {
+        let stage = self
+            .destination_stage(files, session.into(), path)?
+            .map(|stage| stage.row);
+        if stage.is_some() {
+            if access != TransferAccess::Write {
                 return Err(unavailable());
             }
         } else if self.remote_grant(session, path, access).is_none() {
@@ -803,7 +829,7 @@ impl TransferPlan {
         if sftp.canonicalize(path).await.map_err(sftp_failed)? != path {
             return Err(unavailable());
         }
-        Ok(())
+        Ok(stage)
     }
 }
 
@@ -1230,7 +1256,7 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"tea");
         assert!(plan.source(&text(&second)).is_err());
         assert!(plan.folder(&files, &text(&elsewhere)).is_err());
-        let (folder, _) = plan.folder(&files, &text(&to)).unwrap();
+        let (folder, _, _) = plan.folder(&files, &text(&to)).unwrap();
         std::fs::write(folder.child("report.txt"), "report").unwrap();
         assert_eq!(std::fs::read(to.join("report.txt")).unwrap(), b"report");
         assert!(plan.source(&text(&to.join("report.txt"))).is_err());

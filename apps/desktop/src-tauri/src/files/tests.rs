@@ -584,6 +584,22 @@ fn retiring_a_plan_discards_only_its_unsealed_private_directory() {
 }
 
 #[cfg(unix)]
+fn readonly_copy_source(folder: &Path, stamp: std::time::SystemTime) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(folder).unwrap();
+    let child = folder.join(r"work\notes");
+    std::fs::write(&child, b"fixture bytes").unwrap();
+    for (path, mode) in [(child.as_path(), 0o755), (folder, 0o555)] {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(stamp).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+    child
+}
+
+#[cfg(unix)]
 #[test]
 fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -594,25 +610,10 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
     let source = root.join("source").join("folder");
     let parent = root.join("target");
     let target = parent.join("folder");
-    std::fs::create_dir_all(&source).unwrap();
     std::fs::create_dir_all(&parent).unwrap();
-    let child = source.join(r"work\notes");
-    std::fs::write(&child, b"fixture bytes").unwrap();
-    let chmod = |path: &Path, mode| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    chmod(&child, 0o755);
     let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-    std::fs::File::open(&child)
-        .unwrap()
-        .set_modified(stamp)
-        .unwrap();
-    std::fs::File::open(&source)
-        .unwrap()
-        .set_modified(stamp)
-        .unwrap();
-    chmod(&source, 0o555);
+    let child = readonly_copy_source(&source, stamp);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
     tauri::async_runtime::block_on(async {
         let files = app.state::<Arc<Files>>();
@@ -660,7 +661,8 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
             app.state(),
             ChangeSpec::SealDirectory {
                 id: folder,
-                children: vec![file],
+                // An already queued child remains a native dependency if its UI list is stale.
+                children: vec![],
             },
             plan,
             Some(82),
@@ -673,32 +675,23 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         ));
         grants.release_plan(Some(plan)).unwrap();
         wait_for_transfer_status(&files, file, TransferStatus::Failed).await;
+        files.resume(u64::from(folder)).unwrap();
+        wait_for_transfer_status(&files, folder, TransferStatus::Queued).await;
+        assert!(!target.exists());
         assert_eq!(mode(work), 0o700);
         std::fs::remove_file(work.join(r"work\notes")).unwrap();
         files.retry(u64::from(file)).unwrap();
         wait_for_transfer_status(&files, file, TransferStatus::Completed).await;
-        assert_eq!(mode(work), 0o700);
-        files.resume(u64::from(folder)).unwrap();
         wait_for_transfer_status(&files, folder, TransferStatus::Completed).await;
     });
-    assert_eq!(
-        std::fs::read(target.join(r"work\notes")).unwrap(),
-        b"fixture bytes"
-    );
-    assert_eq!(mode(&target), 0o555);
-    assert_eq!(mode(&target.join(r"work\notes")), 0o755);
-    assert_eq!(
-        std::fs::metadata(target.join(r"work\notes"))
-            .unwrap()
-            .modified()
-            .unwrap(),
-        stamp
-    );
-    assert_eq!(
-        std::fs::metadata(&target).unwrap().modified().unwrap(),
-        stamp
-    );
-    chmod(&target, 0o700);
-    chmod(&source, 0o700);
+    let copied = target.join(r"work\notes");
+    assert_eq!(std::fs::read(&copied).unwrap(), b"fixture bytes");
+    for (path, expected_mode) in [(&target, 0o555), (&copied, 0o755)] {
+        assert_eq!(mode(path), expected_mode);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
+    }
+    for path in [&target, &source] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

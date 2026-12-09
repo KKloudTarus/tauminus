@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import { expect, it, vi } from "vitest";
+import { copySelection, restartGroup } from "../features/files/sftp-copy.ts";
 import { fakeFiles } from "./fake-files.ts";
 import { tauriFiles, withFileAccess } from "./files.ts";
 import { commands } from "./bindings.ts";
@@ -463,6 +464,118 @@ it.each([
     vi.useRealTimers();
   }
 });
+
+it.each([
+  ["direct", "copy"],
+  ["fallback", "copy"],
+  ["direct", "restart"],
+  ["fallback", "restart"],
+] as const)(
+  "releases the plan after an accepted %s cancellation loses its reply during %s",
+  async (transport, action) => {
+    vi.useFakeTimers();
+    try {
+      const client = fakeFiles();
+      const refused = new Error("Seal refused");
+      const authorize = vi.fn<NonNullable<typeof client.authorize>>(async () => 17);
+      client.authorize = authorize;
+      const child = {
+        name: "notes.txt",
+        kind: "file" as const,
+        size: 1,
+        modified: null,
+        mode: null,
+      };
+      vi.spyOn(client, "localList").mockResolvedValue({
+        path: "/src/folder",
+        parent: "/src",
+        entries: [child],
+      });
+      const origin = { host: "", path: "/src" };
+      const dest = { host: "", path: "/dst" };
+      const picked = { ...child, name: "folder", kind: "dir" as const };
+      vi.spyOn(client, "localEntry").mockResolvedValue(picked);
+      const queue = vi
+        .spyOn(client, action === "copy" ? "localCopy" : "copyFile")
+        .mockResolvedValue(43);
+      const change = vi.spyOn(client, "localChange");
+      if (action === "restart") change.mockResolvedValueOnce({ id: 41, workPath: "/dst/wrapper" });
+      change
+        .mockResolvedValueOnce({ id: 42, workPath: "/dst/private" })
+        .mockRejectedValueOnce(refused);
+      let cancellations = 0;
+      const receiver = fixture(async (_url, options) => {
+        if (options?.method === "HEAD") {
+          if (transport === "fallback") throw new Error("offline");
+          return new Response(null, { status: 405 });
+        }
+        cancellations++;
+        return new Promise<Response>(() => {});
+      });
+      const cancel = vi.spyOn(client, "cancelGroup").mockImplementation(
+        (ids) =>
+          new Promise<number>((resolve, reject) => {
+            receiver.runCallback.mockImplementation((id, value) => {
+              if (id === 1) resolve(Number(value));
+              else reject(value);
+            });
+            void receiver.send({
+              cmd: "transfer_cancel_group",
+              callback: 1,
+              error: 2,
+              payload: { ids },
+            });
+          }),
+      );
+      const outcome = vi.fn<(value: unknown) => void>();
+      const ids: number[] = [];
+      const result =
+        action === "copy"
+          ? copySelection(client, origin, dest, [picked], false, ids)
+          : restartGroup(
+              client,
+              {
+                name: "Destination",
+                host: "",
+                path: "/dst",
+                ids: [5],
+                roots: [{ host: "", parent: "/src", name: "folder", kind: "dir" }],
+              },
+              "fresh",
+              dest,
+              () => origin,
+              ids,
+              vi.fn(),
+            );
+      void result.then(outcome, outcome);
+      if (transport === "fallback") {
+        await vi.waitUntil(() => commandAt(receiver) !== null);
+        const head = await take(receiver);
+        cancellations++;
+        receiver.evaluate(nativeSignal(receiver.epoch, head.ticket, 1, "accepted"));
+      } else await vi.waitUntil(() => cancellations === 1);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(outcome).toHaveBeenCalledExactlyOnceWith(refused);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(action === "copy" ? [42, 43] : [41, 42, 43]);
+      expect(cancellations).toBe(1);
+      expect(queue).toHaveBeenCalledOnce();
+      expect(change.mock.calls.map(([spec]) => spec.kind)).toEqual(
+        action === "copy"
+          ? ["transferMkdir", "sealDirectory"]
+          : ["transferMkdir", "transferMkdir", "sealDirectory"],
+      );
+      expect(authorize.mock.calls).toEqual([
+        [null, ["/src/folder"], "read", null],
+        [null, ["/dst"], "write", 17],
+        [null, [], "read", 17],
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each(["direct", "fallback"] as const)(
   "keeps an interactive %s transfer approval open",

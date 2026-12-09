@@ -445,7 +445,7 @@ async fn change_remote(
     id: u32,
     change: &ChangeSpec,
 ) -> Result<Option<DirectoryWork>, CommandError> {
-    check_sftp_change(grants, files, id, change).await?;
+    let parent_row = check_sftp_change(grants, files, id, change).await?;
     let sftp = || files.sftp(session(id));
     let result = match change {
         ChangeSpec::Mkdir { path } => {
@@ -469,6 +469,7 @@ async fn change_remote(
             let path = checked(&path)?;
             let sources: Vec<_> = source_sessions.iter().copied().map(u64::from).collect();
             let (row, work_path) = files
+                .for_destination_stage(parent_row)
                 .stage_remote_directory_for_copy(
                     u64::from(id),
                     &sources,
@@ -512,12 +513,13 @@ async fn check_sftp_change(
     files: &Files,
     id: u32,
     change: &ChangeSpec,
-) -> Result<(), CommandError> {
+) -> Result<Option<u64>, CommandError> {
     match change {
         ChangeSpec::TransferMkdir { parent, name, .. } => {
             checked(name)?;
-            plan.remote(files, id, checked(parent)?, TransferAccess::Write)
-                .await?;
+            return plan
+                .remote(files, id, checked(parent)?, TransferAccess::Write)
+                .await;
         }
         ChangeSpec::SealDirectory { .. } => {}
         ChangeSpec::Chmod { path, .. } => {
@@ -544,7 +546,7 @@ async fn check_sftp_change(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A folder on this machine. Links are listed as links, not followed.
@@ -818,12 +820,17 @@ pub(crate) async fn transfer_download(
     let result = async {
         let remote = checked(&remote)?;
         let into = checked(&into)?;
-        let destination = grants.folder(&files, into)?.0;
+        let (destination, _, parent_row) = grants.folder(&files, into)?;
         grants
             .remote(&files, id, remote, TransferAccess::Read)
             .await?;
-        let transfer =
-            files.download_selected(session(id), remote, &destination, overwrite, None)?;
+        let transfer = files.for_destination_stage(parent_row).download_selected(
+            session(id),
+            remote,
+            &destination,
+            overwrite,
+            None,
+        )?;
         u32::try_from(transfer)
             .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
     }
@@ -855,11 +862,17 @@ pub(crate) async fn transfer_upload(
         let local = checked(&local)?;
         let into = checked(&into)?;
         let source = grants.source(local)?.0;
-        grants
+        let parent_row = grants
             .remote(&files, id, into, TransferAccess::Write)
             .await?;
-        let transfer =
-            files.upload_selected(session(id), &source, into, overwrite, state.0.clone(), None)?;
+        let transfer = files.for_destination_stage(parent_row).upload_selected(
+            session(id),
+            &source,
+            into,
+            overwrite,
+            state.0.clone(),
+            None,
+        )?;
         u32::try_from(transfer)
             .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
     }
@@ -892,13 +905,13 @@ pub(crate) async fn transfer_copy(
     let result = async {
         checked(&path)?;
         checked(&into)?;
+        let parent_row = grants
+            .remote(&files, to, &into, TransferAccess::Write)
+            .await?;
         grants
             .remote(&files, from, &path, TransferAccess::Read)
             .await?;
-        grants
-            .remote(&files, to, &into, TransferAccess::Write)
-            .await?;
-        let transfer = files.copy(
+        let transfer = files.for_destination_stage(parent_row).copy(
             session(from),
             checked(&path)?,
             session(to),
@@ -972,49 +985,53 @@ pub(crate) async fn transfer_sftp_file(
         let name = checked(&spec.name)?;
         let approval = spec.replace.map(FileVersionSpec::parse).transpose()?;
         let selected = Some((name, approval));
-        if let Some(from) = spec.from {
+        let id = if let Some(to) = spec.to {
+            let parent_row = grants
+                .remote(&files, to, into, TransferAccess::Write)
+                .await?;
+            let queue = files.for_destination_stage(parent_row);
+            if let Some(from) = spec.from {
+                grants
+                    .remote(&files, from, path, TransferAccess::Read)
+                    .await?;
+                queue.copy_as(
+                    (session(from), path),
+                    (session(to), into),
+                    false,
+                    state.0.clone(),
+                    selected,
+                )?
+            } else {
+                queue.upload_selected(
+                    session(to),
+                    &grants.source(path)?.0,
+                    into,
+                    false,
+                    state.0.clone(),
+                    selected,
+                )?
+            }
+        } else if let Some(from) = spec.from {
+            let (folder, _, parent_row) = grants.folder(&files, into)?;
             grants
                 .remote(&files, from, path, TransferAccess::Read)
                 .await?;
-        }
-        if let Some(to) = spec.to {
-            grants
-                .remote(&files, to, into, TransferAccess::Write)
-                .await?;
-        }
-        let id = match (spec.from, spec.to) {
-            (None, None) => {
-                return local::transfer_local_file(
-                    &files,
-                    &project_files,
-                    &grants,
-                    path,
-                    into,
-                    selected,
-                );
-            }
-            (Some(from), None) => files.download_selected(
+            files.for_destination_stage(parent_row).download_selected(
                 session(from),
                 path,
-                &grants.folder(&files, into)?.0,
+                &folder,
                 false,
                 selected,
-            )?,
-            (None, Some(to)) => files.upload_selected(
-                session(to),
-                &grants.source(path)?.0,
+            )?
+        } else {
+            return local::transfer_local_file(
+                &files,
+                &project_files,
+                &grants,
+                path,
                 into,
-                false,
-                state.0.clone(),
                 selected,
-            )?,
-            (Some(from), Some(to)) => files.copy_as(
-                (session(from), path),
-                (session(to), into),
-                false,
-                state.0.clone(),
-                selected,
-            )?,
+            );
         };
         u32::try_from(id)
             .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))

@@ -1793,6 +1793,130 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn a_pending_copy_keeps_its_selected_directory_through_retirement() {
+        let (_, files, from, to) = two_hosts(300_000).await;
+        let (folder, work) = files
+            .stage_remote_directory_for_copy(to, &[], "folder", "/out/folder", (0o755, None), true)
+            .await
+            .unwrap();
+        let stage = files.transfer_stage(to, &work).unwrap().0;
+        let selected = files.for_destination_stage(Some(stage));
+        let (resume, gate) = tokio::sync::oneshot::channel();
+        let pending = tokio::spawn(async move {
+            gate.await.unwrap();
+            selected.copy(from, "/srv/a.bin", to, &work, false, "/tmp/s".into())
+        });
+        files.cancel_unsealed_directories(&[folder]);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(FilesError::NoTransfer)
+        ));
+        until(&files, folder, |row| {
+            row.status == TransferStatus::Cancelled
+        })
+        .await;
+        assert_eq!(files.transfers().len(), 1);
+        let ordinary = files
+            .for_destination_stage(None)
+            .copy(from, "/srv/a.bin", to, "/out", false, "/tmp/s".into())
+            .unwrap();
+        until(&files, ordinary, |row| {
+            row.status == TransferStatus::Completed
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_sealed_directory_keeps_its_path_but_refuses_new_children() {
+        let (_, files, from, to) = two_hosts(128).await;
+        let (folder, work) = files
+            .stage_remote_directory(to, &[], "folder", "/out/folder", 0o755, None)
+            .await
+            .unwrap();
+        files.pause(folder).unwrap();
+        files.seal_staged_directory(folder).unwrap();
+        let stage = files.transfer_stage(to, &work).unwrap().0;
+        assert_eq!(stage, folder);
+        assert!(matches!(
+            files.for_destination_stage(Some(stage)).copy(
+                from,
+                "/srv/a.bin",
+                to,
+                &work,
+                false,
+                "/tmp/s".into()
+            ),
+            Err(FilesError::NoTransfer)
+        ));
+        files.cancel_unsealed_directories(&[folder]);
+        assert_eq!(get(&files, folder).status, TransferStatus::Paused);
+        files.resume(folder).unwrap();
+        until(&files, folder, |row| {
+            row.status == TransferStatus::Completed
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_native_seal_waits_for_each_direct_child_and_nested_publication() {
+        let (connector, files, from, to) = two_hosts(300_000).await;
+        let dst = side(&connector, 1);
+        *dst.sftp.store.write_delay.lock().unwrap() = Duration::from_millis(100);
+        let (outer, root) = files
+            .stage_remote_directory_for_copy(to, &[], "folder", "/out/folder", (0o755, None), true)
+            .await
+            .unwrap();
+        let selected = files.for_destination_stage(Some(outer));
+        let (inner, work) = selected
+            .stage_remote_directory_for_copy(
+                to,
+                &[],
+                "nested",
+                &format!("{root}/nested"),
+                (0o755, None),
+                true,
+            )
+            .await
+            .unwrap();
+        let child = files
+            .for_destination_stage(Some(inner))
+            .copy(from, "/srv/a.bin", to, &work, false, "/tmp/s".into())
+            .unwrap();
+        let sibling = selected
+            .copy_as(
+                (from, "/srv/a.bin"),
+                (to, &root),
+                false,
+                "/tmp/s".into(),
+                Some(("sibling.bin", None)),
+            )
+            .unwrap();
+        until(&files, child, |row| {
+            row.status == TransferStatus::Transferring
+        })
+        .await;
+        let (independent, _) = files
+            .stage_remote_directory(to, &[], "other", "/out/other", 0o755, None)
+            .await
+            .unwrap();
+        files.seal_staged_directory(inner).unwrap();
+        files.seal_staged_directory(outer).unwrap();
+        assert_eq!(get(&files, outer).status, TransferStatus::Queued);
+        files.cancel_unsealed_directories(&[outer, inner]);
+        for id in [child, sibling, inner, outer] {
+            until(&files, id, |row| row.status == TransferStatus::Completed).await;
+        }
+        assert_eq!(get(&files, independent).status, TransferStatus::Queued);
+        files.cancel_unsealed_directories(&[independent]);
+        assert!(!get(&files, child).publication_pending);
+        assert_eq!(get(&files, child).destination, "/out/folder/nested/a.bin");
+        let stored = dst.sftp.store.files.lock().unwrap();
+        assert!(stored.contains_key("/out/folder/nested/a.bin"));
+        assert!(stored.contains_key("/out/folder/sibling.bin"));
+    }
+
+    #[tokio::test]
     async fn retiring_an_unsealed_directory_cancels_its_running_child() {
         let (connector, files, from, to) = two_hosts(300_000).await;
         let dst = side(&connector, 1);
@@ -2573,7 +2697,10 @@ async fn pause_resume_cancel_and_retry_never_run_more_than_the_limit() {
     let watch = {
         let (files, ids) = (files.inner.clone(), ids.clone());
         async move {
-            let files = Files { inner: files };
+            let files = Files {
+                inner: files,
+                destination: DestinationStage::ByPath,
+            };
             loop {
                 let busy = files
                     .transfers()

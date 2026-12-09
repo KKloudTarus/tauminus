@@ -171,10 +171,10 @@
   function watchHandoff(item) {
     clearTimeout(item.timer);
     item.timer = setTimeout(() => {
-      if ((item.checkpoint || item.transferReceipt) && item.abort) available = Promise.resolve(false);
+      if (item.abort) available = Promise.resolve(false);
       item.abort?.abort();
       failed(item, { code: item.transferReceipt ? "unconfirmed" : "unavailable", message: "IPC receiver unavailable" });
-    }, item.release || item.cmd === "transfer_receipt" ? 5000 : 120000);
+    }, item.cleanup || item.cmd === "transfer_receipt" ? 5000 : 120000);
   }
 
   Object.defineProperty(window, "__TAUMINUS_PULL__", {
@@ -203,8 +203,8 @@
       accepted(id) {
         const item = awaiting.get(id);
         // An interactive command can remain open until the user responds.
-        // Checkpoints and noninteractive plan releases keep their watchdog.
-        if (item && !item.checkpoint && !item.release && !item.transferReceipt) clearTimeout(item.timer);
+        // Checkpoints, transfer receipts and noninteractive cleanup keep their watchdog.
+        if (item && !item.checkpoint && !item.cleanup && !item.transferReceipt) clearTimeout(item.timer);
       },
       deliver(id, value) {
         const item = awaiting.get(id);
@@ -242,7 +242,7 @@
         item.headers.set("Tauri-Callback", item.callback);
         item.headers.set("Tauri-Error", item.error);
         item.headers.set("Tauri-Invoke-Key", key);
-        if (item.release || item.transferReceipt || item.checkpoint) item.abort = new AbortController();
+        if (item.cleanup || item.transferReceipt || item.checkpoint) item.abort = new AbortController();
         else clearTimeout(item.timer);
         let cancel;
         try {
@@ -314,12 +314,13 @@
       if (checkpoint) item.headers.set("x-tauminus-checkpoint-order", checkpointDocument + "-" + sequence);
       item.transferReceipt = cmd === "transfer_receipt" ||
         ["transfer_local", "transfer_download", "transfer_upload", "transfer_copy", "transfer_sftp_file"].includes(cmd);
+      item.cleanup = cmd === "transfer_cancel_group";
       capture(item, payload);
       // Only the empty-path variant releases an already-issued native plan.
       // Inspect the captured wire so interactive approvals keep their open deadline.
       if (cmd === "transfer_authorize" && typeof item.wire === "string" && item.wire.length <= 256) {
         const args = JSON.parse(item.wire);
-        item.release = args?.id === null && Array.isArray(args.paths) && !args.paths.length &&
+        item.cleanup = args?.id === null && Array.isArray(args.paths) && !args.paths.length &&
           Number.isInteger(args.plan) && args.plan > 0;
       }
       if (checkpoint) {

@@ -746,7 +746,10 @@ it("refuses reuse of a destination folder and never copies into an unverified st
       () => {},
     ),
   ).rejects.toThrow("exists");
-  vi.spyOn(client, "change").mockResolvedValueOnce(undefined);
+  vi.spyOn(client, "change").mockResolvedValueOnce(78);
+  const cleanup = vi
+    .spyOn(client, "cancelGroup")
+    .mockRejectedValue(new Error("Cleanup unavailable"));
   await expect(
     restartGroup(
       client,
@@ -758,5 +761,6 @@ it("refuses reuse of a destination folder and never copies into an unverified st
       () => {},
     ),
   ).rejects.toThrow("private staging");
+  expect(cleanup).toHaveBeenCalledExactlyOnceWith([78]);
   expect(upload).not.toHaveBeenCalled();
 });

@@ -452,6 +452,8 @@ struct Item {
     name: String,
     source: String,
     destination: String,
+    /// Immediate native stage that admitted this row.
+    parent_stage: Option<u64>,
     /// The outermost enclosing staged directory that has yet to publish.
     publication: Option<u64>,
     target: QueuedTarget,
@@ -599,6 +601,14 @@ struct Inner {
 
 pub struct Files {
     inner: Arc<Inner>,
+    destination: DestinationStage,
+}
+
+enum DestinationStage {
+    /// Application callers can enqueue directly into an open directory.
+    ByPath,
+    /// The native picker resolved this destination before any asynchronous I/O.
+    Selected(Option<u64>),
 }
 
 impl std::fmt::Debug for Files {
@@ -682,6 +692,7 @@ impl Files {
         new_nonce: fn() -> u128,
     ) -> Self {
         Self {
+            destination: DestinationStage::ByPath,
             inner: Arc::new(Inner {
                 new_nonce,
                 local_replacement_supported,
@@ -696,6 +707,15 @@ impl Files {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(1, |d| d.as_secs().max(1)),
             }),
+        }
+    }
+
+    /// Keep the stage from the native destination check through queue admission.
+    #[must_use]
+    pub fn for_destination_stage(&self, stage: Option<u64>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            destination: DestinationStage::Selected(stage),
         }
     }
 
@@ -1014,10 +1034,26 @@ impl Files {
         }
     }
 
-    /// Releases the directory once every descendant has stopped writing or retrying.
+    /// Releases a directory whose dependency list was composed by a native caller.
     pub fn seal_directory(&self, id: u64, children: Vec<u64>) -> Result<(), FilesError> {
+        self.seal(id, Some(children))
+    }
+
+    /// The IPC planner signals completion. The queue owns the dependency list.
+    pub fn seal_staged_directory(&self, id: u64) -> Result<(), FilesError> {
+        self.seal(id, None)
+    }
+
+    fn seal(&self, id: u64, children: Option<Vec<u64>>) -> Result<(), FilesError> {
         {
             let mut state = self.inner.lock();
+            let children = children.unwrap_or_else(|| {
+                state
+                    .items
+                    .iter()
+                    .filter_map(|(&row, item)| (item.parent_stage == Some(id)).then_some(row))
+                    .collect()
+            });
             if children.iter().any(|child| *child <= id) {
                 return Err(FilesError::Sftp(SftpError::Server(
                     "Invalid directory dependency".into(),
@@ -1062,6 +1098,11 @@ impl Files {
     /// Abandon a retired planner's unsealed directories and their unfinished
     /// work. Accepted seals retain their descendants even if their reply was lost.
     pub fn cancel_unsealed_directories(&self, candidates: &[u64]) {
+        self.cancel_many(&self.retire_directory_admissions(candidates));
+    }
+
+    /// Close admission under the seal lock before scheduling asynchronous cleanup.
+    pub fn retire_directory_admissions(&self, candidates: &[u64]) -> Vec<u64> {
         let mut abandoned = {
             let mut state = self.inner.lock();
             let open: HashSet<_> = candidates
@@ -1070,41 +1111,35 @@ impl Files {
                 .filter(|id| matches!(state.directories.get(id), Some(None)))
                 .collect();
             if open.is_empty() {
-                return;
+                return Vec::new();
             }
             // Claim these rows under the same lock that accepts a seal.
             for id in &open {
                 state.directories.remove(id);
             }
-            // A nested directory may already have accepted its descendants
-            // while its outer publication is still waiting for a seal.
-            let mut sealed = HashSet::new();
-            for (&row, children) in &state.directories {
-                if let Some(children) = children
-                    && state
-                        .items
-                        .get(&row)
-                        .and_then(|item| item.publication)
-                        .is_some_and(|owner| open.contains(&owner))
-                {
-                    sealed.extend(children.iter().copied());
-                }
-            }
             state
                 .items
                 .iter()
                 .filter_map(|(&row, item)| {
-                    (open.contains(&row)
+                    let owned = open.contains(&row)
                         || (!matches!(item.target, QueuedTarget::Directory(_))
-                            && !sealed.contains(&row)
-                            && item.publication.is_some_and(|owner| open.contains(&owner))))
+                            && item.parent_stage.is_some_and(|owner| open.contains(&owner)));
+                    (owned
+                        && !matches!(
+                            state.machine.status(row),
+                            None | Some(
+                                TransferStatus::Completed
+                                    | TransferStatus::Skipped
+                                    | TransferStatus::Cancelled
+                            )
+                        ))
                     .then_some(row)
                 })
                 .collect::<Vec<_>>()
         };
         // Children entered the queue after their private parent.
         abandoned.sort_unstable_by(|left, right| right.cmp(left));
-        self.cancel_many(&abandoned);
+        abandoned
     }
 
     /// A live, unpublished directory is a destination derived from an earlier
@@ -1786,6 +1821,14 @@ impl Files {
             {
                 return Err(FilesError::TooManyTransfers);
             }
+            let (destination, parent_stage, publication) =
+                published_destination(&state, session, direction, &target, destination);
+            if matches!(self.destination, DestinationStage::Selected(expected) if expected != parent_stage)
+                || parent_stage
+                    .is_some_and(|row| !matches!(state.directories.get(&row), Some(None)))
+            {
+                return Err(FilesError::NoTransfer);
+            }
             let id = if matches!(target, QueuedTarget::Directory(_)) {
                 let id = state.machine.add_deferred()?;
                 state.directories.insert(id, None);
@@ -1810,8 +1853,6 @@ impl Files {
             // A new transfer of the file resumes or replaces what a
             // cancelled one could not remove.
             supersede(&mut state, &key, id);
-            let (destination, publication) =
-                published_destination(&state, session, direction, &target, destination);
             state.items.insert(
                 id,
                 Item {
@@ -1822,6 +1863,7 @@ impl Files {
                     name,
                     source,
                     destination,
+                    parent_stage,
                     publication,
                     target,
                     progress_tx,
@@ -1864,7 +1906,7 @@ fn published_destination(
     direction: Direction,
     target: &QueuedTarget,
     destination: String,
-) -> (String, Option<u64>) {
+) -> (String, Option<u64>, Option<u64>) {
     let local = session == 0 || direction == Direction::Download;
     let path = match target.remote().map(|remote| &remote.job) {
         Some(TransferJob::Copy(job)) => job.to.as_str(),
@@ -1893,10 +1935,11 @@ fn published_destination(
     if let Some((_, dir, id, suffix)) = parent {
         (
             format!("{}{suffix}", dir.destination),
+            Some(id),
             Some(dir.publication.unwrap_or(id)),
         )
     } else {
-        (destination, None)
+        (destination, None, None)
     }
 }
 
@@ -2572,7 +2615,11 @@ fn release_ready_directories(state: &mut State) -> Vec<u64> {
             });
             if children.is_empty() {
                 machine.release_deferred(*id);
-                return false;
+                // A paused or conflicting publication still owns its private path.
+                // Keep it recognizable until the publisher relinquishes the handle.
+                return items
+                    .get(id)
+                    .is_some_and(|item| matches!(item.target, QueuedTarget::Directory(Some(_))));
             }
         }
         true
