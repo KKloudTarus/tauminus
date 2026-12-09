@@ -1264,23 +1264,10 @@ async fn a_root_that_never_comes_leaves_no_git_info() {
 }
 
 #[tokio::test]
-async fn issue_picker_uses_the_saved_origin_and_excludes_pull_requests() {
+async fn issue_page_excludes_pull_requests_and_uses_the_selected_repository() {
     let r = rig().await;
-    r.exec.repo("/srv/api", Some("main"));
-    let p = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
-    r.exec.answer(
-        "get-url",
-        Ok(ok(
-            0,
-            "https://fixture-user:fixture-token@github.com/Octo/notes.git\n",
-        )),
-    );
     r.exec.answer("api", Ok(ok(0, r#"[{"number":9,"title":"open issue","pr":false},{"number":3,"title":"a PR","pr":true}]"#)));
-    let (issues, more) = r
-        .projects
-        .github_issues(&p.id, "/srv/api", 2)
-        .await
-        .unwrap();
+    let (issues, more) = r.projects.github_issue_page("octo/notes", 2).await.unwrap();
     assert_eq!(
         issues,
         vec![(
@@ -1304,32 +1291,6 @@ async fn issue_picker_uses_the_saved_origin_and_excludes_pull_requests() {
         "repos/octo/notes/issues?state=open&per_page=50&page=2"
     );
     assert!(req.argv.iter().all(|arg| !arg.contains("fixture-token")));
-    assert!(
-        r.projects
-            .github_issues(&p.id, "/stale/location", 2)
-            .await
-            .is_err()
-    );
-    r.exec.answer(
-        "get-url",
-        Ok(ok(0, "https://other.example/Octo/notes.git\n")),
-    );
-    assert!(
-        r.projects
-            .github_issues(&p.id, "/srv/api", 1)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        r.exec
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, req)| req.argv.first().is_some_and(|x| x == "gh"))
-            .count(),
-        1
-    );
 }
 
 #[tokio::test]

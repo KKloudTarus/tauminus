@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Button } from "@/design/Button.tsx";
 import { messageOf } from "./hosts-store.ts";
 
-type IssuePage = [[string, string][], boolean];
+type IssuePage = [source: string, issues: [string, string][], more: boolean];
 
 export function ProjectIssuePicker({
   load,
@@ -13,7 +13,7 @@ export function ProjectIssuePicker({
   disabled,
 }: {
   load: (page: number) => Promise<IssuePage>;
-  choose: (url: string) => void;
+  choose: (url: string, source: string) => void;
   disabled: boolean;
 }) {
   const [result, setResult] = useState<{ page: number; issues: IssuePage }>();
@@ -40,11 +40,11 @@ export function ProjectIssuePicker({
       {error && <p role="alert">{error}</p>}
       {result && !error && (
         <>
-          {result.issues[0].length ? (
+          {result.issues[1].length ? (
             <ul>
-              {result.issues[0].map(([url, title]) => (
+              {result.issues[1].map(([url, title]) => (
                 <li key={url}>
-                  <Button type="button" onClick={() => choose(url)}>
+                  <Button type="button" onClick={() => choose(url, result.issues[0])}>
                     #{url.slice(url.lastIndexOf("/") + 1)} {title}
                   </Button>
                 </li>
@@ -58,7 +58,7 @@ export function ProjectIssuePicker({
               Previous page
             </Button>
           )}
-          {result.issues[1] && (
+          {result.issues[2] && (
             <Button type="button" onClick={() => void show(result.page + 1)}>
               Next page
             </Button>

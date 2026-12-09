@@ -22,8 +22,11 @@ impl Projects {
         &self,
         id: &ProjectId,
         expected_path: &str,
+        github_source: Option<&str>,
     ) -> Result<(String, Option<Vec<Vec<String>>>), TaskWorktreeError> {
-        let declaration = self.setup_declaration(id, expected_path).await?;
+        let declaration = self
+            .setup_declaration(id, expected_path, github_source)
+            .await?;
         Ok((
             declaration.identity,
             (!declaration.invalid).then_some(declaration.commands),
@@ -34,6 +37,7 @@ impl Projects {
         &self,
         id: &ProjectId,
         expected_path: &str,
+        github_source: Option<&str>,
     ) -> Result<SetupDeclaration, TaskWorktreeError> {
         let root = self.local_task_root(id, Some(expected_path)).await?;
         let _guard = self.hold_task_project(id, &root).await?;
@@ -42,7 +46,15 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let (identity, pins) = source_pins(bound.as_ref(), &root).await?;
+        let (mut identity, mut pins) = source_pins(bound.as_ref(), &root).await?;
+        if let Some(selected) = github_source {
+            let (_, source) =
+                super::github_issue_source(bound.as_ref(), &root, &identity, &mut pins).await?;
+            if source != selected {
+                return Err(TaskWorktreeError::ProjectChanged);
+            }
+            identity = source;
+        }
         let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
             Ok(commands) => (commands, false),
             Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),
@@ -122,7 +134,13 @@ impl Projects {
         linear: Option<&str>,
         origin: &str,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
-        let declared = self.setup_declaration(id, expected_path).await?;
+        let declared = self
+            .setup_declaration(
+                id,
+                expected_path,
+                origin.starts_with("github:").then_some(origin),
+            )
+            .await?;
         if declared.identity != origin {
             return Err(TaskWorktreeError::ProjectChanged);
         }
@@ -140,7 +158,14 @@ impl Projects {
         linear: Option<&str>,
         reviewed: &(String, Vec<Vec<String>>),
     ) -> Result<(TaskWorktree, Result<(), String>), TaskWorktreeError> {
-        let declared = self.setup_declaration(id, expected_path).await?;
+        let origin = reviewed.0.as_str();
+        let declared = self
+            .setup_declaration(
+                id,
+                expected_path,
+                origin.starts_with("github:").then_some(origin),
+            )
+            .await?;
         if declared.commands.is_empty()
             || declared.identity != reviewed.0
             || declared.commands != reviewed.1

@@ -20,6 +20,8 @@ use tokio::sync::{Notify, watch};
 use super::{app, call, init_test_git, run_test_git};
 
 #[cfg(target_os = "linux")]
+mod github_issue_source;
+#[cfg(target_os = "linux")]
 mod review_feedback;
 
 #[cfg(unix)]

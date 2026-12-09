@@ -78,7 +78,13 @@ function TaskWorktreesForm({
     path: string;
     provider: string;
   }>();
+  const [githubSelection, setGithubSelection] = useState<{
+    id: string;
+    path: string;
+    source: string;
+  }>();
   const enter = (value: string) => {
+    setGithubSelection(undefined);
     setInput(value);
     setLinearSelection(undefined);
   };
@@ -87,6 +93,7 @@ function TaskWorktreesForm({
     path: string;
     name: string;
     linear: string | undefined;
+    githubUrl: string | undefined;
     origin: string;
     commands: string[][];
     readError?: string;
@@ -138,9 +145,12 @@ function TaskWorktreesForm({
       active = false;
     };
   }, [shell, project.id, project.path, project.host]);
+  const selectedIssue = githubSelection ?? linearSelection;
   const selectionCurrent =
-    !linearSelection ||
-    (linearSelection.id === project.id && linearSelection.path === project.path);
+    !selectedIssue ||
+    (selectedIssue.id === project.id &&
+      selectedIssue.path === project.path &&
+      project.host === null);
   const name = selectionCurrent ? taskName(input) : undefined;
   const stillSelected = (id: string, path: string) =>
     activeProject.current?.id === id && activeProject.current.path === path;
@@ -193,6 +203,7 @@ function TaskWorktreesForm({
       path: project.path,
       name,
       linear: linearSelection?.provider,
+      githubUrl: githubSelection ? input : undefined,
       commands: [] as string[][],
       origin: "",
     };
@@ -202,7 +213,14 @@ function TaskWorktreesForm({
         await create({ ...plan, origin: remoteOrigin }, false);
         return;
       }
-      const [origin, commands] = await shell.projects.worktreeSetup(plan.id, plan.path);
+      const [origin, commands] = githubSelection
+        ? await shell.projects.worktreeSetup(plan.id, plan.path, undefined, githubSelection.source)
+        : await shell.projects.worktreeSetup(plan.id, plan.path);
+      if (githubSelection && origin !== githubSelection.source) {
+        throw new Error(
+          "The issue?s source checkout changed. List the issues and select it again.",
+        );
+      }
       plan.origin = origin;
       if (commands === null) {
         if (stillSelected(plan.id, plan.path))
@@ -340,6 +358,11 @@ function TaskWorktreesForm({
           </code>{" "}
           on This computer.
         </p>
+        {setupPlan.githubUrl && (
+          <p>
+            Issue <code>{setupPlan.githubUrl}</code>
+          </p>
+        )}
         {setupPlan.readError ? (
           <p role="alert">Could not read project setup. {setupPlan.readError}</p>
         ) : (
@@ -519,14 +542,17 @@ function TaskWorktreesForm({
           <ProjectIssuePicker
             key={JSON.stringify([project.id, project.path])}
             load={(page) => shell.projects.githubIssues(project, page)}
-            choose={enter}
+            choose={(url, source) => {
+              enter(url);
+              setGithubSelection({ id: project.id, path: project.path, source });
+            }}
             disabled={pending || !entries}
           />
           <LinearIssuePicker
             key={JSON.stringify(["linear", project.id, project.path])}
             load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
             choose={(url, provider) => {
-              setInput(url);
+              enter(url);
               setLinearSelection({ id: project.id, path: project.path, provider });
             }}
             disabled={pending || !entries}

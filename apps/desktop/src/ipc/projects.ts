@@ -79,7 +79,7 @@ export interface ProjectsClient {
     id: string,
     expectedPath: string,
     page: number,
-  ): Promise<[[string, string][], boolean]>;
+  ): Promise<[source: string, issues: [string, string][], more: boolean]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   taskPullRequestText(selection: TaskCheckoutSelection, base: string): Promise<string>;
   taskReviewFeedback(selection: TaskCheckoutSelection, head: string, pr: string): Promise<string>;
@@ -94,6 +94,7 @@ export interface ProjectsClient {
     id: string,
     expectedPath: string,
     expectedHost?: string,
+    githubSource?: string,
   ): Promise<[string, string[][] | null]>;
   createWorktreeWithSetup(
     id: string,
@@ -186,8 +187,10 @@ export const tauriProjects: ProjectsClient = {
     unwrap(commands.projectTaskReviewFeedback(selection, head, pr)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
-  worktreeSetup: (id, expectedPath, expectedHost) =>
-    unwrap(commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null)),
+  worktreeSetup: (id, expectedPath, expectedHost, githubSource) =>
+    unwrap(
+      commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null, githubSource ?? null),
+    ),
   createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject) =>
     unwrap(
       commands.projectCreateWorktreeWithSetup(

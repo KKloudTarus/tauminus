@@ -197,7 +197,9 @@ export class ProjectsStore {
     return this.#needClient().taskDiff(selection, path, scope);
   }
 
-  worktreeSetup(id: string, expectedPath: string, expectedHost?: string) {
+  worktreeSetup(id: string, expectedPath: string, expectedHost?: string, githubSource?: string) {
+    if (githubSource !== undefined)
+      return this.#needClient().worktreeSetup(id, expectedPath, expectedHost, githubSource);
     if (expectedHost !== undefined)
       return this.#needClient().worktreeSetup(id, expectedPath, expectedHost);
     return this.#needClient().worktreeSetup(id, expectedPath);

@@ -702,16 +702,16 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     linearIssues: async () => {
       throw new Error("Configure a Linear project for this repository.");
     },
-    githubIssues: async () => [[], false],
+    githubIssues: async () => ["", [], false],
     taskWorktrees: async (id) => worktrees.get(worktreeKey(find(id))) ?? [],
-    worktreeSetup: async (id, expectedPath, expectedHost) => {
+    worktreeSetup: async (id, expectedPath, expectedHost, githubSource) => {
       const project = find(id);
       if (project.path !== expectedPath || project.host !== (expectedHost ?? null))
         return fail(
           "invalid_argument",
           "The project folder changed. Reopen Task worktrees to review the new location.",
         );
-      return [project.host === null ? "" : worktreeKey(project), []];
+      return [githubSource ?? (project.host === null ? "" : worktreeKey(project)), []];
     },
     createWorktreeWithSetup: async () =>
       fail("unavailable", "Local worktree setup is unavailable in this build."),

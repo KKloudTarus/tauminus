@@ -228,35 +228,41 @@ impl Projects {
         Ok(root.root)
     }
 
-    /// Read a single bounded page from GitHub using the local user's authenticated CLI.
+    /// List issues together with the checkout and canonical repository that supplied them.
     pub async fn github_issues(
         &self,
         id: &ProjectId,
         expected_path: &str,
         page: u32,
-    ) -> Result<(Vec<(String, String)>, bool), TaskWorktreeError> {
-        use tauminus_domain::forge::github_repository;
+    ) -> Result<(String, Vec<(String, String)>, bool), TaskWorktreeError> {
         if page == 0 {
             return Err(TaskWorktreeError::IssueList);
         }
         let root = self.local_task_root(id, Some(expected_path)).await?;
-        // Check the durable project on both sides of the network wait without holding its writer lock.
-        drop(self.hold_task_project(id, &root).await?);
-        let origin = || async {
-            self.git_line_or_unreachable(
-                &HostRef::Local,
-                &root,
-                &["remote", "get-url", "origin"],
-                true,
-            )
+        let bound = self
+            .exec
+            .bind(&HostRef::Local, false)
             .await
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(github_repository)
-            .ok_or(TaskWorktreeError::GithubOrigin)
+            .map_err(TaskWorktreeError::Execution)?;
+        let source = async || {
+            let _guard = self.hold_task_project(id, &root).await?;
+            let (identity, mut pins) = setup::source_pins(bound.as_ref(), &root).await?;
+            github_issue_source(bound.as_ref(), &root, &identity, &mut pins).await
         };
-        let repo = origin().await?;
+        let (repo, selected) = source().await?;
+        // Release the project lock while the forge performs network I/O.
+        let (entries, more) = self.github_issue_page(&repo, page).await?;
+        if source().await?.1 != selected {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        Ok((selected, entries, more))
+    }
+
+    pub(super) async fn github_issue_page(
+        &self,
+        repo: &str,
+        page: u32,
+    ) -> Result<(Vec<(String, String)>, bool), TaskWorktreeError> {
         let endpoint = format!("repos/{repo}/issues?state=open&per_page=50&page={page}");
         let mut request = crate::ports::ExecRequest::new(vec![
             "gh".into(),
@@ -297,10 +303,6 @@ impl Projects {
                 )
             })
             .collect();
-        if origin().await? != repo {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
-        let _guard = self.hold_task_project(id, &root).await?;
         Ok((entries, more))
     }
 
@@ -1051,6 +1053,30 @@ async fn directory_pin(
         path: path.as_str().to_owned(),
         id: directory_identity(bound, path).await?,
     })
+}
+
+/// Attach the local Git config to the checkout pins before reading the effective origin.
+async fn github_issue_source(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    identity: &str,
+    pins: &mut Vec<PathPin>,
+) -> Result<(String, String), TaskWorktreeError> {
+    let metadata = worktree_repository(bound, root, pins, None).await?;
+    let config_path = git_path(&metadata.common_dir, "config")?;
+    let config = inspect_git_file(bound, &config_path).await?;
+    pins.push(file_pin(&config_path, &config));
+    let origin = pinned_read(bound, root, &["remote", "get-url", "origin"], 8192, pins)
+        .await
+        .map_err(|_| TaskWorktreeError::GithubOrigin)?;
+    let repo = std::str::from_utf8(&origin.stdout)
+        .ok()
+        .and_then(|line| {
+            tauminus_domain::forge::github_repository(line.trim_end_matches(['\n', '\r']))
+        })
+        .ok_or(TaskWorktreeError::GithubOrigin)?;
+    let source = format!("github:{repo}:{identity}");
+    Ok((repo, source))
 }
 
 async fn directory_identity(

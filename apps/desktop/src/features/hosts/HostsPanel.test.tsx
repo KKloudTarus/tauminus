@@ -1510,15 +1510,18 @@ describe("HostsPanel", () => {
   });
 
   it("lists GitHub issues for the chosen project and creates only the selected task", async () => {
+    const source = "github:octo/notes:checkout-one";
     const githubIssues = vi
       .fn<ProjectsClient["githubIssues"]>()
       .mockRejectedValueOnce(new Error("GitHub CLI unavailable"))
-      .mockResolvedValueOnce([[], true])
+      .mockResolvedValueOnce([source, [], true])
       .mockResolvedValueOnce([
+        source,
         [["https://github.com/octo/notes/issues/71", "Fix wrapped lines"]],
         false,
       ]);
-    const { app, projects } = await setup({ githubIssues });
+    const worktreeSetup = vi.fn<ProjectsClient["worktreeSetup"]>().mockResolvedValue([source, []]);
+    const { app, projects } = await setup({ githubIssues, worktreeSetup });
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     await show(app);
     await page.getByRole("button", { name: "More actions for Notes" }).click();
@@ -1544,7 +1547,48 @@ describe("HostsPanel", () => {
     await expect
       .element(page.getByRole("treeitem", { name: "task/gh-71", exact: true }))
       .toBeVisible();
+    expect(worktreeSetup).toHaveBeenCalledWith(added.id, added.path, undefined, source);
     expect((await projects.taskWorktrees(added.id))[0]?.path).toBe("/home/me/notes-task-gh-71");
+  });
+
+  it("refuses a changed GitHub selection and lets a new manual name use the current checkout", async () => {
+    const source = "github:octo/notes:old-checkout";
+    const githubIssues = vi
+      .fn<ProjectsClient["githubIssues"]>()
+      .mockResolvedValue([
+        source,
+        [["https://github.com/octo/notes/issues/71", "Fix wrapped lines"]],
+        false,
+      ]);
+    const worktreeSetup = vi
+      .fn<ProjectsClient["worktreeSetup"]>()
+      .mockRejectedValueOnce(new Error("The project folder changed."))
+      .mockResolvedValue(["new-checkout", []]);
+    const { app, projects } = await setup({ githubIssues, worktreeSetup });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    await dialog.getByRole("button", { name: "List open issues" }).click();
+    await dialog.getByRole("button", { name: "#71 Fix wrapped lines" }).click();
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect
+      .element(dialog.getByRole("alert"))
+      .toHaveTextContent("The project folder changed.");
+    expect(await projects.taskWorktrees(added.id)).toEqual([]);
+    await dialog.getByRole("textbox", { name: "Task name" }).fill("manual");
+    await dialog.getByRole("button", { name: "Create worktree" }).click();
+    await expect
+      .element(page.getByRole("treeitem", { name: "task/manual", exact: true }))
+      .toBeVisible();
+    expect(worktreeSetup.mock.calls).toEqual([
+      [added.id, added.path, undefined, source],
+      [added.id, added.path],
+    ]);
+    expect((await projects.taskWorktrees(added.id)).map((task) => task.branch)).toEqual([
+      "task/manual",
+    ]);
   });
 
   it("checks the selected task port once per request and replaces the previous conflict result", async () => {

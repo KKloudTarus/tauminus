@@ -679,7 +679,7 @@ pub(crate) async fn project_github_issues(
     id: String,
     expected_path: String,
     page: u32,
-) -> Result<(Vec<(String, String)>, bool), CommandError> {
+) -> Result<(String, Vec<(String, String)>, bool), CommandError> {
     state
         .projects()?
         .github_issues(&project_id(&id)?, &expected_path, page)
@@ -750,8 +750,12 @@ pub(crate) async fn project_worktree_setup(
     id: String,
     expected_path: String,
     expected_host: Option<String>,
+    github_source: Option<String>,
 ) -> Result<(String, Option<Vec<Vec<String>>>), CommandError> {
     if let Some(host) = expected_host {
+        if github_source.is_some() {
+            return Err(invalid("Select a GitHub issue from this project again."));
+        }
         let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
         let origin = state
             .projects()?
@@ -762,7 +766,7 @@ pub(crate) async fn project_worktree_setup(
     }
     state
         .projects()?
-        .worktree_setup(&project_id(&id)?, &expected_path)
+        .worktree_setup(&project_id(&id)?, &expected_path, github_source.as_deref())
         .await
         .map_err(invalid)
 }

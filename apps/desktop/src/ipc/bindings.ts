@@ -304,10 +304,10 @@ export const commands = {
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectLinearIssues: (id: string, expectedPath: string, expectedProject: string | null, after: string | null) => typedError<[string, ([string, string])[], string | null], CommandError>(__TAURI_INVOKE("project_linear_issues", { id, expectedPath, expectedProject, after })),
-	projectGithubIssues: (id: string, expectedPath: string, page: number) => typedError<[([string, string])[], boolean], CommandError>(__TAURI_INVOKE("project_github_issues", { id, expectedPath, page })),
+	projectGithubIssues: (id: string, expectedPath: string, page: number) => typedError<[string, ([string, string])[], boolean], CommandError>(__TAURI_INVOKE("project_github_issues", { id, expectedPath, page })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView_Serialize[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string, linearProject: string | null, reviewedOrigin: string | null, expectedHost: string | null) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name, linearProject, reviewedOrigin, expectedHost })),
-	projectWorktreeSetup: (id: string, expectedPath: string, expectedHost: string | null) => typedError<[string, string[][] | null], CommandError>(__TAURI_INVOKE("project_worktree_setup", { id, expectedPath, expectedHost })),
+	projectWorktreeSetup: (id: string, expectedPath: string, expectedHost: string | null, githubSource: string | null) => typedError<[string, string[][] | null], CommandError>(__TAURI_INVOKE("project_worktree_setup", { id, expectedPath, expectedHost, githubSource })),
 	projectCreateWorktreeWithSetup: (id: string, expectedPath: string, name: string, linearProject: string | null, reviewed: [string, string[][]]) => typedError<[TaskWorktreeView_Serialize, string | null], CommandError>(__TAURI_INVOKE("project_create_worktree_with_setup", { id, expectedPath, name, linearProject, reviewed })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	projectTaskStatus: (selection: TaskCheckoutSelection) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("project_task_status", { selection })),
