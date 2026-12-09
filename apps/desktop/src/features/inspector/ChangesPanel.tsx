@@ -232,8 +232,7 @@ export function ChangesPanel({
           {status.branch.name && status.branch.oid && !status.stale && (
             <PullRequestDraft
               key={JSON.stringify([project, projectRoot, status.branch.name, status.branch.oid])}
-              git={git}
-              project={project}
+              compare={(base) => git.pullRequestText(project, base)}
             />
           )}
           {groups.map((group) => {

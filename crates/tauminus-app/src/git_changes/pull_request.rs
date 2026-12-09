@@ -19,9 +19,19 @@ impl GitChanges {
         scope: &ProjectScope,
         base: &str,
     ) -> Result<String, GitError> {
+        self.pinned_pull_request_text(id, scope, base, &[]).await
+    }
+
+    pub(crate) async fn pinned_pull_request_text(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        base: &str,
+        pins: &[crate::ports::PathPin],
+    ) -> Result<String, GitError> {
         let state = self.project(id, scope)?;
         let _operation = state.operation.lock().await;
-        let host = GitHost::inspect(&*self.exec, &state, false).await?;
+        let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, false, pins).await?;
         host.pull_request_text(base).await
     }
 }

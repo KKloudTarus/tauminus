@@ -117,6 +117,10 @@ export class ProjectsStore {
     return this.#needClient().taskWorktrees(id);
   }
 
+  taskPullRequestText(selection: TaskCheckoutSelection, base: string) {
+    return this.#needClient().taskPullRequestText(selection, base);
+  }
+
   taskStatus(selection: TaskCheckoutSelection) {
     return this.#needClient().taskStatus(selection);
   }

@@ -3,6 +3,7 @@
 
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
+import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import type { GitClient, GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
 import type { Workbench } from "@/app/workbench.ts";
@@ -343,6 +344,12 @@ export function TaskWorktreeDetails({
         <output>Reading changes…</output>
       ) : (
         <>
+          {status.branch.oid && !status.stale && (
+            <PullRequestDraft
+              key={status.branch.oid}
+              compare={(base) => shell.projects.taskPullRequestText(selection, base)}
+            />
+          )}
           <h3>Changes</h3>
           {status.truncated && <output>Git returned a partial list of changes.</output>}
           {!status.truncated && !status.entries.length && <p>No changes in this checkout.</p>}

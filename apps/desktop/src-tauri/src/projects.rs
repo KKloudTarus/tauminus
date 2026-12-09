@@ -749,6 +749,21 @@ pub(crate) async fn project_task_diff(
         .map_err(Into::into)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_pull_request_text(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    base: String,
+) -> Result<String, CommandError> {
+    selection
+        .resolve(&state)
+        .await?
+        .pull_request_text(&base)
+        .await
+        .map_err(Into::into)
+}
+
 /// The forge of a project's `origin` remote. The remote itself stays in the
 /// backend: it can hold a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useState } from "react";
-import type { GitClient } from "@/ipc/git.ts";
 
 /** Mounted per checkout and head. The comparison reads committed Git objects only. */
-export function PullRequestDraft({ git, project }: { git: GitClient; project: string }) {
+export function PullRequestDraft({ compare }: { compare: (base: string) => Promise<string> }) {
   const [open, setOpen] = useState(false);
   const [base, setBase] = useState("");
   const [text, setText] = useState<string>();
@@ -16,7 +15,7 @@ export function PullRequestDraft({ git, project }: { git: GitClient; project: st
     setPending(true);
     setError("");
     try {
-      setText(await git.pullRequestText(project, base.trim()));
+      setText(await compare(base.trim()));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not compare the branches");
     } finally {

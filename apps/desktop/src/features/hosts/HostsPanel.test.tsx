@@ -82,6 +82,7 @@ interface Options {
   removeWorktree?: ProjectsClient["removeWorktree"];
   taskStatus?: ProjectsClient["taskStatus"];
   taskDiff?: ProjectsClient["taskDiff"];
+  taskPullRequestText?: ProjectsClient["taskPullRequestText"];
   taskWorktrees?: ProjectsClient["taskWorktrees"];
   remove?: ProjectsClient["remove"];
   /** Wraps the sessions, such as to count the closes. */
@@ -142,6 +143,7 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.removeWorktree && { removeWorktree: options.removeWorktree }),
       ...(options.taskStatus && { taskStatus: options.taskStatus }),
       ...(options.taskDiff && { taskDiff: options.taskDiff }),
+      ...(options.taskPullRequestText && { taskPullRequestText: options.taskPullRequestText }),
       ...(options.taskWorktrees && { taskWorktrees: options.taskWorktrees }),
       ...(options.remove && { remove: options.remove }),
     },
@@ -1311,7 +1313,7 @@ describe("HostsPanel", () => {
         repoRoot: selection.path,
         branch: {
           name: selection.branch,
-          oid: null,
+          oid: "a".repeat(40),
           detached: false,
           upstream: null,
           ahead: 0,
@@ -1369,7 +1371,17 @@ describe("HostsPanel", () => {
             release = resolve;
           }),
       );
-    const { app, projects } = await setup({ taskStatus, taskDiff });
+    let finishDraft!: (text: string) => void;
+    const taskPullRequestText = vi
+      .fn<ProjectsClient["taskPullRequestText"]>()
+      .mockResolvedValueOnce("Committed changes on task/release-notes")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishDraft = resolve;
+          }),
+      );
+    const { app, projects } = await setup({ taskStatus, taskDiff, taskPullRequestText });
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     await show(app);
     await page.getByRole("button", { name: "More actions for Notes" }).click();
@@ -1395,6 +1407,19 @@ describe("HostsPanel", () => {
     const [task] = await projects.taskWorktrees(added.id);
     expect(task).toBeDefined();
     const selection = { projectId: added.id, projectPath: added.path, ...task! };
+    await details.getByRole("button", { name: "Draft pull request" }).click();
+    await details.getByRole("textbox", { name: "Base branch" }).fill("main");
+    await details.getByRole("button", { name: "Generate from committed changes" }).click();
+    const description = details.getByRole("textbox", { name: "Pull request description" });
+    await expect.element(description).toHaveValue("Committed changes on task/release-notes");
+    await description.fill("Reviewed changes on the selected task");
+    expect(taskPullRequestText.mock.calls).toEqual([[selection, "main"]]);
+    await details.getByRole("button", { name: "Discard draft and compare again" }).click();
+    await details.getByRole("button", { name: "Generate from committed changes" }).click();
+    expect(taskPullRequestText.mock.calls).toEqual([
+      [selection, "main"],
+      [selection, "main"],
+    ]);
     expect(taskStatus).toHaveBeenCalledWith(selection);
     expect(taskDiff).toHaveBeenCalledWith(selection, "tracked.txt", "unstaged");
     await details.getByRole("button", { name: /other.txt/ }).click();
@@ -1413,6 +1438,15 @@ describe("HostsPanel", () => {
     await expect.element(details.getByRole("button", { name: /tracked.txt/ })).toBeVisible();
     await expect.element(page.getByText("late task result")).not.toBeInTheDocument();
     expect(taskStatus).toHaveBeenLastCalledWith({ ...selection, identity: "replacement" });
+    await details.getByRole("button", { name: "Draft pull request" }).click();
+    finishDraft("draft from previously selected checkout");
+    await vi.waitFor(() => {
+      expect(details.element().querySelector("textarea")).toBeNull();
+      expect(details.element().textContent).not.toContain(
+        "draft from previously selected checkout",
+      );
+    });
+    await expect.element(details.getByRole("textbox", { name: "Base branch" })).toHaveValue("");
   });
 
   it("cancels worktree removal without changing the checkout list", async () => {

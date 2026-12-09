@@ -38,12 +38,30 @@ fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() 
             json!({"selection":selection,"path":"tracked.txt","scope":scope}),
         )
     };
+    let draft = |selection: &serde_json::Value| {
+        call(
+            &fixture.app,
+            "project_task_pull_request_text",
+            json!({"selection":selection,"base":"draft-base"}),
+        )
+    };
+    run_test_git(checkout, &["branch", "draft-base", "HEAD"]);
+    assert!(draft(&selection).is_err());
+    std::fs::write(checkout.join("committed-in-task.txt"), b"committed\n").unwrap();
+    run_test_git(checkout, &["add", "committed-in-task.txt"]);
+    run_test_git(checkout, &["commit", "-m", "task change"]);
     std::fs::write(fixture.root.join("tracked.txt"), b"parent change\n").unwrap();
     std::fs::write(fixture.root.join("parent-only.txt"), b"parent only").unwrap();
     std::fs::write(checkout.join("tracked.txt"), b"task index\n").unwrap();
     run_test_git(checkout, &["add", "tracked.txt"]);
     std::fs::write(checkout.join("tracked.txt"), b"task working tree\n").unwrap();
     std::fs::write(checkout.join("task-only.txt"), b"task only").unwrap();
+    let description = draft(&selection).unwrap();
+    let description = description.as_str().unwrap();
+    assert!(description.contains("Head: task/review"));
+    assert!(description.contains("committed-in-task.txt  (+1, -0)"));
+    assert!(!description.contains("parent-only.txt"));
+    assert!(!description.contains("tracked.txt"));
     let result = status(&selection).unwrap();
     assert_eq!(result["branch"]["name"], "task/review");
     assert_eq!(result["repoRoot"], fixture.tree["path"]);
@@ -100,6 +118,7 @@ fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() 
     std::fs::write(checkout.join("tracked.txt"), b"replacement checkout\n").unwrap();
     assert!(status(&selection).is_err());
     assert!(diff(&selection, "unstaged").is_err());
+    assert!(draft(&selection).is_err());
     selection["identity"] = fixture.list()[0]["identity"].clone();
     assert!(diff(&selection, "unstaged").is_ok());
 

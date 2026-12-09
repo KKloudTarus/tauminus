@@ -52,6 +52,15 @@ impl TaskCheckout {
         Ok(diff)
     }
 
+    pub async fn pull_request_text(&self, base: &str) -> Result<String, GitError> {
+        let text = self
+            .git
+            .pinned_pull_request_text(&self.project, &self.scope, base, &self.pins)
+            .await?;
+        self.confirm_identity().await?;
+        Ok(text)
+    }
+
     async fn confirm_identity(&self) -> Result<(), GitError> {
         if checkout_identity(self.bound.as_ref(), &self.scope.root)
             .await

@@ -171,6 +171,7 @@ macro_rules! registered_commands {
             projects::project_remove_worktree,
             projects::project_task_status,
             projects::project_task_diff,
+            projects::project_task_pull_request_text,
             projects::project_forge,
             projects::forge_avatar,
             projects::project_browse,
