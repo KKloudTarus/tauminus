@@ -333,6 +333,7 @@ fn serve(
 <span style="position:relative;display:inline-block;width:100px;height:20px;clip-path:circle(2px at 2px 2px)"><span style="position:absolute;left:70px">unpainted-circle-corner</span></span>
 <span style="display:inline-block;overflow:hidden;transform:translate(2px,1px)">translated-visible-sample</span>
 <span style="filter:opacity(0)">filtered-private-sample</span><span>visible-filter-sibling</span>
+<span style="mask-image:linear-gradient(transparent, transparent)"><b>masked-sample</b></span><span>visible-mask-sibling</span>
 <span style="position:absolute;clip:rect(0 0 0 0)">legacy-clip-sample</span>
 <span style="clip-path:polygon(0 0,0 0,0 0)">polygon-sample</span>
 <span style="clip-path:inset(20% round 8px)">rounded-inset-sample</span>
@@ -1318,6 +1319,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
             );
             assert!(html.contains("Visible summary") && html.contains("visible-expanded-content"));
             assert!(html.contains("visible-filter-sibling"), "{html}");
+            assert!(html.contains("visible-mask-sibling"), "{html}");
             assert!(
                 html.contains("narrow-visible-sample")
                     && html.contains("pointer-transparent-sample"),
@@ -1340,6 +1342,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                 "unslotted-text-sample",
                 "unslotted-element-sample",
                 "filtered-private-sample",
+                "masked-sample",
                 "never-send-sample",
                 "canvas-fallback-sample",
                 "comment-sample",
