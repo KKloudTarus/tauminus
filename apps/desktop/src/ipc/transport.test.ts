@@ -280,7 +280,8 @@ it.each(["direct", "fallback"] as const)(
           if (transport === "fallback") throw new Error("offline");
           return new Response(null, { status: 405 });
         }
-        const parsed: { plan: number } = JSON.parse(String(options?.body));
+        if (typeof options?.body !== "string") throw new Error("Expected a JSON release request");
+        const parsed: { plan: number } = JSON.parse(options.body);
         live.delete(parsed.plan);
         releases++;
         return new Promise<Response>((_resolve, reject) => {
@@ -312,12 +313,12 @@ it.each(["direct", "fallback"] as const)(
         withFileAccess(client, [{ session: null, paths: ["/notes"], access: "read" }], enqueue),
       ).resolves.toBe(42);
       if (transport === "fallback") {
-        await vi.waitFor(() => expect(commandAt(receiver)).not.toBeNull());
+        await vi.waitUntil(() => commandAt(receiver) !== null);
         const first = await take(receiver);
         live.delete(17);
         releases++;
         receiver.evaluate(nativeSignal(receiver.epoch, first.ticket, 2, "accepted"));
-      } else await vi.waitFor(() => expect(releases).toBe(1));
+      } else await vi.waitUntil(() => releases === 1);
       expect(live.has(17)).toBe(false);
       await vi.advanceTimersByTimeAsync(5000);
       expect(receiver.runCallback).toHaveBeenCalledExactlyOnceWith(
@@ -366,7 +367,7 @@ it.each(["direct", "fallback"] as const)(
         await sent;
         ({ ticket } = await take(receiver));
         receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "accepted"));
-      } else await vi.waitFor(() => expect(finish).toBeDefined());
+      } else await vi.waitUntil(() => typeof finish === "function");
       await vi.advanceTimersByTimeAsync(180_000);
       expect(receiver.runCallback).not.toHaveBeenCalled();
       if (ticket) receiver.evaluate(nativeSignal(receiver.epoch, ticket, 1, "deliver", "17"));

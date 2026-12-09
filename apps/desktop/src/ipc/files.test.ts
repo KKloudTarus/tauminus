@@ -67,8 +67,8 @@ describe("transfer plan release", () => {
       if (outcome === "success") enqueue.mockResolvedValue(42);
       else enqueue.mockRejectedValue(failure);
       const action = withFileAccess(client, requests, enqueue);
-      if (outcome === "success") await expect(action).resolves.toBe(42);
-      else await expect(action).rejects.toBe(failure);
+      const result = await action.catch((error: unknown) => error);
+      expect(result).toBe(outcome === "success" ? 42 : failure);
       expect(lookup(17)).toBe(17);
       await vi.advanceTimersByTimeAsync(1000);
       expect(releases).toBe(2);
