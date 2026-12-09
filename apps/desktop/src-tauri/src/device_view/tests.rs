@@ -3,7 +3,7 @@
 
 use super::*;
 
-const ANDROID: &str = "List of devices attached\n\
+pub(super) const ANDROID: &str = "List of devices attached\n\
     emulator-5554 device product:sdk model:SDK transport_id:3\n\
     emulator-5556 offline transport_id:4\n\
     192.0.2.1:5555 device model:SDK transport_id:5\n\
@@ -34,18 +34,6 @@ fn adb_uses_its_default_local_socket_and_ignores_inherited_server_settings() {
             "inherited {variable} must be removed"
         );
     }
-}
-
-#[test]
-fn adb_offers_only_an_online_emulator_transport() {
-    assert_eq!(
-        android_devices(ANDROID.as_bytes()).unwrap(),
-        [LocalDeviceViewTarget {
-            platform: LocalDeviceViewPlatform::Android,
-            name: "emulator-5554".into(),
-            id: "emulator-5554#3".into(),
-        }]
-    );
 }
 
 fn simulators() -> String {
@@ -120,37 +108,143 @@ mod process {
     }
 
     #[tokio::test]
-    async fn adb_capture_rechecks_replacement_and_uses_exact_transport_and_local_server() {
+    async fn android_verifies_the_host_process_and_the_guest_that_returns_the_frame() {
+        use std::net::Ipv4Addr;
+        use tokio::net::{TcpListener, TcpStream};
         let fixture = Fixture::new();
-        fs::write(fixture.0.join("devices"), ANDROID).unwrap();
-        fs::write(fixture.0.join("png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+        let dir = fixture.0.as_path();
+        let pid = std::process::id();
+        let launch = "ee15cea7-7ac0-4b12-9aa6-a14c18dfa52d";
+        let ad = |pid, launch| {
+            format!(
+                "port.serial=5554\ngrpc.jwks={}/{pid}/jwks/{launch}\n",
+                dir.display()
+            )
+        };
+        let filename = |pid| dir.join(format!("pid_{pid}.ini"));
+        fs::write(filename(pid), ad(pid, launch)).unwrap();
+        fs::write(dir.join("devices"), ANDROID).unwrap();
+        fs::write(dir.join("png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+        // This local process stands in for QEMU's user-mode network. The
+        // guest helper asks it to connect to the advertised host-loopback
+        // challenge port. The OS owner lookup must see our real PID.
+        let nat = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        fs::write(
+            dir.join("nat-port"),
+            nat.local_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        let relay = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt as _, BufReader};
+            while let Ok((guest, _)) = nat.accept().await {
+                let mut guest = BufReader::new(guest);
+                let mut port = String::new();
+                guest.read_line(&mut port).await.unwrap();
+                let guest = guest.get_mut();
+                let mut host =
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, port.trim().parse::<u16>().unwrap()))
+                        .await
+                        .unwrap();
+                tokio::io::copy(&mut host, guest).await.unwrap();
+            }
+        });
+        let toybox = dir.join("toybox");
+        fs::write(
+            &toybox,
+            r#"#!/usr/bin/env python3
+import pathlib,socket,sys
+assert sys.argv[1:7] == ["nc","-w","3","-q","3","10.0.2.2"]
+port = int(sys.argv[7])
+if pathlib.Path("other-process").exists():
+    sock = socket.create_connection(("127.0.0.1",port))
+else:
+    sock = socket.create_connection(("127.0.0.1",int(pathlib.Path("nat-port").read_text())))
+    sock.sendall((str(port)+"\n").encode())
+with sock:
+    sys.stdout.buffer.write(sock.makefile("rb").read())
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&toybox, fs::Permissions::from_mode(0o700)).unwrap();
+        let snap = dir.join("screencap");
+        fs::write(
+            &snap,
+            r#"#!/bin/sh
+[ "$1" = -p ] || exit 1
+echo capture >> calls
+if [ -e replace-during-frame ]; then cp replacement pid-file; fi
+cat png
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&snap, fs::Permissions::from_mode(0o700)).unwrap();
+        // Change the authoritative registration after the challenge and
+        // before the guest finishes writing its frame.
+        std::os::unix::fs::symlink(filename(pid), dir.join("pid-file")).unwrap();
+        fs::write(
+            dir.join("replacement"),
+            ad(pid, "ae15cea7-7ac0-4b12-9aa6-a14c18dfa52d"),
+        )
+        .unwrap();
         let path = fixture.tool(
             r#"
 case "$*" in
     "devices -l") cat devices ;;
-    "-t 3 exec-out screencap -p") echo capture >> calls; cat png ;;
-    *) exit 2 ;;
+    *) [ "$1 $2 $3 $4 $5" = "-t 3 exec-out sh -c" ] || exit 1
+       export PATH="$PWD:$PATH"
+       if [ -e wrong-frame ]; then
+           sh -c "$6" >/dev/null
+           cat png
+       else
+           exec sh -c "$6"
+       fi ;;
 esac"#,
         );
-        let platform = LocalDeviceViewPlatform::Android;
-        let list = listed(platform, &path).await.unwrap();
-        let id = &list[0].id;
-        assert_eq!(capture(platform, &path, id).await.unwrap(), PIXEL);
+        let inventory = || android::list(&path, ANDROID.as_bytes(), dir);
+        let found = inventory().await.unwrap();
+        assert_eq!(found.len(), 1);
+        let id = &found[0].id;
+        assert_eq!(
+            android::capture(&path, id, dir).await.unwrap(),
+            STANDARD.decode(PIXEL).unwrap()
+        );
+        fs::write(dir.join("wrong-frame"), "").unwrap();
+        assert!(android::capture(&path, id, dir).await.is_err());
+        fs::remove_file(dir.join("wrong-frame")).unwrap();
+        fs::write(dir.join("other-process"), "").unwrap();
+        assert!(inventory().await.unwrap().is_empty());
+        assert!(android::capture(&path, id, dir).await.is_err());
+        fs::remove_file(dir.join("other-process")).unwrap();
         fs::write(
-            fixture.0.join("devices"),
+            dir.join("devices"),
+            format!("{ANDROID}emulator-5554 offline transport_id:9\n"),
+        )
+        .unwrap();
+        assert!(android::capture(&path, id, dir).await.is_err());
+        fs::write(
+            dir.join("devices"),
+            format!("{ANDROID}192.0.2.99:5555 device transport_id:3\n"),
+        )
+        .unwrap();
+        assert!(android::capture(&path, id, dir).await.is_err());
+        fs::write(
+            dir.join("devices"),
             ANDROID.replace("transport_id:3", "transport_id:11"),
         )
         .unwrap();
-        for rejected in [id.as_str(), "192.0.2.1:5555", "-d", "emulator-5558#7"] {
-            assert_eq!(
-                capture(platform, &path, rejected).await.unwrap_err().code,
-                ErrorCode::NotFound
-            );
-        }
+        assert!(android::capture(&path, id, dir).await.is_err());
+        fs::write(dir.join("devices"), ANDROID).unwrap();
+        fs::write(filename(1), ad(1, launch)).unwrap();
+        assert!(inventory().await.unwrap().is_empty());
+        fs::remove_file(filename(1)).unwrap();
+        fs::write(dir.join("replace-during-frame"), "").unwrap();
+        assert!(android::capture(&path, id, dir).await.is_err());
+        assert!(android::capture(&path, id, dir).await.is_err());
         assert_eq!(
-            fs::read_to_string(fixture.0.join("calls")).unwrap(),
-            "capture\n"
+            fs::read_to_string(dir.join("calls")).unwrap(),
+            "capture\ncapture\ncapture\n"
         );
+        relay.abort();
     }
 
     #[tokio::test]

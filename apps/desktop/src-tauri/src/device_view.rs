@@ -181,42 +181,7 @@ async fn output(
     result
 }
 
-fn android_devices(bytes: &[u8]) -> Result<Vec<LocalDeviceViewTarget>, CommandError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| unavailable())?;
-    let mut lines = text.lines();
-    if lines.next() != Some("List of devices attached") {
-        return Err(unavailable());
-    }
-    Ok(lines
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let serial = fields.next()?;
-            let port = serial.strip_prefix("emulator-")?;
-            if !port.bytes().all(|b| b.is_ascii_digit())
-                || port.parse::<u16>().ok()? == 0
-                || fields.next()? != "device"
-                || fields.clone().any(|f| f.starts_with("usb:"))
-            {
-                return None;
-            }
-            // adb appends the transport ID. A restarted emulator that reuses this port no
-            // longer identifies the transport the user chose.
-            let transport = fields
-                .last()?
-                .strip_prefix("transport_id:")?
-                .parse::<u64>()
-                .ok()?;
-            if transport == 0 {
-                return None;
-            }
-            Some(LocalDeviceViewTarget {
-                platform: LocalDeviceViewPlatform::Android,
-                id: format!("{serial}#{transport}"),
-                name: serial.to_owned(),
-            })
-        })
-        .collect())
-}
+mod android;
 
 #[derive(Deserialize)]
 struct Simulators {
@@ -267,7 +232,12 @@ async fn listed(
     match platform {
         LocalDeviceViewPlatform::Android => {
             cmd.args(["devices", "-l"]);
-            android_devices(&output(cmd, LIST_LIMIT, TOOL_TIMEOUT).await?)
+            android::list(
+                path,
+                &output(cmd, LIST_LIMIT, TOOL_TIMEOUT).await?,
+                &android::discovery_dir(),
+            )
+            .await
         }
         LocalDeviceViewPlatform::Ios => {
             cmd.args(["list", "devices", "booted", "--json"]);
@@ -341,22 +311,21 @@ async fn capture(
     path: &Path,
     id: &str,
 ) -> Result<String, CommandError> {
-    let selected = listed(platform, path)
-        .await?
-        .into_iter()
-        .find(|d| d.id == id)
-        .ok_or_else(missing)?;
-    let mut cmd = command(platform, path);
-    match platform {
+    let bytes = match platform {
         LocalDeviceViewPlatform::Android => {
-            let (_, transport) = selected.id.split_once('#').ok_or_else(missing)?;
-            cmd.args(["-t", transport, "exec-out", "screencap", "-p"]);
+            android::capture(path, id, &android::discovery_dir()).await?
         }
         LocalDeviceViewPlatform::Ios => {
+            let selected = listed(platform, path)
+                .await?
+                .into_iter()
+                .find(|d| d.id == id)
+                .ok_or_else(missing)?;
+            let mut cmd = command(platform, path);
             cmd.args(["io", &selected.id, "screenshot", "--type=png", "-"]);
+            output(cmd, PNG_LIMIT, TOOL_TIMEOUT).await?
         }
-    }
-    let bytes = output(cmd, PNG_LIMIT, TOOL_TIMEOUT).await?;
+    };
     if !png(&bytes) {
         return Err(CommandError::new(
             ErrorCode::ProtocolError,
@@ -374,7 +343,7 @@ pub(crate) async fn device_view_capture(
     platform: LocalDeviceViewPlatform,
     id: String,
 ) -> Result<String, CommandError> {
-    if id.is_empty() || id.len() > 64 {
+    if id.is_empty() || id.len() > 80 {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
             "Invalid emulator identifier.",
