@@ -27,7 +27,8 @@ it("reads the phone's transfer on return without restarting it or leaving the br
   const files = fakeFiles();
   const hosts = fakeHosts();
   const host = (await hosts.saveHost({ label: "Build", address: "build.test" })).hosts[0]!.id;
-  const sessions = { ...fakeSessions, open: vi.fn(fakeSessions.open) };
+  const sessions = { ...fakeSessions };
+  const sessionOpen = vi.spyOn(sessions, "open");
   const shell = new Workbench({
     sessions,
     hosts,
@@ -75,7 +76,7 @@ it("reads the phone's transfer on return without restarting it or leaving the br
     expect(upload).toHaveBeenCalledTimes(1);
     expect(resume).not.toHaveBeenCalled();
     expect(retry).not.toHaveBeenCalled();
-    expect(sessions.open).not.toHaveBeenCalled();
+    expect(sessionOpen).not.toHaveBeenCalled();
     await phone.unmount();
     read.mockClear();
     show("hidden");
