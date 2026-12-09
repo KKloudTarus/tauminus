@@ -125,8 +125,7 @@ fn command(platform: LocalDeviceViewPlatform, executable: &Path) -> Command {
         cmd.env_remove("ADB_SERVER_SOCKET")
             .env_remove("ANDROID_ADB_SERVER_ADDRESS")
             .env_remove("ANDROID_ADB_SERVER_PORT")
-            .env_remove("ANDROID_SERIAL")
-            .args(["-H", "127.0.0.1", "-P", "5037"]);
+            .env_remove("ANDROID_SERIAL");
     } else {
         cmd.arg("simctl");
     }

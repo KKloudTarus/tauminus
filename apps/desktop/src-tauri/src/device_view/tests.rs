@@ -16,6 +16,27 @@ const PIXEL: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 #[test]
+fn adb_uses_its_default_local_socket_and_ignores_inherited_server_settings() {
+    let cmd = command(LocalDeviceViewPlatform::Android, Path::new("adb"));
+    let cmd = cmd.as_std();
+    // ADB treats an explicit numeric -H as a remote server and refuses to
+    // start a daemon when an emulator has outlived the previous local daemon.
+    assert_eq!(cmd.get_args().count(), 0);
+    for variable in [
+        "ADB_SERVER_SOCKET",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ANDROID_ADB_SERVER_PORT",
+        "ANDROID_SERIAL",
+    ] {
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == variable && value.is_none()),
+            "inherited {variable} must be removed"
+        );
+    }
+}
+
+#[test]
 fn adb_offers_only_an_online_emulator_transport() {
     assert_eq!(
         android_devices(ANDROID.as_bytes()).unwrap(),
@@ -106,8 +127,8 @@ mod process {
         let path = fixture.tool(
             r#"
 case "$*" in
-    "-H 127.0.0.1 -P 5037 devices -l") cat devices ;;
-    "-H 127.0.0.1 -P 5037 -t 3 exec-out screencap -p") echo capture >> calls; cat png ;;
+    "devices -l") cat devices ;;
+    "-t 3 exec-out screencap -p") echo capture >> calls; cat png ;;
     *) exit 2 ;;
 esac"#,
         );
