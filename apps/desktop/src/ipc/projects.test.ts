@@ -23,6 +23,7 @@ vi.mock("./bindings.ts", () => {
   return {
     commands: {
       projectsList: record("projectsList"),
+      localTerminalProjectIds: record("localTerminalProjectIds"),
       projectAdd: record("projectAdd"),
       projectRename: record("projectRename"),
       projectSetPath: record("projectSetPath"),
@@ -57,6 +58,7 @@ describe("tauriProjects", () => {
     outcome.value = { status: "ok", data: [] };
     await tauriProjects.list();
     await tauriProjects.list({ refresh: true });
+    await tauriProjects.localTerminalProjectIds();
     await tauriProjects.add({ host: "web", path: "/srv/api" });
     await tauriProjects.rename("p1", "api");
     await tauriProjects.setPath("p1", "/srv/web");
@@ -68,6 +70,7 @@ describe("tauriProjects", () => {
     expect(calls).toEqual([
       ["projectsList", [false]],
       ["projectsList", [true]],
+      ["localTerminalProjectIds", []],
       ["projectAdd", [{ host: "web", path: "/srv/api" }]],
       ["projectRename", ["p1", "api"]],
       ["projectSetPath", ["p1", "/srv/web"]],

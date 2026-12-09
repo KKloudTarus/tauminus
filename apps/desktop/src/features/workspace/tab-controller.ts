@@ -898,15 +898,9 @@ export class TabController {
     };
     let project = activeProject();
     if (project !== HOME_PROJECT && this.#projects) {
-      const listed = await this.#projects.list().then(
-        (projects) => projects,
-        () => null,
-      );
+      const listed = await this.#projects.localTerminalProjectIds().catch(() => null);
       project = activeProject();
-      const gone =
-        listed !== null &&
-        project !== HOME_PROJECT &&
-        !listed.some((p) => p.id === project && p.host === null);
+      const gone = listed !== null && project !== HOME_PROJECT && !listed.includes(project);
       if (gone) project = HOME_PROJECT;
     }
     const placement: Placement = { host: null, project, kind: "terminal" };

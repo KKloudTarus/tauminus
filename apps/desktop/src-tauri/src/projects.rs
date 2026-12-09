@@ -463,6 +463,20 @@ pub(crate) async fn projects_list(
     Ok(views(projects).await)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn local_terminal_project_ids(
+    state: State<'_, ProjectsState>,
+) -> Result<Vec<String>, CommandError> {
+    Ok(state
+        .projects()?
+        .local_terminal_project_ids()
+        .await?
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect())
+}
+
 /// Adds a project after checking that the folder exists and can be listed,
 /// and reads its Git root and branch. A folder that fails the check is an
 /// `invalid_argument` error whose message starts with `path:`.
@@ -661,6 +675,30 @@ pub(crate) async fn project_create_worktree(
         .create_task_worktree(&project_id(&id)?, &expected_path, &name)
         .await
         .map(Into::into)
+        .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_remove_worktree(
+    state: State<'_, ProjectsState>,
+    id: String,
+    expected_path: String,
+    branch: String,
+    path: String,
+) -> Result<String, CommandError> {
+    state
+        .projects()?
+        .remove_task_worktree(
+            &project_id(&id)?,
+            &expected_path,
+            &branch,
+            &path,
+            Arc::new(tauminus_pty::LocalProjectFs::new()),
+            rand::random(),
+        )
+        .await
+        .map(|path| path.to_string())
         .map_err(invalid)
 }
 
