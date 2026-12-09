@@ -667,6 +667,11 @@ export const commands = {
 	cloudPreview: (ask: CloudAsk) => typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
 	/**  Imports the listing preview `token` showed. */
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
+	cloudMachineScopes: () => typedError<CloudMachineScope[], CommandError>(__TAURI_INVOKE("cloud_machine_scopes")),
+	cloudMachineList: (scope: CloudMachineScope) => typedError<CloudMachineView[], CommandError>(__TAURI_INVOKE("cloud_machine_list", { scope })),
+	cloudMachineCreate: (ask: CloudMachineAsk) => typedError<CloudMachineView, CommandError>(__TAURI_INVOKE("cloud_machine_create", { ask })),
+	cloudMachineTerminate: (machine: CloudMachineView) => typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_terminate", { machine })),
+	cloudMachineSsh: (machine: CloudMachineView) => typedError<CloudMachineSshView, CommandError>(__TAURI_INVOKE("cloud_machine_ssh", { machine })),
 	/**
 	 *  Returns the running application's version string and any staged update
 	 *  recovered on startup that can be retried offline. Only re-inspects the
@@ -1513,6 +1518,38 @@ export type CloudCounts = {
 	back: number,
 	gone: number,
 	skipped: number,
+};
+
+export type CloudMachineAsk = {
+	scope: CloudMachineScope,
+	worktree: string,
+	imageId: string,
+	instanceType: string,
+	subnetId: string,
+	securityGroupId: string,
+	keyName: string,
+	ttlHours: number,
+};
+
+export type CloudMachineScope = {
+	profile: string,
+	account: string,
+	region: string,
+};
+
+export type CloudMachineSshView = {
+	address: string,
+	hostKey: string,
+	configPath: string,
+};
+
+export type CloudMachineView = {
+	scope: CloudMachineScope,
+	worktree: string,
+	instanceId: string,
+	clientToken: string,
+	expiresAt: number,
+	address: string | null,
 };
 
 export type CloudMoved = {

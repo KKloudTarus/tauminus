@@ -12,6 +12,7 @@ import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
+import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -70,6 +71,7 @@ interface Setup {
 }
 
 interface Options {
+  cloudMachines?: CloudMachinesClient;
   layout?: FakeLayout;
   tabs?: boolean;
   /** Tags `prod` on web, which turns its guard on. */
@@ -138,6 +140,7 @@ async function setup(options: Options = {}): Promise<Setup> {
       ...(options.remove && { remove: options.remove }),
     },
     hosts: options.hostsClient ? options.hostsClient(hosts) : hosts,
+    cloudMachines: options.cloudMachines,
     layout,
     vault: fakeVault(),
     ...(options.inventory && { inventory: options.inventory }),
@@ -859,6 +862,23 @@ describe("HostsPanel", () => {
     expect(names()).toEqual(["This computer", "web"]);
     expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual(before);
     expect(app.workspace.activeTab?.id).toBe(before[0]);
+  });
+
+  it("opens the EC2 worktree machine inventory from the Hosts menu", async () => {
+    const client = {
+      scopes: vi.fn<CloudMachinesClient["scopes"]>(async () => []),
+      list: vi.fn<CloudMachinesClient["list"]>(async () => []),
+      create: vi.fn<CloudMachinesClient["create"]>(),
+      terminate: vi.fn<CloudMachinesClient["terminate"]>(),
+      ssh: vi.fn<CloudMachinesClient["ssh"]>(),
+    } satisfies CloudMachinesClient;
+    const { app } = await setup({ cloudMachines: client });
+    await show(app);
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Worktree machines" }).click();
+    await expect.element(page.getByRole("dialog", { name: "Worktree machines" })).toBeVisible();
+    expect(client.create).not.toHaveBeenCalled();
+    expect(client.terminate).not.toHaveBeenCalled();
   });
 
   it("expands everything from the header menu", async () => {
