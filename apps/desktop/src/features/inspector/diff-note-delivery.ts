@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
+import { TaskLineDrafts } from "../hosts/task-line-drafts.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { WorkbenchOptions } from "@/app/window-state.ts";
 import { statusWord, type ListedAgent } from "@/features/agents/agents-list.ts";
@@ -33,6 +34,7 @@ export interface ProjectAgentTarget {
 }
 
 export class DiffNoteDelivery {
+  readonly taskDrafts = new TaskLineDrafts();
   readonly client: DiffNotesClient | undefined;
   readonly #app: Workbench;
   readonly #taskRuntime = new WeakMap<

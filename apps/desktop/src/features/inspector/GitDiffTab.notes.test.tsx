@@ -23,7 +23,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects, type FakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { GitDiffHunkView } from "@/ipc/git.ts";
+import type { GitDiffHunkView, GitDiffView } from "@/ipc/git.ts";
 import {
   MAX_DIFF_NOTE_BYTES,
   type AgentKeyView,
@@ -501,7 +501,15 @@ describe("GitDiffTab diff line notes", () => {
       read.mock.calls.every(([s]) => s.identity === task.identity && s.path === task.path),
     ).toBe(true);
   });
-  it.each(["deliver", "cancel", "replace checkout", "reconnect", "refuse", "replace range"])(
+  it.each([
+    "deliver",
+    "cancel",
+    "replace checkout",
+    "reconnect",
+    "refuse",
+    "replace range",
+    "change second line",
+  ])(
     "keeps committed line notes in the selected checkout through admission: %s",
     async (scenario) => {
       let release!: () => void;
@@ -597,39 +605,41 @@ describe("GitDiffTab diff line notes", () => {
         truncated: false,
       }));
       let ancestor = "common";
+      let secondLineChanged = false;
       const compare = vi
         .spyOn(shell.projects, "taskCommittedDiff")
         .mockImplementation(async (s) => [
           ancestor,
           s.identity,
-          [
-            {
-              path: "same.txt",
-              origPath: null,
-              content: {
-                kind: "patch",
-                stats: { additions: 1, deletions: 0, binary: false },
-                hunks: [
-                  {
-                    header: "@@ -0,0 +1 @@",
-                    oldStart: 0,
-                    newStart: 1,
-                    oldCount: 0,
-                    newCount: 1,
-                    lines: [
-                      {
-                        kind: "addition",
-                        oldLine: null,
-                        newLine: 1,
-                        text: s.identity + " committed",
-                        noNewline: false,
-                      },
-                    ],
-                  },
-                ],
-              },
+          ["same.txt", "next.txt"].map((path): GitDiffView => ({
+            path,
+            origPath: null,
+            content: {
+              kind: "patch",
+              stats: { additions: 1, deletions: 0, binary: false },
+              hunks: [
+                {
+                  header: "@@ -0,0 +1 @@",
+                  oldStart: 0,
+                  newStart: 1,
+                  oldCount: 0,
+                  newCount: 1,
+                  lines: [
+                    {
+                      kind: "addition",
+                      oldLine: null,
+                      newLine: 1,
+                      text:
+                        secondLineChanged && path === "next.txt"
+                          ? "updated"
+                          : s.identity + " committed " + path,
+                      noNewline: false,
+                    },
+                  ],
+                },
+              ],
             },
-          ],
+          })),
         ]);
       const props = { shell, project: added, onClose: () => {} };
       const view = await render(<CompareTaskWorktrees {...props} entries={tasks} />);
@@ -638,10 +648,18 @@ describe("GitDiffTab diff line notes", () => {
       const pane = view.getByRole("region", { name: first.branch });
       await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
       await pane.getByRole("textbox", { name: "Line note" }).fill("Check this line");
-      await pane.getByRole("button", { name: "Review line note" }).click();
-      const dialog = page.getByRole("dialog", { name: "Send task line note" });
+      await pane.getByRole("button", { name: "next.txt", exact: true }).click();
+      await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
+      await pane.getByRole("textbox", { name: "Line note" }).fill("Check the second file");
+      await pane.getByRole("button", { name: "same.txt", exact: true }).click();
+      await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
+      await expect
+        .element(pane.getByRole("textbox", { name: "Line note" }))
+        .toHaveValue("Check this line");
+      await pane.getByRole("button", { name: "Review 2 line notes" }).click();
+      const dialog = page.getByRole("dialog", { name: "Send task line notes" });
       const payload =
-        "task/first (common...first)\nsame.txt:L1\n> first committed\nCheck this line";
+        "task/first (common...first)\nsame.txt:L1\n> first committed same.txt\nCheck this line\n\ntask/first (common...first)\nnext.txt:L1\n> first committed next.txt\nCheck the second file";
       expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
       const send = vi.spyOn(shell.agentContext, "sendAgentContext");
       await dialog.getByRole("button", { name: "Send to agent" }).click();
@@ -667,6 +685,7 @@ describe("GitDiffTab diff line notes", () => {
       if (scenario === "refuse")
         compare.mockRejectedValueOnce(new Error("Selected connection changed"));
       if (scenario === "replace range") ancestor = "replacement ancestor";
+      if (scenario === "change second line") secondLineChanged = true;
       release();
       await Promise.allSettled([send.mock.results[0]!.value]);
       expect(writers).toEqual([
@@ -675,6 +694,11 @@ describe("GitDiffTab diff line notes", () => {
         [],
         ...(scenario === "reconnect" ? [[]] : []),
       ]);
+      if (scenario === "cancel" || scenario === "refuse") {
+        if (scenario === "refuse") await dialog.getByRole("button", { name: "Cancel" }).click();
+        await pane.getByRole("button", { name: "Review 2 line notes" }).click();
+        expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
+      }
       await root.unmount();
     },
   );

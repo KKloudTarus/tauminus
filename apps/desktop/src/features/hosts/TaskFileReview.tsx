@@ -1,12 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { Field, Textarea } from "@/design/Field.tsx";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import { SendNotesDialog } from "@/features/inspector/SendNotesDialog.tsx";
+import type { TaskLineDraft } from "./task-line-drafts.ts";
 import type { DiffNoteAnchor } from "@/features/inspector/diff-editor.ts";
 import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
@@ -40,9 +48,22 @@ export function TaskFileReview({
     }),
     [shell.projects, selection, scope, committedFile],
   );
-  const [anchor, setAnchor] = useState<DiffNoteAnchor>();
-  const [body, setBody] = useState("");
-  const [preview, setPreview] = useState<{ payload: string; targets: ProjectAgentTarget[] }>();
+  const store = shell.diffNotes.taskDrafts;
+  const checkoutKey = JSON.stringify([
+    selection.projectId,
+    selection.projectPath,
+    selection.identity,
+    selection.branch,
+    selection.path,
+  ]);
+  const notes = useSyncExternalStore(store.subscribe, () => store.read(checkoutKey));
+  const [editing, setEditing] = useState<TaskLineDraft>();
+  const draft = editing && (notes.find((note) => note.id === editing.id) ?? editing);
+  const [preview, setPreview] = useState<{
+    payload: string;
+    targets: ProjectAgentTarget[];
+    notes: readonly TaskLineDraft[];
+  }>();
   const [canCancel, setCanCancel] = useState(true);
   const [sent, setSent] = useState(false);
   const generation = useRef(0);
@@ -55,16 +76,32 @@ export function TaskFileReview({
     [],
   );
   useLayoutEffect(() => {
-    if (anchor && !preview) input.current?.focus();
-  }, [anchor, preview]);
-  const start = useCallback((line: DiffNoteAnchor, trigger: HTMLButtonElement) => {
-    generation.current++;
-    opener.current = trigger;
-    setSent(false);
-    setBody("");
-    setPreview(undefined);
-    setAnchor(line);
-  }, []);
+    if (editing && !preview) input.current?.focus();
+  }, [editing, preview]);
+  const base = comparison?.base;
+  const mergeBase = comparison?.mergeBase;
+  const start = useCallback(
+    (anchor: DiffNoteAnchor, trigger: HTMLButtonElement) => {
+      if (!head) return;
+      generation.current++;
+      opener.current = trigger;
+      setSent(false);
+      setPreview(undefined);
+      const id = JSON.stringify([
+        path,
+        scope,
+        head,
+        base,
+        mergeBase,
+        anchor.side,
+        anchor.startLine,
+        anchor.endLine,
+        anchor.quoted,
+      ]);
+      setEditing({ id, path, scope, head, base, mergeBase, anchor, body: "" });
+    },
+    [path, scope, head, base, mergeBase],
+  );
   const close = () => {
     generation.current++;
     setPreview(undefined);
@@ -72,11 +109,14 @@ export function TaskFileReview({
   };
   const stop = () => {
     close();
-    setAnchor(undefined);
+    setEditing(undefined);
     if (opener.current?.isConnected) opener.current.focus();
   };
-  const tooLarge =
-    anchor && diffNoteByteLength({ path, quoted: anchor.quoted, body }) > MAX_DIFF_NOTE_BYTES;
+  const invalid = notes.some(
+    ({ path, anchor, body }) =>
+      !body.trim() ||
+      diffNoteByteLength({ path, quoted: anchor.quoted, body }) > MAX_DIFF_NOTE_BYTES,
+  );
   return (
     <>
       <GitDiffTab
@@ -87,71 +127,103 @@ export function TaskFileReview({
         {...(comparison ? { comparisonLabel: comparison.base + " to " + selection.branch } : {})}
         {...(head ? { onAddLineNote: start } : {})}
       />
-      {anchor && (
+      {draft && (
         <section aria-label="Task line note">
           <p>
             <code>
-              {visibleText(path)} · {anchor.side === "old" ? "Old" : "New"} line {anchor.startLine}
+              {visibleText(draft.path)} · {draft.anchor.side === "old" ? "Old" : "New"} line{" "}
+              {draft.anchor.startLine}
             </code>
           </p>
-          <pre>{visibleText(anchor.quoted, Infinity)}</pre>
+          <pre>{visibleText(draft.anchor.quoted, Infinity)}</pre>
           <Field label="Line note">
             {(control) => (
               <Textarea
                 {...control}
                 ref={input}
-                value={body}
+                value={draft.body}
                 maxLength={MAX_DIFF_NOTE_BYTES}
-                onChange={(e) => setBody(e.target.value)}
+                onChange={(e) => store.save(checkoutKey, { ...draft, body: e.target.value })}
               />
             )}
           </Field>
-          {tooLarge && <p role="alert">The note and quoted line exceed 4 KiB.</p>}
-          <Button onClick={stop}>Discard note</Button>
+          {diffNoteByteLength({ path: draft.path, quoted: draft.anchor.quoted, body: draft.body }) >
+            MAX_DIFF_NOTE_BYTES && <p role="alert">The note and quoted line exceed 4 KiB.</p>}
           <Button
-            disabled={Boolean(tooLarge) || !body.trim()}
+            onClick={() => {
+              store.remove(checkoutKey, [draft]);
+              stop();
+            }}
+          >
+            Discard note
+          </Button>
+        </section>
+      )}
+      {notes.length > 0 && (
+        <section aria-label="Pending task notes">
+          <ul>
+            {notes.map((note) => (
+              <li key={note.id}>
+                <Button onClick={() => setEditing(note)}>
+                  {visibleText(note.path)} · {note.anchor.side === "old" ? "Old" : "New"} line{" "}
+                  {note.anchor.startLine}
+                </Button>
+              </li>
+            ))}
+          </ul>
+          <Button
+            disabled={invalid}
             onClick={() => {
               const payload = visibleText(
-                [
-                  comparison
-                    ? selection.branch + " (" + comparison.mergeBase + "..." + head + ")"
-                    : selection.branch + " (" + scope + ")",
-                  path +
-                    ":" +
-                    (anchor.side === "old" ? "old " : "") +
-                    "L" +
-                    String(anchor.startLine),
-                  "> " + anchor.quoted,
-                  body.trim(),
-                ].join("\n"),
+                notes
+                  .map(({ path, scope, head, base, mergeBase, anchor, body }) =>
+                    [
+                      selection.branch + " (" + (base ? mergeBase + "..." + head : scope) + ")",
+                      path +
+                        ":" +
+                        (anchor.side === "old" ? "old " : "") +
+                        "L" +
+                        String(anchor.startLine),
+                      "> " + anchor.quoted,
+                      body.trim(),
+                    ].join("\n"),
+                  )
+                  .join("\n\n"),
                 Infinity,
               );
               setPreview({
                 payload,
+                notes,
                 targets: shell.diffNotes.targets(selection.projectId, undefined, selection),
               });
             }}
           >
-            Review line note
+            {notes.length === 1
+              ? "Review line note"
+              : "Review " + String(notes.length) + " line notes"}
           </Button>
         </section>
       )}
-      {sent && <output>Line note pasted into the selected agent.</output>}
-      {preview && anchor && (
+      {sent && <output>Notes pasted into the selected agent.</output>}
+      {preview && (
         <SendNotesDialog
-          title="Send task line note"
+          title={preview.notes.length === 1 ? "Send task line note" : "Send task line notes"}
+          noteCount={preview.notes.length}
           formatted={preview.payload}
           targets={preview.targets}
           canCancelPending={canCancel}
           onClose={close}
           onSent={() => {
+            store.remove(checkoutKey, preview.notes);
             stop();
             setSent(true);
           }}
           onSend={async (pane, confirmation) => {
             const request = generation.current;
             const changed = () =>
-              request !== generation.current ? "The selected note changed." : undefined;
+              request !== generation.current || store.read(checkoutKey) !== preview.notes
+                ? "The selected note changed."
+                : undefined;
             const target = preview.targets.find((t) => t.paneId === pane);
             if (!target) return { ok: false, reason: "The selected agent session changed." };
             try {
@@ -165,31 +237,37 @@ export function TaskFileReview({
                   sourceProblem: changed,
                   verifySource: async () => {
                     setCanCancel(true);
-                    let diff: GitDiffView | undefined;
-                    let currentHead: string | null;
-                    if (comparison) {
-                      const [ancestor, tip, files] = await shell.projects.taskCommittedDiff(
-                        selection,
-                        comparison.base,
-                      );
-                      currentHead = tip;
-                      if (ancestor === comparison.mergeBase)
-                        diff = files.find((file) => file.path === path);
-                    } else {
-                      diff = await shell.projects.taskDiff(selection, path, scope);
-                      const status = await shell.projects.taskStatus(selection);
-                      currentHead =
-                        status.stale || status.branch.name !== selection.branch
-                          ? null
-                          : status.branch.oid;
+                    const ranges = new Map<
+                      string,
+                      Awaited<ReturnType<typeof shell.projects.taskCommittedDiff>>
+                    >();
+                    for (const note of preview.notes) {
+                      let diff: GitDiffView | undefined;
+                      let currentHead: string | null;
+                      if (note.base) {
+                        const range =
+                          ranges.get(note.base) ??
+                          (await shell.projects.taskCommittedDiff(selection, note.base));
+                        ranges.set(note.base, range);
+                        currentHead = range[1];
+                        if (range[0] === note.mergeBase)
+                          diff = range[2].find((file) => file.path === note.path);
+                      } else {
+                        diff = await shell.projects.taskDiff(selection, note.path, note.scope);
+                        const status = await shell.projects.taskStatus(selection);
+                        currentHead =
+                          status.stale || status.branch.name !== selection.branch
+                            ? null
+                            : status.branch.oid;
+                      }
+                      if (
+                        changed() ||
+                        !diff ||
+                        currentHead !== note.head ||
+                        !matchesLine(diff, note.path, note.anchor)
+                      )
+                        return "The reviewed checkout or line changed. Review the diff again.";
                     }
-                    if (
-                      changed() ||
-                      !diff ||
-                      currentHead !== head ||
-                      !matchesLine(diff, path, anchor)
-                    )
-                      return "The reviewed checkout or line changed. Review the diff again.";
                     setCanCancel(false);
                     return undefined;
                   },
