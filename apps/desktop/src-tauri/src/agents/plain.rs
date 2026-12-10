@@ -168,10 +168,7 @@ impl Start {
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         size: TerminalSize,
-        polled: Option<(
-            &crate::polling::Admitted<'_>,
-            tauminus_pty::TransferDirectory,
-        )>,
+        polled: Option<(&crate::polling::Admitted<'_>, crate::polling::Claimed)>,
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
@@ -179,24 +176,43 @@ impl Start {
         Ok(match self {
             Self::Local(process, stop) => {
                 let local = shells.clone();
-                let (permit, directory) = polled.unzip();
+                let (permit, claim) = polled.unzip();
                 let result = tauri::async_runtime::spawn_blocking(move || {
-                    let _directory = directory;
-                    local.launch_agent(&process, size)
+                    if let Some(claim) = claim {
+                        let _directory = claim.directory;
+                        let witness = claim.witness;
+                        #[cfg(windows)]
+                        let launched = {
+                            use std::os::windows::io::AsHandle as _;
+                            tauminus_pty::NativePtyLauncher.launch_in_job(
+                                &process,
+                                size,
+                                witness.job.as_handle(),
+                            )
+                        };
+                        #[cfg(unix)]
+                        let launched = witness.launch(&process, size);
+                        let result = launched.map_err(tauminus_app::SessionError::Launch);
+                        #[cfg(test)]
+                        let result = crate::polling::before_poll_launch_ack(result);
+                        let id = witness.id.clone();
+                        let path = witness.path.clone();
+                        return (result, Some((id, path, witness.finish())));
+                    }
+                    (local.launch_agent(&process, size), None)
                 })
                 .await
                 .map_err(launch_error)?;
-                // Setup failures after spawning are ambiguous. Only roll back a
-                // durable delivery when the launcher knows it never started.
-                if matches!(
-                    &result,
-                    Err(tauminus_app::SessionError::Launch(
-                        tauminus_app::ports::LaunchError::Spawn { .. }
-                            | tauminus_app::ports::LaunchError::FolderUnavailable { .. }
-                    ))
-                ) && let Some(permit) = permit
-                {
-                    permit.retry_unstarted().await?;
+                let (result, receipt) = result;
+                if let (Some(permit), Some((id, path, outcome))) = (permit, receipt) {
+                    let started = outcome.map_err(launch_error)?;
+                    permit.resolved(&id, started).await?;
+                    let _ = std::fs::remove_file(path);
+                    if !started && result.is_ok() {
+                        return Err(launch_error(
+                            "the supervised polling executable could not start",
+                        ));
+                    }
                 }
                 let mut stream = result?;
                 if let Some(pipe) = stop {
@@ -314,15 +330,18 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         let Start::Local(process, _) = &mut launch else {
             return Err(launch_error("Polling requires a local process."));
         };
-        let (held, cwd) = permit
-            .claim(app.state::<crate::projects::ProjectsState>().projects()?)
+        let claim = permit
+            .claim(
+                app.state::<crate::projects::ProjectsState>().projects()?,
+                &app.state::<crate::Paths>().config_dir,
+            )
             .await?;
-        process.cwd = Some(cwd);
+        process.cwd = Some(claim.cwd.clone());
         #[cfg(test)]
         if let Some(observer) = app.try_state::<crate::polling::AfterClaim>() {
             observer.run();
         }
-        Some((permit, held))
+        Some((permit, claim))
     } else {
         None
     };

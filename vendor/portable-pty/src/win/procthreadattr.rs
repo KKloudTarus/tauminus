@@ -63,6 +63,26 @@ impl ProcThreadAttributeList {
         );
         Ok(())
     }
+
+    pub fn set_job(&mut self, handle: &std::os::windows::io::RawHandle) -> Result<(), Error> {
+        const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000d;
+        // The caller keeps this one-element handle array and the job alive
+        // until CreateProcessW returns. Kernel job accounting then includes
+        // even a child that exits before CreateProcessW returns to its caller.
+        let res = unsafe {
+            UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                (handle as *const std::os::windows::io::RawHandle).cast_mut().cast(),
+                mem::size_of_val(handle),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        ensure!(res != 0, "setting the creation job failed: {}", IoError::last_os_error());
+        Ok(())
+    }
 }
 
 impl Drop for ProcThreadAttributeList {

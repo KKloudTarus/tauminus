@@ -328,8 +328,7 @@ class Receiver {
     );
 }
 
-#[cfg(windows)]
-fn verify_windows_receipt(project: &std::path::Path, label: &str) {
+fn verify_process_receipt(project: &std::path::Path, label: &str) {
     let receipt = std::fs::read_to_string(project.join("process-receipt.txt")).unwrap();
     let lines: Vec<_> = receipt.lines().collect();
     let pid = lines[0].parse::<u32>().unwrap();
@@ -595,7 +594,7 @@ fn launch_recovered(desktop: &Desktop, fixture: &Fixture, offer: &Value, label: 
     );
     assert!(!replacement_receipt);
     #[cfg(windows)]
-    verify_windows_receipt(&selected, label);
+    verify_process_receipt(&selected, label);
     let argv = String::from_utf8(bytes).unwrap();
     assert!(
         argv.contains("--permission-mode default") && argv.contains(&expected),
@@ -810,4 +809,197 @@ async fn failed_rollback_barrier_keeps_a_known_unstarted_issue_retryable() {
             .await
             .is_err()
     );
+}
+
+#[cfg(unix)]
+fn install_unix_receiver(executable: &std::path::Path) {
+    let source = executable.with_extension("c");
+    std::fs::write(
+        &source,
+        r#"#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    char *cwd = getcwd(NULL, 0);
+    FILE *out = fopen("process-receipt.txt", "a");
+    if (cwd == NULL || out == NULL) return 2;
+    if (fprintf(out, "%ld\n%s\n", (long)getpid(), cwd) < 0) return 3;
+    free(cwd);
+    for (int i = 1; i < argc; i++) {
+        if (fprintf(out, "%s\n", argv[i]) < 0) return 4;
+    }
+    if (fflush(out) || fsync(fileno(out)) || fclose(out)) return 5;
+    for (int i = 1; i < argc; i++) printf("%s%s", i == 1 ? "" : " ", argv[i]);
+    return puts("") < 0;
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("cc")
+            .arg("-o")
+            .arg(executable)
+            .arg(source)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn interrupted_poll_delivery() {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use tauri::ipc::{CallbackFn, InvokeResponseBody};
+
+    // The outer driver kills this disposable receiver process and runs this
+    // entry again on precisely the same profile. A normal suite needs no driver.
+    let Some(root) = std::env::var_os("TAUMINUS_TEST_POLL_INTERRUPTION_ROOT").map(PathBuf::from)
+    else {
+        return;
+    };
+    let phase = std::env::var("TAUMINUS_TEST_POLL_PHASE").unwrap();
+    let source = std::env::var("TAUMINUS_TEST_POLL_PROVIDER").unwrap();
+    let provider = if source == "github" {
+        PollProvider::Github
+    } else {
+        PollProvider::Linear
+    };
+    let fixture = Arc::new(Fixture::new(provider));
+    let project = root.join("selected-project");
+    let executable = root.join("fixture-agent.exe");
+    let (send, output) = mpsc::channel();
+    let builder = tauri::test::mock_builder()
+        .manage(Polling::new(fixture.clone()))
+        .manage(AfterClaim::default())
+        .channel_interceptor(move |_, CallbackFn(id), _, body| {
+            if let (1, InvokeResponseBody::Raw(bytes)) = (id, body) {
+                let _ = send.send(bytes.clone());
+            }
+            true
+        });
+    let app = crate::ipc_tests::app_with_builder_in(&root.join("profile"), |_| {}, builder);
+    if phase != "restart" {
+        std::fs::create_dir(&project).unwrap();
+        #[cfg(windows)]
+        install_windows_fixture(&executable);
+        #[cfg(unix)]
+        install_unix_receiver(&executable);
+        seed_agent(&app, &executable);
+        let info = call(
+            &app,
+            "project_add",
+            json!({"input":{"path":project,"name":"Work"}}),
+        )
+        .unwrap();
+        call(&app, "polling_configure", json!({"provider":provider,"target":{"projectId":info["added"]["id"],"source":fixture.source()}})).unwrap();
+    }
+    fixture.actors.lock().unwrap().push("owner");
+    let poll = || call(&app, "polling_next", json!({"provider":provider})).unwrap();
+    let offer = poll();
+    let label = if source == "github" {
+        "org/work#2"
+    } else {
+        "APP-2"
+    };
+    let pause = || {
+        println!("READY_TO_TERMINATE {}", std::process::id());
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    };
+    if phase == "before" {
+        *app.state::<AfterClaim>().0.lock().unwrap() = Some(Box::new(pause));
+    }
+    println!("POLL_RESULT phase={phase} issue={label} offer={offer}");
+    if !offer.is_null() {
+        assert_eq!(offer["label"], label);
+        let opened = open(&app, &request_for(&offer)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut bytes = Vec::new();
+        while !project.join("process-receipt.txt").exists()
+            || !bytes.windows(label.len()).any(|w| w == label.as_bytes())
+        {
+            let chunk = output
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            let start = bytes.len().saturating_sub(3);
+            bytes.extend(chunk);
+            for _ in bytes[start..].windows(4).filter(|w| *w == b"\x1b[6n") {
+                call(
+                    &app,
+                    "session_write",
+                    json!({"id":opened["session"],"data":"\u{1b}[1;1R"}),
+                )
+                .unwrap();
+            }
+        }
+        verify_process_receipt(&project, label);
+        if phase == "after" {
+            pause();
+        }
+    }
+    if phase == "restart" {
+        println!("FOLLOWING_POLL {}", poll());
+    }
+}
+
+pub(crate) fn before_poll_launch_ack(
+    mut opened: Result<tauminus_app::ports::TerminalStream, tauminus_app::SessionError>,
+) -> Result<tauminus_app::ports::TerminalStream, tauminus_app::SessionError> {
+    use std::io::Write as _;
+    use tauminus_app::ports::{TerminalEvent, TerminalInput};
+    if std::env::var("TAUMINUS_TEST_POLL_PHASE").as_deref() != Ok("pending") {
+        return opened;
+    }
+    let root =
+        std::path::PathBuf::from(std::env::var_os("TAUMINUS_TEST_POLL_INTERRUPTION_ROOT").unwrap());
+    let project = root.join("selected-project");
+    let label = match std::env::var("TAUMINUS_TEST_POLL_PROVIDER")
+        .unwrap()
+        .as_str()
+    {
+        "github" => "org/work#2",
+        "linear" => "APP-2",
+        other => panic!("unexpected fixture provider {other}"),
+    };
+    let stream = opened.as_mut().expect("fixture agent must start");
+    // No session has been returned to the window yet. Answer the actual
+    // ConPTY startup query on the newly created stream so the child can run.
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut bytes = Vec::new();
+            while let Some(event) = stream.events.recv().await {
+                match event {
+                    TerminalEvent::Output(chunk) => {
+                        let start = bytes.len().saturating_sub(3);
+                        bytes.extend(chunk);
+                        for _ in bytes[start..].windows(4).filter(|w| *w == b"\x1b[6n") {
+                            stream
+                                .input
+                                .send(TerminalInput::Data(b"\x1b[1;1R".to_vec()))
+                                .await
+                                .unwrap();
+                        }
+                        if bytes.windows(label.len()).any(|w| w == label.as_bytes()) {
+                            break;
+                        }
+                    }
+                    TerminalEvent::Exited { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("fixture receiver timed out");
+    });
+    verify_process_receipt(&project, label);
+    println!("READY_TO_TERMINATE {}", std::process::id());
+    std::io::stdout().flush().unwrap();
+    loop {
+        std::thread::park();
+    }
 }

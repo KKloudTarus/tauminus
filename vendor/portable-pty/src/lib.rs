@@ -175,6 +175,29 @@ impl_downcast!(ChildKiller);
 pub trait SlavePty {
     /// Spawns the command specified by the provided CommandBuilder
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>, Error>;
+
+    /// Starts the polling supervisor with its receipt and temporary master
+    /// reference. Both descriptors remain close-on-exec in the caller.
+    #[cfg(unix)]
+    fn spawn_poll_supervisor(
+        &self,
+        _cmd: CommandBuilder,
+        _receipt: std::os::fd::BorrowedFd<'_>,
+        _master: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Box<dyn Child + Send + Sync>, Error> {
+        anyhow::bail!("this PTY cannot supervise a polling launch")
+    }
+
+    /// Creates a child already assigned to a Windows job. A backend that cannot
+    /// make creation and assignment atomic must refuse before spawning.
+    #[cfg(windows)]
+    fn spawn_command_in_job(
+        &self,
+        _cmd: CommandBuilder,
+        _job: std::os::windows::io::BorrowedHandle<'_>,
+    ) -> Result<Box<dyn Child + Send + Sync>, Error> {
+        anyhow::bail!("this PTY cannot create a process in a job")
+    }
 }
 
 /// Represents the exit status of a child process.

@@ -73,7 +73,7 @@ pub(crate) fn app_with_builder(
     (app, Scratch(dir))
 }
 
-fn app_with_builder_in(
+pub(crate) fn app_with_builder_in(
     root: &std::path::Path,
     seed: impl FnOnce(&std::path::Path),
     builder: tauri::Builder<tauri::test::MockRuntime>,

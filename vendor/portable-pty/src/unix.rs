@@ -150,6 +150,7 @@ fn tty_name(fd: RawFd) -> Option<PathBuf> {
 /// to provide the list of open fds.  Any errors in enumerating or closing
 /// the fds are silently ignored.
 pub fn close_random_fds() {
+
     // FreeBSD, macOS and presumably other BSDish systems have /dev/fd as
     // a directory listing the current fd numbers for the process.
     //
@@ -226,6 +227,10 @@ impl PtyFd {
     }
 
     fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
+        self.spawn_with_fds(builder, None)
+    }
+
+    fn spawn_with_fds(&self, builder: CommandBuilder, poll_stdio: Option<(RawFd, RawFd)>) -> anyhow::Result<std::process::Child> {
         let configured_umask = builder.umask;
 
         let mut cmd = builder.as_command()?;
@@ -273,6 +278,14 @@ impl PtyFd {
                         }
                     }
 
+                    if let Some((receipt, master)) = poll_stdio {
+                        // stdout stays on the selected slave. The two private
+                        // capabilities reach the supervisor only as standard
+                        // descriptors; no caller-supplied fd number is adopted.
+                        if libc::dup2(master, 0) < 0 || libc::dup2(receipt, 2) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
                     close_random_fds();
 
                     if let Some(mask) = configured_umask {
@@ -337,6 +350,16 @@ impl SlavePty for UnixSlavePty {
         builder: CommandBuilder,
     ) -> Result<Box<dyn Child + Send + Sync>, Error> {
         Ok(Box::new(self.fd.spawn_command(builder)?))
+    }
+
+    fn spawn_poll_supervisor(
+        &self,
+        builder: CommandBuilder,
+        receipt: std::os::fd::BorrowedFd<'_>,
+        master: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Box<dyn Child + Send + Sync>, Error> {
+        let stdio = Some((receipt.as_raw_fd(), master.as_raw_fd()));
+        Ok(Box::new(self.fd.spawn_with_fds(builder, stdio)?))
     }
 }
 

@@ -19,8 +19,10 @@ use crate::{
 mod provider;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(unix, path = "polling/witness_unix.rs")]
+pub(crate) mod witness;
 #[cfg(test)]
-pub(crate) use tests::AfterClaim;
+pub(crate) use tests::{AfterClaim, before_poll_launch_ack};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +57,20 @@ struct Rule {
     source_id: String,
     viewer: String,
     cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<Attempt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Attempt {
+    id: String,
+    prior_cursor: Option<String>,
+}
+
+pub(crate) struct Claimed {
+    pub(crate) directory: tauminus_pty::TransferDirectory,
+    pub(crate) cwd: std::path::PathBuf,
+    pub(crate) witness: witness::Witness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -250,6 +266,7 @@ impl Polling {
                 source_id: page.source_id,
                 viewer: page.viewer,
                 cursor: page.issues.into_iter().next().map(|issue| issue.cursor),
+                attempt: None,
             })
         } else {
             None
@@ -263,11 +280,36 @@ impl Polling {
         store: &dyn StateStore,
         projects: &ProjectsState,
         provider: PollProvider,
+        root: &std::path::Path,
     ) -> Result<Option<PollDelivery>, CommandError> {
         let mut slot = self.slot(provider).lock().await;
         let (raw, rule) = read_rule(store, provider).await?;
         let (Some(previous), Some(mut rule)) = (raw, rule) else {
             return Ok(None);
+        };
+        let previous = if let Some(attempt) = rule.attempt.take() {
+            let receipt = witness::path(root, &attempt.id).map_err(store_error)?;
+            let mut outcome = witness::outcome(&receipt).map_err(store_error)?;
+            // The desktop can exit while its native launch outcome is being flushed.
+            for _ in 0..20 {
+                if outcome.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                outcome = witness::outcome(&receipt).map_err(store_error)?;
+            }
+            let started = outcome.ok_or_else(|| {
+                store_error("the previous polling launch is awaiting confirmation")
+            })?;
+            if !started {
+                rule.cursor = attempt.prior_cursor;
+            }
+            let complete = serde_json::to_string(&rule).map_err(store_error)?;
+            restore_unstarted(store, provider, previous, complete.clone()).await?;
+            let _ = std::fs::remove_file(receipt);
+            complete
+        } else {
+            previous
         };
         if folder(projects.projects()?, &rule.target).await? != rule.folder
             || Some(directory(&rule.folder)?.1) != rule.directory
@@ -376,12 +418,27 @@ pub(crate) struct Admitted<'a> {
 }
 
 impl Admitted<'_> {
-    pub(crate) async fn retry_unstarted(&self) -> Result<(), CommandError> {
+    fn armed_rule(&self, id: &str) -> Rule {
+        let mut rule = self.pending.next.clone();
+        rule.attempt = Some(Attempt {
+            id: id.to_owned(),
+            prior_cursor: self.pending.from_cursor.clone(),
+        });
+        rule
+    }
+
+    pub(crate) async fn resolved(&self, id: &str, started: bool) -> Result<(), CommandError> {
+        let armed = serde_json::to_string(&self.armed_rule(id)).map_err(store_error)?;
+        let settled = if started {
+            serde_json::to_string(&self.pending.next).map_err(store_error)?
+        } else {
+            self.pending.previous.clone()
+        };
         restore_unstarted(
             self.store,
             self.pending.offer.ticket.provider,
-            serde_json::to_string(&self.pending.next).map_err(store_error)?,
-            self.pending.previous.clone(),
+            armed,
+            settled,
         )
         .await
     }
@@ -389,7 +446,8 @@ impl Admitted<'_> {
     pub(crate) async fn claim(
         &self,
         projects: &Projects,
-    ) -> Result<(tauminus_pty::TransferDirectory, std::path::PathBuf), CommandError> {
+        root: &std::path::Path,
+    ) -> Result<Claimed, CommandError> {
         let next = &self.pending.next;
         let fresh = self
             .pending
@@ -415,14 +473,33 @@ impl Admitted<'_> {
         if Some(id) != next.directory {
             return Err(stale());
         }
-        save(
+        let witness = {
+            let root = root.to_owned();
+            tauri::async_runtime::spawn_blocking(move || witness::Witness::arm(&root))
+                .await
+                .map_err(store_error)?
+                .map_err(store_error)?
+        };
+        let armed = self.armed_rule(&witness.id);
+        let next = &armed;
+        let saved = save(
             self.store,
             self.pending.offer.ticket.provider,
             Some(self.pending.previous.clone()),
             Some(next),
         )
-        .await?;
-        Ok((held, cwd))
+        .await;
+        if let Err(error) = saved {
+            let receipt = witness.path.clone();
+            drop(witness);
+            let _ = std::fs::remove_file(receipt);
+            return Err(error);
+        }
+        Ok(Claimed {
+            directory: held,
+            cwd,
+            witness,
+        })
     }
 }
 
@@ -452,10 +529,13 @@ pub(crate) async fn polling_configure(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn polling_next(
+    paths: State<'_, crate::Paths>,
     polling: State<'_, Polling>,
     db: State<'_, StateDb>,
     projects: State<'_, ProjectsState>,
     provider: PollProvider,
 ) -> Result<Option<PollDelivery>, CommandError> {
-    polling.poll(store(&db)?, &projects, provider).await
+    polling
+        .poll(store(&db)?, &projects, provider, &paths.config_dir)
+        .await
 }

@@ -1566,6 +1566,9 @@ fn init_logging() {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    if polling::witness::requested()? {
+        return Ok(());
+    }
     init_logging();
 
     let recovery = profile_backup::requested_profile()?;
