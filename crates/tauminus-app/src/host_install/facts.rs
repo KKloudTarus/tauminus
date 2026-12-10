@@ -1713,6 +1713,7 @@ mod tests {
 
     use super::*;
     use crate::ports::ExecRequest;
+    use std::collections::BTreeSet;
     use std::fmt::Write as _;
 
     type Chosen = Result<(PackageManager, Privilege), Refusal>;
@@ -4129,46 +4130,116 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         // Keep checking names in unused bodies, too. A never-declared word is always bare.
         let mut bare = names.called;
         bare.retain(|word| !names.declared.contains(word));
-        check_shell_calls(&commands, &mut BTreeMap::new(), &mut Vec::new(), &mut bare);
+        check_shell_calls(
+            &commands,
+            [BTreeMap::new()].into(),
+            &mut Vec::new(),
+            &mut bare,
+        );
         bare.into_iter().collect()
     }
 
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
     enum ShellCommand {
         Define(String, Vec<Self>),
         Call(String),
+        Substitution(Vec<Self>),
+        If,
+        Then,
+        NextArm,
+        Fi,
     }
 
-    /// Only declarations and command names matter here. Look up each helper's body when it is called.
+    type Definitions<'a> = BTreeMap<&'a str, &'a [ShellCommand]>;
+    type Paths<'a> = BTreeSet<Definitions<'a>>;
+
+    #[derive(Default)]
+    struct Conditional<'a> {
+        unmatched: Paths<'a>,
+        finished: Paths<'a>,
+    }
+
+    /// Check both outcomes of each condition. A path is the set of helper bodies available for
+    /// calls on that path; identical definitions rejoin at fi. No shell values are evaluated.
     fn check_shell_calls<'a>(
         commands: &'a [ShellCommand],
-        defined: &mut BTreeMap<&'a str, &'a [ShellCommand]>,
+        mut paths: Paths<'a>,
         active: &mut Vec<&'a str>,
-        bare: &mut std::collections::BTreeSet<String>,
-    ) {
+        bare: &mut BTreeSet<String>,
+    ) -> Paths<'a> {
+        let mut conditions = Vec::new();
         for command in commands {
             match command {
                 ShellCommand::Define(name, body) => {
-                    defined.insert(name, body);
+                    paths = paths
+                        .into_iter()
+                        .map(|mut defined| {
+                            defined.insert(name, body);
+                            defined
+                        })
+                        .collect();
                 }
                 ShellCommand::Call(name) => {
-                    let Some(&body) = defined.get(name.as_str()) else {
-                        bare.insert(name.clone());
+                    if active.contains(&name.as_str()) {
                         continue;
-                    };
-                    if !active.contains(&name.as_str()) {
-                        active.push(name);
-                        check_shell_calls(body, defined, active, bare);
-                        active.pop();
                     }
+                    active.push(name);
+                    paths = paths
+                        .into_iter()
+                        .flat_map(|defined| {
+                            if let Some(&body) = defined.get(name.as_str()) {
+                                check_shell_calls(body, [defined].into(), active, bare)
+                            } else {
+                                bare.insert(name.clone());
+                                [defined].into()
+                            }
+                        })
+                        .collect();
+                    active.pop();
+                }
+                ShellCommand::If => conditions.push(Conditional::default()),
+                ShellCommand::Substitution(body) => {
+                    check_shell_calls(body, paths.clone(), active, bare);
+                }
+                ShellCommand::Then => {
+                    conditions
+                        .last_mut()
+                        .expect("then without if")
+                        .unmatched
+                        .clone_from(&paths);
+                }
+                ShellCommand::NextArm => {
+                    let condition = conditions.last_mut().expect("elif or else without if");
+                    condition.finished.append(&mut paths);
+                    paths = std::mem::take(&mut condition.unmatched);
+                }
+                ShellCommand::Fi => {
+                    let condition = conditions.pop().expect("fi without if");
+                    paths.extend(condition.finished);
+                    paths.extend(condition.unmatched);
                 }
             }
         }
+        assert!(conditions.is_empty(), "unterminated if");
+        paths
     }
 
     #[derive(Default)]
     struct ShellNames {
-        declared: std::collections::BTreeSet<String>,
-        called: std::collections::BTreeSet<String>,
+        declared: BTreeSet<String>,
+        called: BTreeSet<String>,
+    }
+
+    fn scan_substitution(
+        chars: &[char],
+        start: usize,
+        commands: &mut Vec<ShellCommand>,
+        names: &mut ShellNames,
+    ) -> usize {
+        let mut body = Vec::new();
+        let end = scan_commands(chars, start, Some(')'), &mut body, names);
+        commands.push(ShellCommand::Substitution(body));
+        end
     }
 
     /// Reads to the end of a script, command substitution or brace group and returns its end.
@@ -4218,7 +4289,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                             i += 2;
                             continue;
                         } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-                            i = scan_commands(chars, i + 2, Some(')'), commands, names);
+                            i = scan_substitution(chars, i + 2, commands, names);
                             continue;
                         }
                         i += 1;
@@ -4250,7 +4321,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     command = false;
                 }
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    i = scan_commands(chars, i + 2, Some(')'), commands, names);
+                    i = scan_substitution(chars, i + 2, commands, names);
                     command = false;
                 }
                 c if c.is_whitespace() => i += 1,
@@ -4258,6 +4329,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     let start = i;
                     while i < chars.len()
                         && !chars[i].is_whitespace()
+                        && !chars[i..].starts_with(&['$', '('])
                         && !matches!(chars[i], ';' | '|' | '&' | ')' | '"' | '\'' | '`')
                         // `$((` is arithmetic, kept in the word.
                         && (chars[i] != '('
@@ -4289,7 +4361,17 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                                 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         });
                         // A case pattern ends at `|` or `)` with no space before it.
-                        let pattern = matches!(chars.get(i), Some('|' | ')'));
+                        let pattern = chars.get(i) == Some(&'|')
+                            || (end != Some(')') && chars.get(i) == Some(&')'));
+                        if !pattern {
+                            match word.as_str() {
+                                "if" => commands.push(ShellCommand::If),
+                                "then" => commands.push(ShellCommand::Then),
+                                "elif" | "else" => commands.push(ShellCommand::NextArm),
+                                "fi" => commands.push(ShellCommand::Fi),
+                                _ => {}
+                            }
+                        }
                         let fine = assignment
                             || pattern
                             || ALLOWED.contains(&word.as_str())
@@ -4436,6 +4518,62 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
             ["leaf"]
         );
         assert_eq!(bare_commands("unused() { missing; }"), ["missing"]);
+    }
+
+    #[test]
+    fn shell_helpers_belong_to_the_selected_package_branch() {
+        let probe = r#"query() {
+  if [ "$1" = first ]; then
+    read_first() { :; }
+    read_first
+  elif [ "$1" = second ]; then
+    read_second() { :; }
+    result=$(read_second)
+  fi
+}
+query "$1""#;
+        assert_eq!(bare_commands(probe), Vec::<String>::new());
+        assert_eq!(
+            bare_commands(&probe.replace("$(read_second)", "$(read_first)")),
+            ["read_first"]
+        );
+        assert_eq!(
+            bare_commands("if [ \"$1\" = first ]; then saved() { :; }; elif saved; then :; fi"),
+            ["saved"]
+        );
+        assert_eq!(
+            bare_commands("result=$(local_read() { :; }; local_read)\nlocal_read"),
+            ["local_read"]
+        );
+    }
+
+    #[test]
+    fn shell_helper_calls_after_fi_use_the_definitions_from_each_path() {
+        let script = r#"if [ "$1" = first ]; then
+  left() { :; }
+  query() { left; }
+elif [ "$1" = second ]; then
+  if [ "$2" = nested ]; then query() { :; }; else query() { :; }; fi
+else
+  right() { :; }
+  query() { right; }
+fi
+query"#;
+        assert_eq!(bare_commands(script), Vec::<String>::new());
+        assert_eq!(
+            bare_commands(&script.replace("query() { right; }", "query() { left; }")),
+            ["left"]
+        );
+        assert_eq!(
+            bare_commands("if [ -n \"$1\" ]; then query() { :; }; fi\nquery"),
+            ["query"]
+        );
+        assert_eq!(
+            bare_commands(
+                "if [ -n \"$1\" ]; then q() { leaf; }; else q() { :; }; fi\nq\nleaf() { :; }"
+            ),
+            ["leaf"]
+        );
     }
 
     #[cfg(unix)]
