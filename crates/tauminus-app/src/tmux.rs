@@ -984,7 +984,7 @@ impl TmuxSessions {
         let (input, inputs) = mpsc::channel(64);
         tokio::spawn(forward(
             Arc::clone(&shared),
-            events_tx,
+            events_tx.clone(),
             Arc::downgrade(&control),
             pane,
             window,
@@ -992,6 +992,7 @@ impl TmuxSessions {
         ));
         tokio::spawn(keys(
             inputs,
+            events_tx,
             Arc::downgrade(&control),
             Arc::clone(&shared),
             Binding {
@@ -1002,7 +1003,7 @@ impl TmuxSessions {
             },
         ));
         let session = self.sessions.attach(
-            slot,
+            slot.with_size(size),
             TerminalStream {
                 input,
                 events,
@@ -1927,7 +1928,7 @@ impl Reader {
                     }
                     Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => break (None, false),
                     // A control channel draws no screen of its own.
-                    Some(TerminalEvent::Drawn) => {}
+                    Some(TerminalEvent::Drawn | TerminalEvent::Resized(_)) => {}
                     Some(TerminalEvent::Lost) => break (None, true),
                 },
                 request = requests.recv() => match request {
@@ -2676,6 +2677,7 @@ async fn confirmed(shared: &Pane, epoch: u64) -> bool {
 /// with panes the bar did not account for would take the keys in another one.
 async fn keys(
     mut inputs: mpsc::Receiver<TerminalInput>,
+    display: mpsc::Sender<TerminalEvent>,
     control: Weak<Control>,
     shared: Arc<Pane>,
     bound: Binding,
@@ -2700,13 +2702,23 @@ async fn keys(
                     cols: size.cols(),
                     rows: size.rows(),
                 };
-                let request = match delivery {
-                    Some(delivery) => Outgoing::Input(command, delivery),
-                    None => Outgoing::Command(command, None),
-                };
-                if control.outgoing.send(request).await.is_err() {
+                let (answer, reply) = oneshot::channel();
+                if control
+                    .outgoing
+                    .send(Outgoing::Command(command, Some(answer)))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
+                drop(control);
+                if reply.await.is_ok_and(|result| result.ok)
+                    && display.send(TerminalEvent::Resized(size)).await.is_err()
+                {
+                    return;
+                }
+                // Retain the admitted grant until tmux answers refresh-client.
+                drop(delivery);
                 continue;
             }
         };

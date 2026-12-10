@@ -515,13 +515,37 @@ impl InputDelivery {
         }
     }
 
+    /// A framed resize must reach the writer before its view changes geometry.
+    /// Dropping an unfinished delivery returns false, including on disconnect.
+    pub fn completion(&self) -> tokio::sync::oneshot::Receiver<bool> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut completion = self
+            .0
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (remaining, previous) = completion
+            .take()
+            .map_or((1, None), |(n, report)| (n, Some(report)));
+        *completion = Some((
+            remaining,
+            Box::new(move |accepted| {
+                if let Some(report) = previous {
+                    report(accepted);
+                }
+                let _ = send.send(accepted);
+            }),
+        ));
+        receive
+    }
+
     /// Report one complete native write. Tmux may require several.
     pub fn finished(&self) {
         if self
             .0
             .decision
             .as_ref()
-            .is_none_or(|decision| decision.allowed.get() != Some(&true))
+            .is_some_and(|decision| decision.allowed.get() != Some(&true))
         {
             return;
         }
@@ -673,6 +697,9 @@ impl TerminalInput {
 /// Messages from a terminal stream to the use case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
+    /// The native writer accepted these dimensions. This boundary is ordered
+    /// with output from the same stream.
+    Resized(TerminalSize),
     Output(Vec<u8>),
     /// The screen the session starts from is complete in the output before
     /// this; what follows is new output. A stream that draws a screen when it
@@ -787,6 +814,15 @@ pub trait OutputSink: Send + Sync + 'static {
     /// The session's first screen is complete in the output sent before
     /// this. A view that does not tell screens apart ignores it.
     fn send_drawn(&self) {}
+    /// Apply only after parsing preceding bytes, before the following bytes.
+    fn send_grid(&self, _size: TerminalSize) {}
+    /// The view has missed screen changes. The underlying process is still live.
+    fn send_screen(&self, _snapshot: crate::ScreenSnapshot) -> bool {
+        false
+    }
+    fn send_gap(&self) {
+        self.send_lost();
+    }
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and
@@ -1237,7 +1273,7 @@ impl ExecChannelStream {
                     TerminalEvent::Exited { code } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
-                    TerminalEvent::Drawn => continue,
+                    TerminalEvent::Drawn | TerminalEvent::Resized(_) => continue,
                 };
                 ended |= matches!(event, ExecEvent::Exited { .. } | ExecEvent::Lost);
                 let _ = tx.send(event).await;

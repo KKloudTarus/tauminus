@@ -22,10 +22,15 @@ struct Remote {
 impl Remote {
     async fn expect_inputs(&mut self, expected: &[TerminalInput]) {
         for input in expected {
-            assert_eq!(
-                self.input.recv().await.unwrap().at_writer().unwrap().0,
-                *input
-            );
+            let admitted = self.input.recv().await.unwrap().at_writer().unwrap().0;
+            assert_eq!(admitted, *input);
+            if let TerminalInput::Resize(size) = admitted {
+                self.events
+                    .send(TerminalEvent::Resized(size))
+                    .await
+                    .unwrap();
+                settle().await;
+            }
         }
     }
 
@@ -112,6 +117,9 @@ impl PtyLauncher for FakeLauncher {
 
 #[derive(Clone, Default)]
 struct RecordingSink {
+    grids: Arc<Mutex<Vec<(usize, TerminalSize)>>>,
+    gaps: Arc<AtomicUsize>,
+    screens: Arc<Mutex<Vec<ScreenSnapshot>>>,
     batches: Arc<Mutex<Vec<Vec<u8>>>>,
     exits: Arc<Mutex<Vec<Option<u32>>>>,
     lost: Arc<AtomicUsize>,
@@ -135,6 +143,19 @@ impl RecordingSink {
 }
 
 impl OutputSink for RecordingSink {
+    fn send_screen(&self, snapshot: ScreenSnapshot) -> bool {
+        lock(&self.screens).push(snapshot);
+        true
+    }
+
+    fn send_gap(&self) {
+        self.gaps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn send_grid(&self, size: TerminalSize) {
+        lock(&self.grids).push((self.output().len(), size));
+    }
+
     fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(SinkClosed);
@@ -392,9 +413,267 @@ async fn write_and_resize_reach_stream_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_desktop_output_keeps_each_committed_resize_between_its_bytes() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 4,
+        watermarks: Watermarks::new(8, 4).unwrap(),
+        ..config()
+    });
+    let (id, remote) = h.open_ok();
+    let (_tail, _watch) = h.sessions.reattach_local_output(id).unwrap();
+    output(&remote, b"0123456789ab").await;
+    settle().await;
+    let narrow = TerminalSize::new(80, 40).unwrap();
+    let wide = TerminalSize::new(120, 40).unwrap();
+    for event in [
+        TerminalEvent::Output(b"A".to_vec()),
+        TerminalEvent::Resized(narrow),
+        TerminalEvent::Resized(wide),
+        TerminalEvent::Output(b"B".to_vec()),
+        TerminalEvent::Resized(narrow),
+        TerminalEvent::Output(b"C".to_vec()),
+    ] {
+        remote.events.send(event).await.unwrap();
+    }
+    settle().await;
+    assert_eq!(h.sink.output(), b"0123456789ab");
+    assert!(lock(&h.sink.grids).is_empty());
+    h.sessions.acknowledge(id, 12).unwrap();
+    settle().await;
+    assert_eq!(h.sink.output(), b"0123456789abABC");
+    assert_eq!(
+        *lock(&h.sink.grids),
+        [(13, narrow), (13, wide), (14, narrow)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn grid_only_backlog_resumes_in_order_or_reports_one_gap_at_capacity() {
+    for overflow in [false, true] {
+        let h = Harness::new(SessionConfig {
+            flush_bytes: 4,
+            watermarks: Watermarks::new(8, 4).unwrap(),
+            ..config()
+        });
+        let (id, remote) = h.open_ok();
+        let (_tail, mut live) = h.sessions.reattach_local_output(id).unwrap();
+        output(&remote, b"0123456789ab").await;
+        assert_eq!(&*live.recv().await.unwrap(), b"0123456789ab");
+        let mut expected = Vec::new();
+        let count = MAX_DESKTOP_MARKS + usize::from(overflow);
+        for index in 0..count {
+            let size = TerminalSize::new(if index % 2 == 0 { 80 } else { 120 }, 40).unwrap();
+            remote
+                .events
+                .send(TerminalEvent::Resized(size))
+                .await
+                .unwrap();
+            expected.push((12, size));
+        }
+        settle().await;
+        assert!(lock(&h.sink.grids).is_empty());
+        h.sessions.acknowledge(id, 12).unwrap();
+        settle().await;
+        output(&remote, b"live").await;
+        assert_eq!(&*live.recv().await.unwrap(), b"live");
+        settle().await;
+        assert_eq!(h.sink.gaps.load(Ordering::Relaxed), usize::from(overflow));
+        assert_eq!(h.sink.lost.load(Ordering::Relaxed), 0);
+        if overflow {
+            assert!(lock(&h.sink.grids).is_empty());
+            assert_eq!(h.sink.output(), b"0123456789ab");
+        } else {
+            assert_eq!(*lock(&h.sink.grids), expected);
+            assert_eq!(h.sink.output(), b"0123456789ablive");
+        }
+        assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.terminations(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reverse_wrap_refuses_both_recovery_paths_and_preserves_the_live_view() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 1,
+        ..config()
+    });
+    let (id, remote) = h.open_ok();
+    let (_, mut live) = h.sessions.subscribe_screen(id).unwrap();
+    output(&remote, b"\x1b[?45h").await;
+    output(&remote, &[b'X'; 80]).await;
+    output(&remote, b"Y\r").await;
+    settle().await;
+    assert!(matches!(
+        h.sessions.recover_local_screen(id).await,
+        Err(SessionError::ScreenCheckpointUnavailable)
+    ));
+    assert!(matches!(
+        h.sessions.subscribe_screen(id),
+        Err(SessionError::ScreenCheckpointUnavailable)
+    ));
+    assert!(lock(&h.sink.screens).is_empty());
+    output(&remote, b"\x08!").await;
+    settle().await;
+    assert!(h.sink.output().ends_with(b"XY\r\x08!"));
+    while !matches!(live.try_recv().unwrap(), ScreenFrame::Bytes(data) if &*data == b"\x08!") {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_screen_keeps_the_original_desktop_stream_and_input() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 4,
+        watermarks: Watermarks::new(8, 4).unwrap(),
+        ..config()
+    });
+    let (id, mut remote) = h.open_ok();
+    let (_, mut phone) = h.sessions.subscribe_screen(id).unwrap();
+    output(&remote, b"0123456789ab").await;
+    output(&remote, b"held").await;
+    let max = TerminalSize::new(2000, 2000).unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(max))
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sink.output(), b"0123456789abheld");
+    assert_eq!(*lock(&h.sink.grids), [(16, max)]);
+    assert!(matches!(
+        h.sessions.subscribe_screen(id),
+        Err(SessionError::ScreenCheckpointUnavailable)
+    ));
+    assert!(matches!(
+        h.sessions.recover_local_screen(id).await,
+        Err(SessionError::ScreenCheckpointUnavailable)
+    ));
+    h.sessions.acknowledge(id, 16).unwrap();
+    output(&remote, b"NEXT").await;
+    settle().await;
+    assert!(h.sink.output().ends_with(b"NEXT"));
+    assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 0);
+    while !matches!(phone.try_recv().unwrap(), ScreenFrame::Bytes(bytes) if &*bytes == b"NEXT") {}
+    h.sessions.write(id, b"ok\r".to_vec()).await.unwrap();
+    assert_eq!(
+        remote.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Data(b"ok\r".to_vec())
+    );
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(remote.terminations(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn gapped_desktop_receives_its_previous_screen_before_an_oversized_grid() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 4,
+        watermarks: Watermarks::new(8, 4).unwrap(),
+        ..config()
+    });
+    let (id, remote) = h.open_ok();
+    let (_, _phone) = h.sessions.subscribe_screen(id).unwrap();
+    output(&remote, b"PRIMARY\x1b[?1049h\x1b[HOLD-ALT").await;
+    output(&remote, &b"\x1b[2;1H.".repeat(4000)).await;
+    settle().await;
+    assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 1);
+    let max = TerminalSize::new(2000, 2000).unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(max))
+        .await
+        .unwrap();
+    settle().await;
+    let snapshot = lock(&h.sink.screens)[0].clone();
+    let mut restored = avt::Terminal::new(80, 24).unwrap();
+    restored.feed(snapshot.contents.as_str());
+    assert_eq!(restored.active_screen_kind(), avt::ScreenKind::Alternate);
+    assert!(
+        restored
+            .screen()
+            .line(0)
+            .unwrap()
+            .text()
+            .starts_with("OLD-ALT")
+    );
+    assert!(
+        restored
+            .primary_screen()
+            .line(0)
+            .unwrap()
+            .text()
+            .starts_with("PRIMARY")
+    );
+    assert_eq!(lock(&h.sink.grids).last().unwrap().1, max);
+    h.sessions.acknowledge(id, h.sink.output().len()).unwrap();
+    output(&remote, b"NEXT").await;
+    settle().await;
+    assert!(h.sink.output().ends_with(b"NEXT"));
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(remote.terminations(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_recovers_after_overflow_and_follows_the_original_pty() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 4,
+        watermarks: Watermarks::new(8, 4).unwrap(),
+        ..config()
+    });
+    let (id, remote) = h.open_ok();
+    let (_checkpoint, mut phone) = h.sessions.subscribe_screen(id).unwrap();
+    let wide = TerminalSize::new(120, 40).unwrap();
+    let narrow = TerminalSize::new(80, 40).unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(wide))
+        .await
+        .unwrap();
+    output(&remote, b"PRIMARY\x1b[?1049h\x1b[HOLD-ALT").await;
+    // The first two strings remain on screen but both disappear from the recent byte ring.
+    let noise = b"\x1b[2;1H.".repeat(5000);
+    output(&remote, &noise).await;
+    output(&remote, b"\x1b[3;110H").await;
+    remote
+        .events
+        .send(TerminalEvent::Resized(narrow))
+        .await
+        .unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(wide))
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 1);
+    assert!(lock(&h.sink.screens).is_empty());
+    h.sessions.recover_local_screen(id).await.unwrap();
+    settle().await;
+    let checkpoint = lock(&h.sink.screens)[0].clone();
+    let (later, _) = h.sessions.subscribe_screen(id).unwrap();
+    assert_eq!(later.contents, checkpoint.contents);
+    let mut restored = avt::Terminal::new(120, 40).unwrap();
+    restored.feed(checkpoint.contents.as_str());
+    assert_eq!(checkpoint.size, wide);
+    assert!(checkpoint.contents.contains("PRIMARY"));
+    assert!(checkpoint.contents.contains("OLD-ALT"));
+    assert_eq!(restored.active_screen_kind(), avt::ScreenKind::Alternate);
+    assert_eq!(restored.cursor().position(), Some((79, 2)));
+    h.sessions.acknowledge(id, h.sink.output().len()).unwrap();
+    output(&remote, b"NEXT").await;
+    settle().await;
+    assert!(h.sink.output().ends_with(b"NEXT"));
+    while !matches!(phone.try_recv().unwrap(), ScreenFrame::Bytes(bytes) if &*bytes == b"NEXT") {}
+    assert_eq!(remote.terminations(), 0);
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
     let h = Harness::new(config());
-    let (id, mut remote) = h.open_ok();
+    let initial = TerminalSize::new(117, 37).unwrap();
+    let id = h
+        .shells
+        .open(&LocalShell::default(), initial, h.sink.clone())
+        .unwrap();
+    let mut remote = h.launcher.take_remote();
     let (other, mut other_remote) = h.open_ok();
     let size = TerminalSize::new(101, 39).unwrap();
 
@@ -406,7 +685,10 @@ async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
     ] {
         assert!(matches!(result, Err(SessionError::Watching)));
     }
+    let mut state = h.sessions.watch_local_control(id).unwrap();
+    assert_eq!(*state.borrow_and_update(), (true, 0, initial));
     let first = h.sessions.take_control(id).unwrap();
+    assert_eq!(*state.borrow_and_update(), (false, 1, initial));
     let other_grant = h.sessions.take_control(other).unwrap();
     for result in [
         h.sessions.write_text(id, "desktop".into()).await,
@@ -479,7 +761,23 @@ async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
         remote.input.recv().await.unwrap().at_writer().unwrap().0,
         TerminalInput::Resize(size)
     );
-    h.sessions.take_local_control(id).unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(size))
+        .await
+        .unwrap();
+    settle().await;
+    assert!(matches!(
+        h.sessions.take_local_control_at(id, 1),
+        Err(SessionError::ControlChanged)
+    ));
+    assert_eq!(*state.borrow_and_update(), (false, 2, size));
+    h.sessions.take_local_control_at(id, 2).unwrap();
+    assert_eq!(*state.borrow_and_update(), (true, 3, size));
+    assert!(matches!(
+        h.sessions.resize_from_peer(id, Some(&next), size).await,
+        Err(SessionError::Watching)
+    ));
     assert!(matches!(
         h.sessions.write_from_peer(id, Some(&next), vec![1]).await,
         Err(SessionError::Watching)
@@ -489,7 +787,20 @@ async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
         remote.input.recv().await.unwrap().at_writer().unwrap().0,
         TerminalInput::Data(b"local".to_vec())
     );
+    h.sessions.resize(id, size).await.unwrap();
+    assert_eq!(
+        remote.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Resize(size)
+    );
     assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
+    other_remote
+        .events
+        .send(TerminalEvent::Resized(size))
+        .await
+        .unwrap();
+    settle().await;
+    let other_state = h.sessions.watch_local_control(other).unwrap();
+    assert_eq!(*other_state.borrow(), (false, 1, size));
 }
 
 #[tokio::test(start_paused = true)]
@@ -660,7 +971,8 @@ async fn desktop_backlog_overflow_reports_a_gap_and_reattaches_to_the_same_proce
     output(&remote, b"overflow").await;
     assert_eq!(&*device.next_output().await.unwrap(), b"overflow");
     settle().await;
-    assert_eq!(h.sink.lost.load(Ordering::Relaxed), 1);
+    assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 1);
+    assert_eq!(h.sink.lost.load(Ordering::Relaxed), 0);
     assert_eq!(h.sink.output(), b"abcdefghijkl");
     let (tail, mut desktop) = h.sessions.reattach_local_output(id).unwrap();
     assert_eq!(tail.len(), RECENT_OUTPUT);
@@ -1442,7 +1754,7 @@ impl OutputTap for RecordingTap {
 #[tokio::test(start_paused = true)]
 async fn a_tap_hears_what_the_view_gets_and_the_end() {
     let h = Harness::new(config());
-    let (id, remote) = h.open_ok();
+    let (id, mut remote) = h.open_ok();
     output(&remote, b"before ").await;
     settle().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1460,6 +1772,7 @@ async fn a_tap_hears_what_the_view_gets_and_the_end() {
     output(&remote, b"two").await;
     let size = TerminalSize::new(100, 30).unwrap();
     h.sessions.resize(id, size).await.unwrap();
+    remote.expect_inputs(&[TerminalInput::Resize(size)]).await;
     remote
         .events
         .send(TerminalEvent::Exited { code: Some(0) })
@@ -1511,12 +1824,13 @@ fn tap_on(h: &Harness, id: SessionId, kind: TapKind) -> Arc<RecordingTap> {
 #[tokio::test(start_paused = true)]
 async fn a_recording_and_an_agent_tap_both_hear_the_session() {
     let h = Harness::new(config());
-    let (id, remote) = h.open_ok();
+    let (id, mut remote) = h.open_ok();
     let recording = tap_on(&h, id, TapKind::Recording);
     let agent = tap_on(&h, id, TapKind::Agent);
     output(&remote, b"shared").await;
     let size = TerminalSize::new(120, 40).unwrap();
     h.sessions.resize(id, size).await.unwrap();
+    remote.expect_inputs(&[TerminalInput::Resize(size)]).await;
     drop(remote);
     settle().await;
     tokio::time::sleep(Duration::from_millis(50)).await;

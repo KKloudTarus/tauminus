@@ -301,6 +301,7 @@ async fn run(
         Arc::clone(&writer),
         input,
         Transcoder::new(encoding),
+        events.clone(),
     ));
     let mut code: Option<u32> = None;
     // The server reported the exit status or a signal. Only this is a confirmed
@@ -381,6 +382,7 @@ async fn forward_input(
     writer: Arc<ChannelWriteHalf<Msg>>,
     mut input: mpsc::Receiver<TerminalInput>,
     codec: Transcoder,
+    events: mpsc::Sender<TerminalEvent>,
 ) {
     while let Some(message) = input.recv().await {
         let (message, delivery) = message.split_delivery();
@@ -403,7 +405,10 @@ async fn forward_input(
                 } else {
                     Some(resize.await)
                 };
-                if result.is_some_and(|r| r.is_err()) {
+                let Some(result) = result else {
+                    continue;
+                };
+                if result.is_err() || events.send(TerminalEvent::Resized(size)).await.is_err() {
                     break;
                 }
                 continue;
@@ -418,8 +423,16 @@ async fn forward_input(
                 Handed::Sent | Handed::Refused => {}
                 Handed::Broken => break,
             }
-        } else if writer.data_bytes(bytes).await.is_err() {
-            break;
+        } else {
+            if writer.data_bytes(bytes).await.is_err() {
+                if let Some(delivery) = &delivery {
+                    delivery.failed_tail();
+                }
+                break;
+            }
+            if let Some(delivery) = &delivery {
+                delivery.finished();
+            }
         }
     }
 }

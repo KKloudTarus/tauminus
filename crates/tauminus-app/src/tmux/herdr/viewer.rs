@@ -383,6 +383,13 @@ async fn forward_keys(
     let mut asking = None;
     while let Some(key) = keys.recv().await {
         let (key, delivery) = key.split_delivery();
+        let resize = if let TerminalInput::Resize(size) = &key {
+            delivery
+                .as_ref()
+                .map(|receipt| (*size, receipt.completion()))
+        } else {
+            None
+        };
         let sensitive = matches!(
             key,
             TerminalInput::Secret(_)
@@ -442,6 +449,12 @@ async fn forward_keys(
                 Err(mpsc::error::TrySendError::Closed(())) => break,
             }
         } else if wire.send(data.with_delivery(delivery)).await.is_err() {
+            break;
+        }
+        if let Some((size, receipt)) = resize
+            && receipt.await == Ok(true)
+            && display.send(TerminalEvent::Resized(size)).await.is_err()
+        {
             break;
         }
     }

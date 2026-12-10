@@ -197,6 +197,8 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     (
         "tauminus-app",
         &[
+            // avt materializes bounded VT checkpoints in memory for session reattachment.
+            "avt",
             // base64 encodes the Windows listener query in memory (ADR 0010).
             "base64",
             // rand permits in-memory sampling from a caller-supplied generator (ADR 0003).

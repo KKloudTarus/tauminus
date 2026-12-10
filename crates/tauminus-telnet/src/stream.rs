@@ -169,6 +169,7 @@ async fn run(
         wire_rx,
         Arc::clone(&wire_tx.queued),
         size,
+        events.clone(),
     ));
     let typing = tokio::spawn(forward_input(
         Arc::clone(&telnet),
@@ -376,6 +377,7 @@ async fn write_wire<W: AsyncWrite + Unpin>(
     mut wire: mpsc::Receiver<WireItem>,
     queued: Arc<AtomicUsize>,
     size: TerminalSize,
+    events: mpsc::Sender<TerminalEvent>,
 ) {
     let mut window = WireWindow {
         size,
@@ -395,7 +397,7 @@ async fn write_wire<W: AsyncWrite + Unpin>(
             .filter(|d| d.is_conditional() || d.is_controller())
         {
             if rest.is_empty() {
-                let _ = guard.poll_start(
+                let accepted = guard.poll_start(
                     || {
                         if let Some(size) = resize {
                             window.size = size;
@@ -405,6 +407,12 @@ async fn write_wire<W: AsyncWrite + Unpin>(
                     |()| true,
                 );
                 guard.finished();
+                if matches!(accepted, std::task::Poll::Ready(Some(())))
+                    && let Some(size) = resize
+                    && events.send(TerminalEvent::Resized(size)).await.is_err()
+                {
+                    return;
+                }
                 continue;
             }
             let first = guard
@@ -440,6 +448,11 @@ async fn write_wire<W: AsyncWrite + Unpin>(
         }
         if let Some(delivery) = &delivery {
             delivery.finished();
+        }
+        if let Some(size) = resize
+            && events.send(TerminalEvent::Resized(size)).await.is_err()
+        {
+            return;
         }
     }
     let _ = writer.shutdown().await;
@@ -522,13 +535,17 @@ mod tests {
         let written = Arc::new(Mutex::new(Vec::new()));
         let count = Arc::clone(&wire.queued);
         drop(wire);
+        let (events, mut marks) = mpsc::channel(8);
         write_wire(
             FakeSocket(Socket::Open, Arc::clone(&written)),
             rx,
             count,
             initial,
+            events,
         )
         .await;
+        assert!(matches!(marks.try_recv(), Ok(TerminalEvent::Resized(size)) if size == accepted));
+        assert!(marks.try_recv().is_err());
         assert_eq!(
             *written.lock().unwrap(),
             [
@@ -566,6 +583,7 @@ mod tests {
             rx,
             Arc::clone(&wire.queued),
             TerminalSize::default(),
+            mpsc::channel(1).0,
         ));
         drop(wire);
         checked.notified().await;
@@ -619,6 +637,7 @@ mod tests {
             rx,
             Arc::clone(&wire.queued),
             TerminalSize::default(),
+            mpsc::channel(1).0,
         ));
         wire.send_alone((WireData::Bytes(b"ls\r".to_vec()), Some(delivery)))
             .unwrap();

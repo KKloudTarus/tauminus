@@ -330,3 +330,317 @@ async fn quiet_views_expire_individually_and_preserve_other_grants() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn tls_screen_reconnect_and_lag_restore_both_buffers_cursor_and_grid() {
+    timeout(Duration::from_secs(30), exercise_screen_recovery())
+        .await
+        .unwrap();
+}
+
+async fn exercise_screen_recovery() {
+    use tauminus_domain::TerminalSize;
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let mut target = session(&sessions);
+    let service = WatchHost::install(sessions, roots(), vec![cert(HOST)], key(HOST_KEY)).unwrap();
+    let target_id = service.allow(&cert(PHONE), target.id).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = service.clone();
+    let serving = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = server.serve(socket).await;
+        }
+    });
+    let connect = || async {
+        WatchScreen::connect(
+            TcpStream::connect(addr).await.unwrap(),
+            ServerName::try_from("localhost").unwrap(),
+            roots(),
+            vec![cert(PHONE)],
+            key(PHONE_KEY),
+            target_id,
+        )
+        .await
+        .unwrap()
+    };
+    let (_, original) = connect().await;
+    drop(original);
+    let wide = TerminalSize::new(120, 40).unwrap();
+    let narrow = TerminalSize::new(80, 40).unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(wide))
+        .await
+        .unwrap();
+    target.emit(b"PRIMARY\x1b[?1049h\x1b[HOLD-ALT").await;
+    target.emit(&b"\x1b[2;1H.".repeat(5000)).await;
+    target.emit(b"\x1b[3;110H").await;
+    target
+        .events
+        .send(TerminalEvent::Resized(narrow))
+        .await
+        .unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(wide))
+        .await
+        .unwrap();
+    target.emit(&[0xe2]).await;
+    let (snapshot, mut view) = connect().await;
+    assert_eq!(snapshot.size, wide);
+    assert_eq!(snapshot.utf8_prefix, [0xe2]);
+    let mut replay = avt::Terminal::new(120, 40).unwrap();
+    replay.feed(snapshot.contents.as_str());
+    assert_eq!(replay.active_screen_kind(), avt::ScreenKind::Alternate);
+    assert_eq!(
+        replay.screen().line(0).unwrap().text().trim_end(),
+        "OLD-ALT"
+    );
+    assert_eq!(
+        replay.primary_screen().line(0).unwrap().text().trim_end(),
+        "PRIMARY"
+    );
+    assert_eq!(replay.cursor().position(), Some((79, 2)));
+    target
+        .events
+        .send(TerminalEvent::Resized(narrow))
+        .await
+        .unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(wide))
+        .await
+        .unwrap();
+    target.emit(&[0x82, 0xac]).await;
+    for expected in [narrow, wide] {
+        let WatchScreenFrame::Grid(size) = view.next_frame().await.unwrap() else {
+            panic!("missing ordered resize")
+        };
+        assert_eq!(size, expected);
+        replay.resize(usize::from(size.cols()), usize::from(size.rows()));
+    }
+    let WatchScreenFrame::Bytes(bytes) = view.next_frame().await.unwrap() else {
+        panic!("missing scalar continuation")
+    };
+    let scalar = [snapshot.utf8_prefix, bytes].concat();
+    assert_eq!(std::str::from_utf8(&scalar), Ok("\u{20ac}"));
+    replay.feed("\u{20ac}");
+    assert_eq!(replay.cursor().position(), Some((80, 2)));
+
+    // A single inbound event publishes >64 live chunks before the pump can
+    // yield to the watch task on this current-thread runtime.
+    let mut flood = b"\x1b[2;1H.".repeat(RECENT_OUTPUT * 10);
+    flood.extend_from_slice(b"\x1b[4;1HAFTER-LAG");
+    target
+        .events
+        .send(TerminalEvent::Output(flood))
+        .await
+        .unwrap();
+    let WatchScreenFrame::Snapshot(refreshed) = view.next_frame().await.unwrap() else {
+        panic!("lag must replace the screen")
+    };
+    assert_eq!(refreshed.size, wide);
+    let mut recovered = avt::Terminal::new(120, 40).unwrap();
+    recovered.feed(refreshed.contents.as_str());
+    assert_eq!(recovered.active_screen_kind(), avt::ScreenKind::Alternate);
+    assert_eq!(
+        recovered
+            .primary_screen()
+            .line(0)
+            .unwrap()
+            .text()
+            .trim_end(),
+        "PRIMARY"
+    );
+    assert_eq!(
+        recovered.screen().line(0).unwrap().text().trim_end(),
+        "OLD-ALT"
+    );
+    assert_eq!(
+        recovered.screen().line(3).unwrap().text().trim_end(),
+        "AFTER-LAG"
+    );
+    assert_eq!(recovered.cursor().position(), Some((9, 3)));
+    target
+        .events
+        .send(TerminalEvent::Output(b"following".to_vec()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(view.next_frame().await.unwrap(), WatchScreenFrame::Bytes(b) if b == b"following")
+    );
+    service.revoke(&cert(PHONE)).await;
+    serving.await.unwrap();
+    assert!(view.next_frame().await.is_err());
+}
+
+#[tokio::test]
+async fn blocked_screen_write_cannot_resume_with_a_replaced_grant() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    let rights = Arc::new(Rights::default());
+    let session = SessionId::new(42);
+    let grant = Arc::new(watch::channel(false).0);
+    rights
+        .lock()
+        .peers
+        .entry(b"peer".to_vec())
+        .or_default()
+        .insert(session, grant.clone());
+    let binding = rights.bind(b"peer", session).unwrap();
+    let (output, mut receiver) = tokio::io::duplex(1);
+    let mut output = GrantedWriter {
+        output,
+        rights: &rights,
+        connection: binding.id,
+        session,
+    };
+    output.write_all(b"A").await.unwrap();
+    {
+        let mut pending = std::pin::pin!(output.write_all(b"B"));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        {
+            let mut registry = rights.lock();
+            grant.send_replace(true);
+            registry
+                .peers
+                .get_mut(b"peer".as_slice())
+                .unwrap()
+                .insert(session, Arc::new(watch::channel(false).0));
+        }
+        assert_eq!(receiver.read_u8().await.unwrap(), b'A');
+        assert_eq!(
+            pending.await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    drop(output);
+    assert!(receiver.read_u8().await.is_err());
+}
+
+#[tokio::test]
+async fn screen_subscription_rechecks_the_grant_before_releasing_history_and_frames() {
+    use tauminus_app::DeviceSessionError;
+
+    #[derive(Debug)]
+    struct Checks(Mutex<usize>);
+    impl DeviceAuthorizer for Checks {
+        fn with_access(&self, _: u64, _: SessionId, visit: &mut dyn FnMut(DeviceAccess)) {
+            let mut left = self.0.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                visit(DeviceAccess::Watch);
+            }
+        }
+    }
+
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let access = Arc::new(Checks(Mutex::new(0)));
+    sessions.set_device_authorizer(access.clone()).unwrap();
+    let mut target = session(&sessions);
+    target.emit(b"first history").await;
+    for checks in [0, 1] {
+        *access.0.lock().unwrap() = checks;
+        assert!(matches!(
+            sessions.attach_device_screen(1, target.id),
+            Err(DeviceSessionError::NotAuthorized)
+        ));
+    }
+    *access.0.lock().unwrap() = 2;
+    let (snapshot, mut view) = sessions.attach_device_screen(1, target.id).unwrap();
+    let mut restored = avt::Terminal::new(
+        usize::from(snapshot.size.cols()),
+        usize::from(snapshot.size.rows()),
+    )
+    .unwrap();
+    restored.feed(snapshot.contents.as_str());
+    assert_eq!(
+        restored.screen().line(0).unwrap().text().trim_end(),
+        "first history"
+    );
+    *access.0.lock().unwrap() = 1;
+    assert!(matches!(
+        view.recover(),
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    target.emit(b"live history").await;
+    *access.0.lock().unwrap() = 1;
+    assert!(matches!(
+        view.next_frame().await,
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+}
+
+#[tokio::test]
+async fn tls_unavailable_checkpoint_reports_status_only_to_the_granted_screen() {
+    timeout(Duration::from_secs(30), exercise_unavailable_screen())
+        .await
+        .unwrap();
+}
+
+async fn exercise_unavailable_screen() {
+    use tauminus_domain::TerminalSize;
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let target = session(&sessions);
+    let service = WatchHost::install(sessions, roots(), vec![cert(HOST)], key(HOST_KEY)).unwrap();
+    let allowed = service.allow(&cert(PHONE), target.id).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = service.clone();
+    let served = tokio::spawn(async move {
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            let (socket, _) = listener.accept().await.unwrap();
+            errors.push(host.serve(socket).await.unwrap_err().kind());
+        }
+        errors
+    });
+    let connect = || async {
+        WatchScreen::connect(
+            TcpStream::connect(addr).await.unwrap(),
+            ServerName::try_from("localhost").unwrap(),
+            roots(),
+            vec![cert(PHONE)],
+            key(PHONE_KEY),
+            allowed,
+        )
+        .await
+    };
+    let (_, mut screen) = connect().await.unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(
+            TerminalSize::new(2000, 2000).unwrap(),
+        ))
+        .await
+        .unwrap();
+    target
+        .events
+        .send(TerminalEvent::Output(vec![b'.'; RECENT_OUTPUT * 70]))
+        .await
+        .unwrap();
+    // Grid and following chunks were published in one pump turn. The screen
+    // reader resumes after lag, when recovery can no longer make a checkpoint.
+    let lost = screen.next_frame().await.unwrap_err();
+    assert_eq!(lost.kind(), io::ErrorKind::Unsupported);
+    assert!(lost.get_ref().unwrap().is::<CheckpointUnavailable>());
+    let initial = connect().await.unwrap_err();
+    assert!(initial.get_ref().unwrap().is::<CheckpointUnavailable>());
+    service.revoke(&cert(PHONE)).await;
+    let revoked = connect().await.unwrap_err();
+    assert_ne!(revoked.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        served.await.unwrap(),
+        [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::PermissionDenied
+        ]
+    );
+}

@@ -1,0 +1,436 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Materialize both terminal buffers, including parser state, for a late view.
+//! Short sessions retain their ordered input until a checkpoint is needed.
+
+use super::SessionError;
+use std::{fmt, sync::Arc};
+use tauminus_domain::TerminalSize;
+use tokio::sync::broadcast;
+
+// Reserve space for both buffers, including the rows of a tall, narrow grid.
+// A resize may expand columns before discarding rows.
+const MODEL_BUDGET: usize = 8 * 1024 * 1024;
+
+fn fits_model(cols: u16, rows: u16) -> bool {
+    let row = usize::from(cols) * size_of::<avt::Cell>() + size_of::<avt::Line>();
+    2 * usize::from(rows) * row <= MODEL_BUDGET
+}
+
+/// Ordered host screen state at one boundary in the live stream.
+#[derive(Clone, Debug)]
+pub struct ScreenSnapshot {
+    pub size: TerminalSize,
+    pub contents: String,
+    /// A Unicode scalar split between this checkpoint and the live stream.
+    pub utf8_prefix: Vec<u8>,
+}
+
+/// Frames following the checkpoint, in the same order as the PTY.
+#[derive(Clone, Debug)]
+pub enum ScreenFrame {
+    Bytes(Arc<[u8]>),
+    Grid(TerminalSize),
+}
+
+pub(super) struct ScreenHistory {
+    initial: TerminalSize,
+    size: TerminalSize,
+    journal: Vec<ScreenFrame>,
+    bytes: usize,
+    emulator: Option<avt::Terminal>,
+    available: bool,
+    prefix: Vec<u8>,
+    // The next live scalar may combine with this glyph. Replay it after the
+    // dump's cursor and mode restoration so xterm retains its join state.
+    last_glyph: String,
+    live: Option<broadcast::Sender<ScreenFrame>>,
+}
+
+impl fmt::Debug for ScreenHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScreenHistory")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ScreenHistory {
+    fn default() -> Self {
+        Self::new(TerminalSize::default())
+    }
+}
+
+impl ScreenHistory {
+    pub(super) fn new(size: TerminalSize) -> Self {
+        Self {
+            initial: size,
+            size,
+            journal: Vec::new(),
+            bytes: 0,
+            emulator: None,
+            available: fits_model(size.cols(), size.rows()),
+            prefix: Vec::new(),
+            last_glyph: String::new(),
+            live: None,
+        }
+    }
+
+    fn materialize(&mut self) {
+        if !self.available || self.emulator.is_some() {
+            return;
+        }
+        let mut emulator = avt::Terminal::new(
+            usize::from(self.initial.cols()),
+            usize::from(self.initial.rows()),
+        )
+        .expect("TerminalSize guarantees nonzero dimensions");
+        for frame in std::mem::take(&mut self.journal) {
+            match frame {
+                ScreenFrame::Grid(grid) => {
+                    emulator.feed(self.last_glyph.as_str());
+                    self.last_glyph.clear();
+                    emulator.resize(usize::from(grid.cols()), usize::from(grid.rows()))
+                }
+                ScreenFrame::Bytes(data) => {
+                    feed(&mut emulator, &mut self.last_glyph, &mut self.prefix, &data)
+                }
+            }
+        }
+        self.emulator = Some(emulator);
+        self.bytes = 0;
+    }
+
+    pub(super) fn output(&mut self, bytes: &[u8]) {
+        if self.available
+            && (self.bytes.saturating_add(bytes.len()) > 64 * 1024 || self.journal.len() >= 256)
+        {
+            self.materialize();
+        }
+        let frame = if (self.available && self.emulator.is_none()) || self.has_listeners() {
+            Some(ScreenFrame::Bytes(Arc::from(bytes)))
+        } else {
+            None
+        };
+        if let Some(emulator) = &mut self.emulator {
+            feed(emulator, &mut self.last_glyph, &mut self.prefix, bytes);
+        } else if self.available
+            && let Some(frame) = &frame
+        {
+            self.journal.push(frame.clone());
+            self.bytes += bytes.len();
+        }
+        if let (Some(live), Some(frame)) = (&self.live, frame) {
+            let _ = live.send(frame);
+        }
+    }
+
+    pub(super) fn resize(&mut self, size: TerminalSize) {
+        if !self.can_resize(size) {
+            // Even a later shrink cannot reconstruct the discarded terminal state.
+            self.available = false;
+            self.emulator = None;
+            self.journal = Vec::new();
+            self.prefix.clear();
+            self.last_glyph.clear();
+            self.bytes = 0;
+        }
+        self.size = size;
+        if self.journal.len() >= 256 {
+            self.materialize();
+        }
+        let frame = ScreenFrame::Grid(size);
+        if let Some(emulator) = &mut self.emulator {
+            emulator.feed(self.last_glyph.as_str());
+            self.last_glyph.clear();
+            emulator.resize(usize::from(size.cols()), usize::from(size.rows()));
+        } else if self.available {
+            self.journal.push(frame.clone());
+        }
+        if let Some(live) = &self.live {
+            let _ = live.send(frame);
+        }
+    }
+
+    pub(super) fn can_resize(&self, size: TerminalSize) -> bool {
+        self.available
+            && fits_model(
+                self.size.cols().max(size.cols()),
+                self.size.rows().max(size.rows()),
+            )
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.available
+            && self
+                .emulator
+                .as_ref()
+                .is_none_or(avt::Terminal::checkpoint_available)
+    }
+
+    pub(super) fn can_recover(&mut self) -> bool {
+        self.materialize();
+        self.available()
+    }
+
+    pub(super) fn has_listeners(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|sender| sender.receiver_count() != 0)
+    }
+
+    pub(super) fn snapshot(&mut self) -> Result<ScreenSnapshot, SessionError> {
+        self.materialize();
+        let emulator = self
+            .emulator
+            .as_ref()
+            .filter(|emulator| emulator.checkpoint_available())
+            .ok_or(SessionError::ScreenCheckpointUnavailable)?;
+        let mut contents = emulator.dump();
+        contents.push_str(&self.last_glyph);
+        Ok(ScreenSnapshot {
+            size: self.size,
+            contents,
+            utf8_prefix: self.prefix.clone(),
+        })
+    }
+
+    pub(super) fn subscribe(
+        &mut self,
+    ) -> Result<(ScreenSnapshot, broadcast::Receiver<ScreenFrame>), SessionError> {
+        let snapshot = self.snapshot()?;
+        let live = self
+            .live
+            .get_or_insert_with(|| broadcast::channel(64).0)
+            .subscribe();
+        Ok((snapshot, live))
+    }
+}
+
+fn feed_text(emulator: &mut avt::Terminal, pending: &mut String, text: &str) {
+    if let Some((at, ch)) = text.char_indices().rfind(|&(_, ch)| !avt::is_combining(ch)) {
+        emulator.feed(pending.as_str());
+        emulator.feed(&text[..at]);
+        pending.clear();
+        // A CSI final byte can change whether recovery is possible. Apply control
+        // sequences at this output boundary; only a printed glyph needs replay.
+        if emulator.parser_in_ground_state() && !ch.is_control() {
+            pending.push_str(&text[at..]);
+        } else {
+            emulator.feed(&text[at..]);
+        }
+    } else {
+        pending.push_str(text);
+    }
+    // Overflow is recorded by the emulator. Never accumulate an unbounded
+    // string of combining marks across PTY reads.
+    if pending.len() > 9 && pending.chars().count() > 9 {
+        emulator.feed(pending.as_str());
+        pending.clear();
+    }
+}
+
+fn feed(emulator: &mut avt::Terminal, pending: &mut String, prefix: &mut Vec<u8>, bytes: &[u8]) {
+    let joined;
+    let mut rest = if prefix.is_empty() {
+        bytes
+    } else {
+        joined = [prefix.as_slice(), bytes].concat();
+        prefix.clear();
+        &joined
+    };
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                feed_text(emulator, pending, text);
+                return;
+            }
+            Err(error) => {
+                let (valid, remaining) = rest.split_at(error.valid_up_to());
+                feed_text(
+                    emulator,
+                    pending,
+                    std::str::from_utf8(valid).expect("validated UTF-8 prefix"),
+                );
+                if let Some(length) = error.error_len() {
+                    feed_text(emulator, pending, "\u{fffd}");
+                    rest = &remaining[length..];
+                } else {
+                    prefix.extend_from_slice(remaining);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combining_cells_survive_a_checkpoint_and_the_following_write() {
+        let mut history = ScreenHistory::default();
+        history.output("e\u{301}P\x1b[?1049h\x1b[H界".as_bytes());
+        history.snapshot().unwrap();
+        history.output(&[0xcc]);
+        history.output(&[0x81]);
+        let (checkpoint, mut live) = history.subscribe().unwrap();
+        let xterm_fixture: String = serde_json::from_str(include_str!(
+            "../../../../ci/fixtures/terminal/combining-checkpoint.json"
+        ))
+        .unwrap();
+        assert_eq!(checkpoint.contents, xterm_fixture);
+        let mut restored = avt::Terminal::new(80, 24).unwrap();
+        restored.feed(checkpoint.contents.as_str());
+        history.output("X\u{300}Z".as_bytes());
+        let ScreenFrame::Bytes(bytes) = live.try_recv().unwrap() else {
+            panic!("expected output")
+        };
+        restored.feed(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(restored.cursor().position(), Some((4, 0)));
+        assert!(
+            restored
+                .screen()
+                .line(0)
+                .unwrap()
+                .text()
+                .starts_with("界\u{301}X\u{300}Z")
+        );
+        restored.feed("\x1b[?1049l!");
+        assert!(
+            restored
+                .screen()
+                .line(0)
+                .unwrap()
+                .text()
+                .starts_with("e\u{301}P!")
+        );
+        assert_eq!(restored.cursor().position(), Some((3, 0)));
+    }
+
+    #[test]
+    fn recovered_input_modes_match_the_xterm_fixture_even_at_a_split_decset() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            output: String,
+            checkpoint: String,
+        }
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../ci/fixtures/terminal/input-modes-checkpoint.json"
+        ))
+        .unwrap();
+        let mut history = ScreenHistory::default();
+        for b in fixture.output.bytes() {
+            history.output(&[b]);
+        }
+        let (checkpoint, mut live) = history.subscribe().unwrap();
+        assert_eq!(checkpoint.contents, fixture.checkpoint);
+        history.output(b"\x08!");
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Bytes(bytes)) if &*bytes == b"\x08!"));
+        history.output(b"\x1b[?9;1016;1004;2004l");
+        let reset = history.snapshot().unwrap();
+        assert!(!reset.contents.contains("\x1b[?"));
+    }
+
+    #[test]
+    fn reverse_wrap_refuses_a_checkpoint_before_or_after_the_divergent_write() {
+        let mut history = ScreenHistory::default();
+        let (_, mut live) = history.subscribe().unwrap();
+        history.output(b"\x1b[?4");
+        history.output(b"5h");
+        assert!(!history.can_recover());
+        history.output(&[b'X'; 80]);
+        history.output(b"Y\r");
+        assert!(matches!(
+            history.subscribe(),
+            Err(SessionError::ScreenCheckpointUnavailable)
+        ));
+        history.output(b"\x08!");
+        let mut received = Vec::new();
+        while let Ok(ScreenFrame::Bytes(bytes)) = live.try_recv() {
+            received.extend_from_slice(&bytes);
+        }
+        assert!(received.ends_with(b"XY\r\x08!"));
+        history.output(b"\x1b[?45l");
+        assert!(
+            !history.can_recover(),
+            "resetting the mode cannot repair the old edit"
+        );
+        history.output(b"\x1bc");
+        assert!(history.can_recover(), "RIS creates a known empty screen");
+        history.output(b"\x1b[?45h\x1b[?45l");
+        assert!(
+            history.can_recover(),
+            "an unused mode left no divergent edit"
+        );
+    }
+
+    #[test]
+    fn oversized_initial_journaled_and_materialized_grids_never_allocate_a_model() {
+        let max = TerminalSize::new(2000, 2000).unwrap();
+        let normal = TerminalSize::default();
+        for mut history in [ScreenHistory::new(max), ScreenHistory::new(normal)] {
+            history.output(b"primary");
+            history.resize(max);
+            history.output(&vec![b'X'; 65_537]);
+            history.resize(normal);
+            assert!(matches!(
+                history.subscribe(),
+                Err(SessionError::ScreenCheckpointUnavailable)
+            ));
+            assert!(history.emulator.is_none() && history.journal.is_empty());
+        }
+        let mut history = ScreenHistory::new(normal);
+        let (_, mut live) = history.subscribe().unwrap();
+        assert!(history.emulator.is_some());
+        history.resize(max);
+        history.output(b"still live");
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Grid(size)) if size == max));
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == b"still live"));
+        assert!(history.emulator.is_none());
+        assert!(matches!(
+            history.snapshot(),
+            Err(SessionError::ScreenCheckpointUnavailable)
+        ));
+    }
+
+    #[test]
+    fn checkpoint_includes_both_buffers_past_the_tail_and_the_next_scalar() {
+        let wide = TerminalSize::new(120, 40).unwrap();
+        let narrow = TerminalSize::new(80, 40).unwrap();
+        let mut history = ScreenHistory::new(wide);
+        history.output(b"PRIMARY\x1b[?1049h\x1b[1;1HOLD-ALT");
+        for _ in 0..12_000 {
+            history.output(b"\x1b[2;1H.");
+        }
+        history.output(b"\x1b[3;110H");
+        history.resize(narrow);
+        history.resize(wide);
+        history.output(&[0xe2]);
+        let (snapshot, mut live) = history.subscribe().unwrap();
+        assert_eq!(snapshot.utf8_prefix, [0xe2]);
+        assert_eq!(snapshot.size, wide);
+        let mut replay = avt::Terminal::new(120, 40).unwrap();
+        replay.feed(snapshot.contents.as_str());
+        assert_eq!(replay.active_screen_kind(), avt::ScreenKind::Alternate);
+        assert_eq!(replay.cursor().position(), Some((79, 2)));
+        assert!(snapshot.contents.contains("PRIMARY"));
+        assert!(snapshot.contents.contains("OLD-ALT"));
+        history.resize(narrow);
+        history.resize(wide);
+        history.output(&[0x82, 0xac]);
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Grid(size)) if size == narrow));
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Grid(size)) if size == wide));
+        let ScreenFrame::Bytes(continuation) = live.try_recv().unwrap() else {
+            panic!("missing scalar continuation")
+        };
+        let mut prefix = snapshot.utf8_prefix;
+        let mut pending = String::new();
+        feed(&mut replay, &mut pending, &mut prefix, &continuation);
+        replay.feed(pending.as_str());
+        assert!(prefix.is_empty());
+        assert_eq!(replay.cursor().position(), Some((80, 2)));
+    }
+}

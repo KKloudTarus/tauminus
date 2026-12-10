@@ -115,6 +115,7 @@ impl SerialPorts for NativeSerialPorts {
         // other, and the port is let go.
         let terminator = SerialTerminator(Arc::clone(&closed));
         let encoding = settings.encoding;
+        let writer_events = events_tx.clone();
         let reading = Arc::clone(&closed);
         thread::Builder::new()
             .name("serial-reader".into())
@@ -130,7 +131,15 @@ impl SerialPorts for NativeSerialPorts {
         let writing = Arc::clone(&closed);
         thread::Builder::new()
             .name("serial-writer".into())
-            .spawn(move || write_loop(writer, input_rx, &writing, &Transcoder::new(encoding)))
+            .spawn(move || {
+                write_loop(
+                    writer,
+                    input_rx,
+                    &writing,
+                    &Transcoder::new(encoding),
+                    &writer_events,
+                )
+            })
             .map_err(failed)?;
         Ok(TerminalStream {
             input: input_tx,
@@ -287,6 +296,7 @@ fn write_loop<L: Line>(
     mut input: mpsc::Receiver<TerminalInput>,
     closed: &AtomicBool,
     codec: &Transcoder,
+    events: &mpsc::Sender<TerminalEvent>,
 ) {
     'input: while let Some(message) = input.blocking_recv() {
         let (message, delivery) = message.split_delivery();
@@ -298,13 +308,16 @@ fn write_loop<L: Line>(
             }
             TerminalInput::Data(bytes) => zeroize::Zeroizing::new(bytes),
             TerminalInput::SecretBytes(bytes) => bytes,
-            TerminalInput::Resize(_) => {
-                // Serial has no wire resize. Admission updates the recorder and screen.
-                if let Some(guard) = delivery
-                    && guard.is_controller()
-                    && guard.begin()
-                {
+            // A serial line carries no PTY size. Only its terminal renderer resizes.
+            TerminalInput::Resize(size) => {
+                if let Some(guard) = &delivery {
+                    if !guard.begin() {
+                        continue;
+                    }
                     guard.finished();
+                }
+                if events.blocking_send(TerminalEvent::Resized(size)).is_err() {
+                    return;
                 }
                 continue;
             }
@@ -526,6 +539,7 @@ mod tests {
             rx,
             &AtomicBool::new(false),
             &Transcoder::new(Encoding::default()),
+            &mpsc::channel(1).0,
         );
         let seen = outcome.try_recv().ok();
         let bytes = sent.lock().unwrap().clone();
@@ -548,12 +562,14 @@ mod tests {
             }
             fn end(&self) {}
         }
-        struct Sink;
+        struct Sink(mpsc::Sender<()>);
         impl OutputSink for Sink {
             fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
                 Ok(())
             }
-            fn send_exit(&self, _: Option<u32>) {}
+            fn send_exit(&self, _: Option<u32>) {
+                self.0.try_send(()).unwrap();
+            }
         }
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -562,7 +578,8 @@ mod tests {
             .unwrap();
         let sessions = SessionManager::new(SessionConfig::default());
         let (input, mut queued) = mpsc::channel(2);
-        let (_events_tx, events) = mpsc::channel(1);
+        let (events_tx, events) = mpsc::channel(2);
+        let (finished, mut drained) = mpsc::channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let recorder = Arc::new(Sizes::default());
         let screen = Arc::new(Sizes::default());
@@ -576,7 +593,7 @@ mod tests {
             let id = sessions.attach(
                 sessions.reserve().unwrap(),
                 stream,
-                Sink,
+                Sink(finished),
                 SessionMeta::of(SessionKind::Serial),
             );
             sessions
@@ -599,7 +616,15 @@ mod tests {
         queued.close();
         let line = FakeLine::default();
         let sent = Arc::clone(&line.sent);
-        write_loop(line, queued, &closed, &Transcoder::new(Encoding::default()));
+        write_loop(
+            line,
+            queued,
+            &closed,
+            &Transcoder::new(Encoding::default()),
+            &events_tx,
+        );
+        drop(events_tx);
+        assert_eq!(rt.block_on(drained.recv()), Some(()));
         assert_eq!(*recorder.0.lock().unwrap(), [size]);
         assert_eq!(*screen.0.lock().unwrap(), [size]);
         assert!(sent.lock().unwrap().is_empty());
@@ -633,6 +658,7 @@ mod tests {
             rx,
             &AtomicBool::new(false),
             &Transcoder::new(Encoding::default()),
+            &mpsc::channel(1).0,
         );
         assert_eq!(*sent.lock().unwrap(), b"local");
     }

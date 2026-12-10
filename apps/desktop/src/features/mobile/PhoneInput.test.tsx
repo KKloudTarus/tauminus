@@ -91,9 +91,53 @@ async function phone(beforeAnswer?: () => Promise<void>, guarded = false) {
     received,
     check,
     agents,
+    control: (local: boolean, revision: number) =>
+      events!.onControl?.(local, revision, { cols: 100, rows: 40 }),
     output: (text: string) => events!.onOutput(new TextEncoder().encode(text)),
   };
 }
+
+it("keeps an ordinary local draft on a takeover and drops a secret when control leaves", async () => {
+  const { view, command, received, control, output } = await phone();
+  await command.fill("echo keep");
+  const form = command.element().closest("form");
+  if (!form) throw new Error("Missing phone command form");
+  control(false, 1);
+  form.requestSubmit();
+  await expect.element(command).toBeDisabled();
+  await expect.element(command).toHaveValue("echo keep");
+  expect(received).toEqual([]);
+  control(true, 2);
+  await expect.element(command).toBeEnabled();
+  await expect.element(command).toHaveValue("echo keep");
+  await command.click();
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => received.join("")).toBe("echo keep\r");
+  output("\r\nPassword: ");
+  const password = view.getByLabelText("Password", { exact: true });
+  await password.fill("synthetic-private");
+  control(false, 3);
+  await expect.element(password).not.toBeInTheDocument();
+  control(true, 4);
+  await expect.element(password).toHaveValue("");
+  expect(received.join("")).toBe("echo keep\r");
+});
+
+it("starts a replacement local pane without the watched pane's draft", async () => {
+  const { command, control, received, terminal } = await phone();
+  await command.fill("original-only");
+  control(false, 1);
+  await expect.element(command).toBeDisabled();
+  shell.workspace.newTab(HOME_TERMINAL, { kind: "local", project: "home" });
+  await expect.element(command).toBeEnabled();
+  expect(shell.workspace.terminal(shell.workspace.activeTab!.focused)?.sessionId).not.toBe(
+    terminal.sessionId,
+  );
+  await expect.element(command).toHaveValue("");
+  await command.fill("replacement");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => received.join("")).toBe("replacement\r");
+});
 
 it("writes the selected control key once and uses the pane's current cursor mode", async () => {
   const { view, command, received, output, terminal } = await phone();

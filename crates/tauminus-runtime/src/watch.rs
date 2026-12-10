@@ -5,7 +5,8 @@
 //! The host owns its listener and assigns grants locally. TLS authenticates both
 //! ends. The client's only request is the host-issued runtime instance followed
 //! by its big-endian session number. The response is a length-prefixed tail and
-//! live chunks. A quiet or blocked subscription expires; its grant can reconnect.
+//! live chunks in v2. In v3, a checkpoint precedes ordered bytes and grid changes.
+//! A quiet or blocked subscription expires; its grant can reconnect.
 
 use std::{
     collections::HashMap,
@@ -32,6 +33,10 @@ use tokio_rustls::{
     },
 };
 
+mod screen;
+pub use screen::{CheckpointUnavailable, WatchScreen, WatchScreenFrame};
+
+const SCREEN_PROTOCOL: &[u8] = b"tauminus.watch.v3";
 const PROTOCOL: &[u8] = b"tauminus.watch.v2";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -188,7 +193,7 @@ impl WatchHost {
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
             .map_err(io::Error::other)?;
-        tls.alpn_protocols = vec![PROTOCOL.to_vec()];
+        tls.alpn_protocols = vec![SCREEN_PROTOCOL.to_vec(), PROTOCOL.to_vec()];
         tls.send_tls13_tickets = 0;
         let rights = Arc::new(Rights::default());
         sessions
@@ -253,18 +258,20 @@ impl WatchHost {
             .capacity
             .try_acquire()
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "watch capacity reached"))?;
-        let (socket, session) = timeout(HELLO_TIMEOUT, async {
+        let (socket, session, screen) = timeout(HELLO_TIMEOUT, async {
             let mut socket = self.tls.accept(socket).await?;
-            if socket.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
-                return Err(denied());
-            }
+            let screen = match socket.get_ref().1.alpn_protocol() {
+                Some(SCREEN_PROTOCOL) => true,
+                Some(PROTOCOL) => false,
+                _ => return Err(denied()),
+            };
             let mut instance = [0; 16];
             socket.read_exact(&mut instance).await?;
             if instance != self.instance {
                 return Err(denied());
             }
             let session = SessionId::new(socket.read_u64().await?);
-            Ok((socket, session))
+            Ok((socket, session, screen))
         })
         .await??;
         let peer = socket
@@ -277,11 +284,13 @@ impl WatchHost {
         // Drop the socket before the binding's revocation receiver, including
         // on external task cancellation and on a denied or failed attachment.
         let mut socket = socket;
-        let (tail, mut view) = self
-            .sessions
-            .attach_authorized_device(binding.id, session)
-            .map_err(|_| denied())?;
-        let (mut input, mut output) = tokio::io::split(&mut socket);
+        let (mut input, output) = tokio::io::split(&mut socket);
+        let mut output = GrantedWriter {
+            output,
+            rights: &self.rights,
+            connection: binding.id,
+            session,
+        };
         let mut unexpected = [0];
         tokio::select! {
             biased;
@@ -291,6 +300,10 @@ impl WatchHost {
                 _ => Err(io::Error::new(io::ErrorKind::InvalidData, "watch accepts no further requests")),
             },
             result = async {
+                if screen {
+                    return screen::serve(&self.sessions, binding.id, session, output, self.idle_timeout).await;
+                }
+                let (tail, mut view) = self.sessions.attach_authorized_device(binding.id, session).map_err(|_| denied())?;
                 timeout(self.idle_timeout, frame(&mut output, &tail)).await??;
                 loop {
                     let bytes = timeout(self.idle_timeout, view.next_output()).await?.map_err(io::Error::other)?;
@@ -300,6 +313,55 @@ impl WatchHost {
                 }
             } => result,
         }
+    }
+}
+
+/// A socket can become writable while its grant is being revoked. Each
+/// nonblocking poll and revocation must agree on which happened first.
+struct GrantedWriter<'a, W> {
+    output: W,
+    rights: &'a Rights,
+    connection: u64,
+    session: SessionId,
+}
+
+impl<W: AsyncWrite + Unpin> GrantedWriter<'_, W> {
+    fn poll_granted<T>(
+        &mut self,
+        poll: impl FnOnce(std::pin::Pin<&mut W>) -> std::task::Poll<io::Result<T>>,
+    ) -> std::task::Poll<io::Result<T>> {
+        let registry = self.rights.lock();
+        let Some(binding) = registry.bindings.get(&self.connection) else {
+            return std::task::Poll::Ready(Err(denied()));
+        };
+        if binding.session != self.session || *binding.revoked.borrow() {
+            return std::task::Poll::Ready(Err(denied()));
+        }
+        poll(std::pin::Pin::new(&mut self.output))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for GrantedWriter<'_, W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.poll_granted(|out| out.poll_write(cx, bytes))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.poll_granted(|out| out.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.poll_granted(|out| out.poll_shutdown(cx))
     }
 }
 
@@ -342,23 +404,9 @@ impl WatchOutput {
         key: PrivateKeyDer<'static>,
         target: WatchTarget,
     ) -> io::Result<(Vec<u8>, Self)> {
-        let mut tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_protocol_versions(&[&TLS13])
-            .map_err(io::Error::other)?
-            .with_root_certificates(host_roots)
-            .with_client_auth_cert(chain, key)
-            .map_err(io::Error::other)?;
-        tls.alpn_protocols = vec![PROTOCOL.to_vec()];
         timeout(HELLO_TIMEOUT, async {
-            let mut stream = TlsConnector::from(Arc::new(tls))
-                .connect(host, socket)
-                .await?;
-            if stream.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
-                return Err(denied());
-            }
-            stream.write_all(&target.instance).await?;
-            stream.write_u64(target.session.get()).await?;
-            stream.flush().await?;
+            let mut stream =
+                connect(socket, host, host_roots, chain, key, target, PROTOCOL).await?;
             let tail = read_frame(&mut stream).await?;
             Ok((tail, Self(stream)))
         })
@@ -369,6 +417,34 @@ impl WatchOutput {
     pub async fn next_chunk(&mut self) -> io::Result<Vec<u8>> {
         read_frame(&mut self.0).await
     }
+}
+
+async fn connect(
+    socket: TcpStream,
+    host: ServerName<'static>,
+    host_roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    target: WatchTarget,
+    protocol: &[u8],
+) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(host_roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(io::Error::other)?;
+    tls.alpn_protocols = vec![protocol.to_vec()];
+    let mut stream = TlsConnector::from(Arc::new(tls))
+        .connect(host, socket)
+        .await?;
+    if stream.get_ref().1.alpn_protocol() != Some(protocol) {
+        return Err(denied());
+    }
+    stream.write_all(&target.instance).await?;
+    stream.write_u64(target.session.get()).await?;
+    stream.flush().await?;
+    Ok(stream)
 }
 
 #[cfg(test)]

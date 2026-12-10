@@ -39,6 +39,7 @@ async fn collect_until_exit(events: &mut mpsc::Receiver<TerminalEvent>) -> (Vec<
                 Some(TerminalEvent::Exited { code }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
+                Some(TerminalEvent::Resized(_)) => {}
                 Some(TerminalEvent::Drawn) => panic!("a local shell marks no first screen"),
                 None => panic!("event channel closed before exit"),
             }
@@ -397,6 +398,18 @@ mod unix {
             .send(TerminalInput::Resize(resized))
             .await
             .unwrap();
+        let applied = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match handle.events.recv().await {
+                    Some(TerminalEvent::Resized(size)) => return size,
+                    Some(TerminalEvent::Output(_)) => {}
+                    event => panic!("PTY ended before its resize acknowledgement: {event:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(applied, resized);
         handle
             .input
             .send(TerminalInput::Data(b"\n".to_vec()))
@@ -685,6 +698,7 @@ mod windows {
                     Some(TerminalEvent::Exited { code }) => return code,
                     Some(TerminalEvent::Closed) => return None,
                     Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
+                    Some(TerminalEvent::Resized(_)) => {}
                     Some(TerminalEvent::Drawn) => panic!("a local shell marks no first screen"),
                     None => panic!("event channel closed before exit"),
                 }
@@ -810,7 +824,16 @@ fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input(
     }
     let (sender, receiver) = mpsc::channel(INPUT_QUEUE);
     let master = Mutex::new(pair.master);
-    let worker = thread::spawn(move || write_loop(&master, writer, receiver, &readiness));
+    let (events, _output) = mpsc::channel(8);
+    let worker = thread::spawn(move || {
+        write_loop(
+            |size| master.lock().unwrap().resize(pty_size(size)),
+            writer,
+            receiver,
+            &readiness,
+            &Mutex::new(events),
+        )
+    });
     let active = Arc::new(AtomicBool::new(true));
     for (key, interrupt) in [(b'x', false), (3, true)] {
         let valid = Arc::clone(&active);
@@ -844,4 +867,36 @@ fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input(
     assert_eq!(&final_bytes, b"end");
     drop(sender);
     worker.join().unwrap();
+}
+
+#[test]
+fn writer_reports_only_the_resizes_the_pty_accepted() {
+    let wide = TerminalSize::new(120, 40).unwrap();
+    let narrow = TerminalSize::new(80, 40).unwrap();
+    let refused = TerminalSize::new(100, 40).unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    let (events, mut display) = mpsc::channel(8);
+    for size in [wide, refused, narrow, wide] {
+        tx.blocking_send(TerminalInput::Resize(size)).unwrap();
+    }
+    drop(tx);
+    write_loop(
+        |size| {
+            if size == refused {
+                Err(io::Error::other("injected PTY resize refusal"))
+            } else {
+                Ok(())
+            }
+        },
+        Box::new(io::sink()),
+        rx,
+        &PtyReadiness::default(),
+        &Mutex::new(events.clone()),
+    );
+    drop(events);
+    let mut observed = Vec::new();
+    while let Some(TerminalEvent::Resized(size)) = display.blocking_recv() {
+        observed.push(size);
+    }
+    assert_eq!(observed, [wide, narrow, wide]);
 }

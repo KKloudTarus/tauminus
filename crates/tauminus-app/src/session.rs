@@ -13,7 +13,7 @@ use tauminus_domain::{
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -65,6 +65,10 @@ pub enum SessionError {
     Watching,
     #[error("the current controller still has input in flight")]
     ControlBusy,
+    #[error("control of this session changed; check the current controller and try again")]
+    ControlChanged,
+    #[error("the live screen exceeds the checkpoint model's capacity")]
+    ScreenCheckpointUnavailable,
 }
 
 /// Host-issued proof of one control grant. A relay retains this on the
@@ -133,6 +137,16 @@ pub(crate) const AGENT_TAP_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct SessionSlot {
     _permit: OwnedSemaphorePermit,
+    size: TerminalSize,
+}
+
+impl SessionSlot {
+    /// Records the dimensions used when starting this stream.
+    #[must_use]
+    pub fn with_size(mut self, size: TerminalSize) -> Self {
+        self.size = size;
+        self
+    }
 }
 
 /// Runs terminal sessions: routes input and resizes to their streams, and
@@ -165,6 +179,8 @@ pub struct SessionManager {
 
 #[derive(Debug)]
 struct SessionEntry {
+    recover_screen: mpsc::Sender<oneshot::Sender<Result<(), SessionError>>>,
+    control_revision: u32,
     local_generation: Arc<()>,
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
@@ -212,10 +228,18 @@ impl Drop for SessionEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct DesktopControl {
+    grid: TerminalSize,
+    observer: Option<watch::Sender<(bool, u32, TerminalSize)>>,
+}
+
 /// Signals from the manager to one session's pump.
 #[derive(Debug, Default)]
 struct SessionControl {
     controller: Mutex<ControllerState>,
+    desktop: Mutex<DesktopControl>,
+    screen: Mutex<screen::ScreenHistory>,
     /// Created on first device attach; existing desktop sessions need no output queue.
     device_output: std::sync::OnceLock<broadcast::Sender<Arc<[u8]>>>,
     /// Managed input queued or in flight at the physical writer.
@@ -260,6 +284,9 @@ struct SessionControl {
 
 /// Output a session keeps, from its end.
 pub const RECENT_OUTPUT: usize = 16 * 1024;
+
+/// Screen changes can consume space without producing any terminal bytes.
+const MAX_DESKTOP_MARKS: usize = 256;
 
 /// The last [`RECENT_OUTPUT`] bytes of output, as a ring: a chunk costs
 /// O(min(chunk, `RECENT_OUTPUT`)) and moves nothing already kept.
@@ -490,7 +517,10 @@ impl SessionManager {
     pub fn reserve(&self) -> Result<SessionSlot, SessionError> {
         Arc::clone(&self.slots)
             .try_acquire_owned()
-            .map(|permit| SessionSlot { _permit: permit })
+            .map(|permit| SessionSlot {
+                _permit: permit,
+                size: TerminalSize::default(),
+            })
             .map_err(|_| SessionError::LimitReached {
                 max: self.config.max_sessions,
             })
@@ -513,7 +543,14 @@ impl SessionManager {
         } = stream;
         let id = SessionId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         let agent = meta.agent;
-        let control = Arc::new(SessionControl::default());
+        let control = Arc::new(SessionControl {
+            screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
+            desktop: Mutex::new(DesktopControl {
+                grid: slot.size,
+                observer: None,
+            }),
+            ..SessionControl::default()
+        });
         let transfer = match (meta.transfers, self.transfers.get()) {
             (true, Some(host)) => {
                 // The protocol's bytes, in order, without the pump waiting;
@@ -554,9 +591,12 @@ impl SessionManager {
             }
             _ => None,
         };
+        let (recover_screen, recover_requests) = mpsc::channel(1);
         lock(&self.sessions).insert(
             id,
             SessionEntry {
+                recover_screen,
+                control_revision: 0,
                 local_generation: Arc::new(()),
                 input,
                 control: Arc::clone(&control),
@@ -565,11 +605,13 @@ impl SessionManager {
         );
 
         let pump = Pump {
+            recover_requests,
             id,
             events,
             sink: Some(sink),
             desktop_pending: Vec::new(),
-            desktop_drawn_at: None,
+            desktop_gapped: false,
+            desktop_marks: Vec::new(),
             control,
             terminator,
             batcher: OutputBatcher::new(self.config.flush_bytes),
@@ -619,14 +661,50 @@ impl SessionManager {
         self.set_controller(id, None)
     }
 
+    /// Reclaims only the grant the desktop actually showed for this session.
+    pub fn take_local_control_at(&self, id: SessionId, revision: u32) -> Result<(), SessionError> {
+        self.set_controller_at(id, None, Some(revision))
+    }
+
+    /// The desktop's current right to write and its revision. Replacing a
+    /// desktop subscription closes its old stream; closing the session ends it.
+    pub fn watch_local_control(
+        &self,
+        id: SessionId,
+    ) -> Result<watch::Receiver<(bool, u32, TerminalSize)>, SessionError> {
+        let sessions = lock(&self.sessions);
+        let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+        let controller = lock(&entry.control.controller);
+        let mut desktop = lock(&entry.control.desktop);
+        let (sender, receiver) = watch::channel((
+            controller.holder.is_none(),
+            entry.control_revision,
+            desktop.grid,
+        ));
+        desktop.observer = Some(sender);
+        Ok(receiver)
+    }
+
     fn set_controller(
         &self,
         id: SessionId,
         next: Option<SessionLease>,
     ) -> Result<(), SessionError> {
+        self.set_controller_at(id, next, None)
+    }
+
+    fn set_controller_at(
+        &self,
+        id: SessionId,
+        next: Option<SessionLease>,
+        observed: Option<u32>,
+    ) -> Result<(), SessionError> {
         let mut sessions = lock(&self.sessions);
         let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let mut controller = lock(&entry.control.controller);
+        if observed.is_some_and(|revision| revision != entry.control_revision) {
+            return Err(SessionError::ControlChanged);
+        }
         if controller.holder.is_none() && next.is_none() {
             return Ok(());
         }
@@ -635,10 +713,22 @@ impl SessionManager {
         if entry.control.pending_writes.load(Ordering::Acquire) != 0 {
             return Err(SessionError::ControlBusy);
         }
+        entry.control_revision = entry
+            .control_revision
+            .checked_add(1)
+            .ok_or(SessionError::ControlChanged)?;
         if next.is_none() {
             entry.local_generation = Arc::new(());
         }
         controller.holder = next;
+        let desktop = lock(&entry.control.desktop);
+        if let Some(sender) = &desktop.observer {
+            sender.send_replace((
+                controller.holder.is_none(),
+                entry.control_revision,
+                desktop.grid,
+            ));
+        }
         Ok(())
     }
 
@@ -851,13 +941,7 @@ impl SessionManager {
         source: InputSource<'_>,
         size: TerminalSize,
     ) -> Result<(), SessionError> {
-        self.send(id, source, TerminalInput::Resize(size)).await?;
-        if matches!(source, InputSource::Desktop)
-            && let Ok(control) = self.control(id)
-        {
-            control.notify_resize(size);
-        }
-        Ok(())
+        self.send(id, source, TerminalInput::Resize(size)).await
     }
 
     /// Records that the view has processed `bytes` of output.
@@ -1031,12 +1115,8 @@ impl SessionManager {
                             .unwrap_or(false)
                     }),
                     admitted: Box::new(move || {
-                        if peer {
-                            if let Some(size) = size {
-                                control.notify_resize(size);
-                            } else if !interrupt {
-                                control.inputs.fetch_add(1, Ordering::Relaxed);
-                            }
+                        if peer && size.is_none() && !interrupt {
+                            control.inputs.fetch_add(1, Ordering::Relaxed);
                         }
                     }),
                     counted_at_enqueue: !peer,
@@ -1095,11 +1175,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Moves one session's output from the stream to the sink.
 struct Pump<S> {
+    recover_requests: mpsc::Receiver<oneshot::Sender<Result<(), SessionError>>>,
     id: SessionId,
     events: mpsc::Receiver<TerminalEvent>,
     sink: Option<S>,
     desktop_pending: Vec<u8>,
-    desktop_drawn_at: Option<usize>,
+    desktop_gapped: bool,
+    desktop_marks: Vec<(usize, Option<TerminalSize>)>,
     control: Arc<SessionControl>,
     terminator: Box<dyn Terminator>,
     batcher: OutputBatcher,
@@ -1191,11 +1273,20 @@ impl<S: OutputSink> Pump<S> {
                     self.rearm(idle.as_mut());
                     self.after_transfer(shown)
                 }
+                Some(reply) = self.recover_requests.recv() => {
+                    let _ = reply.send(self.recover_desktop());
+                    Step::Continue
+                }
                 () = self.control.acked.notified() => {
                     let acked = self.control.acked_bytes.swap(0, Ordering::Relaxed);
                     if self.flow.record_ack(acked) == FlowSignal::Resume {
                         debug!(id = %self.id, "output resumed");
-                        self.flush_desktop_backlog()
+                        let step = self.flush_desktop_backlog();
+                        if matches!(step, Step::Continue) && !self.flow.is_paused() {
+                            self.flush()
+                        } else {
+                            step
+                        }
                     } else { Step::Continue }
                 }
                 () = &mut timer, if timer_armed => {
@@ -1229,14 +1320,24 @@ impl<S: OutputSink> Pump<S> {
     }
 
     fn accepting(&self) -> bool {
-        self.closing || self.sink.is_none() || !self.flow.is_paused() || self.has_devices()
+        self.closing
+            || self.desktop_gapped
+            || self.sink.is_none()
+            || !self.flow.is_paused()
+            || self.can_buffer_desktop()
+    }
+
+    fn can_buffer_desktop(&self) -> bool {
+        self.has_devices() && lock(&self.control.screen).can_recover()
     }
 
     fn has_devices(&self) -> bool {
-        self.control
-            .device_output
-            .get()
-            .is_some_and(|sender| sender.receiver_count() != 0)
+        lock(&self.control.screen).has_listeners()
+            || self
+                .control
+                .device_output
+                .get()
+                .is_some_and(|sender| sender.receiver_count() != 0)
     }
 
     fn offered(&self) -> bool {
@@ -1313,20 +1414,8 @@ impl<S: OutputSink> Pump<S> {
                     Step::Stop
                 }
                 // In order with the output: the screen before it goes first.
-                Some(TerminalEvent::Drawn) => {
-                    let step = self.flush();
-                    if !matches!(step, Step::Stop)
-                        && let Some(sink) = &self.sink
-                    {
-                        if self.desktop_pending.is_empty() {
-                            sink.send_drawn();
-                        } else {
-                            self.desktop_drawn_at
-                                .get_or_insert(self.desktop_pending.len());
-                        }
-                    }
-                    step
-                }
+                Some(TerminalEvent::Drawn) => self.screen_boundary(None),
+                Some(TerminalEvent::Resized(size)) => self.screen_boundary(Some(size)),
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
                 Some(TerminalEvent::Closed) | None => {
@@ -1398,6 +1487,18 @@ impl<S: OutputSink> Pump<S> {
                 }
             }
         }
+        {
+            let mut screen = lock(&self.control.screen);
+            for bytes in chunk.chunks(RECENT_OUTPUT) {
+                screen.output(bytes);
+            }
+        }
+        if (!self.desktop_pending.is_empty() || !self.desktop_marks.is_empty())
+            && !lock(&self.control.screen).available()
+            && matches!(self.flush_desktop_backlog(), Step::Stop)
+        {
+            return Step::Stop;
+        }
         for batch in self.batcher.push(chunk) {
             if matches!(self.deliver(batch), Step::Stop) {
                 return Step::Stop;
@@ -1432,44 +1533,131 @@ impl<S: OutputSink> Pump<S> {
 
     fn deliver(&mut self, batch: Vec<u8>) -> Step {
         self.tap(&batch);
+        if self.desktop_gapped {
+            return Step::Continue;
+        }
         let len = batch.len();
         self.last_flush = Some(Instant::now());
-        if self.flow.is_paused() && self.has_devices() && self.sink.is_some() {
+        if self.flow.is_paused() && self.can_buffer_desktop() && self.sink.is_some() {
             // A delayed ACK must not disconnect a healthy desktop. Bound the extra
             // copy independently of the device stream.
             if len <= RECENT_OUTPUT.saturating_sub(self.desktop_pending.len()) {
                 self.desktop_pending.extend_from_slice(&batch);
             } else {
-                if let Some(sink) = self.sink.take() {
-                    sink.send_lost();
-                }
-                self.desktop_pending.clear();
-                self.desktop_drawn_at = None;
+                self.desktop_gap();
             }
             return Step::Continue;
         }
         self.send_desktop(batch)
     }
 
-    fn flush_desktop_backlog(&mut self) -> Step {
-        if self.desktop_pending.is_empty() {
+    fn screen_boundary(&mut self, grid: Option<TerminalSize>) -> Step {
+        if matches!(self.flush(), Step::Stop) {
+            return Step::Stop;
+        }
+        if let Some(size) = grid {
+            // Send the last representable state before crossing the budget. Its
+            // following grid and bytes then arrive on the same desktop channel.
+            if !lock(&self.control.screen).can_resize(size) {
+                if self.desktop_gapped {
+                    let _ = self.recover_desktop();
+                }
+                if matches!(self.flush_desktop_backlog(), Step::Stop) {
+                    return Step::Stop;
+                }
+            }
+            lock(&self.control.screen).resize(size);
+            {
+                let mut desktop = lock(&self.control.desktop);
+                desktop.grid = size;
+                if let Some(sender) = &desktop.observer {
+                    sender.send_modify(|state| state.2 = size);
+                }
+            }
+            self.control.notify_resize(size);
+        }
+        if self.desktop_gapped || self.sink.is_none() {
             return Step::Continue;
         }
-        let mut batch = std::mem::take(&mut self.desktop_pending);
-        if let Some(at) = self.desktop_drawn_at.take() {
-            let after = batch.split_off(at);
-            if matches!(self.send_desktop(batch), Step::Stop) {
-                return Step::Stop;
+        if self.desktop_pending.is_empty()
+            && self.desktop_marks.is_empty()
+            && !(self.flow.is_paused() && self.can_buffer_desktop())
+        {
+            self.send_boundary(grid);
+        } else if grid.is_some() || !self.desktop_marks.iter().any(|(_, mark)| mark.is_none()) {
+            // A shrink can clamp the cursor even when the next frame grows the
+            // screen before another byte arrives. Keep both at this byte offset.
+            if self.desktop_marks.len() == MAX_DESKTOP_MARKS {
+                self.desktop_gap();
+            } else {
+                self.desktop_marks.push((self.desktop_pending.len(), grid));
             }
-            if let Some(sink) = &self.sink {
+        }
+        Step::Continue
+    }
+
+    fn desktop_gap(&mut self) {
+        self.desktop_gapped = true;
+        if let Some(sink) = &self.sink {
+            sink.send_gap();
+        }
+        self.desktop_pending.clear();
+        self.desktop_marks.clear();
+    }
+
+    fn recover_desktop(&mut self) -> Result<(), SessionError> {
+        let Ok(snapshot) = lock(&self.control.screen).snapshot() else {
+            // A local view can explicitly resume with future output after a
+            // refused checkpoint. A healthy desktop keeps its pending bytes.
+            self.desktop_gapped = false;
+            return Err(SessionError::ScreenCheckpointUnavailable);
+        };
+        // show() already included even an unflushed batch in this checkpoint.
+        // Taps still see the batch once, while the gapped sink skips it.
+        self.desktop_gapped = true;
+        self.flush();
+        self.desktop_pending.clear();
+        self.desktop_marks.clear();
+        if let Some(sink) = &self.sink {
+            self.desktop_gapped = !sink.send_screen(snapshot);
+        }
+        if self.desktop_gapped {
+            Err(SessionError::NotFound(self.id))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn send_boundary(&self, grid: Option<TerminalSize>) {
+        if let Some(sink) = &self.sink {
+            if let Some(size) = grid {
+                sink.send_grid(size);
+            } else {
                 sink.send_drawn();
             }
-            batch = after;
         }
-        if batch.is_empty() {
+    }
+
+    fn flush_desktop_backlog(&mut self) -> Step {
+        if self.desktop_pending.is_empty() && self.desktop_marks.is_empty() {
+            return Step::Continue;
+        }
+        let bytes = std::mem::take(&mut self.desktop_pending);
+        if self.desktop_marks.is_empty() {
+            return self.send_desktop(bytes);
+        }
+        let mut start = 0;
+        for (at, grid) in std::mem::take(&mut self.desktop_marks) {
+            if at != start && matches!(self.send_desktop(bytes[start..at].to_vec()), Step::Stop) {
+                return Step::Stop;
+            }
+            self.send_boundary(grid);
+            start = at;
+        }
+        if start == bytes.len() {
             Step::Continue
         } else {
-            self.send_desktop(batch)
+            self.send_desktop(bytes[start..].to_vec())
         }
     }
 
@@ -1501,6 +1689,10 @@ impl<S: OutputSink> Pump<S> {
     }
 
     fn flush_output(&mut self) {
+        if self.desktop_gapped {
+            self.flush();
+            return;
+        }
         self.flush_desktop_backlog();
         if let Some(batch) = self.batcher.take() {
             self.tap(&batch);
@@ -1508,6 +1700,36 @@ impl<S: OutputSink> Pump<S> {
                 let _ = sink.send_output(batch);
             }
         }
+    }
+}
+
+mod screen;
+pub use screen::{ScreenFrame, ScreenSnapshot};
+
+impl SessionManager {
+    /// Requests a checkpoint on the already-open local output channel.
+    pub async fn recover_local_screen(&self, id: SessionId) -> Result<(), SessionError> {
+        let requests = lock(&self.sessions)
+            .get(&id)
+            .ok_or(SessionError::NotFound(id))?
+            .recover_screen
+            .clone();
+        let (reply, result) = oneshot::channel();
+        requests
+            .send(reply)
+            .await
+            .map_err(|_| SessionError::NotFound(id))?;
+        result.await.map_err(|_| SessionError::NotFound(id))?
+    }
+
+    pub(crate) fn subscribe_screen(
+        &self,
+        id: SessionId,
+    ) -> Result<(ScreenSnapshot, broadcast::Receiver<ScreenFrame>), SessionError> {
+        let control = self.control(id)?;
+        let subscription = lock(&control.screen).subscribe()?;
+        control.acked.notify_one();
+        Ok(subscription)
     }
 }
 

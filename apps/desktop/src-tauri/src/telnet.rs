@@ -10,7 +10,7 @@ use tauri::ipc::Channel;
 
 use crate::hosts::Hosts;
 use crate::ipc::{
-    ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
+    ChannelSink, CommandError, ErrorCode, GridSize, SessionExit, SessionHandle, TerminalFrame,
 };
 
 /// Connects to a saved Telnet host and streams it to the view. Nothing
@@ -24,7 +24,7 @@ pub(crate) async fn telnet_connect(
     gate: State<'_, crate::sync::Gate>,
     id: String,
     size: GridSize,
-    on_output: Channel<OutputChunk>,
+    on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
     let id = HostId::parse(&id)

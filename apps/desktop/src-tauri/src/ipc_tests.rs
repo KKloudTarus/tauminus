@@ -569,7 +569,7 @@ fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
 fn attach_terminal(
     sessions: &tauminus_app::SessionManager,
     meta: tauminus_domain::SessionMeta,
-    output: tauri::ipc::Channel<crate::ipc::OutputChunk>,
+    output: tauri::ipc::Channel<crate::ipc::TerminalFrame>,
 ) -> (
     tauminus_domain::SessionId,
     tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
@@ -6177,4 +6177,127 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     call(&app, "vault_lock", json!({})).unwrap();
     assert_eq!(recent().unwrap_err()["code"], "vault_locked");
     drop(app);
+}
+
+#[test]
+fn terminal_take_control_uses_the_displayed_session_and_grant_through_ipc() {
+    use std::time::Duration;
+
+    use tauminus_app::ports::{TerminalEvent, TerminalInput};
+    use tauminus_app::{SessionError, SessionManager};
+    use tauminus_domain::{SessionKind, SessionMeta, TerminalSize};
+
+    let (app, _scratch, events) = status_subscriptions::app_with_events("terminal-take-control");
+    let sessions = app.state::<Arc<SessionManager>>();
+    let (grid_tx, grid_rx) = std::sync::mpsc::channel();
+    let (id, stream, mut input) = tauri::async_runtime::block_on(async {
+        attach_terminal(
+            &sessions,
+            SessionMeta::of(SessionKind::Ssh),
+            tauri::ipc::Channel::new(move |body| {
+                if let InvokeResponseBody::Json(grid) = body {
+                    grid_tx
+                        .send(serde_json::from_str::<Value>(&grid).unwrap())
+                        .unwrap();
+                }
+                Ok(())
+            }),
+        )
+    });
+    let first = sessions.take_control(id).unwrap();
+    let wide = TerminalSize::new(120, 40).unwrap();
+    tauri::async_runtime::block_on(sessions.resize_from_peer(id, Some(&first), wide)).unwrap();
+    assert_eq!(
+        input.try_recv().unwrap().at_writer().unwrap().0,
+        TerminalInput::Resize(wide)
+    );
+    stream.blocking_send(TerminalEvent::Resized(wide)).unwrap();
+    assert_eq!(
+        grid_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"cols":120, "rows":40})
+    );
+    let handle = id.get();
+    assert_eq!(
+        call(
+            &app,
+            "session_watch_control",
+            json!({"id": handle, "onChange": "__CHANNEL__:78"})
+        )
+        .unwrap(),
+        json!([false, 1, {"cols":120,"rows":40}])
+    );
+    let taller = TerminalSize::new(120, 45).unwrap();
+    tauri::async_runtime::block_on(sessions.resize_from_peer(id, Some(&first), taller)).unwrap();
+    assert_eq!(
+        input.try_recv().unwrap().at_writer().unwrap().0,
+        TerminalInput::Resize(taller)
+    );
+    stream
+        .blocking_send(TerminalEvent::Resized(taller))
+        .unwrap();
+    assert_eq!(
+        grid_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"cols":120, "rows":45})
+    );
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (78, json!([false, 1, {"cols":120,"rows":45}]))
+    );
+    let peer = sessions.take_control(id).unwrap();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (78, json!([false, 2, {"cols":120,"rows":45}]))
+    );
+    let take = |revision: u32| {
+        call(
+            &app,
+            "session_take_control",
+            json!({"id": handle, "revision": revision}),
+        )
+    };
+    assert_eq!(take(1).unwrap_err()["code"], "session_changed");
+    assert!(take(2).unwrap().is_null());
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (78, json!([true, 3, {"cols":120,"rows":45}]))
+    );
+    let size = TerminalSize::new(101, 39).unwrap();
+    tauri::async_runtime::block_on(async {
+        for lease in [&first, &peer] {
+            assert!(matches!(
+                sessions
+                    .write_from_peer(id, Some(lease), b"peer".to_vec())
+                    .await,
+                Err(SessionError::Watching)
+            ));
+            assert!(matches!(
+                sessions.resize_from_peer(id, Some(lease), size).await,
+                Err(SessionError::Watching)
+            ));
+        }
+    });
+    call(
+        &app,
+        "session_write",
+        json!({"id": handle, "data": "local"}),
+    )
+    .unwrap();
+    call(
+        &app,
+        "session_resize",
+        json!({"id": handle, "size": {"cols": 101, "rows": 39}}),
+    )
+    .unwrap();
+    assert_eq!(
+        input.try_recv().unwrap().at_writer().unwrap().0,
+        TerminalInput::Text("local".into())
+    );
+    assert_eq!(
+        input.try_recv().unwrap().at_writer().unwrap().0,
+        TerminalInput::Resize(size)
+    );
+    assert!(matches!(
+        input.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }

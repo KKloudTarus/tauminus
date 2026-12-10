@@ -63,7 +63,69 @@ impl Drop for DeviceSession {
     }
 }
 
+/// An authenticated reader of ordered terminal bytes and physical grid changes.
+#[derive(Debug)]
+pub struct DeviceScreen {
+    sessions: Arc<SessionManager>,
+    connection: u64,
+    session: SessionId,
+    frames: broadcast::Receiver<super::ScreenFrame>,
+}
+
+impl DeviceScreen {
+    /// Replace a lagged receiver with a checkpoint on the same host connection.
+    pub fn recover(&mut self) -> Result<super::ScreenSnapshot, DeviceSessionError> {
+        let (snapshot, frames) = self
+            .sessions
+            .subscribe_device_screen(self.connection, self.session)?;
+        self.frames = frames;
+        Ok(snapshot)
+    }
+
+    pub async fn next_frame(&mut self) -> Result<super::ScreenFrame, DeviceSessionError> {
+        self.sessions.device_access(self.connection, self.session)?;
+        let result = self.frames.recv().await;
+        self.sessions.device_access(self.connection, self.session)?;
+        Ok(result?)
+    }
+}
+
 impl SessionManager {
+    /// The transport owns the authenticated connection and cancels blocked IO on revocation.
+    pub fn attach_device_screen(
+        self: &Arc<Self>,
+        connection: u64,
+        session: SessionId,
+    ) -> Result<(super::ScreenSnapshot, DeviceScreen), DeviceSessionError> {
+        let (snapshot, frames) = self.subscribe_device_screen(connection, session)?;
+        Ok((
+            snapshot,
+            DeviceScreen {
+                sessions: Arc::clone(self),
+                connection,
+                session,
+                frames,
+            },
+        ))
+    }
+
+    fn subscribe_device_screen(
+        &self,
+        connection: u64,
+        session: SessionId,
+    ) -> Result<
+        (
+            super::ScreenSnapshot,
+            broadcast::Receiver<super::ScreenFrame>,
+        ),
+        DeviceSessionError,
+    > {
+        self.device_access(connection, session)?;
+        let subscription = self.subscribe_screen(session);
+        self.device_access(connection, session)?;
+        Ok(subscription?)
+    }
+
     /// Install the host's connection authorizer once. Until installed the
     /// manager denies all device attachments.
     pub fn set_device_authorizer(
