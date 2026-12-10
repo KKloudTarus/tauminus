@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(all(test, unix))]
+mod issue_membership_tests;
 mod linear;
 mod setup;
 
@@ -122,6 +124,10 @@ pub enum TaskWorktreeError {
     BranchExists,
     #[error("This project needs a GitHub origin to list issues.")]
     GithubOrigin,
+    #[error(
+        "Git created branch {branch} at {path}, but could not confirm its GitHub repository. Inspect the checkout before retrying."
+    )]
+    CreatedGithubSource { branch: String, path: HostPath },
     #[error(
         "Set tauminus.linearProject to the Linear project UUID in this repository?s local Git config."
     )]
@@ -325,7 +331,7 @@ impl Projects {
         name: &str,
         linear_project: Option<&str>,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
-        self.create_task_worktree_checked(id, expected_path, name, linear_project, &[])
+        self.create_task_worktree_checked(id, expected_path, name, linear_project, &[], None)
             .await
     }
 
@@ -336,6 +342,7 @@ impl Projects {
         name: &str,
         linear_project: Option<&str>,
         origin: &[PathPin],
+        github: Option<&str>,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
         if !task_name(name) {
             return Err(TaskWorktreeError::Name);
@@ -353,12 +360,16 @@ impl Projects {
             name,
             linear_project,
             origin,
+            github,
             bound.as_ref(),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the project, host and selected issue must stay bound to this Git operation"
+    )]
     async fn add_task_checkout(
         &self,
         id: &ProjectId,
@@ -367,6 +378,7 @@ impl Projects {
         name: &str,
         linear_project: Option<&str>,
         origin: &[PathPin],
+        github: Option<&str>,
         bound: &dyn BoundHostExec,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
         let path = location(root, name).ok_or(TaskWorktreeError::Repository)?;
@@ -408,6 +420,7 @@ impl Projects {
             return Err(TaskWorktreeError::ProjectChanged);
         }
         request.pins.extend_from_slice(origin);
+        request.github_origin = github.map(|repo| (root.clone(), repo.to_owned()));
         request.dispatch_pins.push(PathPin::Absent {
             path: path.as_str().to_owned(),
         });
@@ -444,7 +457,16 @@ impl Projects {
                 TaskWorktreeError::Create
             });
         }
-        let identity = task_agent_identity(bound, &path).await;
+        let identity = if let Some(expected_repo) = github {
+            let Some(identity) =
+                created_issue_checkout(bound, root, &path, &branch, origin, expected_repo).await
+            else {
+                return Err(TaskWorktreeError::CreatedGithubSource { branch, path });
+            };
+            Some(identity)
+        } else {
+            task_agent_identity(bound, &path).await
+        };
         Ok(TaskWorktree {
             branch,
             path,
@@ -515,7 +537,7 @@ impl Projects {
         if identity != reviewed {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        self.add_task_checkout(id, host, &root, name, None, &pins, bound.as_ref())
+        self.add_task_checkout(id, host, &root, name, None, &pins, None, bound.as_ref())
             .await
     }
 
@@ -596,7 +618,6 @@ impl Projects {
     }
 
     async fn verify_registered_checkout(
-        &self,
         bound: &dyn BoundHostExec,
         root: &HostPath,
         checkout: &HostPath,
@@ -670,14 +691,22 @@ impl Projects {
         if !saved.is_some_and(|p| p.host == *host && p.path == root) {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        let (mut pins, directory) =
+        let (mut pins, directory, git_link) =
             checkout_pins(bound.as_ref(), &root, &checked, Some(local_identity)).await?;
-        let repository = self
-            .verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
-            .await?;
-        for dir in [&repository.common_dir, &repository.git_dir] {
-            pins.push(directory_pin(bound.as_ref(), dir).await?);
-        }
+        let repository =
+            Self::verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
+                .await?;
+        let git_dir = directory_identity(bound.as_ref(), &repository.git_dir).await?;
+        let common_dir = directory_identity(bound.as_ref(), &repository.common_dir).await?;
+        // Ask Git again with all of those identities pinned before passing them to the launcher.
+        pins.push(PathPin::Dir {
+            path: repository.git_dir.to_string(),
+            id: git_dir,
+        });
+        pins.push(PathPin::Dir {
+            path: repository.common_dir.to_string(),
+            id: common_dir,
+        });
         for name in ["gitdir", "commondir"] {
             let path = git_path(&repository.git_dir, name)?;
             pins.push(file_pin(
@@ -693,12 +722,20 @@ impl Projects {
             &mut pins,
         )
         .await?;
-        self.verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
-            .await?;
+        let symbolic_head = format!("refs/heads/{branch}");
+        if Self::verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins).await?
+            != repository
+        {
+            return Err(TaskWorktreeError::Selection);
+        }
         Ok((
             guard,
             crate::ports::TaskAgentPin {
+                symbolic_head,
                 directory,
+                git_link,
+                git_dir,
+                common_dir,
                 connection,
                 registration: pins,
             },
@@ -722,23 +759,24 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let (mut pins, _) = checkout_pins(bound.as_ref(), &root, &checkout, Some(identity)).await?;
-        let repository = self
-            .verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins)
-            .await?;
+        let (mut pins, _, _) =
+            checkout_pins(bound.as_ref(), &root, &checkout, Some(identity)).await?;
+        let repository = worktree_repository(bound.as_ref(), &checkout, &pins, None).await?;
         pins.push(directory_pin(bound.as_ref(), &repository.common_dir).await?);
         pins.push(directory_pin(bound.as_ref(), &repository.git_dir).await?);
-        let head = git_path(&repository.git_dir, "HEAD")?;
-        let file = inspect_git_file(bound.as_ref(), &head).await?;
-        if file
-            .bytes
-            .strip_suffix(b"\n")
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            != Some(format!("ref: refs/heads/{branch}").as_bytes())
+        pin_selected_head(
+            bound.as_ref(),
+            &checkout,
+            &repository.git_dir,
+            branch,
+            &mut pins,
+        )
+        .await?;
+        if Self::verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins).await?
+            != repository
         {
             return Err(TaskWorktreeError::Selection);
         }
-        pins.push(file_pin(&head, &file));
         Ok(TaskCheckout {
             _project_guard: guard,
             bound,
@@ -771,10 +809,11 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let (mut pins, checkout_id) = checkout_pins(bound.as_ref(), &root, &checkout, None).await?;
-        let repository = self
-            .verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins)
-            .await?;
+        let (mut pins, checkout_id, _) =
+            checkout_pins(bound.as_ref(), &root, &checkout, None).await?;
+        let repository =
+            Self::verify_registered_checkout(bound.as_ref(), &root, &checkout, branch, &pins)
+                .await?;
         let head = format!("refs/heads/{branch}");
         let repository_pins = [
             directory_pin(bound.as_ref(), &repository.common_dir).await?,
@@ -1067,7 +1106,7 @@ async fn checkout_pins(
     root: &HostPath,
     checkout: &HostPath,
     expected_identity: Option<&str>,
-) -> Result<(Vec<PathPin>, DirIdentity), TaskWorktreeError> {
+) -> Result<(Vec<PathPin>, DirIdentity, DirIdentity), TaskWorktreeError> {
     let checkout_id = directory_identity(bound, checkout).await?;
     let link = git_path(checkout, ".git")?;
     let file = inspect_git_file(bound, &link).await?;
@@ -1082,7 +1121,7 @@ async fn checkout_pins(
         },
         file_pin(&link, &file),
     ];
-    Ok((pins, checkout_id))
+    Ok((pins, checkout_id, file.id))
 }
 
 fn git_path(dir: &HostPath, name: &str) -> Result<HostPath, TaskWorktreeError> {
@@ -1146,14 +1185,8 @@ async fn github_issue_source(
     {
         return Err(TaskWorktreeError::ProjectChanged);
     }
-    let origin = pinned_read(bound, root, &["remote", "get-url", "origin"], 8192, pins)
+    let repo = pinned_github_origin(bound, root, pins)
         .await
-        .map_err(|_| TaskWorktreeError::GithubOrigin)?;
-    let repo = std::str::from_utf8(&origin.stdout)
-        .ok()
-        .and_then(|line| {
-            tauminus_domain::forge::github_repository(line.trim_end_matches(['\n', '\r']))
-        })
         .ok_or(TaskWorktreeError::GithubOrigin)?;
     let source = format!("github:{repo}:{identity}");
     Ok((repo, source))
@@ -1274,6 +1307,58 @@ async fn github_config_paths(
         }
     }
     Ok(paths)
+}
+
+async fn pinned_github_origin(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    pins: &[PathPin],
+) -> Option<String> {
+    let mut request = crate::project_git::origin_request(root);
+    request.pins.extend_from_slice(pins);
+    crate::project_git::github_origin(&bound.run(request).await.ok()?)
+}
+
+/// Read branch-dependent configuration from the new checkout before returning its identity.
+async fn created_issue_checkout(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    checkout: &HostPath,
+    branch: &str,
+    source_pins: &[PathPin],
+    expected_repo: &str,
+) -> Option<String> {
+    let directory = directory_identity(bound, checkout).await.ok()?;
+    let link = git_path(checkout, ".git").ok()?;
+    let file = inspect_git_file(bound, &link).await.ok()?;
+    let mut pins = source_pins.to_vec();
+    pins.extend([
+        PathPin::Dir {
+            path: checkout.to_string(),
+            id: directory,
+        },
+        file_pin(&link, &file),
+    ]);
+    let head = format!("refs/heads/{branch}");
+    let repo = worktree_repository(bound, checkout, &pins, Some(&head))
+        .await
+        .ok()?;
+    pin_selected_head(bound, checkout, &repo.git_dir, branch, &mut pins)
+        .await
+        .ok()?;
+    if pinned_github_origin(bound, checkout, &pins)
+        .await
+        .as_deref()
+        != Some(expected_repo)
+    {
+        return None;
+    }
+    // The selected branch and origin must belong to the reviewed project's linked checkout.
+    (Projects::verify_registered_checkout(bound, root, checkout, branch, &pins)
+        .await
+        .ok()?
+        == repo)
+        .then(|| selection_identity(directory, &file))
 }
 
 async fn directory_identity(

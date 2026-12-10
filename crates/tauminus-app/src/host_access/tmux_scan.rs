@@ -3890,12 +3890,53 @@ mod tests {
                 inode: stat.ino(),
             }
         };
-        let head = real.dir.join("HEAD");
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&real.dir)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-b", "main", "repo"]);
+        git(&[
+            "-C",
+            "repo",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        git(&[
+            "-C",
+            "repo",
+            "worktree",
+            "add",
+            "-b",
+            "task/chosen",
+            "../checkout",
+        ]);
+        let checkout = real.dir.join("checkout");
+        let common = real.dir.join("repo/.git");
+        let admin = common.join("worktrees/checkout");
+        let head = admin.join("HEAD");
         let selected = b"ref: refs/heads/task/chosen\n";
         let replacement = b"ref: refs/heads/other\n";
-        std::fs::write(&head, selected).unwrap();
+        assert_eq!(std::fs::read(&head).unwrap(), selected);
         let pin = TaskAgentPin {
-            directory: identity(&real.dir),
+            symbolic_head: "refs/heads/task/chosen".into(),
+            directory: identity(&checkout),
+            git_link: identity(&checkout.join(".git")),
+            git_dir: identity(&admin),
+            common_dir: identity(&common),
             connection: None,
             registration: vec![PathPin::FileSnapshot {
                 path: head.to_str().unwrap().to_owned(),
@@ -3904,7 +3945,7 @@ mod tests {
             }],
         };
         let guard = pin.posix_argv(&[]);
-        let folder = real.dir.to_str().unwrap();
+        let folder = checkout.to_str().unwrap();
         let check = launch_precheck_command("/bin/sh", Some(folder), &guard).unwrap();
         assert_eq!(real.sh(&check, &[]).await.0, Some(0));
         // Mutate the registration after preflight, preserving its inode and cwd.
@@ -3958,7 +3999,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&head).unwrap(), replacement);
-        assert!(!real.dir.join("marker").exists());
+        assert!(!checkout.join("marker").exists());
     }
 
     /// tmux can report a new session while its wrapper is still running.

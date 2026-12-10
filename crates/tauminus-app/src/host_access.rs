@@ -2361,6 +2361,11 @@ pub(crate) const ENV_LAUNCHER: &str = "/usr/bin/env";
 ///
 /// A word with a control character is refused: csh cannot quote a newline.
 pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
+    if request.github_origin.is_some() {
+        return Err(ExecError::ScopeChanged(
+            "GitHub issue selection requires a local checkout.".into(),
+        ));
+    }
     // Only the install path (the facts read, the steps and the stop check) asks for the absolute
     // launchers. Every other command keeps the names, as it always had.
     let (sh, env) = if request.trusted_launch {

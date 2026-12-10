@@ -36,8 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_LIMIT: usize = 8 * 1024 * 1024;
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Git variables which can redirect commands away from their selected repository or index.
-pub(crate) const REPOSITORY_ENV: &[&str] = &[
+/// Variables inherited from a parent Git operation that can select its checkout or index.
+pub const REPOSITORY_SELECTORS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -51,10 +51,17 @@ pub(crate) const REPOSITORY_ENV: &[&str] = &[
     "GIT_REPLACE_REF_BASE",
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_INTERNAL_SUPER_PREFIX",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
 ];
+
+/// Git probes and reviewed setup also ignore inherited config overrides.
+pub(crate) fn repository_env() -> impl Iterator<Item = &'static str> {
+    REPOSITORY_SELECTORS.iter().copied().chain([
+        "GIT_CONFIG*",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ])
+}
 
 /// Shared repository-discovery guard; callers choose whether a connection is required.
 pub(crate) fn request(
@@ -84,7 +91,6 @@ pub(crate) fn request(
         .map(|(k, v)| (k.into(), v.into()))
         .into();
     request.env_remove = [
-        "GIT_CONFIG*",
         "GIT_SSH",
         "GIT_SSH_COMMAND",
         "GIT_EXTERNAL_DIFF",
@@ -96,10 +102,33 @@ pub(crate) fn request(
         "GIT_ICASE_PATHSPECS",
     ]
     .into_iter()
-    .chain(REPOSITORY_ENV.iter().copied())
+    .chain(repository_env())
     .map(str::to_owned)
     .collect();
     request
+}
+
+/// Read the effective fetch URL without exposing the whole Git configuration.
+#[must_use]
+pub fn origin_request(root: &HostPath) -> ExecRequest {
+    request(root, &["remote", "get-url", "origin"], 8192, TIMEOUT).with_stderr(4096)
+}
+
+/// Return only the canonical repository from a complete, successful Git response.
+#[must_use]
+pub fn github_origin(output: &crate::ports::ExecOutput) -> Option<String> {
+    if output.code != Some(0)
+        || output.truncated
+        || output.stopped_at_cap
+        || output.post_pin_error.is_some()
+        || !output.stderr.is_empty()
+    {
+        return None;
+    }
+    let line = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    tauminus_domain::forge::github_repository(line)
 }
 
 /// A project-relative, exact filename and porcelain status letters.

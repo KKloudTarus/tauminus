@@ -3001,6 +3001,8 @@ pub struct ExecRequest {
     pub argv: Vec<String>,
     /// Filesystem conditions that must hold immediately before dispatch.
     pub pins: Vec<PathPin>,
+    /// Local checkout and canonical GitHub repository to recheck at process admission.
+    pub github_origin: Option<(tauminus_domain::HostPath, String)>,
     /// Dispatch conditions that the command itself may change.
     pub dispatch_pins: Vec<PathPin>,
     /// Bytes of output kept; more is dropped and reported as truncated.
@@ -3059,6 +3061,7 @@ impl ExecRequest {
             argv,
             pins: Vec::new(),
             dispatch_pins: Vec::new(),
+            github_origin: None,
             max_output: EXEC_OUTPUT,
             stdout_limit: OutputLimit::Stop,
             max_stderr: 0,
@@ -4100,33 +4103,51 @@ pub struct AgentLink(pub watch::Receiver<()>, pub Option<TaskAgentPin>);
 /// Native identity verified for the checkout where a user chose to start an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAgentPin {
+    pub symbolic_head: String,
     pub directory: DirIdentity,
+    pub git_link: DirIdentity,
+    pub git_dir: DirIdentity,
+    pub common_dir: DirIdentity,
     pub connection: Option<u64>,
     /// The selected worktree's registration and symbolic HEAD, captured from the bound host.
     pub registration: Vec<PathPin>,
 }
 
 impl TaskAgentPin {
+    /// Native identities in the order checked by both platform launchers.
+    #[must_use]
+    pub fn file_ids(&self) -> [String; 4] {
+        [self.directory, self.git_link, self.git_dir, self.common_dir]
+            .map(|id| format!("{}:{}", id.device, id.inode))
+    }
+
     /// Recheck the actual cwd and registration in the foreground or tmux pane process.
     /// Paths, expectations and the user's argv remain separate shell arguments.
     #[must_use]
     pub fn posix_argv(&self, argv: &[String]) -> Vec<String> {
-        let check = concat!(
-            r#"ident() { /usr/bin/stat -Lc '%d:%i' -- "$1" 2>/dev/null || /usr/bin/stat -Lf '%d:%i' "$1"; }; "#,
-            r#"test "$(ident .)" = "$1" || exit 97; n=$2; shift 2; "#,
+        const CHECK: &str = concat!(
+            r#"stat=/usr/bin/stat; test -x "$stat" || stat=/bin/stat; "#,
+            r#"ident() { "$stat" -Lc '%d:%i' -- "$1" 2>/dev/null || "$stat" -Lf '%d:%i' "$1"; }; "#,
+            r#"n=$1; shift; "#,
             r#"while test "$n" -gt 0; do k=$1; p=$2; id=$3; sum=$4; shift 4; "#,
             r#"test "$(ident "$p")" = "$id" || exit 97; "#,
             r#"if test "$k" = f; then test -f "$p" && ! test -L "$p" || exit 97; "#,
             r#"v=$(/usr/bin/head -c 65537 <"$p" | { if test -x /usr/bin/sha256sum; then /usr/bin/sha256sum; else /usr/bin/shasum -a 256; fi; }) && test "${v%% *}" = "$sum" && test "$(ident "$p")" = "$id" || exit 97; "#,
-            r#"else test "$k" = d && test -d "$p" || exit 97; fi; n=$((n-1)); done; exec "$@""#,
+            r#"else test "$k" = d && test -d "$p" || exit 97; fi; n=$((n-1)); done; "#,
+            r#"test "$(ident .)" = "$1" && test -f .git && test ! -L .git && test "$(ident .git)" = "$2" || exit 97; "#,
+            r#"m=$(git rev-parse --path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir --symbolic-full-name HEAD 2>/dev/null) || exit 97; "#,
+            r#"printf '%s\n' "$m" | { IFS= read -r w && IFS= read -r a && IFS= read -r c && IFS= read -r b && test "$b" = "$5" && test "$(ident "$w")" = "$1" && test "$(ident "$a")" = "$3" && test "$(ident "$c")" = "$4"; } || exit 97; "#,
+            r#"shift 5; exec "$@""#,
         );
         let identity = |id: &DirIdentity| format!("{}:{}", id.device, id.inode);
         let mut result = vec![
             "/bin/sh".into(),
             "-c".into(),
-            check.into(),
+            format!(
+                "unset {} || exit 97; {CHECK}",
+                crate::project_git::REPOSITORY_SELECTORS.join(" ")
+            ),
             "tauminus-worktree".into(),
-            identity(&self.directory),
             self.registration.len().to_string(),
         ];
         for pin in &self.registration {
@@ -4141,6 +4162,8 @@ impl TaskAgentPin {
             };
             result.extend(words);
         }
+        result.extend(self.file_ids());
+        result.push(self.symbolic_head.clone());
         result.extend_from_slice(argv);
         result
     }

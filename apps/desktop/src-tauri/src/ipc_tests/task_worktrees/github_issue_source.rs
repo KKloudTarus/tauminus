@@ -8,11 +8,32 @@ use std::process::Command;
 use super::{RemovalFixture, call, init_test_git, run_test_git};
 use serde_json::{Value, json};
 
+const ISSUE_REMOTE: &str = "https://fixture-user:fixture-token@github.com/Octo/notes.git";
+
 #[test]
 fn github_issue_selection_keeps_its_repository_and_checkout_through_creation() {
+    with_github_fixture(
+        "github_issue_selection_keeps_its_repository_and_checkout_through_creation",
+        || {
+            for (configured, run_setup) in [(false, false), (true, false), (true, true)] {
+                exercise_creation(configured, run_setup);
+            }
+            exercise_setup_origin();
+        },
+    );
+}
+
+fn with_github_fixture(test: &str, run: impl FnOnce()) {
     const FIXTURE: &str = "TAUMINUS_GITHUB_ISSUE_FIXTURE";
     if std::env::var_os(FIXTURE).is_none() {
         let bin = tempfile::tempdir().unwrap();
+        let alternate_config = bin.path().join("inherited.gitconfig");
+        let (owner, _) = ISSUE_REMOTE.rsplit_once('/').unwrap();
+        std::fs::write(
+            &alternate_config,
+            format!("[url \"https://github.com/elsewhere/\"]\n\tinsteadOf = {owner}/\n"),
+        )
+        .unwrap();
         let gh = bin.path().join("gh");
         std::fs::write(&gh, r#"#!/bin/sh
 set -eu
@@ -26,10 +47,11 @@ printf '%s\n' '[{"number":71,"title":"Issue title","pr":false},{"number":72,"tit
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        let name = "ipc_tests::task_worktrees::github_issue_source::github_issue_selection_keeps_its_repository_and_checkout_through_creation";
+        let name = format!("ipc_tests::task_worktrees::github_issue_source::{test}");
         let output = Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--nocapture"])
-            .env(FIXTURE, bin.path())
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(FIXTURE, "1")
+            .env("GIT_CONFIG_GLOBAL", alternate_config)
             .env("HOME", bin.path())
             .env("XDG_CONFIG_HOME", bin.path())
             .env("PATH", path)
@@ -44,9 +66,76 @@ printf '%s\n' '[{"number":71,"title":"Issue title","pr":false},{"number":72,"tit
         return;
     }
 
-    for (configured, run_setup) in [(false, false), (true, false), (true, true)] {
-        exercise_creation(configured, run_setup);
-    }
+    run();
+}
+
+#[test]
+fn approved_setup_runs_in_the_registered_reftable_issue_checkout() {
+    with_github_fixture(
+        "approved_setup_runs_in_the_registered_reftable_issue_checkout",
+        || {
+            let Some(f) = RemovalFixture::with_ref_format("reftable-issue-setup", Some("reftable"))
+            else {
+                return;
+            };
+            run_test_git(
+                &f.root,
+                &["remote", "add", "origin", "https://github.com/octo/notes"],
+            );
+            let command = json!([
+                "/bin/sh",
+                "-c",
+                "git rev-parse --show-toplevel --symbolic-full-name HEAD > setup-identity"
+            ]);
+            run_test_git(
+                &f.root,
+                &[
+                    "config",
+                    "--local",
+                    "tauminus.worktreeSetup",
+                    &command.to_string(),
+                ],
+            );
+            let page = call(
+                &f.app,
+                "project_github_issues",
+                json!({"id":f.project["id"],"expectedPath":f.project["path"],"page":1}),
+            )
+            .unwrap();
+            let review = call(
+                &f.app,
+                "project_worktree_setup",
+                json!({
+                    "id": f.project["id"],
+                    "expectedPath": f.project["path"],
+                    "githubSource": page[0]
+                }),
+            )
+            .unwrap();
+            assert_eq!(review[1], json!([command]));
+
+            let created = create_from_review(&f, "approved", &review, true).unwrap();
+            let path = f.scratch.0.join("notes-task-approved");
+            assert_eq!(created["path"], json!(path));
+            assert_eq!(created["branch"], "task/approved");
+            assert!(f.list().as_array().unwrap().contains(&created));
+            assert_eq!(
+                run_test_git(&path, &["rev-parse", "--show-ref-format"]),
+                b"reftable\n"
+            );
+            let root = path.canonicalize().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(path.join("setup-identity")).unwrap(),
+                format!("{}\nrefs/heads/task/approved\n", root.display())
+            );
+            for other in [
+                f.root.as_path(),
+                Path::new(f.tree["path"].as_str().unwrap()),
+            ] {
+                assert!(!other.join("setup-identity").exists());
+            }
+        },
+    );
 }
 
 fn exercise_creation(configured: bool, run_setup: bool) {
@@ -55,8 +144,12 @@ fn exercise_creation(configured: bool, run_setup: bool) {
     let original = fixture.scratch.0.join("original");
     let replacement = fixture.scratch.0.join("replacement");
     let created = fixture.scratch.0.join("notes-task-gh-71");
-    let remote = "https://fixture-user:fixture-token@github.com/Octo/notes.git";
-    let command = json!(["/bin/sh", "-c", "pwd -P > setup.cwd"]);
+    let remote = ISSUE_REMOTE;
+    let script = concat!(
+        r#"test "$TAUMINUS_GITHUB_ISSUE_FIXTURE" = 1 && "#,
+        "git remote get-url origin > setup.origin && pwd -P > setup.cwd"
+    );
+    let command = json!(["/bin/sh", "-c", script]);
     let configure = |path: &Path| {
         run_test_git(path, &["remote", "add", "origin", remote]);
         if configured {
@@ -118,6 +211,17 @@ fn exercise_creation(configured: bool, run_setup: bool) {
             "issue-source.inc",
         ],
     );
+    if configured {
+        run_test_git(
+            root,
+            &[
+                "config",
+                "--local",
+                "includeIf.onbranch:task/*.path",
+                "issue-source.inc",
+            ],
+        );
+    }
     std::fs::write(root.join(".git/empty.inc"), []).unwrap();
     for target in ["empty.inc", "missing.inc"] {
         run_test_git(
@@ -279,6 +383,16 @@ fn exercise_creation(configured: bool, run_setup: bool) {
     assert!(created.join("tracked.txt").is_file());
     if run_setup {
         assert_eq!(
+            run_test_git(&created, &["remote", "get-url", "origin"]),
+            b"https://github.com/elsewhere/notes.git\n",
+        );
+        assert_eq!(
+            std::fs::read_to_string(created.join("setup.origin"))
+                .unwrap()
+                .trim_end(),
+            ISSUE_REMOTE
+        );
+        assert_eq!(
             std::fs::read_to_string(created.join("setup.cwd"))
                 .unwrap()
                 .trim_end(),
@@ -351,4 +465,165 @@ fn change_at_dispatch(
         ),
         "{result:?}"
     );
+}
+
+fn create_from_review(
+    fixture: &RemovalFixture,
+    name: &str,
+    review: &Value,
+    run_setup: bool,
+) -> Result<Value, Value> {
+    let mut args =
+        json!({"id":fixture.project["id"],"expectedPath":fixture.project["path"],"name":name});
+    if run_setup {
+        args["reviewed"] = review.clone();
+        call(&fixture.app, "project_create_worktree_with_setup", args).map(|v| {
+            assert!(v[1].is_null(), "{v}");
+            v[0].clone()
+        })
+    } else {
+        args["reviewedOrigin"] = review[0].clone();
+        call(&fixture.app, "project_create_worktree", args)
+    }
+}
+
+fn exercise_setup_origin() {
+    let f = RemovalFixture::new("github-setup-origin");
+    let root = &f.root;
+    let source = "https://github.com/octo/notes";
+    let other = "https://github.com/other/notes";
+    let remote_file = configure_branch_origins(root, source, other);
+    let page = call(
+        &f.app,
+        "project_github_issues",
+        json!({"id":f.project["id"],"expectedPath":f.project["path"],"page":1}),
+    )
+    .unwrap();
+    let review = || {
+        call(
+            &f.app,
+            "project_worktree_setup",
+            json!({"id":f.project["id"],"expectedPath":f.project["path"],"githubSource":page[0]}),
+        )
+        .unwrap()
+    };
+    let declare = |command: &Value| {
+        run_test_git(
+            root,
+            &[
+                "config",
+                "--local",
+                "tauminus.worktreeSetup",
+                &command.to_string(),
+            ],
+        );
+    };
+    let marker = json!(["/bin/sh", "-c", "echo ran >> setup-ran"]);
+    for (name, configured, approved) in [
+        ("other-empty", false, false),
+        ("other-skipped", true, false),
+        ("other-approved", true, true),
+    ] {
+        if configured {
+            declare(&marker);
+        }
+        let reviewed = review();
+        assert_eq!(
+            reviewed[1],
+            if configured {
+                json!([marker])
+            } else {
+                json!([])
+            }
+        );
+        let error = create_from_review(&f, name, &reviewed, approved).unwrap_err();
+        let checkout = f.scratch.0.join(format!("notes-task-{name}"));
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("GitHub repository") && message.contains(checkout.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(
+            run_test_git(&checkout, &["branch", "--show-current"]),
+            format!("task/{name}\n").as_bytes()
+        );
+        assert_eq!(
+            run_test_git(&checkout, &["remote", "get-url", "origin"]),
+            format!("{other}\n").as_bytes()
+        );
+        assert!(!checkout.join("setup-ran").exists());
+    }
+    assert_eq!(
+        run_test_git(root, &["remote", "get-url", "origin"]),
+        format!("{source}\n").as_bytes()
+    );
+    let command = json!([
+        "/bin/sh",
+        "-c",
+        r#"echo ran >> setup-ran && git config --file "$1" remote.origin.url "$2""#,
+        "setup",
+        remote_file,
+        other
+    ]);
+    declare(&command);
+    let reviewed = review();
+    assert_eq!(reviewed[1], json!([command]));
+    check_setup_origin_outcome(&f, &reviewed, other);
+}
+
+fn configure_branch_origins(root: &Path, source: &str, other: &str) -> std::path::PathBuf {
+    let remote_file = root.join(".git/issue-source");
+    run_test_git(root, &["config", "--local", "include.path", "issue-source"]);
+    run_test_git(
+        root,
+        &[
+            "config",
+            "--file",
+            remote_file.to_str().unwrap(),
+            "remote.origin.url",
+            source,
+        ],
+    );
+    // These task branches read a different fetch URL from the same repository configuration.
+    run_test_git(
+        root,
+        &[
+            "config",
+            "--local",
+            "includeIf.onbranch:task/other-*.path",
+            "other-cwd",
+        ],
+    );
+    run_test_git(
+        root,
+        &[
+            "config",
+            "--file",
+            ".git/other-cwd",
+            &format!("url.{other}.insteadOf"),
+            source,
+        ],
+    );
+    remote_file
+}
+
+fn check_setup_origin_outcome(f: &RemovalFixture, reviewed: &Value, other: &str) {
+    let result = call(&f.app, "project_create_worktree_with_setup",
+        json!({"id":f.project["id"],"expectedPath":f.project["path"],"name":"change-origin","reviewed":reviewed})).unwrap();
+    let checkout = f.scratch.0.join("notes-task-change-origin");
+    assert_eq!(result[0]["path"], json!(checkout));
+    assert!(
+        result[1].as_str().is_some_and(|s| s.contains("changed")),
+        "{result}"
+    );
+    assert_eq!(
+        run_test_git(&checkout, &["remote", "get-url", "origin"]),
+        format!("{other}\n").as_bytes()
+    );
+    assert_eq!(
+        run_test_git(&f.root, &["remote", "get-url", "origin"]),
+        format!("{other}\n").as_bytes()
+    );
+    assert_eq!(std::fs::read(checkout.join("setup-ran")).unwrap(), b"ran\n");
+    assert!(!f.root.join("setup-ran").exists());
 }

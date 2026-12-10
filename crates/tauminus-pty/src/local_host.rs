@@ -549,13 +549,18 @@ fn local_run_at(
                     Ok::<_, ExecError>(locks)
                 })
                 .transpose()?;
-            if let Some((path, identity, dispatch)) = directory {
-                tokio::pin!(cancellation);
+            tokio::pin!(cancellation);
+            let directory = if let Some((path, identity, dispatch)) = directory {
                 let guard = tokio::select! {
                     biased;
                     () = &mut cancellation => return Err(ExecError::Cancelled),
                     result = tokio::time::timeout_at(deadline, dispatch()) => result.map_err(|_| ExecError::TimedOut)??,
                 };
+                Some((path, identity, guard))
+            } else {
+                None
+            };
+            if let Some((path, identity, guard)) = directory {
                 run_process_at(request, deadline, cancellation, None, Some((&path, identity, guard))).await
             } else {
                 Box::pin(run_local(request, deadline, cancellation)).await
@@ -734,6 +739,79 @@ async fn run_local_process(
 }
 
 async fn run_process_at(
+    mut request: ExecRequest,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+    transaction: Option<&IndexTransaction>,
+    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+) -> Result<ExecOutput, ExecError> {
+    let Some((root, expected)) = request.github_origin.take() else {
+        return Box::pin(run_child_at(
+            request,
+            deadline,
+            cancellation,
+            transaction,
+            directory,
+        ))
+        .await;
+    };
+    // Keep the subprocess futures off the caller's stack, including the extra origin probes.
+    Box::pin(async move {
+        let mut probes = vec![tauminus_app::project_git::origin_request(&root)];
+        if let Some((path, _, _)) = &directory {
+            let checkout = HostPath::parse(root.family(), path).map_err(|_| {
+                ExecError::ScopeChanged("The selected worktree directory changed.".into())
+            })?;
+            if checkout != root {
+                probes.push(tauminus_app::project_git::origin_request(&checkout));
+            }
+        }
+        for probe in &mut probes {
+            probe.pins.clone_from(&request.pins);
+        }
+        tokio::pin!(cancellation);
+        // External Git writers can change configuration after the final sample and before spawn.
+        // A second sample on completion reports a changed source even after a successful child.
+        verify_github_origins(&probes, &expected, deadline, cancellation.as_mut()).await?;
+        let mut result = run_child_at(
+            request,
+            deadline,
+            cancellation.as_mut(),
+            transaction,
+            directory,
+        )
+        .await?;
+        if result.post_pin_error.is_none() {
+            result.post_pin_error =
+                verify_github_origins(&probes, &expected, deadline, cancellation.as_mut())
+                    .await
+                    .err();
+        }
+        Ok(result)
+    })
+    .await
+}
+
+async fn verify_github_origins(
+    probes: &[ExecRequest],
+    expected: &str,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+) -> Result<(), ExecError> {
+    tokio::pin!(cancellation);
+    for probe in probes {
+        let seen = run_child_at(probe.clone(), deadline, cancellation.as_mut(), None, None).await?;
+        if tauminus_app::project_git::github_origin(&seen).as_deref() != Some(expected) {
+            return Err(ExecError::ScopeChanged(
+                "The selected GitHub repository changed.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// All admission probes have completed. The native spawn still checks filesystem pins.
+async fn run_child_at(
     mut request: ExecRequest,
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
@@ -3005,7 +3083,14 @@ mod cancellation_tests {
             });
         }
         let pin = TaskAgentPin {
+            symbolic_head: "refs/heads/task/selected".into(),
             directory: directory_pin(&checkout).unwrap(),
+            git_link: inspect_file(checkout.join(".git").to_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .id,
+            git_dir: directory_pin(&admin).unwrap(),
+            common_dir: directory_pin(&repo.0.join(".git")).unwrap(),
             connection: None,
             registration,
         };

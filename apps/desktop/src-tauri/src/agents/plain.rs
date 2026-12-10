@@ -181,7 +181,7 @@ impl Start {
                         let (cwd, guards) = tauminus_pty::hold_task_agent_directory(folder, &pin)
                             .map_err(launch_error)?;
                         process.cwd = Some(cwd);
-                        let receipt = windows::task_start_receipt(&mut process)?;
+                        let receipt = windows::task_start_receipt(&mut process, &pin)?;
                         (process, Some((guards, receipt, pin)))
                     } else {
                         (process, None)

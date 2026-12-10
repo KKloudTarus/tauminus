@@ -12,6 +12,7 @@ const MAX_BYTES: usize = 16 * 1024;
 struct SetupDeclaration {
     identity: String,
     pins: Vec<PathPin>,
+    github_repo: Option<String>,
     commands: Vec<Vec<String>>,
     invalid: bool,
 }
@@ -47,14 +48,17 @@ impl Projects {
             .await
             .map_err(TaskWorktreeError::Execution)?;
         let (mut identity, mut pins) = source_pins(bound.as_ref(), &root).await?;
-        if let Some(selected) = github_source {
-            let (_, source) =
+        let github_repo = if let Some(selected) = github_source {
+            let (repo, source) =
                 super::github_issue_source(bound.as_ref(), &root, &identity, &mut pins).await?;
             if source != selected {
                 return Err(TaskWorktreeError::ProjectChanged);
             }
             identity = source;
-        }
+            Some(repo)
+        } else {
+            None
+        };
         let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
             Ok(commands) => (commands, false),
             Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),
@@ -63,6 +67,7 @@ impl Projects {
         Ok(SetupDeclaration {
             identity,
             pins,
+            github_repo,
             commands,
             invalid,
         })
@@ -144,8 +149,15 @@ impl Projects {
         if declared.identity != origin {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        self.create_task_worktree_checked(id, expected_path, name, linear, &declared.pins)
-            .await
+        self.create_task_worktree_checked(
+            id,
+            expected_path,
+            name,
+            linear,
+            &declared.pins,
+            declared.github_repo.as_deref(),
+        )
+        .await
     }
 
     /// Creates a fresh checkout and runs only the argument lists that were displayed for it.
@@ -173,7 +185,14 @@ impl Projects {
             return Err(TaskWorktreeError::SetupChanged);
         }
         let tree = self
-            .create_task_worktree_checked(id, expected_path, name, linear, &declared.pins)
+            .create_task_worktree_checked(
+                id,
+                expected_path,
+                name,
+                linear,
+                &declared.pins,
+                declared.github_repo.as_deref(),
+            )
             .await?;
         let result = self
             .setup_new_checkout(id, expected_path, &tree, &declared)
@@ -225,14 +244,14 @@ impl Projects {
         for (i, argv) in declared.commands.iter().enumerate() {
             let store = std::sync::Arc::clone(&self.store);
             let id = id.clone();
-            let root = root.clone();
+            let saved_root = root.clone();
             let dispatch: crate::ports::LocalSetupDispatch = Box::new(move || {
                 Box::pin(async move {
                     let (guard, saved) = store
                         .hold_project(&id)
                         .await
                         .map_err(|e| crate::ports::ExecError::ScopeChanged(e.to_string()))?;
-                    if !saved.is_some_and(|p| p.host == HostRef::Local && p.path == root) {
+                    if !saved.is_some_and(|p| p.host == HostRef::Local && p.path == saved_root) {
                         return Err(crate::ports::ExecError::ScopeChanged(
                             TaskWorktreeError::ProjectChanged.to_string(),
                         ));
@@ -243,12 +262,15 @@ impl Projects {
             let mut request = ExecRequest::new(argv.clone())
                 .limited(4096, Duration::from_secs(60))
                 .drain_stdout();
-            request.env_remove = crate::project_git::REPOSITORY_ENV
-                .iter()
-                .map(|s| (*s).to_owned())
+            request.env_remove = crate::project_git::repository_env()
+                .map(str::to_owned)
                 .collect();
             request.pins.clone_from(&checkout.pins);
             request.pins.extend_from_slice(&declared.pins);
+            request.github_origin = declared
+                .github_repo
+                .as_ref()
+                .map(|repo| (root.clone(), repo.clone()));
             let result = checkout
                 .bound
                 .run_local_setup(request, tree.path.to_string(), directory, dispatch)

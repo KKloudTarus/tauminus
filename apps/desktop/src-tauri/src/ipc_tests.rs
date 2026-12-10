@@ -4705,8 +4705,12 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
 
 fn init_test_git(root: &std::path::Path) {
     std::fs::create_dir_all(root).unwrap();
+    run_test_git(root, &["init", "--quiet", "-b", "main"]);
+    configure_test_git(root);
+}
+
+fn configure_test_git(root: &std::path::Path) {
     for args in [
-        &["init", "--quiet", "-b", "main"][..],
         &["config", "user.name", "Tauminus test"],
         &["config", "user.email", "tauminus@example.test"],
         &["config", "commit.gpgSign", "false"],

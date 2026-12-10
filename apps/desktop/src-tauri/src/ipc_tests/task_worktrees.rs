@@ -72,9 +72,92 @@ fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replac
     assert_eq!(std::fs::read_to_string(record).unwrap(), expected);
 }
 
+#[cfg(unix)]
+#[test]
+fn admitted_task_agent_checks_the_branch_from_its_working_directory() {
+    let fixture = RemovalFixture::new("task-agent-branch");
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    let local = Arc::new(LocalHost::new());
+    let actor = tauri::async_runtime::block_on(window(
+        &fixture.scratch.0.join("config"),
+        Arc::clone(&local),
+        local,
+    ));
+    let id = ProjectId::parse(fixture.project["id"].as_str().unwrap()).unwrap();
+    let (_guard, pin) = tauri::async_runtime::block_on(actor.task_agent_target(
+        &id,
+        &HostRef::Local,
+        fixture.root.to_str().unwrap(),
+        "task/review",
+        path.to_str().unwrap(),
+        fixture.tree["identity"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let argv = pin.posix_argv(&[
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"test "$TAUMINUS_TASK_LAUNCH_FIXTURE" = retained &&
+test "$GIT_ASKPASS" = fixture-askpass &&
+test "$(git config --get credential.helper)" = fixture-helper &&
+git rev-parse --path-format=absolute --show-toplevel --git-path index --symbolic-full-name HEAD > launches"#.into(),
+    ]);
+    let config = fixture.scratch.0.join("agent.gitconfig");
+    std::fs::write(&config, "[credential]\n\thelper = fixture-helper\n").unwrap();
+    let launch = || {
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("GIT_DIR", fixture.root.join(".git"))
+            .env("GIT_WORK_TREE", &fixture.root)
+            .env("GIT_INDEX_FILE", fixture.root.join(".git/index"))
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_ASKPASS", "fixture-askpass")
+            .env("TAUMINUS_TASK_LAUNCH_FIXTURE", "retained")
+            .current_dir(path)
+            .status()
+            .unwrap()
+    };
+    let peer = fixture.scratch.0.join("peer");
+    init_test_git(&peer);
+    run_test_git(&peer, &["symbolic-ref", "HEAD", "refs/heads/task/review"]);
+    run_test_git(&peer, &["commit", "--allow-empty", "-m", "fixture"]);
+    let link = path.join(".git");
+    let original = std::fs::read(&link).unwrap();
+    std::fs::write(&link, format!("gitdir: {}\n", peer.join(".git").display())).unwrap();
+    assert_eq!(
+        run_test_git(path, &["branch", "--show-current"]),
+        b"task/review\n"
+    );
+    assert_eq!(launch().code(), Some(97));
+    assert!(!path.join("launches").exists());
+    std::fs::write(link, original).unwrap();
+    assert!(launch().success());
+    assert_eq!(
+        std::fs::read(path.join("launches")).unwrap(),
+        run_test_git(
+            path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-path",
+                "index",
+                "--symbolic-full-name",
+                "HEAD"
+            ]
+        )
+    );
+    // Switching back would create a new HEAD inode and require a fresh admission.
+    std::fs::remove_file(path.join("launches")).unwrap();
+    run_test_git(path, &["switch", "-c", "other"]);
+    assert_eq!(launch().code(), Some(97));
+    assert!(!path.join("launches").exists());
+}
+
 #[test]
 fn reftable_task_launch_checks_the_selected_branch_and_receiver() {
-    let f = RemovalFixture::with_ref_format("reftable-task-agent", Some("reftable"));
+    let Some(f) = RemovalFixture::with_ref_format("reftable-task-agent", Some("reftable")) else {
+        return;
+    };
     let path = Path::new(f.tree["path"].as_str().unwrap());
     let record = path.join("receiver");
     #[cfg(windows)]
@@ -193,6 +276,79 @@ fn reftable_task_launch_checks_the_selected_branch_and_receiver() {
     assert!(tauminus_pty::hold_task_agent_directory(path, &reviewed).is_err());
     assert_eq!(std::fs::read(record).unwrap(), initial);
     assert!(keys().iter().all(|key| accepted.contains(key)));
+}
+
+#[cfg(windows)]
+#[test]
+fn task_interpreters_confirm_the_selected_program_before_opening_a_session() {
+    const CHILD: &str = "TAUMINUS_TEST_TASK_INTERPRETER_POLICY";
+    let Ok(policy) = std::env::var(CHILD) else {
+        let case = "ipc_tests::task_worktrees::task_interpreters_confirm_the_selected_program_before_opening_a_session";
+        for policy in ["Restricted", "RemoteSigned"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([case, "--exact", "--nocapture"])
+                .env(CHILD, policy)
+                .env("PSExecutionPolicyPreference", policy)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{policy}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let f = RemovalFixture::new("task-interpreter-start");
+    let checkout = Path::new(f.tree["path"].as_str().unwrap());
+    let marker = checkout.join("received-script");
+    let script = f.scratch.0.join("receive.ps1");
+    std::fs::write(
+        &script,
+        "[IO.File]::WriteAllText([IO.Path]::Combine([Environment]::CurrentDirectory, 'received-script'), [string]::Join('|', $args))",
+    )
+    .unwrap();
+    let open = |exe: &Path| {
+        call(
+            &f.app,
+            "agent_open_plain",
+            json!({
+                "request": {
+                    "hostId": null, "projectId": f.project["id"], "folder": f.tree["path"],
+                    "cli": "custom", "executable": exe, "args": ["one word", "", "last"],
+                    "taskCheckout": {
+                        "projectId": f.project["id"], "projectPath": f.project["path"],
+                        "path": f.tree["path"], "branch": f.tree["branch"], "identity": f.tree["identity"]
+                    }
+                },
+                "size":{"cols":80,"rows":24}, "onOutput":"__CHANNEL__:1", "onExit":"__CHANNEL__:2"
+            }),
+        )
+    };
+    if policy == "Restricted" {
+        assert!(open(&f.scratch.0.join("missing.cmd")).is_err());
+        assert!(open(&script).is_err());
+        assert!(
+            f.app
+                .state::<crate::agents::AgentsState>()
+                .sessions
+                .rows()
+                .is_empty()
+        );
+        assert!(!marker.exists());
+        return;
+    }
+    open(&script).unwrap();
+    let started = std::time::Instant::now();
+    while std::fs::read_to_string(&marker).ok().as_deref() != Some("one word||last") {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "script never received its arguments"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -851,23 +1007,41 @@ type RemovalOperation = tauri::async_runtime::JoinHandle<
 
 impl RemovalFixture {
     fn new(label: &str) -> Self {
-        Self::with_ref_format(label, None)
+        Self::with_ref_format(label, None).expect("ordinary Git fixture")
     }
 
-    fn with_ref_format(label: &str, format: Option<&str>) -> Self {
+    fn with_ref_format(label: &str, format: Option<&str>) -> Option<Self> {
         let (app, scratch) = app(label);
         let root = scratch.0.join("notes");
-        init_test_git(&root);
+        if let Some(format) = format {
+            let init = std::process::Command::new("git")
+                .args([
+                    "init",
+                    "--quiet",
+                    "-b",
+                    "main",
+                    &format!("--ref-format={format}"),
+                ])
+                .arg(&root)
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            if !init.status.success() {
+                let err = String::from_utf8_lossy(&init.stderr);
+                if err.contains("unknown option") && err.contains("ref-format") {
+                    eprintln!("This Git cannot initialize a {format} worktree: {err}");
+                    return None;
+                }
+                panic!("git init --ref-format={format} failed: {err}");
+            }
+            super::configure_test_git(&root);
+        } else {
+            init_test_git(&root);
+        }
         std::fs::write(root.join(".gitignore"), b"ignored.txt\n").unwrap();
         std::fs::write(root.join("tracked.txt"), b"base").unwrap();
         run_test_git(&root, &["add", ".gitignore", "tracked.txt"]);
         run_test_git(&root, &["commit", "-m", "fixture"]);
-        if let Some(format) = format {
-            run_test_git(
-                &root,
-                &["refs", "migrate", &format!("--ref-format={format}")],
-            );
-        }
         let project =
             call(&app, "project_add", json!({"input":{"path":root}})).unwrap()["added"].clone();
         let tree = call(
@@ -876,13 +1050,13 @@ impl RemovalFixture {
             json!({"id":project["id"], "expectedPath":project["path"], "name":"review"}),
         )
         .unwrap();
-        Self {
+        Some(Self {
             app,
             scratch,
             root,
             project,
             tree,
-        }
+        })
     }
 
     fn pause_removal(&self) -> (Arc<Gate>, RemovalOperation) {
