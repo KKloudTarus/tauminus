@@ -41,11 +41,12 @@ fn fixture(root: &Path) -> PathBuf {
 #include <unistd.h>
 #include <string.h>
 #include <pango/pango.h>
+#define INPUT_CAPACITY 16384
 // Use the desktop text stack as an independent editor for the PTY witness.
 static size_t previous_cursor(const char *input, size_t cursor) {
     if(!cursor)return 0;
     int index=g_utf8_strlen(input,cursor);
-    PangoLogAttr attrs[4097];
+    PangoLogAttr attrs[INPUT_CAPACITY+1];
     pango_get_log_attrs(input,cursor,-1,NULL,attrs,index+1);
     do { index--; } while(index>0 && !attrs[index].is_cursor_position);
     return g_utf8_offset_to_pointer(input,index)-input;
@@ -81,7 +82,7 @@ int main(int argc, char **argv) {
         if(!strcmp(argv[i],"--settings"))settings=argv[i+1];
     }
     puts("fixture ready");fflush(stdout);
-    char input[4096]; int multiline=0;
+    char input[INPUT_CAPACITY]; int multiline=0;
     for(;;){
         if(multiline){
             const char begin[]="\033[200~", end[]="\033[201~";
@@ -490,6 +491,8 @@ fn actual_foreground_and_sdk_processes_handoff_the_same_project_and_conversation
         "escaped-enter-left",
         "escaped-enter-utf8-backspace",
         "escaped-enter-grapheme-left",
+        "escaped-enter-cap-below",
+        "escaped-enter-cap-above",
         "replay-stop",
         "conflicting-replay",
         "overlap-complete",

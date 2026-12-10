@@ -6,6 +6,8 @@ use icu_properties::{CodePointMapData, CodePointSetData};
 use tauminus_domain::TerminalSize;
 use unicode_segmentation::UnicodeSegmentation;
 
+const DRAFT_WINDOW: usize = 8192;
+
 // Keep editing boundaries and literal backslashes without storing the user's text.
 // Representatives have the same Unicode grapheme-break properties as the input.
 fn edit_symbol(ch: char) -> char {
@@ -68,8 +70,27 @@ impl RawDraft {
 
     fn insert(&mut self, ch: char) {
         let symbol = edit_symbol(ch);
-        if self.symbols.len() + symbol.len_utf8() > 8192 {
-            self.forget_prefix();
+        if self.symbols.len() + symbol.len_utf8() > DRAFT_WINDOW {
+            // Drop distant whole graphemes on either side. Leave room for new
+            // input without losing the edit immediately next to the cursor.
+            let radius = DRAFT_WINDOW / 4;
+            let start = self.symbols[..self.cursor]
+                .grapheme_indices(true)
+                .rev()
+                .take_while(|(at, _)| self.cursor - at <= radius)
+                .last()
+                .map_or(self.cursor, |(at, _)| at);
+            let retained = self.symbols[self.cursor..]
+                .grapheme_indices(true)
+                .map(|(at, cluster)| at + cluster.len())
+                .take_while(|end| *end <= radius)
+                .last()
+                .unwrap_or(0);
+            let end = self.cursor + retained;
+            self.symbols.truncate(end);
+            self.symbols.drain(..start);
+            self.cursor -= start;
+            self.unknown_edges = true;
         }
         self.symbols.insert(self.cursor, symbol);
         self.cursor += symbol.len_utf8();
@@ -202,6 +223,34 @@ impl vte::Perform for RawDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_window_preserves_the_edit_beside_the_cursor() {
+        for prefix in [
+            DRAFT_WINDOW - 2,
+            DRAFT_WINDOW - 1,
+            DRAFT_WINDOW,
+            DRAFT_WINDOW * 2,
+        ] {
+            for (keys, submissions) in [
+                ("\\q\x7f\r", 0),
+                ("\\q\x7f\x7f\r", 1),
+                ("\\é\x1b[D\r", 0),
+                ("\\q\x1b[D\x1b[C\r", 1),
+            ] {
+                let mut draft = RawDraft::default();
+                let mut parser = vte::Parser::default();
+                assert_eq!(draft.keys(&mut parser, &vec![b'x'; prefix]), 0);
+                assert_eq!(
+                    draft.keys(&mut parser, keys.as_bytes()),
+                    submissions,
+                    "{prefix}, {keys:?}"
+                );
+                assert!(draft.symbols.len() <= DRAFT_WINDOW);
+                assert_eq!(draft.keys(&mut parser, b"next\r"), 1);
+            }
+        }
+    }
 
     #[test]
     fn cursor_and_grapheme_edits_classify_enter_across_packet_boundaries() {

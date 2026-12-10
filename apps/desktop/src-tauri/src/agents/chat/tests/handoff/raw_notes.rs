@@ -154,7 +154,11 @@ impl Handoff<'_> {
                 )
                 .unwrap();
             };
-            let mut first_line = String::from("first line");
+            let mut first_line = match self.scenario {
+                "escaped-enter-cap-below" => "x".repeat(8190),
+                "escaped-enter-cap-above" => "x".repeat(8191),
+                _ => String::from("first line"),
+            };
             write_keys(&first_line);
             self.report_prompt(&raw, 1, HookReport::Idle);
             if self.scenario == "escaped-enter-paste" {
@@ -171,11 +175,14 @@ impl Handoff<'_> {
             } else {
                 write_keys("\\");
                 match self.scenario {
-                    "escaped-enter-backspace" | "escaped-enter-utf8-backspace" => {
-                        write_keys(if self.scenario == "escaped-enter-backspace" {
-                            "q"
-                        } else {
+                    "escaped-enter-backspace"
+                    | "escaped-enter-utf8-backspace"
+                    | "escaped-enter-cap-below"
+                    | "escaped-enter-cap-above" => {
+                        write_keys(if self.scenario == "escaped-enter-utf8-backspace" {
                             "é"
+                        } else {
+                            "q"
                         });
                         write_keys("\x7f");
                     }
