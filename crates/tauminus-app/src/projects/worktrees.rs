@@ -1565,10 +1565,10 @@ mod tests {
             .canonicalize()
             .unwrap();
         symlink(&git, installation.join("git")).unwrap();
-        // Supply no default candidates, as on a host with only a custom installation.
-        let select = |path: &str| {
+        let select = |path: &str, defaults: &[&std::path::Path]| {
             Command::new("/bin/sh")
                 .args(["-c", include_str!("worktrees/task_git.sh"), "tauminus-git"])
+                .args(defaults)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("TAUMINUS_OLDPATH", path)
@@ -1576,10 +1576,30 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let selected = select(&format!(":relative:{}", installation.display()));
+        let fallback = relative.join("git");
+        let selected = select(&format!(":relative:{}", installation.display()), &[&fallback]);
         assert!(selected.status.success(), "{selected:?}");
         assert_eq!(selected.stdout, format!("{}\n", git.display()).as_bytes());
-        let refused = select("relative::.");
+        let refused = select("relative::.", &[]);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+
+        let fallback_only = select("relative::.", &[&fallback]);
+        assert!(fallback_only.status.success());
+        assert_eq!(
+            fallback_only.stdout,
+            format!("{}\n", std::fs::canonicalize("/bin/sh").unwrap().display()).as_bytes()
+        );
+
+        // A default location can also be an alias into a checkout. Check the target.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir(scratch.path().join(".git")).unwrap();
+        let tool = scratch.path().join("fixture-git");
+        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = scratch.path().join("default-git");
+        symlink(&tool, &alias).unwrap();
+        let refused = select("", &[&alias]);
         assert_eq!(refused.status.code(), Some(1));
         assert!(refused.stdout.is_empty());
     }

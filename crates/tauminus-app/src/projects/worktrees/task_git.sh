@@ -1,14 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Keep the established system locations available even when the agent's PATH is empty.
-for git do
-    if test -f "$git" && test -x "$git"; then
-        printf '%s\n' "$git"
-        exit 0
-    fi
-done
-
 # PATH in this shell is fixed by the caller. The login account's PATH is only data.
 # Resolve aliases before checking ownership and keep the physical path for launch.
 uid=$(id -u) || exit 1
@@ -40,5 +32,9 @@ while test -n "$rest"; do
     dir=${rest%%:*}
     rest=${rest#*:}
     case "$dir" in /*) trusted_install "${dir%/}/git" && exit 0;; esac
+done
+# A host with no eligible PATH entry can still use a verified system installation.
+for candidate do
+    trusted_install "$candidate" && exit 0
 done
 exit 1
