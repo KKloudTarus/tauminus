@@ -314,6 +314,9 @@ class Receiver {
 }"#,
     )
     .unwrap();
+    // The locked volume is named with a native extended path. Enable modern
+    // .NET file APIs in this synthetic receiver before testing relative writes.
+    std::fs::write(executable.with_extension("exe.config"), r#"<configuration><runtime><AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=false;Switch.System.IO.BlockLongPaths=false" /></runtime></configuration>"#).unwrap();
     assert!(
         std::process::Command::new(compiler)
             .arg("/nologo")
@@ -696,14 +699,11 @@ async fn failed_barrier_preserves_the_retry_cursor() {
         db.setting(provider.key()).await.unwrap().as_deref(),
         Some("prior")
     );
-    assert_eq!(
-        db.settings_at_barrier()
-            .unwrap()
-            .get(&provider.key())
-            .unwrap(),
-        "prior"
-    );
+    // A failed checkpoint records its attempted input in this test port.
+    // Verify the compensated value at the next successful checkpoint.
     db.fail_make_durable(false);
+    db.make_durable().await.unwrap();
+    assert_eq!(db.settings_at_barrier().unwrap()[&provider.key()], "prior");
     replace(&db, provider, Some("prior".into()), "next".into())
         .await
         .unwrap();

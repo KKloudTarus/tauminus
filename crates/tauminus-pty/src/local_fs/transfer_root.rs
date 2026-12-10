@@ -32,6 +32,7 @@ impl TransferDirectory {
             Root::open_local(
                 path,
                 &crate::local_host::host_share,
+                &super::platform::bind_volume,
                 &super::platform::open_local_part,
             )
             .map(|root| Self(Arc::new(root)))

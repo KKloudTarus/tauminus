@@ -412,23 +412,6 @@ impl Admitted<'_> {
         }
         let (held, id) = directory(&path)?;
         let cwd = held.io_path().map_err(|_| stale())?;
-        #[cfg(windows)]
-        let cwd = {
-            // A legacy Win32 process can start with a verbatim cwd and then
-            // fail its first relative file operation. Use the ordinary spelling
-            // only where the project's parser validates it without rewriting it.
-            let ordinary = cwd
-                .to_str()
-                .and_then(|p| p.strip_prefix(r"\\?\"))
-                .and_then(|p| {
-                    let parsed =
-                        tauminus_domain::HostPath::parse(tauminus_domain::OsFamily::Windows, p)
-                            .ok()?;
-                    (!parsed.is_network() && parsed.as_str() == p && p.encode_utf16().count() < 260)
-                        .then(|| std::path::PathBuf::from(p))
-                });
-            ordinary.unwrap_or(cwd)
-        };
         if Some(id) != next.directory {
             return Err(stale());
         }
