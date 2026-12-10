@@ -680,6 +680,8 @@ impl Projects {
                 "-c".into(),
                 include_str!("worktrees/task_git.sh").into(),
                 "tauminus-git".into(),
+                root.as_str().into(),
+                checked.as_str().into(),
                 "/usr/bin/git".into(),
                 "/bin/git".into(),
                 "/usr/local/bin/git".into(),
@@ -1568,6 +1570,8 @@ mod tests {
         let select = |path: &str, defaults: &[&std::path::Path]| {
             Command::new("/bin/sh")
                 .args(["-c", include_str!("worktrees/task_git.sh"), "tauminus-git"])
+                .arg(scratch.path())
+                .arg(&relative)
                 .args(defaults)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
@@ -1602,6 +1606,19 @@ mod tests {
         let refused = select("", &[&alias]);
         assert_eq!(refused.status.code(), Some(1));
         assert!(refused.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_git_distinguishes_the_homebrew_keg_from_the_selected_checkout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", include_str!("worktrees/task_git_homebrew_test.sh"), "fixture"])
+            .arg(scratch.path())
+            .arg(include_str!("worktrees/task_git.sh"))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
     }
 
     #[test]
