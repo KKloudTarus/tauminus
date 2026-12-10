@@ -140,8 +140,14 @@ only on the serialization contract at this boundary.
 
 ### Terminal renderer
 
-xterm.js renders with WebGL on WKWebView and WebView2, and with the DOM
-renderer on WebKitGTK. On WebKitGTK the WebGL renderer left the screen blank
+xterm.js renders with WebGL on WKWebView and hardware-accelerated WebView2.
+Automatic rendering uses DOM on WebKitGTK and on WebView2 when its adapter
+identifies itself as Microsoft Basic Render Driver. On that Windows software
+driver, WebGL read pixels back during every matched glyph commit and often
+submitted the glyph a refresh later. Explicit renderer preferences take
+precedence. [Windows benchmark](../benchmarks.md#native-xterm-redraws-for-224)
+
+On WebKitGTK the WebGL renderer left the screen blank
 after `vim` switched to the alternate buffer until something forced a redraw;
 the DOM renderer drew the same bytes correctly, which also rules out the IPC
 path. The DOM renderer was about 15% slower and used less memory in the 100 MB
