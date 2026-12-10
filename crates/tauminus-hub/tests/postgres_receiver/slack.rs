@@ -92,6 +92,87 @@ fn start(team: &str) -> (CapturedHub, SocketAddr) {
     (hub, addr)
 }
 
+#[test]
+fn activation_discloses_slack_access_before_readiness() {
+    // A shared pipe preserves write order across the notice and the address.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let process = Hub(command("TActivationFixture", "local")
+        .env_remove("TAUMINUS_HUB_PGHOST")
+        .env("TAUMINUS_HUB_PGPASSWORD", "private-database-fixture")
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .unwrap());
+    let (lines, receive) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            if lines.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let line = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    for fields in [
+        &[
+            "full request body",
+            "message text",
+            "signing secret",
+            "signature",
+            "timestamp",
+        ][..],
+        &[
+            "URL verification",
+            "challenge",
+            "non-bot",
+            "app mentions",
+            "workspace",
+            "app",
+            "user",
+            "local project",
+        ][..],
+        &[
+            "PostgreSQL",
+            "database account and optional password",
+            "workspace ID",
+            "app ID",
+            "event ID",
+            "project ID",
+            "acceptance time",
+        ][..],
+    ] {
+        let notice = line();
+        check_private_output(notice.as_bytes());
+        assert!(
+            [
+                PROJECT,
+                "TActivationFixture",
+                "A1",
+                "U1",
+                "private-database-fixture"
+            ]
+            .iter()
+            .all(|value| !notice.contains(value)),
+            "configured value in disclosure"
+        );
+        assert!(
+            fields.iter().all(|field| notice.contains(field)),
+            "required disclosure missing before readiness"
+        );
+    }
+    let addr: SocketAddr = line().parse().expect("address follows disclosure");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        post(addr, &event("TActivationFixture", "Ev1", "U2"), ts, SECRET),
+        403
+    );
+    drop(process);
+    drain.join().unwrap();
+    assert!(receive.try_recv().is_err(), "unexpected receiver output");
+}
+
 fn check_saved_target_refusal(team: &str) {
     use tokio::io::AsyncReadExt as _;
 

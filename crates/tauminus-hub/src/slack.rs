@@ -22,6 +22,14 @@ type Error = Box<dyn std::error::Error>;
 const MAX_BODY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+const ACTIVATION_NOTICE: &str = "\
+Enabling Slack intake. The Hub reads the full request body, which can include message text. \
+While running, it holds the Slack signing secret in memory to verify the signature and checks the timestamp.
+For signed URL verification, the Hub returns the challenge. Only non-bot app mentions from \
+the configured workspace, app and user can queue a request for the configured local project.
+For accepted mentions, the Hub uses the configured database account and optional password to connect to local PostgreSQL. \
+Each request row contains the workspace ID, app ID, event ID, project ID and acceptance time.";
+
 struct Route {
     key: hmac::Key,
     team: String,
@@ -179,6 +187,8 @@ pub(super) fn serve(address: &str, target: &str, project: &str) -> Result<(), Er
 }
 
 async fn listen(address: SocketAddr, route: Arc<Route>) -> Result<(), Error> {
+    // Keep stdout reserved for readiness. Disclose access before opening the socket.
+    writeln!(io::stderr().lock(), "{ACTIVATION_NOTICE}")?;
     let listener = TcpListener::bind(address).await?;
     writeln!(io::stdout().lock(), "{}", listener.local_addr()?)?;
     io::stdout().flush()?;
