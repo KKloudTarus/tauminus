@@ -138,6 +138,64 @@ fn approved_setup_runs_in_the_registered_reftable_issue_checkout() {
     );
 }
 
+#[test]
+fn github_issues_use_a_stable_linked_global_config_and_refuse_a_retargeted_link() {
+    with_github_fixture(
+        "github_issues_use_a_stable_linked_global_config_and_refuse_a_retargeted_link",
+        || {
+            use std::os::unix::fs::symlink;
+            let f = RemovalFixture::new("github-linked-global-config");
+            run_test_git(
+                &f.root,
+                &["remote", "add", "origin", "https://github.com/octo/notes"],
+            );
+            // A dotfile manager keeps the real file elsewhere and links ~/.gitconfig to it.
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            let dotfiles = home.join("dotfiles");
+            std::fs::create_dir(&dotfiles).unwrap();
+            let text = "[include]\n\tpath = extra.inc\n";
+            std::fs::write(dotfiles.join("gitconfig"), text).unwrap();
+            std::fs::write(dotfiles.join("copy"), text).unwrap();
+            std::fs::write(home.join("extra.inc"), "[user]\n\tname = Fixture\n").unwrap();
+            let config = home.join(".gitconfig");
+            symlink("dotfiles/gitconfig", &config).unwrap();
+            let page = call(
+                &f.app,
+                "project_github_issues",
+                json!({"id":f.project["id"],"expectedPath":f.project["path"],"page":1}),
+            )
+            .unwrap();
+            assert_eq!(
+                page[1],
+                json!([["https://github.com/octo/notes/issues/71", "Issue title"]])
+            );
+            let review = call(
+                &f.app,
+                "project_worktree_setup",
+                json!({"id":f.project["id"],"expectedPath":f.project["path"],"githubSource":page[0]}),
+            )
+            .unwrap();
+            // Same bytes through a new link to another file, after the pins and before Git runs.
+            change_at_dispatch(&f, &review, false, || {
+                let moved = home.join(".gitconfig.new");
+                symlink("dotfiles/copy", &moved).unwrap();
+                std::fs::rename(&moved, &config).unwrap();
+            });
+            assert!(!f.scratch.0.join("notes-task-gh-71").exists());
+            assert!(!branch_exists(&f.root, "task/gh-71"));
+            // A fresh review through the current, stable link succeeds.
+            let review = call(
+                &f.app,
+                "project_worktree_setup",
+                json!({"id":f.project["id"],"expectedPath":f.project["path"],"githubSource":page[0]}),
+            )
+            .unwrap();
+            let created = create_from_review(&f, "linked", &review, false).unwrap();
+            assert_eq!(created["branch"], "task/linked");
+        },
+    );
+}
+
 fn exercise_creation(configured: bool, run_setup: bool) {
     let fixture = RemovalFixture::new("github-issue-checkout");
     let root = &fixture.root;

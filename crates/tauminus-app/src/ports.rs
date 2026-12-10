@@ -2891,6 +2891,22 @@ pub enum PathPin {
         id: DirIdentity,
         sha256: String,
     },
+    /// A local Git configuration whose name is a chain of symbolic links. Each link keeps
+    /// its own identity and target text; the regular file at the end keeps its identity
+    /// and full digest. A retargeted or replaced link, or a changed file, fails the pin.
+    LinkedGitConfig {
+        path: String,
+        links: Vec<LinkPin>,
+        id: DirIdentity,
+        sha256: String,
+    },
+}
+
+/// One symbolic link of a [`PathPin::LinkedGitConfig`] chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPin {
+    pub id: DirIdentity,
+    pub target: String,
 }
 
 /// Identity and contents obtained from a bounded regular-file read.
@@ -4251,7 +4267,9 @@ impl TaskAgentPin {
                 PathPin::FileSnapshot { path, id, sha256 } => {
                     ["f".into(), path.clone(), identity(id), sha256.clone()]
                 }
-                PathPin::Absent { .. } | PathPin::RemoteGitConfig { .. } => {
+                PathPin::Absent { .. }
+                | PathPin::RemoteGitConfig { .. }
+                | PathPin::LinkedGitConfig { .. } => {
                     return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
                 }
             };

@@ -414,7 +414,9 @@ fn copy_policy(pin: &PathPin, destination: &Path, default: Option<&[u8]>) -> Res
             }
             default.map_or(Ok(()), |bytes| write_readonly(destination, bytes))
         }
-        PathPin::Dir { .. } | PathPin::RemoteGitConfig { .. } => Err(changed()),
+        PathPin::Dir { .. } | PathPin::RemoteGitConfig { .. } | PathPin::LinkedGitConfig { .. } => {
+            Err(changed())
+        }
     }
 }
 

@@ -257,7 +257,7 @@ impl BoundHostExec for LocalBoundExec {
     fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
         let path = path.to_owned();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || fingerprint_file(&path))
+            tokio::task::spawn_blocking(move || fingerprint_config(&path))
                 .await
                 .map_err(|e| ExecError::ScopeChanged(e.to_string()))?
         })
@@ -514,6 +514,87 @@ fn fingerprint_git_index(
     })
 }
 
+/// Symbolic links followed from one configuration name before its pin is refused.
+const MAX_CONFIG_LINKS: usize = 8;
+
+/// Pin a Git configuration by the name Git reports. On Unix that name may be a chain of
+/// symbolic links, as dotfile managers create: each link is pinned by identity and target
+/// text, and the regular file at the end by identity and digest. Windows still refuses links.
+fn fingerprint_config(path: &str) -> Result<PathPin, ExecError> {
+    #[cfg(unix)]
+    {
+        let changed = || {
+            ExecError::ScopeChanged("Git configuration changed or could not be verified.".into())
+        };
+        let (links, resolved) = config_links(Path::new(path))?;
+        if links.is_empty() {
+            return fingerprint_file(path);
+        }
+        let PathPin::FileSnapshot { id, sha256, .. } =
+            fingerprint_file(resolved.to_str().ok_or_else(changed)?)?
+        else {
+            // Git would skip a dangling link silently. A later target could then add settings.
+            return Err(changed());
+        };
+        // A link replaced while the file was read no longer names the digested file.
+        if config_links(Path::new(path))? != (links.clone(), resolved) {
+            return Err(changed());
+        }
+        Ok(PathPin::LinkedGitConfig {
+            path: path.to_owned(),
+            links,
+            id,
+            sha256,
+        })
+    }
+    #[cfg(not(unix))]
+    fingerprint_file(path)
+}
+
+/// Follow the final component of `path` link by link. Returns the links and the first name
+/// that is not a link, or that does not exist.
+#[cfg(unix)]
+fn config_links(path: &Path) -> Result<(Vec<tauminus_app::ports::LinkPin>, PathBuf), ExecError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let changed =
+        || ExecError::ScopeChanged("Git configuration changed or could not be verified.".into());
+    let mut current = path.to_owned();
+    let mut links = Vec::new();
+    loop {
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((links, current)),
+            Err(_) => return Err(changed()),
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok((links, current));
+        }
+        if links.len() == MAX_CONFIG_LINKS {
+            return Err(changed());
+        }
+        let target = std::fs::read_link(&current).map_err(|_| changed())?;
+        let after = std::fs::symlink_metadata(&current).map_err(|_| changed())?;
+        if !after.file_type().is_symlink() || (after.dev(), after.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(changed());
+        }
+        let text = target.to_str().ok_or_else(changed)?.to_owned();
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current.parent().ok_or_else(changed)?.join(target)
+        };
+        links.push(tauminus_app::ports::LinkPin {
+            id: DirIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+            target: text,
+        });
+        current = next;
+    }
+}
+
 /// Stream the digest with constant working memory. Configs can exceed the
 /// limit for files whose actual contents are returned to the application.
 fn fingerprint_file(path: &str) -> Result<PathPin, ExecError> {
@@ -576,6 +657,9 @@ fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             PathPin::FileSnapshot { path, .. } => {
                 fingerprint_file(path).is_ok_and(|actual| actual == *pin)
+            }
+            PathPin::LinkedGitConfig { path, .. } => {
+                fingerprint_config(path).is_ok_and(|actual| actual == *pin)
             }
         };
         if !matched {
@@ -1877,6 +1961,81 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_stable_linked_git_config_is_pinned_and_a_retargeted_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("gitconfig"), "[include]\n\tpath = extra\n").unwrap();
+        std::fs::write(dotfiles.join("other"), "[include]\n\tpath = other-extra\n").unwrap();
+        // Two links, as dotfile managers create: a relative one and an absolute one.
+        symlink("../dotfiles/gitconfig", home.join("managed")).unwrap();
+        let config = home.join(".gitconfig");
+        symlink(home.join("managed"), &config).unwrap();
+        let path = config.to_str().unwrap();
+
+        let pin = fingerprint_config(path).unwrap();
+        let PathPin::LinkedGitConfig { links, sha256, .. } = &pin else {
+            panic!("{pin:?}");
+        };
+        assert_eq!(
+            links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
+            [
+                home.join("managed").to_str().unwrap(),
+                "../dotfiles/gitconfig"
+            ]
+        );
+        assert_eq!(
+            *sha256,
+            tauminus_app::ports::sha256_hex(b"[include]\n\tpath = extra\n")
+        );
+        assert!(verify_pins(std::slice::from_ref(&pin)).is_ok());
+        // The original file pin still refuses the link, so other pins keep their meaning.
+        assert!(fingerprint_file(path).is_err());
+
+        // Retarget the inner link by replacing it.
+        let moved = home.join("managed.new");
+        symlink("../dotfiles/other", &moved).unwrap();
+        std::fs::rename(&moved, home.join("managed")).unwrap();
+        assert!(verify_pins(std::slice::from_ref(&pin)).is_err());
+        std::fs::remove_file(home.join("managed")).unwrap();
+        symlink("../dotfiles/gitconfig", home.join("managed")).unwrap();
+
+        let pin = fingerprint_config(path).unwrap();
+        assert!(verify_pins(std::slice::from_ref(&pin)).is_ok());
+        // An edit of the resolved file is refused, even with the links unchanged.
+        std::fs::write(dotfiles.join("gitconfig"), "[include]\n\tpath = EXTRA\n").unwrap();
+        assert!(verify_pins(std::slice::from_ref(&pin)).is_err());
+    }
+
+    #[test]
+    fn a_dangling_or_endless_git_config_link_is_refused_and_a_plain_file_is_unchanged() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let dangling = dir.path().join("dangling");
+        symlink("missing", &dangling).unwrap();
+        assert!(fingerprint_config(dangling.to_str().unwrap()).is_err());
+        let first = dir.path().join("first");
+        symlink("second", &first).unwrap();
+        symlink("first", dir.path().join("second")).unwrap();
+        assert!(fingerprint_config(first.to_str().unwrap()).is_err());
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "[user]\n").unwrap();
+        let path = plain.to_str().unwrap();
+        assert_eq!(
+            fingerprint_config(path).unwrap(),
+            fingerprint_file(path).unwrap()
+        );
+        let absent = dir.path().join("absent");
+        assert!(matches!(
+            fingerprint_config(absent.to_str().unwrap()).unwrap(),
+            PathPin::Absent { .. }
+        ));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

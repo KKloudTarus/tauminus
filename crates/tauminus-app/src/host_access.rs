@@ -2786,6 +2786,8 @@ fn append_remote_pins<'a>(
                 ),
             ),
             PathPin::Absent { path } => (path, REMOTE_PATH_ABSENT.to_owned()),
+            // Local link chains are never verified over SSH.
+            PathPin::LinkedGitConfig { .. } => return Err(pin_changed()),
             PathPin::RemoteGitConfig { path, id, sha256 } => {
                 if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(pin_changed());
