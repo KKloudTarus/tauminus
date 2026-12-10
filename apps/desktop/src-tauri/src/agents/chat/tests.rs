@@ -71,18 +71,31 @@ int main(int argc, char **argv) {
         if(!strcmp(argv[i],"--settings"))settings=argv[i+1];
     }
     puts("fixture ready");fflush(stdout);
-    char input[256]; int multiline=0;
+    char input[4096]; int multiline=0;
     for(;;){
         if(multiline){
-            size_t n=0; int byte;
+            const char begin[]="\033[200~", end[]="\033[201~";
+            size_t n=0, paste_start=0; int byte, in_paste=0;
             while((byte=getchar())!=EOF){
-                if(byte=='\r'){
+                if(!in_paste && byte=='\r'){
                     if(!n || input[n-1]!='\\')break;
                     input[n-1]='\n';
                     continue;
                 }
                 if(n+1>=sizeof input)return 96;
                 input[n++]=(char)byte;
+                size_t mark=sizeof begin-1;
+                if(!in_paste && n>=mark && !memcmp(input+n-mark,begin,mark)){
+                    paste_start=n-mark;
+                    in_paste=1;
+                }else if(in_paste && n>=paste_start+2*mark && !memcmp(input+n-mark,end,mark)){
+                    FILE *wire=fopen("raw-pastes","ab");
+                    size_t length=n-paste_start;
+                    if(!wire || fwrite(input+paste_start,1,length,wire)!=length || fclose(wire))return 97;
+                    memmove(input+paste_start,input+paste_start+mark,length-2*mark);
+                    n-=2*mark;
+                    in_paste=0;
+                }
             }
             if(byte==EOF)break;
             input[n]=0;
@@ -99,8 +112,9 @@ int main(int argc, char **argv) {
         }
         if(access("capture-pastes", F_OK)==0){
             if(raw_input())return 95;
-            printf("RAW-ACK:%s",input);fflush(stdout);
             FILE *received=fopen("raw-pastes","wb");
+            if(!received)return 97;
+            printf("RAW-ACK:%s",input);fflush(stdout);
             ssize_t n;
             while((n=read(STDIN_FILENO,input,sizeof input))>0){
                 fwrite(input,1,n,received);fflush(received);

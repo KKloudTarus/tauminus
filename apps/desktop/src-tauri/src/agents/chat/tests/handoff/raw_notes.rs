@@ -145,7 +145,7 @@ impl Handoff<'_> {
         if self.scenario == "escaped-enter" {
             let stops = self.folder.join("stopped-prompts");
             let before = fs::read_to_string(&stops).unwrap();
-            for keys in ["first line", "\\", "\r", "second line", "\r"] {
+            for keys in ["first line", "\\", "\r"] {
                 call(
                     &self.app,
                     "session_write",
@@ -153,18 +153,43 @@ impl Handoff<'_> {
                 )
                 .unwrap();
             }
-            self.wait_for_ack(multiline);
+            self.report_prompt(&raw, 1, HookReport::Idle);
+            self.save_note(None, 1, "note pasted into unfinished prompt");
+            let draft_note = self.prepare_notes();
+            assert!(self.raw_receipt(&raw, &draft_note).unwrap().is_null());
+            let mut wire = String::new();
+            self.verify_guarded_paste(&raw, &draft_note, &mut wire, &Value::Null);
+            assert_eq!(fs::read_to_string(&stops).unwrap(), before);
+            assert_eq!(self.consume_notes(&draft_note["notes"]), 1);
+            assert!(self.prepare_notes().is_null());
+
+            let body = draft_note["payload"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches(['\r', '\n']);
+            let prompt = format!("first line\n{body}second line");
+            call(
+                &self.app,
+                "session_write",
+                json!({"id":session,"data":"second line\r"}),
+            )
+            .unwrap();
+            self.wait_for_ack(&prompt);
+            assert_eq!(
+                fs::read(self.folder.join("raw-pastes")).unwrap(),
+                wire.as_bytes()
+            );
             let after = fs::read_to_string(stops).unwrap();
             assert_eq!(
                 after.strip_prefix(&before).unwrap(),
-                format!("{}\n", json!(multiline))
+                format!("{}\n", json!(prompt))
             );
         } else {
             self.acknowledge(session, multiline);
         }
         fs::write(self.folder.join("capture-pastes"), []).unwrap();
         self.acknowledge(session, "subsequent ordinary turn");
-        self.report_prompt(&raw, 1, HookReport::Idle);
+        self.report_prompt(&raw, 2, HookReport::Idle);
         self.save_note(None, 1, "fresh note after multiline turn");
         let note = self.prepare_notes();
         assert!(self.raw_receipt(&raw, &note).unwrap().is_null());

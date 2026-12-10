@@ -42,7 +42,6 @@ struct Input {
     raw_epoch: u64,
     pending_stops: u64,
     raw_backslash: bool,
-    continued_enter: bool,
     uncertain: bool,
     touched: bool,
     parser: vte::Parser,
@@ -141,14 +140,9 @@ impl ChatInput {
             for &byte in data {
                 // Ctrl+J inserts a newline. Backslash-Enter continues the same
                 // prompt even when the two keys arrive in different PTY writes.
-                if byte == b'\r' {
+                if byte == b'\r' && !state.raw_backslash {
                     state.raw_epoch = state.raw_epoch.saturating_add(1);
-                    // Fence the first Enter immediately. The final Enter in a
-                    // continued prompt uses that same outstanding completion.
-                    if !state.continued_enter {
-                        state.pending_stops = state.pending_stops.saturating_add(1);
-                    }
-                    state.continued_enter = state.raw_backslash;
+                    state.pending_stops = state.pending_stops.saturating_add(1);
                 }
                 state.raw_backslash = byte == b'\\';
             }
@@ -195,9 +189,6 @@ impl ChatInput {
         s.raw_epoch = s.raw_epoch.saturating_add(1);
         if let Some(pending) = s.pending_stops.checked_sub(1) {
             s.pending_stops = pending;
-            if pending == 0 {
-                s.continued_enter = false;
-            }
         } else {
             s.uncertain = true;
         }
@@ -353,6 +344,25 @@ mod tests {
         fence.end_if(&AtomicUsize::new(0), |turns, claim| {
             verify(turns) && claim()
         })
+    }
+
+    #[test]
+    fn a_continuation_keeps_the_verified_turn_until_submission() {
+        let input = ChatInput::default();
+        assert!(input.record(&TerminalInput::Text("prior\r".into())));
+        assert!(input.record(&TerminalInput::Text("first line\\".into())));
+        assert!(input.record(&TerminalInput::Text("\r".into())));
+        assert!(input.raw_turn().is_none(), "prior turn is still pending");
+        input.acknowledge();
+        let verified = input.raw_turn().expect("prior turn completed");
+        assert!(input.record(&TerminalInput::Text("next line\\\r".into())));
+        assert_eq!(input.raw_turn(), Some(verified));
+        assert!(input.record(&TerminalInput::Text("\x1b[200~note\nbody\x1b[201~".into())));
+        assert_eq!(input.raw_turn(), Some(verified));
+        assert!(input.record(&TerminalInput::Text("\r".into())));
+        assert!(input.with_raw_turn(verified, || ()).is_none());
+        input.acknowledge();
+        assert!(input.raw_turn().is_some());
     }
 
     #[test]
