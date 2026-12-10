@@ -36,13 +36,14 @@ export async function painted(check: () => boolean, timeout = 15_000) {
   throw new Error("Timed out waiting for benchmark content to render");
 }
 
-type RedrawTarget = Pick<TerminalController["terminal"], "refresh" | "onRender">;
+type RedrawTarget = Pick<TerminalController["terminal"], "element" | "refresh" | "onRender">;
 
 export async function frameWindow(work: () => Promise<void>, terminal?: RedrawTarget) {
   await frame();
   const start = performance.now();
   const counter = new FrameCounter();
   counter.tick(start);
+  const screen = terminal?.element?.querySelector(".xterm-screen");
   let pending = 0;
   let outstanding = false;
   const requestRow = () => {
@@ -54,7 +55,10 @@ export async function frameWindow(work: () => Promise<void>, terminal?: RedrawTa
   const rendered = terminal?.onRender(({ start: first, end: last }) => {
     if (outstanding && first <= 0 && last >= 0) {
       outstanding = false;
-      counter.tick(performance.now());
+      // xterm still emits onRender when its WebGL draw calls have no effect.
+      // Look up the current canvas so a restored context or a DOM fallback can count again.
+      const canvas = screen?.querySelector<HTMLCanvasElement>(":scope > canvas:last-of-type");
+      if (!canvas?.getContext("webgl2")?.isContextLost()) counter.tick(performance.now());
     }
   });
   const count = () => {

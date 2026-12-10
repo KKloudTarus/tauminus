@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import "@/features/inspector/inspector.css";
@@ -177,6 +178,59 @@ test("a healthy 64 Hz terminal meets the 60 Hz budget without artificial skipped
     expect((1000 * measured.frames) / measured.durationMs).toBeGreaterThanOrEqual(57);
     expect(measured.droppedShare).toBeLessThanOrEqual(0.05);
     expect(measured.emptyRefreshSlots / 600).toBeLessThanOrEqual(0.05);
+  } finally {
+    terminal.dispose();
+    host.remove();
+  }
+});
+
+test("skips xterm callbacks during WebGL context loss and counts redraws after restoration", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const terminal = new Terminal({ cols: 32, rows: 12, allowProposedApi: true });
+  try {
+    terminal.open(host);
+    terminal.loadAddon(new WebglAddon());
+    const canvas = host.querySelector<HTMLCanvasElement>(".xterm-screen > canvas:last-of-type");
+    const gl = canvas?.getContext("webgl2");
+    const loss = gl?.getExtension("WEBGL_lose_context");
+    if (!canvas || !gl || !loss) throw new Error("A live xterm WebGL2 canvas is required");
+    const contextEvent = (name: "webglcontextlost" | "webglcontextrestored") =>
+      new Promise<void>((resolve) =>
+        canvas.addEventListener(name, () => resolve(), { once: true }),
+      );
+    const rowCallbacks = (count: number) =>
+      new Promise<void>((resolve) => {
+        const listener = terminal.onRender(({ start }) => {
+          if (start === 0 && --count === 0) {
+            listener.dispose();
+            resolve();
+          }
+        });
+      });
+
+    const frozen = await frameWindow(async () => {
+      const lost = contextEvent("webglcontextlost");
+      loss.loseContext();
+      await lost;
+      await rowCallbacks(8);
+      expect(gl.isContextLost()).toBe(true);
+    }, terminal);
+    expect(frozen.frames).toBe(0);
+    expect(frozen.emptyRefreshSlots).toBeGreaterThan(0);
+    expect(frozen.droppedShare).toBe(1);
+
+    const recovered = await frameWindow(async () => {
+      await rowCallbacks(8);
+      const restored = contextEvent("webglcontextrestored");
+      loss.restoreContext();
+      await restored;
+      expect(gl.isContextLost()).toBe(false);
+      await rowCallbacks(4);
+    }, terminal);
+    expect(recovered.frames).toBeGreaterThan(0);
+    expect(recovered.frames).toBeLessThanOrEqual(5);
+    expect(recovered.emptyRefreshSlots).toBeGreaterThan(0);
   } finally {
     terminal.dispose();
     host.remove();
