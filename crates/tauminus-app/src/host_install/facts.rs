@@ -4117,29 +4117,58 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
     /// variable. Single quotes and comments are skipped; a command substitution inside double quotes
     /// is read as the commands it holds. Coarse by design: it reads the shapes these scripts use.
     fn bare_commands(script: &str) -> Vec<String> {
+        let mut commands = Vec::new();
         let mut names = ShellNames::default();
         scan_commands(
             &script.chars().collect::<Vec<_>>(),
             0,
             None,
-            false,
+            &mut commands,
             &mut names,
         );
-        // A function body can call a helper declared later, before the caller runs.
-        names.bare.extend(
-            names
-                .in_functions
-                .into_iter()
-                .filter(|word| !names.declared.contains(word)),
-        );
-        names.bare
+        // Keep checking names in unused bodies, too. A never-declared word is always bare.
+        let mut bare = names.called;
+        bare.retain(|word| !names.declared.contains(word));
+        check_shell_calls(&commands, &mut BTreeMap::new(), &mut Vec::new(), &mut bare);
+        bare.into_iter().collect()
+    }
+
+    enum ShellCommand {
+        Define(String, Vec<Self>),
+        Call(String),
+    }
+
+    /// Only declarations and command names matter here. Look up each helper's body when it is called.
+    fn check_shell_calls<'a>(
+        commands: &'a [ShellCommand],
+        defined: &mut BTreeMap<&'a str, &'a [ShellCommand]>,
+        active: &mut Vec<&'a str>,
+        bare: &mut std::collections::BTreeSet<String>,
+    ) {
+        for command in commands {
+            match command {
+                ShellCommand::Define(name, body) => {
+                    defined.insert(name, body);
+                }
+                ShellCommand::Call(name) => {
+                    let Some(&body) = defined.get(name.as_str()) else {
+                        bare.insert(name.clone());
+                        continue;
+                    };
+                    if !active.contains(&name.as_str()) {
+                        active.push(name);
+                        check_shell_calls(body, defined, active, bare);
+                        active.pop();
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Default)]
     struct ShellNames {
-        declared: Vec<String>,
-        bare: Vec<String>,
-        in_functions: Vec<String>,
+        declared: std::collections::BTreeSet<String>,
+        called: std::collections::BTreeSet<String>,
     }
 
     /// Reads to the end of a script, command substitution or brace group and returns its end.
@@ -4151,7 +4180,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         chars: &[char],
         mut i: usize,
         end: Option<char>,
-        in_function: bool,
+        commands: &mut Vec<ShellCommand>,
         names: &mut ShellNames,
     ) -> usize {
         const ALLOWED: [&str; 41] = [
@@ -4189,7 +4218,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                             i += 2;
                             continue;
                         } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-                            i = scan_commands(chars, i + 2, Some(')'), in_function, names);
+                            i = scan_commands(chars, i + 2, Some(')'), commands, names);
                             continue;
                         }
                         i += 1;
@@ -4205,7 +4234,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                 ')' if end == Some(')') => return i + 1,
                 '}' if end == Some('}') && command => return i + 1,
                 '{' if end == Some('}') => {
-                    i = scan_commands(chars, i + 1, end, in_function, names);
+                    i = scan_commands(chars, i + 1, end, commands, names);
                     command = false;
                 }
                 '\n' | ';' | '|' | '&' | '(' | '{' => {
@@ -4221,7 +4250,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     command = false;
                 }
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    i = scan_commands(chars, i + 2, Some(')'), in_function, names);
+                    i = scan_commands(chars, i + 2, Some(')'), commands, names);
                     command = false;
                 }
                 c if c.is_whitespace() => i += 1,
@@ -4247,8 +4276,10 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                                     .take_while(|c| c.is_whitespace())
                                     .count();
                             if chars.get(body) == Some(&'{') {
-                                names.declared.push(word);
-                                i = scan_commands(chars, body + 1, Some('}'), true, names);
+                                names.declared.insert(word.clone());
+                                let mut calls = Vec::new();
+                                i = scan_commands(chars, body + 1, Some('}'), &mut calls, names);
+                                commands.push(ShellCommand::Define(word, calls));
                                 command = false;
                                 continue;
                             }
@@ -4262,16 +4293,12 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                         let fine = assignment
                             || pattern
                             || ALLOWED.contains(&word.as_str())
-                            || names.declared.contains(&word)
                             || word.starts_with(['/', '$', '}', ')', '-', '2', '>', '<'])
                             || word.ends_with(')')
                             || word.chars().all(|c| !c.is_ascii_alphabetic());
                         if !fine {
-                            if in_function {
-                                names.in_functions.push(word.clone());
-                            } else {
-                                names.bare.push(word.clone());
-                            }
+                            names.called.insert(word.clone());
+                            commands.push(ShellCommand::Call(word.clone()));
                         }
                     }
                     command = keywords_before_command.contains(&word.as_str());
@@ -4386,6 +4413,14 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
             ["query_version"]
         );
         assert_eq!(bare_commands("read_version"), ["read_version"]);
+    }
+
+    #[test]
+    fn shell_helpers_must_exist_when_the_caller_runs() {
+        assert_eq!(
+            bare_commands("query() { read_version; }\nquery\nread_version() { :; }"),
+            ["read_version"]
+        );
         assert_eq!(
             bare_commands("query() { read_version; }\nread_version() { :; }\nquery"),
             Vec::<String>::new()
@@ -4394,6 +4429,13 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
             bare_commands("read_version\nread_version() { :; }"),
             ["read_version"]
         );
+        assert_eq!(
+            bare_commands(
+                "read_version() { leaf; }\nquery() { read_version; }\nquery\nleaf() { :; }"
+            ),
+            ["leaf"]
+        );
+        assert_eq!(bare_commands("unused() { missing; }"), ["missing"]);
     }
 
     #[cfg(unix)]
