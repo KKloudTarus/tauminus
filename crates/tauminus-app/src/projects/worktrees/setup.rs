@@ -270,11 +270,16 @@ impl Projects {
                 .ok_or(TaskWorktreeError::Selection)?;
             let (mut pins, directory, _) =
                 super::checkout_pins(bound, root, &tree.path, Some(identity)).await?;
-            let repo = Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins)
-                .await?;
+            let repo =
+                Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins)
+                    .await?;
             pins.push(super::directory_pin(bound, &repo.git_dir).await?);
-            super::pin_selected_head(bound, &tree.path, &repo.git_dir, &tree.branch, &mut pins).await?;
-            if Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins).await? != repo {
+            super::pin_selected_head(bound, &tree.path, &repo.git_dir, &tree.branch, &mut pins)
+                .await?;
+            if Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins)
+                .await?
+                != repo
+            {
                 return Err(TaskWorktreeError::Selection);
             }
             let backlink = super::git_path(&repo.git_dir, "gitdir")?;

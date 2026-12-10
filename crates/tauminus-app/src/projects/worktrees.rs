@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod branch_actions;
 #[cfg(all(test, unix))]
 mod issue_membership_tests;
-mod branch_actions;
 mod linear;
 mod setup;
 
@@ -819,7 +819,9 @@ impl Projects {
             let path = std::str::from_utf8(&result.stdout)
                 .ok()
                 .and_then(|s| s.strip_suffix('\n'))
-                .filter(|p| complete_read(&result) && crate::ports::TaskAgentPin::valid_posix_git(p))
+                .filter(|p| {
+                    complete_read(&result) && crate::ports::TaskAgentPin::valid_posix_git(p)
+                })
                 .ok_or(TaskWorktreeError::Check)?;
             Some(path.to_owned())
         } else {
@@ -977,7 +979,10 @@ impl Projects {
         pins.push(directory_pin(bound.as_ref(), &repository.git_dir).await?);
         for name in ["gitdir", "commondir"] {
             let path = git_path(&repository.git_dir, name)?;
-            pins.push(file_pin(&path, &inspect_git_file(bound.as_ref(), &path).await?));
+            pins.push(file_pin(
+                &path,
+                &inspect_git_file(bound.as_ref(), &path).await?,
+            ));
         }
         pin_selected_head(
             bound.as_ref(),
@@ -1765,7 +1770,10 @@ mod tests {
                 .unwrap()
         };
         let fallback = relative.join("git");
-        let selected = select(&format!(":relative:{}", installation.display()), &[&fallback]);
+        let selected = select(
+            &format!(":relative:{}", installation.display()),
+            &[&fallback],
+        );
         assert!(selected.status.success(), "{selected:?}");
         assert_eq!(selected.stdout, format!("{}\n", git.display()).as_bytes());
         let refused = select("relative::.", &[]);
@@ -1797,7 +1805,11 @@ mod tests {
     fn task_git_distinguishes_the_homebrew_keg_from_the_selected_checkout() {
         let scratch = tempfile::tempdir().unwrap();
         let result = std::process::Command::new("/bin/sh")
-            .args(["-c", include_str!("worktrees/task_git_homebrew_test.sh"), "fixture"])
+            .args([
+                "-c",
+                include_str!("worktrees/task_git_homebrew_test.sh"),
+                "fixture",
+            ])
             .arg(scratch.path())
             .arg(include_str!("worktrees/task_git.sh"))
             .output()

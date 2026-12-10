@@ -554,7 +554,10 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .await
             .is_empty()
     );
-    let (confirmed, current) = projects.remote_worktree_setup(&id, root, host).await.unwrap();
+    let (confirmed, current) = projects
+        .remote_worktree_setup(&id, root, host)
+        .await
+        .unwrap();
     assert_eq!(current.as_deref(), Some(commands.as_slice()));
     let skipped = projects
         .create_remote_task_worktree(&id, root, host, "skip-setup", &confirmed)

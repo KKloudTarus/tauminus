@@ -2139,9 +2139,8 @@ impl BoundHostExec for SshBoundExec {
 
     fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
         Box::pin(async move {
-            let script = format!(
-                r#"p=$1; {REMOTE_CONFIG_FINGERPRINT} && printf '%s:%s' "$id" "$sum""#
-            );
+            let script =
+                format!(r#"p=$1; {REMOTE_CONFIG_FINGERPRINT} && printf '%s:%s' "$id" "$sum""#);
             let output = self.run(path_probe(script, path)).await?;
             if output.code != Some(0) || output.truncated || !output.stderr.is_empty() {
                 return Err(pin_changed());

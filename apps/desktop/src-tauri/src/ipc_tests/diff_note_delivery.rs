@@ -228,7 +228,8 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
                 "args":["-c","stty raw -echo && : > received && exec cat >> received"],
                 "taskCheckout":selection}, "size":{"cols":80,"rows":24},
                 "onOutput":"__CHANNEL__:1","onExit":"__CHANNEL__:2"}),
-        ).unwrap();
+        )
+        .unwrap();
         let key: AgentKeyView = serde_json::from_value(result["key"].clone()).unwrap();
         let agents = &app.state::<AgentsState>().sessions;
         let row = agents.row(&SessionKey::try_from(key).unwrap()).unwrap();
@@ -237,13 +238,27 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         assert_eq!(result["session"], id.get());
         let started = std::time::Instant::now();
         while !cwd.join("received").exists() {
-            assert!(started.elapsed() < Duration::from_secs(10), "receiver did not start");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "receiver did not start"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        agents.pane(id, &PaneSignal::Evidence {
-            evidence: Evidence::Osc7501(Stamp {seq:1, at: row.state.changed_at()}, StatusState::Idle),
-            rule:None,
-        }).unwrap();
+        agents
+            .pane(
+                id,
+                &PaneSignal::Evidence {
+                    evidence: Evidence::Osc7501(
+                        Stamp {
+                            seq: 1,
+                            at: row.state.changed_at(),
+                        },
+                        StatusState::Idle,
+                    ),
+                    rule: None,
+                },
+            )
+            .unwrap();
         (id.get(), cwd.join("received"))
     };
     let parent = open(&folder, None);
@@ -296,7 +311,10 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
     assert_eq!(write(2)["kind"], "allowed");
     let start = std::time::Instant::now();
     while std::fs::read(&selected.1).unwrap() != payload.as_bytes() {
-        assert!(start.elapsed() < Duration::from_secs(10), "selected pane did not receive the paste");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "selected pane did not receive the paste"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     for (session, _) in [&selected, &sibling, &parent] {
