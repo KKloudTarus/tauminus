@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 
 use super::{Projects, TaskWorktreeError};
+use crate::forge_credentials::ForgeService;
 use crate::ports::ExecRequest;
 
 type LinearIssuePage = (String, Vec<(String, String)>, Option<String>);
@@ -143,7 +144,8 @@ impl Projects {
         .ok_or(TaskWorktreeError::LinearProject)
     }
 
-    /// List one page for the selected local repository using the user's authenticated Linear CLI.
+    /// List one page for the selected local repository through the Linear CLI, signed in with the
+    /// vault record chosen on this device or, with none, with the CLI's own sign-in.
     pub async fn linear_issues(
         &self,
         id: &ProjectId,
@@ -154,6 +156,8 @@ impl Projects {
         if after.is_some_and(|v| expected_project.is_none() || !cursor(v)) {
             return Err(TaskWorktreeError::LinearIssues);
         }
+        // Before any process starts: a locked vault runs nothing.
+        let token = self.forge_token(ForgeService::Linear, id).await?;
         let root = self.local_task_root(id, Some(expected_path)).await?;
         drop(self.hold_task_project(id, &root).await?);
         let configured = self.linear_project(&root).await?;
@@ -173,6 +177,13 @@ impl Projects {
             "LINEAR_GRAPHQL_ENDPOINT".into(),
             "https://api.linear.app/graphql".into(),
         ));
+        // The chosen vault record reaches the CLI only in its environment.
+        if let Some(token) = &token {
+            request.env.push((
+                ForgeService::Linear.variable().into(),
+                token.expose().to_owned(),
+            ));
+        }
         let output = self
             .exec
             .run(&HostRef::Local, request)

@@ -5,7 +5,7 @@
 // keeps secrets to check the write-only rules; the real vault encrypts them.
 
 import { SessionCommandError } from "./sessions.ts";
-import type { IdentityView, VaultClient, VaultStatusSpec } from "./vault.ts";
+import type { AgentTokenReviewView, IdentityView, VaultClient, VaultStatusSpec } from "./vault.ts";
 
 interface Stored extends IdentityView {
   password: string | undefined;
@@ -21,8 +21,19 @@ function fail(code: SessionCommandError["code"], message: string): never {
   throw new SessionCommandError({ code, message });
 }
 
+/** The file each agent CLI reads a copied token from. */
+const TOKEN_FILES: Record<string, string> = {
+  codex: "~/.codex/auth.json",
+  "gemini-cli": "~/.gemini/.env",
+};
+
 /** The one vault the e2e build shares between the vault and SSH fakes. */
-type FakeVault = VaultClient & { unlocked(): boolean; installed(): string[] };
+type FakeVault = VaultClient & {
+  unlocked(): boolean;
+  installed(): string[];
+  /** `host agent record` of each copied agent token; never the token. */
+  copiedTokens(): string[];
+};
 
 let shared: FakeVault | undefined;
 
@@ -46,6 +57,14 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
   let idleMinutes = 15;
   let next = 1;
   let identities: Stored[] = [];
+  const reviews = new Map<string, { host: string | null; agent: string; record: string }>();
+  const copied: string[] = [];
+  // A project's own issue-reader record, by `project service`.
+  const projectRecords = new Map<string, string>();
+  const forgeChoice = (project: string, service: string) => ({
+    credentialRecord: projectRecords.get(`${project} ${service}`) ?? null,
+    deviceCredentialRecord: null,
+  });
   let records = [
     {
       host: "build.test",
@@ -234,6 +253,56 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       installed.push(`${host} ${found.publicKey}`);
     },
     installed: () => installed,
+    async reviewAgentToken(host, agent, credentialRecord) {
+      open();
+      const destination = TOKEN_FILES[agent];
+      if (!destination) fail("unsupported", "this agent reads its token from no file");
+      const found = identities.find((i) => i.id === credentialRecord);
+      if (!found?.hasPassword) fail("not_found", "the vault record is gone or has no password");
+      if (found.sync) fail("not_allowed", "this vault record is shared through sync");
+      const review = `review${next++}`;
+      reviews.set(review, { host, agent, record: credentialRecord });
+      // A saved host in the e2e build has one other account.
+      const names = host === null ? [] : ["alice"];
+      const others: AgentTokenReviewView["otherUsers"] = {
+        kind: "known",
+        count: names.length,
+        names,
+      };
+      return {
+        review,
+        host,
+        hostLabel: host ?? "This computer",
+        agent,
+        agentName: agent === "codex" ? "Codex" : "Gemini CLI",
+        credentialRecord: found.name,
+        destination,
+        otherUsers: others,
+        shared: names.length > 0,
+      };
+    },
+    async copyAgentToken(review, host, agent) {
+      open();
+      const pending = reviews.get(review);
+      reviews.delete(review);
+      if (!pending) fail("stale", "this review expired or was cancelled");
+      if (pending.host !== host || pending.agent !== agent) fail("stale", "the host changed");
+      copied.push(`${host ?? "local"} ${agent} ${pending.record}`);
+    },
+    async cancelAgentToken(review) {
+      return reviews.delete(review);
+    },
+    copiedTokens: () => copied,
+    async projectForgeCredential(project, service) {
+      return forgeChoice(project, service);
+    },
+    async setProjectForgeCredential(project, service, credentialRecord) {
+      if (credentialRecord === null) projectRecords.delete(`${project} ${service}`);
+      else if (/^[A-Za-z0-9_-]{1,128}$/u.test(credentialRecord))
+        projectRecords.set(`${project} ${service}`, credentialRecord);
+      else fail("invalid_argument", "Choose a vault record by its id.");
+      return forgeChoice(project, service);
+    },
     async deleteIdentity(id) {
       open();
       identities = identities.filter((i) => i.id !== id);

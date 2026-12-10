@@ -8,6 +8,7 @@
 //! commands. Nothing in this crate knows about Tauri or a specific transport
 //! library.
 
+pub mod agent_tokens;
 pub mod agents;
 pub mod avatars;
 pub mod clipboard;
@@ -19,6 +20,7 @@ pub mod diff_notes;
 mod fakes;
 mod files;
 mod fill;
+pub mod forge_credentials;
 mod forwards;
 mod git_changes;
 pub mod guard_broker;

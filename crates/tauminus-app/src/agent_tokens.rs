@@ -1,0 +1,557 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Copying an agent CLI token from the vault to a host (spec 27-R9,
+//! ADR 0038).
+//!
+//! A copy takes two calls. [`AgentTokens::review`] reads what the copy would
+//! do and writes nothing: the vault record by name, the file it would create
+//! and the host's other accounts. [`AgentTokens::copy`] runs one reviewed
+//! copy. It first asks through [`CopyConsent`], a native dialog that names
+//! the host and warns about its other accounts and that the web view cannot
+//! answer. A cancel before the write, a "no", an expired review, a reconnect
+//! or a change in the host's accounts writes nothing.
+//!
+//! The token reaches the host only on the command's standard input, which
+//! the adapter delivers whole or not at all, and lands in a new file created
+//! with mode 0600. An existing file is never replaced. The token is never
+//! returned, logged, put in an argument, or kept outside the vault.
+//!
+//! Tokens never sync: a vault record that this device shares through sync is
+//! refused, and nothing about a copy is stored anywhere.
+//!
+//! Complexity: a review is one account probe of the host (at most
+//! [`PROBE_OUTPUT`] bytes read, O(n log n) to sort on the host) and a copy
+//! adds one write. At most [`MAX_REVIEWS`] reviews wait at once; finding one
+//! is O(1) and pruning the expired ones is O([`MAX_REVIEWS`]).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use tauminus_domain::agent_launch::AgentCli;
+use tauminus_domain::agent_token::{
+    MAX_LISTED_USERS, TokenDestination, is_shown_user, is_token_text,
+};
+use tauminus_domain::{HostRef, SecretSlot};
+
+use crate::hosts::HostBook;
+use crate::ports::{BoundHostExec, BoxFuture, ExecError, ExecRequest, HostExec};
+use crate::vault::{Vault, VaultError};
+
+/// Reviews that may wait at once. A new one past this drops the oldest
+/// review that is not copying.
+pub const MAX_REVIEWS: usize = 16;
+/// How long a review stays valid.
+pub const REVIEW_LIFETIME: Duration = Duration::from_mins(5);
+/// Bytes of the account probe's output read; more is treated as unknown.
+pub const PROBE_OUTPUT: usize = 64 * 1024;
+const HOST_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_END: &str = "tauminus-users-end";
+/// `$0` of both scripts, so a process listing names what runs.
+const SCRIPT_NAME: &str = "tauminus-agent-token";
+
+/// Lists the login accounts other than this one: those logged in now, and
+/// those with a UID from 1000 and a login shell (from 500 on macOS).
+const PROBE: &str = r#"me=$(id -un) || exit 70
+{
+  who 2>/dev/null | awk '{ print $1 }'
+  if command -v getent >/dev/null 2>&1; then getent passwd; elif test -r /etc/passwd; then cat /etc/passwd; fi |
+    awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }'
+  if test "$(uname -s)" = Darwin; then
+    dscl . -list /Users UniqueID 2>/dev/null | awk '$2 >= 500 && $1 !~ /^_/ { print $1 }'
+  fi
+} | sort -u | while IFS= read -r name; do
+  test "$name" = "$me" || printf '%s\n' "$name"
+done
+printf '%s\n' tauminus-users-end
+"#;
+
+/// Creates `$HOME/$1/$2` from standard input, `$3` bytes, mode 0600, and
+/// never replaces a file: the bytes go to a new private file first, and a
+/// hard link publishes it only when the name is free.
+const WRITE: &str = r#"set -eu
+umask 077
+case "${HOME:-}" in /*) ;; *) exit 70 ;; esac
+dir=$HOME/$1
+dest=$dir/$2
+if test -e "$dir" || test -L "$dir"; then
+  if test -L "$dir" || ! test -d "$dir"; then exit 71; fi
+else
+  mkdir "$dir" || exit 71
+fi
+if test -e "$dest" || test -L "$dest"; then exit 72; fi
+tmp=$dir/.tauminus-token.$$
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+(set -C; cat > "$tmp") || exit 73
+test "$(wc -c < "$tmp" | tr -d ' ')" = "$3" || exit 73
+if ! ln "$tmp" "$dest"; then
+  if test -e "$dest"; then exit 72; fi
+  exit 73
+fi
+"#;
+
+/// The host's login accounts other than the one the copy runs as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtherUsers {
+    /// `names` holds at most [`MAX_LISTED_USERS`] of the `count`, those
+    /// plain enough to show.
+    Known { count: usize, names: Vec<String> },
+    /// The host did not say, or said more than was read.
+    Unknown,
+}
+
+impl OtherUsers {
+    /// Whether the confirmation warns: other accounts, or none known.
+    #[must_use]
+    pub fn shared(&self) -> bool {
+        !matches!(self, Self::Known { count: 0, .. })
+    }
+}
+
+/// What a copy would do, as the confirmation shows it. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyReview {
+    /// Names this review in [`AgentTokens::copy`] and [`AgentTokens::cancel`].
+    pub review: String,
+    pub host: HostRef,
+    pub host_label: String,
+    pub cli: AgentCli,
+    pub record_name: String,
+    /// Such as `~/.codex/auth.json`.
+    pub destination: String,
+    pub others: OtherUsers,
+}
+
+impl CopyReview {
+    /// The question the native dialog asks: the host, the file, and the
+    /// warning about the host's other accounts.
+    #[must_use]
+    pub fn question(&self) -> String {
+        let mut text = format!(
+            "Copy the {} token from the vault record \"{}\" to {}?\n\nTauminus creates {} there. Your account on that host and its administrators can read it.",
+            self.cli.name(),
+            self.record_name,
+            self.host_label,
+            self.destination,
+        );
+        match &self.others {
+            OtherUsers::Known { count: 0, .. } => {
+                text.push_str("\n\nNo other accounts were found on this host.");
+            }
+            OtherUsers::Known { count, names } => {
+                let _ = write!(
+                    text,
+                    "\n\nWarning: this host has {count} other {}",
+                    if *count == 1 { "account" } else { "accounts" }
+                );
+                if !names.is_empty() {
+                    let _ = write!(text, ": {}", names.join(", "));
+                    if names.len() < *count {
+                        let _ = write!(text, " and {} more", count - names.len());
+                    }
+                }
+                text.push_str(". An administrator of the host can read the token.");
+            }
+            OtherUsers::Unknown => text.push_str(
+                "\n\nWarning: Tauminus could not tell whether other people use this host.",
+            ),
+        }
+        text
+    }
+}
+
+/// The person's own yes, asked in a dialog the web view cannot answer.
+pub trait CopyConsent: Send + Sync + 'static {
+    fn confirm(&self, question: String) -> BoxFuture<'_, bool>;
+}
+
+/// Why a review or a copy did not happen. No variant holds the token.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentTokenError {
+    #[error("{0} reads its token from no file Tauminus can create. Sign in to it on the host.")]
+    Unsupported(AgentCli),
+    #[error("Unlock the vault to copy an agent token.")]
+    Locked,
+    #[error("The vault record is gone or has no password.")]
+    Missing,
+    #[error(
+        "This vault record is shared through sync. Agent tokens never sync: turn sync off for the record, or choose another."
+    )]
+    Synced,
+    #[error(
+        "The vault record must hold one token of printable characters with no spaces or quotes."
+    )]
+    NotToken,
+    #[error("The vault record could not be read: {0}")]
+    Unavailable(String),
+    #[error("The saved host is gone.")]
+    HostGone,
+    #[error("The host could not be reached. Connect to it and review the copy again.")]
+    Unreachable,
+    #[error("The host needs a POSIX shell for Tauminus to copy a token.")]
+    NoShell,
+    #[error("This review expired or was cancelled. Review the copy again.")]
+    Expired,
+    #[error("This copy is already running.")]
+    Busy,
+    #[error(
+        "The host changed since the review: it reconnected or its accounts changed. Nothing was written. Review the copy again."
+    )]
+    Changed,
+    #[error("The copy was cancelled. Nothing was written.")]
+    Cancelled,
+    #[error(
+        "{0} already exists on the host. Tauminus never replaces it: remove it there first, or sign in to the CLI on the host."
+    )]
+    Exists(String),
+    #[error("The host did not create {0}. Nothing was replaced.")]
+    Failed(String),
+    #[error("The copy stopped while it ran. Check {0} on the host.")]
+    Unconfirmed(String),
+}
+
+struct Pending {
+    host: HostRef,
+    cli: AgentCli,
+    record: String,
+    destination: TokenDestination,
+    others: OtherUsers,
+    question: String,
+    bound: Arc<dyn BoundHostExec>,
+    generation: Option<u64>,
+    cancel: watch::Sender<bool>,
+    at: Instant,
+    copying: bool,
+}
+
+/// A review taken for its copy.
+struct Taken {
+    host: HostRef,
+    record: String,
+    destination: TokenDestination,
+    others: OtherUsers,
+    question: String,
+    bound: Arc<dyn BoundHostExec>,
+    generation: Option<u64>,
+    cancel: watch::Receiver<bool>,
+}
+
+/// Makes a review id: 16 random bytes.
+pub type NewReviewId = Arc<dyn Fn() -> [u8; 16] + Send + Sync>;
+
+/// The agent token copy use case.
+pub struct AgentTokens {
+    vault: Arc<Vault>,
+    exec: Arc<dyn HostExec>,
+    hosts: Arc<HostBook>,
+    consent: Arc<dyn CopyConsent>,
+    new_id: NewReviewId,
+    reviews: StdMutex<HashMap<String, Pending>>,
+}
+
+impl std::fmt::Debug for AgentTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTokens").finish_non_exhaustive()
+    }
+}
+
+impl AgentTokens {
+    #[must_use]
+    pub fn new(
+        vault: Arc<Vault>,
+        exec: Arc<dyn HostExec>,
+        hosts: Arc<HostBook>,
+        consent: Arc<dyn CopyConsent>,
+        new_id: NewReviewId,
+    ) -> Self {
+        Self {
+            vault,
+            exec,
+            hosts,
+            consent,
+            new_id,
+            reviews: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// What copying `record`'s password to `host` for `cli` would do.
+    /// Writes nothing.
+    ///
+    /// # Errors
+    /// [`AgentTokenError`] for a CLI without a token file, a locked vault, a
+    /// record that is gone, empty or synced, or a host that cannot be asked.
+    pub async fn review(
+        &self,
+        host: HostRef,
+        cli: AgentCli,
+        record: &str,
+    ) -> Result<CopyReview, AgentTokenError> {
+        let destination =
+            TokenDestination::for_cli(cli).ok_or(AgentTokenError::Unsupported(cli))?;
+        let record_name = self.usable_record(record).await?;
+        let host_label = match &host {
+            HostRef::Local => "This computer".to_owned(),
+            HostRef::Saved(id) => self
+                .hosts
+                .label(id)
+                .ok_or(AgentTokenError::HostGone)?
+                .as_str()
+                .to_owned(),
+        };
+        let bound = self
+            .exec
+            .bind(&host, false)
+            .await
+            .map_err(|_| AgentTokenError::Unreachable)?;
+        let others = probe(bound.as_ref()).await?;
+        let id = (self.new_id)().iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+        let review = CopyReview {
+            review: id.clone(),
+            host: host.clone(),
+            host_label,
+            cli,
+            record_name,
+            destination: destination.display(),
+            others: others.clone(),
+        };
+        let pending = Pending {
+            host,
+            cli,
+            record: record.to_owned(),
+            destination,
+            others,
+            question: review.question(),
+            generation: bound.ssh_connection_generation(),
+            bound,
+            cancel: watch::channel(false).0,
+            at: Instant::now(),
+            copying: false,
+        };
+        let mut reviews = self.reviews();
+        prune(&mut reviews);
+        if reviews.len() >= MAX_REVIEWS
+            && let Some(oldest) = reviews
+                .iter()
+                .filter(|(_, p)| !p.copying)
+                .min_by_key(|(_, p)| p.at)
+                .map(|(id, _)| id.clone())
+        {
+            reviews.remove(&oldest);
+        }
+        if reviews.len() >= MAX_REVIEWS {
+            return Err(AgentTokenError::Busy);
+        }
+        reviews.insert(id, pending);
+        Ok(review)
+    }
+
+    /// Runs the reviewed copy once, after the person's yes in the native
+    /// dialog. The review is spent whatever the outcome.
+    ///
+    /// # Errors
+    /// [`AgentTokenError::Cancelled`] for a "no" or a cancel before the
+    /// write, [`AgentTokenError::Changed`] when the host reconnected or its
+    /// accounts changed, and the others as [`AgentTokens::review`] gives
+    /// them. Each of those writes nothing.
+    pub async fn copy(
+        &self,
+        review: &str,
+        host: &HostRef,
+        cli: AgentCli,
+    ) -> Result<(), AgentTokenError> {
+        let taken = {
+            let mut reviews = self.reviews();
+            prune(&mut reviews);
+            let pending = reviews.get_mut(review).ok_or(AgentTokenError::Expired)?;
+            if pending.copying {
+                return Err(AgentTokenError::Busy);
+            }
+            if pending.host != *host || pending.cli != cli {
+                reviews.remove(review);
+                return Err(AgentTokenError::Changed);
+            }
+            pending.copying = true;
+            Taken {
+                host: pending.host.clone(),
+                record: pending.record.clone(),
+                destination: pending.destination,
+                others: pending.others.clone(),
+                question: pending.question.clone(),
+                bound: Arc::clone(&pending.bound),
+                generation: pending.generation,
+                cancel: pending.cancel.subscribe(),
+            }
+        };
+        let outcome = self.run_copy(taken).await;
+        self.reviews().remove(review);
+        outcome
+    }
+
+    /// Drops a review, and stops its copy if one runs. `false` when no such
+    /// review waits. A review dropped before its write writes nothing.
+    pub fn cancel(&self, review: &str) -> bool {
+        let mut reviews = self.reviews();
+        match reviews.get(review) {
+            Some(pending) if pending.copying => {
+                pending.cancel.send_replace(true);
+                true
+            }
+            Some(_) => reviews.remove(review).is_some(),
+            None => false,
+        }
+    }
+
+    async fn run_copy(&self, taken: Taken) -> Result<(), AgentTokenError> {
+        let stopped = || *taken.cancel.borrow();
+        if !self.consent.confirm(taken.question.clone()).await || stopped() {
+            return Err(AgentTokenError::Cancelled);
+        }
+        // The reviewed connection, still open, with the reviewed accounts. A
+        // live-only bind never logs in again.
+        let current = self
+            .exec
+            .bind(&taken.host, true)
+            .await
+            .map_err(|_| AgentTokenError::Changed)?;
+        if current.ssh_connection_generation() != taken.generation
+            || probe(taken.bound.as_ref()).await.ok() != Some(taken.others.clone())
+        {
+            return Err(AgentTokenError::Changed);
+        }
+        self.usable_record(&taken.record).await?;
+        let secret = self
+            .vault
+            .credentials(&taken.record)
+            .await
+            .map_err(record_error)?
+            .fetch(SecretSlot::Password)
+            .await
+            .map_err(|e| AgentTokenError::Unavailable(e.to_string()))?
+            .ok_or(AgentTokenError::Missing)?;
+        if !is_token_text(&secret) {
+            return Err(AgentTokenError::NotToken);
+        }
+        let (head, tail) = taken.destination.frame();
+        let contents = Zeroizing::new(format!("{head}{}{tail}", secret.as_str()));
+        drop(secret);
+        if stopped() {
+            return Err(AgentTokenError::Cancelled);
+        }
+        let shown = taken.destination.display();
+        let mut request = ExecRequest::new(vec![
+            "sh".into(),
+            "-c".into(),
+            WRITE.into(),
+            SCRIPT_NAME.into(),
+            taken.destination.folder.into(),
+            taken.destination.file.into(),
+            contents.len().to_string(),
+        ])
+        .limited(4096, HOST_TIMEOUT)
+        .with_stdin(contents.as_bytes().to_vec());
+        request.atomic_stdin = true;
+        let output = taken
+            .bound
+            .run_cancellable(request, Some(taken.cancel.clone()))
+            .await;
+        match output {
+            Ok(out) if out.code == Some(0) => Ok(()),
+            Ok(out) if out.code == Some(72) => Err(AgentTokenError::Exists(shown)),
+            Ok(out) if matches!(out.code, Some(70 | 71 | 73)) => {
+                Err(AgentTokenError::Failed(shown))
+            }
+            Ok(_) | Err(ExecError::Cancelled | ExecError::TimedOut) => {
+                Err(AgentTokenError::Unconfirmed(shown))
+            }
+            Err(ExecError::Spawn(_)) => Err(AgentTokenError::NoShell),
+            Err(_) => Err(AgentTokenError::Unconfirmed(shown)),
+        }
+    }
+
+    /// The record's name, when it is open, has a password and stays on
+    /// this device.
+    async fn usable_record(&self, record: &str) -> Result<String, AgentTokenError> {
+        let summary = self
+            .vault
+            .peek(record)
+            .await
+            .map_err(record_error)?
+            .ok_or(AgentTokenError::Missing)?;
+        if !summary.has_password {
+            return Err(AgentTokenError::Missing);
+        }
+        if summary.sync {
+            return Err(AgentTokenError::Synced);
+        }
+        Ok(summary.name)
+    }
+
+    fn reviews(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        self.reviews.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn record_error(error: VaultError) -> AgentTokenError {
+    match error {
+        VaultError::Locked => AgentTokenError::Locked,
+        VaultError::Missing | VaultError::NoSuchIdentity(_) => AgentTokenError::Missing,
+        other => AgentTokenError::Unavailable(other.to_string()),
+    }
+}
+
+/// Drops expired reviews that are not copying.
+fn prune(reviews: &mut HashMap<String, Pending>) {
+    reviews.retain(|_, p| p.copying || p.at.elapsed() < REVIEW_LIFETIME);
+}
+
+/// Asks the host for its other login accounts. A host that answers oddly
+/// gives [`OtherUsers::Unknown`]; one that cannot run `sh` is an error.
+async fn probe(bound: &dyn BoundHostExec) -> Result<OtherUsers, AgentTokenError> {
+    let request = ExecRequest::new(vec![
+        "sh".into(),
+        "-c".into(),
+        PROBE.into(),
+        SCRIPT_NAME.into(),
+    ])
+    .limited(PROBE_OUTPUT, HOST_TIMEOUT);
+    match bound.run(request).await {
+        Ok(out) if out.code == Some(0) && !out.truncated && !out.stopped_at_cap => {
+            Ok(parse_users(&out.stdout))
+        }
+        Ok(_) | Err(ExecError::TimedOut) => Ok(OtherUsers::Unknown),
+        Err(ExecError::Spawn(_)) => Err(AgentTokenError::NoShell),
+        Err(_) => Err(AgentTokenError::Unreachable),
+    }
+}
+
+/// O(n) in the output.
+fn parse_users(stdout: &[u8]) -> OtherUsers {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return OtherUsers::Unknown;
+    };
+    let Some(body) = text.strip_suffix(&format!("{PROBE_END}\n")) else {
+        return OtherUsers::Unknown;
+    };
+    let mut count = 0;
+    let mut names = Vec::new();
+    for line in body.lines().filter(|l| !l.is_empty()) {
+        count += 1;
+        if names.len() < MAX_LISTED_USERS && is_shown_user(line) {
+            names.push(line.to_owned());
+        }
+    }
+    OtherUsers::Known { count, names }
+}
+
+#[cfg(test)]
+mod tests;

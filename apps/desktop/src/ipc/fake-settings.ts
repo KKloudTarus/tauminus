@@ -31,6 +31,18 @@ export interface FakeDefinition {
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
+/** A vault record an issue reader signs in with: a device setting, never synced. */
+const forgeCredential = (id: string): FakeDefinition => ({
+  id,
+  group: "forge",
+  kind: { type: "text", max: 128 },
+  default: "",
+  apply: "now",
+  host: false,
+  device: true,
+  check: "identity",
+});
+
 /** The settings of the backend's registry. */
 const notice = (id: string, value: boolean, host: boolean, device = false): FakeDefinition => ({
   id,
@@ -520,6 +532,9 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: false,
     check: "identity",
   },
+  // The vault records the issue readers sign in with (spec 29-R1).
+  forgeCredential("forge.githubCredential"),
+  forgeCredential("forge.linearCredential"),
 ];
 
 const STORAGE_KEY = "e2e.tauminus.settings";

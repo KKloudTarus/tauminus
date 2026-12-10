@@ -255,7 +255,12 @@ impl HostExec for FakeExec {
         let sub = request
             .argv
             .iter()
-            .find(|a| matches!(a.as_str(), "rev-parse" | "symbolic-ref" | "get-url" | "api"))
+            .find(|a| {
+                matches!(
+                    a.as_str(),
+                    "rev-parse" | "symbolic-ref" | "get-url" | "api" | "config"
+                )
+            })
             .cloned()
             .unwrap_or_default();
         self.calls.lock().unwrap().push((host.clone(), request));
@@ -1267,7 +1272,11 @@ async fn a_root_that_never_comes_leaves_no_git_info() {
 async fn issue_page_excludes_pull_requests_and_uses_the_selected_repository() {
     let r = rig().await;
     r.exec.answer("api", Ok(ok(0, r#"[{"number":9,"title":"open issue","pr":false},{"number":3,"title":"a PR","pr":true}]"#)));
-    let (issues, more) = r.projects.github_issue_page("octo/notes", 2).await.unwrap();
+    let (issues, more) = r
+        .projects
+        .github_issue_page("octo/notes", 2, None)
+        .await
+        .unwrap();
     assert_eq!(
         issues,
         vec![(
@@ -1707,4 +1716,270 @@ async fn a_new_path_may_keep_the_project_s_own_folder_but_not_take_another() {
         r.projects.check_new_path(&api.id, "/srv/x").await,
         Err(PathRefusal::Projects(e)) if matches!(*e, ProjectsError::HostGone(_))
     ));
+}
+
+mod forge_tokens {
+    use super::*;
+    use crate::forge_credentials::tests::{OTHER_TOKEN, TOKEN, other_record, rig as forge_rig};
+    use crate::forge_credentials::{ForgeCredentialError, ForgeService, ForgeToken};
+    use crate::state::StateStore as _;
+
+    const LINEAR: &str = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
+
+    fn no_token_outside_the_reader(r: &Rig, reader: &str, variable: &str) {
+        let calls = r.exec.calls.lock().unwrap();
+        let mut readers = 0;
+        for (host, request) in calls.iter() {
+            assert!(
+                request.argv.iter().all(|arg| !arg.contains(TOKEN)),
+                "{:?}",
+                request.argv
+            );
+            assert!(
+                request
+                    .stdin
+                    .as_ref()
+                    .is_none_or(|s| !String::from_utf8_lossy(s).contains(TOKEN))
+            );
+            let carried: Vec<_> = request
+                .env
+                .iter()
+                .filter(|(_, value)| value.contains(TOKEN))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if request.argv.first().is_some_and(|a| a == reader) {
+                readers += 1;
+                assert_eq!(host, &HostRef::Local);
+                assert_eq!(carried, [variable]);
+            } else {
+                assert!(carried.is_empty(), "{:?}", request.argv);
+            }
+        }
+        assert_eq!(readers, 1);
+    }
+
+    #[tokio::test]
+    async fn the_github_page_hands_the_vault_token_to_gh_only_in_its_environment() {
+        let r = rig().await;
+        r.exec.answer(
+            "api",
+            Ok(ok(
+                0,
+                r#"[{"number":9,"title":"private issue","pr":false}]"#,
+            )),
+        );
+        let token = ForgeToken::new(TOKEN.to_owned().into()).unwrap();
+        let (issues, _) = r
+            .projects
+            .github_issue_page("octo/private", 1, Some(&token))
+            .await
+            .unwrap();
+        assert_eq!(issues[0].1, "private issue");
+        assert!(!format!("{issues:?}").contains(TOKEN));
+        no_token_outside_the_reader(&r, "gh", "GH_TOKEN");
+
+        // A failure that echoes the token on stderr does not repeat it.
+        let mut echoed = ok(1, "");
+        echoed.stderr = format!("bad credentials {TOKEN}").into_bytes();
+        r.exec.answer("api", Ok(echoed));
+        let error = r
+            .projects
+            .github_issue_page("octo/private", 1, Some(&token))
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains(TOKEN));
+        assert!(!format!("{error:?}").contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn without_a_chosen_record_gh_keeps_its_own_sign_in() {
+        let r = rig().await;
+        r.exec.answer("api", Ok(ok(0, "[]")));
+        r.projects
+            .github_issue_page("octo/notes", 1, None)
+            .await
+            .unwrap();
+        let calls = r.exec.calls.lock().unwrap();
+        assert!(calls[0].1.env.iter().all(|(name, _)| name != "GH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn a_locked_vault_lists_no_github_issues_and_runs_nothing() {
+        let r = rig().await;
+        r.exec.repo("/srv/api", Some("main"));
+        let project = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+        let (forge, _) = forge_rig(TOKEN).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        forge.vault.lock().await;
+        let before = r.exec.count();
+        let error = r
+            .projects
+            .github_issues(&project.id, "/srv/api", 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            TaskWorktreeError::ForgeCredential(ForgeCredentialError::Locked(ForgeService::Github))
+        ));
+        assert!(error.to_string().starts_with("Unlock the vault"));
+        assert_eq!(r.exec.count(), before, "no git and no gh call");
+    }
+
+    #[tokio::test]
+    async fn a_locked_vault_lists_no_linear_issues_and_runs_nothing() {
+        let r = rig().await;
+        r.exec.repo("/srv/api", Some("main"));
+        let project = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+        let (forge, _) = forge_rig(TOKEN).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        forge.vault.lock().await;
+        let before = r.exec.count();
+        let error = r
+            .projects
+            .linear_issues(&project.id, "/srv/api", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            TaskWorktreeError::ForgeCredential(ForgeCredentialError::Locked(ForgeService::Linear))
+        ));
+        assert_eq!(r.exec.count(), before, "no git and no linear call");
+    }
+
+    #[tokio::test]
+    async fn linear_issues_reach_the_cli_with_the_vault_token_only_in_its_environment() {
+        let r = rig().await;
+        r.exec.repo("/srv/api", Some("main"));
+        let project = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+        let (forge, _) = forge_rig(TOKEN).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        r.exec.answer("config", Ok(ok(0, &format!("{LINEAR}\n"))));
+        let reply = serde_json::json!({"data":{"project":{"id":LINEAR,"issues":{
+            "nodes":[{"identifier":"ENG-9","title":"Private fix",
+                "url":"https://linear.app/octo/issue/ENG-9/private-fix","state":{"type":"started"}}],
+            "pageInfo":{"hasNextPage":false,"endCursor":null}}}}});
+        r.exec.answer("api", Ok(ok(0, &reply.to_string())));
+        let before = r.exec.count();
+        let (configured, rows, next) = r
+            .projects
+            .linear_issues(&project.id, "/srv/api", None, None)
+            .await
+            .unwrap();
+        assert_eq!(configured, LINEAR);
+        assert_eq!(
+            rows,
+            vec![(
+                "https://linear.app/octo/issue/ENG-9".to_owned(),
+                "Private fix".to_owned()
+            )]
+        );
+        assert_eq!(next, None);
+        assert!(r.exec.count() > before);
+        no_token_outside_the_reader(&r, "linear", "LINEAR_API_KEY");
+    }
+
+    fn linear_reply() -> String {
+        serde_json::json!({"data":{"project":{"id":LINEAR,"issues":{
+            "nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})
+        .to_string()
+    }
+
+    /// The token the last `linear` call carried.
+    fn last_linear_token(r: &Rig) -> Option<String> {
+        let calls = r.exec.calls.lock().unwrap();
+        let (_, request) = calls
+            .iter()
+            .rev()
+            .find(|(_, request)| request.argv.first().is_some_and(|a| a == "linear"))
+            .unwrap();
+        request
+            .env
+            .iter()
+            .find(|(name, _)| name == "LINEAR_API_KEY")
+            .map(|(_, value)| value.clone())
+    }
+
+    #[tokio::test]
+    async fn each_project_passes_its_own_record_and_one_without_uses_the_device_default() {
+        let r = rig().await;
+        r.folders.set(&HostRef::Local, "/srv/web", Ok(()));
+        r.folders.set(&HostRef::Local, "/srv/docs", Ok(()));
+        let mut ids = Vec::new();
+        for path in ["/srv/api", "/srv/web", "/srv/docs"] {
+            r.exec.repo(path, Some("main"));
+            ids.push(add(&r, &HostRef::Local, path).await.unwrap().project.id);
+        }
+        let (forge, device) = forge_rig(TOKEN).await;
+        let other = other_record(&forge).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        // api names the device's record itself, web another one, docs none.
+        forge
+            .credentials
+            .set_choice(ForgeService::Linear, &ids[0], Some(&device))
+            .await
+            .unwrap();
+        forge
+            .credentials
+            .set_choice(ForgeService::Linear, &ids[1], Some(&other))
+            .await
+            .unwrap();
+        r.exec.answer("config", Ok(ok(0, &format!("{LINEAR}\n"))));
+        r.exec.answer("api", Ok(ok(0, &linear_reply())));
+        for (id, path, token) in [
+            (&ids[0], "/srv/api", TOKEN),
+            (&ids[1], "/srv/web", OTHER_TOKEN),
+            (&ids[2], "/srv/docs", TOKEN),
+        ] {
+            r.exec.repo(path, Some("main"));
+            r.projects
+                .linear_issues(id, path, None, None)
+                .await
+                .unwrap();
+            assert_eq!(last_linear_token(&r).as_deref(), Some(token), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_drops_its_own_record() {
+        let r = rig().await;
+        r.exec.repo("/srv/api", Some("main"));
+        let project = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+        let (forge, _) = forge_rig(TOKEN).await;
+        let other = other_record(&forge).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        for service in [ForgeService::Github, ForgeService::Linear] {
+            forge
+                .credentials
+                .set_choice(service, &project.id, Some(&other))
+                .await
+                .unwrap();
+        }
+        let notes = DiffNotes::new(Arc::new(crate::state::MemoryStateStore::new()));
+        r.projects.remove(&project.id, &notes).await.unwrap();
+        for service in [ForgeService::Github, ForgeService::Linear] {
+            assert_eq!(
+                forge
+                    .credentials
+                    .choice(service, &project.id)
+                    .await
+                    .unwrap()
+                    .project,
+                None
+            );
+        }
+        assert!(
+            forge
+                .state
+                .settings()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(id, _)| !id.starts_with(crate::forge_credentials::PROJECT_ROW))
+        );
+    }
 }

@@ -16,10 +16,13 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, invoke_handler};
 
+mod agent_tokens;
 mod broadcast;
 #[cfg(target_os = "linux")]
 mod clipboard;
 mod diff_note_delivery;
+#[cfg(target_os = "linux")]
+mod forge_credentials;
 #[cfg(target_os = "linux")]
 mod git_sync;
 mod herdr_attach;
@@ -80,7 +83,9 @@ pub(crate) fn app_with_builder(
     // In place of the system's dialog, which the mock runtime has not.
     let consent = Arc::new(TestConsent::default());
     tauri::Manager::manage(&app, Arc::clone(&consent));
-    tauri::Manager::manage::<crate::secrets::Consent>(&app, consent);
+    tauri::Manager::manage::<crate::secrets::Consent>(&app, consent.clone());
+    // The agent token copy asks the same test dialog.
+    tauri::Manager::manage::<crate::agent_tokens::CopyConsentState>(&app, consent);
     // The system ssh reads the OS user's home even when the mock desktop has another home.
     let home = dir.join("home");
     app.manage(crate::hosts::SshConfig(Some(
@@ -522,6 +527,12 @@ fn history_storage_returns_the_configured_directory_after_install() {
 struct TestConsent {
     allow: std::sync::atomic::AtomicBool,
     asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl tauminus_app::agent_tokens::CopyConsent for TestConsent {
+    fn confirm(&self, question: String) -> tauminus_app::ports::BoxFuture<'_, bool> {
+        crate::secrets::ReferenceConsent::approve(self, question)
+    }
 }
 
 impl crate::secrets::ReferenceConsent for TestConsent {

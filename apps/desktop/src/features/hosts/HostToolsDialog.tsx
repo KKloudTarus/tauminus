@@ -10,6 +10,7 @@ import { HistoryPanel } from "@/features/history/HistoryPanel.tsx";
 import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
 import { SnippetsPage } from "@/features/snippets/SnippetsPage.tsx";
 import { TunnelsPage } from "@/features/forwards/TunnelsPage.tsx";
+import { AgentTokenCopy } from "@/features/vault/AgentTokenCopy.tsx";
 import { KeysPage } from "@/features/vault/KeysPage.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { AnswerSpec, HostLinkClient, LinkView, PromptKind } from "@/ipc/index.ts";
@@ -723,6 +724,16 @@ export function HostToolsDialog({
                           watch={loginWatch(host, link, vault.identities)}
                         />
                       ) : null}
+                      {(!host || host.protocol === "ssh") && (
+                        <AgentTokenCopy
+                          key={`agent-token-${host?.id ?? "local"}`}
+                          client={shell.vault}
+                          host={host?.id ?? null}
+                          identities={vault.identities}
+                          unlocked={vault.status?.unlocked === true}
+                          unlock={() => shell.hostActions.unlockVaultThen(() => undefined)}
+                        />
+                      )}
                       <h4>Projects</h4>
                       <ul>
                         {projects

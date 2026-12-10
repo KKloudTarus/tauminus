@@ -305,6 +305,13 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectLinearIssues: (id: string, expectedPath: string, expectedProject: string | null, after: string | null) => typedError<[string, ([string, string])[], string | null], CommandError>(__TAURI_INVOKE("project_linear_issues", { id, expectedPath, expectedProject, after })),
 	projectGithubIssues: (id: string, expectedPath: string, page: number) => typedError<[string, ([string, string])[], boolean], CommandError>(__TAURI_INVOKE("project_github_issues", { id, expectedPath, page })),
+	/**  The record project `id` reads `service` with, and this device's default. */
+	projectForgeCredential: (id: string, service: ForgeServiceSpec) => typedError<ForgeCredentialView, CommandError>(__TAURI_INVOKE("project_forge_credential", { id, service })),
+	/**
+	 *  Sets project `id`'s own record for `service`; `null` uses this device's
+	 *  default again. Kept in `state.db`, never synced.
+	 */
+	projectForgeCredentialSet: (id: string, service: ForgeServiceSpec, credentialRecord: string | null) => typedError<ForgeCredentialView, CommandError>(__TAURI_INVOKE("project_forge_credential_set", { id, service, credentialRecord })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView_Serialize[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string, linearProject: string | null, reviewedOrigin: string | null, expectedHost: string | null) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name, linearProject, reviewedOrigin, expectedHost })),
 	projectWorktreeSetup: (id: string, expectedPath: string, expectedHost: string | null, githubSource: string | null) => typedError<[string, string[][] | null], CommandError>(__TAURI_INVOKE("project_worktree_setup", { id, expectedPath, expectedHost, githubSource })),
@@ -963,6 +970,15 @@ export const commands = {
 	 *  host, signing in as a connect to that host would, prompts included.
 	 */
 	identityInstall: (identity: string, host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("identity_install", { identity, host, onPrompt })),
+	/**
+	 *  What copying the vault record's token to `host` (`null` for This
+	 *  computer) for `agent` would do. Writes nothing.
+	 */
+	agentTokenReview: (host: string | null, agent: string, credentialRecord: string) => typedError<AgentTokenReviewView, CommandError>(__TAURI_INVOKE("agent_token_review", { host, agent, credentialRecord })),
+	/**  Runs a reviewed copy once, after the person's yes in the system dialog. */
+	agentTokenCopy: (review: string, host: string | null, agent: string) => typedError<null, CommandError>(__TAURI_INVOKE("agent_token_copy", { review, host, agent })),
+	/**  Drops a review, writing nothing. `false` when no such review waits. */
+	agentTokenCancel: (review: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_token_cancel", { review })),
 	/**  Keeps a command, unless its host has history turned off. */
 	historyRecord: (entry: HistoryRecordSpec) => typedError<RecordedSpec, CommandError>(__TAURI_INVOKE("history_record", { entry })),
 	/**  Commands only, newest first. Local shell history excludes ad hoc connections. */
@@ -1412,6 +1428,20 @@ export type AgentStartView = {
 	folder: string | null,
 	/**  The executable of a custom command. */
 	executable: string | null,
+};
+
+/**  A reviewed copy. Names the vault record; never holds its secret. */
+export type AgentTokenReviewView = {
+	review: string,
+	host: string | null,
+	hostLabel: string,
+	agent: string,
+	agentName: string,
+	credentialRecord: string,
+	destination: string,
+	otherUsers: OtherUsersView,
+	/**  The confirmation warns: other accounts, or none known. */
+	shared: boolean,
 };
 
 /**  The user's reply to a prompt. */
@@ -2128,6 +2158,16 @@ export type FolderView = {
 	likelyDenied: string | null,
 	project: ProjectMarkView | null,
 };
+
+/**  What a project reads one service with, by vault record id. */
+export type ForgeCredentialView = {
+	/**  The project's own record; `null` uses this device's default. */
+	credentialRecord: string | null,
+	/**  This device's default; `null` uses the CLI's own sign-in. */
+	deviceCredentialRecord: string | null,
+};
+
+export type ForgeServiceSpec = "github" | "linear";
 
 /**
  *  The forge of a project's `origin` remote. The remote itself stays in the
@@ -3296,6 +3336,13 @@ export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind
 
 /**  Result of an OSC 52 write attempt from a session. */
 export type Osc52WriteOutcomeSpec = { kind: "allowed" } | { kind: "denied"; hostId: string | null };
+
+/**  The host's other login accounts, as the confirmation shows them. */
+export type OtherUsersView = 
+/**  `names` lists at most 20 of the `count`. */
+{ kind: "known"; count: number; names: string[] } | 
+/**  The host did not say. */
+{ kind: "unknown" };
 
 export type OutcomeView = {
 	/**  A fixed code: `succeeded`, `tooOld`, `checkFailed`, `failed`, `interrupted`, `rejected`. */

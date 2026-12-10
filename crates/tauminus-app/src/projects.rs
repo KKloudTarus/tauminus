@@ -17,6 +17,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 
 use crate::diff_notes::{DiffNotes, SaveDiffNote};
+use crate::forge_credentials::{ForgeCredentialError, ForgeCredentials, ForgeService, ForgeToken};
 use crate::git_changes::{ProjectScopeFence, ScopeFenceGuard};
 use crate::hosts::HostBook;
 use crate::ports::{
@@ -208,6 +209,9 @@ pub struct Projects {
     published: RwLock<PublishedProjects>,
     revision: watch::Sender<u64>,
     scope_fence: OnceLock<Arc<dyn ProjectScopeFence>>,
+    /// The vault records the issue readers sign in with; unset, the CLIs'
+    /// own sign-in applies.
+    forge: OnceLock<Arc<dyn ForgeCredentials>>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -247,6 +251,7 @@ impl Projects {
             list: Mutex::new(list),
             revision: watch::Sender::new(0),
             scope_fence: OnceLock::new(),
+            forge: OnceLock::new(),
         })
     }
 
@@ -685,6 +690,14 @@ impl Projects {
         if notes.clear(id.as_str().to_owned()).await? == 0 && !removed {
             return Err(ProjectError::NoSuch(id.clone()).into());
         }
+        // Its own forge records go with it. The project is gone either way,
+        // so a failure here is logged, not returned: an orphan row names a
+        // project id that no longer exists.
+        if let Some(forge) = self.forge.get()
+            && let Err(error) = forge.forget_project(id).await
+        {
+            tracing::warn!(%error, "a removed project's forge records were kept");
+        }
         Ok(())
     }
 
@@ -825,6 +838,25 @@ impl Projects {
 
     pub fn attach_scope_fence(&self, fence: Arc<dyn ProjectScopeFence>) {
         let _ = self.scope_fence.set(fence);
+    }
+
+    /// Sets where the issue readers find the vault record chosen for each
+    /// service. Set once, when the app starts.
+    pub fn attach_forge_credentials(&self, credentials: Arc<dyn ForgeCredentials>) {
+        let _ = self.forge.set(credentials);
+    }
+
+    /// The token `project` reads `service` with: its own record, else this
+    /// device's. `None` leaves the CLI to its own sign-in.
+    pub(crate) async fn forge_token(
+        &self,
+        service: ForgeService,
+        project: &ProjectId,
+    ) -> Result<Option<ForgeToken>, ForgeCredentialError> {
+        match self.forge.get() {
+            Some(credentials) => credentials.token(service, project).await,
+            None => Ok(None),
+        }
     }
 
     async fn fence_scopes(

@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::{TaskCheckout, TaskWorktreeError, pinned_read};
+use crate::forge_credentials::{ForgeService, ForgeToken};
 use crate::ports::{ExecRequest, HostExec};
 use tauminus_domain::HostRef;
 use tauminus_domain::forge::github_repository;
@@ -33,6 +34,10 @@ impl TaskCheckout {
         head: &str,
         pr: &str,
     ) -> Result<String, TaskWorktreeError> {
+        // Before any process starts: a locked vault runs nothing.
+        let token = projects
+            .forge_token(ForgeService::Github, &self.project)
+            .await?;
         let before = self.review_source(branch, head).await?;
         let (id, path, identity) = (
             self.project.clone(),
@@ -40,7 +45,9 @@ impl TaskCheckout {
             self.identity.clone(),
         );
         drop(self);
-        let text = before.feedback(projects.exec.as_ref(), pr).await?;
+        let text = before
+            .feedback(projects.exec.as_ref(), pr, token.as_ref())
+            .await?;
         let after = projects
             .task_checkout(&id, root, branch, path.as_str(), &identity)
             .await?;
@@ -170,6 +177,7 @@ impl ReviewSource {
         &self,
         exec: &dyn HostExec,
         input: &str,
+        token: Option<&ForgeToken>,
     ) -> Result<String, TaskWorktreeError> {
         let (repo, number) = if let Some(path) = input.strip_prefix("https://github.com/") {
             let (repo, digits) = path
@@ -206,6 +214,12 @@ impl ReviewSource {
         ])
         .limited(512 * 1024, Duration::from_secs(25));
         request.env.push(("GH_PROMPT_DISABLED".into(), "1".into()));
+        if let Some(token) = token {
+            request.env.push((
+                ForgeService::Github.variable().into(),
+                token.expose().to_owned(),
+            ));
+        }
         let output = exec
             .run(&HostRef::Local, request)
             .await

@@ -10,6 +10,8 @@ import {
   type VaultStatusSpec,
 } from "@/ipc/index.ts";
 
+import type { ForgeServiceSpec } from "@/ipc/vault.ts";
+
 import { sameReferences } from "./references.ts";
 
 export interface VaultState {
@@ -140,6 +142,32 @@ export class VaultStore {
   /** Adds an identity's public key to a saved host's authorized_keys. */
   installKey(identity: string, host: string, onPrompt: PromptHandler): Promise<void> {
     return this.#thenRefresh(this.#client.installKey(identity, host, onPrompt));
+  }
+
+  /** Agent token copies (spec 27-R9): review, copy and cancel pass straight through. */
+  reviewAgentToken(host: string | null, agent: string, credentialRecord: string) {
+    return this.#client.reviewAgentToken(host, agent, credentialRecord);
+  }
+
+  copyAgentToken(review: string, host: string | null, agent: string): Promise<void> {
+    return this.#client.copyAgentToken(review, host, agent);
+  }
+
+  cancelAgentToken(review: string): Promise<boolean> {
+    return this.#client.cancelAgentToken(review);
+  }
+
+  /** A project's own issue-reader record and this device's default (spec 29-R1). */
+  projectForgeCredential(project: string, service: ForgeServiceSpec) {
+    return this.#client.projectForgeCredential(project, service);
+  }
+
+  setProjectForgeCredential(
+    project: string,
+    service: ForgeServiceSpec,
+    credentialRecord: string | null,
+  ) {
+    return this.#client.setProjectForgeCredential(project, service, credentialRecord);
   }
 
   setKeychain(on: boolean, password?: string): Promise<void> {

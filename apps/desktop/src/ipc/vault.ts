@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
+  type AgentTokenReviewView,
+  type ForgeCredentialView,
+  type ForgeServiceSpec,
   type IdentityEdit,
   type IdentityView as WireIdentity,
   type KnownHostView,
@@ -17,6 +20,9 @@ import { type PromptHandler, SessionCommandError, promptChannel } from "./sessio
 export type IdentityView = Omit<WireIdentity, "references"> & { references: SecretRefsSpec };
 
 export type {
+  AgentTokenReviewView,
+  ForgeCredentialView,
+  ForgeServiceSpec,
   KnownHostView,
   IdentityEdit,
   KeyKindSpec,
@@ -50,6 +56,27 @@ export interface VaultClient {
   /** Adds an identity's public key to `authorized_keys` on a saved host,
    * asking `onPrompt` what a connect to it would ask. */
   installKey(identity: string, host: string, onPrompt: PromptHandler): Promise<void>;
+  /**
+   * What copying a vault record's token to a host (`null` for This computer)
+   * for an agent CLI would do: names only, never the token. Writes nothing.
+   */
+  reviewAgentToken(
+    host: string | null,
+    agent: string,
+    credentialRecord: string,
+  ): Promise<AgentTokenReviewView>;
+  /** Runs a reviewed copy once, after the person's yes in a system dialog. */
+  copyAgentToken(review: string, host: string | null, agent: string): Promise<void>;
+  /** Drops a review; nothing is written. */
+  cancelAgentToken(review: string): Promise<boolean>;
+  /** The vault record a project's issue reader uses, and this device's default, by id. */
+  projectForgeCredential(project: string, service: ForgeServiceSpec): Promise<ForgeCredentialView>;
+  /** Sets the project's own record; `null` uses this device's default again. */
+  setProjectForgeCredential(
+    project: string,
+    service: ForgeServiceSpec,
+    credentialRecord: string | null,
+  ): Promise<ForgeCredentialView>;
 }
 
 type Result<T> = Promise<
@@ -97,4 +124,12 @@ export const tauriVault: VaultClient = {
     const prompts = promptChannel(onPrompt);
     return done(commands.identityInstall(identity, host, prompts));
   },
+  reviewAgentToken: (host, agent, credentialRecord) =>
+    unwrap(commands.agentTokenReview(host, agent, credentialRecord)),
+  copyAgentToken: (review, host, agent) => done(commands.agentTokenCopy(review, host, agent)),
+  cancelAgentToken: (review) => unwrap(commands.agentTokenCancel(review)),
+  projectForgeCredential: (project, service) =>
+    unwrap(commands.projectForgeCredential(project, service)),
+  setProjectForgeCredential: (project, service, credentialRecord) =>
+    unwrap(commands.projectForgeCredentialSet(project, service, credentialRecord)),
 };
