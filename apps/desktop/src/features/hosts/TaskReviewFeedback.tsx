@@ -53,7 +53,7 @@ export function TaskReviewFeedback({
       if (payload)
         setPreview({
           payload,
-          targets: shell.diffNotes.targets(selection.projectId, undefined, selection.path),
+          targets: shell.diffNotes.targets(selection.projectId, undefined, selection),
         });
       else setMessage("No failing checks or review comments for this commit.");
     } catch (failure) {
@@ -120,7 +120,7 @@ export function TaskReviewFeedback({
                 preview.payload,
                 confirmation,
                 {
-                  checkout: selection.path,
+                  checkout: selection,
                   sourceProblem: invalid,
                   verifySource: async () => {
                     setCanCancelPending(true);

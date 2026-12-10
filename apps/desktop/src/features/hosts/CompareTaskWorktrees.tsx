@@ -6,34 +6,32 @@ import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import { Select } from "@/design/Select.tsx";
-import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
-import type { GitClient, GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
+import type { Workbench } from "@/app/workbench.ts";
+import { TaskFileReview } from "./TaskFileReview.tsx";
+import { visibleText } from "@/features/terminal/visible-text.ts";
+import type { GitDiffView, GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
 import type { ProjectView, TaskCheckoutSelection, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
 import type { ProjectsStore } from "./projects-store.ts";
 
-type Reads = Pick<ProjectsStore, "taskStatus" | "taskDiff" | "taskPullRequestText">;
+type Comparison = Awaited<ReturnType<ProjectsStore["taskCommittedDiff"]>>;
 
 function CheckoutResult({
-  reads,
+  shell,
   selection,
   base,
 }: {
-  reads: Reads;
+  shell: Workbench;
   selection: TaskCheckoutSelection;
   base: string;
 }) {
+  const reads = shell.projects;
   const [status, setStatus] = useState<GitStatusView>();
   const [statusError, setStatusError] = useState<string>();
-  const [committed, setCommitted] = useState<string>();
+  const [committed, setCommitted] = useState<Comparison>();
+  const [committedFile, setCommittedFile] = useState<GitDiffView>();
   const [commitError, setCommitError] = useState<string>();
   const [file, setFile] = useState<GitStatusEntryView>();
-  const git = useMemo<Pick<GitClient, "diff">>(
-    () => ({
-      diff: (_projectId, path, scope) => reads.taskDiff(selection, path, scope ?? "head"),
-    }),
-    [reads, selection],
-  );
   useEffect(() => {
     let current = true;
     void reads.taskStatus(selection).then(
@@ -45,7 +43,7 @@ function CheckoutResult({
       },
     );
     if (base)
-      void reads.taskPullRequestText(selection, base).then(
+      void reads.taskCommittedDiff(selection, base).then(
         (value) => {
           if (current) setCommitted(value);
         },
@@ -57,6 +55,7 @@ function CheckoutResult({
       current = false;
     };
   }, [reads, selection, base]);
+  const shown = committedFile ?? committed?.[2][0];
   return (
     <section aria-label={selection.branch}>
       <h3>{selection.branch}</h3>
@@ -90,10 +89,11 @@ function CheckoutResult({
             ))}
           </ul>
           {file && (
-            <GitDiffTab
+            <TaskFileReview
               key={JSON.stringify([file.path, file.staged])}
-              git={git}
-              project={selection.projectId}
+              shell={shell}
+              selection={selection}
+              head={status.stale ? null : status.branch.oid}
               path={file.path}
               scope={file.staged ? "staged" : "unstaged"}
             />
@@ -108,7 +108,29 @@ function CheckoutResult({
           ) : committed === undefined ? (
             <output>Reading committed changes…</output>
           ) : (
-            <pre className="whitespace-pre-wrap break-all">{committed}</pre>
+            <>
+              {!committed[2].length && <p>No committed changes relative to the base.</p>}
+              {committed[2].map((entry) => (
+                <Button
+                  key={entry.path}
+                  aria-pressed={shown === entry}
+                  onClick={() => setCommittedFile(entry)}
+                >
+                  {visibleText(entry.path)}
+                </Button>
+              ))}
+              {shown && (
+                <TaskFileReview
+                  key={shown.path}
+                  shell={shell}
+                  selection={selection}
+                  head={committed[1]}
+                  path={shown.path}
+                  scope="head"
+                  comparison={{ base, mergeBase: committed[0], file: shown }}
+                />
+              )}
+            </>
           )}
         </div>
       )}
@@ -119,12 +141,12 @@ function CheckoutResult({
 export function CompareTaskWorktrees({
   project,
   entries,
-  reads,
+  shell,
   onClose,
 }: {
   project: Pick<ProjectView, "id" | "path">;
   entries: readonly TaskWorktreeView[];
-  reads: Reads;
+  shell: Workbench;
   onClose: () => void;
 }) {
   const choices = useMemo(
@@ -203,7 +225,7 @@ export function CompareTaskWorktrees({
                 <CheckoutResult
                   key={JSON.stringify([selected, comparison])}
                   selection={selected}
-                  reads={reads}
+                  shell={shell}
                   base={comparison.base}
                 />
               )}

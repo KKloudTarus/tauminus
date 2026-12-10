@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { WorkbenchOptions } from "@/app/window-state.ts";
 import { statusWord, type ListedAgent } from "@/features/agents/agents-list.ts";
@@ -34,6 +35,18 @@ export interface ProjectAgentTarget {
 export class DiffNoteDelivery {
   readonly client: DiffNotesClient | undefined;
   readonly #app: Workbench;
+  readonly #taskRuntime = new WeakMap<
+    TerminalController,
+    { key: string; selection: TaskCheckoutSelection }
+  >();
+
+  rememberTaskRuntime(
+    controller: TerminalController,
+    key: string,
+    selection: TaskCheckoutSelection,
+  ): void {
+    this.#taskRuntime.set(controller, { key, selection });
+  }
   readonly #gate: AgentsClient["gateUserSend"];
 
   constructor(app: Workbench, options: WorkbenchOptions) {
@@ -53,7 +66,7 @@ export class DiffNoteDelivery {
   targets(
     projectId: string,
     snapshot = this.#app.agentSessions?.getSnapshot(),
-    checkout?: string,
+    checkout?: TaskCheckoutSelection,
   ): ProjectAgentTarget[] {
     const targetProject = this.resolveTargetProject(projectId);
     if (!targetProject) return [];
@@ -128,7 +141,7 @@ export class DiffNoteDelivery {
     context?: {
       sourceProblem: () => string | undefined;
       verifySource: () => Promise<string | undefined>;
-      checkout: string;
+      checkout: TaskCheckoutSelection;
       target: ProjectAgentTarget;
     },
   ): Promise<UserSendOutcome> {
@@ -253,9 +266,35 @@ export class DiffNoteDelivery {
     targetProject: { readonly host: string | null; readonly path: string | undefined },
     row: ListedAgent | undefined,
     loaded: boolean,
-    checkout?: string,
+    checkout?: TaskCheckoutSelection,
   ): boolean {
     if (tab.kind === "diff" || tab.kind === "preview") return false;
+    if (checkout) {
+      const spec = controller.spec;
+      const runtime = this.#taskRuntime.get(controller);
+      const admitted =
+        spec.kind === "plain-agent" && spec.key
+          ? spec.taskCheckout
+          : spec.kind === "runtime" &&
+              row &&
+              !row.stale &&
+              row.pane != null &&
+              row.pane === controller.tmuxPane &&
+              runtime?.key === agentKeyId(row.key)
+            ? runtime.selection
+            : undefined;
+      if (
+        !admitted ||
+        admitted.projectId !== projectId ||
+        admitted.projectPath !== targetProject.path ||
+        admitted.identity !== checkout.identity ||
+        admitted.branch !== checkout.branch ||
+        admitted.path !== checkout.path ||
+        controller.sessionId === undefined ||
+        controller.getStatus().kind !== "running"
+      )
+        return false;
+    }
     // The tab describes the new placement, while the verified tmux pane still owns its agent.
     if (isRelocatedAgentPane(controller, row, tab.project)) {
       return row.key.hostId === targetProject.host && (row.projectId ?? HOME_PROJECT) === projectId;
@@ -264,7 +303,7 @@ export class DiffNoteDelivery {
       tab.folder !== undefined &&
       targetProject.path !== undefined &&
       tab.folder !== targetProject.path &&
-      tab.folder !== checkout
+      tab.folder !== checkout?.path
     ) {
       return false;
     }
@@ -278,7 +317,7 @@ export class DiffNoteDelivery {
         spec.folder !== undefined &&
         targetProject.path !== undefined &&
         spec.folder !== targetProject.path &&
-        spec.folder !== checkout
+        spec.folder !== checkout?.path
       ) {
         return false;
       }

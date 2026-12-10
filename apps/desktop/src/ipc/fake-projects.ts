@@ -747,6 +747,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
         truncated: false,
       };
     },
+    taskCommittedDiff: async () => ["base", "head", []],
     taskPullRequestText: async () =>
       fail("invalid_argument", "This task has no committed changes relative to the base."),
     taskDiff: async () => fail("git_file_absent", "The Git file is no longer present."),

@@ -597,6 +597,173 @@ fn project_task_port_observes_a_real_loopback_conflict_for_the_selected_checkout
 }
 
 #[test]
+fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_content() {
+    let fixture = RemovalFixture::new("task-committed-patches");
+    run_test_git(&fixture.root, &["branch", "comparison-base"]);
+    let second = call(
+        &fixture.app,
+        "project_create_worktree",
+        json!({"id":fixture.project["id"],"expectedPath":fixture.project["path"],"name":"second"}),
+    )
+    .unwrap();
+    let selection = |tree: &serde_json::Value| {
+        json!({
+            "projectId":fixture.project["id"], "projectPath":fixture.project["path"],
+            "branch":tree["branch"], "path":tree["path"], "identity":tree["identity"],
+        })
+    };
+    let preview = |tree: &serde_json::Value| {
+        call(
+            &fixture.app,
+            "project_task_committed_diff",
+            json!({"selection":selection(tree), "base":"comparison-base"}),
+        )
+    };
+    for (tree, line) in [
+        (&fixture.tree, "first committed line"),
+        (&second, "second committed line"),
+    ] {
+        let path = Path::new(tree["path"].as_str().unwrap());
+        std::fs::write(path.join("tracked.txt"), format!("{line}\n")).unwrap();
+        run_test_git(path, &["add", "tracked.txt"]);
+        run_test_git(path, &["commit", "-m", "edit shared filename"]);
+    }
+    let ancestor = String::from_utf8(run_test_git(&fixture.root, &["rev-parse", "HEAD"])).unwrap();
+    std::fs::write(
+        fixture.root.join("tracked.txt"),
+        "independent parent edit\n",
+    )
+    .unwrap();
+    run_test_git(
+        &fixture.root,
+        &["commit", "-am", "advance parent independently"],
+    );
+    run_test_git(&fixture.root, &["branch", "-f", "comparison-base", "HEAD"]);
+    for (tree, own, other) in [
+        (&fixture.tree, "first", "second"),
+        (&second, "second", "first"),
+    ] {
+        let status = call(
+            &fixture.app,
+            "project_task_status",
+            json!({"selection":selection(tree)}),
+        )
+        .unwrap();
+        assert_eq!(status["entries"], json!([]));
+        let result = preview(tree).unwrap();
+        assert_eq!(result[0], ancestor.trim());
+        assert_eq!(result[1], status["branch"]["oid"]);
+        let file = &result[2][0];
+        assert_eq!(file["path"], "tracked.txt");
+        let lines = file["content"]["hunks"][0]["lines"].as_array().unwrap();
+        assert!(lines.iter().any(|line| line["text"] == format!("{own} committed line") && line["newLine"] == 1));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line["text"] == format!("{other} committed line"))
+        );
+    }
+    for (path, count) in [
+        (fixture.root.as_path(), 3),
+        (Path::new(fixture.tree["path"].as_str().unwrap()), 1),
+        (Path::new(second["path"].as_str().unwrap()), 2),
+    ] {
+        std::fs::write(path.join("tracked.txt"), "staged only\n".repeat(count)).unwrap();
+        run_test_git(path, &["add", "--", "tracked.txt"]);
+        std::fs::write(path.join("tracked.txt"), "unstaged only\n").unwrap();
+    }
+    for (tree, count) in [(&fixture.tree, 1), (&second, 2)] {
+        let status = call(
+            &fixture.app,
+            "project_task_status",
+            json!({"selection":selection(tree)}),
+        )
+        .unwrap();
+        let staged = status["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["staged"] == true)
+            .unwrap();
+        assert_eq!(staged["path"], "tracked.txt");
+        assert_eq!(staged["stats"]["additions"], count);
+    }
+    let path = Path::new(second["path"].as_str().unwrap());
+    std::fs::write(path.join("binary.dat"), [0, 1, 2, 3]).unwrap();
+    run_test_git(path, &["add", "binary.dat"]);
+    run_test_git(path, &["commit", "-m", "binary fixture"]);
+    assert!(
+        preview(&second).unwrap()[2]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["content"]["kind"] == "binary")
+    );
+    std::fs::write(
+        path.join("ordinary.txt"),
+        "-----BEGIN PRIVATE KEY-----\nfixture-only\n",
+    )
+    .unwrap();
+    run_test_git(path, &["add", "ordinary.txt"]);
+    run_test_git(path, &["commit", "-m", "restricted preview fixture"]);
+    assert!(preview(&second).is_err());
+    let first = Path::new(fixture.tree["path"].as_str().unwrap());
+    run_test_git(first, &["switch", "-c", "replacement"]);
+    assert!(preview(&fixture.tree).is_err());
+}
+
+#[test]
+fn reviewed_committed_task_patch_refuses_a_base_that_moves_during_the_read() {
+    let fixture = RemovalFixture::new("task-moving-comparison-base");
+    run_test_git(&fixture.root, &["branch", "comparison-base"]);
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    std::fs::write(path.join("tracked.txt"), "committed").unwrap();
+    run_test_git(path, &["commit", "-am", "edit"]);
+    let local = Arc::new(LocalHost::new());
+    let gate = Arc::new(Gate {
+        at: PauseAt::ComparisonRead,
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    tauri::async_runtime::block_on(async {
+        let actor = window(
+            &fixture.scratch.0.join("config"),
+            Arc::clone(&local),
+            Arc::new(PausedGit {
+                local,
+                gate: Arc::clone(&gate),
+            }),
+        )
+        .await;
+        let checked = actor
+            .task_read_checkout(
+                &ProjectId::parse(fixture.project["id"].as_str().unwrap()).unwrap(),
+                fixture.project["path"].as_str().unwrap(),
+                "task/review",
+                path.to_str().unwrap(),
+                fixture.tree["identity"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let read = tokio::spawn(async move { checked.committed_diff("comparison-base").await });
+        tokio::time::timeout(Duration::from_secs(30), gate.entered.notified())
+            .await
+            .unwrap();
+        let root = fixture.root.clone();
+        tokio::task::spawn_blocking(move || {
+            run_test_git(&root, &["branch", "-f", "comparison-base", "task/review"])
+        })
+        .await
+        .unwrap();
+        gate.release.notify_one();
+        assert!(matches!(
+            read.await.unwrap(),
+            Err(tauminus_app::GitError::ScopeChanged(_))
+        ));
+    });
+}
+
+#[test]
 fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() {
     let fixture = RemovalFixture::new("task-changes-scope");
     let checkout = Path::new(fixture.tree["path"].as_str().unwrap());
@@ -1136,6 +1303,7 @@ impl RemovalFixture {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PauseAt {
+    ComparisonRead,
     DestinationCheck,
     GitDispatch,
     CheckoutAdd,
@@ -1242,6 +1410,9 @@ impl BoundHostExec for PausedCheckout {
                 .any(|args| args == ["worktree", "add"])
             {
                 self.gate.pause(PauseAt::CheckoutAdd).await;
+            }
+            if request.argv.iter().any(|arg| arg == "--name-only") {
+                self.gate.pause(PauseAt::ComparisonRead).await;
             }
             self.gate.pause(PauseAt::GitDispatch).await;
             self.inner.run_cancellable(request, cancel).await

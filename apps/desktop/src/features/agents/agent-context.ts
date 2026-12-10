@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { AgentInputConfirmationView } from "@/ipc/index.ts";
 import type { UserSendOutcome } from "@/features/terminal/auto-input.ts";
@@ -57,7 +58,7 @@ export class AgentContext {
     payload: string,
     confirmed?: AgentInputConfirmationView,
     source?: {
-      checkout: string;
+      checkout: TaskCheckoutSelection;
       sourceProblem: () => string | undefined;
       verifySource: () => Promise<string | undefined>;
     },

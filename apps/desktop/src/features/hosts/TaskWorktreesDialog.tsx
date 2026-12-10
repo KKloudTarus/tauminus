@@ -7,8 +7,9 @@ import { TaskServicePort } from "./TaskServicePort.tsx";
 import { CompareTaskWorktrees } from "./CompareTaskWorktrees.tsx";
 import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
-import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
-import type { GitClient, GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
+import { TaskFileReview } from "./TaskFileReview.tsx";
+import { TaskCommitDraft } from "./TaskCommitDraft.tsx";
+import type { GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -392,7 +393,7 @@ function TaskWorktreesForm({
     return (
       <CompareTaskWorktrees
         project={project}
-        reads={shell.projects}
+        shell={shell}
         entries={entries}
         onClose={() => setComparing(false)}
       />
@@ -613,7 +614,7 @@ export function TaskWorktreeDetails({
   const [file, setFile] = useState<GitStatusEntryView>();
   const selection = useMemo(
     () =>
-      task.identity && project.host === null
+      task.identity
         ? {
             projectId: project.id,
             projectPath: project.path,
@@ -622,16 +623,8 @@ export function TaskWorktreeDetails({
             identity: task.identity,
           }
         : undefined,
-    [project.id, project.path, project.host, task],
+    [project.id, project.path, task],
   );
-  const git = useMemo<Pick<GitClient, "diff"> | undefined>(
-    () =>
-      selection && {
-        diff: (_id, path, scope) => shell.projects.taskDiff(selection, path, scope ?? "head"),
-      },
-    [shell.projects, selection],
-  );
-
   useEffect(() => {
     let current = true;
     if (selection)
@@ -659,10 +652,10 @@ export function TaskWorktreeDetails({
         <dt>Folder</dt>
         <dd className="break-all">{task.path}</dd>
       </dl>
-      {selection && (
+      {selection && project.host === null && (
         <TaskServicePort check={(port) => shell.projects.taskPortInUse(selection, port)} />
       )}
-      {project.host !== null ? null : !selection || error ? (
+      {!selection || error ? (
         <p role="alert">
           {error ?? "This checkout is unavailable. Reopen Task worktrees to refresh the list."}
         </p>
@@ -670,7 +663,7 @@ export function TaskWorktreeDetails({
         <output>Reading changes…</output>
       ) : (
         <>
-          {status.branch.oid && !status.stale && (
+          {project.host === null && status.branch.oid && !status.stale && (
             <TaskReviewFeedback
               key={JSON.stringify([selection, status.branch.oid])}
               shell={shell}
@@ -685,6 +678,12 @@ export function TaskWorktreeDetails({
             />
           )}
           <h3>Changes</h3>
+          {status.entries.some((row) => row.staged) && (
+            <TaskCommitDraft
+              key={JSON.stringify(selection)}
+              read={() => shell.projects.taskStatus(selection)}
+            />
+          )}
           {status.truncated && <output>Git returned a partial list of changes.</output>}
           {!status.truncated && !status.entries.length && <p>No changes in this checkout.</p>}
           <ul className="max-h-56 overflow-auto">
@@ -703,11 +702,12 @@ export function TaskWorktreeDetails({
               </li>
             ))}
           </ul>
-          {file && git && (
-            <GitDiffTab
-              key={JSON.stringify([file.path, file.staged])}
-              git={git}
-              project={project.id}
+          {file && (
+            <TaskFileReview
+              key={JSON.stringify([selection, file.path, file.staged, status.branch.oid])}
+              shell={shell}
+              selection={selection}
+              head={status.stale ? null : status.branch.oid}
               path={file.path}
               scope={file.staged ? "staged" : "unstaged"}
             />

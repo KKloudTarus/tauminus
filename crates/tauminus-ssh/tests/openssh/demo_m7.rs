@@ -123,6 +123,224 @@ impl Repository {
 }
 
 #[tokio::test]
+async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout() {
+    use tauminus_app::ports::ProjectStore;
+    use tauminus_app::{HostBook, Projects};
+    use tauminus_domain::ProjectOrigin;
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let Some(repo) = Repository::start("internal-sftp").await else {
+        return;
+    };
+    let id = ProjectId::parse("saved-project").unwrap();
+    let root = repo.scope.root.as_str();
+    let host = &repo.scope.host;
+    let store = Arc::new(JsonProjectStore::new(
+        repo.client.scratch.path("projects.json"),
+    ));
+    let mut saved = store.load().await.unwrap();
+    saved
+        .add(
+            id.clone(),
+            host.clone(),
+            repo.scope.root.clone(),
+            Label::parse("Demo").unwrap(),
+            ProjectOrigin::Manual,
+        )
+        .unwrap();
+    store.save(&saved).await.unwrap();
+    let hosts = Arc::new(
+        HostBook::open(Arc::new(JsonHostStore::new(
+            repo.client.scratch.path("hosts.json"),
+        )))
+        .await
+        .unwrap(),
+    );
+    let open = |connections| {
+        let access = Arc::new(SshHosts::new(
+            Arc::new(DemoLogin(repo.login.clone())),
+            connections,
+        ));
+        let store = store.clone();
+        let hosts = hosts.clone();
+        async move {
+            let projects = Projects::open(store, access.clone(), access.clone(), hosts, None)
+                .await
+                .unwrap();
+            (projects, access)
+        }
+    };
+    let (projects, access) = open(repo.connections.clone()).await;
+    access
+        .connect(host, prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for name in ["first", "second"] {
+        let origin = projects
+            .remote_worktree_source(&id, root, host)
+            .await
+            .unwrap();
+        let task = projects
+            .create_remote_task_worktree(&id, root, host, name, &origin)
+            .await
+            .unwrap();
+        std::fs::write(
+            Path::new(task.path.as_str()).join(FILE),
+            format!("saved host {name}\n"),
+        )
+        .unwrap();
+        repo.git(&["-C", task.path.as_str(), "add", "--", FILE])
+            .await;
+        repo.git(&[
+            "-C",
+            task.path.as_str(),
+            "commit",
+            "-qm",
+            "edit the shared file",
+        ])
+        .await;
+        tasks.push(task);
+    }
+    // Advance the base independently so its tip is not the merge base.
+    std::fs::write(repo.file(), "parent committed line\n").unwrap();
+    repo.git(&["commit", "-qam", "independent parent edit"])
+        .await;
+    let merge_base = repo.git(&["rev-parse", "main^"]).await;
+    let resolve = |task: &tauminus_app::TaskWorktree| {
+        let task = task.clone();
+        let projects = &projects;
+        let id = &id;
+        async move {
+            projects
+                .task_read_checkout(
+                    id,
+                    root,
+                    &task.branch,
+                    task.path.as_str(),
+                    task.identity.as_deref().unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (left, right) = tokio::join!(resolve(&tasks[0]), resolve(&tasks[1]));
+    let left_read = left.committed_diff("main");
+    let right_read = right.status();
+    tokio::pin!(left_read, right_read);
+    // Keep each real SSH receiver pending while another window saves the project list.
+    tokio::select! { biased; value = &mut left_read => panic!("unexpected synchronous Git reply: {value:?}"), () = std::future::ready(()) => {} }
+    tokio::select! { biased; value = &mut right_read => panic!("unexpected synchronous status: {value:?}"), () = std::future::ready(()) => {} }
+    projects
+        .rename(&id, "Edited during SSH reads")
+        .await
+        .unwrap();
+    let (patch, status) = tokio::join!(left_read, right_read);
+    assert_eq!(patch.unwrap().0, merge_base.trim());
+    assert!(status.unwrap().entries.is_empty());
+    for (n, task) in tasks.iter().enumerate() {
+        let read = projects
+            .task_read_checkout(
+                &id,
+                root,
+                &task.branch,
+                task.path.as_str(),
+                task.identity.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = read.status().await.unwrap();
+        assert!(status.entries.is_empty());
+        let (_, _, files) = read.committed_diff("main").await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, FILE);
+        let tauminus_domain::git_status::DiffContent::Patch { hunks, .. } = &files[0].content
+        else {
+            panic!("expected a text patch")
+        };
+        let expected = ["first", "second"];
+        assert!(
+            hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|line| line.text == format!("saved host {}", expected[n]))
+        );
+        assert!(
+            !hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|line| line.text == format!("saved host {}", expected[1 - n]))
+        );
+    }
+    for (path, count) in [
+        (root, 3),
+        (tasks[0].path.as_str(), 1),
+        (tasks[1].path.as_str(), 2),
+    ] {
+        std::fs::write(Path::new(path).join(FILE), "index change\n".repeat(count)).unwrap();
+        repo.git(&["-C", path, "add", "--", FILE]).await;
+        std::fs::write(Path::new(path).join(FILE), "unstaged\n").unwrap();
+    }
+    for (n, task) in tasks.iter().enumerate() {
+        let status = resolve(task).await.status().await.unwrap();
+        let entry = status
+            .entries
+            .iter()
+            .find(|e| e.staged && e.path == FILE)
+            .unwrap();
+        assert_eq!(entry.stats.unwrap().additions, [1, 2][n]);
+    }
+    let task = &tasks[0];
+    let checked = projects
+        .task_read_checkout(
+            &id,
+            root,
+            &task.branch,
+            task.path.as_str(),
+            task.identity.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    repo.git(&["-C", task.path.as_str(), "switch", "-qc", "other"])
+        .await;
+    assert!(checked.committed_diff("main").await.is_err());
+    drop(checked);
+    let (replacement, reconnected) = open(Arc::new(Connections::new(Arc::new(
+        repo.client.connector.clone(),
+    ))))
+    .await;
+    reconnected
+        .connect(host, prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    let task = &tasks[1];
+    assert!(
+        replacement
+            .task_read_checkout(
+                &id,
+                root,
+                &task.branch,
+                task.path.as_str(),
+                task.identity.as_deref().unwrap()
+            )
+            .await
+            .is_err()
+    );
+    let pending = resolve(task).await;
+    let read = pending.committed_diff("main");
+    tokio::pin!(read);
+    tokio::select! { biased; value = &mut read => panic!("unexpected synchronous reply: {value:?}"), () = std::future::ready(()) => {} }
+    let editor = JsonProjectStore::new(repo.client.scratch.path("projects.json"));
+    let mut edited = editor.load().await.unwrap();
+    edited.set_path(&id, tasks[0].path.clone()).unwrap();
+    editor.save(&edited).await.unwrap();
+    assert!(matches!(
+        read.await,
+        Err(tauminus_app::GitError::ScopeChanged(_))
+    ));
+}
+
+#[tokio::test]
 async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repository() {
     use tauminus_app::ports::ProjectStore;
     use tauminus_app::{HostBook, Projects};

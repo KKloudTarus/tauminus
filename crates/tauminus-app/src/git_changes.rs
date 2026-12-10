@@ -401,11 +401,12 @@ impl GitChanges {
         pins: &[PathPin],
     ) -> Result<GitStatus, GitError> {
         let state = self.project(id, scope)?;
-        GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins)
-            .await?
-            .read_status()
+        let git = GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins).await?;
+        let mut status = git.read_status().await.map_err(public_error)?;
+        git.populate_counts(&mut status)
             .await
-            .map_err(public_error)
+            .map_err(public_error)?;
+        Ok(status)
     }
 
     pub(crate) async fn task_diff(

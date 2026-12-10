@@ -29,15 +29,49 @@ pub struct TaskWorktree {
     pub identity: Option<String>,
 }
 
-/// A read-only Git view scoped to one verified, registered local checkout.
+/// A Git view scoped to one verified, registered checkout on the selected host.
 pub struct TaskCheckout {
-    _project_guard: crate::ports::StoreLock,
+    _project_guard: Option<crate::ports::StoreLock>,
+    store: Arc<dyn crate::ports::ProjectStore>,
+    project_root: HostPath,
     bound: Arc<dyn BoundHostExec>,
     identity: String,
     git: GitChanges,
     project: ProjectId,
     scope: ProjectScope,
     pins: Vec<PathPin>,
+}
+
+/// GitChanges performs several discovery and content reads. Each must reach the
+/// same executor that verified the registered row, even if SSH reconnects.
+struct SelectedExec {
+    host: HostRef,
+    bound: Arc<dyn BoundHostExec>,
+}
+
+impl crate::ports::HostExec for SelectedExec {
+    fn run<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: crate::ports::ExecRequest,
+    ) -> crate::ports::BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move { self.bind(host, true).await?.run(request).await })
+    }
+
+    fn bind<'a>(
+        &'a self,
+        host: &'a HostRef,
+        _: bool,
+    ) -> crate::ports::BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async move {
+            if host != &self.host {
+                return Err(ExecError::ScopeChanged(
+                    "The selected task host changed.".into(),
+                ));
+            }
+            Ok(Arc::clone(&self.bound))
+        })
+    }
 }
 
 impl std::fmt::Debug for TaskCheckout {
@@ -76,18 +110,42 @@ impl TaskCheckout {
         Ok(text)
     }
 
+    pub async fn committed_diff(
+        &self,
+        base: &str,
+    ) -> Result<(String, String, Vec<FileDiff>), GitError> {
+        let patch = self
+            .git
+            .task_committed_diff(&self.project, &self.scope, base, &self.pins)
+            .await?;
+        self.confirm_identity().await?;
+        Ok(patch)
+    }
+
     /// Verify the selected checkout still exists after an asynchronous task inspection.
     ///
     /// # Errors
     /// Returns a scope change if the checkout directory or its Git link was replaced.
     pub async fn confirm_identity(&self) -> Result<(), GitError> {
-        if checkout_identity(self.bound.as_ref(), &self.scope.root)
+        if task_agent_identity(self.bound.as_ref(), &self.scope.root)
             .await
             .as_deref()
             != Some(self.identity.as_str())
         {
             return Err(GitError::ScopeChanged(
                 TaskWorktreeError::Selection.to_string(),
+            ));
+        }
+        let projects =
+            self.store.read_committed().await.map_err(|_| {
+                GitError::Unavailable("Could not verify the selected project.".into())
+            })?;
+        if !projects
+            .get(&self.project)
+            .is_some_and(|p| p.host == self.scope.host && p.path == self.project_root)
+        {
+            return Err(GitError::ScopeChanged(
+                TaskWorktreeError::ProjectChanged.to_string(),
             ));
         }
         Ok(())
@@ -787,19 +845,78 @@ impl Projects {
         path: &str,
         identity: &str,
     ) -> Result<TaskCheckout, TaskWorktreeError> {
-        let root = self.local_task_root(id, Some(expected_path)).await?;
+        self.open_task_checkout(id, expected_path, branch, path, identity, true)
+            .await
+    }
+
+    /// Resolve a row for inspection on the same live connection that listed it.
+    pub async fn task_read_checkout(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        branch: &str,
+        path: &str,
+        identity: &str,
+    ) -> Result<TaskCheckout, TaskWorktreeError> {
+        self.open_task_checkout(id, expected_path, branch, path, identity, false)
+            .await
+    }
+
+    async fn open_task_checkout(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        branch: &str,
+        path: &str,
+        identity: &str,
+        local_only: bool,
+    ) -> Result<TaskCheckout, TaskWorktreeError> {
+        let (guard, project) = if local_only {
+            let (guard, project) = self
+                .store
+                .hold_project(id)
+                .await
+                .map_err(ProjectsError::from)?;
+            (Some(guard), project)
+        } else {
+            let list = self
+                .store
+                .read_committed()
+                .await
+                .map_err(ProjectsError::from)?;
+            (None, list.get(id).cloned())
+        };
+        let saved = project
+            .filter(|p| {
+                !id.is_home()
+                    && p.path.as_str() == expected_path
+                    && (!local_only || p.host == HostRef::Local)
+            })
+            .ok_or(TaskWorktreeError::ProjectChanged)?;
+        let root = saved.path;
+        let host = saved.host;
         let checkout = selected_path(&root, branch, path)?;
-        let guard = self.hold_task_project(id, &root).await?;
         let bound = self
             .exec
-            .bind(&HostRef::Local, false)
+            .bind(&host, host != HostRef::Local)
             .await
             .map_err(TaskWorktreeError::Execution)?;
+        let native_identity = match (&host, bound.ssh_connection_generation()) {
+            (HostRef::Local, None) => identity,
+            (HostRef::Saved(_), Some(generation)) => identity
+                .strip_prefix(&format!("{generation}:"))
+                .ok_or(TaskWorktreeError::Selection)?,
+            _ => return Err(TaskWorktreeError::Selection),
+        };
         let (mut pins, _, _) =
-            checkout_pins(bound.as_ref(), &root, &checkout, Some(identity)).await?;
+            checkout_pins(bound.as_ref(), &root, &checkout, Some(native_identity)).await?;
         let repository = worktree_repository(bound.as_ref(), &checkout, &pins, None).await?;
         pins.push(directory_pin(bound.as_ref(), &repository.common_dir).await?);
         pins.push(directory_pin(bound.as_ref(), &repository.git_dir).await?);
+        for name in ["gitdir", "commondir"] {
+            let path = git_path(&repository.git_dir, name)?;
+            pins.push(file_pin(&path, &inspect_git_file(bound.as_ref(), &path).await?));
+        }
         pin_selected_head(
             bound.as_ref(),
             &checkout,
@@ -815,12 +932,17 @@ impl Projects {
         }
         Ok(TaskCheckout {
             _project_guard: guard,
-            bound,
+            store: Arc::clone(&self.store),
+            project_root: root,
+            bound: Arc::clone(&bound),
             identity: identity.to_owned(),
-            git: GitChanges::new(Arc::clone(&self.exec)),
+            git: GitChanges::new(Arc::new(SelectedExec {
+                host: host.clone(),
+                bound,
+            })),
             project: id.clone(),
             scope: ProjectScope {
-                host: HostRef::Local,
+                host,
                 root: checkout,
             },
             pins,

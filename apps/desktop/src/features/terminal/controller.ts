@@ -3834,7 +3834,7 @@ export class TerminalController {
         const setAside = this.#setAsideCache;
         this.#setAsideCache = false;
         if (this.#spec.kind === "plain-agent" && opened.agentKey) {
-          const { label, hostId, hostLabel, exited, project, folder } = this.#spec;
+          const { label, hostId, hostLabel, exited, project, folder, taskCheckout } = this.#spec;
           const conversation = opened.conversation ?? this.#spec.conversation;
           this.#setSpec({
             kind: "plain-agent",
@@ -3842,6 +3842,7 @@ export class TerminalController {
             hostId,
             hostLabel,
             key: opened.agentKey,
+            ...(taskCheckout ? { taskCheckout } : {}),
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),
             ...(conversation ? { conversation } : {}),
@@ -4044,6 +4045,7 @@ export class TerminalController {
       hostLabel: this.#spec.hostLabel,
       ...(this.#spec.project === undefined ? {} : { project: this.#spec.project }),
       ...(this.#spec.folder === undefined ? {} : { folder: this.#spec.folder }),
+      ...(request.taskCheckout ? { taskCheckout: request.taskCheckout } : {}),
       takeRequest: once(request),
     });
     this.#reopen();

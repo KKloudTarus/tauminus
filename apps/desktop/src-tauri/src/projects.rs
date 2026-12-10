@@ -877,6 +877,22 @@ impl TaskCheckoutSelection {
             .await
             .map_err(invalid)
     }
+    async fn resolve_read(
+        &self,
+        state: &ProjectsState,
+    ) -> Result<tauminus_app::TaskCheckout, CommandError> {
+        state
+            .projects()?
+            .task_read_checkout(
+                &project_id(&self.project_id)?,
+                &self.project_path,
+                &self.branch,
+                &self.path,
+                &self.identity,
+            )
+            .await
+            .map_err(invalid)
+    }
 }
 
 #[tauri::command]
@@ -886,7 +902,7 @@ pub(crate) async fn project_task_status(
     selection: TaskCheckoutSelection,
 ) -> Result<crate::git::GitStatusView, CommandError> {
     selection
-        .resolve(&state)
+        .resolve_read(&state)
         .await?
         .status()
         .await
@@ -903,7 +919,7 @@ pub(crate) async fn project_task_diff(
     scope: crate::git::GitDiffScopeSpec,
 ) -> Result<crate::git::GitDiffView, CommandError> {
     selection
-        .resolve(&state)
+        .resolve_read(&state)
         .await?
         .diff(&path, scope.into())
         .await
@@ -919,10 +935,26 @@ pub(crate) async fn project_task_pull_request_text(
     base: String,
 ) -> Result<String, CommandError> {
     selection
-        .resolve(&state)
+        .resolve_read(&state)
         .await?
         .pull_request_text(&base)
         .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_committed_diff(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    base: String,
+) -> Result<(String, String, Vec<crate::git::GitDiffView>), CommandError> {
+    selection
+        .resolve_read(&state)
+        .await?
+        .committed_diff(&base)
+        .await
+        .map(|(base, head, files)| (base, head, files.into_iter().map(Into::into).collect()))
         .map_err(Into::into)
 }
 

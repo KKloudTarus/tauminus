@@ -181,6 +181,10 @@ export class ProjectsStore {
     return this.#needClient().taskReviewFeedback(selection, head, pr);
   }
 
+  taskCommittedDiff(selection: TaskCheckoutSelection, base: string) {
+    return this.#needClient().taskCommittedDiff(selection, base);
+  }
+
   taskPullRequestText(selection: TaskCheckoutSelection, base: string) {
     return this.#needClient().taskPullRequestText(selection, base);
   }

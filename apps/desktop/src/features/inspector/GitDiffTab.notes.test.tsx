@@ -32,6 +32,9 @@ import {
   type TerminalSession,
 } from "@/ipc/index.ts";
 import { GitDiffTab } from "./GitDiffTab.tsx";
+import { CompareTaskWorktrees } from "@/features/hosts/CompareTaskWorktrees.tsx";
+import { TaskWorktreeDetails } from "@/features/hosts/TaskWorktreesDialog.tsx";
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import { TaskReviewFeedback } from "@/features/hosts/TaskReviewFeedback.tsx";
 
 const shells: Workbench[] = [];
@@ -51,12 +54,14 @@ interface AgentHarness {
   readonly hosts: ReturnType<typeof fakeHosts>;
   readonly writesBySession: Map<number, string[]>;
   readonly sessionsById: Map<number, TerminalSession>;
+  readonly disconnect: Map<number, () => void>;
   openAgent(options: {
     hostId: string | null;
     hostLabel: string;
     projectId: string;
     label: string;
     folder?: string;
+    taskCheckout?: TaskCheckoutSelection;
     activity?: "idle" | "working" | "needsInput" | "unknown" | "starting";
     bracketedPaste?: boolean;
   }): { tabId: string; paneId: string; getKey: () => AgentKeyView };
@@ -84,6 +89,7 @@ function createHarness(options?: {
   });
   const writesBySession = new Map<number, string[]>();
   const sessionsById = new Map<number, TerminalSession>();
+  const disconnect = new Map<number, () => void>();
   const pendingActivities = new Map<
     string,
     "idle" | "working" | "needsInput" | "unknown" | "starting"
@@ -125,6 +131,10 @@ function createHarness(options?: {
         if (enableBracketed) {
           events.onOutput(new TextEncoder().encode("\u001b[?2004h"));
         }
+        disconnect.set(inner.id, () => {
+          agents.unbindSession(inner.id);
+          events.onExit(null, true);
+        });
         agents.bindSession(inner.id, key);
         sessionsById.set(inner.id, inner);
         writesBySession.set(inner.id, []);
@@ -186,12 +196,14 @@ function createHarness(options?: {
     hosts,
     writesBySession,
     sessionsById,
+    disconnect,
     openAgent({
       hostId,
       hostLabel,
       projectId,
       label,
       folder,
+      taskCheckout,
       activity = "idle",
       bracketedPaste = true,
     }) {
@@ -205,6 +217,7 @@ function createHarness(options?: {
           args: [],
           projectId,
           folder: folder ?? null,
+          ...(taskCheckout ? { taskCheckout } : {}),
           executable: null,
         },
         label,
@@ -353,6 +366,235 @@ const SAMPLE_HUNKS: Record<string, GitDiffHunkView[]> = {
 };
 
 describe("GitDiffTab diff line notes", () => {
+  it.each(["deliver", "cancel", "replace checkout", "reconnect", "refuse", "replace range"])(
+    "keeps committed line notes in the selected checkout through admission: %s",
+    async (scenario) => {
+      let release!: () => void;
+      const admission = vi.fn<() => Promise<void>>(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const h = createHarness({ awaitUserAdmission: admission });
+      const { shell } = h;
+      const remote =
+        scenario === "reconnect"
+          ? (await h.hosts.saveHost({ label: "Review SSH", address: "review.test" })).hosts[0]
+          : undefined;
+      await shell.hosts.load();
+      const host = remote?.id ?? null;
+      h.projects.setFolder({ host, path: "/home/me/app" });
+      const { added } = await h.projects.add({
+        host,
+        path: "/home/me/app",
+        name: "Review",
+        origin: "manual",
+      });
+      await shell.projects.load();
+      const tasks = ["first", "second"].map((name) => ({
+        branch: "task/" + name,
+        path: added.path + "-task-" + name,
+        identity: name,
+      }));
+      const first = tasks[0]!,
+        second = tasks[1]!;
+      const select = (task: typeof first) => ({
+        ...task,
+        projectId: added.id,
+        projectPath: added.path,
+      });
+      const place = {
+        hostId: host,
+        hostLabel: remote?.label ?? "This computer",
+        projectId: added.id,
+      };
+      const parent = h.openAgent({ ...place, label: "Parent", folder: added.path });
+      const root = await render(<Root shell={shell} />);
+      const sibling = h.openAgent({
+        ...place,
+        label: "Sibling",
+        folder: second.path,
+        taskCheckout: select(second),
+      });
+      await vi.waitFor(() =>
+        expect(shell.workspace.terminal(sibling.paneId)?.terminal.modes.bracketedPasteMode).toBe(
+          true,
+        ),
+      );
+      const chosen = h.openAgent({
+        ...place,
+        label: "Selected",
+        folder: first.path,
+        taskCheckout: select(first),
+      });
+      const ctl = shell.workspace.terminal(chosen.paneId)!;
+      await vi.waitFor(() => expect(ctl.terminal.modes.bracketedPasteMode).toBe(true));
+      await vi.waitFor(() =>
+        expect(
+          shell.diffNotes.targets(added.id, undefined, select(first)).map((t) => t.paneId),
+        ).toEqual([chosen.paneId]),
+      );
+      const writers = [chosen, sibling, parent].map((p) =>
+        h.writesBySession.get(shell.workspace.terminal(p.paneId)!.sessionId!)!,
+      );
+      vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (s) => ({
+        repoRoot: s.path,
+        branch: {
+          name: s.branch,
+          oid: s.identity,
+          detached: false,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+        },
+        entries: [
+          {
+            path: "same.txt",
+            origPath: null,
+            state: "modified",
+            staged: true,
+            exactPath: true,
+            stats: { additions: s.identity === "first" ? 1 : 2, deletions: 1, binary: false },
+          },
+        ],
+        stale: false,
+        truncated: false,
+      }));
+      let ancestor = "common";
+      const compare = vi
+        .spyOn(shell.projects, "taskCommittedDiff")
+        .mockImplementation(async (s) => [
+          ancestor,
+          s.identity,
+          [
+            {
+              path: "same.txt",
+              origPath: null,
+              content: {
+                kind: "patch",
+                stats: { additions: 1, deletions: 0, binary: false },
+                hunks: [
+                  {
+                    header: "@@ -0,0 +1 @@",
+                    oldStart: 0,
+                    newStart: 1,
+                    oldCount: 0,
+                    newCount: 1,
+                    lines: [
+                      {
+                        kind: "addition",
+                        oldLine: null,
+                        newLine: 1,
+                        text: s.identity + " committed",
+                        noNewline: false,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        ]);
+      const props = { shell, project: added, onClose: () => {} };
+      const view = await render(<CompareTaskWorktrees {...props} entries={tasks} />);
+      await view.getByRole("textbox", { name: "Base branch for committed changes" }).fill("main");
+      await view.getByRole("button", { name: "Refresh comparison" }).click();
+      const pane = view.getByRole("region", { name: first.branch });
+      await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
+      await pane.getByRole("textbox", { name: "Line note" }).fill("Check this line");
+      await pane.getByRole("button", { name: "Review line note" }).click();
+      const dialog = page.getByRole("dialog", { name: "Send task line note" });
+      const payload =
+        "task/first (common...first)\nsame.txt:L1\n> first committed\nCheck this line";
+      expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
+      const send = vi.spyOn(shell.agentContext, "sendAgentContext");
+      await dialog.getByRole("button", { name: "Send to agent" }).click();
+      await vi.waitFor(() => expect(admission).toHaveBeenCalled());
+      if (scenario === "cancel") await dialog.getByRole("button", { name: "Cancel" }).click();
+      if (scenario === "replace checkout")
+        await view.rerender(
+          <CompareTaskWorktrees
+            {...props}
+            entries={[{ ...first, identity: "replacement" }, second]}
+          />,
+        );
+      if (scenario === "reconnect") {
+        const previous = ctl.sessionId!;
+        h.disconnect.get(previous)!();
+        ctl.startNewAgent();
+        await vi.waitFor(() => {
+          if (ctl.sessionId === undefined || ctl.sessionId === previous)
+            throw new Error("Waiting for the replacement session");
+        });
+        writers.push(h.writesBySession.get(ctl.sessionId!)!);
+      }
+      if (scenario === "refuse")
+        compare.mockRejectedValueOnce(new Error("Selected connection changed"));
+      if (scenario === "replace range") ancestor = "replacement ancestor";
+      release();
+      await Promise.allSettled([send.mock.results[0]!.value]);
+      expect(writers).toEqual([
+        scenario === "deliver" ? ["\u001b[200~" + payload + "\u001b[201~"] : [],
+        [],
+        [],
+        ...(scenario === "reconnect" ? [[]] : []),
+      ]);
+      await root.unmount();
+    },
+  );
+
+  it.each([
+    ["first", 1],
+    ["second", 2],
+  ] as const)("edits the commit message generated from task %s", async (name, count) => {
+    const { shell, projects } = createHarness();
+    const { added } = await projects.add({
+      host: null,
+      path: "/home/me/app",
+      name: "Drafts",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const task = { branch: "task/" + name, path: added.path + "-task-" + name, identity: name };
+    const read = vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (s) => ({
+      repoRoot: s.path,
+      branch: {
+        name: s.branch,
+        oid: s.identity,
+        detached: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+      },
+      stale: false,
+      truncated: false,
+      entries: [
+        {
+          path: "same.txt",
+          origPath: null,
+          state: "modified",
+          staged: true,
+          exactPath: true,
+          stats: { additions: s.identity === "first" ? 1 : 2, deletions: 1, binary: false },
+        },
+      ],
+    }));
+    const details = await render(
+      <TaskWorktreeDetails shell={shell} project={added} task={task} onClose={() => {}} />,
+    );
+    await details.getByRole("button", { name: "Draft commit message" }).click();
+    const draft = details.getByRole("textbox", { name: "Task commit message" });
+    await expect
+      .element(draft)
+      .toHaveValue("Update same.txt\n\n- Update same.txt (+" + String(count) + ", -1)");
+    await draft.fill("Edited " + task.branch);
+    await expect.element(draft).toHaveValue("Edited " + task.branch);
+    expect(read.mock.calls).toEqual(
+      Array.from({ length: 2 }, () => [{ ...task, projectId: added.id, projectPath: added.path }]),
+    );
+  });
+
   it("previews GitHub feedback and pastes only into the selected task agent", async () => {
     const harness = createHarness();
     const { shell, projects, writesBySession } = harness;
@@ -375,10 +617,15 @@ describe("GitDiffTab diff line notes", () => {
     const host = await render(<Root shell={shell} />);
     const firstTerminal = shell.workspace.terminal(first.paneId)!;
     await vi.waitFor(() => expect(firstTerminal.terminal.modes.bracketedPasteMode).toBe(true));
-    const other = harness.openAgent({ ...place, label: "Other agent", folder: selection.path });
+    const other = harness.openAgent({
+      ...place,
+      label: "Other agent",
+      folder: selection.path,
+      taskCheckout: selection,
+    });
     const otherTerminal = shell.workspace.terminal(other.paneId)!;
     await vi.waitFor(() =>
-      expect(shell.diffNotes.targets(added.id, undefined, selection.path)).toHaveLength(2),
+      expect(shell.diffNotes.targets(added.id, undefined, selection)).toHaveLength(1),
     );
     await vi.waitFor(() => expect(otherTerminal.terminal.modes.bracketedPasteMode).toBe(true));
     const text = "GitHub PR 41\nCheck lint (FAILURE)\nReview: Please handle missing files.";
@@ -478,7 +725,12 @@ describe("GitDiffTab diff line notes", () => {
       const place = { hostId: null, hostLabel: "This computer", projectId: added.id };
       const bystander = harness.openAgent({ ...place, label: "Other" });
       const root = await render(<Root shell={shell} />);
-      const chosen = harness.openAgent({ ...place, label: "Review agent", folder: selection.path });
+      const chosen = harness.openAgent({
+        ...place,
+        label: "Review agent",
+        folder: selection.path,
+        taskCheckout: selection,
+      });
       const controller = shell.workspace.terminal(chosen.paneId)!;
       await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
       const source = "PR 41\nReview: check alignment";
