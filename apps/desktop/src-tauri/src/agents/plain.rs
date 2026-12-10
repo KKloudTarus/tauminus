@@ -172,7 +172,7 @@ impl Start {
                 let local = shells.clone();
                 let mut stream = tauri::async_runtime::spawn_blocking(move || {
                     #[cfg(windows)]
-                    let (process, _guards) = if let Some(pin) = checkout {
+                    let (process, admission) = if let Some(pin) = checkout {
                         let mut process = process;
                         let folder = process
                             .cwd
@@ -181,15 +181,23 @@ impl Start {
                         let (cwd, guards) = tauminus_pty::hold_task_agent_directory(folder, &pin)
                             .map_err(launch_error)?;
                         process.cwd = Some(cwd);
-                        (process, Some(guards))
+                        let receipt = windows::task_start_receipt(&mut process)?;
+                        (process, Some((guards, receipt, pin)))
                     } else {
                         (process, None)
                     };
                     #[cfg(not(windows))]
                     let _ = checkout;
-                    local
+                    let stream = local
                         .launch_agent(&process, size)
-                        .map_err(CommandError::from)
+                        .map_err(CommandError::from)?;
+                    #[cfg(windows)]
+                    if let Some((_guards, receipt, pin)) = admission {
+                        return tauri::async_runtime::block_on(windows::confirm_task_start(
+                            receipt, stream, &pin,
+                        ));
+                    }
+                    Ok::<_, CommandError>(stream)
                 })
                 .await
                 .map_err(launch_error)??;
@@ -296,22 +304,12 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     {
         plan.argv = pin.posix_argv(&plan.argv);
     }
-    // Windows inherits the pinned native cwd. The launcher script must not re-enter
-    // a pathname after the native spawn releases its handles.
-    let windows_checkout = pin.is_some() && family == OsFamily::Windows;
-    if windows_checkout && host != HostRef::Local {
+    if pin.is_some() && family == OsFamily::Windows && host != HostRef::Local {
         return Err(launch_error("Remote Windows task agents are unavailable."));
     }
-    let folder = request.folder.as_deref();
-    let mut launch = start_of(
-        plan,
-        &host,
-        family,
-        if windows_checkout { None } else { folder },
-    )?;
-    if windows_checkout && let Start::Local(process, _) = &mut launch {
-        process.cwd = folder.map(Into::into);
-    }
+    // Local command planning uses the selected folder to classify network batch
+    // launchers. The wrapper inherits the cwd opened under the registration handles.
+    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
     let (stream, mut meta) = launch
         .open(&shells, &preflight, &host, link.as_ref(), pin, size)

@@ -685,14 +685,14 @@ impl Projects {
                 &inspect_git_file(bound.as_ref(), &path).await?,
             ));
         }
-        pins.push(
-            selected_head_pin(
-                bound.as_ref(),
-                &repository.git_dir,
-                &format!("refs/heads/{branch}"),
-            )
-            .await?,
-        );
+        pin_selected_head(
+            bound.as_ref(),
+            &checked,
+            &repository.git_dir,
+            branch,
+            &mut pins,
+        )
+        .await?;
         self.verify_registered_checkout(bound.as_ref(), &root, &checked, branch, &pins)
             .await?;
         Ok((
@@ -1001,23 +1001,65 @@ fn selection_identity(directory: DirIdentity, link: &PinnedFile) -> String {
     )
 }
 
+fn head_line(file: &PinnedFile) -> Option<&[u8]> {
+    file.bytes
+        .strip_suffix(b"\n")
+        .map(|s| s.strip_suffix(b"\r").unwrap_or(s))
+}
+
 async fn selected_head_pin(
     bound: &dyn BoundHostExec,
     git_dir: &HostPath,
     head: &str,
 ) -> Result<PathPin, TaskWorktreeError> {
+    let path = git_path(git_dir, "HEAD")?;
+    let file = inspect_git_file(bound, &path).await?;
+    if head_line(&file) != Some(format!("ref: {head}").as_bytes()) {
+        return Err(TaskWorktreeError::Selection);
+    }
+    Ok(file_pin(&path, &file))
+}
+
+async fn pin_selected_head(
+    bound: &dyn BoundHostExec,
+    checkout: &HostPath,
+    git_dir: &HostPath,
+    branch: &str,
+    pins: &mut Vec<PathPin>,
+) -> Result<(), TaskWorktreeError> {
     let head_path = git_path(git_dir, "HEAD")?;
     let head_file = inspect_git_file(bound, &head_path).await?;
-    let symbolic = format!("ref: {head}");
-    if head_file
-        .bytes
+    let line = head_line(&head_file);
+    pins.push(file_pin(&head_path, &head_file));
+    if line == Some(format!("ref: refs/heads/{branch}").as_bytes()) {
+        return Ok(());
+    }
+    if line != Some(b"ref: refs/heads/.invalid") {
+        return Err(TaskWorktreeError::Selection);
+    }
+    let format = pinned_read(
+        bound,
+        checkout,
+        &["rev-parse", "--show-ref-format"],
+        64,
+        pins,
+    )
+    .await?;
+    if format
+        .stdout
         .strip_suffix(b"\n")
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        != Some(symbolic.as_bytes())
+        .map(|s| s.strip_suffix(b"\r").unwrap_or(s))
+        != Some(b"reftable")
     {
         return Err(TaskWorktreeError::Selection);
     }
-    Ok(file_pin(&head_path, &head_file))
+    // Git publishes immutable ref tables by replacing this worktree's stack list.
+    // The caller reads the actual branch again with the list pinned.
+    let stack = git_path(git_dir, "reftable")?;
+    pins.push(directory_pin(bound, &stack).await?);
+    let list = git_path(&stack, "tables.list")?;
+    pins.push(file_pin(&list, &inspect_git_file(bound, &list).await?));
+    Ok(())
 }
 
 async fn checkout_pins(

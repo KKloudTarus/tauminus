@@ -73,6 +73,129 @@ fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replac
 }
 
 #[test]
+fn reftable_task_launch_checks_the_selected_branch_and_receiver() {
+    let f = RemovalFixture::with_ref_format("reftable-task-agent", Some("reftable"));
+    let path = Path::new(f.tree["path"].as_str().unwrap());
+    let record = path.join("receiver");
+    #[cfg(windows)]
+    let (executable, args) = {
+        let script = f.scratch.0.join("receiver.cmd");
+        std::fs::write(
+            &script,
+            b"@echo off\r\ncd > receiver-cwd\r\ngit symbolic-ref HEAD >> receiver\r\n",
+        )
+        .unwrap();
+        (json!(script), json!([]))
+    };
+    #[cfg(not(windows))]
+    let (executable, args) = (
+        json!("/bin/sh"),
+        json!(["-c", "git symbolic-ref HEAD >> receiver"]),
+    );
+    let request = json!({
+        "hostId": null, "projectId": f.project["id"], "folder": f.tree["path"],
+        "cli": "custom", "executable": executable, "args": args,
+        "taskCheckout": {
+            "projectId": f.project["id"], "projectPath": f.project["path"],
+            "path": f.tree["path"], "branch": f.tree["branch"], "identity": f.tree["identity"]
+        }
+    });
+    let projects = f.app.state::<crate::projects::ProjectsState>();
+    let (guard, reviewed) =
+        tauri::async_runtime::block_on(projects.projects().unwrap().task_agent_target(
+            &ProjectId::parse(f.project["id"].as_str().unwrap()).unwrap(),
+            &HostRef::Local,
+            f.project["path"].as_str().unwrap(),
+            f.tree["branch"].as_str().unwrap(),
+            path.to_str().unwrap(),
+            f.tree["identity"].as_str().unwrap(),
+        ))
+        .unwrap();
+    drop(guard);
+    let open = || {
+        call(
+            &f.app,
+            "agent_open_plain",
+            json!({
+                "request": request, "size":{"cols":80,"rows":24},
+                "onOutput":"__CHANNEL__:1", "onExit":"__CHANNEL__:2"
+            }),
+        )
+    };
+    open().unwrap();
+    let start = std::time::Instant::now();
+    while std::fs::read_to_string(&record)
+        .unwrap_or_default()
+        .trim_end()
+        != "refs/heads/task/review"
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the selected receiver did not run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let initial = std::fs::read(&record).unwrap();
+    #[cfg(windows)]
+    assert!(
+        !std::fs::read_to_string(path.join("receiver-cwd"))
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    let sessions = &f.app.state::<crate::agents::AgentsState>().sessions;
+    let keys = || {
+        sessions
+            .rows()
+            .into_iter()
+            .map(|row| row.key)
+            .collect::<Vec<_>>()
+    };
+    let accepted = keys();
+    #[cfg(windows)]
+    {
+        let mut missing = request.clone();
+        missing["executable"] = json!(f.scratch.0.join("absent.exe"));
+        assert!(
+            call(
+                &f.app,
+                "agent_open_plain",
+                json!({
+                    "request": missing, "size":{"cols":80,"rows":24},
+                    "onOutput":"__CHANNEL__:1", "onExit":"__CHANNEL__:2"
+                })
+            )
+            .is_err()
+        );
+        assert!(keys().iter().all(|key| accepted.contains(key)));
+    }
+    run_test_git(path, &["switch", "-c", "other"]);
+    assert!(open().is_err());
+    // Exercise a request that already passed project selection before the switch.
+    #[cfg(unix)]
+    {
+        let argv = reviewed.posix_argv(&[
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo stale >> receiver".into(),
+        ]);
+        assert_eq!(
+            std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(97)
+        );
+    }
+    #[cfg(windows)]
+    assert!(tauminus_pty::hold_task_agent_directory(path, &reviewed).is_err());
+    assert_eq!(std::fs::read(record).unwrap(), initial);
+    assert!(keys().iter().all(|key| accepted.contains(key)));
+}
+
+#[test]
 fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
     let f = RemovalFixture::new("task-setup-consent");
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
@@ -728,6 +851,10 @@ type RemovalOperation = tauri::async_runtime::JoinHandle<
 
 impl RemovalFixture {
     fn new(label: &str) -> Self {
+        Self::with_ref_format(label, None)
+    }
+
+    fn with_ref_format(label: &str, format: Option<&str>) -> Self {
         let (app, scratch) = app(label);
         let root = scratch.0.join("notes");
         init_test_git(&root);
@@ -735,6 +862,12 @@ impl RemovalFixture {
         std::fs::write(root.join("tracked.txt"), b"base").unwrap();
         run_test_git(&root, &["add", ".gitignore", "tracked.txt"]);
         run_test_git(&root, &["commit", "-m", "fixture"]);
+        if let Some(format) = format {
+            run_test_git(
+                &root,
+                &["refs", "migrate", &format!("--ref-format={format}")],
+            );
+        }
         let project =
             call(&app, "project_add", json!({"input":{"path":root}})).unwrap()["added"].clone();
         let tree = call(
