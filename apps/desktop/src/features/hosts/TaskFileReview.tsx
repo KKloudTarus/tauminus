@@ -71,6 +71,7 @@ export function TaskFileReview({
     notes: readonly TaskLineDraft[];
   }>();
   const [canCancel, setCanCancel] = useState(true);
+  const [findingTargets, setFindingTargets] = useState(false);
   const [sent, setSent] = useState(false);
   const generation = useRef(0);
   const opener = useRef<HTMLButtonElement | null>(null);
@@ -90,6 +91,7 @@ export function TaskFileReview({
     (anchor: DiffNoteAnchor, trigger: HTMLButtonElement) => {
       if (!head) return;
       generation.current++;
+      setFindingTargets(false);
       opener.current = trigger;
       setSent(false);
       setPreview(undefined);
@@ -110,6 +112,7 @@ export function TaskFileReview({
   );
   const close = () => {
     generation.current++;
+    setFindingTargets(false);
     setPreview(undefined);
     setCanCancel(true);
   };
@@ -123,6 +126,34 @@ export function TaskFileReview({
       !body.trim() ||
       diffNoteByteLength({ path, quoted: anchor.quoted, body }) > MAX_DIFF_NOTE_BYTES,
   );
+  const reviewNotes = async () => {
+    const request = ++generation.current;
+    if (hostId !== null) {
+      setFindingTargets(true);
+      await shell.runtimeTabs.retryTaskCheckout(hostId, selection);
+      if (request !== generation.current) return;
+      setFindingTargets(false);
+      if (store.read(checkoutKey) !== notes) return;
+    }
+    const payload = visibleText(
+      notes
+        .map(({ path, scope, head, base, mergeBase, anchor, body }) =>
+          [
+            selection.branch + " (" + (base ? mergeBase + "..." + head : scope) + ")",
+            path + ":" + (anchor.side === "old" ? "old " : "") + "L" + String(anchor.startLine),
+            "> " + anchor.quoted,
+            body.trim(),
+          ].join("\n"),
+        )
+        .join("\n\n"),
+      Infinity,
+    );
+    setPreview({
+      payload,
+      notes,
+      targets: shell.diffNotes.targets(selection.projectId, undefined, selection),
+    });
+  };
   return (
     <>
       <GitDiffTab
@@ -178,31 +209,9 @@ export function TaskFileReview({
             ))}
           </ul>
           <Button
-            disabled={invalid}
-            onClick={() => {
-              const payload = visibleText(
-                notes
-                  .map(({ path, scope, head, base, mergeBase, anchor, body }) =>
-                    [
-                      selection.branch + " (" + (base ? mergeBase + "..." + head : scope) + ")",
-                      path +
-                        ":" +
-                        (anchor.side === "old" ? "old " : "") +
-                        "L" +
-                        String(anchor.startLine),
-                      "> " + anchor.quoted,
-                      body.trim(),
-                    ].join("\n"),
-                  )
-                  .join("\n\n"),
-                Infinity,
-              );
-              setPreview({
-                payload,
-                notes,
-                targets: shell.diffNotes.targets(selection.projectId, undefined, selection),
-              });
-            }}
+            disabled={invalid || findingTargets}
+            busy={findingTargets}
+            onClick={() => void reviewNotes()}
           >
             {notes.length === 1
               ? "Review line note"

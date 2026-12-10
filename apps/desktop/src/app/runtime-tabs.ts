@@ -92,6 +92,7 @@ interface Record {
   conversation?: ConversationSpec | undefined;
   taskCheckout?: TaskCheckoutSelection | undefined;
   verifiedCheckout?: TaskCheckoutSelection | undefined;
+  checkoutRead?: Promise<void> | undefined;
   /** The pane that opened the session. */
   primary: PaneId;
   control: number | undefined;
@@ -634,6 +635,7 @@ export class RuntimeTabs {
     record.key = info.key;
     record.witness = info.witness;
     record.verifiedCheckout = undefined;
+    record.checkoutRead = undefined;
     record.primary = paneId;
     record.ended = false;
     record.endedByUs = false;
@@ -674,6 +676,58 @@ export class RuntimeTabs {
   }
 
   async #refreshCheckout(
+    record: Record,
+    original: TaskCheckoutSelection,
+    control: number,
+    witness: number,
+  ): Promise<void> {
+    if (record.checkoutRead) return record.checkoutRead;
+    const read = this.#readCheckout(record, original, control, witness);
+    record.checkoutRead = read;
+    await read;
+    if (record.checkoutRead === read) record.checkoutRead = undefined;
+  }
+
+  /** A new review may retry a busy lookup without opening another control client. */
+  async retryTaskCheckout(hostId: string, selection: TaskCheckoutSelection): Promise<void> {
+    const attachments = Array.from(this.#byKey.values(), (record) => ({
+      record,
+      taskCheckout: record.taskCheckout,
+      control: record.control,
+      witness: record.witness,
+    }));
+    for (const { record, taskCheckout, control, witness } of attachments) {
+      if (
+        record.hostId !== hostId ||
+        !taskCheckout ||
+        control === undefined ||
+        record.ended ||
+        record.detached ||
+        record.verifiedCheckout?.identity === selection.identity ||
+        taskCheckout.projectId !== selection.projectId ||
+        taskCheckout.projectPath !== selection.projectPath ||
+        taskCheckout.path !== selection.path ||
+        taskCheckout.branch !== selection.branch
+      )
+        continue;
+      // Join the attach-time read first. A rejection there still leaves this review one retry.
+      // oxlint-disable-next-line no-await-in-loop -- avoid competing with other commands for SSH slots.
+      if (record.checkoutRead) await record.checkoutRead;
+      if (
+        this.#byKey.get(keyText(hostId, record.key)) === record &&
+        record.taskCheckout === taskCheckout &&
+        record.control === control &&
+        record.witness === witness &&
+        !record.ended &&
+        !record.detached &&
+        record.verifiedCheckout?.identity !== selection.identity
+      )
+        // oxlint-disable-next-line no-await-in-loop -- verify one attached agent at a time.
+        await this.#refreshCheckout(record, taskCheckout, control, witness);
+    }
+  }
+
+  async #readCheckout(
     record: Record,
     original: TaskCheckoutSelection,
     control: number,

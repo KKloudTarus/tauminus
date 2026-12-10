@@ -38,6 +38,7 @@ import { CompareTaskWorktrees } from "@/features/hosts/CompareTaskWorktrees.tsx"
 import { TaskWorktreeDetails } from "@/features/hosts/TaskWorktreesDialog.tsx";
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import { TaskReviewFeedback } from "@/features/hosts/TaskReviewFeedback.tsx";
+import { TaskFileReview } from "@/features/hosts/TaskFileReview.tsx";
 
 const shells: Workbench[] = [];
 
@@ -1281,6 +1282,7 @@ describe("GitDiffTab diff line notes", () => {
     "reopen from Agents",
     "reopen a replacement",
     "reconnect SSH",
+    "reconnect with busy SSH slots",
     "reconnect to a changed checkout",
   ] as const)("checks the task-note receiver after tmux detach and %s", async (action) => {
     let release!: () => void;
@@ -1314,7 +1316,7 @@ describe("GitDiffTab diff line notes", () => {
       identity: "3:checkout",
     };
     let listed = selection;
-    vi.spyOn(projects, "taskWorktrees").mockImplementation(async () => [listed]);
+    const lookup = vi.spyOn(projects, "taskWorktrees").mockImplementation(async () => [listed]);
     const sibling = openAgent({
       hostId: host.id,
       hostLabel: host.label,
@@ -1374,6 +1376,62 @@ describe("GitDiffTab diff line notes", () => {
       source,
     );
     await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+    async function reviewNoteAfterBusyLookup() {
+      expect(targets()).toEqual([]);
+      release();
+      expect((await pending).ok).toBe(false);
+      const file: GitDiffView = {
+        path: "src/api.ts",
+        origPath: null,
+        content: {
+          kind: "patch",
+          stats: { additions: 1, deletions: 0, binary: false },
+          hunks: SAMPLE_HUNKS["src/api.ts"]!,
+        },
+      };
+      vi.spyOn(shell.projects, "taskCommittedDiff").mockResolvedValue(["base", "head", [file]]);
+      const review = await render(
+        <TaskFileReview
+          shell={shell}
+          hostId={host.id}
+          selection={listed}
+          path={file.path}
+          scope="head"
+          head="head"
+          comparison={{ base: "main", mergeBase: "base", file }}
+        />,
+      );
+      await review.getByRole("button", { name: "Add note on line 4", exact: true }).click();
+      await review.getByRole("textbox", { name: "Line note" }).fill("Check this retry");
+      let finish!: () => void;
+      lookup.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve([listed]);
+          }),
+      );
+      await review.getByRole("button", { name: "Review line note" }).click();
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+      expect(targets()).toEqual([]);
+      for (const writes of writesBySession.values()) expect(writes).toEqual([]);
+      finish();
+      const dialog = page.getByRole("dialog", { name: "Send task line note" });
+      await expect.element(dialog.getByRole("button", { name: "Send to agent" })).toBeEnabled();
+      const [target] = targets();
+      expect(targets()).toHaveLength(1);
+      expect(target!.sessionId).not.toBe(initial.sessionId);
+      expect(shell.workspace.terminal(target!.paneId)?.tmuxPane).toBe(pane);
+      agents.bindSession(target!.sessionId!, agent);
+      await dialog.getByRole("button", { name: "Send to agent" }).click();
+      await expect
+        .poll(() => writesBySession.get(target!.sessionId!))
+        .toEqual([
+          "\u001b[200~task/review (base...head)\nsrc/api.ts:L4\n> const retries = 3;\nCheck this retry\u001b[201~",
+        ]);
+      const otherWrites = [...writesBySession].filter(([id]) => id !== target!.sessionId);
+      expect(otherWrites.flatMap(([, writes]) => writes)).toEqual([]);
+      await review.unmount();
+    }
     if (action === "reattach in tab") {
       shell.commands.run("tmux.detach");
       await expect.poll(() => shell.tabs.focusedDetached()).toBe(true);
@@ -1391,18 +1449,25 @@ describe("GitDiffTab diff line notes", () => {
         fakeRuntimeControls.loseLink(host.id);
         listed = {
           ...selection,
-          identity: action === "reconnect SSH" ? "4:checkout" : "4:replacement",
+          identity: action === "reconnect to a changed checkout" ? "4:replacement" : "4:checkout",
         };
         setFakeLink(host.id, { kind: "connected" });
       }
       if (action === "reopen a replacement")
         fakeRuntimeControls.setSessions(host.id, [{ ...runningSession, witness: witness + 1 }]);
       await shell.inventory!.scan(host.id);
+      if (action === "reconnect with busy SSH slots")
+        lookup.mockRejectedValueOnce(new Error("All SSH execution slots are in use"));
       await page
         .getByRole("region", { name: "Agents" })
         .getByRole("button", { name: /^review/ })
         .click();
       await expect.poll(() => shell.runtimeTabs.focused()?.kind).toBe("control");
+      if (action === "reconnect with busy SSH slots") {
+        await reviewNoteAfterBusyLookup();
+        await view.unmount();
+        return;
+      }
       if (action === "reopen a replacement" || action === "reconnect to a changed checkout") {
         expect(targets()).toEqual([]);
         release();
