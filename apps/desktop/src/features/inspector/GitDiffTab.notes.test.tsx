@@ -614,42 +614,55 @@ describe("GitDiffTab diff line notes", () => {
       }));
       let ancestor = "common";
       let secondLineChanged = false;
+      const committedStats = { additions: 1, deletions: 0, binary: false };
+      vi.spyOn(shell.projects, "taskCommittedDiff").mockImplementation(async (s) => ({
+        mergeBase: ancestor,
+        head: s.branch.slice("task/".length),
+        totalFiles: 3,
+        truncated: false,
+        files: ["same.txt", "next.txt", "unnoted.txt"].map((path) => ({
+          path,
+          stats: committedStats,
+          unavailable: null,
+        })),
+      }));
       const compare = vi
-        .spyOn(shell.projects, "taskCommittedDiff")
-        .mockImplementation(async (s) => ({
+        .spyOn(shell.projects, "taskCommittedFile")
+        .mockImplementation(async (s, _base, path) => ({
           mergeBase: ancestor,
           head: s.branch.slice("task/".length),
-          totalFiles: 2,
-          truncated: false,
-          files: ["same.txt", "next.txt"].map((path): GitDiffView => ({
-            path,
-            origPath: null,
-            content: {
-              kind: "patch",
-              stats: { additions: 1, deletions: 0, binary: false },
-              hunks: [
-                {
-                  header: "@@ -0,0 +1 @@",
-                  oldStart: 0,
-                  newStart: 1,
-                  oldCount: 0,
-                  newCount: 1,
-                  lines: [
-                    {
-                      kind: "addition",
-                      oldLine: null,
-                      newLine: 1,
-                      text:
-                        secondLineChanged && path === "next.txt"
-                          ? "updated"
-                          : s.branch.slice("task/".length) + " committed " + path,
-                      noNewline: false,
-                    },
-                  ],
-                },
-              ],
+          preview: {
+            kind: "diff",
+            file: {
+              path,
+              origPath: null,
+              content: {
+                kind: "patch",
+                stats: committedStats,
+                hunks: [
+                  {
+                    header: "@@ -0,0 +1 @@",
+                    oldStart: 0,
+                    newStart: 1,
+                    oldCount: 0,
+                    newCount: 1,
+                    lines: [
+                      {
+                        kind: "addition",
+                        oldLine: null,
+                        newLine: 1,
+                        text:
+                          secondLineChanged && path === "next.txt"
+                            ? "updated"
+                            : s.branch.slice("task/".length) + " committed " + path,
+                        noNewline: false,
+                      },
+                    ],
+                  },
+                ],
+              },
             },
-          })),
+          },
         }));
       const props = { shell, project: added, onClose: () => {} };
       let view = await render(<CompareTaskWorktrees {...props} entries={tasks} />);
@@ -671,12 +684,14 @@ describe("GitDiffTab diff line notes", () => {
       const payload =
         "task/first (common...first)\nsame.txt:L1\n> first committed same.txt\nCheck this line\n\ntask/first (common...first)\nnext.txt:L1\n> first committed next.txt\nCheck the second file";
       expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
-      if (reopen) {
+      // Reopening the SSH checkout keeps its notes for the same checkout only.
+      async function reviewAfterReopen() {
         await dialog.getByRole("button", { name: "Cancel" }).click();
         await view.unmount();
         h.disconnect.get(ctl.sessionId!)!();
         const reopened = tasks.map((task) => ({
-          ...task,
+          branch: task.branch,
+          path: task.path,
           identity: task.identity.replace("41:", "42:"),
         }));
         const current = reopened[0]!;
@@ -694,16 +709,19 @@ describe("GitDiffTab diff line notes", () => {
             .toBeVisible();
           return { mounted, region };
         };
-        for (const other of [
-          { project: { ...added, host: "another-saved-host" }, entries: reopened },
-          { project: added, entries: [{ ...current, identity: "42:replacement" }, reopened[1]!] },
-        ]) {
-          const { mounted, region } = await openReview(other.project, other.entries);
+        // Another host, then a replaced checkout, show none of the notes. One at a time.
+        const expectNoPendingNotes = async (project: typeof added, entries: typeof tasks) => {
+          const { mounted, region } = await openReview(project, entries);
           expect(
             region.getByRole("region", { name: "Pending task notes" }).elements(),
           ).toHaveLength(0);
           await mounted.unmount();
-        }
+        };
+        await expectNoPendingNotes({ ...added, host: "another-saved-host" }, reopened);
+        await expectNoPendingNotes(added, [
+          { ...current, identity: "42:replacement" },
+          reopened[1]!,
+        ]);
         const fresh = h.openAgent({
           ...place,
           label: "Reconnected",
@@ -725,7 +743,9 @@ describe("GitDiffTab diff line notes", () => {
         expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
         compare.mockClear();
       }
+      if (reopen) await reviewAfterReopen();
       const send = vi.spyOn(shell.agentContext, "sendAgentContext");
+      const beforeSend = compare.mock.calls.length;
       await dialog.getByRole("button", { name: "Send to agent" }).click();
       await vi.waitFor(() => expect(admission).toHaveBeenCalled());
       if (scenario === "cancel") await dialog.getByRole("button", { name: "Cancel" }).click();
@@ -762,21 +782,33 @@ describe("GitDiffTab diff line notes", () => {
           ? [scenario === "reopen SSH checkout" ? ["\u001b[200~" + payload + "\u001b[201~"] : []]
           : []),
       ]);
-      if (reopen) {
-        expect(compare.mock.calls.map(([selection]) => selection.identity)).toEqual(["42:first"]);
-        if (scenario === "reopen SSH checkout with changed line") {
-          await dialog.getByRole("button", { name: "Cancel" }).click();
-          await pane.getByRole("button", { name: "Discard note" }).click();
-          await expect
-            .element(pane.getByRole("button", { name: "Review line note" }))
-            .toBeVisible();
-        }
+      // Sending re-reads only the noted files, never the whole comparison.
+      const verified = compare.mock.calls.slice(beforeSend).map(([, , path]) => path);
+      expect(verified.filter((path) => path === "unnoted.txt")).toEqual([]);
+      async function checkReopenedReads() {
+        expect(compare.mock.calls.map(([selection]) => selection.identity)).toEqual([
+          "42:first",
+          "42:first",
+        ]);
+        expect(verified.toSorted()).toEqual(["next.txt", "same.txt"]);
       }
-      if (scenario === "cancel" || scenario === "refuse") {
+      async function discardChangedNote() {
+        await dialog.getByRole("button", { name: "Cancel" }).click();
+        await pane.getByRole("button", { name: "Discard note" }).click();
+        await expect.element(pane.getByRole("button", { name: "Review line note" })).toBeVisible();
+      }
+      async function reviewAgain() {
         if (scenario === "refuse") await dialog.getByRole("button", { name: "Cancel" }).click();
         await pane.getByRole("button", { name: "Review 2 line notes" }).click();
         expect(dialog.getByLabelText("Context preview").element().textContent).toBe(payload);
       }
+      async function checkDeliveredReads() {
+        expect(verified.toSorted()).toEqual(["next.txt", "same.txt"]);
+      }
+      if (scenario === "deliver") await checkDeliveredReads();
+      if (reopen) await checkReopenedReads();
+      if (scenario === "reopen SSH checkout with changed line") await discardChangedNote();
+      if (scenario === "cancel" || scenario === "refuse") await reviewAgain();
       await root.unmount();
     },
   );
@@ -1391,12 +1423,10 @@ describe("GitDiffTab diff line notes", () => {
           hunks: SAMPLE_HUNKS["src/api.ts"]!,
         },
       };
-      vi.spyOn(shell.projects, "taskCommittedDiff").mockResolvedValue({
+      vi.spyOn(shell.projects, "taskCommittedFile").mockResolvedValue({
         mergeBase: "base",
         head: "head",
-        files: [file],
-        totalFiles: 1,
-        truncated: false,
+        preview: { kind: "diff", file },
       });
       const review = await render(
         <TaskFileReview

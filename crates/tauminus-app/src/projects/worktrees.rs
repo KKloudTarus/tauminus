@@ -142,6 +142,20 @@ impl TaskCheckout {
         Ok(patch)
     }
 
+    /// Read one committed file against `base`, for a preview or to verify a line note.
+    pub async fn committed_file(
+        &self,
+        base: &str,
+        path: &str,
+    ) -> Result<crate::CommittedFile, GitError> {
+        let file = self
+            .git
+            .task_committed_file(&self.project, &self.scope, base, path, &self.pins)
+            .await?;
+        self.confirm_identity().await?;
+        Ok(file)
+    }
+
     /// Verify the selected checkout still exists after an asynchronous task inspection.
     ///
     /// # Errors

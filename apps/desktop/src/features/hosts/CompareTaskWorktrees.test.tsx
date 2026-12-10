@@ -66,7 +66,7 @@ function receiver() {
   }));
   const taskCommittedDiff = vi
     .spyOn(shell.projects, "taskCommittedDiff")
-    .mockImplementation(async (s, base) => ({
+    .mockImplementation(async (s) => ({
       mergeBase: "ancestor",
       head: s.identity,
       totalFiles: 1,
@@ -74,6 +74,20 @@ function receiver() {
       files: [
         {
           path: "notes.txt",
+          stats: { additions: 1, deletions: 1, binary: false },
+          unavailable: null,
+        },
+      ],
+    }));
+  const taskCommittedFile = vi
+    .spyOn(shell.projects, "taskCommittedFile")
+    .mockImplementation(async (s, base, path) => ({
+      mergeBase: "ancestor",
+      head: s.identity,
+      preview: {
+        kind: "diff",
+        file: {
+          path,
           origPath: null,
           content: {
             kind: "patch",
@@ -93,9 +107,9 @@ function receiver() {
             ],
           },
         },
-      ],
+      },
     }));
-  return { shell, taskStatus, taskDiff, taskCommittedDiff };
+  return { shell, taskStatus, taskDiff, taskCommittedDiff, taskCommittedFile };
 }
 
 it("shows the distinct committed patches of two clean checkouts", async () => {
@@ -199,27 +213,52 @@ const committedPatch = (path: string): GitDiffView => ({
   },
 });
 
-it("lists every committed file and marks a file whose preview is too large", async () => {
+it("lists every committed file and loads one preview at a time", async () => {
   const reads = receiver();
   reads.taskStatus.mockImplementation(async (s) => ({ ...status(s), entries: [] }));
+  const stats = { additions: 1, deletions: 0, binary: false };
   reads.taskCommittedDiff.mockImplementation(async (s) => ({
     mergeBase: "ancestor",
     head: s.identity,
     totalFiles: 1002,
     truncated: true,
     files: [
-      {
-        path: "huge.txt",
-        origPath: null,
-        content: {
-          kind: "tooLarge",
-          limitBytes: 2 * 1024 * 1024,
-          stats: { additions: 16000, deletions: 0, binary: false },
-        },
-      },
-      ...Array.from({ length: 129 }, (_, i) => committedPatch("small-" + String(i) + ".txt")),
+      { path: "huge.txt", stats: { ...stats, additions: 16000 }, unavailable: null },
+      { path: "id_rsa", stats, unavailable: "This file cannot be previewed." },
+      ...Array.from({ length: 129 }, (_, i) => ({
+        path: "small-" + String(i) + ".txt",
+        stats,
+        unavailable: null,
+      })),
     ],
   }));
+  let release: (() => void) | undefined;
+  reads.taskCommittedFile.mockImplementation(async (s, _base, path) => {
+    if (path === "small-0.txt")
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    if (path === "small-1.txt") throw new Error("Git could not read small-1.txt.");
+    return {
+      mergeBase: "ancestor",
+      head: s.identity,
+      preview: {
+        kind: "diff",
+        file:
+          path === "huge.txt"
+            ? {
+                path,
+                origPath: null,
+                content: {
+                  kind: "tooLarge",
+                  limitBytes: 2 * 1024 * 1024,
+                  stats: { ...stats, additions: 16000 },
+                },
+              }
+            : committedPatch(path),
+      },
+    };
+  });
   await render(
     <CompareTaskWorktrees
       entries={[first, second]}
@@ -232,21 +271,33 @@ it("lists every committed file and marks a file whose preview is too large", asy
   await page.getByRole("button", { name: "Refresh comparison" }).click();
   const pane = page.getByRole("region", { name: first.branch });
   await expect
-    .element(pane.getByText("Showing the first 130 of 1002 changed files."))
+    .element(pane.getByText("Showing the first 131 of 1002 changed files."))
     .toBeVisible();
   const list = pane.getByRole("list", { name: "Committed files" });
   await expect.poll(() => list.getByRole("button").elements().length).toBe(130);
+  await expect.element(list.getByText("id_rsa: This file cannot be previewed.")).toBeVisible();
   await expect
-    .element(list.getByRole("button", { name: "huge.txt (preview too large)", exact: true }))
+    .element(list.getByRole("button", { name: "huge.txt", exact: true }))
     .toHaveAttribute("aria-pressed", "true");
   await expect.element(pane.getByText("Diff exceeds the display limit.")).toBeVisible();
   await expect
     .element(pane.getByRole("button", { name: "Add note on line 1", exact: true }))
     .not.toBeInTheDocument();
-  await list.getByRole("button", { name: "small-128.txt", exact: true }).click();
+  // Only the selected file is read, never the whole comparison.
+  expect(reads.taskCommittedFile.mock.calls.filter(([s]) => s.identity === first.identity)).toEqual(
+    [[selection(first), "main", "huge.txt"]],
+  );
+  await list.getByRole("button", { name: "small-0.txt", exact: true }).click();
+  await expect.element(pane.getByText("Reading small-0.txt…")).toBeVisible();
+  release?.();
   await expect
     .element(pane.getByRole("button", { name: "Add note on line 1", exact: true }))
     .toBeVisible();
+  await list.getByRole("button", { name: "small-1.txt", exact: true }).click();
+  await expect
+    .element(pane.getByRole("alert"))
+    .toHaveTextContent("Git could not read small-1.txt.");
+  await list.getByRole("button", { name: "small-128.txt", exact: true }).click();
   await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
   await expect.element(pane.getByText("small-128.txt · New line 1")).toBeVisible();
 });

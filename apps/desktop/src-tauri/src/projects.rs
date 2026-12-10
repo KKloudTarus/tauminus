@@ -1023,6 +1023,24 @@ pub(crate) async fn project_task_committed_diff(
         .map_err(Into::into)
 }
 
+/// One committed file of the comparison, read on demand with the 2 MiB per-file limit.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_committed_file(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    base: String,
+    path: String,
+) -> Result<crate::git::GitCommittedFileView, CommandError> {
+    selection
+        .resolve_read(&state)
+        .await?
+        .committed_file(&base, &path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn project_task_review_feedback(

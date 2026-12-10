@@ -207,6 +207,10 @@ export class ProjectsStore {
     return this.#needClient().taskCommittedDiff(selection, base);
   }
 
+  taskCommittedFile(selection: TaskCheckoutSelection, base: string, path: string) {
+    return this.#needClient().taskCommittedFile(selection, base, path);
+  }
+
   taskBranchAction(
     selection: TaskCheckoutSelection,
     destination: string | null,

@@ -22,6 +22,7 @@ import {
   type ProjectView,
   type TaskCheckoutSelection,
   type GitCommittedComparisonView,
+  type GitCommittedFileView,
   type GitDiffView,
   type GitDiffScopeSpec,
   type GitStatusView,
@@ -35,6 +36,7 @@ export type {
   ForgeView,
   BrowseView,
   GitCommittedComparisonView,
+  GitCommittedFileView,
   CheckFor,
   FamilyView,
   FolderView,
@@ -84,13 +86,22 @@ export interface ProjectsClient {
   ): Promise<[source: string, issues: [string, string][], more: boolean]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   /**
-   * Lists every committed change against `base`, up to 1000 files. Each file keeps its own
-   * preview state: a patch over 2 MiB, or past the 8 MiB comparison budget, is `tooLarge`.
+   * Lists the committed changes against `base` from one Git listing, up to 1000 files, with
+   * their counts. A file whose name cannot be previewed carries an `unavailable` reason.
    */
   taskCommittedDiff(
     selection: TaskCheckoutSelection,
     base: string,
   ): Promise<GitCommittedComparisonView>;
+  /**
+   * Reads one committed file against `base`. A patch over 2 MiB is `tooLarge`; a protected
+   * name or private-key content is `unavailable`, without content.
+   */
+  taskCommittedFile(
+    selection: TaskCheckoutSelection,
+    base: string,
+    path: string,
+  ): Promise<GitCommittedFileView>;
   taskBranchAction(
     selection: TaskCheckoutSelection,
     destination: string | null,
@@ -203,6 +214,8 @@ export const tauriProjects: ProjectsClient = {
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   taskCommittedDiff: (selection, base) =>
     unwrap(commands.projectTaskCommittedDiff(selection, base)),
+  taskCommittedFile: (selection, base, path) =>
+    unwrap(commands.projectTaskCommittedFile(selection, base, path)),
   taskBranchAction: (selection, destination, approved) =>
     unwrap(commands.projectTaskBranchAction(selection, destination, approved)),
   taskConflictResolution: (selection, path, approved) =>

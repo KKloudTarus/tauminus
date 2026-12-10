@@ -313,7 +313,9 @@ export const commands = {
 	projectTaskStatus: (selection: TaskCheckoutSelection) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("project_task_status", { selection })),
 	projectTaskPortInUse: (selection: TaskCheckoutSelection, port: number) => typedError<boolean, CommandError>(__TAURI_INVOKE("project_task_port_in_use", { selection, port })),
 	projectTaskDiff: (selection: TaskCheckoutSelection, path: string, scope: GitDiffScopeSpec) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("project_task_diff", { selection, path, scope })),
-	projectTaskCommittedDiff: (selection: TaskCheckoutSelection, base: string) => typedError<GitCommittedComparisonView_Serialize, CommandError>(__TAURI_INVOKE("project_task_committed_diff", { selection, base })),
+	projectTaskCommittedDiff: (selection: TaskCheckoutSelection, base: string) => typedError<GitCommittedComparisonView, CommandError>(__TAURI_INVOKE("project_task_committed_diff", { selection, base })),
+	/**  One committed file of the comparison, read on demand with the 2 MiB per-file limit. */
+	projectTaskCommittedFile: (selection: TaskCheckoutSelection, base: string, path: string) => typedError<GitCommittedFileView_Serialize, CommandError>(__TAURI_INVOKE("project_task_committed_file", { selection, base, path })),
 	projectTaskBranchAction: (selection: TaskCheckoutSelection, destination: string | null, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_branch_action", { selection, destination, approved })),
 	projectTaskConflictResolution: (selection: TaskCheckoutSelection, path: string, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_conflict_resolution", { selection, path, approved })),
 	projectTaskPullRequestText: (selection: TaskCheckoutSelection, base: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_pull_request_text", { selection, base })),
@@ -2298,30 +2300,50 @@ export type GitCommitView = {
 	fileCount: number | null,
 };
 
-/**  Committed task changes. Every listed file keeps its own preview state. */
-export type GitCommittedComparisonView = GitCommittedComparisonView_Serialize | GitCommittedComparisonView_Deserialize;
-
-/**  Committed task changes. Every listed file keeps its own preview state. */
-export type GitCommittedComparisonView_Deserialize = {
+/**  Committed task changes from one listing read. Previews load one file at a time. */
+export type GitCommittedComparisonView = {
 	mergeBase: string,
 	head: string,
-	files: GitDiffView_Deserialize[],
+	files: GitCommittedEntryView[],
 	/**  Changed files Git listed, including those omitted from `files`. */
 	totalFiles: number,
 	/**  `files` omits changed files past the listing limit. */
 	truncated: boolean,
 };
 
-/**  Committed task changes. Every listed file keeps its own preview state. */
-export type GitCommittedComparisonView_Serialize = {
+/**  One changed file of a committed comparison. The listing carries no file content. */
+export type GitCommittedEntryView = {
+	path: string,
+	stats: GitDiffStatsView,
+	/**  Why the file has no preview, such as a protected name or a name that is not UTF-8. */
+	unavailable: string | null,
+};
+
+/**  One committed file with the merge base and head it was read against. */
+export type GitCommittedFileView = GitCommittedFileView_Serialize | GitCommittedFileView_Deserialize;
+
+/**  One committed file with the merge base and head it was read against. */
+export type GitCommittedFileView_Deserialize = {
 	mergeBase: string,
 	head: string,
-	files: GitDiffView_Serialize[],
-	/**  Changed files Git listed, including those omitted from `files`. */
-	totalFiles: number,
-	/**  `files` omits changed files past the listing limit. */
-	truncated: boolean,
+	preview: GitCommittedPreviewView_Deserialize,
 };
+
+/**  One committed file with the merge base and head it was read against. */
+export type GitCommittedFileView_Serialize = {
+	mergeBase: string,
+	head: string,
+	preview: GitCommittedPreviewView_Serialize,
+};
+
+/**  The preview of one committed file. */
+export type GitCommittedPreviewView = GitCommittedPreviewView_Serialize | GitCommittedPreviewView_Deserialize;
+
+/**  The preview of one committed file. */
+export type GitCommittedPreviewView_Deserialize = ({ kind: "diff"; file: GitDiffView_Deserialize }) & { reason?: never } | ({ kind: "unavailable"; reason: string }) & { file?: never };
+
+/**  The preview of one committed file. */
+export type GitCommittedPreviewView_Serialize = ({ kind: "diff"; file: GitDiffView_Serialize }) & { reason?: never } | ({ kind: "unavailable"; reason: string }) & { file?: never };
 
 export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
 

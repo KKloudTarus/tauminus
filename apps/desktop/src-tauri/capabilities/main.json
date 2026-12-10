@@ -82,6 +82,7 @@
     "allow-project-task-port-in-use",
     "allow-project-task-diff",
     "allow-project-task-committed-diff",
+    "allow-project-task-committed-file",
     "allow-project-task-branch-action",
     "allow-project-task-conflict-resolution",
     "allow-project-task-pull-request-text",

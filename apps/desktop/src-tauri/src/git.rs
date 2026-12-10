@@ -305,13 +305,23 @@ impl From<FileDiff> for GitDiffView {
     }
 }
 
-/// Committed task changes. Every listed file keeps its own preview state.
+/// One changed file of a committed comparison. The listing carries no file content.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommittedEntryView {
+    path: String,
+    stats: GitDiffStatsView,
+    /// Why the file has no preview, such as a protected name or a name that is not UTF-8.
+    unavailable: Option<String>,
+}
+
+/// Committed task changes from one listing read. Previews load one file at a time.
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitCommittedComparisonView {
     merge_base: String,
     head: String,
-    files: Vec<GitDiffView>,
+    files: Vec<GitCommittedEntryView>,
     /// Changed files Git listed, including those omitted from `files`.
     total_files: u32,
     /// `files` omits changed files past the listing limit.
@@ -323,9 +333,55 @@ impl From<tauminus_app::CommittedComparison> for GitCommittedComparisonView {
         Self {
             merge_base: comparison.merge_base,
             head: comparison.head,
-            files: comparison.files.into_iter().map(Into::into).collect(),
+            files: comparison
+                .files
+                .into_iter()
+                .map(|entry| GitCommittedEntryView {
+                    path: entry.path,
+                    stats: entry.stats.into(),
+                    unavailable: entry.unavailable,
+                })
+                .collect(),
             total_files: u32::try_from(comparison.total_files).unwrap_or(u32::MAX),
             truncated: comparison.truncated,
+        }
+    }
+}
+
+/// The preview of one committed file.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum GitCommittedPreviewView {
+    Diff { file: GitDiffView },
+    Unavailable { reason: String },
+}
+
+/// One committed file with the merge base and head it was read against.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommittedFileView {
+    merge_base: String,
+    head: String,
+    preview: GitCommittedPreviewView,
+}
+
+impl From<tauminus_app::CommittedFile> for GitCommittedFileView {
+    fn from(file: tauminus_app::CommittedFile) -> Self {
+        Self {
+            merge_base: file.merge_base,
+            head: file.head,
+            preview: match file.preview {
+                tauminus_app::CommittedPreview::Diff(diff) => {
+                    GitCommittedPreviewView::Diff { file: diff.into() }
+                }
+                tauminus_app::CommittedPreview::Unavailable(reason) => {
+                    GitCommittedPreviewView::Unavailable { reason }
+                }
+            },
         }
     }
 }

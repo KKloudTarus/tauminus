@@ -9,12 +9,67 @@ import { Select } from "@/design/Select.tsx";
 import type { Workbench } from "@/app/workbench.ts";
 import { TaskFileReview } from "./TaskFileReview.tsx";
 import { visibleText } from "@/features/terminal/visible-text.ts";
-import type { GitDiffView, GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
-import type { ProjectView, TaskCheckoutSelection, TaskWorktreeView } from "@/ipc/projects.ts";
+import type { GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
+import type {
+  GitCommittedFileView,
+  ProjectView,
+  TaskCheckoutSelection,
+  TaskWorktreeView,
+} from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
 import type { ProjectsStore } from "./projects-store.ts";
 
 type Comparison = Awaited<ReturnType<ProjectsStore["taskCommittedDiff"]>>;
+
+/** Loads one committed file when it is selected, so a comparison never reads every patch. */
+function CommittedFilePreview({
+  shell,
+  hostId,
+  selection,
+  base,
+  comparison,
+  path,
+}: {
+  shell: Workbench;
+  hostId: string | null;
+  selection: TaskCheckoutSelection;
+  base: string;
+  comparison: Comparison;
+  path: string;
+}) {
+  const [read, setRead] = useState<{ file?: GitCommittedFileView; error?: string }>({});
+  useEffect(() => {
+    let current = true;
+    void shell.projects.taskCommittedFile(selection, base, path).then(
+      (file) => {
+        if (current) setRead({ file });
+      },
+      (error: unknown) => {
+        if (current) setRead({ error: messageOf(error) });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [shell.projects, selection, base, path]);
+  if (read.error) return <p role="alert">{read.error}</p>;
+  if (!read.file) return <output>Reading {visibleText(path)}…</output>;
+  if (read.file.mergeBase !== comparison.mergeBase || read.file.head !== comparison.head)
+    return <p role="alert">The branch changed. Refresh the comparison.</p>;
+  if (read.file.preview.kind === "unavailable")
+    return <p role="alert">{read.file.preview.reason}</p>;
+  return (
+    <TaskFileReview
+      hostId={hostId}
+      shell={shell}
+      selection={selection}
+      head={read.file.head}
+      path={path}
+      scope="head"
+      comparison={{ base, mergeBase: read.file.mergeBase, file: read.file.preview.file }}
+    />
+  );
+}
 
 function CheckoutResult({
   shell,
@@ -31,7 +86,7 @@ function CheckoutResult({
   const [status, setStatus] = useState<GitStatusView>();
   const [statusError, setStatusError] = useState<string>();
   const [committed, setCommitted] = useState<Comparison>();
-  const [committedFile, setCommittedFile] = useState<GitDiffView>();
+  const [committedPath, setCommittedPath] = useState<string>();
   const [commitError, setCommitError] = useState<string>();
   const [file, setFile] = useState<GitStatusEntryView>();
   useEffect(() => {
@@ -57,7 +112,7 @@ function CheckoutResult({
       current = false;
     };
   }, [reads, selection, base]);
-  const shown = committedFile ?? committed?.files[0];
+  const shown = committedPath ?? committed?.files.find((entry) => !entry.unavailable)?.path;
   return (
     <section aria-label={selection.branch}>
       <h3>{selection.branch}</h3>
@@ -120,25 +175,32 @@ function CheckoutResult({
                 </output>
               )}
               <ul aria-label="Committed files">
-                {committed.files.map((entry) => (
-                  <li key={entry.path}>
-                    <Button aria-pressed={shown === entry} onClick={() => setCommittedFile(entry)}>
-                      {visibleText(entry.path)}
-                      {entry.content.kind === "tooLarge" && " (preview too large)"}
-                    </Button>
+                {committed.files.map((entry, index) => (
+                  <li key={String(index) + entry.path}>
+                    {entry.unavailable ? (
+                      <span>
+                        {visibleText(entry.path)}: {entry.unavailable}
+                      </span>
+                    ) : (
+                      <Button
+                        aria-pressed={shown === entry.path}
+                        onClick={() => setCommittedPath(entry.path)}
+                      >
+                        {visibleText(entry.path)}
+                      </Button>
+                    )}
                   </li>
                 ))}
               </ul>
-              {shown && (
-                <TaskFileReview
-                  hostId={hostId}
-                  key={shown.path}
+              {shown !== undefined && (
+                <CommittedFilePreview
+                  key={shown}
                   shell={shell}
+                  hostId={hostId}
                   selection={selection}
-                  head={committed.head}
-                  path={shown.path}
-                  scope="head"
-                  comparison={{ base, mergeBase: committed.mergeBase, file: shown }}
+                  base={base}
+                  comparison={committed}
+                  path={shown}
                 />
               )}
             </>

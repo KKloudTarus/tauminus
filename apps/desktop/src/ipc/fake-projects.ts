@@ -754,6 +754,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       totalFiles: 0,
       truncated: false,
     }),
+    taskCommittedFile: async () => fail("invalid_argument", "This file has no committed change."),
     taskBranchAction: async () => {
       throw new Error("No Git repository");
     },

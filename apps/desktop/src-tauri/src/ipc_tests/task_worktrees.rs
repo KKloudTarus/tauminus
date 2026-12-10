@@ -496,6 +496,7 @@ fn reviewed_task_merge_refuses_a_checkout_that_claims_the_branch_at_dispatch() {
         at: PauseAt::MergeDispatch,
         entered: Notify::new(),
         release: Notify::new(),
+        diffs: std::sync::atomic::AtomicUsize::default(),
     });
     let actor = tauri::async_runtime::block_on(window(
         &f.scratch.0.join("config"),
@@ -946,6 +947,13 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
             json!({"selection":selection(tree), "base":"comparison-base"}),
         )
     };
+    let file = |tree: &serde_json::Value, path: &str| {
+        call(
+            &fixture.app,
+            "project_task_committed_file",
+            json!({"selection":selection(tree), "base":"comparison-base", "path":path}),
+        )
+    };
     for (tree, line) in [
         (&fixture.tree, "first committed line"),
         (&second, "second committed line"),
@@ -982,9 +990,17 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
         assert_eq!(result["head"], status["branch"]["oid"]);
         assert_eq!(result["totalFiles"], 1);
         assert_eq!(result["truncated"], false);
-        let file = &result["files"][0];
-        assert_eq!(file["path"], "tracked.txt");
-        let lines = file["content"]["hunks"][0]["lines"].as_array().unwrap();
+        assert_eq!(
+            result["files"],
+            json!([{"path":"tracked.txt","stats":{"additions":1,"deletions":1,"binary":false},"unavailable":null}])
+        );
+        let read = file(tree, "tracked.txt").unwrap();
+        assert_eq!(read["mergeBase"], result["mergeBase"]);
+        assert_eq!(read["head"], result["head"]);
+        assert_eq!(read["preview"]["kind"], "diff");
+        let lines = read["preview"]["file"]["content"]["hunks"][0]["lines"]
+            .as_array()
+            .unwrap();
         assert!(lines.iter().any(|line| line["text"] == format!("{own} committed line") && line["newLine"] == 1));
         assert!(
             !lines
@@ -1021,38 +1037,93 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
     std::fs::write(path.join("binary.dat"), [0, 1, 2, 3]).unwrap();
     run_test_git(path, &["add", "binary.dat"]);
     run_test_git(path, &["commit", "-m", "binary fixture"]);
-    assert!(
-        preview(&second).unwrap()["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["content"]["kind"] == "binary")
+    let listed = preview(&second).unwrap();
+    let binary = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "binary.dat")
+        .unwrap();
+    assert_eq!(binary["stats"]["binary"], true);
+    assert_eq!(
+        file(&second, "binary.dat").unwrap()["preview"]["file"]["content"]["kind"],
+        "binary"
     );
     std::fs::write(
         path.join("ordinary.txt"),
         "-----BEGIN PRIVATE KEY-----\nfixture-only\n",
     )
     .unwrap();
-    run_test_git(path, &["add", "ordinary.txt"]);
+    std::fs::write(path.join("id_ed25519"), "fixture-only protected name\n").unwrap();
+    run_test_git(path, &["add", "ordinary.txt", "id_ed25519"]);
     run_test_git(path, &["commit", "-m", "restricted preview fixture"]);
-    assert!(preview(&second).is_err());
+    // One sensitive file no longer fails the comparison. It is listed without content,
+    // and its preview is refused with a reason while the other files stay previewable.
+    let listed = preview(&second).unwrap();
+    let names: Vec<_> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["unavailable"].clone()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("binary.dat", json!(null)),
+            ("id_ed25519", json!("This file cannot be previewed.")),
+            ("ordinary.txt", json!(null)),
+            ("tracked.txt", json!(null)),
+        ]
+    );
+    for name in ["ordinary.txt", "id_ed25519"] {
+        let read = file(&second, name).unwrap();
+        assert_eq!(
+            read["preview"],
+            json!({"kind":"unavailable","reason":"This file cannot be previewed."})
+        );
+    }
+    assert_eq!(
+        file(&second, "tracked.txt").unwrap()["preview"]["kind"],
+        "diff"
+    );
+    // No response carries the protected bytes.
+    for response in [
+        listed,
+        file(&second, "ordinary.txt").unwrap(),
+        file(&second, "id_ed25519").unwrap(),
+    ] {
+        let text = response.to_string();
+        assert!(!text.contains("fixture-only"), "{text}");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+    }
     let first = Path::new(fixture.tree["path"].as_str().unwrap());
     run_test_git(first, &["switch", "-c", "replacement"]);
     assert!(preview(&fixture.tree).is_err());
+    assert!(file(&fixture.tree, "tracked.txt").is_err());
 }
 
-fn committed_preview(fixture: &RemovalFixture) -> serde_json::Value {
+fn committed_selection(fixture: &RemovalFixture) -> serde_json::Value {
+    json!({
+        "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+        "branch": fixture.tree["branch"], "path": fixture.tree["path"],
+        "identity": fixture.tree["identity"],
+    })
+}
+
+fn committed_listing(fixture: &RemovalFixture) -> serde_json::Value {
     call(
         &fixture.app,
         "project_task_committed_diff",
-        json!({
-            "selection": {
-                "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
-                "branch": fixture.tree["branch"], "path": fixture.tree["path"],
-                "identity": fixture.tree["identity"],
-            },
-            "base": "comparison-base",
-        }),
+        json!({"selection": committed_selection(fixture), "base": "comparison-base"}),
+    )
+    .unwrap()
+}
+
+fn committed_file(fixture: &RemovalFixture, path: &str) -> serde_json::Value {
+    call(
+        &fixture.app,
+        "project_task_committed_file",
+        json!({"selection": committed_selection(fixture), "base": "comparison-base", "path": path}),
     )
     .unwrap()
 }
@@ -1066,8 +1137,10 @@ fn wide_lines(count: usize) -> String {
     })
 }
 
+#[cfg(unix)]
 #[test]
-fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
+fn committed_task_comparison_lists_every_file_and_previews_one_at_a_time() {
+    use std::os::unix::ffi::OsStrExt as _;
     let fixture = RemovalFixture::new("task-committed-many-files");
     run_test_git(&fixture.root, &["branch", "comparison-base"]);
     let path = Path::new(fixture.tree["path"].as_str().unwrap());
@@ -1078,48 +1151,56 @@ fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
         )
         .unwrap();
     }
-    // Single-line bundles sort with the one-line files. Each fits the 2 MiB per-file limit;
-    // together they pass the 8 MiB budget, so only the one read after the budget ran low
-    // stays listed without hunks. The two-line file read after them still fits.
-    for i in 0..5 {
-        let line = format!("{i}{}\n", "b".repeat(1_900_000));
-        std::fs::write(path.join(format!("wide-{i}.js")), line).unwrap();
-    }
-    std::fs::write(path.join("zz-two-lines.txt"), "first\nsecond\n").unwrap();
-    // Past the per-file limit whatever the budget: one long line and many wide lines.
+    // A patch just under the 2 MiB per-file limit keeps its hunks. Two files pass it.
+    std::fs::write(path.join("wide.js"), format!("{}\n", "b".repeat(1_900_000))).unwrap();
     std::fs::write(path.join("long-line.txt"), "l".repeat(2_500_000)).unwrap();
     std::fs::write(path.join("huge.txt"), wide_lines(16_000)).unwrap();
     std::fs::write(path.join("image.bin"), [0_u8, 1, 2, 3, 0, 255]).unwrap();
+    // A name that is not UTF-8 is listed, unavailable, without failing the listing.
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::write(path.join(odd), "odd\n").unwrap();
     run_test_git(path, &["add", "--all"]);
     run_test_git(path, &["commit", "-m", "many committed files"]);
 
-    let result = committed_preview(&fixture);
+    let result = committed_listing(&fixture);
     let files = result["files"].as_array().unwrap();
-    assert_eq!(files.len(), 138);
-    assert_eq!(result["totalFiles"], 138);
+    assert_eq!(files.len(), 134);
+    assert_eq!(result["totalFiles"], 134);
     assert_eq!(result["truncated"], false);
     let by_path = |name: &str| files.iter().find(|f| f["path"] == name).unwrap();
-    let last_small = by_path("small-128.txt");
-    assert_eq!(last_small["content"]["kind"], "patch");
-    let line = &last_small["content"]["hunks"][0]["lines"][0];
+    assert_eq!(
+        by_path("huge.txt")["stats"],
+        json!({"additions":16_000,"deletions":0,"binary":false})
+    );
+    assert_eq!(by_path("image.bin")["stats"]["binary"], true);
+    let odd = files
+        .iter()
+        .find(|f| f["path"] == "caf\u{fffd}.txt")
+        .unwrap();
+    assert_eq!(odd["unavailable"], "The filename is not UTF-8.");
+    // Listing reads no file content.
+    assert!(files.iter().all(|f| f.get("content").is_none()));
+
+    let small = committed_file(&fixture, "small-128.txt");
+    assert_eq!(
+        (&small["mergeBase"], &small["head"]),
+        (&result["mergeBase"], &result["head"])
+    );
+    let line = &small["preview"]["file"]["content"]["hunks"][0]["lines"][0];
     assert_eq!(
         (&line["kind"], &line["newLine"], &line["text"]),
         (&json!("addition"), &json!(1), &json!("line 128"))
     );
-    for i in 0..4 {
-        assert_eq!(by_path(&format!("wide-{i}.js"))["content"]["kind"], "patch");
-    }
-    let two = &by_path("zz-two-lines.txt")["content"];
-    assert_eq!(two["kind"], "patch");
-    assert_eq!(two["hunks"][0]["lines"][1]["text"], "second");
-    for (name, additions) in [("wide-4.js", 1), ("long-line.txt", 1), ("huge.txt", 16_000)] {
-        let content = &by_path(name)["content"];
+    assert_eq!(
+        committed_file(&fixture, "wide.js")["preview"]["file"]["content"]["kind"],
+        "patch"
+    );
+    for name in ["long-line.txt", "huge.txt"] {
+        let content = &committed_file(&fixture, name)["preview"]["file"]["content"];
         assert_eq!(content["kind"], "tooLarge", "{name}");
-        assert_eq!(content["stats"]["additions"], additions, "{name}");
         assert!(content.get("hunks").is_none());
     }
-    assert_eq!(by_path("image.bin")["content"]["kind"], "binary");
-    // Git order is kept for display even though previews are admitted smallest first.
+    // Git order is kept for display.
     let names: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
     let mut sorted = names.clone();
     sorted.sort_unstable();
@@ -1127,7 +1208,7 @@ fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
 }
 
 #[test]
-fn committed_task_comparison_reports_files_past_the_listing_limit() {
+fn committed_task_listing_is_one_git_diff_and_reports_files_past_the_limit() {
     let fixture = RemovalFixture::new("task-committed-listing-limit");
     run_test_git(&fixture.root, &["branch", "comparison-base"]);
     let path = Path::new(fixture.tree["path"].as_str().unwrap());
@@ -1138,18 +1219,51 @@ fn committed_task_comparison_reports_files_past_the_listing_limit() {
     run_test_git(path, &["add", "--all"]);
     run_test_git(path, &["commit", "-m", "past the listing limit"]);
 
-    let result = committed_preview(&fixture);
-    let files = result["files"].as_array().unwrap();
-    assert_eq!(files.len(), tauminus_app::MAX_COMMITTED_FILES);
-    assert_eq!(result["totalFiles"], total);
-    assert_eq!(result["truncated"], true);
-    assert_eq!(files[0]["path"], "f00000.txt");
-    let last = files.last().unwrap();
-    assert_eq!(
-        last["path"],
-        format!("f{:05}.txt", tauminus_app::MAX_COMMITTED_FILES - 1)
-    );
-    assert_eq!(last["content"]["kind"], "patch");
+    let local = Arc::new(LocalHost::new());
+    let gate = Arc::new(Gate {
+        at: PauseAt::MergeDispatch,
+        entered: Notify::new(),
+        release: Notify::new(),
+        diffs: std::sync::atomic::AtomicUsize::default(),
+    });
+    tauri::async_runtime::block_on(async {
+        let actor = window(
+            &fixture.scratch.0.join("config"),
+            Arc::clone(&local),
+            Arc::new(PausedGit {
+                local,
+                gate: Arc::clone(&gate),
+            }),
+        )
+        .await;
+        let checked = actor
+            .task_read_checkout(
+                &ProjectId::parse(fixture.project["id"].as_str().unwrap()).unwrap(),
+                fixture.project["path"].as_str().unwrap(),
+                "task/review",
+                path.to_str().unwrap(),
+                fixture.tree["identity"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let listed = checked.committed_diff("comparison-base").await.unwrap();
+        assert_eq!(listed.files.len(), tauminus_app::MAX_COMMITTED_FILES);
+        assert_eq!(listed.total_files, total);
+        assert!(listed.truncated);
+        assert_eq!(listed.files[0].path, "f00000.txt");
+        // 1002 files cost one `git diff`, whatever the file count.
+        assert_eq!(gate.diffs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let file = checked
+            .committed_file("comparison-base", "f00999.txt")
+            .await
+            .unwrap();
+        assert!(matches!(
+            file.preview,
+            tauminus_app::CommittedPreview::Diff(ref diff) if diff.path == "f00999.txt"
+        ));
+        // One preview adds one `git diff` for that file only.
+        assert_eq!(gate.diffs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    });
 }
 
 #[test]
@@ -1164,6 +1278,7 @@ fn reviewed_committed_task_patch_refuses_a_base_that_moves_during_the_read() {
         at: PauseAt::ComparisonRead,
         entered: Notify::new(),
         release: Notify::new(),
+        diffs: std::sync::atomic::AtomicUsize::default(),
     });
     tauri::async_runtime::block_on(async {
         let actor = window(
@@ -1687,6 +1802,7 @@ impl RemovalFixture {
             at: PauseAt::RemovalDispatch,
             entered: Notify::new(),
             release: Notify::new(),
+            diffs: std::sync::atomic::AtomicUsize::default(),
         });
         let actor = tauri::async_runtime::block_on(window(
             &self.scratch.0.join("config"),
@@ -1757,6 +1873,8 @@ struct Gate {
     at: PauseAt,
     entered: Notify,
     release: Notify,
+    /// Git diff processes dispatched through this gate.
+    diffs: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate {
@@ -1867,6 +1985,11 @@ impl BoundHostExec for PausedCheckout {
                 .any(|args| args == ["worktree", "add"])
             {
                 self.gate.pause(PauseAt::CheckoutAdd).await;
+            }
+            if request.argv.iter().any(|arg| arg == "diff") {
+                self.gate
+                    .diffs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             // The committed comparison lists its files once with numstat and no patch.
             if request.argv.iter().any(|arg| arg == "--numstat")
@@ -2164,6 +2287,7 @@ fn saved_project_ownership_orders_task_checkout_against_other_windows() {
             at,
             entered: Notify::new(),
             release: Notify::new(),
+            diffs: std::sync::atomic::AtomicUsize::default(),
         });
         let local = Arc::new(LocalHost::new());
         let actor = tauri::async_runtime::block_on(window(

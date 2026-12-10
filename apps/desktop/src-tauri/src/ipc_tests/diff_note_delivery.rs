@@ -272,7 +272,10 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         let path = Path::new(tree["path"].as_str().unwrap());
         let selection = json!({"projectId":project,"projectPath":folder,"path":path,"branch":tree["branch"],"identity":tree["identity"]});
         std::fs::write(path.join("shared.txt"), format!("{name}\n")).unwrap();
-        run_test_git(path, &["commit", "-am", "edit shared line"]);
+        // A file past the 2 MiB preview limit in the same range leaves the note unaffected.
+        std::fs::write(path.join("bundle.js"), "b".repeat(2_500_000)).unwrap();
+        run_test_git(path, &["add", "--all"]);
+        run_test_git(path, &["commit", "-m", "edit shared line"]);
         (open(path, Some(&selection)), selection)
     };
     let (sibling, _) = make("second");
@@ -283,7 +286,25 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         json!({"selection":selection,"base":"task-base"}),
     )
     .unwrap();
-    let file = &diff["files"][0];
+    assert_eq!(diff["totalFiles"], 2);
+    let large = call(
+        &app,
+        "project_task_committed_file",
+        json!({"selection":selection,"base":"task-base","path":"bundle.js"}),
+    )
+    .unwrap();
+    assert_eq!(large["preview"]["file"]["content"]["kind"], "tooLarge");
+    let read = call(
+        &app,
+        "project_task_committed_file",
+        json!({"selection":selection,"base":"task-base","path":"shared.txt"}),
+    )
+    .unwrap();
+    assert_eq!(
+        (&read["mergeBase"], &read["head"]),
+        (&diff["mergeBase"], &diff["head"])
+    );
+    let file = &read["preview"]["file"];
     let lines = file["content"]["hunks"][0]["lines"].as_array().unwrap();
     let added = lines
         .iter()

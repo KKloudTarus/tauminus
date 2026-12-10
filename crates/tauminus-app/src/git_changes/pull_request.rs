@@ -12,11 +12,18 @@ use tauminus_domain::{
     git_status::{DiffStats, FileDiff, visit_numstat_z},
 };
 
-/// Changed files listed in one committed comparison. Each listed file is read separately.
+/// Changed files listed in one committed comparison. Previews are read one file at a time.
 pub const MAX_COMMITTED_FILES: usize = 1000;
-/// Patch bytes kept across the previews of one committed comparison. One file keeps at most
-/// `MAX_DIFF_BYTES`; a file past either limit stays listed with its counts and no hunks.
-pub const MAX_COMMITTED_PREVIEW_BYTES: usize = 4 * MAX_DIFF_BYTES;
+
+/// One changed file of a committed comparison, described by the listing alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedEntry {
+    /// The repository path, or a lossy rendering when Git reported a name that is not UTF-8.
+    pub path: String,
+    pub stats: DiffStats,
+    /// Why this file has no preview. The listing never carries file content.
+    pub unavailable: Option<String>,
+}
 
 /// Committed changes from the merge base to the task branch head.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,18 +31,31 @@ pub struct CommittedComparison {
     pub merge_base: String,
     pub head: String,
     /// Changed files in Git order, at most `MAX_COMMITTED_FILES`.
-    pub files: Vec<FileDiff>,
+    pub files: Vec<CommittedEntry>,
     /// Changed files Git listed. Past the listing byte limit this counts complete records only.
     pub total_files: usize,
     /// Set when `files` omits changed files.
     pub truncated: bool,
 }
 
-struct CommittedFiles {
-    files: Vec<FileDiff>,
-    total: usize,
-    truncated: bool,
+/// The preview of one committed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedPreview {
+    /// A patch, or `TooLarge` without hunks past the 2 MiB per-file limit.
+    Diff(FileDiff),
+    /// The file cannot be previewed, for the given reason. No content is returned.
+    Unavailable(String),
 }
+
+/// One committed file read against the current merge base and head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedFile {
+    pub merge_base: String,
+    pub head: String,
+    pub preview: CommittedPreview,
+}
+
+const PROTECTED_FILE: &str = "This file cannot be previewed.";
 
 struct BranchRange {
     base_ref: String,
@@ -71,6 +91,7 @@ impl GitChanges {
         let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, false, pins).await?;
         host.pull_request_text(base).await
     }
+    /// List the committed changes against `base` with one numstat read.
     pub(crate) async fn task_committed_diff(
         &self,
         id: &ProjectId,
@@ -82,14 +103,39 @@ impl GitChanges {
         let _operation = state.operation.lock().await;
         let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins).await?;
         let range = host.branch_range(base).await?;
-        let listed = host.committed_patch(&range.ancestor, &range.head).await?;
+        let (files, total_files, capped) =
+            host.committed_listing(&range.ancestor, &range.head).await?;
         host.confirm_range(&range).await?;
         Ok(CommittedComparison {
             merge_base: range.ancestor,
             head: range.head,
-            files: listed.files,
-            total_files: listed.total,
-            truncated: listed.truncated,
+            truncated: capped || total_files > files.len(),
+            files,
+            total_files,
+        })
+    }
+
+    /// Read one committed file against `base`, with the 2 MiB per-file limit.
+    pub(crate) async fn task_committed_file(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        base: &str,
+        path: &str,
+        pins: &[crate::ports::PathPin],
+    ) -> Result<CommittedFile, GitError> {
+        let state = self.project(id, scope)?;
+        let _operation = state.operation.lock().await;
+        let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins).await?;
+        let range = host.branch_range(base).await?;
+        let preview = host
+            .committed_preview(&range.ancestor, &range.head, path)
+            .await?;
+        host.confirm_range(&range).await?;
+        Ok(CommittedFile {
+            merge_base: range.ancestor,
+            head: range.head,
+            preview,
         })
     }
 }
@@ -233,64 +279,14 @@ impl GitHost<'_> {
         ))
     }
 
-    /// List every changed path once, then read each preview with its own size limit.
-    ///
-    /// Previews are admitted smallest first by changed line count. A preview that does not
-    /// fit the remaining budget is skipped alone, so a small change later in the order still
-    /// gets its hunks. Each listed text file costs one Git process (two when the private-key
-    /// check needs full context); binary files are described from the listing.
-    async fn committed_patch(&self, old: &str, head: &str) -> Result<CommittedFiles, GitError> {
-        let (listed, total, capped) = self.committed_listing(old, head).await?;
-        let mut paths = Vec::with_capacity(listed.len());
-        for (name, stats) in &listed {
-            let path = std::str::from_utf8(name)
-                .map_err(|_| GitError::Unavailable("A changed filename is not UTF-8.".into()))?;
-            super::operand(self.repo().identity.toplevel.family(), path)?;
-            if super::protected_git_filename(path) {
-                return Err(GitError::Unavailable(
-                    "This file cannot be previewed.".into(),
-                ));
-            }
-            paths.push((path, *stats));
-        }
-        let mut order: Vec<usize> = (0..paths.len()).collect();
-        order.sort_by_key(|&i| {
-            let stats = paths[i].1;
-            (
-                stats.binary,
-                u64::from(stats.additions) + u64::from(stats.deletions),
-            )
-        });
-        let mut previews: Vec<Option<FileDiff>> = vec![None; paths.len()];
-        let mut budget = MAX_COMMITTED_PREVIEW_BYTES;
-        for i in order {
-            let (path, stats) = paths[i];
-            previews[i] = Some(if stats.binary {
-                FileDiff {
-                    metadata: Vec::new(),
-                    path: path.to_owned(),
-                    orig_path: None,
-                    content: tauminus_domain::git_status::DiffContent::Binary { stats },
-                }
-            } else {
-                self.committed_file(old, head, path, stats, &mut budget)
-                    .await?
-            });
-        }
-        Ok(CommittedFiles {
-            files: previews.into_iter().flatten().collect(),
-            total,
-            truncated: capped || total > listed.len(),
-        })
-    }
-
     /// The first `MAX_COMMITTED_FILES` changed paths with their counts, the number of complete
-    /// records Git listed, and whether the listing reached its byte limit.
+    /// records Git listed, and whether the listing reached its byte limit. A name that cannot
+    /// be previewed is listed as unavailable; the listing itself never fails on one file.
     async fn committed_listing(
         &self,
         old: &str,
         head: &str,
-    ) -> Result<(Vec<(Vec<u8>, DiffStats)>, usize, bool), GitError> {
+    ) -> Result<(Vec<CommittedEntry>, usize, bool), GitError> {
         let listing = check(
             self.runner
                 .read(
@@ -322,28 +318,50 @@ impl GitHost<'_> {
         } else {
             &listing.stdout[..]
         };
+        let family = self.repo().identity.toplevel.family();
         let mut total = 0_usize;
-        let mut listed = Vec::new();
-        visit_numstat_z(complete, |path, _, stats| {
+        let mut files = Vec::new();
+        visit_numstat_z(complete, |name, _, stats| {
             total += 1;
-            if listed.len() < MAX_COMMITTED_FILES {
-                listed.push((path.to_vec(), stats));
+            if files.len() >= MAX_COMMITTED_FILES {
+                return;
             }
+            let (path, unavailable) = match std::str::from_utf8(name) {
+                Err(_) => (
+                    String::from_utf8_lossy(name).into_owned(),
+                    Some("The filename is not UTF-8.".to_owned()),
+                ),
+                Ok(path) if super::operand(family, path).is_err() => (
+                    path.to_owned(),
+                    Some("The filename is not valid on this host.".to_owned()),
+                ),
+                Ok(path) if super::protected_git_filename(path) => {
+                    (path.to_owned(), Some(PROTECTED_FILE.to_owned()))
+                }
+                Ok(path) => (path.to_owned(), None),
+            };
+            files.push(CommittedEntry {
+                path,
+                stats,
+                unavailable,
+            });
         })?;
-        Ok((listed, total, capped))
+        Ok((files, total, capped))
     }
 
-    /// Read one committed file. A patch over the per-file limit, or over what is left of
-    /// `budget`, is returned without hunks; otherwise its bytes are taken from `budget`.
-    async fn committed_file(
+    /// Read one committed file. A patch over the per-file limit comes back without hunks;
+    /// a protected name or private-key content comes back unavailable, without content.
+    async fn committed_preview(
         &self,
         old: &str,
         head: &str,
         path: &str,
-        stats: DiffStats,
-        budget: &mut usize,
-    ) -> Result<FileDiff, GitError> {
-        use tauminus_domain::git_status::{DiffContent, parse_diff_with_numstat};
+    ) -> Result<CommittedPreview, GitError> {
+        use tauminus_domain::git_status::parse_diff_with_numstat;
+        super::operand(self.repo().identity.toplevel.family(), path)?;
+        if super::protected_git_filename(path) {
+            return Ok(CommittedPreview::Unavailable(PROTECTED_FILE.to_owned()));
+        }
         let mut args = super::diff_args();
         args.extend(["--no-renames", "--numstat", old, head, "--"]);
         let exact = super::exact_diff_pathspec(path);
@@ -357,16 +375,17 @@ impl GitHost<'_> {
             .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
         let output = check(self.runner.read_request(request.clone()).await?, false)?;
         let cut = output.truncated || output.stopped_at_cap;
-        let mut diff = parse_diff_with_numstat(path, &output.stdout, cut)?;
-        self.check_diff_content(&diff, &output, request, false)
-            .await?;
-        if let DiffContent::TooLarge { stats: kept, .. } = &mut diff.content {
-            kept.get_or_insert(stats);
-        } else if output.stdout.len() > *budget {
-            diff = FileDiff::oversized(path, Some(stats));
-        } else {
-            *budget -= output.stdout.len();
+        let diff = parse_diff_with_numstat(path, &output.stdout, cut)?;
+        match self
+            .check_diff_content(&diff, &output, request, false)
+            .await
+        {
+            Ok(()) => Ok(CommittedPreview::Diff(diff)),
+            // The private-key check refuses with this message; keep the reason, drop the patch.
+            Err(GitError::Unavailable(reason)) if reason == PROTECTED_FILE => {
+                Ok(CommittedPreview::Unavailable(reason))
+            }
+            Err(error) => Err(error),
         }
-        Ok(diff)
     }
 }

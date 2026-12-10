@@ -74,8 +74,9 @@ pub use forwards::{
     RuleState, StartError, Ticket,
 };
 pub use git_changes::{
-    CachedGitStatus, CommitResult, CommittedComparison, GitChanges, GitError, MAX_COMMITTED_FILES,
-    MAX_COMMITTED_PREVIEW_BYTES, ProjectScopeFence, ScopeFenceGuard,
+    CachedGitStatus, CommitResult, CommittedComparison, CommittedEntry, CommittedFile,
+    CommittedPreview, GitChanges, GitError, MAX_COMMITTED_FILES, ProjectScopeFence,
+    ScopeFenceGuard,
 };
 pub use host_access::{
     BookLogins, HostLoginError, LoginSource, PlainStaging, Routed, SshBroker, SshHosts,

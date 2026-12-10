@@ -478,6 +478,7 @@ fn change_at_dispatch(
         at: PauseAt::CheckoutAdd,
         entered: Notify::new(),
         release: Notify::new(),
+        diffs: std::sync::atomic::AtomicUsize::default(),
     });
     let local = Arc::new(LocalHost::new());
     let projects = tauri::async_runtime::block_on(window(
@@ -683,9 +684,9 @@ fn branch_exists(root: &Path, branch: &str) -> bool {
 fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     use super::{Gate, LocalHost, Notify, PauseAt, PausedGit, ProjectId, window};
     use std::{sync::Arc, time::Duration};
+    type Change<'a> = &'a dyn Fn(&Path);
 
     let root = f.root.clone();
-    type Change<'a> = &'a dyn Fn(&Path);
     let cases: [(&str, PauseAt, Change<'_>); 2] = [
         (
             "other-untracked",
@@ -703,6 +704,7 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
             at,
             entered: Notify::new(),
             release: Notify::new(),
+            diffs: std::sync::atomic::AtomicUsize::default(),
         });
         let local = Arc::new(LocalHost::new());
         let projects = tauri::async_runtime::block_on(window(

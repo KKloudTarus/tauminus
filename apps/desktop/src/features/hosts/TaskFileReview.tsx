@@ -20,7 +20,7 @@ import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import { diffNoteByteLength, MAX_DIFF_NOTE_BYTES } from "@/ipc/diff-notes.ts";
 import type { GitClient, GitDiffScopeSpec, GitDiffView } from "@/ipc/git.ts";
-import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
+import type { GitCommittedFileView, TaskCheckoutSelection } from "@/ipc/projects.ts";
 
 /** A task note is drafted against the selected checkout and line, never the parent project's notes. */
 export function TaskFileReview({
@@ -252,37 +252,52 @@ export function TaskFileReview({
                   sourceProblem: changed,
                   verifySource: async () => {
                     setCanCancel(true);
-                    const ranges = new Map<
-                      string,
-                      Awaited<ReturnType<typeof shell.projects.taskCommittedDiff>>
-                    >();
-                    for (const note of preview.notes) {
-                      let diff: GitDiffView | undefined;
-                      let currentHead: string | null;
-                      if (note.base) {
-                        const range =
-                          ranges.get(note.base) ??
-                          (await shell.projects.taskCommittedDiff(selection, note.base));
-                        ranges.set(note.base, range);
-                        currentHead = range.head;
-                        if (range.mergeBase === note.mergeBase)
-                          diff = range.files.find((file) => file.path === note.path);
-                      } else {
-                        diff = await shell.projects.taskDiff(selection, note.path, note.scope);
-                        const status = await shell.projects.taskStatus(selection);
-                        currentHead =
-                          status.stale || status.branch.name !== selection.branch
-                            ? null
-                            : status.branch.oid;
+                    // Re-read only the files that carry notes, each one once.
+                    const committed = new Map<string, Promise<GitCommittedFileView>>();
+                    const readCommitted = (note: TaskLineDraft & { base: string }) => {
+                      const key = JSON.stringify([note.base, note.path]);
+                      let read = committed.get(key);
+                      if (!read) {
+                        read = shell.projects.taskCommittedFile(selection, note.base, note.path);
+                        committed.set(key, read);
                       }
-                      if (
-                        changed() ||
-                        !diff ||
-                        currentHead !== note.head ||
-                        !matchesLine(diff, note.path, note.anchor)
-                      )
-                        return "The reviewed checkout or line changed. Review the diff again.";
+                      return read;
+                    };
+                    const lines = await Promise.all(
+                      preview.notes.map(async (note) => {
+                        if (note.base) {
+                          const read = await readCommitted({ ...note, base: note.base });
+                          return (
+                            read.mergeBase === note.mergeBase &&
+                            read.head === note.head &&
+                            read.preview.kind === "diff" &&
+                            matchesLine(read.preview.file, note.path, note.anchor)
+                          );
+                        }
+                        const diff = await shell.projects.taskDiff(
+                          selection,
+                          note.path,
+                          note.scope,
+                        );
+                        return matchesLine(diff, note.path, note.anchor) ? note.head : false;
+                      }),
+                    );
+                    // The working tree head is read after its diffs, as one status read.
+                    const working = lines.filter((line) => typeof line === "string");
+                    let currentHead: string | null = null;
+                    if (working.length) {
+                      const status = await shell.projects.taskStatus(selection);
+                      currentHead =
+                        status.stale || status.branch.name !== selection.branch
+                          ? null
+                          : status.branch.oid;
                     }
+                    if (
+                      changed() ||
+                      lines.some((line) => line === false) ||
+                      working.some((noteHead) => noteHead !== currentHead)
+                    )
+                      return "The reviewed checkout or line changed. Review the diff again.";
                     setCanCancel(false);
                     return undefined;
                   },
