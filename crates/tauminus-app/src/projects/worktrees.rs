@@ -3,6 +3,7 @@
 
 #[cfg(all(test, unix))]
 mod issue_membership_tests;
+mod branch_actions;
 mod linear;
 mod setup;
 
@@ -83,6 +84,28 @@ impl std::fmt::Debug for TaskCheckout {
 }
 
 impl TaskCheckout {
+    /// Preview the saved contents of a conflicted file or apply the exact approved resolution.
+    ///
+    /// # Errors
+    /// Returns an error if the file, index or checkout changed or Git declined the update.
+    pub async fn review_conflict(
+        &self,
+        path: &str,
+        approved: Option<&str>,
+        filesystem: Arc<dyn ProjectFs>,
+    ) -> Result<String, GitError> {
+        self.git
+            .task_conflict(
+                &self.project,
+                filesystem,
+                &self.scope,
+                &self.pins,
+                path,
+                approved,
+            )
+            .await
+    }
+
     pub async fn status(&self) -> Result<GitStatus, GitError> {
         let status = self
             .git
@@ -154,6 +177,26 @@ impl TaskCheckout {
 
 #[derive(Debug, Error)]
 pub enum TaskWorktreeError {
+    #[error(
+        "Choose an HTTPS origin without embedded credentials, or a Git service on the loopback interface."
+    )]
+    PushDestination,
+    #[error("Choose an existing local branch with an exact Git branch name.")]
+    ActionInput,
+    #[error("The source or destination changed. Review the action again.")]
+    ActionChanged,
+    #[error("The destination is already at the task commit.")]
+    ActionUpToDate,
+    #[error("The destination has diverged. A fast-forward is unavailable.")]
+    ActionDiverged,
+    #[error("The destination branch is checked out. Select an inactive integration branch.")]
+    ActionCheckedOut,
+    #[error("Git could not confirm the operation. Refresh both branches before retrying.")]
+    ActionFailed,
+    #[error(
+        "Git started this update, but its final result is unknown. Refresh the destination before retrying."
+    )]
+    ActionUnconfirmed,
     #[error(transparent)]
     Project(#[from] ProjectsError),
     #[error("Choose a local project whose folder is the root of a Git working tree.")]
@@ -566,19 +609,10 @@ impl Projects {
         expected_path: &str,
         host: &HostRef,
     ) -> Result<String, TaskWorktreeError> {
-        let (_, root, identity, _) = self.remote_task_source(id, expected_path, host).await?;
-        let (_guard, saved) = self
-            .store
-            .hold_project(id)
-            .await
-            .map_err(ProjectsError::from)?;
-        if !saved.is_some_and(|p| p.host == *host && p.path == root) {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
-        Ok(identity)
+        Ok(self.remote_worktree_setup(id, expected_path, host).await?.0)
     }
 
-    /// Create on the reviewed SSH connection. Setup executables are local-only.
+    /// Create the reviewed SSH checkout without executing setup commands.
     pub async fn create_remote_task_worktree(
         &self,
         id: &ProjectId,
@@ -587,16 +621,9 @@ impl Projects {
         name: &str,
         reviewed: &str,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
-        if !task_name(name) {
-            return Err(TaskWorktreeError::Name);
-        }
-        let (bound, root, identity, pins) =
-            self.remote_task_source(id, expected_path, host).await?;
-        if identity != reviewed {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
-        self.add_task_checkout(id, host, &root, name, None, &pins, None, bound.as_ref())
+        self.create_remote_with_setup(id, expected_path, host, name, reviewed, None)
             .await
+            .map(|(tree, _)| tree)
     }
 
     /// Git's registered worktrees are the source of truth, including after restart.

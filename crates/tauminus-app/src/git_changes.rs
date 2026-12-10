@@ -29,6 +29,7 @@ use crate::ports::{
 };
 use crate::project_files::ProjectScope;
 mod pull_request;
+mod task_conflict;
 
 const SMALL_OUTPUT: usize = 16 * 1024;
 const MAX_BATCH_BYTES: usize = 6 * 1024;
@@ -2448,6 +2449,7 @@ impl<'a> GitHost<'a> {
             }
         };
         let index_transaction = Some(GitIndexTransaction {
+            reviewed_index: None,
             git_dir: identity.git_dir.as_str().to_owned(),
             common_dir: identity.common_dir.as_str().to_owned(),
             symbolic_ref,

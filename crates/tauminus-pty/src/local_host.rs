@@ -198,7 +198,7 @@ struct LocalBoundExec {
 }
 
 impl BoundHostExec for LocalBoundExec {
-    fn run_local_setup(
+    fn run_worktree_setup(
         &self,
         request: ExecRequest,
         directory: String,
@@ -242,6 +242,18 @@ impl BoundHostExec for LocalBoundExec {
         Box::pin(async move { directory_pin(Path::new(path)).map(Some) })
     }
 
+    fn fingerprint_git_index<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<tauminus_app::ports::GitIndexFingerprint, ExecError>> {
+        let path = PathBuf::from(path);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || fingerprint_git_index(&path))
+                .await
+                .map_err(|e| ExecError::ScopeChanged(e.to_string()))?
+        })
+    }
+
     fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
         let path = path.to_owned();
         Box::pin(async move {
@@ -276,6 +288,46 @@ impl BoundHostExec for LocalBoundExec {
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.slots, request, cancel, None)
+    }
+
+    fn run_git_branch_merge(
+        &self,
+        request: ExecRequest,
+        common: String,
+        destination: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        git_reservation::merge(Arc::clone(&self.slots), request, common, destination)
+    }
+
+    fn run_git_transport(
+        &self,
+        mut request: ExecRequest,
+        common: String,
+        sha256: bool,
+        dispatch: Option<tauminus_app::ports::LocalSetupDispatch>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let isolated = GitSnapshotDir::transport(Path::new(&common), sha256)?;
+            let path = isolated
+                .path()
+                .to_str()
+                .ok_or_else(|| ExecError::Spawn("Invalid temporary Git directory".into()))?;
+            request.argv.splice(
+                1..1,
+                [
+                    "--git-dir".to_owned(),
+                    path.to_owned(),
+                    "-C".to_owned(),
+                    path.to_owned(),
+                ],
+            );
+            if let Some(dispatch) = dispatch {
+                let dir = (path.to_owned(), directory_pin(isolated.path())?, dispatch);
+                local_run_at(&self.slots, request, None, Some(dir), None).await
+            } else {
+                local_run(&self.slots, request, None, None).await
+            }
+        })
     }
 
     fn run_worktree_move(
@@ -414,6 +466,52 @@ fn inspect_file(path: &str) -> Result<Option<PinnedFile>, ExecError> {
         generation,
         bytes,
     }))
+}
+
+fn fingerprint_git_index(
+    path: &Path,
+) -> Result<tauminus_app::ports::GitIndexFingerprint, ExecError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let changed = || {
+        ExecError::ScopeChanged("The Git index changed or exceeds the index snapshot limit.".into())
+    };
+    let (file, id) = open_pinned_file(path).map_err(|_| changed())?;
+    let meta = file.metadata().map_err(|_| changed())?;
+    if meta.len() > MAX_GIT_INDEX_SNAPSHOT_BYTES {
+        return Err(changed());
+    }
+    let mut input = (&file).take(meta.len() + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16384];
+    let mut size = 0;
+    loop {
+        let n = input.read(&mut buffer).map_err(|_| changed())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        size += n as u64;
+    }
+    let current = file.metadata().map_err(|_| changed())?;
+    if size != meta.len()
+        || current.len() != size
+        || current.modified().map_err(|_| changed())? != meta.modified().map_err(|_| changed())?
+        || open_pinned_file(path).map_err(|_| changed())?.1 != id
+    {
+        return Err(changed());
+    }
+    Ok(tauminus_app::ports::GitIndexFingerprint {
+        id,
+        sha256: hash
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut out, byte| {
+                use std::fmt::Write as _;
+                write!(out, "{byte:02x}").expect("writing a String");
+                out
+            }),
+    })
 }
 
 /// Stream the digest with constant working memory. Configs can exceed the
@@ -973,11 +1071,15 @@ pub use process_job::hold_task_agent_directory;
 #[cfg(windows)]
 use process_job::spawn as spawn_process_at;
 
+#[path = "local_host/git_reservation.rs"]
+mod git_reservation;
+
 #[path = "local_host/git_snapshot.rs"]
 mod git_snapshot;
 use git_snapshot::{CopyMode, GitSnapshotDir, copy_metadata_file};
 
 struct IndexTransaction {
+    reviewed_index: Option<tauminus_app::ports::GitIndexFingerprint>,
     index: PathBuf,
     temporary: GitSnapshotDir,
     _common_locks: Option<crate::local_fs::GitLocks>,
@@ -1023,12 +1125,14 @@ impl IndexTransaction {
         let temporary =
             GitSnapshotDir::create_at(git_dir, "tm-index").map_err(index_transaction_error)?;
         let mut transaction = Self {
+            reviewed_index: metadata.reviewed_index.clone(),
             index: git_dir.join("index"),
             temporary,
             _common_locks: common,
             worktree_locks: worktree,
             had_index: false,
         };
+        transaction.verify_reviewed_index()?;
         copy_metadata_file(
             &transaction.index,
             &transaction.temporary_index(),
@@ -1050,6 +1154,17 @@ impl IndexTransaction {
         Ok(transaction)
     }
 
+    fn verify_reviewed_index(&self) -> Result<(), ExecError> {
+        if let Some(expected) = &self.reviewed_index
+            && fingerprint_git_index(&self.index)? != *expected
+        {
+            return Err(ExecError::ScopeChanged(
+                "The reviewed Git index changed.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn temporary_index(&self) -> PathBuf {
         self.temporary.path().join("index")
     }
@@ -1066,6 +1181,7 @@ impl IndexTransaction {
         }
         verify_pins(pins)?;
         verify_pins(baseline)?;
+        self.verify_reviewed_index()?;
         let absent = |path: &Path| {
             std::fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -1779,7 +1895,7 @@ mod tests {
         let wait = Arc::clone(&proceed);
         let setup = tokio::spawn(async move {
             lease
-                .run_local_setup(
+                .run_worktree_setup(
                     run(&["/bin/sh", "-c", "exit 0"]),
                     path,
                     identity,
@@ -1829,7 +1945,7 @@ mod tests {
             });
             let command = "while test ! -f released; do sleep 0.01; done; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > child.pid; exit \"$1\"";
             let output = lease
-                .run_local_setup(
+                .run_worktree_setup(
                     ExecRequest::new(vec![
                         "/bin/sh".into(),
                         "-c".into(),
@@ -3037,6 +3153,39 @@ mod cancellation_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn reviewed_task_large_index_refuses_stale_approval_and_preserves_other_entries() {
+        let repo = GitTestRepo::new("large-reviewed-index").await;
+        std::fs::write(repo.0.join("keep"), b"untouched").unwrap();
+        repo.git(&["add", "keep"]).await;
+        repo.git(&["commit", "-m", "base"]).await;
+        let filler = "a".repeat(220);
+        for n in 0..400 {
+            std::fs::write(repo.0.join(format!("{n}-{filler}")), []).unwrap();
+        }
+        repo.git(&["add", "--all"]).await;
+        let dir = repo.0.join(".git");
+        let index = dir.join("index");
+        assert!(std::fs::metadata(&index).unwrap().len() > 65536);
+        let stale = fingerprint_git_index(&index).unwrap();
+        std::fs::write(repo.0.join("another"), b"concurrent").unwrap();
+        repo.git(&["add", "another"]).await;
+        let fresh = fingerprint_git_index(&index).unwrap();
+        assert_ne!(fresh.sha256, stale.sha256);
+        let mut metadata = GitIndexTransaction {
+            git_dir: dir.to_str().unwrap().into(),
+            common_dir: dir.to_str().unwrap().into(),
+            symbolic_ref: None,
+            reviewed_index: Some(stale),
+        };
+        assert!(IndexTransaction::begin(&metadata, &[], &[]).is_err());
+        metadata.reviewed_index = Some(fresh);
+        let tx = IndexTransaction::begin(&metadata, &[], &[]).unwrap();
+        tx.publish(&[], &[]).unwrap();
+        assert_eq!(repo.git(&["show", ":another"]).await, b"concurrent");
+        assert_eq!(repo.git(&["show", ":keep"]).await, b"untouched");
     }
 
     #[tokio::test]
@@ -5504,6 +5653,7 @@ exec git "$@"
 
         let transaction = IndexTransaction::begin(
             &GitIndexTransaction {
+                reviewed_index: None,
                 git_dir: git_dir.to_str().unwrap().into(),
                 common_dir: git_dir.to_str().unwrap().into(),
                 symbolic_ref: Some("refs/heads/main".into()),
@@ -5529,6 +5679,7 @@ exec git "$@"
         let path = git_dir.to_str().unwrap();
         IndexTransaction::begin(
             &GitIndexTransaction {
+                reviewed_index: None,
                 git_dir: path.into(),
                 common_dir: path.into(),
                 symbolic_ref: None,

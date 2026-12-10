@@ -1786,6 +1786,7 @@ async fn run_exec_command(
         request,
         cancel,
         ExecReceipt {
+            setup: None,
             pending,
             sent: None,
             admission: None,
@@ -1796,6 +1797,7 @@ async fn run_exec_command(
 
 #[derive(Default)]
 struct ExecReceipt<'a> {
+    setup: Option<crate::ports::LocalSetupDispatch>,
     pending: Option<&'a Mutex<Option<watch::Receiver<bool>>>>,
     sent: Option<&'a AtomicBool>,
     /// The decision the command was admitted under: the command is queued
@@ -1823,6 +1825,7 @@ async fn run_command_noting(
         &ExecRequest::new(Vec::new()).limited(cap, timeout),
         None,
         ExecReceipt {
+            setup: None,
             sent: Some(sent),
             pending: None,
             admission,
@@ -1895,6 +1898,15 @@ async fn run_admitted_exec(
     };
     // The caller owns the opened channel before queueing exec. A timed-out
     // open can therefore never start a command in its detached cleanup task.
+    let setup_guard = if let Some(acquire) = receipt.setup {
+        Some(tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(ExecError::Cancelled),
+            guard = tokio::time::timeout_at(deadline, acquire()) => guard.map_err(|_| ExecError::TimedOut)??,
+        })
+    } else {
+        None
+    };
     let dispatched = if let Some(fence) = receipt.admission {
         // The decision and the queueing are one step (the fence), with
         // nothing awaited in it, so a cancel is read just before.
@@ -1930,6 +1942,7 @@ async fn run_admitted_exec(
                 },
         }
     };
+    drop(setup_guard);
     if let Err(error) = dispatched {
         if request.stdout_limit == OutputLimit::Drain
             && matches!(error, ExecError::Cancelled | ExecError::TimedOut)
@@ -2152,10 +2165,32 @@ impl BoundHostExec for SshBoundExec {
         })
     }
 
+    fn run_worktree_setup(
+        &self,
+        request: ExecRequest,
+        directory: String,
+        identity: DirIdentity,
+        dispatch: crate::ports::LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_bound(request, None, Some((directory, identity)), Some(dispatch))
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,
         cancel: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_bound(request, cancel, None, None)
+    }
+}
+
+impl SshBoundExec {
+    fn run_bound(
+        &self,
+        request: ExecRequest,
+        cancel: Option<watch::Receiver<bool>>,
+        cwd: Option<(String, DirIdentity)>,
+        setup: Option<crate::ports::LocalSetupDispatch>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
             if !self.connection.is_open() {
@@ -2173,10 +2208,11 @@ impl BoundHostExec for SshBoundExec {
                 &self.channels.opens,
                 Arc::clone(&permits),
                 &self.connection,
-                &remote_command(&request)?,
+                &remote_command_at(&request, cwd.as_ref().map(|(p, id)| (p.as_str(), *id)))?,
                 &request,
                 cancel,
                 ExecReceipt {
+                    setup,
                     pending: Some(&self.pending),
                     sent: None,
                     admission: self.admission.as_deref(),
@@ -2361,6 +2397,13 @@ pub(crate) const ENV_LAUNCHER: &str = "/usr/bin/env";
 ///
 /// A word with a control character is refused: csh cannot quote a newline.
 pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
+    remote_command_at(request, None)
+}
+
+fn remote_command_at(
+    request: &ExecRequest,
+    cwd: Option<(&str, DirIdentity)>,
+) -> Result<String, ExecError> {
     if request.github_origin.is_some() {
         return Err(ExecError::ScopeChanged(
             "GitHub issue selection requires a local checkout.".into(),
@@ -2374,7 +2417,8 @@ pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError>
         ("sh", "env")
     };
     let mut words: Vec<String> = vec![env.to_owned()];
-    let extended = request.max_stderr > 0
+    let extended = cwd.is_some()
+        || request.max_stderr > 0
         || request.stdin.is_some()
         || request.git_snapshot.is_some()
         || request.git_index_transaction.is_some()
@@ -2408,7 +2452,7 @@ pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError>
     }
     words.extend(request.argv.iter().cloned());
     if extended {
-        return extended_remote_command(words, scrub_git_config, request);
+        return extended_remote_command(words, scrub_git_config, request, cwd);
     }
     let forwarded = |w: &String| request.forward_path && w == crate::ports::FORWARD_PATH_WORD;
     if !words.iter().all(|w| forwarded(w) || shell_safe(w)) {
@@ -2440,6 +2484,7 @@ fn extended_remote_command(
     mut words: Vec<String>,
     scrub_git_config: bool,
     request: &ExecRequest,
+    cwd: Option<(&str, DirIdentity)>,
 ) -> Result<String, ExecError> {
     use std::fmt::Write as _;
     let mut script = String::new();
@@ -2493,6 +2538,15 @@ fn extended_remote_command(
             "scope_changed() {{ printf '%s' '{PIN_FAILURE}'; exit 124; }}; "
         );
     }
+    if let Some((_, id)) = cwd {
+        // Enter the reviewed directory before checking its link, registration, HEAD
+        // and declaration. Relative work then stays attached to this directory.
+        let _ = write!(
+            script,
+            r#"CDPATH= cd -P -- "$1" && p=. && test "$({REMOTE_DIRECTORY_ID})" = '{}:{}' || exit 124; shift; "#,
+            id.device, id.inode
+        );
+    }
     let replacement_index = snapshot
         .map(|policy| policy.git_dir_argument(&words).ok_or_else(pin_changed))
         .transpose()?;
@@ -2530,6 +2584,9 @@ fn extended_remote_command(
             (false, true) => script.push_str(r#"exec "$@" <&3 3<&-"#),
             (false, false) => script.push_str(r#"exec "$@""#),
         }
+    }
+    if let Some((path, _)) = cwd {
+        words.insert(0, path.to_owned());
     }
     encode_remote_command(&script, words, request)
 }

@@ -185,6 +185,18 @@ export class ProjectsStore {
     return this.#needClient().taskCommittedDiff(selection, base);
   }
 
+  taskBranchAction(
+    selection: TaskCheckoutSelection,
+    destination: string | null,
+    approved: string | null,
+  ) {
+    return this.#needClient().taskBranchAction(selection, destination, approved);
+  }
+
+  taskConflictResolution(selection: TaskCheckoutSelection, path: string, approved: string | null) {
+    return this.#needClient().taskConflictResolution(selection, path, approved);
+  }
+
   taskPullRequestText(selection: TaskCheckoutSelection, base: string) {
     return this.#needClient().taskPullRequestText(selection, base);
   }
@@ -215,6 +227,7 @@ export class ProjectsStore {
     name: string,
     reviewed: [string, string[][]],
     linearProject?: string,
+    expectedHost?: string,
   ) {
     return this.#needClient().createWorktreeWithSetup(
       id,
@@ -222,6 +235,7 @@ export class ProjectsStore {
       name,
       reviewed,
       linearProject,
+      ...(expectedHost === undefined ? [] : [expectedHost]),
     );
   }
 

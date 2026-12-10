@@ -757,12 +757,11 @@ pub(crate) async fn project_worktree_setup(
             return Err(invalid("Select a GitHub issue from this project again."));
         }
         let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
-        let origin = state
+        return state
             .projects()?
-            .remote_worktree_source(&project_id(&id)?, &expected_path, &host)
+            .remote_worktree_setup(&project_id(&id)?, &expected_path, &host)
             .await
-            .map_err(invalid)?;
-        return Ok((origin, Some(Vec::new())));
+            .map_err(invalid);
     }
     state
         .projects()?
@@ -780,18 +779,37 @@ pub(crate) async fn project_create_worktree_with_setup(
     name: String,
     linear_project: Option<String>,
     reviewed: (String, Vec<Vec<String>>),
+    expected_host: Option<String>,
 ) -> Result<(TaskWorktreeView, Option<String>), CommandError> {
-    let (tree, outcome) = state
-        .projects()?
-        .create_with_setup(
-            &project_id(&id)?,
-            &expected_path,
-            &name,
-            linear_project.as_deref(),
-            &reviewed,
-        )
-        .await
-        .map_err(invalid)?;
+    let projects = state.projects()?;
+    let id = project_id(&id)?;
+    let (tree, outcome) = if let Some(host) = expected_host {
+        if linear_project.is_some() {
+            return Err(invalid("Choose a task on the selected SSH host."));
+        }
+        let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
+        projects
+            .create_remote_with_setup(
+                &id,
+                &expected_path,
+                &host,
+                &name,
+                &reviewed.0,
+                Some(&reviewed.1),
+            )
+            .await
+    } else {
+        projects
+            .create_with_setup(
+                &id,
+                &expected_path,
+                &name,
+                linear_project.as_deref(),
+                &reviewed,
+            )
+            .await
+    }
+    .map_err(invalid)?;
     Ok((tree.into(), outcome.err()))
 }
 
@@ -924,6 +942,53 @@ pub(crate) async fn project_task_diff(
         .diff(&path, scope.into())
         .await
         .map(Into::into)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_branch_action(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    destination: Option<String>,
+    approved: Option<String>,
+) -> Result<String, CommandError> {
+    let task = selection.resolve(&state).await?;
+    match destination {
+        Some(branch) => {
+            task.merge_to_branch(&selection.branch, &branch, approved.as_deref())
+                .await
+        }
+        None => {
+            task.push_branch(
+                state.projects()?,
+                &selection.project_path,
+                &selection.branch,
+                approved.as_deref(),
+            )
+            .await
+        }
+    }
+    .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_task_conflict_resolution(
+    state: State<'_, ProjectsState>,
+    selection: TaskCheckoutSelection,
+    path: String,
+    approved: Option<String>,
+) -> Result<String, CommandError> {
+    selection
+        .resolve(&state)
+        .await?
+        .review_conflict(
+            &path,
+            approved.as_deref(),
+            Arc::new(tauminus_pty::LocalProjectFs::new()),
+        )
+        .await
         .map_err(Into::into)
 }
 

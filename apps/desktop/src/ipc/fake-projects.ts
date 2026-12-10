@@ -748,6 +748,12 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       };
     },
     taskCommittedDiff: async () => ["base", "head", []],
+    taskBranchAction: async () => {
+      throw new Error("No Git repository");
+    },
+    taskConflictResolution: async () => {
+      throw new Error("No conflicted task file");
+    },
     taskPullRequestText: async () =>
       fail("invalid_argument", "This task has no committed changes relative to the base."),
     taskDiff: async () => fail("git_file_absent", "The Git file is no longer present."),

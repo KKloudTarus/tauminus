@@ -367,6 +367,273 @@ fn task_interpreters_confirm_the_selected_program_before_opening_a_session() {
 }
 
 #[test]
+fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs() {
+    let f = RemovalFixture::new("task-branch-actions");
+    let checkout = Path::new(f.tree["path"].as_str().unwrap());
+    let selection = json!({"projectId":f.project["id"],"projectPath":f.project["path"],"branch":f.tree["branch"],"path":f.tree["path"],"identity":f.tree["identity"]});
+    let action = |destination: Option<&str>, approved: Option<&str>| {
+        call(
+            &f.app,
+            "project_task_branch_action",
+            json!({"selection":selection,"destination":destination,"approved":approved}),
+        )
+    };
+    let original = run_test_git(&f.root, &["rev-parse", "HEAD"]);
+    run_test_git(&f.root, &["branch", "integration"]);
+    for name in ["one", "two"] {
+        std::fs::write(checkout.join("tracked.txt"), name).unwrap();
+        run_test_git(checkout, &["add", "tracked.txt"]);
+        run_test_git(checkout, &["commit", "-m", name]);
+        if name == "one" {
+            run_test_git(checkout, &["branch", "earlier"]);
+        }
+    }
+    let head = run_test_git(checkout, &["rev-parse", "HEAD"]);
+    let preview = action(Some("integration"), None).unwrap();
+    assert!(preview.as_str().unwrap().contains("tracked.txt"));
+    assert_eq!(
+        run_test_git(&f.root, &["rev-parse", "integration"]),
+        original
+    );
+    run_test_git(&f.root, &["branch", "-f", "integration", "earlier"]);
+    assert!(action(Some("integration"), preview.as_str()).is_err());
+    assert_ne!(run_test_git(&f.root, &["rev-parse", "integration"]), head);
+    let fresh = action(Some("integration"), None).unwrap();
+    let occupied = f.scratch.0.join("occupied");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", occupied.to_str().unwrap(), "integration"],
+    );
+    assert!(action(Some("integration"), fresh.as_str()).is_err());
+    assert_ne!(run_test_git(&occupied, &["rev-parse", "HEAD"]), head);
+    run_test_git(&f.root, &["worktree", "remove", occupied.to_str().unwrap()]);
+    run_test_git(&f.root, &["config", "worktree.useRelativePaths", "true"]);
+    let registrations = run_test_git(&f.root, &["worktree", "list", "--porcelain"]);
+    action(Some("integration"), fresh.as_str()).unwrap();
+    assert_eq!(
+        run_test_git(&f.root, &["worktree", "list", "--porcelain"]),
+        registrations
+    );
+    assert_eq!(run_test_git(&f.root, &["rev-parse", "integration"]), head);
+    run_test_git(
+        &f.root,
+        &["worktree", "add", occupied.to_str().unwrap(), "integration"],
+    );
+    assert_eq!(run_test_git(&occupied, &["rev-parse", "HEAD"]), head);
+    run_test_git(&f.root, &["worktree", "remove", occupied.to_str().unwrap()]);
+    assert_eq!(run_test_git(&f.root, &["rev-parse", "HEAD"]), original);
+    let remote = f.scratch.0.join("fixture.git");
+    run_test_git(&f.root, &["init", "--bare", remote.to_str().unwrap()]);
+    run_test_git(
+        checkout,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    assert!(
+        action(None, None).is_err(),
+        "Filesystem origins cannot run local receiver configuration"
+    );
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon = Daemon(
+        std::process::Command::new("git")
+            .args([
+                "daemon",
+                "--listen=127.0.0.1",
+                &format!("--port={port}"),
+                "--export-all",
+                "--enable=receive-pack",
+                &format!("--base-path={}", f.scratch.0.display()),
+                remote.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < until,
+            "loopback Git daemon did not start"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let url = format!("git://127.0.0.1:{port}/fixture.git");
+    run_test_git(checkout, &["remote", "set-url", "origin", &url]);
+    let preview = action(None, None).unwrap();
+    assert!(preview.as_str().unwrap().contains("(new branch)"));
+    run_test_git(
+        checkout,
+        &["push", "origin", "earlier:refs/heads/task/review"],
+    );
+    assert!(action(None, preview.as_str()).is_err());
+    let fresh = action(None, None).unwrap();
+    action(None, fresh.as_str()).unwrap();
+    assert_eq!(
+        run_test_git(&remote, &["rev-parse", "refs/heads/task/review"]),
+        head
+    );
+    assert_eq!(run_test_git(&f.root, &["rev-parse", "HEAD"]), original);
+}
+
+#[test]
+fn reviewed_task_merge_refuses_a_checkout_that_claims_the_branch_at_dispatch() {
+    let f = RemovalFixture::new("task-merge-dispatch");
+    let checkout = Path::new(f.tree["path"].as_str().unwrap());
+    run_test_git(&f.root, &["branch", "integration"]);
+    run_test_git(checkout, &["commit", "--allow-empty", "-m", "task"]);
+    let before = run_test_git(&f.root, &["rev-parse", "integration"]);
+    let local = Arc::new(LocalHost::new());
+    let gate = Arc::new(Gate {
+        at: PauseAt::MergeDispatch,
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let actor = tauri::async_runtime::block_on(window(
+        &f.scratch.0.join("config"),
+        Arc::clone(&local),
+        Arc::new(PausedGit {
+            local,
+            gate: Arc::clone(&gate),
+        }),
+    ));
+    let id = ProjectId::parse(f.project["id"].as_str().unwrap()).unwrap();
+    let task = tauri::async_runtime::block_on(actor.task_checkout(
+        &id,
+        f.project["path"].as_str().unwrap(),
+        "task/review",
+        checkout.to_str().unwrap(),
+        f.tree["identity"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let operation = tauri::async_runtime::spawn(async move {
+        let preview = task
+            .merge_to_branch("task/review", "integration", None)
+            .await?;
+        task.merge_to_branch("task/review", "integration", Some(&preview))
+            .await
+    });
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), gate.entered.notified())
+            .await
+            .unwrap();
+    });
+    run_test_git(&f.root, &["switch", "integration"]);
+    gate.release.notify_one();
+    assert!(tauri::async_runtime::block_on(operation).unwrap().is_err());
+    assert_eq!(run_test_git(&f.root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(run_test_git(&f.root, &["show", ":tracked.txt"]), b"base");
+}
+
+#[test]
+fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
+    let f = RemovalFixture::new("task-reviewed-resolution");
+    let checkout = Path::new(f.tree["path"].as_str().unwrap());
+    let selection = json!({"projectId":f.project["id"],"projectPath":f.project["path"],"branch":f.tree["branch"],"path":f.tree["path"],"identity":f.tree["identity"]});
+    let theirs = run_test_git(&f.root, &["hash-object", "-w", "tracked.txt"]);
+    std::fs::write(checkout.join("tracked.txt"), b"saved resolution\n").unwrap();
+    let ours = run_test_git(checkout, &["hash-object", "-w", "tracked.txt"]);
+    let oid = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+    let records = format!(
+        "0 {}\ttracked.txt\n100644 {} 2\ttracked.txt\n100644 {} 3\ttracked.txt\n",
+        "0".repeat(ours.len() - 1),
+        oid(&ours),
+        oid(&theirs)
+    );
+    let mut records = records;
+    for idx in 0..1600 {
+        use std::fmt::Write as _;
+        writeln!(records, "100644 {}\tlarge/file-{idx:04}.txt", oid(&ours)).unwrap();
+    }
+    let mut child = std::process::Command::new("git")
+        .current_dir(checkout)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), records.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+    let action = |approved: Option<&str>| {
+        call(
+            &f.app,
+            "project_task_conflict_resolution",
+            json!({"selection":selection,"path":"tracked.txt","approved":approved}),
+        )
+    };
+    let index = run_test_git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    assert!(
+        std::fs::metadata(Path::new(oid(&index).as_str()))
+            .unwrap()
+            .len()
+            > 65536
+    );
+    let before = run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]);
+    let preview = action(None).unwrap();
+    assert!(preview.as_str().unwrap().contains("saved resolution"));
+    assert_eq!(
+        run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]),
+        before
+    );
+    std::fs::write(
+        checkout.join(".gitattributes"),
+        b"tracked.txt text eol=lf\n",
+    )
+    .unwrap();
+    std::fs::write(checkout.join("tracked.txt"), b"changed resolution\r\n").unwrap();
+    assert!(action(preview.as_str()).is_err());
+    assert_eq!(
+        run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]),
+        before
+    );
+    let stale_index = action(None).unwrap();
+    std::fs::write(checkout.join("unrelated.txt"), b"retain this staged change").unwrap();
+    run_test_git(checkout, &["add", "unrelated.txt"]);
+    assert!(action(stale_index.as_str()).is_err());
+    assert_eq!(
+        run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]),
+        before
+    );
+    let preview = action(None).unwrap();
+    action(preview.as_str()).unwrap();
+    assert_eq!(
+        run_test_git(checkout, &["show", ":unrelated.txt"]),
+        b"retain this staged change"
+    );
+    assert_eq!(
+        run_test_git(checkout, &["show", ":large/file-1599.txt"]),
+        b"saved resolution\n"
+    );
+    assert!(run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]).is_empty());
+    assert_eq!(
+        run_test_git(checkout, &["show", ":tracked.txt"]),
+        b"changed resolution\r\n"
+    );
+    let raw = run_test_git(checkout, &["hash-object", "--no-filters", "tracked.txt"]);
+    let normalized = run_test_git(
+        checkout,
+        &["hash-object", "--path=tracked.txt", "tracked.txt"],
+    );
+    assert_ne!(raw, normalized);
+    assert_eq!(
+        run_test_git(checkout, &["ls-files", "--stage", "--", "tracked.txt"]),
+        format!("100644 {} 0\ttracked.txt\n", oid(&raw)).as_bytes()
+    );
+    assert_eq!(run_test_git(&f.root, &["show", ":tracked.txt"]), b"base");
+    assert!(action(preview.as_str()).is_err());
+}
+
+#[test]
 fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
     let f = RemovalFixture::new("task-setup-consent");
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
@@ -1308,6 +1575,7 @@ enum PauseAt {
     GitDispatch,
     CheckoutAdd,
     RemovalDispatch,
+    MergeDispatch,
 }
 
 struct Gate {
@@ -1384,6 +1652,20 @@ impl BoundHostExec for PausedCheckout {
         Box::pin(async move {
             self.gate.pause(PauseAt::DestinationCheck).await;
             self.inner.path_absent(path).await
+        })
+    }
+
+    fn run_git_branch_merge(
+        &self,
+        request: ExecRequest,
+        checkout: String,
+        branch: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            self.gate.pause(PauseAt::MergeDispatch).await;
+            self.inner
+                .run_git_branch_merge(request, checkout, branch)
+                .await
         })
     }
 

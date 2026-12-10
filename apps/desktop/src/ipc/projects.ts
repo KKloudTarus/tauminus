@@ -85,6 +85,16 @@ export interface ProjectsClient {
     selection: TaskCheckoutSelection,
     base: string,
   ): Promise<[mergeBase: string, head: string, files: GitDiffView[]]>;
+  taskBranchAction(
+    selection: TaskCheckoutSelection,
+    destination: string | null,
+    approved: string | null,
+  ): Promise<string>;
+  taskConflictResolution(
+    selection: TaskCheckoutSelection,
+    path: string,
+    approved: string | null,
+  ): Promise<string>;
   taskPullRequestText(selection: TaskCheckoutSelection, base: string): Promise<string>;
   taskReviewFeedback(selection: TaskCheckoutSelection, head: string, pr: string): Promise<string>;
   taskPortInUse(selection: TaskCheckoutSelection, port: number): Promise<boolean>;
@@ -106,6 +116,7 @@ export interface ProjectsClient {
     name: string,
     reviewed: [string, string[][]],
     linearProject?: string,
+    expectedHost?: string,
   ): Promise<[TaskWorktreeView, string | null]>;
   createWorktree(
     id: string,
@@ -186,6 +197,10 @@ export const tauriProjects: ProjectsClient = {
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   taskCommittedDiff: (selection, base) =>
     unwrap(commands.projectTaskCommittedDiff(selection, base)),
+  taskBranchAction: (selection, destination, approved) =>
+    unwrap(commands.projectTaskBranchAction(selection, destination, approved)),
+  taskConflictResolution: (selection, path, approved) =>
+    unwrap(commands.projectTaskConflictResolution(selection, path, approved)),
   taskPullRequestText: (selection, base) =>
     unwrap(commands.projectTaskPullRequestText(selection, base)),
   taskPortInUse: (selection, port) => unwrap(commands.projectTaskPortInUse(selection, port)),
@@ -197,7 +212,7 @@ export const tauriProjects: ProjectsClient = {
     unwrap(
       commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null, githubSource ?? null),
     ),
-  createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject) =>
+  createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject, expectedHost) =>
     unwrap(
       commands.projectCreateWorktreeWithSetup(
         id,
@@ -205,6 +220,7 @@ export const tauriProjects: ProjectsClient = {
         name,
         linearProject ?? null,
         reviewed,
+        expectedHost ?? null,
       ),
     ),
   createWorktree: (id, expectedPath, name, linearProject, reviewedOrigin, expectedHost) =>

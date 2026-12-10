@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{Projects, TaskWorktree, TaskWorktreeError};
+use crate::ports::BoundHostExec;
 use crate::ports::{ExecRequest, PathPin};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 
 const CONFIG: &str = "tauminus.worktreeSetup";
@@ -15,6 +16,12 @@ struct SetupDeclaration {
     github_repo: Option<String>,
     commands: Vec<Vec<String>>,
     invalid: bool,
+}
+
+struct RemoteDeclaration {
+    bound: Arc<dyn BoundHostExec>,
+    root: HostPath,
+    setup: SetupDeclaration,
 }
 
 impl Projects {
@@ -119,15 +126,157 @@ impl Projects {
                 || argv
                     .iter()
                     .any(|a| a.len() > 4096 || a.chars().any(char::is_control))
-                || !argv
-                    .first()
-                    .is_some_and(|a| std::path::Path::new(a).is_absolute())
+                || !argv.first().is_some_and(|a| match root.family() {
+                    tauminus_domain::OsFamily::Posix => a.starts_with('/'),
+                    tauminus_domain::OsFamily::Windows => std::path::Path::new(a).is_absolute(),
+                })
             {
                 return Err(TaskWorktreeError::SetupConfig);
             }
             commands.push(argv);
         }
         Ok(commands)
+    }
+
+    async fn remote_declaration(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        host: &HostRef,
+    ) -> Result<RemoteDeclaration, TaskWorktreeError> {
+        let (bound, root, source, mut pins) =
+            self.remote_task_source(id, expected_path, host).await?;
+        let repo = super::worktree_repository(bound.as_ref(), &root, &pins, None).await?;
+        let mut identity = source;
+        for path in [
+            super::git_path(&repo.common_dir, "config")?,
+            super::git_path(&repo.git_dir, "HEAD")?,
+        ] {
+            let file = super::inspect_git_file(bound.as_ref(), &path).await?;
+            identity.push(':');
+            identity.push_str(&crate::ports::sha256_hex(&file.bytes));
+            pins.push(super::file_pin(&path, &file));
+        }
+        let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
+            Ok(commands) => (commands, false),
+            Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),
+            Err(error) => return Err(error),
+        };
+        let (_guard, saved) = self
+            .store
+            .hold_project(id)
+            .await
+            .map_err(super::ProjectsError::from)?;
+        if !saved.is_some_and(|p| p.host == *host && p.path == root) {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        Ok(RemoteDeclaration {
+            bound,
+            root,
+            setup: SetupDeclaration {
+                github_repo: None,
+                identity,
+                pins,
+                commands,
+                invalid,
+            },
+        })
+    }
+
+    /// Read the declaration from the selected checkout on its current authenticated connection.
+    pub async fn remote_worktree_setup(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        host: &HostRef,
+    ) -> Result<(String, Option<Vec<Vec<String>>>), TaskWorktreeError> {
+        let declared = self
+            .remote_declaration(id, expected_path, host)
+            .await?
+            .setup;
+        Ok((
+            declared.identity,
+            (!declared.invalid).then_some(declared.commands),
+        ))
+    }
+
+    /// Create the selected SSH checkout, optionally running its explicitly approved command list.
+    pub async fn create_remote_with_setup(
+        &self,
+        id: &ProjectId,
+        expected_path: &str,
+        host: &HostRef,
+        name: &str,
+        origin: &str,
+        approved: Option<&[Vec<String>]>,
+    ) -> Result<(TaskWorktree, Result<(), String>), TaskWorktreeError> {
+        if !super::task_name(name) {
+            return Err(TaskWorktreeError::Name);
+        }
+        let declaration = self.remote_declaration(id, expected_path, host).await?;
+        let setup = &declaration.setup;
+        if setup.identity != origin {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        if let Some(commands) = approved
+            && (setup.invalid || commands.is_empty() || commands != setup.commands)
+        {
+            return Err(TaskWorktreeError::SetupChanged);
+        }
+        let bound = declaration.bound.as_ref();
+        let root = &declaration.root;
+        let tree = self
+            .add_task_checkout(id, host, root, name, None, &setup.pins, None, bound)
+            .await?;
+        let result = if approved.is_some() {
+            self.setup_remote_checkout(id, host, &declaration, &tree)
+                .await
+        } else {
+            Ok(())
+        };
+        Ok((tree, result))
+    }
+
+    async fn setup_remote_checkout(
+        &self,
+        id: &ProjectId,
+        host: &HostRef,
+        declaration: &RemoteDeclaration,
+        tree: &TaskWorktree,
+    ) -> Result<(), String> {
+        let bound = declaration.bound.as_ref();
+        let root = &declaration.root;
+        let checked = async {
+            let generation = bound
+                .ssh_connection_generation()
+                .ok_or(TaskWorktreeError::Selection)?;
+            let identity = tree
+                .identity
+                .as_deref()
+                .and_then(|v| v.split_once(':'))
+                .filter(|(prefix, _)| prefix.parse::<u64>().ok() == Some(generation))
+                .map(|(_, value)| value)
+                .ok_or(TaskWorktreeError::Selection)?;
+            let (mut pins, directory, _) =
+                super::checkout_pins(bound, root, &tree.path, Some(identity)).await?;
+            let repo = Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins)
+                .await?;
+            pins.push(super::directory_pin(bound, &repo.git_dir).await?);
+            super::pin_selected_head(bound, &tree.path, &repo.git_dir, &tree.branch, &mut pins).await?;
+            if Self::verify_registered_checkout(bound, root, &tree.path, &tree.branch, &pins).await? != repo {
+                return Err(TaskWorktreeError::Selection);
+            }
+            let backlink = super::git_path(&repo.git_dir, "gitdir")?;
+            pins.push(super::file_pin(
+                &backlink,
+                &super::inspect_git_file(bound, &backlink).await?,
+            ));
+            Ok::<_, TaskWorktreeError>((pins, directory))
+        }
+        .await
+        .map_err(|e| e.to_string())?;
+        self.run_setup_commands(id, host, root, bound, tree, checked, &declaration.setup)
+            .await
     }
 
     /// Create without running commands, preserving the source identified by setup discovery.
@@ -241,17 +390,42 @@ impl Projects {
             return Err(TaskWorktreeError::SetupChanged.to_string());
         }
         drop(checkout._project_guard);
+        self.run_setup_commands(
+            id,
+            &HostRef::Local,
+            &root,
+            checkout.bound.as_ref(),
+            tree,
+            (checkout.pins, directory),
+            declared,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_setup_commands(
+        &self,
+        id: &ProjectId,
+        host: &HostRef,
+        root: &HostPath,
+        bound: &dyn BoundHostExec,
+        tree: &TaskWorktree,
+        checkout: (Vec<PathPin>, crate::ports::DirIdentity),
+        declared: &SetupDeclaration,
+    ) -> Result<(), String> {
+        let (pins, directory) = checkout;
         for (i, argv) in declared.commands.iter().enumerate() {
             let store = std::sync::Arc::clone(&self.store);
             let id = id.clone();
             let saved_root = root.clone();
+            let saved_host = host.clone();
             let dispatch: crate::ports::LocalSetupDispatch = Box::new(move || {
                 Box::pin(async move {
                     let (guard, saved) = store
                         .hold_project(&id)
                         .await
                         .map_err(|e| crate::ports::ExecError::ScopeChanged(e.to_string()))?;
-                    if !saved.is_some_and(|p| p.host == HostRef::Local && p.path == saved_root) {
+                    if !saved.is_some_and(|p| p.host == saved_host && p.path == saved_root) {
                         return Err(crate::ports::ExecError::ScopeChanged(
                             TaskWorktreeError::ProjectChanged.to_string(),
                         ));
@@ -265,15 +439,14 @@ impl Projects {
             request.env_remove = crate::project_git::repository_env()
                 .map(str::to_owned)
                 .collect();
-            request.pins.clone_from(&checkout.pins);
+            request.pins.clone_from(&pins);
             request.pins.extend_from_slice(&declared.pins);
             request.github_origin = declared
                 .github_repo
                 .as_ref()
                 .map(|repo| (root.clone(), repo.clone()));
-            let result = checkout
-                .bound
-                .run_local_setup(request, tree.path.to_string(), directory, dispatch)
+            let result = bound
+                .run_worktree_setup(request, tree.path.to_string(), directory, dispatch)
                 .await
                 .map_err(|e| format!("Setup command {} could not finish: {e}", i + 1))?;
             if let Some(e) = result.post_pin_error {

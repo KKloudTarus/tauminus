@@ -1420,6 +1420,69 @@ describe("HostsPanel", () => {
     ]);
   });
 
+  it("reviews remote setup on its selected host and runs it only on explicit confirmation", async () => {
+    const commands = [["/bin/sh", "-c", "pwd -P > setup.cwd"]];
+    const create = vi.fn<ProjectsClient["createWorktree"]>().mockResolvedValue({
+      branch: "task/remote",
+      path: "/srv/api-task-remote",
+      identity: "remote-id",
+    });
+    const run = vi
+      .fn<ProjectsClient["createWorktreeWithSetup"]>()
+      .mockResolvedValue([
+        { branch: "task/remote", path: "/srv/api-task-remote", identity: "remote-id" },
+        null,
+      ]);
+    const { app, api, web } = await setup({
+      createWorktree: create,
+      createWorktreeWithSetup: run,
+      worktreeSetup: async () => ["saved-connection", commands],
+    });
+    const { added: local } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    app.tabs.selectProject(local);
+    await render(<Palette shell={app} />);
+    const open = async () => {
+      app.setPaletteOpen(true);
+      await page.getByRole("combobox", { name: "Search commands" }).fill("create task worktree");
+      await userEvent.keyboard("{Enter}");
+      const initial = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+      await initial.getByRole("combobox", { name: "Host and project" }).selectOptions(api.id);
+      const dialog = page.getByRole("dialog", { name: `Task worktrees for ${api.name}` });
+      await dialog.getByRole("textbox", { name: "Task name" }).fill("remote");
+      await dialog.getByRole("button", { name: "Create worktree" }).click();
+      return page.getByRole("dialog", { name: "Set up the new worktree?" });
+    };
+    const first = await open();
+    await expect
+      .element(first.getByText(JSON.stringify(commands[0]), { exact: true }))
+      .toBeVisible();
+    await expect.element(first.getByText(web.label, { exact: true })).toBeVisible();
+    await first.getByRole("button", { name: "Cancel" }).click();
+    expect(create).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    await page
+      .getByRole("dialog", { name: `Task worktrees for ${api.name}` })
+      .getByRole("button", { name: "Create worktree" })
+      .click();
+    await page.getByRole("button", { name: "Create without setup" }).click();
+    expect(create.mock.calls).toEqual([
+      [api.id, api.path, "remote", undefined, "saved-connection", api.host],
+    ]);
+    expect(run).not.toHaveBeenCalled();
+    const last = await open();
+    await last.getByRole("button", { name: "Create and run setup" }).click();
+    expect(run.mock.calls).toEqual([
+      [api.id, api.path, "remote", ["saved-connection", commands], undefined, api.host],
+    ]);
+    await expect
+      .element(
+        page
+          .getByRole("dialog", { name: "Worktree created" })
+          .getByText("/srv/api-task-remote", { exact: true }),
+      )
+      .toBeVisible();
+  });
+
   it("lists two Linear pages for the selected project and creates only on confirmation", async () => {
     const provider = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
     const url = "https://linear.app/octo/issue/ENG-9";

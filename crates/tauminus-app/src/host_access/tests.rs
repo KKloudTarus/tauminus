@@ -4006,6 +4006,7 @@ async fn remote_index_transaction_rechecks_the_ref_after_git_exits() {
         .with_stderr(4096);
     request.atomic_stdin = true;
     request.git_index_transaction = Some(crate::ports::GitIndexTransaction {
+        reviewed_index: None,
         git_dir: dir.to_str().unwrap().to_owned(),
         common_dir: repo.root.join(".git").to_str().unwrap().to_owned(),
         symbolic_ref: Some("refs/heads/linked".into()),

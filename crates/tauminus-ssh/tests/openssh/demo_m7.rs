@@ -431,6 +431,179 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .is_empty()
     );
 
+    // Discovery and cancellation only read the selected source. Confirmed setup uses
+    // the same authenticated channel and a working directory owned by the new checkout.
+    let destination = repo.client.scratch.path("demo-task-prepared");
+    let diagnostic = repo.client.scratch.path("setup-witness");
+    let command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"pwd -P > setup.cwd && printf '%s' "$1" > setup.arg && pwd -P >> "$2""#.to_owned(),
+        "setup".to_owned(),
+        "spaces '$HOME' ; literal".to_owned(),
+        diagnostic.display().to_string(),
+    ];
+    repo.git(&[
+        "config",
+        "--local",
+        "tauminus.worktreeSetup",
+        &serde_json::to_string(&command).unwrap(),
+    ])
+    .await;
+    let (confirmed, commands) = projects
+        .remote_worktree_setup(&id, root, host)
+        .await
+        .unwrap();
+    let commands = commands.unwrap();
+    assert_eq!(commands, vec![command.clone()]);
+    assert!(!destination.exists() && !diagnostic.exists());
+    assert!(
+        repo.git(&["branch", "--list", "task/prepared"])
+            .await
+            .is_empty()
+    );
+    assert!(
+        new_projects
+            .create_remote_with_setup(&id, root, host, "prepared", &confirmed, Some(&commands))
+            .await
+            .is_err()
+    );
+    assert!(
+        projects
+            .create_remote_with_setup(&id, root, &other, "prepared", &confirmed, Some(&commands))
+            .await
+            .is_err()
+    );
+    assert!(
+        projects
+            .create_remote_with_setup(
+                &id,
+                root,
+                host,
+                "prepared",
+                &confirmed,
+                Some(&[vec!["/bin/false".into()]])
+            )
+            .await
+            .is_err()
+    );
+    repo.git(&[
+        "config",
+        "--local",
+        "tauminus.worktreeSetup",
+        r#"["/bin/false"]"#,
+    ])
+    .await;
+    assert!(
+        projects
+            .create_remote_with_setup(&id, root, host, "prepared", &confirmed, Some(&commands))
+            .await
+            .is_err()
+    );
+    assert!(!destination.exists() && !diagnostic.exists());
+    assert!(
+        repo.git(&["branch", "--list", "task/prepared"])
+            .await
+            .is_empty()
+    );
+    repo.git(&[
+        "config",
+        "--local",
+        "tauminus.worktreeSetup",
+        &serde_json::to_string(&command).unwrap(),
+    ])
+    .await;
+    let (confirmed, commands) = projects
+        .remote_worktree_setup(&id, root, host)
+        .await
+        .unwrap();
+    let commands = commands.unwrap();
+    let skipped = projects
+        .create_remote_task_worktree(&id, root, host, "skip-setup", &confirmed)
+        .await
+        .unwrap();
+    assert!(Path::new(skipped.path.as_str()).join(FILE).is_file());
+    assert!(!Path::new(skipped.path.as_str()).join("setup.cwd").exists() && !diagnostic.exists());
+    let (prepared, outcome) = projects
+        .create_remote_with_setup(&id, root, host, "prepared", &confirmed, Some(&commands))
+        .await
+        .unwrap();
+    outcome.unwrap();
+    assert_eq!(prepared.path.as_str(), destination.to_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("setup.arg")).unwrap(),
+        command[4]
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("setup.cwd"))
+            .unwrap()
+            .trim_end(),
+        destination.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&diagnostic).unwrap(),
+        format!("{}\n", destination.canonicalize().unwrap().display())
+    );
+    assert!(!Path::new(root).join("setup.cwd").exists());
+    assert_eq!(
+        repo.git(&["rev-parse", "task/prepared"]).await,
+        repo.git(&["rev-parse", "HEAD"]).await
+    );
+    // Replacing the checkout while the first approved command is running stops its
+    // successor. A partial setup is reported alongside the preserved checkout.
+    let changed = repo.client.scratch.path("setup-replaced");
+    let first = vec![
+        "/bin/sh",
+        "-c",
+        r#"mv -- "$PWD" "$1" && mkdir -- "$PWD""#,
+        "setup",
+        changed.to_str().unwrap(),
+    ];
+    repo.git(&[
+        "config",
+        "--local",
+        "tauminus.worktreeSetup",
+        &serde_json::to_string(&first).unwrap(),
+    ])
+    .await;
+    repo.git(&[
+        "config",
+        "--local",
+        "--add",
+        "tauminus.worktreeSetup",
+        &serde_json::to_string(&command).unwrap(),
+    ])
+    .await;
+    let (review, sequence) = projects
+        .remote_worktree_setup(&id, root, host)
+        .await
+        .unwrap();
+    let (changed_task, outcome) = projects
+        .create_remote_with_setup(&id, root, host, "late", &review, sequence.as_deref())
+        .await
+        .unwrap();
+    assert!(outcome.is_err());
+    assert!(changed.join(FILE).is_file());
+    assert!(
+        !changed.join("setup.cwd").exists()
+            && !Path::new(changed_task.path.as_str())
+                .join("setup.cwd")
+                .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&diagnostic)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    repo.git(&["config", "--local", "--unset-all", "tauminus.worktreeSetup"])
+        .await;
+    let origin = projects
+        .remote_worktree_source(&id, root, host)
+        .await
+        .unwrap();
+
     let added = projects
         .create_remote_task_worktree(&id, root, host, "chosen", &origin)
         .await

@@ -9,6 +9,8 @@ import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { TaskFileReview } from "./TaskFileReview.tsx";
 import { TaskCommitDraft } from "./TaskCommitDraft.tsx";
+import { TaskBranchActions } from "./TaskBranchActions.tsx";
+import { TaskConflictResolution } from "./TaskConflictResolution.tsx";
 import type { GitStatusView, GitStatusEntryView } from "@/ipc/git.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
@@ -70,7 +72,7 @@ function TaskWorktreesForm({
       ? "This computer"
       : (shell.hosts.getSnapshot().view.hosts.find((host) => host.id === project.host)?.label ??
         project.host);
-  const [remoteOrigin, setRemoteOrigin] = useState<string>();
+  const [remoteSetup, setRemoteSetup] = useState<[string, string[][] | null]>();
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
   const [comparing, setComparing] = useState(false);
   const [input, setInput] = useState("");
@@ -128,9 +130,9 @@ function TaskWorktreesForm({
     // Capture the connection and repository with the displayed target before accepting a name.
     const load = async () => {
       if (project.host !== null) {
-        const [origin] = await shell.projects.worktreeSetup(project.id, project.path, project.host);
+        const reviewed = await shell.projects.worktreeSetup(project.id, project.path, project.host);
         if (!active) return [];
-        setRemoteOrigin(origin);
+        setRemoteSetup(reviewed);
       }
       return shell.projects.taskWorktrees(project.id);
     };
@@ -167,6 +169,7 @@ function TaskWorktreesForm({
             plan.name,
             [plan.origin, plan.commands],
             plan.linear,
+            ...(project.host === null ? [] : [project.host]),
           )
         : ([
             await shell.projects.createWorktree(
@@ -209,14 +212,18 @@ function TaskWorktreesForm({
       origin: "",
     };
     try {
-      if (project.host !== null) {
-        if (remoteOrigin === undefined) return;
-        await create({ ...plan, origin: remoteOrigin }, false);
-        return;
-      }
-      const [origin, commands] = githubSelection
-        ? await shell.projects.worktreeSetup(plan.id, plan.path, undefined, githubSelection.source)
-        : await shell.projects.worktreeSetup(plan.id, plan.path);
+      if (project.host !== null && !remoteSetup) return;
+      const [origin, commands] =
+        project.host !== null && remoteSetup
+          ? remoteSetup
+          : githubSelection
+            ? await shell.projects.worktreeSetup(
+                plan.id,
+                plan.path,
+                undefined,
+                githubSelection.source,
+              )
+            : await shell.projects.worktreeSetup(plan.id, plan.path);
       if (githubSelection && origin !== githubSelection.source) {
         throw new Error(
           "The issue?s source checkout changed. List the issues and select it again.",
@@ -227,7 +234,7 @@ function TaskWorktreesForm({
         if (stillSelected(plan.id, plan.path))
           setSetupPlan({
             ...plan,
-            readError: "The local Git configuration contains an invalid setup declaration.",
+            readError: "The Git configuration contains an invalid setup declaration.",
           });
         return;
       }
@@ -357,7 +364,7 @@ function TaskWorktreesForm({
           <code className="break-all">
             {setupPlan.path}-task-{setupPlan.name}
           </code>{" "}
-          on This computer.
+          on <code>{hostLabel}</code>.
         </p>
         {setupPlan.githubUrl && (
           <p>
@@ -625,6 +632,7 @@ export function TaskWorktreeDetails({
         : undefined,
     [project.id, project.path, task],
   );
+
   useEffect(() => {
     let current = true;
     if (selection)
@@ -678,9 +686,17 @@ export function TaskWorktreeDetails({
             />
           )}
           <h3>Changes</h3>
+          {project.host === null && !status.stale && status.branch.oid && (
+            <TaskBranchActions
+              key={JSON.stringify([selection, status.branch.oid])}
+              run={(branch, approved) =>
+                shell.projects.taskBranchAction(selection, branch, approved)
+              }
+            />
+          )}
           {status.entries.some((row) => row.staged) && (
             <TaskCommitDraft
-              key={JSON.stringify(selection)}
+              key={JSON.stringify([selection, status.branch.oid])}
               read={() => shell.projects.taskStatus(selection)}
             />
           )}
@@ -702,6 +718,18 @@ export function TaskWorktreeDetails({
               </li>
             ))}
           </ul>
+          {project.host === null && file?.state === "conflicted" && !status.stale && (
+            <TaskConflictResolution
+              key={JSON.stringify([selection, file.path])}
+              read={(approved) =>
+                shell.projects.taskConflictResolution(selection, file.path, approved)
+              }
+              resolved={async () => {
+                setStatus(await shell.projects.taskStatus(selection));
+                setFile(undefined);
+              }}
+            />
+          )}
           {file && (
             <TaskFileReview
               key={JSON.stringify([selection, file.path, file.staged, status.branch.oid])}

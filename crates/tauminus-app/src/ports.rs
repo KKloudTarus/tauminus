@@ -2915,7 +2915,14 @@ pub struct GitBlobComparison {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitIndexFingerprint {
+    pub id: DirIdentity,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitIndexTransaction {
+    pub reviewed_index: Option<GitIndexFingerprint>,
     pub git_dir: String,
     pub common_dir: String,
     pub symbolic_ref: Option<String>,
@@ -3147,8 +3154,8 @@ pub enum ExecError {
     Cancelled,
 }
 
-/// Recheck the durable project once a local process slot is free. The returned
-/// guard is held only until the operating system starts the child in its pinned directory.
+/// Recheck the durable project at launch admission. Keep its guard until the native child
+/// starts or the authenticated SSH channel queues the command.
 pub type LocalSetupDispatch =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<StoreLock, ExecError>> + Send>;
 
@@ -3159,9 +3166,9 @@ pub trait BoundHostExec: Send + Sync + 'static {
         None
     }
 
-    /// Run a user-approved setup command inside the identified local directory.
-    /// Adapters without a pinned local working directory cannot dispatch it.
-    fn run_local_setup(
+    /// Run an approved setup command inside the identified checkout on this binding.
+    /// Adapters without a pinned working directory cannot dispatch it.
+    fn run_worktree_setup(
         &self,
         _request: ExecRequest,
         _directory: String,
@@ -3170,7 +3177,7 @@ pub trait BoundHostExec: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async {
             Err(ExecError::Unreachable(
-                "Local worktree setup is unavailable.".into(),
+                "Worktree setup is unavailable on this host.".into(),
             ))
         })
     }
@@ -3191,6 +3198,18 @@ pub trait BoundHostExec: Send + Sync + 'static {
         _path: &'a str,
     ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Fingerprint the selected local Git index for the reviewed operation.
+    fn fingerprint_git_index<'a>(
+        &'a self,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Result<GitIndexFingerprint, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Git index fingerprinting is unavailable.".into(),
+            ))
+        })
     }
 
     /// Fingerprint a Git configuration file without transferring its contents.
@@ -3218,6 +3237,36 @@ pub trait BoundHostExec: Send + Sync + 'static {
         request: ExecRequest,
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
+
+    /// Reserve the integration branch with Git while applying its approved compare-and-swap.
+    fn run_git_branch_merge(
+        &self,
+        _request: ExecRequest,
+        _common: String,
+        _destination: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Reviewed merge is unavailable.".into(),
+            ))
+        })
+    }
+
+    /// Run a Git network operation with a private bare Git directory. Only the selected
+    /// source's object database is available; repository transport configuration is excluded.
+    fn run_git_transport(
+        &self,
+        _request: ExecRequest,
+        _common: String,
+        _sha256: bool,
+        _dispatch: Option<LocalSetupDispatch>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Reviewed Git transport is unavailable on this host.".into(),
+            ))
+        })
+    }
 
     /// Hold this local checkout's Git index and HEAD locks through dispatch
     /// pin verification, relocation and child exit.
