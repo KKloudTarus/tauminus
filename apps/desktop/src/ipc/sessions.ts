@@ -351,6 +351,12 @@ export interface TerminalSession {
   acknowledge(bytes: number): Promise<void>;
   close(): Promise<void>;
   /**
+   * The programs running in front of a local shell, by file name (`claude`),
+   * so a plain shell that runs an agent CLI shows its mark. Absent or empty
+   * where the transport cannot tell.
+   */
+  foreground?(): Promise<string[]>;
+  /**
    * Whether the session's saved host has a login password the vault may
    * type, and the identity's name (`null` while the vault is locked);
    * `null` when it has none. Sessions without a saved host lack it.
@@ -566,6 +572,7 @@ export const tauriSessions: SessionClient = {
       resize: (next) => done(commands.sessionResize(id, next)),
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),
       close: () => done(commands.sessionClose(id)),
+      foreground: () => unwrap(commands.sessionForeground(id)),
       fillOffer: () => unwrap(commands.sessionFillOffer(id)),
       fillPassword: (seen) => done(commands.sessionFillPassword(id, seen)),
     };

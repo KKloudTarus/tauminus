@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { type Mark, agentMark, forgeMark, osMark } from "./brand.ts";
+import { type Mark, agentMark, forgeMark, osMark, shellMark } from "./brand.ts";
 
 const desktop = join(import.meta.dirname, "..", "..");
 const logos = join(desktop, "public", "logos");
@@ -89,10 +89,11 @@ describe("the vendored files", () => {
       agentMark(agent),
     ),
     ...(["github", "gitlab", "bitbucket"] as const).map((forge) => forgeMark(forge)),
+    shellMark("pwsh"),
   ].filter((mark) => mark !== undefined);
 
   test("every mark is a bundled SVG, never a URL", () => {
-    expect(marks).toHaveLength(16);
+    expect(marks).toHaveLength(17);
     for (const mark of marks) {
       expect(mark.src).toMatch(/^\/logos\/[a-z]+\.svg$/u);
       expect(existsSync(join(desktop, "public", mark.src))).toBe(true);
@@ -103,8 +104,8 @@ describe("the vendored files", () => {
     const files = readdirSync(logos).toSorted();
     expect(files).toEqual(marks.map((mark) => mark.src.slice("/logos/".length)).toSorted());
     const reuse = readFileSync(join(desktop, "..", "..", "REUSE.toml"), "utf8");
-    // Drawn for Tauminus, so it keeps the default annotation.
-    const own = new Set(["windows.svg"]);
+    // Drawn for Tauminus, so they keep the default annotation.
+    const own = new Set(["windows.svg", "powershell.svg"]);
     for (const file of files) {
       expect({ file, annotated: reuse.includes(`"apps/desktop/public/logos/${file}"`) }).toEqual({
         file,
@@ -122,4 +123,26 @@ describe("the vendored files", () => {
       expect(tokens.match(new RegExp(`--tm-mark-${tone}:`, "gu"))).toHaveLength(4);
     }
   });
+});
+
+describe("shellMark", () => {
+  test.each([
+    "pwsh",
+    "powershell",
+    "PowerShell",
+    "Windows PowerShell",
+    "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    "/usr/bin/pwsh",
+    "pwsh -NoLogo",
+  ])("%j is PowerShell", (name) => {
+    expect(shellMark(name)).toMatchObject({ label: "PowerShell", src: "/logos/powershell.svg" });
+  });
+
+  test.each([undefined, "", "cmd", "bash", "zsh", "pwsh-preview-notes", "my powershell tab"])(
+    "%j keeps the generic terminal icon",
+    (name) => {
+      expect(shellMark(name)).toBeUndefined();
+    },
+  );
 });

@@ -18,6 +18,7 @@
 //   Bitbucket: simple-icons 16.39.0 (CC0-1.0), unchanged; their brand hex is
 //   a --tm-mark-* token in tokens.css.
 // - Windows: four panes in #0078D4, drawn for Tauminus.
+// - PowerShell: a prompt (`>_`) on blue, drawn for Tauminus.
 
 /** A vendor mark and what it stands for. */
 export interface Mark {
@@ -85,6 +86,21 @@ export function osMark(os: string | undefined): Mark | undefined {
   const name = os?.trim();
   if (!name) return undefined;
   return OS_MARKS.find(([pattern]) => pattern.test(name))?.[1];
+}
+
+const POWERSHELL = mark("powershell", "PowerShell");
+
+/**
+ * The mark of a shell named by its program (`pwsh`, `C:\…\powershell.exe`)
+ * or a terminal title (`pwsh`, `Windows PowerShell`): PowerShell has one,
+ * other shells keep the generic terminal icon. O(n) in the name's length.
+ */
+export function shellMark(name: string | undefined): Mark | undefined {
+  const program = name?.trim().split(/[\\/]/u).at(-1);
+  if (!program) return undefined;
+  return /^(?:pwsh|(?:windows )?powershell)(?:\.exe)?(?:\s|$)/iu.test(program)
+    ? POWERSHELL
+    : undefined;
 }
 
 /** The forges the backend reads from a project's `origin` remote. */

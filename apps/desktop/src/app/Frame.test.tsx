@@ -130,6 +130,19 @@ async function at(width: number, props: Partial<FrameProps> = {}) {
   return { view, mode: currentMode };
 }
 
+/** Window controls for `platform`, which do nothing when pressed. */
+const controls = (platform: "mac" | "other") => (
+  <WindowControls
+    platform={platform}
+    minimizeBehavior="taskbar"
+    closeBehavior="tray"
+    maximized={false}
+    onMinimize={() => {}}
+    onToggleMaximize={() => {}}
+    onClose={() => {}}
+  />
+);
+
 describe("Frame", () => {
   it("reports wide at sidebar + inspector + 520 px, medium at sidebar + 520 px, narrow below", async () => {
     const wide = SIDEBAR_WIDTH + INSPECTOR_WIDTH + MAIN_MIN;
@@ -166,6 +179,78 @@ describe("Frame", () => {
         (n.textContent ?? "").trim() !== "",
     );
     expect(loose).toEqual([]);
+  });
+
+  it("puts the macOS traffic lights at the title bar's left edge and nothing on the right", async () => {
+    const { view } = await at(1400, {
+      platform: "mac",
+      inspector: <aside aria-label="Inspector">files</aside>,
+      windowControls: controls("mac"),
+    });
+    const header = view.getByRole("banner").element();
+    const names = [...header.querySelectorAll("button")].map(
+      (b) => b.getAttribute("aria-label") ?? b.textContent?.trim(),
+    );
+    expect(names).toEqual([
+      "Close to tray",
+      "Minimize",
+      "Maximize",
+      "Collapse sidebar",
+      "tauminus",
+      "Search commands",
+      "Hide Inspector",
+    ]);
+    const lights = [...header.querySelectorAll<HTMLElement>(".tm-tl")];
+    expect(lights.map((l) => Math.round(l.getBoundingClientRect().width))).toEqual([12, 12, 12]);
+    expect(getComputedStyle(lights[0]).backgroundColor).toBe("rgb(255, 95, 87)");
+    // The toggle's glyph sits 14 px from the last light and from the logo.
+    const glyph = header.querySelector("button[aria-label='Collapse sidebar'] svg")!;
+    const logo = header.querySelector("img")!;
+    const g = glyph.getBoundingClientRect();
+    expect(Math.round(g.left - lights[2].getBoundingClientRect().right)).toBe(14);
+    expect(Math.round(logo.getBoundingClientRect().left - g.right)).toBe(14);
+    await view.unmount();
+
+    // Windows keeps its caption buttons at the right, after Inspector.
+    const win = await at(1400, {
+      platform: "other",
+      inspector: <aside aria-label="Inspector">files</aside>,
+      windowControls: controls("other"),
+    });
+    const last = [...win.view.getByRole("banner").element().querySelectorAll("button")].map((b) =>
+      b.getAttribute("aria-label"),
+    );
+    expect(last.slice(-3)).toEqual(["Minimize", "Maximize", "Close to tray"]);
+    expect(last[0]).toBe("Collapse sidebar");
+  });
+
+  it("draws no line between the title bar, sidebar, work area, Inspector and status bar", async () => {
+    const { view } = await at(1400, { inspector: <aside aria-label="Inspector">files</aside> });
+    const surface = getComputedStyle(view.getByRole("banner").element()).backgroundColor;
+    for (const el of [
+      view.getByRole("banner").element(),
+      view.getByRole("contentinfo", { name: "Status bar" }).element(),
+      document.querySelector("main")!,
+    ]) {
+      const style = getComputedStyle(el);
+      expect(style.backgroundColor).toBe(surface);
+      for (const side of ["Top", "Right", "Bottom", "Left"] as const) {
+        expect(style[`border${side}Width`]).toBe("0px");
+      }
+    }
+    const search = view.getByRole("button", { name: "Search commands" }).element();
+    expect(search.getBoundingClientRect().height).toBe(28);
+    expect(search.getBoundingClientRect().width).toBeGreaterThanOrEqual(280);
+    expect(getComputedStyle(search).fontSize).toBe("12px");
+  });
+
+  it("aligns the sidebar toggle with the rail's icons when the sidebar is the rail", async () => {
+    const { view } = await at(1400, { sidebarLayout: { form: "rail", width: 256 } });
+    const toggle = view.getByRole("button", { name: "Expand sidebar" }).element();
+    const t = toggle.getBoundingClientRect();
+    // The rail slot: the docked column the rail fills.
+    const railBox = rail()!.parentElement!.getBoundingClientRect();
+    expect(Math.round(t.left + t.width / 2)).toBe(Math.round(railBox.left + railBox.width / 2));
   });
 
   it("centres the search button in the header, wide and narrow", async () => {

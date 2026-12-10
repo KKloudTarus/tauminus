@@ -93,8 +93,8 @@ SPDX-License-Identifier = "MIT"
 # Vendor marks of operating systems, agent CLIs and Git forges, kept as
 # their sources publish them. They are their owners' trademarks, shown
 # only to say which system, CLI or forge a row refers to. Sources are in
-# apps/desktop/src/design/brand.ts. windows.svg is drawn here and keeps
-# the default annotation.
+# apps/desktop/src/design/brand.ts. windows.svg and powershell.svg are
+# drawn here and keep the default annotation.
 [[annotations]]
 path = [
   "apps/desktop/public/logos/alpinelinux.svg",

@@ -7,6 +7,7 @@ import type {
   GitCommitView,
   GitDiffScopeSpec,
   GitDiffView,
+  GitPushView,
   GitRefreshTriggerSpec,
   GitStatusView,
 } from "./bindings.ts";
@@ -19,6 +20,7 @@ export type {
   GitDiffScopeSpec,
   GitDiffView,
   GitFileStateSpec,
+  GitPushView,
   GitRefreshTriggerSpec,
   GitStatusEntryView,
   GitStatusView,
@@ -33,7 +35,20 @@ export interface GitClient {
   diff(projectId: string, path: string, scope?: GitDiffScopeSpec): Promise<GitDiffView>;
   stage(projectId: string, paths: readonly string[]): Promise<void>;
   unstage(projectId: string, paths: readonly string[]): Promise<void>;
-  commit(projectId: string, message: string): Promise<GitCommitView>;
+  /** With `amend`, the commit replaces the last one, which must not be pushed yet. */
+  commit(projectId: string, message: string, amend?: boolean): Promise<GitCommitView>;
+  /** Pushes the branch to its upstream; never forced. */
+  push(projectId: string): Promise<GitPushView>;
+  /** Returns tracked files to HEAD; their local changes are lost. */
+  rollback(projectId: string, paths: readonly string[]): Promise<void>;
+  /** The last commit's message, for an amend to start from; null before the first commit. */
+  headMessage(projectId: string): Promise<string | null>;
+  /**
+   * Which of `paths` (repository-relative; the entries of one folder, at
+   * most 2,000) Git ignores, for the Files tree to dim. Tracked files are
+   * never reported.
+   */
+  ignored(projectId: string, paths: readonly string[]): Promise<string[]>;
 }
 
 type Result<T> = Promise<{ status: "ok"; data: T } | { status: "error"; error: CommandError }>;
@@ -50,5 +65,11 @@ export const tauriGit: GitClient = {
   diff: (projectId, path, scope) => unwrap(commands.gitDiff(projectId, path, scope ?? null)),
   stage: (projectId, paths) => unwrap(commands.gitStage(projectId, [...paths])).then(() => {}),
   unstage: (projectId, paths) => unwrap(commands.gitUnstage(projectId, [...paths])).then(() => {}),
-  commit: (projectId, message) => unwrap(commands.gitCommit(projectId, message)),
+  commit: (projectId, message, amend = false) =>
+    unwrap(commands.gitCommit(projectId, message, amend)),
+  push: (projectId) => unwrap(commands.gitPush(projectId)),
+  rollback: (projectId, paths) =>
+    unwrap(commands.gitRollback(projectId, [...paths])).then(() => {}),
+  headMessage: (projectId) => unwrap(commands.gitHeadMessage(projectId)),
+  ignored: (projectId, paths) => unwrap(commands.gitIgnored(projectId, [...paths])),
 };

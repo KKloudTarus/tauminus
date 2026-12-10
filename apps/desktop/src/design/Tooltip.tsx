@@ -65,8 +65,10 @@ function target(node: EventTarget | null): HTMLElement | null {
     node.closest("label")?.querySelector<HTMLElement>("[data-reason]") ??
     null;
   if (!el) return null;
-  // Menus and listboxes print a reason beside the item; no second copy.
-  if (el.closest('[role="menu"],[role="listbox"]')) return null;
+  // Menus and listboxes print a reason beside the item; no second copy. A
+  // menu's note is one line, so it shows the whole reason it may cut short.
+  if (el.closest('[role="menu"],[role="listbox"]') && !el.matches(".tm-menu-note > [data-tip]"))
+    return null;
   if (el.dataset["tip"]) return el;
   // A control with visible text names itself; it gets a tooltip only for its reason.
   const text = (el.querySelector(".tm-btn-text") ?? el).textContent?.trim() ?? "";

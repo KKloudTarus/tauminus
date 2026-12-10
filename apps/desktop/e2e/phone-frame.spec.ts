@@ -94,6 +94,9 @@ test("reads desktop panel widths only after leaving the phone frame", async ({ p
 
 test("returns to the host search draft after crossing the frame boundary", async ({ page }) => {
   await page.goto("/");
+  // On the desktop the search shows from its button.
+  await page.getByRole("button", { name: "More host actions" }).click();
+  await page.getByRole("menuitem", { name: "Search hosts" }).click();
   const search = page.getByRole("searchbox", { name: "Search hosts" });
   await search.fill("dev draft");
   await page.setViewportSize({ width: 390, height: 844 });

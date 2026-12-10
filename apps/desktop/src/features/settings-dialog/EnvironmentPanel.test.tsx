@@ -40,9 +40,12 @@ describe("Terminal group environment", () => {
     await expect.element(page.getByText("Not checked yet.")).toBeVisible();
     expect(fakeInventory.now).toBe(1_700_000_000_000);
     await page.getByRole("button", { name: "Check environment" }).click();
-    await expect.element(page.getByText("Shells")).toBeVisible();
-    await expect.element(page.getByText(/codex, codex 1.0, installed, Signed in/)).toBeVisible();
-    await expect.element(page.getByText(/opencode, 1.0, installed, Sign-in unknown/)).toBeVisible();
+    const list = page.getByRole("list", { name: "Environment of This computer" });
+    await expect.element(list.getByText("Shells")).toBeVisible();
+    // Each agent shows its version as a chip and its sign-in state as a pill.
+    await expect.element(list.getByText("Signed in", { exact: true })).toBeVisible();
+    await expect.element(list.getByText("Sign-in unknown", { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/^Checked /)).toBeVisible();
   });
 
   it("shows a failed check with its reason and keeps the last known shells", async () => {
@@ -53,7 +56,8 @@ describe("Terminal group environment", () => {
     await page.getByRole("button", { name: "Check environment" }).click();
     await expect.element(page.getByText("Check failed").first()).toBeVisible();
     await expect.element(page.getByText("connection refused").first()).toBeVisible();
-    await expect.element(page.getByText(/bash, bash 5/)).toBeVisible();
+    const list = page.getByRole("list", { name: "Environment of This computer" });
+    await expect.element(list.getByText("bash", { exact: true })).toBeVisible();
   });
 
   it("keeps each host's inventory apart", async () => {
@@ -117,10 +121,16 @@ describe("Terminal group environment", () => {
         onClose={() => undefined}
       />,
     );
-    await expect.element(page.getByText(/zsh, 5.9, last seen/)).toBeVisible();
-    await expect.element(page.getByText(/^bash, 5.2$/)).toBeVisible();
+    // A fact kept from an earlier check names its own time in its tooltip; a fresh one does not.
+    await expect.element(page.getByText("zsh", { exact: true })).toBeVisible();
+    expect(tip("zsh")).toMatch(/last seen/);
+    expect(tip("bash")).not.toMatch(/last seen/);
   });
 });
+
+/** The tooltip of the found item named `name`. */
+const tip = (name: string) =>
+  page.getByText(name, { exact: true }).element().closest("[data-tip]")?.getAttribute("data-tip");
 
 const CAP = { enabled: true, needsUpdate: false, reason: null };
 

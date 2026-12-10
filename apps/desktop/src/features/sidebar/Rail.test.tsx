@@ -135,7 +135,6 @@ describe("Rail", () => {
       .map((el) => el.getAttribute("aria-label"));
     // The header's sidebar button is the one way to expand; the rail has none of its own.
     expect(names).toEqual([
-      "Search commands",
       "This computer, local",
       "web, me@web.test, status unknown",
       "Agents",
@@ -162,6 +161,21 @@ describe("Rail", () => {
     // The host of the shown tab is marked current.
     expect(hostButton("This computer").getAttribute("aria-current")).toBe("true");
     expect(hostButton("web").getAttribute("aria-current")).toBeNull();
+  });
+
+  it("keeps a long host name to one line under its icon, cut with an ellipsis", async () => {
+    const { app } = await setup();
+    await show(app);
+    const button = hostButton("This computer");
+    const name = button.querySelector<HTMLElement>(".tm-rail-name")!;
+    const lineHeight = Number.parseFloat(getComputedStyle(name).lineHeight);
+    expect(name.textContent).toBe("This computer");
+    expect(name.getBoundingClientRect().width).toBeLessThanOrEqual(44);
+    expect(Math.round(name.getBoundingClientRect().height / lineHeight)).toBe(1);
+    expect(getComputedStyle(name).textOverflow).toBe("ellipsis");
+    expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
+    // The whole name stays in the button's own name.
+    expect(button.getAttribute("aria-label") ?? button.textContent).toContain("This computer");
   });
 
   it("keeps Agents off with the reason, until the Agents list exists", async () => {
@@ -211,7 +225,7 @@ describe("Rail", () => {
   it("keeps a flyout inside the window when its button sits near the bottom", async () => {
     const { app } = await setup();
     // Low enough that a flyout beside the host button would run off the window.
-    const top = window.innerHeight - 160;
+    const top = window.innerHeight - 110;
     await show(app, { position: "fixed", left: 0, top });
     const web = hostButton("web");
     await userEvent.click(web);
@@ -368,16 +382,13 @@ describe("Rail", () => {
     await vi.waitFor(() => expect(hostNames()).toContain("web, me@web.test, status unknown"));
   });
 
-  it("runs Search, Settings and Add host, and lists Host tools in a menu", async () => {
+  it("runs Settings and Add host, and lists Host tools in a menu", async () => {
     const { app } = await setup();
     app.windowLayout.setSidebar({ form: "rail", width: 256 });
     // A window with a settings client, so Settings runs.
     vi.spyOn(app.settings, "available", "get").mockReturnValue(true);
     const run = vi.spyOn(app.commands, "run");
     await show(app);
-    await userEvent.click(rail().getByRole("button", { name: "Search commands" }));
-    expect(app.getState().paletteOpen).toBe(true);
-    app.setPaletteOpen(false);
     await userEvent.click(rail().getByRole("button", { name: "Add host" }));
     expect(app.getState().addingHost).toBe(true);
     await userEvent.click(rail().getByRole("button", { name: "Settings" }));

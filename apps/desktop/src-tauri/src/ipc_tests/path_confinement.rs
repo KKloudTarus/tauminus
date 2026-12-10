@@ -294,7 +294,8 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
     let outside_abs = outside_file.to_string_lossy().into_owned();
 
     // Lexical escapes (`..` and outside absolute paths) are refused immediately
-    // with `invalid_argument` by git_diff, git_stage, and git_unstage.
+    // with `invalid_argument` by git_diff, git_stage, git_unstage, git_rollback
+    // and git_ignored.
     for bad in ["../outside/outside.txt", outside_abs.as_str()] {
         let diff_err = call(
             &app,
@@ -327,6 +328,28 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         assert_eq!(
             unstage_err["code"], "invalid_argument",
             "git_unstage allowed {bad}"
+        );
+
+        let rollback_err = call(
+            &app,
+            "git_rollback",
+            json!({ "projectId": project_id, "paths": [bad] }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rollback_err["code"], "invalid_argument",
+            "git_rollback allowed {bad}"
+        );
+
+        let ignored_err = call(
+            &app,
+            "git_ignored",
+            json!({ "projectId": project_id, "paths": [bad] }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            ignored_err["code"], "invalid_argument",
+            "git_ignored allowed {bad}"
         );
     }
 

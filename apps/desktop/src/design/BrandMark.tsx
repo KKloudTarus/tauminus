@@ -3,7 +3,8 @@
 
 import type { CSSProperties, ReactNode } from "react";
 
-import { type Mark, agentMark } from "./brand.ts";
+import { type Mark, agentMark, shellMark } from "./brand.ts";
+import { TerminalMark } from "./icons.tsx";
 import { cx } from "./cx.ts";
 
 interface BrandMarkProps {
@@ -69,6 +70,28 @@ export function AgentIcon({
   className?: string | undefined;
 }) {
   const mark = agentMark(agent);
+  if (!mark) return fallback;
+  return <BrandMark mark={mark} size={size} className={className} />;
+}
+
+const TERMINAL = <TerminalMark />;
+
+/**
+ * A shell's icon, by its program path or a terminal title: the PowerShell
+ * mark for PowerShell, else `fallback` (the terminal icon by default).
+ */
+export function ShellIcon({
+  name,
+  fallback = TERMINAL,
+  size,
+  className,
+}: {
+  name: string | undefined;
+  fallback?: ReactNode;
+  size?: number | undefined;
+  className?: string | undefined;
+}) {
+  const mark = shellMark(name);
   if (!mark) return fallback;
   return <BrandMark mark={mark} size={size} className={className} />;
 }

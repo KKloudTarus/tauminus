@@ -206,7 +206,11 @@ function PhoneWorkspace({
         status={
           <>
             {screen === "Terminal" && (
-              <StatusLocation status={frame.status} project={frame.statusProject} />
+              <StatusLocation
+                status={frame.status}
+                project={frame.statusProject}
+                branch={frame.statusBranch}
+              />
             )}
             {frame.statusExtra}
           </>

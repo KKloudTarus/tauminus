@@ -57,13 +57,15 @@ import {
   More,
   Plus,
   Server,
-  TerminalMark,
+  TerminalTab,
   Warning,
 } from "@/design/icons.tsx";
 import { osMark } from "@/design/brand.ts";
 import { BrandMark } from "@/design/BrandMark.tsx";
 import { type MenuProps, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
+import { type HostTag, hostTag } from "./host-tag.ts";
+import "./host-tag.css";
 import { TabRenameField } from "@/features/workspace/TabActions.tsx";
 import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import type { HostMoveTarget, ProjectView } from "@/ipc/index.ts";
@@ -129,6 +131,11 @@ interface TitleSource {
 }
 
 export interface HostTreeProps {
+  /**
+   * The tag each host row shows after the name (spec 7.4); without it a
+   * production host shows `prod` in the neutral colour.
+   */
+  tagOf?: (host: HostNode) => HostTag | null;
   worktrees?: ProjectWorktrees;
   onOpenWorktree?: (worktree: TaskWorktreeView) => void;
   hosts: readonly HostNode[];
@@ -277,8 +284,15 @@ export function HostTree({
   onMoveProject,
   onStepProject,
   avatars,
+  tagOf = defaultTag,
 }: HostTreeProps) {
   const open = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
+  // Hosts other than the one in use step back; the pointer on one brings it back.
+  const currentHost = useMemo(() => {
+    const project = projects.find((p) => p.id === selectedProject);
+    return project ? (project.host ?? "") : undefined;
+  }, [projects, selectedProject]);
+  const [pointedHost, setPointedHost] = useState<string | undefined>(undefined);
   const index = useMemo(() => indexTree(projects, tabs), [projects, tabs]);
   const rows = useMemo(
     () =>
@@ -631,6 +645,11 @@ export function HostTree({
       onKeyDown,
       onPointerDown: (event: ReactPointerEvent<HTMLElement>) => drag.onRowPointerDown(row, event),
       consumeSuppressedClick: drag.consumeSuppressedClick,
+      dimmed:
+        currentHost !== undefined &&
+        (row.host.id ?? "") !== currentHost &&
+        pointedHost !== (row.host.id ?? ""),
+      onPointed: (on: boolean) => setPointedHost(on ? (row.host.id ?? "") : undefined),
     };
     switch (row.kind) {
       case "host": {
@@ -651,6 +670,7 @@ export function HostTree({
             onAddProject={() => onAddProject(row.host)}
             menu={renderHostMenu}
             status={status}
+            tag={row.host.gone === undefined ? tagOf(row.host) : null}
             onToggle={() => tree.toggle(row.key)}
           />,
         );
@@ -802,17 +822,31 @@ export function HostTree({
             {...common}
             label={failed ? `Session scan failed: ${text}` : "Scanning sessions"}
             onActivate={() => activate(row)}
-            className={failed ? "text-error" : "text-muted"}
+            className="text-[12px] text-muted"
           >
             <span className="w-3.5 shrink-0" />
-            {failed ? <Warning className="shrink-0" /> : <Spinner className="shrink-0" />}
-            <span className="min-w-0 flex-1 truncate" data-tip={failed ? text : undefined}>
+            {/* One line, as the reference: a small icon, the dim cause, a text Retry;
+                the whole message in the tooltip. */}
+            {failed ? (
+              <Warning size={12} data-error-icon className="shrink-0 text-error" />
+            ) : (
+              <Spinner className="shrink-0" />
+            )}
+            <span
+              className="min-w-0 truncate"
+              data-tip={failed ? `Can\u2019t list sessions: ${text}` : undefined}
+            >
               {text}
             </span>
             {failed && onRetryScan && (
-              <Button size="sm" variant="ghost" tabIndex={-1} onClick={() => onRetryScan(row.host)}>
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => onRetryScan(row.host)}
+                className="h-5 shrink-0 rounded-sm px-1 text-[12px] font-medium text-accent hover:bg-hover hover:text-foreground"
+              >
                 Retry
-              </Button>
+              </button>
             )}
           </Item>,
         );
@@ -904,6 +938,10 @@ interface RowProps {
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
   onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
   consumeSuppressedClick?: () => boolean;
+  /** A host other than the one in use: the row steps back to 65%. */
+  dimmed?: boolean;
+  /** The pointer entered (`true`) or left the row. */
+  onPointed?: (on: boolean) => void;
 }
 
 interface ItemProps extends RowProps {
@@ -922,6 +960,13 @@ interface ItemProps extends RowProps {
   menu?: ((props: MenuPresentation) => ReactNode) | undefined;
   rowRef?: RefObject<HTMLDivElement | null>;
   rowActions?: ReactNode;
+  /**
+   * The row's buttons float over the end of its name, after its own content
+   * and before `trailing`, so at rest they take no room from the name.
+   */
+  floatActions?: boolean;
+  /** Shown at the row's right edge, after its buttons: a host's status. */
+  trailing?: ReactNode;
   children: ReactNode;
 }
 
@@ -930,8 +975,25 @@ interface ItemProps extends RowProps {
  * (`rowHeight` in host-tree.ts) at any root font size.
  */
 const HEIGHT = { 1: "h-[32px]", 2: "h-[30px]", 3: "h-[28px]" } as const;
+/** How far each level's row starts from the tree's edge, in px. */
+const INDENT = { 1: 6, 2: 23, 3: 43 } as const;
+/** Each level's padding before its icon, in px. */
+const PADDING = { 1: 2, 2: 6, 3: 8 } as const;
+/**
+ * The reference's guide lines, in px from the tree's edge: one down a
+ * host's projects, under the host's mark, and one down a project's tabs,
+ * at its icon's left edge.
+ */
+const GUIDES: Record<1 | 2 | 3, readonly number[]> = { 1: [], 2: [13], 3: [13, 30] };
+/** Space between a row's end and the tree's right edge, in px. */
+const ROW_INSET = 6;
 
-/** One treeitem: its indent, the guides of its parents, and its content. */
+/** A production host's tag when it set none of its own: `prod`, neutral. */
+function defaultTag(host: HostNode): HostTag | null {
+  return hostTag(host.guarded, undefined);
+}
+
+/** One treeitem: its indent and its content. */
 function Item({
   row,
   focusable,
@@ -942,6 +1004,8 @@ function Item({
   onKeyDown,
   onPointerDown,
   consumeSuppressedClick,
+  dimmed = false,
+  onPointed,
   label,
   description,
   onActivate,
@@ -953,6 +1017,8 @@ function Item({
   menu,
   rowRef,
   rowActions,
+  floatActions = false,
+  trailing,
   children,
 }: ItemProps) {
   const reasonId = useId();
@@ -982,6 +1048,8 @@ function Item({
       onPointerDown={(event) => {
         if (inRow(event) && !onButton(event)) onPointerDown?.(event);
       }}
+      onPointerEnter={() => onPointed?.(true)}
+      onPointerLeave={() => onPointed?.(false)}
       // The row's menu renders in a portal, and React bubbles its events
       // here: only events from the row's own DOM act on the row. A click
       // on a row's button, disabled or not, is not a click on the row.
@@ -1004,33 +1072,59 @@ function Item({
       className={cx(
         "group relative flex shrink-0 cursor-default items-center gap-2 rounded-md pr-1 outline-none select-none",
         "hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
-        (selected || current) && "bg-select",
+        // One fill at a time, as the reference does: an open project lets
+        // its current tab carry the selection.
+        (current || (selected && expanded !== true)) && "bg-select",
         disabledReason && "text-faint",
+        "transition-opacity motion-reduce:transition-none",
+        dimmed && "opacity-65 focus-within:opacity-100 focus:opacity-100",
         HEIGHT[row.level],
         "pointer-coarse:h-[44px]",
         className,
       )}
+      // The reference's indents: a host's mark 2 px in from the tree's edge,
+      // a project's row (and its selection) 23 px in, a tab 20 px further.
+      // A 6 px inset on the right, so hover and selection never touch the edge.
       style={{
-        paddingLeft: 6 + (row.level - 1) * 16,
+        paddingLeft: PADDING[row.level],
         ...(floating === undefined
-          ? {}
-          : { position: "absolute", top: floating, left: 0, right: 0 }),
+          ? { marginLeft: INDENT[row.level], marginRight: ROW_INSET }
+          : {
+              position: "absolute",
+              top: floating,
+              left: INDENT[row.level],
+              right: ROW_INSET,
+            }),
       }}
     >
-      {row.level > 1 && <Guide left={13} />}
-      {row.level > 2 && <Guide left={29} />}
+      {GUIDES[row.level].map((x) => (
+        <span
+          key={x}
+          aria-hidden
+          data-guide
+          className="pointer-events-none absolute inset-y-0 w-px bg-line"
+          style={{ left: x - INDENT[row.level] }}
+        />
+      ))}
       {children}
-      {menu && (
-        <RowActions>
-          {rowActions}
-          <IconButton
-            size="sm"
-            tabIndex={-1}
-            label={`More actions for ${label}`}
-            icon={<More />}
-            {...actions.buttonProps}
-          />
-        </RowActions>
+      {(menu || rowActions || trailing) && (
+        <span className="ml-auto flex max-w-[50%] min-w-0 items-center self-stretch bg-inherit">
+          {(menu || rowActions) && (
+            <RowActions float={floatActions}>
+              {rowActions}
+              {menu && (
+                <IconButton
+                  size="sm"
+                  tabIndex={-1}
+                  label={`More actions for ${label}`}
+                  icon={<More />}
+                  {...actions.buttonProps}
+                />
+              )}
+            </RowActions>
+          )}
+          {trailing}
+        </span>
       )}
       {menu &&
         actions.at &&
@@ -1054,26 +1148,29 @@ function Item({
   );
 }
 
-/** The faint line a branch's children hang from. */
-function Guide({ left }: { left: number }) {
-  return (
-    <span
-      aria-hidden="true"
-      data-guide
-      className="pointer-events-none absolute top-0 bottom-0 border-l border-line"
-      style={{ left }}
-    />
-  );
-}
-
 /** Buttons at a row's end: shown on hover, on focus, with a menu open and on a coarse pointer. */
-function RowActions({ children }: { children: ReactNode }) {
+function RowActions({ children, float }: { children: ReactNode; float: boolean }) {
+  const shown =
+    "flex shrink-0 items-center opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100";
+  if (!float)
+    return (
+      <span data-row-actions className={shown}>
+        {children}
+      </span>
+    );
+  // A zero-width anchor: the buttons reach left over the name's end, on the
+  // row's own background, and on a touch screen sit in line as usual.
   return (
-    <span
-      data-row-actions
-      className="ml-auto flex shrink-0 items-center opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100"
-    >
-      {children}
+    <span className="relative w-0 self-stretch bg-inherit pointer-coarse:w-auto">
+      <span
+        data-row-actions
+        className={cx(
+          shown,
+          "absolute inset-y-0 right-0 bg-inherit pl-1 pointer-coarse:static pointer-coarse:pl-0",
+        )}
+      >
+        {children}
+      </span>
     </span>
   );
 }
@@ -1089,8 +1186,8 @@ function Chevron({ open }: { open: boolean }) {
       data-chevron
       className={cx(
         "shrink-0 text-faint opacity-0 transition-[opacity,transform]",
-        // The tree's hover has no weight, so a row's hover or focus wins over it.
-        "[:where([role=tree]:hover)_&]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100",
+        // Only on the row under the pointer or with focus, as the reference.
+        "group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100",
         open && "rotate-90",
       )}
     />
@@ -1160,10 +1257,13 @@ function HostRow({
   onAddProject,
   menu,
   status,
+  tag,
   onToggle,
   ...rest
 }: RowProps & {
   row: Extract<Row, { kind: "host" }>;
+  /** The tag shown after the name, or `null` for none. */
+  tag: HostTag | null;
   description: string | false | undefined;
   localOs: LocalOs;
   systems: HostSystems | undefined;
@@ -1185,7 +1285,19 @@ function HostRow({
       description={description}
       expanded={row.open}
       onActivate={onToggle}
-      className="text-[14px]"
+      className="text-[13px]"
+      trailing={
+        <span data-row-status className="flex min-w-0 items-center pl-1">
+          {status ??
+            (host.saved && (
+              <span
+                aria-hidden="true"
+                data-status="unknown"
+                className="size-1.5 shrink-0 rounded-full bg-faint"
+              />
+            ))}
+        </span>
+      }
       {...(!gone && { menu: (props: MenuPresentation) => menu(host, props) })}
       rowActions={
         addProject &&
@@ -1200,28 +1312,27 @@ function HostRow({
         )
       }
     >
-      <Chevron open={row.open} />
       {gone ? (
         <Warning className="shrink-0 text-error" />
       ) : (
         <OsMark host={host} localOs={localOs} systems={systems} />
       )}
-      <span className="min-w-0 truncate font-semibold text-text-2" data-tip={hostTip(host)}>
+      <span className="min-w-0 truncate font-normal text-foreground" data-tip={hostTip(host)}>
         {label}
       </span>
-      {host.guarded && (
-        <Pill tone="prod" className="shrink-0">
-          prod
-        </Pill>
+      {tag && (
+        <span
+          className="tm-host-tag"
+          data-color={tag.color}
+          data-tip={
+            host.guarded
+              ? "Production host: the prod guard checks commands and agent tool calls"
+              : "Host tag"
+          }
+        >
+          {tag.label}
+        </span>
       )}
-      {status ??
-        (host.saved && (
-          <span
-            aria-hidden="true"
-            data-status="unknown"
-            className="size-1.5 shrink-0 rounded-full bg-faint"
-          />
-        ))}
     </Item>
   );
 }
@@ -1258,20 +1369,27 @@ function ProjectRow({
       expanded={row.open}
       selected={selected}
       onActivate={onSelect}
-      className="text-[13.5px]"
+      className="text-[13px]"
+      rowActions={
+        // The tabs' arrow sits before the row's More button, as in the reference.
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`${row.open ? "Hide" : "Show"} tabs in ${project.name}`}
+          aria-expanded={row.open}
+          onClick={onToggle}
+          className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-foreground pointer-coarse:size-10"
+        >
+          <Chevron open={row.open} />
+        </button>
+      }
     >
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label={`${row.open ? "Hide" : "Show"} tabs in ${project.name}`}
-        aria-expanded={row.open}
-        onClick={onToggle}
-        className="-mr-1 -ml-1 flex size-5 shrink-0 items-center justify-center rounded hover:bg-hover pointer-coarse:size-10"
-      >
-        <Chevron open={row.open} />
-      </button>
       <ProjectIcon store={avatars} id={project.id} path={project.path} />
-      <span className="min-w-0 truncate font-medium text-foreground">{project.name}</span>
+      <span
+        className={cx("min-w-0 truncate font-normal", selected ? "text-foreground" : "text-text-2")}
+      >
+        {project.name}
+      </span>
       {herdr && (
         <Marker kind="herdr" text={herdr}>
           <HerdrMark size={12} />
@@ -1343,7 +1461,7 @@ function TabRow({
       {...(menu && { menu: (props: MenuPresentation) => menu(props, rename) })}
       className="text-[13px] text-muted"
     >
-      {icon ?? <TerminalMark size={15} className="shrink-0" />}
+      {icon ?? <TerminalTab size={15} className="shrink-0 text-muted" />}
       {renaming ? (
         <TabRenameField
           className="w-full"
@@ -1416,7 +1534,6 @@ function SessionRow({
       menu={menu}
       className="text-[13px] text-muted"
     >
-      <span className="w-3.5 shrink-0" />
       {session.runtime === "herdr" ? (
         <HerdrMark size={14} className="shrink-0 text-faint" />
       ) : (
@@ -1443,7 +1560,8 @@ function SessionRow({
       ) : (
         <span className="shrink-0 text-xs text-faint">{detail}</span>
       )}
-      <span className="ml-auto flex shrink-0 items-center gap-0.5">
+      {/* Over the row's end on hover or focus, as the other rows' buttons are. */}
+      <RowActions float>
         {waiting && (
           <Button
             size="sm"
@@ -1467,7 +1585,7 @@ function SessionRow({
         >
           Attach
         </Button>
-      </span>
+      </RowActions>
     </Item>
   );
 }

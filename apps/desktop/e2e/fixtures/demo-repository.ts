@@ -16,6 +16,10 @@ declare global {
     m7Stage: Repository["stage"];
     m7Unstage: Repository["unstage"];
     m7Commit: Repository["commit"];
+    m7Push: Repository["push"];
+    m7Rollback: Repository["rollback"];
+    m7HeadMessage: Repository["headMessage"];
+    m7Ignored: Repository["ignored"];
     m7Saved: Repository["saved"];
   }
 }
@@ -129,14 +133,38 @@ export async function demoRepository(page: Page, root: string, original: string)
       verify(project, paths);
       await git("restore", "--staged", "--", ...paths);
     },
-    commit: async (project, message) => {
+    commit: async (project, message, amend = false) => {
       verify(project);
-      await git("commit", "--quiet", "-m", message);
+      await git("commit", "--quiet", ...(amend ? ["--amend"] : []), "-m", message);
       return {
         branch: "main",
         fileCount: 1,
         summary: (await git("log", "-1", "--format=%s")).trimEnd(),
       };
+    },
+    // The scratch repository has no remote to push to.
+    push: (project) => {
+      verify(project);
+      return Promise.reject(new Error("main has no upstream branch; push it once from a terminal"));
+    },
+    headMessage: async (project) => {
+      verify(project);
+      return (await git("log", "-1", "--format=%B")).replace(/\n+$/u, "");
+    },
+    rollback: async (project, paths) => {
+      verify(project, paths);
+      await git("restore", "--source=HEAD", "--staged", "--worktree", "--", ...paths);
+    },
+    // check-ignore exits 1 when nothing asked about is ignored.
+    ignored: async (project, paths) => {
+      verify(project, paths);
+      if (!paths.length) return [];
+      try {
+        return (await git("check-ignore", "-z", "--", ...paths)).split("\0").filter(Boolean);
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === 1) return [];
+        throw error;
+      }
     },
   } satisfies Repository;
   await Promise.all([
@@ -145,6 +173,10 @@ export async function demoRepository(page: Page, root: string, original: string)
     page.exposeFunction("m7Stage", repo.stage),
     page.exposeFunction("m7Unstage", repo.unstage),
     page.exposeFunction("m7Commit", repo.commit),
+    page.exposeFunction("m7Push", repo.push),
+    page.exposeFunction("m7Rollback", repo.rollback),
+    page.exposeFunction("m7HeadMessage", repo.headMessage),
+    page.exposeFunction("m7Ignored", repo.ignored),
     page.exposeFunction("m7Saved", repo.saved),
   ]);
   await page.addInitScript(() => {
@@ -154,6 +186,10 @@ export async function demoRepository(page: Page, root: string, original: string)
       stage: (...args) => window.m7Stage(...args),
       unstage: (...args) => window.m7Unstage(...args),
       commit: (...args) => window.m7Commit(...args),
+      push: (...args) => window.m7Push(...args),
+      rollback: (...args) => window.m7Rollback(...args),
+      headMessage: (...args) => window.m7HeadMessage(...args),
+      ignored: (...args) => window.m7Ignored(...args),
       saved: (...args) => window.m7Saved(...args),
     };
   });

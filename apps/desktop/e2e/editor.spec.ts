@@ -27,7 +27,7 @@ async function newFile(page: Page, name: string) {
   await expect(input).toHaveCount(0);
 }
 
-test("opens a file over the work area and leaves the tab strip as it was", async ({ page }) => {
+test("opens a file over the work area as a file tab after the terminal tabs", async ({ page }) => {
   await page.goto("/");
   const workArea = frame(page);
   await expect(workArea.terminalInput).toBeFocused();
@@ -37,8 +37,10 @@ test("opens a file over the work area and leaves the tab strip as it was", async
 
   await row(page, "notes.txt").click();
   await expect(text(page, "notes.txt")).toBeFocused();
-  expect(await workArea.tabs.allTextContents()).toEqual(tabs);
-  await expect(workArea.tab({ selected: true })).toHaveText(selected ?? "");
+  expect(await workArea.tabs.allTextContents()).toEqual([...tabs, "notes.txt"]);
+  await expect(workArea.fileTab("notes.txt")).toHaveAttribute("aria-selected", "true");
+  // Nothing edited yet: the next file opened would take its place.
+  await expect(workArea.fileTab("notes.txt")).toHaveAccessibleName("notes.txt, file, preview");
   // It covers the work area exactly, under the strip.
   const box = await editor(page, "notes.txt").boundingBox();
   expect(box).toEqual(await page.locator("[data-work-area]").boundingBox());
@@ -52,9 +54,32 @@ test("opens a file over the work area and leaves the tab strip as it was", async
   await expect(editor(page, "notes.txt").getByText("Unsaved", { exact: true })).toBeVisible();
   await expect(editor(page, "notes.txt").getByText(/^Saved \d\d:\d\d$/u)).toBeVisible();
 
-  // Back returns to the session the user was in.
-  await editor(page, "notes.txt").getByRole("button", { name: "Back to terminal" }).click();
+  // The terminal tab shows the session again; the file tab brings the file back.
+  await workArea.tab({ name: selected ?? "" }).click();
   await expect(editor(page, "notes.txt")).toHaveCount(0);
+  await expect(workArea.fileTab("notes.txt")).toHaveAttribute("aria-selected", "false");
+  await workArea.fileTab("notes.txt").click();
+  await expect(text(page, "notes.txt")).toHaveText("first line");
+  await expect(workArea.fileTab("notes.txt")).toHaveAccessibleName("notes.txt, file");
+
+  // Edited, the file was kept; another file opens as the preview beside it.
+  await newFile(page, "b.txt");
+  await row(page, "b.txt").click();
+  await expect(text(page, "b.txt")).toBeFocused();
+  await expect(workArea.fileTab("b.txt")).toHaveAccessibleName("b.txt, file, preview");
+  expect(await workArea.tabs.allTextContents()).toEqual([...tabs, "notes.txt", "b.txt"]);
+  // The kept file's tab opens it again; the preview stays until a file takes its place.
+  await workArea.fileTab("notes.txt").click();
+  await expect(text(page, "notes.txt")).toHaveText("first line");
+  expect(await workArea.tabs.allTextContents()).toEqual([...tabs, "notes.txt", "b.txt"]);
+  await workArea.tabList.getByRole("button", { name: "Close b.txt" }).click();
+  expect(await workArea.tabs.allTextContents()).toEqual([...tabs, "notes.txt"]);
+  await expect(text(page, "notes.txt")).toHaveText("first line");
+
+  // Close returns to the session the user was in.
+  await editor(page, "notes.txt").getByRole("button", { name: "Close", exact: true }).click();
+  await expect(editor(page, "notes.txt")).toHaveCount(0);
+  await expect(workArea.fileTab()).toHaveCount(0);
   await expect(workArea.terminalInput).toBeFocused();
   await row(page, "notes.txt").click();
   await expect(text(page, "notes.txt")).toHaveText("first line");
@@ -135,6 +160,77 @@ test("renders edited Markdown beside its source without loading remote images or
   await expect(preview.locator("script, img")).toHaveCount(0);
   await expect(preview).not.toContainText("unused markup");
   expect(imageRequests).toBe(0);
+});
+
+test("Markdown switches between source, split and preview, remembers it, and keeps split in step", async ({
+  page,
+}) => {
+  const lines = ["# Notes", ""];
+  for (let i = 1; i <= 60; i++) lines.push(`## Part ${i}`, "", `Text of part ${i}.`, "");
+  const seed: Seed = {
+    groups: [],
+    hosts: [],
+    projects: [],
+    files: [{ project: "home", name: "notes.md", bytes: [...Buffer.from(lines.join("\n"))] }],
+  };
+  await page.addInitScript((value: Seed) => {
+    window.tauminusSeed = value;
+  }, seed);
+  await page.goto("/");
+  await row(page, "notes.md").click();
+  const doc = editor(page, "notes.md");
+  const preview = doc.getByLabel("Markdown preview");
+  const view = (name: string) => doc.getByRole("button", { name, exact: true });
+  // Split by default: the source and its preview side by side.
+  await expect(text(page, "notes.md")).toBeVisible();
+  await expect(preview.getByRole("heading", { name: "Notes" })).toBeVisible();
+  await expect(view("Split")).toHaveAttribute("aria-pressed", "true");
+
+  // Scrolling the source brings the preview to the same part.
+  const scroller = doc.locator(".cm-scroller");
+  await scroller.hover();
+  await scroller.evaluate((element) => {
+    element.scrollTop = element.scrollHeight / 2;
+  });
+  await expect.poll(() => preview.evaluate((element) => element.scrollTop)).toBeGreaterThan(200);
+  const top = await scroller.evaluate((element) => {
+    const firstShown = [...element.querySelectorAll(".cm-line")].find(
+      (line) => line.getBoundingClientRect().top >= element.getBoundingClientRect().top,
+    );
+    return firstShown?.textContent ?? "";
+  });
+  const part = /Part (\d+)/u.exec(top)?.[1];
+  expect(part).toBeDefined();
+  // The heading of that part is near the top of the preview.
+  const heading = preview.getByRole("heading", { name: `Part ${part}`, exact: true });
+  await expect
+    .poll(async () => {
+      const [h, p] = await Promise.all([heading.boundingBox(), preview.boundingBox()]);
+      return Math.abs(h!.y - p!.y);
+    })
+    .toBeLessThan(120);
+
+  // Preview only, and still so after a reload.
+  await view("Preview").click();
+  await expect(text(page, "notes.md")).toBeHidden();
+  await expect(preview).toBeVisible();
+  await page.reload();
+  await row(page, "notes.md").click();
+  await expect(view("Preview")).toHaveAttribute("aria-pressed", "true");
+  await expect(preview).toBeVisible();
+  await expect(text(page, "notes.md")).toBeHidden();
+
+  // Source only; long lines do not wrap until Alt+Z.
+  await view("Source").click();
+  await expect(preview).toBeHidden();
+  const wrap = doc.getByRole("button", { name: "Word wrap" });
+  await expect(wrap).toHaveAttribute("aria-pressed", "false");
+  await text(page, "notes.md").click();
+  await page.keyboard.press("Alt+z");
+  await expect(wrap).toHaveAttribute("aria-pressed", "true");
+  await expect(text(page, "notes.md")).toHaveClass(/cm-lineWrapping/u);
+  await wrap.click();
+  await expect(text(page, "notes.md")).not.toHaveClass(/cm-lineWrapping/u);
 });
 
 test("opens a PNG from project bytes without requesting an image over HTTP", async ({ page }) => {

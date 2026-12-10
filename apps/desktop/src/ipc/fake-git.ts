@@ -7,6 +7,7 @@ import type {
   GitDiffScopeSpec,
   GitDiffView,
   GitFileStateSpec,
+  GitPushView,
   GitStatusEntryView,
   GitRefreshTriggerSpec,
   GitStatusView,
@@ -38,9 +39,13 @@ function invalid(message: string): SessionCommandError {
   return new SessionCommandError({ code: "invalid_argument", message });
 }
 
+const FAKE_IGNORED = new Set(["node_modules", "dist", "target", ".env.local"]);
+
 export class FakeGitClient implements GitClient {
   readonly #projects = new Map<string, GitStatusView>();
   readonly #tracked = new Map<string, Set<string>>();
+  /** The last commit message per project, for an amend. */
+  readonly #last = new Map<string, string>();
 
   #project(projectId: string): GitStatusView {
     if (projectId === "not-a-repository" || projectId === "home") {
@@ -55,7 +60,8 @@ export class FakeGitClient implements GitClient {
       repoRoot: "/demo",
       branch: {
         name: "main",
-        upstream: null,
+        // A branch that was never pushed has no upstream.
+        upstream: projectId === "no-upstream" ? null : "origin/main",
         oid: "1111111",
         detached: false,
         ahead: 0,
@@ -229,7 +235,7 @@ export class FakeGitClient implements GitClient {
     });
   }
 
-  commit(projectId: string, message: string): Promise<GitCommitView> {
+  commit(projectId: string, message: string, amend = false): Promise<GitCommitView> {
     return Promise.resolve().then(() => {
       const text = message.trim();
       if (!text || message.includes("\0") || encoder.encode(message).length > 64 * 1024) {
@@ -242,7 +248,15 @@ export class FakeGitClient implements GitClient {
           message: "Git conflict resolution is in progress",
         });
       }
-      if (!status.entries.some(({ staged }) => staged)) {
+      if (amend && (!this.#last.has(projectId) || status.branch.ahead === 0)) {
+        throw new SessionCommandError({
+          code: "unavailable",
+          message: this.#last.has(projectId)
+            ? "The last commit is already pushed; amending it needs a force push from a terminal"
+            : "There is no commit to amend yet",
+        });
+      }
+      if (!amend && !status.entries.some(({ staged }) => staged)) {
         throw new SessionCommandError({
           code: "not_allowed",
           message: "No staged changes to commit",
@@ -256,8 +270,72 @@ export class FakeGitClient implements GitClient {
       }
       const fileCount = new Set(status.entries.filter((e) => e.staged).map((e) => e.path)).size;
       status.entries = status.entries.filter(({ staged }) => !staged);
-      if (status.branch.upstream !== null) status.branch.ahead += 1;
+      if (status.branch.upstream !== null && !amend) status.branch.ahead += 1;
+      this.#last.set(projectId, text);
       return { branch: status.branch.name, fileCount, summary: text.split("\n", 1)[0] ?? text };
+    });
+  }
+
+  push(projectId: string): Promise<GitPushView> {
+    return Promise.resolve().then(() => {
+      const { branch } = this.#project(projectId);
+      if (branch.upstream === null || branch.name === null) {
+        throw new SessionCommandError({
+          code: "unavailable",
+          message: "main has no upstream branch; push it once from a terminal with git push -u",
+        });
+      }
+      if (branch.ahead === 0) {
+        throw new SessionCommandError({
+          code: "not_allowed",
+          message: "There are no commits to push",
+        });
+      }
+      const commits = branch.ahead;
+      branch.ahead = 0;
+      return { branch: branch.name, upstream: branch.upstream, commits };
+    });
+  }
+
+  headMessage(projectId: string): Promise<string | null> {
+    return Promise.resolve().then(() => {
+      const { branch } = this.#project(projectId);
+      return branch.oid === null ? null : (this.#last.get(projectId) ?? "Initial commit");
+    });
+  }
+
+  /** Build output and dependencies are ignored here, as a typical .gitignore has them. */
+  ignored(projectId: string, paths: readonly string[]): Promise<string[]> {
+    return Promise.resolve().then(() => {
+      this.#project(projectId);
+      if (paths.length > 2_000) throw invalid("Ask about at most 2,000 paths");
+      paths.forEach(validatePath);
+      const tracked = this.#tracked.get(projectId);
+      return paths.filter(
+        (path) =>
+          !tracked?.has(path) &&
+          path.split("/").some((part) => FAKE_IGNORED.has(part) || part.endsWith(".log")),
+      );
+    });
+  }
+
+  rollback(projectId: string, paths: readonly string[]): Promise<void> {
+    return Promise.resolve().then(() => {
+      if (!paths.length || paths.length > 20_000)
+        throw invalid("Select between 1 and 20,000 files");
+      paths.forEach(validatePath);
+      const status = this.#project(projectId);
+      const selected = new Set(paths);
+      const chosen = status.entries.filter((file) => selected.has(file.path));
+      const refused = chosen.find((file) => file.state !== "modified" && file.state !== "deleted");
+      if (refused || new Set(chosen.map((file) => file.path)).size !== selected.size) {
+        throw new SessionCommandError({
+          code: "unavailable",
+          message:
+            (refused?.path ?? "A selected file") + " has no committed version to roll back to",
+        });
+      }
+      status.entries = status.entries.filter((file) => !selected.has(file.path));
     });
   }
 }

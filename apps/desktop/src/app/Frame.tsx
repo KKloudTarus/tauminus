@@ -19,8 +19,9 @@ import {
 import { Button, IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
-import { PanelLeft, PanelRight, Search, TerminalMark } from "@/design/icons.tsx";
+import { Connected, GitBranch, PanelLeft, PanelRight, Search } from "@/design/icons.tsx";
 import { Sheet } from "@/design/Sheet.tsx";
+import { type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 
 import {
   RAIL_WIDTH,
@@ -70,17 +71,36 @@ export function useFrame(): FrameApi {
   return use(FrameContext);
 }
 
+/**
+ * The status bar's left end: the machine, then the project's Git branch as
+ * the reference shows it (`⑂ main`), or the project's name outside Git.
+ */
 export function StatusLocation({
   status,
   project,
+  branch,
 }: {
   status: StatusHost;
   project?: string | undefined;
+  branch?: string | undefined;
 }) {
   return (
-    <span className="flex min-w-0 items-center gap-2">
-      <span className="truncate">{statusText(status)}</span>
-      {project && <span className="truncate">{project}</span>}
+    <span className="flex min-w-0 items-center gap-3">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Connected aria-hidden className="size-[11px] shrink-0" />
+        <span className="truncate">{statusText(status)}</span>
+      </span>
+      {branch ? (
+        <span className="flex min-w-0 items-center gap-1.5" data-tip={project}>
+          <GitBranch aria-hidden className="size-[11px] shrink-0" />
+          <span className="truncate">
+            <span className="sr-only">Branch </span>
+            {branch}
+          </span>
+        </span>
+      ) : (
+        project && <span className="truncate">{project}</span>
+      )}
     </span>
   );
 }
@@ -102,6 +122,8 @@ export interface FrameProps {
   /** The user moved the Inspector's edge, by drag or key. */
   onInspectorWidthChange?: (width: number) => void;
   onInspectorVisibilityChange?: (visible: boolean) => void;
+  /** Grows when something asks to see the Inspector, which then opens: docked, or as a sheet. */
+  inspectorRequest?: number | undefined;
   /** The work area. */
   children: ReactNode;
   /** Shown between the header and the body, such as the update banner. */
@@ -114,6 +136,8 @@ export interface FrameProps {
   cover?: ReactNode;
   status: StatusHost;
   statusProject?: string | undefined;
+  /** The Git branch of the status bar's project, shown in place of its name. */
+  statusBranch?: string | undefined;
   /** Quiet controls or marks shown on the right of the status bar. */
   statusExtra?: ReactNode;
   /** The sidebar's form and the tree's width. A narrow window docks the rail and leaves this alone. */
@@ -133,8 +157,14 @@ export interface FrameProps {
   /** The layout mode, each time it changes. */
   onModeChange?: (mode: FrameMode) => void;
   shortcuts?: { sidebar?: string; palette?: string };
-  /** Window lifecycle buttons (Minimize, Maximize/Restore, Close) rendered at the right of the header. */
+  /**
+   * Window lifecycle buttons (Minimize, Maximize/Restore, Close): at the
+   * right of the header, or at its left edge on macOS, where they are the
+   * traffic lights.
+   */
   windowControls?: ReactNode;
+  /** The device's platform; read from the user agent when not given. */
+  platform?: Platform;
 }
 
 /**
@@ -156,11 +186,13 @@ export function Frame({
   inspectorWidth = INSPECTOR_WIDTH,
   onInspectorWidthChange,
   onInspectorVisibilityChange,
+  inspectorRequest,
   children,
   banner,
   cover,
   status,
   statusProject,
+  statusBranch,
   statusExtra,
   sidebarLayout,
   onSidebarLayoutChange,
@@ -174,7 +206,9 @@ export function Frame({
   onModeChange,
   shortcuts,
   windowControls,
+  platform = detectPlatform(navigator.userAgent),
 }: FrameProps) {
+  const mac = platform === "mac";
   const body = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   useLayoutEffect(() => {
@@ -216,6 +250,15 @@ export function Frame({
     onModeChange?.(mode);
   }, [mode, onModeChange]);
   const [inspectorSheet, setInspectorSheet] = useState(false);
+  // Each new request opens the Inspector once; the user may close it again.
+  const [seenRequest, setSeenRequest] = useState(inspectorRequest);
+  if (inspectorRequest !== seenRequest) {
+    setSeenRequest(inspectorRequest);
+    if (inspectorRequest !== undefined) {
+      if (mode === "wide") setInspectorOpen(true);
+      else setInspectorSheet(true);
+    }
+  }
   const overlayOpen = inspectorOverlay !== undefined;
   const hasInspector = inspector !== undefined || overlayOpen;
   // A sheet that no longer applies is closed, so growing the window never
@@ -301,9 +344,18 @@ export function Frame({
       >
         <header
           data-tauri-drag-region
-          className="tm-desktop-titlebar relative isolate flex h-(--tm-caption-height) shrink-0 items-center gap-2 border-b border-line bg-surface-1 pl-3"
+          data-platform={platform}
+          className={cx(
+            "tm-desktop-titlebar relative isolate flex h-(--tm-caption-height) shrink-0 items-center gap-1 bg-surface-1 pr-1.5 [&>.tm-icon-btn[aria-pressed=false]]:text-faint [&>.tm-icon-btn[aria-pressed=true]:not(:hover)]:bg-transparent",
+            mac ? "pl-3.5" : "pl-1.5",
+          )}
         >
+          {mac && windowControls}
           <IconButton
+            // The sidebar toggle's glyph and the logo sit 14 px apart; with
+            // the sidebar folded to the rail, the toggle centres over the
+            // rail's icon column.
+            className={cx("-mr-[3px]", !mac && railDocked && "ml-[9px]")}
             label={toggleLabel}
             icon={<PanelLeft />}
             // A narrow window's button opens and closes the hosts sheet: expanded, not pressed.
@@ -333,7 +385,7 @@ export function Frame({
               icon={<Search />}
               className={cx(
                 PALETTE_CENTRE,
-                "min-w-[220px] justify-start border border-line bg-surface-2 pr-1.5 pl-2.5 max-[1100px]:min-w-0 [&_kbd]:ml-auto",
+                "tm-palette-btn justify-start pointer-coarse:h-10 max-[1100px]:min-w-0",
               )}
               aria-label="Search commands"
               {...(shortcuts?.palette ? { kbd: shortcuts.palette } : {})}
@@ -354,7 +406,7 @@ export function Frame({
               else setInspectorSheet(!inspectorShown);
             }}
           />
-          {windowControls}
+          {!mac && windowControls}
         </header>
         {banner}
         {cover}
@@ -382,7 +434,8 @@ export function Frame({
               }}
             />
           )}
-          <main className="min-w-0 flex-1 bg-terminal">{children}</main>
+          {/* Chrome is one surface: the work area around the pane cards takes the rail tone. */}
+          <main className="min-w-0 flex-1 bg-surface-1">{children}</main>
           {inspectorDocked && (
             <InspectorEdge
               width={inspectorPx}
@@ -398,16 +451,16 @@ export function Frame({
           {inspectorDocked && (
             <Mount
               host={inspectorHost}
-              className="flex min-h-0 shrink-0 border-l border-line"
+              className="flex min-h-0 shrink-0 bg-surface-1"
               style={{ width: inspectorPx }}
             />
           )}
         </div>
         <footer
           aria-label="Status bar"
-          className="flex h-6 shrink-0 items-center gap-3 border-t border-line bg-background px-3 text-[12px] text-muted"
+          className="flex h-6 shrink-0 items-center gap-3 bg-surface-1 px-3 text-[11px] text-muted"
         >
-          <StatusLocation status={status} project={statusProject} />
+          <StatusLocation status={status} project={statusProject} branch={statusBranch} />
           {statusExtra ? (
             <div className="ml-auto flex shrink-0 items-center gap-2">{statusExtra}</div>
           ) : null}
@@ -623,9 +676,15 @@ function AppMenu({ entries }: { entries: readonly MenuEntry[] }) {
         type="button"
         {...menu.buttonProps}
         data-tip="App menu"
-        className="tm-btn tm-btn-ghost tm-btn-sm gap-1.5 font-semibold"
+        className="tm-btn tm-btn-ghost tm-btn-sm h-[30px] gap-2 rounded-sm border-0 px-1.5 text-[13px] font-semibold tracking-[-0.2px] text-foreground"
       >
-        <TerminalMark />
+        <img
+          src="/brand/tauminus-mark.svg"
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="size-4 shrink-0"
+        />
         tauminus
       </button>
       {menu.at && (

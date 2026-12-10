@@ -525,6 +525,15 @@ pub trait Terminator: Send + Sync + 'static {
     fn kill(&self) {
         self.terminate();
     }
+
+    /// The file names of the programs running in front of the shell, such
+    /// as `claude`, so the view can mark a plain shell that runs an agent
+    /// CLI. Empty when nothing runs or the stream cannot tell, as a remote
+    /// one cannot. May read the system's process list: call it off the
+    /// async runtime's workers.
+    fn foreground(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// One interactive byte stream: a local shell on a PTY, or a shell channel on

@@ -14,15 +14,7 @@ import {
 import type { Workbench } from "@/app/workbench.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
-import {
-  AsksInput,
-  Layers,
-  Plus,
-  Search,
-  Settings,
-  TerminalMark,
-  Warning,
-} from "@/design/icons.tsx";
+import { AsksInput, Wrench, Plus, Preferences, TerminalMark, Warning } from "@/design/icons.tsx";
 import { Menu } from "@/design/Menu.tsx";
 import { Reason, describedBy } from "@/design/reason.tsx";
 import { hostNodes, useTabRefs } from "@/features/hosts/host-nodes.ts";
@@ -54,19 +46,17 @@ const HOST = "[data-rail-host]";
 
 interface RailProps {
   shell: Workbench;
-  /** The palette's shortcut, as shown. */
-  searchChord?: string;
 }
 
 /**
- * The sidebar as an icon rail, 60 px wide (spec 7.4-R6): Search, a
- * button per host with projects, Agents, then Host tools,
+ * The sidebar as an icon rail, 60 px wide (spec 7.4-R6): a button per
+ * host with projects, Agents, then Host tools,
  * Settings and Add host. A host button opens a flyout of that host's
  * projects and tabs. The host buttons are one Tab stop, moved through
  * with Up, Down, Home and End. O(H + P + T) per change of the hosts,
  * projects or tabs.
  */
-export function Rail({ shell, searchChord }: RailProps) {
+export function Rail({ shell }: RailProps) {
   const keymap = useKeymap(shell);
   const hostsState = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
@@ -197,14 +187,6 @@ export function Rail({ shell, searchChord }: RailProps) {
 
   return (
     <nav aria-label="Hosts (collapsed)" className={cx("tm-rail", !showLabels && "no-labels")}>
-      <IconButton
-        label="Search commands"
-        icon={<Search />}
-        className="tm-rail-btn"
-        {...(searchChord ? { kbd: searchChord } : {})}
-        onClick={() => shell.setPaletteOpen(true)}
-      />
-      <div className="tm-rail-sep" aria-hidden="true" />
       {projects.status === "loading" && <output className="sr-only">Projects are loading</output>}
       {projects.status === "failed" && (
         <IconButton
@@ -298,12 +280,15 @@ export function Rail({ shell, searchChord }: RailProps) {
             </span>
           )}
         </span>
+        <span className="tm-rail-name" aria-hidden="true">
+          Agents
+        </span>
       </button>
       {!shell.agentSessions && <Reason id={agentsReasonId}>{AGENTS_UNAVAILABLE}</Reason>}
       <div className="tm-rail-bottom">
         <IconButton
           label="Host tools"
-          icon={<Layers />}
+          icon={<Wrench />}
           className="tm-rail-btn"
           aria-haspopup="dialog"
           aria-expanded={hostTools !== undefined}
@@ -311,7 +296,7 @@ export function Rail({ shell, searchChord }: RailProps) {
         />
         <IconButton
           label="Settings"
-          icon={<Settings />}
+          icon={<Preferences />}
           className="tm-rail-btn"
           {...(settingsReason ? { disabled: true, reason: settingsReason } : {})}
           {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}

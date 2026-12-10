@@ -327,6 +327,18 @@ pub(crate) async fn session_close(
     Ok(sessions.close_and_wait(session_id).await?)
 }
 
+/// The programs running in front of a session's shell, by file name, such
+/// as `claude`, so a plain shell that runs an agent CLI shows its mark. Empty
+/// for a remote session and when the shell runs nothing.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn session_foreground(
+    sessions: State<'_, Arc<SessionManager>>,
+    id: SessionHandle,
+) -> Result<Vec<String>, CommandError> {
+    Ok(sessions.foreground(id.into()).await?)
+}
+
 #[cfg(all(test, feature = "bench-mixed-profile"))]
 mod bench_path_tests {
     use std::ffi::OsStr;

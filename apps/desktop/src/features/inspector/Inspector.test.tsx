@@ -199,13 +199,8 @@ it("keeps keyboard re-entry after filtering the last row out of a scrolled virtu
   expect(document.querySelectorAll('[role="treeitem"][tabindex="0"]').length).toBe(1);
   await userEvent.keyboard("{ArrowDown}");
   expect(document.activeElement?.getAttribute("role")).toBe("treeitem");
-  filter.element().focus();
-  const actions = view
-    .getByRole("group", { name: "File tree actions" })
-    .getByRole("button")
-    .elements();
-  await userEvent.keyboard("{Tab}".repeat(actions.length));
-  expect(document.activeElement).toBe(actions.at(-1));
+  // The tree's tools and its root row sit between the filter and the rows.
+  view.getByRole("button", { name: "Work", exact: false }).element().focus();
   await userEvent.keyboard("{Tab}");
   expect(document.querySelector('[role="tree"]')?.contains(document.activeElement)).toBe(true);
   const before = document.activeElement?.getAttribute("data-file-path");
@@ -313,8 +308,20 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   await vi.waitFor(() => expect(f.client.reveal).toHaveBeenCalledWith("p", "README"));
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await vi.waitFor(() => expect(row("src").textContent).toContain("src"));
+  // Collapse all folds the tree to its root row, as the reference does, and
+  // the same button then offers Expand all.
   await view.getByRole("button", { name: "Collapse all folders" }).click();
-  await expect.element(view.getByLabelText("3 changed files inside")).toBeVisible();
+  await expect.element(view.getByRole("button", { name: "Expand all folders" })).toBeVisible();
+  expect(row("src")?.checkVisibility()).toBe(false);
+  // The root alone opens with its folders closed, and a closed one counts its changes.
+  document.querySelector<HTMLElement>(".inspector-root")?.click();
+  // A folder takes the colour of the changes below it and names them.
+  await expect.element(view.getByLabelText("src, 3 changes inside")).toBeVisible();
+  // Expand all opens the root and its top folders again.
+  await view.getByRole("button", { name: "Collapse all folders" }).click();
+  await view.getByRole("button", { name: "Expand all folders" }).click();
+  await vi.waitFor(() => expect(row("src")?.getAttribute("aria-expanded")).toBe("true"));
+  await expect.element(view.getByRole("button", { name: "Collapse all folders" })).toBeVisible();
 });
 
 it("virtualizes more than 500 rows and End mounts and focuses the true last entry", async () => {
@@ -337,6 +344,57 @@ it("virtualizes more than 500 rows and End mounts and focuses the true last entr
   expect(document.querySelectorAll('[role="treeitem"]').length).toBeLessThan(100);
   await userEvent.keyboard("{Home}");
   await vi.waitFor(() => expect(document.activeElement).toBe(row("src")));
+  await view.unmount();
+});
+
+it("offers Download, Open in terminal and Open in SFTP on a host's files", async () => {
+  const f = await fixture();
+  const download = vi.fn<NonNullable<InspectorClient["download"]>>(async () => 7);
+  f.client.download = download;
+  const toast = vi.spyOn(f.shell, "toast");
+  const remote = { ...project, host: "saved" };
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  row("README").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  const menu = view.getByRole("menu", { name: "Actions for README" });
+  // Each item's text starts with its label; a disabled one adds its reason.
+  const labels = menu
+    .getByRole("menuitem")
+    .elements()
+    .map((item) => item.textContent ?? "");
+  for (const label of ["Download", "Open in terminal", "Open in SFTP"]) {
+    expect(labels.some((text) => text.startsWith(label))).toBe(true);
+  }
+  await menu.getByRole("menuitem", { name: "Download", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(download).toHaveBeenCalledWith(
+      "p",
+      "README",
+      expect.objectContaining({ host: "saved" }),
+    ),
+  );
+  await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Download queued."));
+  // A folder downloads from SFTP, and a project on This computer has none of these.
+  row("src").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await expect
+    .element(view.getByRole("menuitem", { name: "Download", exact: true }))
+    .toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+  await view.rerender(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  row("README").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await expect.element(view.getByRole("menu", { name: "Actions for README" })).toBeVisible();
+  expect(view.getByRole("menuitem", { name: "Download", exact: true }).elements()).toHaveLength(0);
   await view.unmount();
 });
 
@@ -553,20 +611,21 @@ it("refreshes only the owning project's Changes list when a pane command ends", 
   });
   const left = view.getByRole("region", { name: project.id, exact: true });
   const right = view.getByRole("region", { name: "other", exact: true });
-  const staged = { name: "Unstage new notes.txt", exact: true };
-  const unstaged = { name: "Stage new notes.txt", exact: true };
+  // Unversioned Files starts closed; a staged new file moves into Changes, included.
+  const notes = { name: "Include new notes.txt in the commit", exact: true };
   await left.getByRole("tab", { name: "Changes", exact: true }).click();
   await right.getByRole("tab", { name: "Changes", exact: true }).click();
-  await expect.element(left.getByRole("checkbox", unstaged)).toBeVisible();
-  await expect.element(right.getByRole("checkbox", unstaged)).toBeVisible();
+  await expect.element(left.getByRole("treeitem", { name: /^Unversioned Files,/u })).toBeVisible();
+  await expect.element(right.getByRole("treeitem", { name: /^Unversioned Files,/u })).toBeVisible();
+  expect(left.getByRole("checkbox", notes).elements()).toHaveLength(0);
   await f.git.stage(project.id, ["new notes.txt"]);
   await f.git.stage("other", ["new notes.txt"]);
   // FakeShell's fail command emits the shell integration completion marker.
   other.type("fail other\r");
-  await expect.element(right.getByRole("checkbox", staged)).toBeChecked();
-  await expect.element(left.getByRole("checkbox", unstaged)).not.toBeChecked();
+  await expect.element(right.getByRole("checkbox", notes)).toBeChecked();
+  expect(left.getByRole("checkbox", notes).elements()).toHaveLength(0);
   owner.type("fail owner\r");
-  await expect.element(left.getByRole("checkbox", staged)).toBeChecked();
+  await expect.element(left.getByRole("checkbox", notes)).toBeChecked();
 });
 
 it("opens Changes without a Files refresh and supports explicit refresh and Reveal in tree", async () => {
@@ -577,10 +636,20 @@ it("opens Changes without a Files refresh and supports explicit refresh and Reve
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  // A reveal opens the project folder's row when it was closed.
+  await view.getByRole("button", { name: /^Work/u }).click();
   await view.getByRole("tab", { name: "Changes" }).click();
   await view.getByRole("button", { name: "Refresh" }).click();
   await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(3));
-  await view.getByRole("button", { name: "Reveal in tree" }).first().click();
+  // Reveal in tree is in a change row's menu.
+  await view
+    .getByRole("treeitem", { name: /^a\.txt,/u })
+    .first()
+    .click({ button: "right" });
+  await view.getByRole("menuitem", { name: "Reveal in tree" }).click();
+  await expect
+    .element(view.getByRole("button", { name: /^Work/u }))
+    .toHaveAttribute("aria-expanded", "true");
   await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledWith("p", "src"));
   await expect
     .element(view.getByRole("tab", { name: "Files", exact: true }))
@@ -588,48 +657,56 @@ it("opens Changes without a Files refresh and supports explicit refresh and Reve
   await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
 });
 
-it.each([247, 390])(
-  "wraps the Git failure reason and describes the disabled Changes tab at %i px",
-  async (width) => {
-    const f = await fixture();
-    const reason = `Cannot read /projects/${"long-directory-".repeat(9)}index.lock. The filesystem is read-only.`;
-    vi.mocked(f.client.status).mockRejectedValue(new Error(reason));
-    f.gitStatus.mockRejectedValue(new Error(reason));
-    const view = await render(
-      <div style={{ height: 600, width }}>
-        <Inspector {...f} project={project} visible />
-      </div>,
-    );
-    await vi.waitFor(() => expect(row("src")).not.toBeNull());
-    await expect
-      .element(view.getByRole("tab", { name: "Files", exact: true }))
-      .toHaveAttribute("aria-selected", "true");
-    const changes = view.getByRole("tab", { name: "Changes" });
-    await expect.element(changes).toHaveAttribute("aria-disabled", "true");
-    await expect.element(changes).toHaveAccessibleDescription(reason);
-    // A failure without the not-a-repository code is not claimed to be a plain folder.
-    // The reason is shown as text, not only on hover, so keyboard and touch users read it.
-    const unavailable = view.getByText(`Git unavailable: ${reason}`, { exact: true });
-    await expect.element(unavailable).toBeVisible();
-    const message = unavailable.element();
-    const range = document.createRange();
-    range.selectNodeContents(message);
-    const bounds = message.getBoundingClientRect();
-    const lines = [...range.getClientRects()];
-    expect(lines.length).toBeGreaterThan(1);
-    expect(
-      lines.every(
-        (line) =>
-          line.left >= bounds.left - 1 &&
-          line.right <= bounds.right + 1 &&
-          line.bottom <= bounds.bottom + 1,
-      ),
-    ).toBe(true);
-    expect(view.getByText("Not a repository").query()).toBeNull();
-  },
-);
+it("opens Changes for a folder Git cannot verify and says why there, as the reference does", async () => {
+  const f = await fixture();
+  const reason = "No Git repository could be verified for this folder. Files are still available.";
+  vi.mocked(f.client.status).mockRejectedValue(new Error(reason));
+  f.gitStatus.mockRejectedValue(new Error(reason));
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  const changes = view.getByRole("tab", { name: "Changes" });
+  expect(changes.element().hasAttribute("aria-disabled")).toBe(false);
+  // The arrows open each tab in turn, Changes included.
+  view.getByRole("tab", { name: "Files", exact: true }).element().focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(changes).toHaveFocus();
+  await expect.element(changes).toHaveAttribute("aria-selected", "true");
+  await expect.element(view.getByRole("alert")).toHaveTextContent(reason);
+  await userEvent.keyboard("{ArrowRight}");
+  await expect
+    .element(view.getByRole("tab", { name: "Ports", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+});
 
-it("heads Files with the folder breadcrumb, icon tools and the branch", async () => {
+it("keeps the filter and the tree tools on one row in the default 248 px dock", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 600, width: 248 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  const filter = view
+    .getByRole("textbox", { name: /^Filter files in / })
+    .element()
+    .getBoundingClientRect();
+  const tools = view
+    .getByRole("toolbar", { name: "File tree actions" })
+    .element()
+    .getBoundingClientRect();
+  expect(filter.width).toBeGreaterThanOrEqual(60);
+  expect(tools.top).toBeLessThan(filter.bottom);
+  expect(filter.right).toBeLessThanOrEqual(tools.left);
+});
+
+it("heads Files with the filter, icon tools and the project folder as the first row", async () => {
   const f = await fixture();
   const view = await render(
     <div style={{ height: 600, width: 340 }}>
@@ -637,44 +714,28 @@ it("heads Files with the folder breadcrumb, icon tools and the branch", async ()
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
-  const crumbs = view.getByRole("navigation", { name: "Current folder" });
-  await expect.element(crumbs).toBeVisible();
-  const segments = [...crumbs.element().querySelectorAll(":scope > [aria-hidden=true]")];
-  // Segments before the parent fold into "…"; the tooltip keeps the whole path.
-  expect(segments.map((s) => s.textContent)).toEqual(["This computer", "…", "me", "work"]);
-  expect(crumbs.element().querySelector(".sr-only")?.textContent).toBe(
-    "This computer: /home/me/work",
-  );
-  expect(segments.map((s) => s.classList.contains("current"))).toEqual([false, false, false, true]);
-  // A short folder name fits with the full breadcrumb.
-  const current = segments.at(-1)!.querySelector("span")!;
-  expect(current.scrollWidth).toBeLessThanOrEqual(current.clientWidth);
-  // Segments are joined by a chevron, not by a slash or a dot.
-  expect(segments.slice(1).every((s) => s.querySelector("svg"))).toBe(true);
-  await expect.element(crumbs).toHaveAttribute("title", "This computer: /home/me/work");
-  const filter = view
-    .getByRole("textbox", { name: "Filter files in Work" })
-    .element()
-    .getBoundingClientRect();
-  const tools = view
-    .getByRole("group", { name: "File tree actions" })
-    .element()
-    .getBoundingClientRect();
-  expect(filter.right).toBeLessThanOrEqual(tools.left);
-  expect(tools.top).toBeLessThan(filter.bottom);
-  expect(crumbs.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(tools.bottom);
-  await expect.element(view.getByText("main", { exact: true })).toBeVisible();
-  expect(view.getByText("Not a repository").query()).toBeNull();
+  const tools = view.getByRole("toolbar", { name: "File tree actions" });
   await Promise.all(
     ["Refresh", "Collapse all folders", "Project folder actions"].map((name) =>
-      expect.element(view.getByRole("button", { name, exact: true })).toBeVisible(),
+      expect.element(tools.getByRole("button", { name, exact: true })).toBeVisible(),
     ),
   );
   await expect
-    .element(view.getByRole("button", { name: "Show hidden files" }))
+    .element(tools.getByRole("button", { name: "Show hidden files" }))
     .toHaveAttribute("aria-pressed", "false");
-  // No listing line, Git sentence, text-button row or relative-path form by default.
+  // The root row names the folder and dims its path; its tooltip says where it is.
+  const root = view.getByRole("button", { name: /^Work/u });
+  await expect.element(root).toHaveAttribute("title", "This computer: /home/me/work");
+  await expect.element(root).toHaveAttribute("aria-expanded", "true");
+  await expect.element(root).toHaveTextContent("Work/home/me/work");
+  await root.click();
+  await expect.element(root).toHaveAttribute("aria-expanded", "false");
+  expect(document.querySelector('[role="tree"]')?.hasAttribute("hidden")).toBe(true);
+  await root.click();
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  // No Git line, listing line, text-button row or relative-path form.
   expect(view.getByText(/Listed|Listing/u).query()).toBeNull();
+  expect(view.getByText(/Not a repository|Git unavailable/u).query()).toBeNull();
   expect(view.getByText(/raw-byte|not inspected/u).query()).toBeNull();
   expect(view.getByText("Folder actions", { exact: true }).query()).toBeNull();
   expect(view.getByRole("textbox", { name: "Open relative path" }).query()).toBeNull();
@@ -700,25 +761,6 @@ it("says Listing… while the first listing loads, then nothing", async () => {
   finish();
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   expect(view.getByText(/Listed|Listing/u).query()).toBeNull();
-});
-
-it("shows a pending Git recheck instead of the previous branch", async () => {
-  const f = await fixture();
-  const view = await render(<Inspector {...f} project={project} visible />);
-  await expect.element(view.getByText("main", { exact: true })).toBeVisible();
-  const previous = await f.gitStatus.mock.results[0]!.value;
-  let finish!: () => void;
-  f.gitStatus.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = () => resolve(previous);
-      }),
-  );
-  await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect.element(view.getByText("Checking Git…")).toBeVisible();
-  expect(view.getByText("main", { exact: true }).query()).toBeNull();
-  finish();
-  await expect.element(view.getByText("main", { exact: true })).toBeVisible();
 });
 
 it("reads and copies the full folder path from the keyboard", async () => {
@@ -820,7 +862,7 @@ it("toggles hidden files, filters, collapses and opens folder actions from the F
   await expect.element(menu.getByRole("menuitem", { name: "New file", exact: true })).toBeVisible();
 });
 
-it("says Not a repository when Git reports a plain folder", async () => {
+it("says in Changes that a plain folder has no Git, as the reference does", async () => {
   const f = await fixture();
   f.gitStatus.mockRejectedValue(
     new SessionCommandError({
@@ -834,11 +876,13 @@ it("says Not a repository when Git reports a plain folder", async () => {
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
-  await expect.element(view.getByText("Not a repository", { exact: true })).toBeVisible();
   expect(view.getByText("main", { exact: true }).query()).toBeNull();
+  await view.getByRole("tab", { name: "Changes" }).click();
+  await expect.element(view.getByText("Not a Git repository")).toBeVisible();
   await expect
-    .element(view.getByRole("tab", { name: "Changes" }))
-    .toHaveAccessibleDescription("The project folder is not in a Git repository");
+    .element(view.getByText(`${project.path} works as a plain folder. Files are in the Files tab.`))
+    .toBeVisible();
+  expect(view.getByRole("toolbar", { name: "Changes actions" }).query()).toBeNull();
 });
 
 it("rechecks repository availability on reactivation and ignores a late failure", async () => {
@@ -861,18 +905,17 @@ it("rechecks repository availability on reactivation and ignores a late failure"
   expect(f.gitStatus).toHaveBeenCalledTimes(3);
 });
 
-it("retries a temporary repository check failure from Files", async () => {
+it("opens Changes after a temporary repository check failure and reads Git again", async () => {
   const f = await fixture();
   f.gitStatus.mockRejectedValueOnce(new Error("Temporarily offline"));
   const view = await render(<Inspector {...f} project={project} visible />);
   const changes = view.getByRole("tab", { name: "Changes" });
-  await expect.element(changes).toHaveAttribute("title", "Temporarily offline");
-  await expect.element(changes).toBeDisabled();
-  await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect.element(changes).toBeEnabled();
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalled());
   view.getByRole("tab", { name: "Files" }).element().focus();
   await userEvent.keyboard("{ArrowRight}");
   await expect.element(changes).toHaveAttribute("aria-selected", "true");
+  await expect.element(view.getByRole("toolbar", { name: "Changes actions" })).toBeVisible();
+  expect(view.getByText("Temporarily offline").query()).toBeNull();
 });
 
 it("tells the user when a filter only checked the first listed names", async () => {
@@ -919,7 +962,11 @@ it("Reveal in tree keeps dotfiles hidden unless the target is hidden", async () 
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
   await view.getByRole("tab", { name: "Changes" }).click();
-  await view.getByRole("button", { name: "Reveal in tree" }).first().click();
+  await view
+    .getByRole("treeitem", { name: /^a\.txt,/u })
+    .first()
+    .click({ button: "right" });
+  await view.getByRole("menuitem", { name: "Reveal in tree" }).click();
   await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
   expect(row(".hidden")).toBeNull();
   await vi.waitFor(() => expect(document.activeElement).toBe(row("src/a.txt")));
@@ -1264,7 +1311,8 @@ it("scrolls Changes and Ports to their last rows in a short Inspector sheet", as
 
   const change = view.getByTitle("change-39.txt", { exact: true });
   await expect.element(change).toBeInTheDocument();
-  await change.click();
+  // A click selects a change; a double click shows its diff.
+  await change.dblClick();
   expect(f.shell.workspace.getSnapshot().tabs.at(-1)?.diff?.path).toBe("change-39.txt");
   await view.getByRole("tab", { name: "Ports", exact: true }).click();
   expect(scrollToLast().querySelector("li:last-child")?.textContent).toContain("41039");
@@ -1283,7 +1331,7 @@ function scrollToLast() {
   return body;
 }
 
-it("keeps an enabled tab reachable by keyboard after Changes refresh fails offline", async () => {
+it("keeps Changes open and says why after its refresh fails offline", async () => {
   const f = await fixture();
   const view = await render(
     <div style={{ height: 500, width: 340 }}>
@@ -1292,21 +1340,17 @@ it("keeps an enabled tab reachable by keyboard after Changes refresh fails offli
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+  const changes = view.getByRole("tab", { name: "Changes", exact: true });
+  await changes.click();
   f.gitStatus.mockRejectedValueOnce(new Error("Git needs an available connection."));
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect.element(view.getByRole("tab", { name: "Changes", exact: true })).toBeDisabled();
   await expect
-    .element(view.getByRole("tab", { name: "Files", exact: true }))
-    .toHaveAttribute("tabindex", "0");
-  expect(document.querySelectorAll('[role="tab"][tabindex="0"]:not(:disabled)')).toHaveLength(1);
-  await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
-  expect(document.activeElement?.textContent).toBe("Files");
-  await userEvent.keyboard("{ArrowRight}");
-  await expect
-    .element(view.getByRole("tab", { name: "Ports", exact: true }))
-    .toHaveAttribute("aria-selected", "true");
-  expect(document.activeElement?.textContent).toBe("Ports");
+    .element(view.getByRole("alert"))
+    .toHaveTextContent("Git needs an available connection.");
+  await expect.element(changes).toHaveAttribute("aria-selected", "true");
+  await expect.element(changes).toHaveAttribute("tabindex", "0");
+  expect(document.querySelectorAll('[role="tab"][tabindex="0"]')).toHaveLength(1);
+  changes.element().focus();
   await userEvent.keyboard("{ArrowLeft}");
   await expect
     .element(view.getByRole("tab", { name: "Files", exact: true }))
@@ -2118,7 +2162,8 @@ it.each(["denied", "offline"])(
         ),
       ).toHaveLength(empties.length),
     );
-    expect(row(empties[0]!).getBoundingClientRect().height).toBe(28);
+    // The reference's 22 px rows.
+    expect(row(empties[0]!).getBoundingClientRect().height).toBe(22);
     await userEvent.click(row("z-recovery"));
     const recovery = view.getByRole("button", {
       name: kind === "offline" ? "Reconnect" : "Retry",
@@ -2525,10 +2570,10 @@ it("keeps the dirty editor and its selection when inspecting a conflicted POSIX 
   expect(EditorView.findFromDOM(node)).toBe(mounted);
   closeDiff();
   await view.getByRole("tab", { name: "Changes", exact: true }).click();
-  await view.getByTitle(literal, { exact: true }).click();
+  await view.getByTitle(literal, { exact: true }).dblClick();
   await expect.element(conflict).toBeVisible();
   expect(f.shell.workspace.activeTab?.diff?.editorPath).toBe(file);
-  await view.getByTitle(sibling, { exact: true }).click();
+  await view.getByTitle(sibling, { exact: true }).dblClick();
   expect(f.shell.workspace.activeTab?.diff?.editorPath).toBeUndefined();
   await expect
     .element(view.getByText("No working tree changes. It matches the index."))
@@ -2547,4 +2592,94 @@ it("keeps the dirty editor and its selection when inspecting a conflicted POSIX 
       .map(([, , scope]) => scope)
       .includes("tabHead"),
   ).toBe(true);
+});
+
+it("with Open files with set to Double click, a click only selects a file", async () => {
+  const f = await fixture();
+  const settings = f.shell.settings.fileSettings;
+  vi.spyOn(f.shell.settings, "fileSettings", "get").mockReturnValue({
+    ...settings,
+    doubleClick: true,
+  });
+  await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  await userEvent.click(row("README"));
+  await expect.element(row("README")).toHaveAttribute("aria-selected", "true");
+  expect(f.client.read).not.toHaveBeenCalled();
+  // A folder still opens on one click.
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+  await userEvent.dblClick(row("README"));
+  await vi.waitFor(() =>
+    expect(f.client.read).toHaveBeenCalledWith("p", "README", expect.anything()),
+  );
+});
+
+it("marks the open file, locates it and colours names by Git state", async () => {
+  const f = await fixture();
+  const editor = new EditorStore();
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible editor={editor} />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  const locate = view.getByRole("button", { name: "Locate opened file" });
+  await expect.element(locate).toHaveAccessibleDescription("No file is open");
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(view.getByLabelText("src, 3 changes inside")).toBeVisible();
+  expect(row("src").querySelector(".inspector-name")?.classList.contains("vcs-modified")).toBe(
+    true,
+  );
+  // src is closed, so Locate has to open it.
+  expect(row("src/a.txt")).toBeNull();
+  editor.open({
+    projectId: "p",
+    projectName: project.name,
+    host: "This computer",
+    hostId: null,
+    scope: { host: null, root: project.path, context: "test" },
+    files: f.client,
+    path: "src/a.txt",
+  });
+  await expect.element(locate).toBeEnabled();
+  await locate.click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("src/a.txt")));
+  expect(row("src/a.txt").classList.contains("is-open")).toBe(true);
+  expect(row("src/a.txt").getAttribute("aria-label")).toBe("a.txt, Modified");
+  expect(row("src/a.txt").querySelector(".inspector-name")?.className).toContain("vcs-modified");
+  expect(row("README").classList.contains("is-open")).toBe(false);
+});
+
+it("dims what Git ignores, with the folders below it, and asks once per listing", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/gen", "dir");
+  await f.files.create("p", "src/gen/out.js", "file");
+  const ignored = vi
+    .spyOn(f.git, "ignored")
+    .mockImplementation(async (_p, paths) => paths.filter((path) => path === "src/gen"));
+  await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(ignored).toHaveBeenCalledWith("p", expect.arrayContaining(["src", "README"])),
+  );
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/gen")?.classList.contains("vcs-ignored")).toBe(true));
+  expect(row("src/gen").getAttribute("aria-label")).toBe("gen, Ignored");
+  expect(row("src/a.txt").classList.contains("vcs-ignored")).toBe(false);
+  expect(row("src").classList.contains("vcs-ignored")).toBe(false);
+  // Below an ignored folder everything is dimmed without asking Git again.
+  const asked = ignored.mock.calls.length;
+  await userEvent.click(row("src/gen"));
+  await vi.waitFor(() => expect(row("src/gen/out.js")).not.toBeNull());
+  expect(row("src/gen/out.js").classList.contains("vcs-ignored")).toBe(true);
+  expect(ignored.mock.calls.length).toBe(asked);
 });

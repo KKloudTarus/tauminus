@@ -217,9 +217,17 @@ it.each(["1 need input", "1 held tool call"])(
       await expect
         .poll(() => dialog().element().getBoundingClientRect().width)
         .toBe(window.innerWidth);
+      // The sheet fills the screen below the window bar, which keeps the
+      // window's own controls reachable over a dialog.
       await expect
-        .poll(() => dialog().element().getBoundingClientRect().height)
-        .toBe(window.innerHeight);
+        .poll(() => {
+          const scrim = dialog().element().closest(".tm-scrim, .tm-sheet-scrim")!;
+          return (
+            dialog().element().getBoundingClientRect().height === scrim.clientHeight &&
+            scrim.getBoundingClientRect().bottom === window.innerHeight
+          );
+        })
+        .toBe(true);
       await dialog().getByRole("button", { name: "Deny" }).click();
       await expect.element(dialog()).not.toBeInTheDocument();
       expect(guard.answers.map(({ id, decision }) => [id, decision])).toEqual([[call.id, "deny"]]);

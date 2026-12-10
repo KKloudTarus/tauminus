@@ -105,7 +105,7 @@ test("an OS drop goes to the folder under the pointer", async ({ page }) => {
 test("changes explicit permissions and confirms deletion scope", async ({ page }) => {
   const dest = pane(page, "Destination");
   await row(page, "Destination", "app.log").click();
-  await dest.getByText("Row actions").click();
+  await dest.getByRole("button", { name: "Row actions", exact: true }).click();
   await dest.getByRole("button", { name: "Permissions", exact: true }).last().click();
   await dest.getByLabel("Octal permissions").fill("600");
   await dest.getByRole("button", { name: "Apply" }).click();

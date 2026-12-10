@@ -81,7 +81,7 @@ it("keeps tab and list on the same evidence while typing an answer and requestin
     await checkMarks("Needs input: permission");
 
     const more = page.getByRole("tablist").getByRole("button", { name: /^More actions/ });
-    const cancel = page.getByRole("menuitem", { name: "Cancel agent task" });
+    const cancel = page.getByRole("menuitem", { name: "Cancel Agent Task" });
     await more.click();
     await expect.element(cancel).not.toHaveAttribute("aria-disabled", "true");
     fakeAgents.report(key, { activity: "idle", inputKind: null, result: "failed" });

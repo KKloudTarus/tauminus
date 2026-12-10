@@ -59,6 +59,7 @@ import { BroadcastInput } from "@/features/terminal/broadcast-input.ts";
 import { TerminalTools } from "@/features/terminal/terminal-tools.ts";
 import { WindowLifecycle } from "@/features/lifecycle/window-controller.ts";
 import { DiffNoteDelivery } from "@/features/inspector/diff-note-delivery.ts";
+import { InspectorRequests } from "@/features/inspector/inspector-requests.ts";
 import { AgentActivityController } from "@/features/agents/activity-controller.ts";
 import { createWorkspace } from "@/features/workspace/create-workspace.ts";
 import { AgentContext } from "@/features/agents/agent-context.ts";
@@ -212,6 +213,9 @@ export class Workbench {
       closing: undefined,
       maximized: undefined,
       sessionInfo: undefined,
+      sharing: undefined,
+      filesBehind: new Set(),
+      fileTabs: new Map(),
       // The defaults until the settings store is read.
       keymap: loadKeymap(undefined, this.platform).keymap,
       quitDialogOpen: false,
@@ -314,6 +318,8 @@ export class Workbench {
 
   /** Every command, keyed by id; see `commands.ts`. */
   readonly commands = new CommandRegistry();
+  /** Asks the Inspector to show a project's Files or Changes. */
+  readonly inspectorRequests = new InspectorRequests();
 
   readonly workspace: Workspace<TerminalController, SessionSpec>;
 

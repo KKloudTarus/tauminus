@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::Refusal;
@@ -112,6 +112,9 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    /// The pump owns the terminator; this only reads what runs in front of
+    /// the shell, and never keeps a session's stream from ending.
+    terminator: Weak<dyn Terminator>,
 }
 
 /// Signals from the manager to one session's pump.
@@ -410,6 +413,7 @@ impl SessionManager {
             terminator,
         } = stream;
         let id = SessionId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let terminator: Arc<dyn Terminator> = Arc::from(terminator);
         let agent = meta.agent;
         let control = Arc::new(SessionControl::default());
         let transfer = match (meta.transfers, self.transfers.get()) {
@@ -458,6 +462,7 @@ impl SessionManager {
                 input,
                 control: Arc::clone(&control),
                 meta,
+                terminator: Arc::downgrade(&terminator),
             },
         );
 
@@ -679,6 +684,22 @@ impl SessionManager {
     }
 
     /// Records that the view has processed `bytes` of output.
+    /// The programs running in front of the session's shell, by file name
+    /// (see [`Terminator::foreground`]). Reads the system's process list
+    /// for a local shell, so it runs on a blocking thread.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] for a session that has ended.
+    pub async fn foreground(&self, id: SessionId) -> Result<Vec<String>, SessionError> {
+        let terminator = lock(&self.sessions)
+            .get(&id)
+            .and_then(|entry| entry.terminator.upgrade())
+            .ok_or(SessionError::NotFound(id))?;
+        Ok(tokio::task::spawn_blocking(move || terminator.foreground())
+            .await
+            .unwrap_or_default())
+    }
+
     pub fn acknowledge(&self, id: SessionId, bytes: usize) -> Result<(), SessionError> {
         let control = self.control(id)?;
         control.acked_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -848,7 +869,7 @@ struct Pump<S> {
     events: mpsc::Receiver<TerminalEvent>,
     sink: S,
     control: Arc<SessionControl>,
-    terminator: Box<dyn Terminator>,
+    terminator: Arc<dyn Terminator>,
     batcher: OutputBatcher,
     flow: FlowControl,
     flush_interval: Duration,

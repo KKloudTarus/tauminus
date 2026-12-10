@@ -376,17 +376,90 @@ pub(crate) async fn git_commit(
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
     message: String,
+    amend: Option<bool>,
 ) -> Result<GitCommitView, CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    let result = git
-        .commit(&id, &scope, &message)
-        .await
-        .map_err(CommandError::from)?;
+    let result = if amend.unwrap_or(false) {
+        git.amend(&id, &scope, &message).await
+    } else {
+        git.commit(&id, &scope, &message).await
+    }
+    .map_err(CommandError::from)?;
     Ok(GitCommitView {
         summary: result.summary,
         branch: result.branch,
         file_count: result.file_count,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitPushView {
+    branch: String,
+    upstream: String,
+    commits: u32,
+}
+
+/// Pushes the current branch to its upstream, never forced.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_push(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+) -> Result<GitPushView, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    let result = git.push(&id, &scope).await.map_err(CommandError::from)?;
+    Ok(GitPushView {
+        branch: result.branch,
+        upstream: result.upstream,
+        commits: result.commits,
+    })
+}
+
+/// Returns tracked files to HEAD; their local changes are lost.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_rollback(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<(), CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    git.rollback(&id, &scope, &paths)
+        .await
+        .map_err(CommandError::from)
+}
+
+/// The last commit's message, for an amend to start from.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_head_message(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+) -> Result<Option<String>, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    git.head_message(&id, &scope)
+        .await
+        .map_err(CommandError::from)
+}
+
+/// Which of `paths` (repository-relative) Git ignores, so the Files tree
+/// dims them. The entries of one listed folder at a time.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_ignored(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<String>, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    git.ignored(&id, &scope, &paths)
+        .await
+        .map_err(CommandError::from)
 }
 
 fn resolve_project(
@@ -413,7 +486,9 @@ impl From<GitError> for CommandError {
         let code = match error {
             GitError::NotARepository => ErrorCode::NotARepository,
             GitError::FileNotFound => ErrorCode::GitFileAbsent,
-            GitError::NothingStaged | GitError::OperationInProgress(_) => ErrorCode::NotAllowed,
+            GitError::NothingStaged
+            | GitError::NothingToPush
+            | GitError::OperationInProgress(_) => ErrorCode::NotAllowed,
             GitError::EmptyCommitMessage
             | GitError::InvalidCommitMessage
             | GitError::InvalidPath(_)

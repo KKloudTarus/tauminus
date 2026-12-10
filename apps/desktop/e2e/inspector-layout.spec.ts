@@ -23,7 +23,7 @@ for (const width of [200, 248, 360]) {
     await filter.fill("notes.txt");
     await expect(filter).toHaveValue("notes.txt");
 
-    const actions = panel.getByRole("group", { name: "File tree actions" });
+    const actions = panel.getByRole("toolbar", { name: "File tree actions" });
     await actions.getByRole("button", { name: "Refresh" }).tap();
     await expect(panel.getByText(/Listed just now/)).toBeVisible();
     await actions.getByRole("button", { name: "Collapse all folders" }).tap();

@@ -191,6 +191,12 @@ export const commands = {
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
+	/**
+	 *  The programs running in front of a session's shell, by file name, such
+	 *  as `claude`, so a plain shell that runs an agent CLI shows its mark. Empty
+	 *  for a remote session and when the shell runs nothing.
+	 */
+	sessionForeground: (id: SessionHandle) => typedError<string[], CommandError>(__TAURI_INVOKE("session_foreground", { id })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
@@ -1098,7 +1104,18 @@ export const commands = {
 	gitDiffNotesConsume: (projectId: string, notes: DiffNoteVersionSpec[]) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_consume", { projectId, notes })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
-	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
+	gitCommit: (projectId: string, message: string, amend: boolean | null) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message, amend })),
+	/**  Pushes the current branch to its upstream, never forced. */
+	gitPush: (projectId: string) => typedError<GitPushView, CommandError>(__TAURI_INVOKE("git_push", { projectId })),
+	/**  Returns tracked files to HEAD; their local changes are lost. */
+	gitRollback: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_rollback", { projectId, paths })),
+	/**  The last commit's message, for an amend to start from. */
+	gitHeadMessage: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_head_message", { projectId })),
+	/**
+	 *  Which of `paths` (repository-relative) Git ignores, so the Files tree
+	 *  dims them. The entries of one listed folder at a time.
+	 */
+	gitIgnored: (projectId: string, paths: string[]) => typedError<string[], CommandError>(__TAURI_INVOKE("git_ignored", { projectId, paths })),
 	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
 	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
 	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
@@ -2249,6 +2266,12 @@ export type GitDiffView_Serialize = {
 };
 
 export type GitFileStateSpec = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+
+export type GitPushView = {
+	branch: string,
+	upstream: string,
+	commits: number,
+};
 
 export type GitRefreshTriggerSpec = "openChanges" | "editorSaved" | "commandEnded" | "agentTurnEnded" | "manual";
 

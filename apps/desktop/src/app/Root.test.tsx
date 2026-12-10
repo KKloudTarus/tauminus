@@ -417,6 +417,9 @@ describe("Root", () => {
     );
     const view = await render(box(1200));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    // The search field shows once it is picked from the Hosts menu.
+    await userEvent.click(view.getByRole("button", { name: "More host actions" }));
+    await userEvent.click(view.getByRole("menuitem", { name: "Search hosts" }));
     await userEvent.type(view.getByRole("searchbox", { name: "Search hosts" }), "web");
     for (const [width, mode] of [
       [820, "medium"],
@@ -476,7 +479,7 @@ describe("Root", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(local.element()));
   });
 
-  it("gives the tree's search the keyboard when Pin on a flyout is pressed by key", async () => {
+  it("gives the tree the keyboard when Pin on a flyout is pressed by key", async () => {
     const app = shell();
     app.windowLayout.setSidebar({ form: "rail", width: 256 });
     app.workspace.newTab(HOME_TERMINAL);
@@ -497,9 +500,8 @@ describe("Root", () => {
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(dock()).not.toBeNull());
     expect(rail()).toBeNull();
-    await vi.waitFor(() =>
-      expect(document.activeElement?.getAttribute("aria-label")).toBe("Search hosts"),
-    );
+    // The search field shows only when asked for, so the tree's current row takes the keyboard.
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("treeitem"));
   });
 
   it("runs hosts.toggle from a key pressed inside a flyout, and the flyout gives way", async () => {

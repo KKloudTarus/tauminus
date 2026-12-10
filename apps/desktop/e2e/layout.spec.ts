@@ -228,7 +228,7 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
 });
 
-test("keeps the sidebar's footer inside it, and shows the Settings shortcut when it fits", async ({
+test("keeps the sidebar's footer inside it, and shows the Settings shortcut in its tooltip", async ({
   page,
 }) => {
   await page.goto("/");
@@ -243,18 +243,15 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut when
   }
   // Nothing lies over them: a click lands on each control itself.
   await Promise.all(controls.map((control) => control.click({ trial: true })));
-  // At the default width the label keeps its room and the shortcut gives way.
+  // The row keeps its label whole; the shortcut shows in its tooltip, as on the rail.
   await expect(settings.locator(".tm-btn-text")).toHaveText("Settings");
   expect(
     await settings.locator(".tm-btn-text").evaluate((text) => text.scrollWidth <= text.clientWidth),
   ).toBe(true);
   await expect(settings.locator("kbd")).toBeHidden();
-  const edge = frame(page).sidebarEdge;
-  await edge.focus();
-  await edge.press("ArrowRight");
-  await edge.press("ArrowRight");
-  await expect(edge).toHaveAttribute("aria-valuetext", "264 px");
-  await expect(settings.locator("kbd")).toBeVisible();
+  await settings.hover();
+  await expect(page.getByRole("tooltip")).toContainText("Settings");
+  await expect(page.getByRole("tooltip").locator("kbd")).toBeVisible();
 });
 
 test("names hosts as written, whatever their typeface", async ({ page }) => {
@@ -376,7 +373,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
       );
       return viewport ? getComputedStyle(viewport).backgroundColor : "";
     });
-  await expect.poll(terminalBackground).toBe("rgb(14, 15, 19)");
+  await expect.poll(terminalBackground).toBe("rgb(18, 18, 18)");
 
   const choose = async (theme: "Light" | "Dark") => {
     await page.keyboard.press("Control+,");
@@ -391,7 +388,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
 
   await choose("Dark");
   await expect(page.locator("html")).toHaveClass(/\bdark\b/u);
-  await expect.poll(terminalBackground).toBe("rgb(14, 15, 19)");
+  await expect.poll(terminalBackground).toBe("rgb(18, 18, 18)");
 });
 
 test("shows code as typed, without ligatures", async ({ page }) => {
@@ -418,7 +415,7 @@ test("follows the system theme when the OS switches", async ({ page }) => {
       );
       return viewport ? getComputedStyle(viewport).backgroundColor : "";
     });
-  await expect.poll(terminalBackground).toBe("rgb(14, 15, 19)");
+  await expect.poll(terminalBackground).toBe("rgb(18, 18, 18)");
   await page.emulateMedia({ colorScheme: "light" });
   await expect.poll(terminalBackground).toBe("rgb(255, 255, 255)");
 });
@@ -468,14 +465,22 @@ test("keeps both panes and the desktop split ratio after using the phone pane pi
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   await expect(edge).toHaveAttribute("aria-valuenow", "40");
+  // The phone frame shows the focused pane alone; the other stays mounted, hidden.
   await page.setViewportSize({ width: 700, height: 900 });
+  await expect(edge).toBeHidden();
+  expect(
+    await page
+      .locator("section[data-pane-id]")
+      .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("data-pane-id"))),
+  ).toEqual(terminals);
+  // The phone pane picker focuses a pane; the split stays mounted, hidden.
   await page.getByRole("banner").getByRole("button", { name: "Show 1 tab" }).click();
   const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
   await sheet.getByRole("button", { name: /^Pane 1,/u }).click();
   await expect(sheet).toHaveCount(0);
   await expect(frame(page).panes.first()).toHaveAttribute("data-focused", "true");
   await expect(frame(page).panes.nth(1)).toBeHidden();
-  await expect(edge).toHaveCount(0);
+  await expect(edge).toBeHidden();
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(edge).toHaveAttribute("aria-valuenow", "40");
   expect(

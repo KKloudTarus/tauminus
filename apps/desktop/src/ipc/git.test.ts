@@ -127,9 +127,10 @@ it("reports a conflict for index diffs and conflict markers for the HEAD diff", 
 
 it("keeps the ahead count at zero without an upstream", async () => {
   const git = new FakeGitClient();
-  await git.stage("demo", ["conflict.txt"]);
-  await git.commit("demo", "subject");
-  expect((await git.status("demo", "manual")).branch.ahead).toBe(0);
+  await git.stage("no-upstream", ["conflict.txt"]);
+  await git.commit("no-upstream", "subject");
+  expect((await git.status("no-upstream", "manual")).branch.ahead).toBe(0);
+  await expect(git.push("no-upstream")).rejects.toMatchObject({ code: "unavailable" });
 });
 
 it("shares the same fake Git state across independently requested clients", async () => {
@@ -141,4 +142,46 @@ it("shares the same fake Git state across independently requested clients", asyn
   expect((await second.status("shared-git", "manual")).entries).toContainEqual(
     expect.objectContaining({ path: "README.md", staged: true }),
   );
+});
+
+it("sends amend, push, and roll back with their arguments", async () => {
+  vi.stubGlobal("window", { crypto: globalThis.crypto });
+  const calls: [string, unknown][] = [];
+  mockIPC((command, args) => {
+    calls.push([command, args]);
+    if (command === "git_commit") return { summary: "s", branch: "main", fileCount: null };
+    if (command === "git_push") return { branch: "main", upstream: "origin/main", commits: 2 };
+    return null;
+  });
+  await tauriGit.commit("p", "s");
+  await tauriGit.commit("p", "s", true);
+  await expect(tauriGit.push("p")).resolves.toEqual({
+    branch: "main",
+    upstream: "origin/main",
+    commits: 2,
+  });
+  await tauriGit.rollback("p", ["a", "b"]);
+  expect(calls).toEqual([
+    ["git_commit", { projectId: "p", message: "s", amend: false }],
+    ["git_commit", { projectId: "p", message: "s", amend: true }],
+    ["git_push", { projectId: "p" }],
+    ["git_rollback", { projectId: "p", paths: ["a", "b"] }],
+  ]);
+});
+
+it("pushes, amends, and rolls back in the fake project", async () => {
+  const git = new FakeGitClient();
+  await expect(git.push("p")).rejects.toMatchObject({ code: "not_allowed" });
+  await expect(git.rollback("p", ["new notes.txt"])).rejects.toMatchObject({
+    code: "unavailable",
+  });
+  await expect(git.headMessage("p")).resolves.toBe("Initial commit");
+  await git.rollback("p", ["README.md"]);
+  expect((await git.status("p", "manual")).entries.some((e) => e.path === "README.md")).toBe(false);
+  await git.stage("p", ["conflict.txt"]);
+  await git.commit("p", "first");
+  await git.commit("p", "first, amended", true);
+  expect((await git.status("p", "manual")).branch.ahead).toBe(1);
+  await expect(git.push("p")).resolves.toMatchObject({ commits: 1 });
+  await expect(git.commit("p", "again", true)).rejects.toMatchObject({ code: "unavailable" });
 });

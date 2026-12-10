@@ -33,7 +33,7 @@ export function FirstLaunchHint({ shell }: { shell: Workbench }) {
   return (
     <section
       aria-label="Getting started"
-      className="mx-2 mt-2 flex flex-wrap items-center gap-2.5 rounded-md border border-line bg-surface-1 px-2.5 py-1.5 text-xs text-muted"
+      className="mx-2 mt-2 flex flex-wrap items-center gap-2.5 rounded-md border border-line bg-surface-1 px-2.5 py-[7px] text-[11px] text-muted [&_.tm-btn]:rounded-sm [&_.tm-btn]:font-normal [&_.tm-btn]:text-foreground"
     >
       <span>Local shell ready. Optional:</span>
       <Button size="sm" onClick={() => run("hosts.add")}>
