@@ -1237,6 +1237,7 @@ pub(super) mod runtime {
                 executable: None,
                 resume: None,
                 project: None,
+                orchestration: None,
             };
             let _ = wrapper.start(&start).await;
             wrapper
@@ -6439,7 +6440,10 @@ pub(super) mod runtime {
         );
 
         call(&app, "agent_orchestration_end_run", json!({ "key": w1 })).unwrap();
-        let _w3 = call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap();
+        assert_eq!(
+            call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap_err()["code"],
+            "limit_reached"
+        );
 
         assert_eq!(
             call(

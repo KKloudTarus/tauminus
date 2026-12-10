@@ -2070,8 +2070,7 @@ pub(crate) fn agent_orchestration_revoke(
     Ok(agents.sessions.revoke_orchestration(&key))
 }
 
-/// Marks an agent run as ended, revoking any orchestration grant and freeing
-/// any worker concurrency slot (spec 26-R4, 26-R5).
+/// Ends a run's orchestration grant. Only the runtime can confirm a worker's exit.
 #[tauri::command]
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]

@@ -4064,6 +4064,8 @@ pub struct Reconciled {
     pub folder: Option<String>,
     /// The project of the start that made the session, as that start gave it.
     pub project: Option<tauminus_domain::ProjectId>,
+    /// The authorization decision from the start whose process was recovered.
+    pub orchestration: Option<AgentOrchestration>,
     pub started: AgentStarted,
 }
 
@@ -4094,6 +4096,13 @@ pub struct GuardSession {
     pub spool: String,
 }
 
+/// The authority attached to the original launch, also used when settling a lost reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentOrchestration {
+    Parent(crate::agents::OrchestrationStart),
+    Worker(tauminus_domain::SessionKey),
+}
+
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStart {
@@ -4113,10 +4122,9 @@ pub struct AgentStart {
     pub executable: Option<String>,
     /// The conversation to resume (1-R15), `None` for a new one.
     pub resume: Option<tauminus_domain::AgentRef>,
-    /// The project the start is for. The runtime does not use it to launch or
-    /// to match a retry: it keeps it with an unconfirmed start so the row of a
-    /// session found later ([`Reconciled`]) is still the project's.
+    /// A recovered process belongs to its original project and grant decision.
     pub project: Option<tauminus_domain::ProjectId>,
+    pub orchestration: Option<AgentOrchestration>,
 }
 
 /// A started agent session.

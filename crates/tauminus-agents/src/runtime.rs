@@ -78,8 +78,7 @@ struct Journal {
 const MAX_PENDING: usize = 16;
 
 /// What identifies a start for a retry: the same agent, with the same
-/// arguments, in the same folder, on the same host, resuming the same
-/// conversation.
+/// arguments, project, orchestration grant, folder, host and conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptKey {
     host: HostRef,
@@ -91,6 +90,8 @@ struct AttemptKey {
     executable: Option<String>,
     resume: Option<AgentRef>,
     guard: Option<tauminus_app::ports::GuardSession>,
+    project: Option<ProjectId>,
+    orchestration: Option<tauminus_app::ports::AgentOrchestration>,
 }
 
 impl AttemptKey {
@@ -105,6 +106,8 @@ impl AttemptKey {
             executable: start.executable.clone(),
             resume: start.resume.clone(),
             guard: start.guard.clone(),
+            project: start.project.clone(),
+            orchestration: start.orchestration.clone(),
         }
     }
 }
@@ -135,9 +138,6 @@ enum Phase {
 struct Attempt {
     id: u64,
     key: AttemptKey,
-    /// The project of the start, which a retry's key does not include: kept
-    /// for the row a reconcile lists.
-    project: Option<ProjectId>,
     tokens: Tokens,
     /// The mode carried by the plan handed to tmux before its reply was lost.
     applied_mode: Option<AgentMode>,
@@ -538,7 +538,8 @@ impl TmuxAgentRuntime {
                     return Ok(Some(Reconciled {
                         cli: attempt.key.cli,
                         folder: attempt.key.folder,
-                        project: attempt.project,
+                        project: attempt.key.project,
+                        orchestration: attempt.key.orchestration,
                         started: AgentStarted {
                             mode: attempt.applied_mode,
                             key: created.key,
@@ -632,7 +633,6 @@ impl TmuxAgentRuntime {
             registry.entries.push(Attempt {
                 id,
                 key,
-                project: start.project.clone(),
                 tokens: tokens.clone(),
                 applied_mode: None,
                 phase: Phase::InFlight,
@@ -716,6 +716,15 @@ impl TmuxAgentRuntime {
             self.launcher.plan(&start.host, &name, &request).await
         }
         .map_err(launch_error)?;
+        if matches!(
+            start.orchestration,
+            Some(tauminus_app::ports::AgentOrchestration::Worker(_))
+        ) && plan.mode != Some(start.mode)
+        {
+            return Err(AgentRuntimeError::Unavailable(
+                "This launcher cannot enforce the worker's approved mode.".into(),
+            ));
+        }
         let expected = [
             ("TAUMINUS_AGENT", agent.to_string()),
             ("TAUMINUS_SESSION", session.to_string()),

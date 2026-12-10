@@ -975,19 +975,20 @@ struct Book {
 
 #[derive(Debug, Default)]
 struct OrchestrationBook {
-    grants: HashMap<SessionKey, OrchestrationGrant>,
+    /// A known decision of None prevents a later recovery from granting that run authority.
+    grants: HashMap<SessionKey, Option<OrchestrationGrant>>,
     active_workers: HashMap<ProjectId, HashSet<SessionKey>>,
     worker_projects: HashMap<SessionKey, ProjectId>,
     pending_workers: HashMap<ProjectId, usize>,
 }
 
 impl OrchestrationBook {
-    fn register_grant(&mut self, grant: OrchestrationGrant) {
-        self.grants.insert(grant.parent_session.clone(), grant);
+    fn register_grant(&mut self, key: &SessionKey, grant: Option<OrchestrationGrant>) {
+        self.grants.entry(key.clone()).or_insert(grant);
     }
 
     fn revoke_grant(&mut self, parent: &SessionKey) -> bool {
-        let Some(grant) = self.grants.get_mut(parent) else {
+        let Some(grant) = self.grants.entry(parent.clone()).or_default() else {
             return false;
         };
         let was_active = grant.is_active();
@@ -1037,7 +1038,7 @@ impl OrchestrationBook {
     }
 
     fn host_became_guarded(&mut self, host: &HostRef) {
-        for grant in self.grants.values_mut() {
+        for grant in self.grants.values_mut().flatten() {
             if &grant.host_id == host {
                 grant.downgrade_to_supervised();
             }
@@ -1057,8 +1058,14 @@ impl PendingWorkerSlot {
         if !self.committed {
             self.committed = true;
             book.orchestration.decrement_pending(&self.project_id);
-            book.orchestration
-                .record_worker(self.project_id.clone(), worker_key);
+            if book
+                .records
+                .get(&worker_key)
+                .is_some_and(|record| !record.state.has_exited())
+            {
+                book.orchestration
+                    .record_worker(self.project_id.clone(), worker_key);
+            }
         }
     }
 }
@@ -1549,6 +1556,10 @@ impl AgentSessions {
             executable: request.executable,
             resume: None,
             project: request.project.clone(),
+            orchestration: request
+                .orchestration
+                .clone()
+                .map(crate::ports::AgentOrchestration::Parent),
         };
         let started = self.run_start(&start).await?;
         let grant = build_grant(
@@ -1586,11 +1597,7 @@ impl AgentSessions {
             },
             true,
             false,
-            move |book, _| {
-                if let Some(grant) = grant {
-                    book.orchestration.register_grant(grant);
-                }
-            },
+            move |book, key| book.orchestration.register_grant(key, grant),
         )
     }
 
@@ -1623,7 +1630,8 @@ impl AgentSessions {
                 .records
                 .get(&request.parent_session)
                 .is_some_and(|record| record.guarded_full_access)
-                && let Some(grant) = book.orchestration.grants.get_mut(&request.parent_session)
+                && let Some(Some(grant)) =
+                    book.orchestration.grants.get_mut(&request.parent_session)
             {
                 grant.downgrade_to_supervised();
             }
@@ -1631,6 +1639,7 @@ impl AgentSessions {
                 .orchestration
                 .grants
                 .get(&request.parent_session)
+                .and_then(Option::as_ref)
                 .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
             let active = book.orchestration.project_worker_count(&grant.project_id);
             let authorized = authorize_worker_spawn(
@@ -1667,6 +1676,9 @@ impl AgentSessions {
             executable: request.executable,
             resume: None,
             project: Some(authorized.project_id.clone()),
+            orchestration: Some(crate::ports::AgentOrchestration::Worker(
+                request.parent_session,
+            )),
         };
         let started = self.run_start(&start).await?;
         self.insert_with_hook(
@@ -1698,6 +1710,7 @@ impl AgentSessions {
             true,
             false,
             move |book, key| {
+                book.orchestration.register_grant(key, None);
                 slot.commit_in(book, key.clone());
             },
         )
@@ -1722,6 +1735,7 @@ impl AgentSessions {
             .orchestration
             .grants
             .get(&request.parent_session)
+            .and_then(Option::as_ref)
             .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
         Ok(authorize_worktree_create(grant, request)?)
     }
@@ -1740,6 +1754,7 @@ impl AgentSessions {
         book.orchestration
             .grants
             .get(parent_session)
+            .and_then(Option::as_ref)
             .filter(|grant| grant.is_active())
             .cloned()
     }
@@ -1757,19 +1772,17 @@ impl AgentSessions {
     /// Explicitly revokes an active orchestration grant (spec 26-R5).
     /// Returns `true` if an active grant was revoked.
     pub fn revoke_orchestration(&self, parent_session: &SessionKey) -> bool {
-        self.book().orchestration.revoke_grant(parent_session)
+        let mut book = self.book();
+        book.records.contains_key(parent_session) && book.orchestration.revoke_grant(parent_session)
     }
 
-    /// Marks an agent run as ended, revoking any orchestration grant it holds
-    /// and releasing any worker concurrency slot it occupied (spec 26-R4, 26-R5).
+    /// Ends the run's grant. A worker keeps its slot until the runtime confirms exit.
     pub fn end_run(&self, key: &SessionKey) -> Result<(), AgentError> {
         let mut book = self.book();
-        let known = book.records.contains_key(key);
-        let revoked = book.orchestration.revoke_grant(key);
-        let finished = book.orchestration.finish_worker(key);
-        if !known && !revoked && !finished {
+        if !book.records.contains_key(key) {
             return Err(AgentError::NotFound);
         }
+        book.orchestration.revoke_grant(key);
         Ok(())
     }
 
@@ -1786,9 +1799,24 @@ impl AgentSessions {
         match self.runtime.start(start).await {
             Err(AgentRuntimeError::Full(_)) => {
                 while let Ok(Some(found)) = self.runtime.reconcile_one(&start.host).await {
+                    let grant = if let Some(crate::ports::AgentOrchestration::Parent(policy)) =
+                        &found.orchestration
+                    {
+                        build_grant(
+                            &found.started.key,
+                            &found.started.key.host,
+                            found.project.as_ref(),
+                            found.started.mode.unwrap_or(AgentMode::Supervised),
+                            Some(policy),
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
                     // A row the session has already (the user attached it)
                     // is filled by the same rule as a retry's adoption.
-                    let _ = self.insert(
+                    let _ = self.insert_with_hook(
                         found.started.key.clone(),
                         Record {
                             agent: Some(found.started.agent),
@@ -1815,6 +1843,8 @@ impl AgentSessions {
                             conversation: found.started.conversation,
                         },
                         true,
+                        false,
+                        move |book, key| book.orchestration.register_grant(key, grant),
                     );
                 }
                 self.runtime.start(start).await
@@ -1877,6 +1907,7 @@ impl AgentSessions {
                 executable: None,
                 resume: Some(conversation.clone()),
                 project: record.project.clone(),
+                orchestration: None,
             };
             (start, record.project.clone())
         };
@@ -2974,11 +3005,7 @@ impl AgentSessions {
             },
             true,
             false,
-            move |book, _| {
-                if let Some(grant) = grant {
-                    book.orchestration.register_grant(grant);
-                }
-            },
+            move |book, key| book.orchestration.register_grant(key, grant),
         )
     }
 

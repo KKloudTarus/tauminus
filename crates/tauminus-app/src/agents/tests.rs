@@ -408,6 +408,9 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
             cli: AgentCli::Codex,
             folder: Some("/srv/db".into()),
             project: Some(project()),
+            orchestration: Some(crate::ports::AgentOrchestration::Parent(
+                OrchestrationStart::default(),
+            )),
             started: crate::ports::AgentStarted {
                 mode: None,
                 session: None,
@@ -423,6 +426,10 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
     assert_eq!(world.agents.rows().len(), 2);
     assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
     assert_eq!(row(&world.agents, &found).project, Some(project()));
+    assert_eq!(
+        world.agents.orchestration_grant(&found).unwrap().project_id,
+        project()
+    );
     assert!(world.agents.rows().iter().any(|r| r.key == started));
     // The found session's hook line reaches it: its launch key is recorded.
     world.agents.journal(&web, hook(50, 1, HookReport::Working));
@@ -6179,6 +6186,164 @@ async fn orchestration_grant_enforces_scope_and_rights() {
     ));
 }
 
+#[test]
+fn replaying_a_start_keeps_the_original_denial_and_revocation() {
+    let host = host("web");
+    let project = project();
+    let key = key_on(&host, 1);
+    let grant = build_grant(
+        &key,
+        &host,
+        Some(&project),
+        AgentMode::Supervised,
+        Some(&OrchestrationStart::default()),
+    )
+    .unwrap()
+    .unwrap();
+    let mut book = OrchestrationBook::default();
+    book.register_grant(&key, None);
+    book.register_grant(&key, Some(grant.clone()));
+    assert_eq!(book.grants[&key], None);
+    book.remove_session(&key);
+    book.register_grant(&key, Some(grant.clone()));
+    assert!(book.revoke_grant(&key));
+    book.register_grant(&key, Some(grant));
+    assert!(!book.grants[&key].as_ref().unwrap().is_active());
+}
+
+#[tokio::test]
+async fn a_worker_that_exited_before_its_start_reply_frees_its_slot() {
+    let (asks, mut asked) = mpsc::unbounded_channel();
+    let agents = Arc::new(AgentSessions::new(
+        Arc::new(HeldRuntime {
+            asks: tokio::sync::Mutex::new(asks),
+        }),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(7),
+    ));
+    let host = HostRef::Local;
+    let parent_token = token(42);
+    let parent = agents
+        .record_plain(
+            StartRequest {
+                orchestration: Some(OrchestrationStart {
+                    max_workers: Some(1),
+                    ..Default::default()
+                }),
+                ..request(&host)
+            },
+            SessionKey::new(
+                host.clone(),
+                RuntimeInstance::plain_agent(&parent_token),
+                RuntimeId::parse("pty").unwrap(),
+            ),
+            parent_token,
+            None,
+            Some(AgentMode::Supervised),
+        )
+        .unwrap();
+    let spawn = || {
+        let agents = Arc::clone(&agents);
+        let request = WorkerStartRequest {
+            parent_session: parent.clone(),
+            host: host.clone(),
+            project: project(),
+            cli: AgentCli::Codex,
+            requested_mode: None,
+            args: Vec::new(),
+            folder: None,
+            executable: None,
+        };
+        tokio::spawn(async move { agents.spawn_worker(request).await })
+    };
+    let started = |n| crate::ports::AgentStarted {
+        key: key_on(&host, n),
+        session: None,
+        mode: Some(AgentMode::Supervised),
+        agent: token(n),
+        conversation: None,
+        pane: Some(launch_pane(u32::from(n))),
+        witness: 0,
+        created_millis: 0,
+    };
+
+    let first = spawn();
+    let reply = asked.recv().await.unwrap();
+    let worker = started(1);
+    agents
+        .restored(
+            worker.key.clone(),
+            worker.agent.clone(),
+            launch_pane(1),
+            Some(AgentCli::Codex),
+            0,
+        )
+        .unwrap();
+    agents
+        .process(
+            &worker.key,
+            Stamp {
+                seq: 1,
+                at: HostTime(8),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 0 }),
+        )
+        .unwrap();
+    reply.send(worker).unwrap();
+    let first_key = first.await.unwrap().unwrap();
+    assert!(row(&agents, &first_key).state.has_exited());
+    assert_eq!(agents.active_project_workers(&project()), 0);
+
+    let replacement = spawn();
+    asked.recv().await.unwrap().send(started(2)).unwrap();
+    assert_eq!(replacement.await.unwrap().unwrap(), key_on(&host, 2));
+    assert_eq!(agents.active_project_workers(&project()), 1);
+}
+
+#[tokio::test]
+async fn adopting_an_inventory_row_preserves_an_early_revocation_or_exit() {
+    let host = host("web");
+    for exited in [false, true] {
+        let world = world();
+        let key = key_on(&host, 1);
+        world
+            .agents
+            .restored(
+                key.clone(),
+                token(1),
+                launch_pane(10),
+                Some(AgentCli::ClaudeCode),
+                0,
+            )
+            .unwrap();
+        if exited {
+            world
+                .agents
+                .process(
+                    &key,
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(8),
+                    },
+                    ProcessReport::Exited(ExitCause::Exited { code: 0 }),
+                )
+                .unwrap();
+        } else {
+            assert!(!world.agents.revoke_orchestration(&key));
+        }
+        let adopted = world
+            .agents
+            .start(StartRequest {
+                orchestration: Some(OrchestrationStart::default()),
+                ..request(&host)
+            })
+            .await
+            .unwrap();
+        assert_eq!(adopted, key);
+        assert!(world.agents.orchestration_grant(&adopted).is_none());
+    }
+}
+
 #[tokio::test]
 async fn orchestration_grant_enforces_concurrency_cap_and_revoke() {
     use tauminus_domain::{DEFAULT_MAX_WORKERS, OrchestrationError};
@@ -6212,6 +6377,8 @@ async fn orchestration_grant_enforces_concurrency_cap_and_revoke() {
         );
         workers.push(w);
     }
+    assert_eq!(world.agents.active_project_workers(&web_project), 4);
+    world.agents.end_run(&workers[0]).unwrap();
     assert_eq!(world.agents.active_project_workers(&web_project), 4);
     assert!(matches!(
         world.agents.spawn_worker(worker_req()).await,

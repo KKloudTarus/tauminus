@@ -238,6 +238,7 @@ fn start(cli: AgentCli, args: &[&str]) -> AgentStart {
         executable: None,
         resume: None,
         project: None,
+        orchestration: None,
     }
 }
 
@@ -972,6 +973,19 @@ async fn a_local_retry_with_different_mode_cannot_adopt_another_process() {
 }
 
 #[tokio::test]
+async fn a_supervised_worker_requires_enforced_approval_before_tmux_starts() {
+    let world = world();
+    let mut ordinary = start(AgentCli::Custom, &[]);
+    ordinary.executable = Some("/usr/bin/true".into());
+    let parent = world.runtime.start(&ordinary).await.unwrap();
+    let mut worker = ordinary;
+    worker.orchestration = Some(tauminus_app::ports::AgentOrchestration::Worker(parent.key));
+    let error = world.runtime.start(&worker).await.unwrap_err();
+    assert!(error.to_string().contains("cannot enforce"));
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_unconfirmed_start_is_not_taken_for_another_kind_of_start() {
     let world = world();
     *world.tmux.lose_reply.lock().unwrap() = true;
@@ -1099,6 +1113,99 @@ fn request_with(flag: &str) -> tauminus_app::agents::StartRequest {
         args: vec![flag.to_owned()],
         project: Some(ProjectId::parse("shop").unwrap()),
         ..request()
+    }
+}
+
+#[tokio::test]
+async fn a_retry_cannot_give_a_recovered_run_another_projects_grant() {
+    use tauminus_app::agents::OrchestrationStart;
+
+    let (sessions, tmux) = use_case(world());
+    let original = request_with("--model=default");
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
+    assert!(matches!(
+        sessions.start(original.clone()).await,
+        Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+    ));
+    let original_key = tmux.made.lock().unwrap()[0].1.key.clone();
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+
+    for changed in [
+        tauminus_app::agents::StartRequest {
+            orchestration: Some(OrchestrationStart::default()),
+            ..original.clone()
+        },
+        tauminus_app::agents::StartRequest {
+            project: Some(ProjectId::parse("library").unwrap()),
+            ..original.clone()
+        },
+    ] {
+        assert_ne!(sessions.start(changed).await.unwrap(), original_key);
+        assert!(sessions.orchestration_grant(&original_key).is_none());
+    }
+    let recovered = sessions.start(original.clone()).await.unwrap();
+    assert_eq!(recovered, original_key);
+    assert_eq!(sessions.row(&recovered).unwrap().project, original.project);
+    assert!(sessions.orchestration_grant(&recovered).is_none());
+}
+
+#[tokio::test]
+async fn retry_identity_includes_worker_parent_role_limit_and_setup() {
+    use tauminus_app::agents::OrchestrationStart;
+    use tauminus_app::ports::AgentOrchestration::{Parent, Worker};
+
+    let parent = key();
+    let other_parent = SessionKey::new(
+        parent.host.clone(),
+        parent.instance.clone(),
+        tauminus_domain::RuntimeId::parse("$9").unwrap(),
+    );
+    let policy = OrchestrationStart::default();
+    let changes = [
+        (Worker(parent.clone()), Worker(other_parent)),
+        (Worker(parent), Parent(policy.clone())),
+        (
+            Parent(policy.clone()),
+            Parent(OrchestrationStart {
+                max_workers: Some(1),
+                ..policy.clone()
+            }),
+        ),
+        (
+            Parent(policy.clone()),
+            Parent(OrchestrationStart {
+                setup_commands: vec!["/usr/bin/true".into()],
+                ..policy
+            }),
+        ),
+    ];
+    for (original_role, changed_role) in changes {
+        let world = world();
+        let mut original = start(AgentCli::Codex, &[]);
+        original.project = Some(ProjectId::parse("web").unwrap());
+        original.orchestration = Some(original_role);
+        *world.tmux.lose_reply.lock().unwrap() = true;
+        *world.tmux.lookup_fails.lock().unwrap() = true;
+        assert!(matches!(
+            world.runtime.start(&original).await,
+            Err(AgentRuntimeError::MayExist(_))
+        ));
+        let original_key = world.tmux.made.lock().unwrap()[0].1.key.clone();
+        *world.tmux.lose_reply.lock().unwrap() = false;
+        *world.tmux.lookup_fails.lock().unwrap() = false;
+        let mut changed = original.clone();
+        changed.orchestration = Some(changed_role);
+        assert_ne!(
+            world.runtime.start(&changed).await.unwrap().key,
+            original_key
+        );
+        assert_eq!(
+            world.runtime.start(&original).await.unwrap().key,
+            original_key
+        );
+        assert_eq!(world.tmux.starts.lock().unwrap().len(), 2);
     }
 }
 

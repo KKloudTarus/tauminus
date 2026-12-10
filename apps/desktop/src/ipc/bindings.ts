@@ -363,10 +363,7 @@ export const commands = {
 } | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
 	/**  Explicitly revokes an active orchestration grant (spec 26-R5). */
 	agentOrchestrationRevoke: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_revoke", { parentSession })),
-	/**
-	 *  Marks an agent run as ended, revoking any orchestration grant and freeing
-	 *  any worker concurrency slot (spec 26-R4, 26-R5).
-	 */
+	/**  Ends a run's orchestration grant. Only the runtime can confirm a worker's exit. */
 	agentOrchestrationEndRun: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_orchestration_end_run", { key })),
 	/**
 	 *  Spawns a worker agent verified against its parent session's orchestration
