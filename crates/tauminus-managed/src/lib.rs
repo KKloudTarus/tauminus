@@ -121,35 +121,7 @@ impl<P: Provider> Service<P> {
             Request::InspectApproval {
                 operator_id,
                 receipt,
-            } => {
-                if operator_id != self.db.identity {
-                    return Err(Fault::Conflict);
-                }
-                if !valid_id(&receipt.checkout_id, 32)
-                    || receipt
-                        .lease_id
-                        .as_deref()
-                        .is_some_and(|id| !valid_id(id, 16))
-                    || !valid_id(&receipt.approval_id, 16)
-                {
-                    return Err(Fault::Invalid);
-                }
-                let settled = self.db.approval_spent(&receipt, now)?
-                    && self
-                        .inventory(now, InventoryMode::Inspect)
-                        .await?
-                        .iter()
-                        .all(|lease| {
-                            lease.status != Status::Unverified
-                                && lease.checkout_id != receipt.checkout_id
-                                && Some(&lease.lease_id) != receipt.lease_id.as_ref()
-                        });
-                Ok(Reply::ApprovalStatus {
-                    operator_id,
-                    receipt,
-                    settled,
-                })
-            }
+            } => self.inspect_approval(operator_id, receipt, now).await,
             Request::ReconcileLegacyInventory { operator_id } => {
                 if operator_id != self.db.identity {
                     return Err(Fault::Conflict);
@@ -209,27 +181,7 @@ impl<P: Provider> Service<P> {
             Request::Ssh {
                 checkout_id,
                 lease_id,
-            } => {
-                let record = self.db.exact(&checkout_id, &lease_id)?;
-                if record.expires <= now || record.terminating {
-                    return Err(Fault::Conflict);
-                }
-                let id = record.instance.as_deref().ok_or(Fault::Unavailable)?;
-                let (address, host_key) = self.provider.connection(&record, id).await?;
-                if !valid_console_key(&host_key)
-                    || record.pin.as_ref().is_some_and(|pin| *pin != host_key)
-                {
-                    return Err(Fault::Unavailable);
-                }
-                self.db.set_pin(&lease_id, &host_key)?;
-                Ok(Reply::Connection {
-                    lease_id,
-                    checkout_id,
-                    address,
-                    host_key,
-                    expires_at: record.expires,
-                })
-            }
+            } => self.connection(checkout_id, lease_id, now).await,
             Request::Remove {
                 checkout_id,
                 lease_id,
@@ -239,6 +191,67 @@ impl<P: Provider> Service<P> {
                 Ok(Reply::Removed)
             }
         }
+    }
+
+    async fn inspect_approval(
+        &mut self,
+        operator_id: String,
+        receipt: tauminus_cloud::managed::ApprovalReceipt,
+        now: u64,
+    ) -> Result<Reply, Fault> {
+        if operator_id != self.db.identity {
+            return Err(Fault::Conflict);
+        }
+        if !valid_id(&receipt.checkout_id, 32)
+            || receipt
+                .lease_id
+                .as_deref()
+                .is_some_and(|id| !valid_id(id, 16))
+            || !valid_id(&receipt.approval_id, 16)
+        {
+            return Err(Fault::Invalid);
+        }
+        let settled = self.db.approval_spent(&receipt, now)?
+            && self
+                .inventory(now, InventoryMode::Inspect)
+                .await?
+                .iter()
+                .all(|lease| {
+                    lease.status != Status::Unverified
+                        && lease.checkout_id != receipt.checkout_id
+                        && Some(&lease.lease_id) != receipt.lease_id.as_ref()
+                });
+        Ok(Reply::ApprovalStatus {
+            operator_id,
+            receipt,
+            settled,
+        })
+    }
+
+    async fn connection(
+        &mut self,
+        checkout_id: String,
+        lease_id: String,
+        now: u64,
+    ) -> Result<Reply, Fault> {
+        let record = self.db.exact(&checkout_id, &lease_id)?;
+        if record.expires <= now || record.terminating {
+            return Err(Fault::Conflict);
+        }
+        let id = record.instance.as_deref().ok_or(Fault::Unavailable)?;
+        let (address, host_key) = self.provider.connection(&record, id).await?;
+        if !valid_console_key(&host_key) || record.pin.as_ref().is_some_and(|pin| *pin != host_key)
+        {
+            return Err(Fault::Unavailable);
+        }
+        self.db.set_pin(&lease_id, &host_key)?;
+        Ok(Reply::Connection {
+            lease_id,
+            checkout_id,
+            address,
+            host_key,
+            expires_at: record.expires,
+        })
     }
 
     async fn reconcile_approval(

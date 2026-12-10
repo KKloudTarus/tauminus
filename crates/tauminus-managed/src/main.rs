@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Managed VM worker, bound to loopback for an operator's authenticated TLS endpoint.
-use std::{env, fs, io, net::SocketAddr, path::PathBuf};
+use std::{env, fs, io, io::Write as _, net::SocketAddr, path::PathBuf};
 use tauminus_cloud::{Clis, machines::Ec2Scope};
 use tauminus_managed::{
     Service, http,
@@ -13,7 +13,8 @@ use tauminus_managed::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     if !args.is_empty() {
-        println!("{}", historical_volumes(&Clis::new(), &args).await?);
+        let report = historical_volumes(&Clis::new(), &args).await?;
+        writeln!(io::stdout().lock(), "{report}")?;
         return Ok(());
     }
     let env = |name| env::var(name).map_err(|_| io::Error::other(format!("Set {name}")));

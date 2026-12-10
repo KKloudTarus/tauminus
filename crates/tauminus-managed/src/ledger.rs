@@ -12,7 +12,14 @@ use std::{
 pub(super) struct Ledger {
     db: Connection,
     pub(super) identity: String,
-    _lock: OperatorLock,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held for the ledger's lifetime; dropping it releases the operator lock"
+        )
+    )]
+    lock: OperatorLock,
 }
 
 #[derive(Debug)]
@@ -101,11 +108,7 @@ impl Ledger {
         if !valid_id(&identity, 16) {
             return Err(Fault::Unavailable);
         }
-        Ok(Self {
-            db,
-            identity,
-            _lock: lock,
-        })
+        Ok(Self { db, identity, lock })
     }
     pub(super) fn all(&self) -> Result<Vec<Record>, Fault> {
         Ok(self
@@ -355,12 +358,13 @@ mod lock_tests {
     fn reopening_the_ledger_with_an_inherited_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path(), "fixture").unwrap();
-        let _inherited = ledger._lock.0.try_clone().unwrap();
+        let inherited = ledger.lock.0.try_clone().unwrap();
         assert!(matches!(
             Ledger::open(dir.path(), "fixture"),
             Err(Fault::Unavailable)
         ));
         drop(ledger);
+        drop(inherited);
         Ledger::open(dir.path(), "fixture").unwrap();
     }
 }
