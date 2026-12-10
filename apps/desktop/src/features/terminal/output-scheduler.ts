@@ -60,7 +60,7 @@ export class OutputScheduler {
   readonly #waiting = new Set<Lane>();
   #active: Lane | undefined;
   #scheduled = false;
-  #inputWindow = false;
+  #inputWindow: { lane: Lane; cancelTimer: () => void } | undefined;
   #bulkGranted = true;
 
   constructor(options: {
@@ -115,14 +115,14 @@ export class OutputScheduler {
 
   /** Leave one refresh interval for input and its echo. One bulk turn must run
    * before further input can reserve another interval, even under key repeat. */
-  yieldForInput(): void {
+  yieldForInput(lane: Lane): void {
     if (!this.#bulkGranted || (!this.#active && this.#waiting.size === 0)) return;
     this.#bulkGranted = false;
-    this.#inputWindow = true;
-    this.setTimer(() => {
-      this.#inputWindow = false;
+    const cancelTimer = this.setTimer(() => {
+      this.#inputWindow = undefined;
       this.#schedule();
     }, 1000 / 60);
+    this.#inputWindow = { lane, cancelTimer };
   }
 
   /** Whether `lane` holds no turn and waits for none. */
@@ -134,6 +134,11 @@ export class OutputScheduler {
   enqueue(lane: Lane): void {
     if (this.#active === lane) return;
     this.#waiting.add(lane);
+    // The response needs an ordinary turn, so waiting for a direct echo would delay it.
+    if (this.#inputWindow?.lane === lane) {
+      this.#inputWindow.cancelTimer();
+      this.#inputWindow = undefined;
+    }
     this.#schedule();
   }
 
@@ -218,7 +223,7 @@ export class Lane {
   yieldForInput(): void {
     // If this lane needs a bulk grant, delaying it also delays its own echo.
     if (!this.#closed && this.#inFlight === 0 && this.#canWriteDirectly)
-      this.#scheduler.yieldForInput();
+      this.#scheduler.yieldForInput(this);
   }
 
   get hasQueued(): boolean {

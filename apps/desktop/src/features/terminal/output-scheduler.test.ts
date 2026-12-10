@@ -112,6 +112,32 @@ describe("OutputScheduler", () => {
     },
   );
 
+  it("resumes the queue when the typing lane's response needs a bulk turn", () => {
+    const { scheduler, runTasks, timers } = setup();
+    const log: string[] = [];
+    const peer = terminal(scheduler, "peer", log);
+    const typing = terminal(scheduler, "typing", log);
+    peer.lane.push(bytes("1234"));
+    typing.lane.yieldForInput();
+
+    // More output from the peer leaves the typing lane's reservation in place.
+    peer.lane.push(bytes("5678"));
+    runTasks();
+    expect(log).toEqual([]);
+
+    typing.lane.push(bytes("abcdefgh"));
+    typing.lane.push(bytes("X"));
+    expect(timers.size).toBe(0);
+    runTasks();
+    expect(log).toEqual(["peer:1234", "peer:5678"]);
+    peer.parseAll();
+    runTasks();
+    typing.parseAll();
+    expect(log).toEqual(["peer:1234", "peer:5678", "typing:abcd", "typing:efgh", "typing:X"]);
+    expect(peer.parsedBytes).toEqual([4, 4]);
+    expect(typing.parsedBytes).toEqual([4, 4, 1]);
+  });
+
   it("uses the current renderer's bulk budget at the start of each turn", () => {
     const { scheduler, runOne, clock } = setup();
     let short = true;
