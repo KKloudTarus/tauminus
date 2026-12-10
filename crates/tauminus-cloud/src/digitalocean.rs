@@ -343,22 +343,25 @@ impl Clis {
         let mut launches = std::collections::BTreeSet::new();
         let mut rows = s.list(false, true).await?;
         for gpu in s.list(true, false).await? {
+            // The same Droplet identity is required for both encodings of empty tags.
+            let identifiable = gpu["id"].as_u64().is_some_and(|id| id > 0)
+                && gpu["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
+                && gpu
+                    .pointer("/region/slug")
+                    .and_then(Value::as_str)
+                    .is_some_and(|region| slug(region, 32));
+            if !identifiable {
+                result.incomplete = true;
+                continue;
+            }
             match gpu.get("tags") {
-                Some(Value::Array(tags)) if tags.iter().any(|tag| tag.as_str() == Some(OWNER)) => {
-                    rows.push(gpu);
-                }
-                Some(Value::Array(tags)) if tags.iter().all(Value::is_string) => {}
-                None => {
-                    // doctl omits empty tags. Only accept the omission on an identifiable Droplet.
-                    let identifiable = gpu["id"].as_u64().is_some_and(|id| id > 0)
-                        && gpu["name"]
-                            .as_str()
-                            .is_some_and(|name| !name.trim().is_empty())
-                        && gpu
-                            .pointer("/region/slug")
-                            .and_then(Value::as_str)
-                            .is_some_and(|region| slug(region, 32));
-                    result.incomplete |= !identifiable;
+                None => {}
+                Some(Value::Array(tags)) if tags.iter().all(Value::is_string) => {
+                    if tags.iter().any(|tag| tag.as_str() == Some(OWNER)) {
+                        rows.push(gpu);
+                    }
                 }
                 _ => result.incomplete = true,
             }

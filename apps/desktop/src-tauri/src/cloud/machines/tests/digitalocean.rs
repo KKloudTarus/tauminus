@@ -343,7 +343,7 @@ async fn doctl_can_omit_empty_tags_on_an_unrelated_gpu() {
     let write_rows = |rows: serde_json::Value| {
         std::fs::write(dir.join("droplets.json"), rows.to_string()).unwrap();
     };
-
+    let checkout = dir.join("checkout");
     for (field, value) in [
         ("id", json!(0)),
         ("name", json!("")),
@@ -362,23 +362,45 @@ async fn doctl_can_omit_empty_tags_on_an_unrelated_gpu() {
             desktop.list(&ask.scope).await.unwrap().incomplete,
             "unexpectedly accepted malformed {field}"
         );
+        assert!(
+            desktop.create(&ask, &checkout).await.is_err(),
+            "dispatched for malformed {field}"
+        );
     }
-    let checkout = dir.join("checkout");
+    let mut missing_id = gpu.clone();
+    missing_id.as_object_mut().unwrap().remove("id");
+    missing_id["tags"] = json!([]);
+    write_rows(json!([missing_id]));
     assert!(desktop.create(&ask, &checkout).await.is_err());
-    assert!(!dir.join("droplet-creates").exists());
     write_rows(json!([gpu]));
-    let inventory = desktop.list(&ask.scope).await.unwrap();
-    assert!(!inventory.incomplete && inventory.machines.is_empty());
-    let receipt = desktop.create(&ask, &checkout).await.unwrap();
-    assert_eq!(receipt.instance_id, "8002");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("droplet-creates"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
-    assert!(!dir.join("droplet-deletes").exists());
+    std::fs::write(dir.join("do-mode"), "gpu-list-failed").unwrap();
+    assert!(desktop.create(&ask, &checkout).await.is_err());
+    assert!(!dir.join("droplet-attempts").exists());
+
+    for tags in [None, Some(json!([]))] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let desktop = fixture(dir);
+        let path = dir.join("droplets.json");
+        let mut unrelated = gpu.clone();
+        if let Some(tags) = tags {
+            unrelated["tags"] = tags;
+        }
+        std::fs::write(&path, json!([unrelated]).to_string()).unwrap();
+        let inventory = desktop.list(&ask.scope).await.unwrap();
+        assert!(!inventory.incomplete && inventory.machines.is_empty());
+        let receipt = desktop.create(&ask, &dir.join("checkout")).await.unwrap();
+        assert_eq!(receipt.instance_id, "8002");
+        let expected = format!("tauminus-{}\n", receipt.client_token);
+        for log in ["droplet-creates", "droplet-attempts"] {
+            assert_eq!(std::fs::read_to_string(dir.join(log)).unwrap(), expected);
+        }
+        assert!(!dir.join("droplet-gets").exists() && !dir.join("droplet-deletes").exists());
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], unrelated);
+    }
 }
 
 #[tokio::test]

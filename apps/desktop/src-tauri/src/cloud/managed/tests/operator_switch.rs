@@ -370,7 +370,7 @@ async fn lost_create_reply_releases_only_after_authoritative_cleanup_and_expiry(
         OWNER_CLOCK.load(Ordering::SeqCst)
     }
     tokio::task::LocalSet::new().run_until(async {
-        for (clean_before_expiry, rollback_before_startup) in [(true, false), (false, false), (true, true)] {
+        for (clean_before_expiry, rollback_seconds) in [(true, None), (false, None), (true, Some(0)), (true, Some(360))] {
             OWNER_CLOCK.store(http::unix_seconds(), Ordering::SeqCst);
             let mut f = Switching::with_create_reply(owner_clock, true).await;
             let saved = fs::read(f.file()).unwrap();
@@ -393,16 +393,31 @@ async fn lost_create_reply_releases_only_after_authoritative_cleanup_and_expiry(
                 assert_eq!(fs::read(f.file()).unwrap(), saved, "Create can still arrive at the exact cutoff");
             }
             OWNER_CLOCK.store(deadline + 1, Ordering::SeqCst);
-            if rollback_before_startup {
+            if let Some(back) = rollback_seconds {
                 stop(f.a_backend).await;
                 {
                     let mut maintenance = Service::open(&f.tmp.path().join("a"), "fixture-account", f.first.clone()).unwrap();
                     maintenance.reap(deadline + 1).await.unwrap();
                 }
-                OWNER_CLOCK.store(deadline, Ordering::SeqCst);
+                OWNER_CLOCK.store(deadline - back, Ordering::SeqCst);
                 let (_, server) = server_with_token(&f.tmp.path().join("a"), &f.first, TOKEN, owner_clock,
                     f.backend.strip_prefix("http://").unwrap()).await;
                 f.a_backend = server;
+                if back == 360 {
+                    let endpoint = Managed::parse_endpoint(&f.backend).unwrap();
+                    let inspection = json!({"action":"inspectApproval","operatorId":claim["operatorId"],
+                        "receipt":{"checkoutId":claim["checkout"],"approvalId":claim["approval"],"approvedAt":claim["approvedAt"]}});
+                    let mut unmatched = inspection.clone();
+                    unmatched["operatorId"] = json!("0".repeat(32));
+                    assert_eq!(raw_status(&endpoint, TOKEN, &serde_json::to_vec(&unmatched).unwrap()).await, 409);
+                    let mut unspent = inspection.clone();
+                    unspent["receipt"]["approvedAt"] = json!(deadline + 1);
+                    assert_eq!(raw_status(&endpoint, TOKEN, &serde_json::to_vec(&unspent).unwrap()).await, 400);
+                    assert_eq!(raw_status(&endpoint, B_TOKEN, &serde_json::to_vec(&inspection).unwrap()).await, 401);
+                    let paid = json!({"action":"create","operatorId":claim["operatorId"],"checkoutId":claim["checkout"],
+                        "approvalId":claim["approval"],"approvedAt":claim["approvedAt"],"ttlHours":1});
+                    assert_eq!(raw_status(&endpoint, TOKEN, &serde_json::to_vec(&paid).unwrap()).await, 400);
+                }
             }
             assert_eq!(startup(f.restart()).await["count"], 0);
             let remaining: Vec<Value> = serde_json::from_slice(&fs::read(f.file()).unwrap()).unwrap();

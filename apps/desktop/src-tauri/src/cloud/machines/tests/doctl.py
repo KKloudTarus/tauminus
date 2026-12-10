@@ -72,6 +72,8 @@ elif args[2] == "create":
         sys.exit(1)
     emit([m])
 elif args[2] == "get":
+    with Path("droplet-gets").open("a") as f:
+        f.write(args[3] + "\n")
     emit([r for r in rows if str(r["id"]) == args[3]])
 elif args[2] == "delete":
     assert "--force" in args
