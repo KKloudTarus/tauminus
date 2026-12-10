@@ -1,7 +1,78 @@
 use crate::anchor::{Anchor, Mark};
 use crate::cell::{Cell, Occupancy};
 use crate::pen::Pen;
+use std::borrow::Cow;
 use std::ops::{Index, Range, RangeFull};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+// Shared by both zero-scrollback checkpoint buffers. Cells outside the stored
+// span have exactly the same glyph, occupancy and pen as the fill cell.
+#[derive(Debug)]
+pub(crate) struct CellBudget {
+    limit: usize,
+    used: AtomicUsize,
+    exhausted: AtomicBool,
+}
+
+impl CellBudget {
+    pub fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+            exhausted: AtomicBool::new(false),
+        })
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn available(&self) -> bool {
+        !self.exhausted.load(Ordering::Relaxed)
+    }
+
+    pub fn exhaust(&self) {
+        self.exhausted.store(true, Ordering::Relaxed);
+    }
+}
+
+struct PackedCells {
+    width: usize,
+    start: usize,
+    fill: Cell,
+    span: Box<[Cell]>,
+    budget: Arc<CellBudget>,
+    charged: usize,
+    // Only the public dense slice accessor needs a permanent expansion.
+    // Checkpoint serialization borrows one expanded row at a time.
+    inspection: OnceLock<Vec<Cell>>,
+}
+
+impl PackedCells {
+    fn bytes(cells: usize) -> usize {
+        size_of::<Self>() + 2 * size_of::<usize>() + cells * size_of::<Cell>()
+    }
+
+    fn expand(&self) -> Vec<Cell> {
+        let mut cells = vec![self.fill; self.width];
+        cells[self.start..self.start + self.span.len()].copy_from_slice(&self.span);
+        cells
+    }
+
+    fn cell(&self, col: usize) -> &Cell {
+        assert!(col < self.width);
+        col.checked_sub(self.start)
+            .and_then(|i| self.span.get(i))
+            .unwrap_or(&self.fill)
+    }
+}
+
+impl Drop for PackedCells {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.charged, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum CharWidth {
@@ -20,6 +91,7 @@ impl CharWidth {
 
 pub struct Line {
     pub(crate) cells: Vec<Cell>,
+    packed: Option<Arc<PackedCells>>,
     pub(crate) wrapped: bool,
     pub(crate) marks: Vec<Mark>,
 }
@@ -29,6 +101,7 @@ impl Clone for Line {
     fn clone(&self) -> Self {
         Self {
             cells: self.cells.clone(),
+            packed: self.packed.clone(),
             wrapped: self.wrapped,
             marks: Vec::new(),
         }
@@ -37,7 +110,7 @@ impl Clone for Line {
 
 impl PartialEq for Line {
     fn eq(&self, other: &Self) -> bool {
-        self.cells == other.cells && self.wrapped == other.wrapped
+        self.cells() == other.cells() && self.wrapped == other.wrapped
     }
 }
 
@@ -45,8 +118,72 @@ impl Line {
     pub(crate) fn blank(cols: usize, pen: Pen) -> Self {
         Line {
             cells: vec![Cell::blank(pen); cols],
+            packed: None,
             wrapped: false,
             marks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn pack(&mut self, budget: &Arc<CellBudget>) {
+        if self.packed.is_some() {
+            return;
+        }
+        let width = self.cells.len();
+        let head = self.cells.first().copied().unwrap_or_default();
+        let tail = self.cells.last().copied().unwrap_or_default();
+        let leading = self.cells.iter().take_while(|cell| **cell == head).count();
+        let trailing = self
+            .cells
+            .iter()
+            .rev()
+            .take_while(|cell| **cell == tail)
+            .count();
+        let (fill, start, end) = if head == tail {
+            (head, leading, width.saturating_sub(trailing).max(leading))
+        } else if leading >= trailing {
+            (head, leading, width)
+        } else {
+            (tail, 0, width - trailing)
+        };
+        let bytes = PackedCells::bytes(end - start);
+        let (fill, span, charged) = if bytes
+            <= budget
+                .limit
+                .saturating_sub(budget.used.load(Ordering::Relaxed))
+        {
+            budget.used.fetch_add(bytes, Ordering::Relaxed);
+            (fill, self.cells[start..end].into(), bytes)
+        } else {
+            // The entire model is now unavailable. Keep a compact blank row
+            // so finishing a bulk operation cannot expand a grid.
+            budget.exhaust();
+            (Cell::default(), Box::default(), 0)
+        };
+        self.cells = Vec::new();
+        self.packed = Some(Arc::new(PackedCells {
+            width,
+            start,
+            fill,
+            span,
+            budget: budget.clone(),
+            charged,
+            inspection: OnceLock::new(),
+        }));
+    }
+
+    pub(crate) fn unpack(&mut self) {
+        if let Some(packed) = self.packed.take() {
+            self.cells = packed.expand();
+        }
+    }
+
+    pub(crate) fn expanded(&self) -> Cow<'_, Self> {
+        if self.packed.is_none() {
+            Cow::Borrowed(self)
+        } else {
+            let mut line = self.clone();
+            line.unpack();
+            Cow::Owned(line)
         }
     }
 
@@ -270,6 +407,7 @@ impl Line {
 
             return Some(Line {
                 cells,
+                packed: None,
                 wrapped: other.wrapped,
                 marks: rest_marks,
             });
@@ -325,6 +463,7 @@ impl Line {
 
             let rest = Line {
                 cells: self.cells.split_off(len),
+                packed: None,
                 wrapped: self.wrapped,
                 marks: self.split_marks(len),
             };
@@ -343,7 +482,7 @@ impl Line {
     }
 
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.packed.as_ref().map_or(self.cells.len(), |p| p.width)
     }
 
     pub(crate) fn anchor_column(&self, anchor: &Anchor) -> Option<usize> {
@@ -401,7 +540,9 @@ impl Line {
     }
 
     pub fn cells(&self) -> &[Cell] {
-        &self.cells
+        self.packed
+            .as_ref()
+            .map_or(&self.cells, |p| p.inspection.get_or_init(|| p.expand()))
     }
 
     /// Whether this row continues onto the next row through a soft wrap.
@@ -433,7 +574,7 @@ impl Line {
         end: usize,
         predicate: impl Fn(&Cell, &Cell) -> bool + 'a,
     ) -> impl Iterator<Item = Vec<Cell>> + 'a {
-        let i = self.cells[..end]
+        let i = self.cells()[..end]
             .iter()
             .filter(|c| c.occupancy() != Occupancy::WideTail);
 
@@ -441,7 +582,7 @@ impl Line {
     }
 
     pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
-        self.cells
+        self.cells()
             .iter()
             .filter(|c| c.occupancy() != Occupancy::WideTail)
             .flat_map(Cell::chars)
@@ -468,7 +609,10 @@ impl Line {
     }
 
     pub(crate) fn is_blank(&self) -> bool {
-        self.cells.iter().all(|c| c.is_default())
+        self.packed.as_ref().map_or_else(
+            || self.cells.iter().all(Cell::is_default),
+            |p| p.fill.is_default() && p.span.iter().all(Cell::is_default),
+        )
     }
 
     fn char_display_width(&self, ch: char) -> CharWidth {
@@ -543,7 +687,9 @@ impl Index<usize> for Line {
     type Output = Cell;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.cells[index]
+        self.packed
+            .as_ref()
+            .map_or_else(|| &self.cells[index], |p| p.cell(index))
     }
 }
 
@@ -551,7 +697,7 @@ impl Index<Range<usize>> for Line {
     type Output = [Cell];
 
     fn index(&self, range: Range<usize>) -> &Self::Output {
-        &self.cells[range]
+        &self.cells()[range]
     }
 }
 
@@ -559,7 +705,7 @@ impl Index<RangeFull> for Line {
     type Output = [Cell];
 
     fn index(&self, range: RangeFull) -> &Self::Output {
-        &self.cells[range]
+        &self.cells()[range]
     }
 }
 

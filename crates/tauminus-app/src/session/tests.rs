@@ -543,18 +543,16 @@ async fn oversized_screen_keeps_the_original_desktop_stream_and_input() {
     settle().await;
     assert_eq!(h.sink.output(), b"0123456789abheld");
     assert_eq!(*lock(&h.sink.grids), [(16, max)]);
-    assert!(matches!(
-        h.sessions.subscribe_screen(id),
-        Err(SessionError::ScreenCheckpointUnavailable)
-    ));
-    assert!(matches!(
-        h.sessions.recover_local_screen(id).await,
-        Err(SessionError::ScreenCheckpointUnavailable)
-    ));
+    let (checkpoint, mut returning) = h.sessions.subscribe_screen(id).unwrap();
+    assert_eq!(checkpoint.size, max);
+    assert!(checkpoint.contents.contains("0123456789abheld"));
     h.sessions.acknowledge(id, 16).unwrap();
     output(&remote, b"NEXT").await;
     settle().await;
     assert!(h.sink.output().ends_with(b"NEXT"));
+    assert!(
+        matches!(returning.recv().await.unwrap(), ScreenFrame::Bytes(bytes) if &*bytes == b"NEXT")
+    );
     assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 0);
     while !matches!(phone.try_recv().unwrap(), ScreenFrame::Bytes(bytes) if &*bytes == b"NEXT") {}
     h.sessions.write(id, b"ok\r".to_vec()).await.unwrap();
@@ -616,7 +614,7 @@ async fn gapped_desktop_receives_its_previous_screen_before_an_oversized_grid() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn primary_only_grid_preserves_desktop_delivery_if_an_alternate_screen_follows() {
+async fn returning_phone_follows_the_large_editor_on_the_original_process() {
     let h = Harness::new(SessionConfig {
         flush_bytes: 4,
         watermarks: Watermarks::new(8, 4).unwrap(),
@@ -639,13 +637,23 @@ async fn primary_only_grid_preserves_desktop_delivery_if_an_alternate_screen_fol
     assert_eq!(lock(&h.sink.grids).last().unwrap().1, grid);
     assert_eq!(h.sessions.subscribe_screen(id).unwrap().0.size, grid);
     h.sessions.acknowledge(id, h.sink.output().len()).unwrap();
-    output(&remote, b"\x1b[?1049halt").await;
+    output(&remote, b"\x1b[?1049halt\r").await;
     settle().await;
-    assert!(h.sink.output().ends_with(b"\x1b[?1049halt"));
-    assert!(matches!(
-        h.sessions.subscribe_screen(id),
-        Err(SessionError::ScreenCheckpointUnavailable)
-    ));
+    assert!(h.sink.output().ends_with(b"\x1b[?1049halt\r"));
+    let (snapshot, mut returning) = h.sessions.subscribe_screen(id).unwrap();
+    assert_eq!(snapshot.size, grid);
+    assert!(snapshot.contents.contains("alt"));
+    h.sessions.recover_local_screen(id).await.unwrap();
+    assert_eq!(
+        lock(&h.sink.screens).last().unwrap().contents,
+        snapshot.contents
+    );
+    h.sessions.acknowledge(id, h.sink.output().len()).unwrap();
+    output(&remote, b"NEXT").await;
+    settle().await;
+    assert!(
+        matches!(returning.recv().await.unwrap(), ScreenFrame::Bytes(bytes) if &*bytes == b"NEXT")
+    );
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
     assert_eq!(remote.terminations(), 0);
 }

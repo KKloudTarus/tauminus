@@ -1556,8 +1556,8 @@ impl<S: OutputSink> Pump<S> {
             return Step::Stop;
         }
         if let Some(size) = grid {
-            // Deliver the last two-buffer checkpoint before growth can make
-            // a future alternate screen unrepresentable on this desktop.
+            // Flush before moving to packed storage, whose ability to recover
+            // now depends on the contents of both screens.
             if !lock(&self.control.screen).fits_both_buffers(size) {
                 if self.desktop_gapped {
                     let _ = self.recover_desktop();

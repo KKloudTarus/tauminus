@@ -588,6 +588,44 @@ async fn tls_sparse_resize_rejoins_after_the_original_bytes_have_left_history() 
 }
 
 #[tokio::test]
+async fn tls_large_editors_rejoin_the_original_target_and_observe_revocation() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../ci/fixtures/terminal/large-editor-checkpoints.json"
+    ))
+    .unwrap();
+    for case in cases {
+        timeout(Duration::from_secs(30), async {
+            let grid = tauminus_domain::TerminalSize::new(case["cols"].as_u64().unwrap() as u16, case["rows"].as_u64().unwrap() as u16).unwrap();
+            let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+            let mut target = session(&sessions);
+            let (host, grant, addr, serving) = screen_server(sessions, target.id, 3).await;
+            let connect = || connect_phone_screen(addr, grant);
+            let (_, original) = connect().await.unwrap();
+            drop(original);
+            target.emit(case["before"].as_str().unwrap().as_bytes()).await;
+            for _ in 0..5 {
+                target.emit(&[b'\r'; RECENT_OUTPUT]).await;
+            }
+            target.events.send(TerminalEvent::Resized(grid)).await.unwrap();
+            target.emit(case["editor"].as_str().unwrap().as_bytes()).await;
+            let (snapshot, mut returning) = connect().await.unwrap();
+            assert_eq!(snapshot.size, grid);
+            assert_eq!(snapshot.contents, case["checkpoint"].as_str().unwrap());
+            assert!(snapshot.utf8_prefix.is_empty());
+            for field in ["next", "leave"] {
+                let bytes = case[field].as_str().unwrap().as_bytes();
+                target.emit(bytes).await;
+                assert!(matches!(returning.next_frame().await.unwrap(), WatchScreenFrame::Bytes(actual) if actual == bytes));
+            }
+            host.revoke(&cert(PHONE)).await;
+            assert!(returning.next_frame().await.is_err());
+            assert!(connect().await.is_err());
+            serving.await.unwrap();
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn blocked_screen_write_cannot_resume_with_a_replaced_grant() {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
@@ -733,7 +771,7 @@ async fn exercise_unavailable_screen() {
         .unwrap();
     target
         .events
-        .send(TerminalEvent::Output(vec![b'.'; RECENT_OUTPUT * 70]))
+        .send(TerminalEvent::Output(b"ab".repeat(RECENT_OUTPUT * 35)))
         .await
         .unwrap();
     // Grid and following chunks were published in one pump turn. The screen

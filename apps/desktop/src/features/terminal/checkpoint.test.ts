@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import inputModes from "../../../../../ci/fixtures/terminal/input-modes-checkpoint.json";
 import checkpoint from "../../../../../ci/fixtures/terminal/combining-checkpoint.json";
 import reverseWrap from "../../../../../ci/fixtures/terminal/reverse-wrap-checkpoints.json";
+import editors from "../../../../../ci/fixtures/terminal/large-editor-checkpoints.json";
 import sparse from "../../../../../ci/fixtures/terminal/sparse-resize-checkpoint.json";
 import { sameScreen } from "./screen-compare.ts";
 
@@ -95,6 +96,74 @@ it("recovers sparse cells on both sides of a resize inside a cursor address", as
     returning.dispose();
   }
 });
+
+it.each(editors)(
+  "rejoins the editor at $cols ? $rows and returns to its shell",
+  async (fixture) => {
+    const live = terminal();
+    const restored = terminal();
+    const compare = () => {
+      expect(sameScreen(live, restored)).toBe(true);
+      expect(restored.modes).toEqual(live.modes);
+      const a = live.buffer.active;
+      const b = restored.buffer.active;
+      const cellA = a.getNullCell();
+      const cellB = b.getNullCell();
+      for (let y = 0; y < fixture.rows; y++) {
+        const rowA = a.getLine(a.baseY + y)!;
+        const rowB = b.getLine(b.baseY + y)!;
+        expect(rowB.isWrapped).toBe(rowA.isWrapped);
+        for (let x = 0; x < fixture.cols; x++) {
+          const expected = rowA.getCell(x, cellA)!.getChars();
+          const actual = rowB.getCell(x, cellB)!.getChars();
+          if (actual !== expected) expect(actual, "cell " + x + "," + y).toBe(expected);
+        }
+      }
+    };
+    try {
+      await write(live, fixture.before + "\r".repeat(65_537));
+      for (const view of [live, restored]) view.resize(fixture.cols, fixture.rows);
+      await Promise.all([write(live, fixture.editor), write(restored, fixture.checkpoint)]);
+      compare();
+      const editor = restored.buffer.active;
+      expect([editor.type, editor.cursorX, editor.cursorY]).toEqual(["alternate", 2, 1]);
+      expect(editor.getLine(0)!.translateToString(true)).toBe("EDITOR");
+      const middle = editor.getLine(fixture.rows / 2 - 1)!;
+      expect(middle.getCell(fixture.cols / 2 - 1)!.getChars()).toBe("\u754c\u0301");
+      expect(middle.getCell(fixture.cols / 2)!.getWidth()).toBe(0);
+      expect(
+        editor
+          .getLine(fixture.rows - 1)!
+          .translateToString(true)
+          .trimStart(),
+      ).toBe("STATUS");
+      expect(
+        editor
+          .getLine(fixture.rows - 1)!
+          .getCell(fixture.cols - 7)!
+          .getChars(),
+      ).toBe("");
+      expect(restored.modes).toMatchObject({
+        sendFocusMode: true,
+        bracketedPasteMode: true,
+        applicationCursorKeysMode: true,
+      });
+      await Promise.all([live, restored].map((view) => write(view, fixture.next)));
+      compare();
+      expect(editor.getLine(1)!.getCell(2)!.getChars()).toBe("X");
+      expect(editor.getLine(1)!.getCell(3)!.getChars()).toBe(" ");
+      await Promise.all([live, restored].map((view) => write(view, fixture.leave)));
+      compare();
+      const shell = restored.buffer.active;
+      expect([shell.type, shell.cursorX, shell.cursorY]).toEqual(["normal", 7, 0]);
+      expect(shell.getLine(0)!.translateToString(true)).toBe("SHELL!!");
+    } finally {
+      live.dispose();
+      restored.dispose();
+    }
+  },
+  60_000,
+);
 
 it("restores the host checkpoint with the same combining cells and next write as live xterm", async () => {
   const live = terminal();

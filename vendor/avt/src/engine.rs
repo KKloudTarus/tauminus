@@ -2,7 +2,7 @@ use crate::Anchor;
 use crate::buffer::{Buffer, EraseMode};
 use crate::cell::{Cell, Occupancy};
 use crate::charset::Charset;
-use crate::line::Line;
+use crate::line::{CellBudget, Line};
 use crate::parser::{
     AnsiMode, AnsiModes, CtcOp, DecMode, DecModes, EdScope, ElScope, Function, SgrOp, SgrOps,
     TbcScope,
@@ -11,6 +11,7 @@ use crate::pen::{Intensity, Pen};
 use crate::tabs::Tabs;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Synchronous notifications emitted while the engine mutates screen state.
 pub(crate) trait Effects {
@@ -26,7 +27,7 @@ pub(crate) struct Engine {
     rows: usize,
     primary_buffer: Buffer,
     alternate_buffer: Option<Buffer>,
-    primary_only: bool,
+    budget: Option<Arc<CellBudget>>,
     active: ScreenKind,
     scrollback_limit: Option<usize>,
     cursor: Cursor,
@@ -124,7 +125,7 @@ impl Default for SavedCursorState {
 }
 
 impl SavedCursorState {
-    fn dump(&self, funs: &mut Vec<Function>) {
+    fn dump(&self, funs: &mut Dump<impl FnMut(Function)>) {
         if self.is_default() {
             return;
         }
@@ -200,19 +201,21 @@ impl<'a> Screen<'a> {
 
 impl Engine {
     pub fn new((cols, rows): (usize, usize), scrollback_limit: Option<usize>) -> Self {
-        Self::with_buffer_limit((cols, rows), scrollback_limit, false)
+        Self::with_buffer_limit((cols, rows), scrollback_limit, None)
     }
 
     pub(crate) fn with_buffer_limit(
         (cols, rows): (usize, usize),
         scrollback_limit: Option<usize>,
-        primary_only: bool,
+        budget: Option<Arc<CellBudget>>,
     ) -> Self {
         assert!(cols > 0 && rows > 0, "terminal size must be at least 1x1");
 
-        let primary_buffer = Buffer::new(cols, rows, scrollback_limit, Pen::default());
-        let alternate_buffer =
-            (!primary_only).then(|| Buffer::new(cols, rows, Some(0), Pen::default()));
+        let primary_buffer =
+            Buffer::with_budget(cols, rows, scrollback_limit, Pen::default(), budget.clone());
+        let alternate_buffer = budget
+            .is_none()
+            .then(|| Buffer::new(cols, rows, Some(0), Pen::default()));
 
         Engine {
             checkpoint_available: true,
@@ -221,7 +224,7 @@ impl Engine {
             rows,
             primary_buffer,
             alternate_buffer,
-            primary_only,
+            budget,
             active: ScreenKind::Primary,
             scrollback_limit,
             tabs: Tabs::new(cols),
@@ -328,6 +331,14 @@ impl Engine {
     pub fn execute_with(&mut self, function: &Function, observer: &mut impl Effects) {
         use Function::*;
 
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !budget.available())
+            && !matches!(function, Ris)
+        {
+            return;
+        }
         if !matches!(function, Print(_)) {
             self.preceding_print = false;
         }
@@ -597,13 +608,15 @@ impl Engine {
 
     fn switch_to_alternate_buffer(&mut self, observer: &mut impl Effects) {
         if let ScreenKind::Primary = self.active {
-            if self.primary_only {
-                self.checkpoint_available = false;
-                return;
-            }
             self.primary_cursor = (self.cursor.col, self.cursor.row);
             self.active = ScreenKind::Alternate;
-            self.alternate_buffer = Some(Buffer::new(self.cols, self.rows, Some(0), self.pen));
+            self.alternate_buffer = Some(Buffer::with_budget(
+                self.cols,
+                self.rows,
+                Some(0),
+                self.pen,
+                self.budget.clone(),
+            ));
             observer.dirty(0..self.rows);
         }
     }
@@ -611,6 +624,9 @@ impl Engine {
     fn switch_to_primary_buffer(&mut self, observer: &mut impl Effects) {
         if let ScreenKind::Alternate = self.active {
             self.active = ScreenKind::Primary;
+            if self.budget.is_some() {
+                self.alternate_buffer = None;
+            }
             observer.dirty(0..self.rows);
         }
     }
@@ -620,6 +636,17 @@ impl Engine {
     pub fn resize_with(&mut self, cols: usize, rows: usize, observer: &mut impl Effects) {
         debug_assert!(cols > 0 && rows > 0, "terminal size must be at least 1x1");
 
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !budget.available())
+        {
+            // Preserve the parser until RIS. No geometry change can make the
+            // discarded cells recoverable.
+            *self =
+                Self::with_buffer_limit((cols, rows), self.scrollback_limit, self.budget.clone());
+            return;
+        }
         if (cols, rows) == self.size() {
             return;
         }
@@ -683,7 +710,11 @@ impl Engine {
     }
 
     fn hard_reset(&mut self, observer: &mut impl Effects) {
-        *self = Self::with_buffer_limit(self.size(), self.scrollback_limit, self.primary_only);
+        let budget = self
+            .budget
+            .as_ref()
+            .map(|budget| CellBudget::new(budget.limit()));
+        *self = Self::with_buffer_limit(self.size(), self.scrollback_limit, budget);
         observer.dirty(0..self.rows);
     }
 
@@ -806,6 +837,13 @@ impl Engine {
     }
 
     fn print(&mut self, mut ch: char, observer: &mut impl Effects) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !budget.available())
+        {
+            return;
+        }
         ch = self.charsets[self.active_charset].translate(ch);
 
         let combining = crate::is_combining(ch);
@@ -998,6 +1036,13 @@ impl Engine {
 
     fn decaln(&mut self, observer: &mut impl Effects) {
         for row in 0..self.rows {
+            if self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.available())
+            {
+                break;
+            }
             for col in 0..self.cols {
                 self.active_buffer_mut()
                     .print((col, row), '\u{45}', Pen::default());
@@ -1473,7 +1518,7 @@ impl Engine {
         }
     }
 
-    pub fn dump(&self) -> Vec<Function> {
+    pub fn emit_dump(&self, emit: impl FnMut(Function)) {
         let primary_ctx = &self.primary_saved_cursor;
         let alternate_ctx = &self.alternate_saved_cursor;
         // Switching into a fresh alternate buffer can leave its cursor just
@@ -1490,6 +1535,7 @@ impl Engine {
             && self.active_buffer().view().all(|line| {
                 !line.is_wrapped()
                     && line
+                        .expanded()
                         .cells()
                         .iter()
                         .all(|cell| cell.is_empty() && cell.pen() == initial_alt_pen)
@@ -1497,8 +1543,8 @@ impl Engine {
 
         // 1. dump primary screen buffer
 
-        let mut funs = Vec::new();
-        if self.primary_only && !self.primary_buffer.view().any(Line::is_wrapped) {
+        let mut funs = Dump(emit);
+        if self.budget.is_some() && !self.primary_buffer.view().any(Line::is_wrapped) {
             dump_unwrapped_buffer(&self.primary_buffer, &mut funs);
         } else {
             dump_buffer(&self.primary_buffer, &mut funs);
@@ -1548,7 +1594,11 @@ impl Engine {
             funs.push(Function::Cup(1, 1));
 
             // dump alternate buffer
-            dump_buffer(self.active_buffer(), &mut funs);
+            if self.budget.is_some() && !self.active_buffer().view().any(Line::is_wrapped) {
+                dump_unwrapped_buffer(self.active_buffer(), &mut funs);
+            } else {
+                dump_buffer(self.active_buffer(), &mut funs);
+            }
         }
 
         // 5. configure the alternate saved cursor while its buffer is active
@@ -1703,20 +1753,57 @@ impl Engine {
         {
             funs.push(Function::Decset(DecModes::one(mode)));
         }
-        funs
+    }
+
+    pub fn uses_packed_rows(&self) -> bool {
+        self.budget.is_some()
     }
 
     pub fn checkpoint_available(&self) -> bool {
-        self.checkpoint_available
+        self.checkpoint_available && self.budget.as_ref().is_none_or(|budget| budget.available())
     }
 
-    pub(crate) fn set_primary_only(&mut self, primary_only: bool) {
-        if primary_only {
-            assert_eq!(self.active, ScreenKind::Primary);
-            // Each entry into the alternate screen creates a fresh buffer.
-            self.alternate_buffer = None;
+    pub(crate) fn restore_dense_rows(&mut self) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| budget.available())
+        {
+            self.primary_buffer.unpack();
+            if let Some(alternate) = &mut self.alternate_buffer {
+                alternate.unpack();
+            }
+            self.budget = None;
         }
-        self.primary_only = primary_only;
+    }
+
+    pub(crate) fn limit_cells(&mut self, limit: usize) {
+        if self.budget.is_none() {
+            let budget = CellBudget::new(limit);
+            self.primary_buffer.pack(&budget);
+            if self.active == ScreenKind::Alternate {
+                self.alternate_buffer.as_mut().unwrap().pack(&budget);
+            } else {
+                self.alternate_buffer = None;
+            }
+            self.budget = Some(budget);
+        }
+    }
+}
+
+// Emit operations directly to the checkpoint serializer. A large packed
+// screen need not allocate an intermediate vector of terminal functions.
+struct Dump<F>(F);
+
+impl<F: FnMut(Function)> Dump<F> {
+    fn push(&mut self, function: Function) {
+        (self.0)(function);
+    }
+}
+
+impl<F: FnMut(Function)> Extend<Function> for Dump<F> {
+    fn extend<T: IntoIterator<Item = Function>>(&mut self, functions: T) {
+        functions.into_iter().for_each(&mut self.0);
     }
 }
 
@@ -1725,7 +1812,7 @@ fn dump_pending_wrap(
     col: usize,
     row: usize,
     cols: usize,
-    funs: &mut Vec<Function>,
+    funs: &mut Dump<impl FnMut(Function)>,
 ) {
     if col < cols {
         return;
@@ -1749,9 +1836,13 @@ fn dump_pending_wrap(
 
 // On a large unwrapped screen, skip untouched cells with CUP. Printing
 // spaces up to a distant label would change those cells in the receiver.
-fn dump_unwrapped_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
+fn dump_unwrapped_buffer(buffer: &Buffer, funs: &mut Dump<impl FnMut(Function)>) {
     let mut pen = Pen::default();
     for (row, line) in buffer.view().enumerate() {
+        if line.is_blank() {
+            continue;
+        }
+        let line = line.expanded();
         let mut col = 0;
         for run in line
             .cells()
@@ -1774,12 +1865,13 @@ fn dump_unwrapped_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
     }
 }
 
-fn dump_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
+fn dump_buffer(buffer: &Buffer, funs: &mut Dump<impl FnMut(Function)>) {
     let cutoff = buffer.occupied_prefix_len(false);
     let last = buffer.rows - 1;
     let mut pen = Pen::default();
 
     for (i, line) in buffer.view().take(cutoff).enumerate() {
+        let line = line.expanded();
         if i > 0 && buffer[i - 1].wrapped && !line.wrapped && line.is_blank() {
             // An erased continuation still participates in reverse wrap. CR/LF
             // alone would cancel the pending wrap before entering this row.
@@ -1809,6 +1901,7 @@ fn dump_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
     // Printing across a hole establishes wrap links but would turn empty
     // cells into literal spaces. Restore their occupancy after painting.
     for (row, line) in buffer.view().take(cutoff).enumerate() {
+        let line = line.expanded();
         let mut col = 0;
         for run in line.cells()[..line.dump_len()]
             .chunk_by(|a, b| a.is_empty() == b.is_empty() && a.pen() == b.pen())
@@ -1912,7 +2005,7 @@ fn push_attr_diff(ops: &mut SgrOps, from: bool, to: bool, set: SgrOp, reset: Sgr
     }
 }
 
-fn dump_cells(cells: &[Cell], funs: &mut Vec<Function>) {
+fn dump_cells(cells: &[Cell], funs: &mut Dump<impl FnMut(Function)>) {
     let mut i = 0;
 
     while i < cells.len() {
@@ -2832,7 +2925,8 @@ mod tests {
             term.execute_with(&Print(ch), &mut ());
         }
 
-        let funs = term.dump();
+        let mut funs = Vec::new();
+        term.emit_dump(|function| funs.push(function));
 
         assert_eq!(funs[..2], [Print('ハ'), Rep(5)]);
     }

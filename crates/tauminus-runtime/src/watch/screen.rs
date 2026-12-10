@@ -48,7 +48,7 @@ async fn subscription_error(
     }
 }
 // Bound allocations even with a malicious or damaged authenticated server.
-const MAX_DUMP: usize = 64 * 1024 * 1024;
+const MAX_DUMP: usize = ScreenSnapshot::MAX_BYTES;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid watch screen frame")

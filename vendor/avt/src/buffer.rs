@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use crate::anchor::{Anchor, Mark};
 use crate::cell::Cell;
-use crate::line::Line;
+use crate::line::{CellBudget, Line};
 use crate::pen::Pen;
 
 #[derive(Debug)]
 pub(crate) struct Buffer {
     lines: VecDeque<Line>,
+    budget: Option<Arc<CellBudget>>,
+    edited: Option<usize>,
     pub cols: usize,
     pub rows: usize,
     scrollback_limit: Option<usize>,
@@ -35,22 +37,65 @@ type VisualPosition = (usize, usize);
 
 impl Buffer {
     pub fn new(cols: usize, rows: usize, scrollback_limit: Option<usize>, pen: Pen) -> Self {
-        let mut lines = VecDeque::with_capacity(rows);
+        Self::with_budget(cols, rows, scrollback_limit, pen, None)
+    }
 
-        for _ in 0..rows {
-            lines.push_back(Line::blank(cols, pen));
+    pub fn with_budget(
+        cols: usize,
+        rows: usize,
+        scrollback_limit: Option<usize>,
+        pen: Pen,
+        budget: Option<Arc<CellBudget>>,
+    ) -> Self {
+        let mut blank = Line::blank(cols, pen);
+        if let Some(budget) = &budget {
+            blank.pack(budget);
         }
-
+        let mut lines = VecDeque::with_capacity(rows);
+        lines.extend(std::iter::repeat_n(blank, rows));
         lines.reserve(scrollback_limit.unwrap_or(1000));
-
         Buffer {
             lines,
+            budget,
+            edited: None,
             cols,
             rows,
             scrollback_limit,
             trim_needed: false,
             front_wrapped: false,
         }
+    }
+
+    pub fn pack(&mut self, budget: &Arc<CellBudget>) {
+        for line in &mut self.lines {
+            if !budget.available() {
+                break;
+            }
+            line.pack(budget);
+        }
+        self.budget = Some(budget.clone());
+    }
+
+    pub fn unpack(&mut self) {
+        self.edited = None;
+        self.budget = None;
+        for line in &mut self.lines {
+            line.unpack();
+        }
+    }
+
+    fn finish_edit(&mut self) {
+        if let (Some(index), Some(budget)) = (self.edited.take(), &self.budget) {
+            self.lines[index].pack(budget);
+        }
+    }
+
+    fn blank_line(&self, cols: usize, pen: Pen) -> Line {
+        let mut line = Line::blank(cols, pen);
+        if let Some(budget) = &self.budget {
+            line.pack(budget);
+        }
+        line
     }
 
     pub fn text(&self) -> Vec<String> {
@@ -194,12 +239,13 @@ impl Buffer {
     // Callers decide whether the old bottom row continues into the newly exposed row.
     fn scroll_up_preserving_bottom_wrap(&mut self, range: Range<usize>, mut n: usize, pen: &Pen) {
         n = n.min(range.end - range.start);
+        self.finish_edit();
 
         if range.start == 0 {
             if range.end == self.rows {
                 self.extend(n, self.cols, pen);
             } else {
-                let line = Line::blank(self.cols, *pen);
+                let line = self.blank_line(self.cols, *pen);
                 let index = self.lines.len() - self.rows + range.end;
 
                 for _ in 0..n {
@@ -269,12 +315,43 @@ impl Buffer {
     ) -> VisualPosition {
         debug_assert!(cursor.0 <= self.cols && cursor.1 < self.rows);
 
+        self.finish_edit();
         let old_cols = self.cols;
         let mut old_rows = self.rows;
 
         if new_cols != old_cols && reflow_enabled {
             let cursor_log_pos = self.logical_position(cursor, old_cols, old_rows);
-            self.lines = reflow(self.lines.drain(..), new_cols);
+            let budget = self.budget.clone();
+            let old = std::mem::take(&mut self.lines);
+            let reflowed = Reflow {
+                iter: old.into_iter().map(|mut line| {
+                    line.unpack();
+                    line
+                }),
+                cols: new_cols,
+                rest: None,
+            };
+            for mut line in reflowed {
+                if let Some(budget) = &budget {
+                    // Narrowing wrapped text can produce many more physical
+                    // rows than either viewport before scrollback eviction.
+                    if self.lines.len() >= 2 * old_rows.max(new_rows) {
+                        budget.exhaust();
+                    }
+                    line.pack(budget);
+                    if !budget.available() {
+                        *self = Self::with_budget(
+                            new_cols,
+                            new_rows,
+                            Some(0),
+                            Pen::default(),
+                            Some(budget.clone()),
+                        );
+                        return (0, 0);
+                    }
+                }
+                self.lines.push_back(line);
+            }
 
             for line in &mut self.lines {
                 line.clip_marks();
@@ -297,7 +374,11 @@ impl Buffer {
             }
         } else if new_cols != old_cols {
             for line in &mut self.lines {
+                line.unpack();
                 line.resize(new_cols);
+                if let Some(budget) = &self.budget {
+                    line.pack(budget);
+                }
             }
 
             cursor.0 = cursor.0.min(new_cols - 1);
@@ -408,6 +489,7 @@ impl Buffer {
     }
 
     fn visible_rows_mut(&mut self, range: Range<usize>) -> &mut [Line] {
+        self.finish_edit();
         let offset = self.view_offset();
 
         &mut self.lines.make_contiguous()[offset + range.start..offset + range.end]
@@ -419,6 +501,7 @@ impl Buffer {
                 .scrollback_limit
                 .is_some_and(|limit| self.lines.len() - self.rows > limit)
             {
+                self.finish_edit();
                 let line = self.lines.pop_front()?;
                 self.front_wrapped = line.wrapped;
 
@@ -432,6 +515,18 @@ impl Buffer {
     }
 
     fn clear(&mut self, range: Range<usize>, pen: &Pen) {
+        if self.budget.is_some() {
+            self.finish_edit();
+            let blank = self.blank_line(self.cols, *pen);
+            let offset = self.view_offset();
+            for line in self
+                .lines
+                .range_mut(offset + range.start..offset + range.end)
+            {
+                *line = blank.clone();
+            }
+            return;
+        }
         let offset = self.view_offset();
 
         for line in self
@@ -443,7 +538,7 @@ impl Buffer {
     }
 
     fn extend(&mut self, n: usize, cols: usize, pen: &Pen) {
-        let line = Line::blank(cols, *pen);
+        let line = self.blank_line(cols, *pen);
         let filler = std::iter::repeat_n(line, n);
         self.lines.extend(filler);
     }
@@ -491,6 +586,11 @@ impl Index<VisualPosition> for Buffer {
 impl IndexMut<usize> for Buffer {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         let idx = self.view_offset() + index;
+        if self.budget.is_some() && self.edited != Some(idx) {
+            self.finish_edit();
+            self.lines[idx].unpack();
+            self.edited = Some(idx);
+        }
         &mut self.lines[idx]
     }
 }
@@ -502,19 +602,6 @@ where
     pub iter: I,
     pub cols: usize,
     pub rest: Option<Line>,
-}
-
-pub(crate) fn reflow<I: Iterator<Item = Line>>(iter: I, cols: usize) -> VecDeque<Line> {
-    let lines: VecDeque<Line> = Reflow {
-        iter,
-        cols,
-        rest: None,
-    }
-    .collect();
-
-    assert!(lines.iter().all(|l| l.len() == cols));
-
-    lines
 }
 
 impl<I: Iterator<Item = Line>> Iterator for Reflow<I> {

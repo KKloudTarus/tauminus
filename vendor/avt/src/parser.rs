@@ -1020,6 +1020,7 @@ impl Parser {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dump(funs: &[Function]) -> String {
     let mut seq = String::new();
 
@@ -1039,7 +1040,7 @@ pub(crate) fn dump_sgr_color(color: Color, base: u8) -> String {
     }
 }
 
-fn dump_function(seq: &mut String, fun: &Function) {
+pub(crate) fn dump_function(seq: &mut String, fun: &Function) {
     use AnsiMode::*;
     use CtcOp::*;
     use EdScope::*;

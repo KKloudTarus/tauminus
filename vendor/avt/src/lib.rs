@@ -302,10 +302,23 @@ impl Terminal {
     /// Retained scrollback and observer/anchor state are omitted; this is not a
     /// full-state snapshot.
     pub fn dump(&self) -> String {
-        let mut dump = parser::dump(&self.engine.dump());
-        dump.push_str(&self.parser.dump());
+        self.dump_with_limit(usize::MAX).expect("unlimited dump")
+    }
 
-        dump
+    /// Serialize a checkpoint only if its entire UTF-8 paint fits the receiver.
+    pub fn dump_with_limit(&self, limit: usize) -> Option<String> {
+        let mut dump = String::new();
+        self.engine.emit_dump(|function| {
+            if dump.len() <= limit {
+                parser::dump_function(&mut dump, &function);
+            }
+        });
+        let continuation = self.parser.dump();
+        if dump.len().checked_add(continuation.len())? > limit {
+            return None;
+        }
+        dump.push_str(&continuation);
+        Some(dump)
     }
 
     pub fn cursor_key_app_mode(&self) -> bool {
@@ -322,22 +335,38 @@ impl Terminal {
         self.engine.checkpoint_available()
     }
 
-    /// A zero-scrollback checkpoint model with space for only the primary buffer.
-    /// Entering the alternate screen invalidates the checkpoint until a full reset.
-    pub fn primary_screen_model(cols: usize, rows: usize) -> Result<Self, InvalidSize> {
+    /// Whether further writes may exhaust the packed cell budget.
+    pub fn uses_packed_rows(&self) -> bool {
+        self.engine.uses_packed_rows()
+    }
+
+    /// A zero-scrollback model whose two screens share a packed cell budget.
+    pub fn packed_screen_model(
+        cols: usize,
+        rows: usize,
+        cell_bytes: usize,
+    ) -> Result<Self, InvalidSize> {
         if cols == 0 || rows == 0 {
             return Err(InvalidSize { cols, rows });
         }
         Ok(Self {
             parser: Parser::new(),
-            engine: engine::Engine::with_buffer_limit((cols, rows), Some(0), true),
+            engine: engine::Engine::with_buffer_limit(
+                (cols, rows),
+                Some(0),
+                Some(line::CellBudget::new(cell_bytes)),
+            ),
         })
     }
 
-    /// Releases the unused alternate buffer before growth. The active buffer
-    /// must be primary when applying the restriction.
-    pub fn set_primary_only(&mut self, primary_only: bool) {
-        self.engine.set_primary_only(primary_only);
+    /// Return an intact checkpoint to dense storage after both grids fit again.
+    pub fn restore_dense_rows(&mut self) {
+        self.engine.restore_dense_rows();
+    }
+
+    /// Pack both existing buffers before a resize would exceed the dense budget.
+    pub fn limit_cells(&mut self, cell_bytes: usize) {
+        self.engine.limit_cells(cell_bytes);
     }
 }
 
@@ -351,6 +380,15 @@ mod tests {
 
     const PROMPT: &str = "\x1b]133;A\x07$ \x1b]133;B\x07";
     const SUBMIT: &str = "\x1b]133;C\x07";
+
+    #[test]
+    fn packed_paint_respects_the_serialized_byte_limit() {
+        let mut term = Terminal::packed_screen_model(400, 300, 64 * 1024).unwrap();
+        term.feed("shell\x1b[?1049h\x1b[Heditor\x1b[300;399H!");
+        let paint = term.dump();
+        assert_eq!(term.dump_with_limit(paint.len()), Some(paint.clone()));
+        assert!(term.dump_with_limit(paint.len() - 1).is_none());
+    }
 
     #[test]
     fn cursor_position_is_none_when_hidden() {
