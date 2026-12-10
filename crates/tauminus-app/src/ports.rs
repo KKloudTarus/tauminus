@@ -3190,6 +3190,15 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// Fingerprint a Git configuration file without transferring its contents.
+    fn git_config_pin<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::ScopeChanged(
+                "Git configuration cannot be verified on this host.".into(),
+            ))
+        })
+    }
+
     fn inspect_file<'a>(
         &'a self,
         _path: &'a str,

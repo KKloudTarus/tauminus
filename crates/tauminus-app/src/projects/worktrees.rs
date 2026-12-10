@@ -1077,7 +1077,7 @@ async fn directory_pin(
     })
 }
 
-/// Attach the local Git config to the checkout pins before reading the effective origin.
+/// Keep the files supplying the effective GitHub URL pinned through checkout creation.
 async fn github_issue_source(
     bound: &dyn BoundHostExec,
     root: &HostPath,
@@ -1085,9 +1085,25 @@ async fn github_issue_source(
     pins: &mut Vec<PathPin>,
 ) -> Result<(String, String), TaskWorktreeError> {
     let metadata = worktree_repository(bound, root, pins, None).await?;
-    let config_path = git_path(&metadata.common_dir, "config")?;
-    let config = inspect_git_file(bound, &config_path).await?;
-    pins.push(file_pin(&config_path, &config));
+    let structural_pins = pins.len();
+    let paths = github_config_paths(bound, root, &metadata.git_dir, pins).await?;
+    let mut sources = paths.clone();
+    sources.insert(git_path(&metadata.common_dir, "config")?.to_string());
+    sources.insert(git_path(&metadata.git_dir, "config.worktree")?.to_string());
+    for path in sources {
+        pins.push(
+            bound
+                .git_config_pin(&path)
+                .await
+                .map_err(TaskWorktreeError::Execution)?,
+        );
+    }
+    // Recheck both emitting files and resolved include targets. The effective-URL read
+    // then checks the captured file contents on both sides of its native Git process.
+    if github_config_paths(bound, root, &metadata.git_dir, &pins[..structural_pins]).await? != paths
+    {
+        return Err(TaskWorktreeError::ProjectChanged);
+    }
     let origin = pinned_read(bound, root, &["remote", "get-url", "origin"], 8192, pins)
         .await
         .map_err(|_| TaskWorktreeError::GithubOrigin)?;
@@ -1099,6 +1115,123 @@ async fn github_issue_source(
         .ok_or(TaskWorktreeError::GithubOrigin)?;
     let source = format!("github:{repo}:{identity}");
     Ok((repo, source))
+}
+
+/// Ask Git which files can supply or rewrite the URL, including empty or absent include targets.
+async fn github_config_paths(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    git_dir: &HostPath,
+    pins: &[PathPin],
+) -> Result<std::collections::BTreeSet<String>, TaskWorktreeError> {
+    let mut paths = std::collections::BTreeSet::new();
+
+    let args = [
+        "config",
+        "--includes",
+        "--null",
+        "--show-origin",
+        "--name-only",
+        "--get-regexp",
+        // A hasconfig include may depend on the URL of a remote other than origin.
+        r"^(remote\..*\.url|url\..*\.insteadof|include\.path|includeif\..*\.path)$",
+    ];
+    let config = pinned_read(bound, root, &args, 256 * 1024, pins)
+        .await
+        .map_err(|_| TaskWorktreeError::GithubOrigin)?;
+    let nul_terminated = config
+        .stdout
+        .strip_suffix(&[0])
+        .ok_or(TaskWorktreeError::GithubOrigin)?;
+    let mut fields = nul_terminated.split(|&b| b == 0);
+    while let Some(origin) = fields.next() {
+        let key = fields.next().ok_or(TaskWorktreeError::GithubOrigin)?;
+        if origin == b"command line:" {
+            continue;
+        }
+        if key.is_empty() {
+            return Err(TaskWorktreeError::GithubOrigin);
+        }
+        let path = origin
+            .strip_prefix(b"file:")
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .ok_or(TaskWorktreeError::GithubOrigin)?;
+        let path = std::path::Path::new(path);
+        let absolute = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::path::Path::new(root.as_str()).join(path)
+        };
+        paths.insert(
+            absolute
+                .to_str()
+                .ok_or(TaskWorktreeError::GithubOrigin)?
+                .to_owned(),
+        );
+    }
+    // Git reports conditional declarations even when inactive. Guard each declared target:
+    // writing its first rewrite rule could otherwise change the effective URL.
+    let mut includes = crate::project_git::request(
+        root,
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--show-origin",
+            "--type=path",
+            "--get-regexp",
+            r"^include(if\..*)?\.path$",
+        ],
+        256 * 1024,
+        Duration::from_secs(15),
+    )
+    .with_stderr(4096);
+    includes.pins = pins.to_vec();
+    let listed = bound
+        .run(includes)
+        .await
+        .map_err(TaskWorktreeError::Execution)?;
+    if listed.post_pin_error.is_some()
+        || listed.truncated
+        || listed.stopped_at_cap
+        || !listed.stderr.is_empty()
+        || !(listed.code == Some(0) || (listed.code == Some(1) && listed.stdout.is_empty()))
+    {
+        return Err(TaskWorktreeError::GithubOrigin);
+    }
+    if !listed.stdout.is_empty() {
+        let mut fields = listed
+            .stdout
+            .strip_suffix(&[0])
+            .ok_or(TaskWorktreeError::GithubOrigin)?
+            .split(|&b| b == 0);
+        while let Some(origin) = fields.next() {
+            let entry = fields.next().ok_or(TaskWorktreeError::GithubOrigin)?;
+            let (key, target) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|s| s.split_once('\n'))
+                .ok_or(TaskWorktreeError::GithubOrigin)?;
+            if key.starts_with("includeif.onbranch:") {
+                paths.insert(git_path(git_dir, "HEAD")?.to_string());
+            }
+            let origin = origin
+                .strip_prefix(b"file:")
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .ok_or(TaskWorktreeError::GithubOrigin)?;
+            let origin = std::path::Path::new(root.as_str()).join(origin);
+            let target = origin
+                .parent()
+                .ok_or(TaskWorktreeError::GithubOrigin)?
+                .join(target);
+            paths.insert(
+                target
+                    .to_str()
+                    .ok_or(TaskWorktreeError::GithubOrigin)?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(paths)
 }
 
 async fn directory_identity(

@@ -816,6 +816,7 @@ impl RemovalFixture {
 enum PauseAt {
     DestinationCheck,
     GitDispatch,
+    CheckoutAdd,
     RemovalDispatch,
 }
 
@@ -868,6 +869,13 @@ struct PausedCheckout {
 }
 
 impl BoundHostExec for PausedCheckout {
+    fn git_config_pin<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<tauminus_app::ports::PathPin, ExecError>> {
+        self.inner.git_config_pin(path)
+    }
+
     fn dir_identity<'a>(
         &'a self,
         path: &'a str,
@@ -906,6 +914,13 @@ impl BoundHostExec for PausedCheckout {
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
+            if request
+                .argv
+                .windows(2)
+                .any(|args| args == ["worktree", "add"])
+            {
+                self.gate.pause(PauseAt::CheckoutAdd).await;
+            }
             self.gate.pause(PauseAt::GitDispatch).await;
             self.inner.run_cancellable(request, cancel).await
         })

@@ -17,7 +17,7 @@ use tauminus_app::ports::{
     BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
     FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
     MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
-    PinnedFile, SubFolder, exec_cancelled, sha256_hex,
+    PinnedFile, SubFolder, exec_cancelled,
 };
 mod streaming;
 use tauminus_app::ports::{Dispatch, Run, StopSignal};
@@ -242,6 +242,15 @@ impl BoundHostExec for LocalBoundExec {
         Box::pin(async move { directory_pin(Path::new(path)).map(Some) })
     }
 
+    fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
+        let path = path.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || fingerprint_file(&path))
+                .await
+                .map_err(|e| ExecError::ScopeChanged(e.to_string()))?
+        })
+    }
+
     fn inspect_file<'a>(
         &'a self,
         path: &'a str,
@@ -407,6 +416,57 @@ fn inspect_file(path: &str) -> Result<Option<PinnedFile>, ExecError> {
     }))
 }
 
+/// Stream the digest with constant working memory. Configs can exceed the
+/// limit for files whose actual contents are returned to the application.
+fn fingerprint_file(path: &str) -> Result<PathPin, ExecError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let changed =
+        || ExecError::ScopeChanged("Git configuration changed or could not be verified.".into());
+    let (file, id) = match open_pinned_file(Path::new(path)) {
+        Ok(pair) => pair,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PathPin::Absent {
+                path: path.to_owned(),
+            });
+        }
+        Err(_) => return Err(changed()),
+    };
+    let size = file.metadata().map_err(|_| changed())?.len();
+    if size > MAX_GIT_INDEX_SNAPSHOT_BYTES {
+        return Err(changed());
+    }
+    let mut input = (&file).take(size + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16384];
+    let mut read = 0u64;
+    loop {
+        let n = input.read(&mut buffer).map_err(|_| changed())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        read += n as u64;
+    }
+    if read != size
+        || file.metadata().map_err(|_| changed())?.len() != size
+        || open_pinned_file(Path::new(path)).map_err(|_| changed())?.1 != id
+    {
+        return Err(changed());
+    }
+    let digest = hash.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        write!(sha256, "{b:02x}").expect("String write");
+    }
+    Ok(PathPin::FileSnapshot {
+        path: path.to_owned(),
+        id,
+        sha256,
+    })
+}
+
 fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
     for pin in pins {
         let matched = match pin {
@@ -415,9 +475,9 @@ fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
             }
             PathPin::Absent { path } => std::fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-            PathPin::FileSnapshot { path, id, sha256 } => inspect_file(path).is_ok_and(|file| {
-                file.is_some_and(|file| file.id == *id && sha256_hex(&file.bytes) == *sha256)
-            }),
+            PathPin::FileSnapshot { path, .. } => {
+                fingerprint_file(path).is_ok_and(|actual| actual == *pin)
+            }
         };
         if !matched {
             return Err(ExecError::ScopeChanged(
@@ -2941,7 +3001,7 @@ mod cancellation_tests {
             registration.push(PathPin::FileSnapshot {
                 path: path.to_str().unwrap().into(),
                 id: pin.id,
-                sha256: sha256_hex(&pin.bytes),
+                sha256: tauminus_app::ports::sha256_hex(&pin.bytes),
             });
         }
         let pin = TaskAgentPin {
@@ -5593,7 +5653,7 @@ exec git "$@"
             config: PathPin::FileSnapshot {
                 path: config_path.into(),
                 id: baseline.id,
-                sha256: sha256_hex(&baseline.bytes),
+                sha256: tauminus_app::ports::sha256_hex(&baseline.bytes),
             },
             worktree_config: PathPin::Absent {
                 path: git_dir.join("config.worktree").to_str().unwrap().into(),

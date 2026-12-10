@@ -29,7 +29,9 @@ printf '%s\n' '[{"number":71,"title":"Issue title","pr":false},{"number":72,"tit
         let name = "ipc_tests::task_worktrees::github_issue_source::github_issue_selection_keeps_its_repository_and_checkout_through_creation";
         let output = Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--nocapture"])
-            .env(FIXTURE, "1")
+            .env(FIXTURE, bin.path())
+            .env("HOME", bin.path())
+            .env("XDG_CONFIG_HOME", bin.path())
             .env("PATH", path)
             .output()
             .unwrap();
@@ -70,6 +72,61 @@ fn exercise_creation(configured: bool, run_setup: bool) {
         }
     };
     configure(root);
+    // Cross the ordinary 64 KiB file inspection limit with valid Git entries.
+    let config = root.join(".git/config");
+    let mut data = std::fs::read(&config).unwrap();
+    for i in 0.. {
+        use std::io::Write as _;
+        writeln!(
+            data,
+            "[branch \"tracking-{i}\"]\n remote = origin\n merge = refs/heads/tracking-{i}"
+        )
+        .unwrap();
+        if data.len() > 65536 {
+            break;
+        }
+    }
+    std::fs::write(&config, &data).unwrap();
+    let included = root.join(".git/issue-source.inc");
+    run_test_git(root, &["config", "--local", "--unset", "remote.origin.url"]);
+    run_test_git(
+        root,
+        &[
+            "config",
+            "--file",
+            included.to_str().unwrap(),
+            "remote.origin.url",
+            remote,
+        ],
+    );
+    let current_branch = run_test_git(root, &["symbolic-ref", "--short", "HEAD"]);
+    let include_key = if configured {
+        format!(
+            "includeIf.onbranch:{}.path",
+            std::str::from_utf8(&current_branch).unwrap().trim()
+        )
+    } else {
+        "include.path".to_owned()
+    };
+    run_test_git(
+        root,
+        &[
+            "config",
+            "--local",
+            "--add",
+            &include_key,
+            "issue-source.inc",
+        ],
+    );
+    std::fs::write(root.join(".git/empty.inc"), []).unwrap();
+    for target in ["empty.inc", "missing.inc"] {
+        run_test_git(
+            root,
+            &["config", "--local", "--add", "include.path", target],
+        );
+    }
+    assert!(std::fs::metadata(&config).unwrap().len() > 65536);
+
     init_test_git(&replacement);
     run_test_git(
         &replacement,
@@ -150,22 +207,64 @@ fn exercise_creation(configured: bool, run_setup: bool) {
     );
     untouched([root, &original]);
     restore();
-    run_test_git(
-        root,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://github.com/other/notes",
-        ],
-    );
+    let write_origin = |url: &str| {
+        run_test_git(
+            root,
+            &[
+                "config",
+                "--file",
+                included.to_str().unwrap(),
+                "remote.origin.url",
+                url,
+            ],
+        )
+    };
+    write_origin("https://github.com/other/notes");
     assert!(review().is_err());
-    assert!(
-        create(&reviewed).is_err(),
-        "different origin in the original checkout"
-    );
+    assert!(create(&reviewed).is_err());
     untouched([root, &replacement]);
-    run_test_git(root, &["remote", "set-url", "origin", remote]);
+    write_origin(remote);
+    let approved = review().unwrap();
+    change_at_dispatch(&fixture, &approved, run_setup, || {
+        // Preserve both inode and byte length so the content check must detect the edit.
+        let text = std::fs::read_to_string(&included).unwrap();
+        std::fs::write(&included, text.replace("Octo/notes", "Else/notes")).unwrap();
+        assert!(
+            run_test_git(root, &["remote", "get-url", "origin"]).ends_with(b"/Else/notes.git\n")
+        );
+    });
+    untouched([root, &replacement]);
+    write_origin(remote);
+    if !configured {
+        for target in ["empty.inc", "missing.inc"] {
+            let path = root.join(".git").join(target);
+            let previous = std::fs::read(&path).ok();
+            change_at_dispatch(&fixture, &approved, run_setup, || {
+                std::fs::write(
+                    &path,
+                    format!("[url \"https://github.com/else/notes\"]\n insteadOf = {remote}\n"),
+                )
+                .unwrap();
+                assert_eq!(
+                    run_test_git(root, &["remote", "get-url", "origin"]),
+                    b"https://github.com/else/notes\n"
+                );
+            });
+            untouched([root, &replacement]);
+            if let Some(bytes) = previous {
+                std::fs::write(path, bytes).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    if configured {
+        change_at_dispatch(&fixture, &approved, run_setup, || {
+            run_test_git(root, &["switch", "-c", "alternate"]);
+        });
+        untouched([root, &replacement]);
+        run_test_git(root, &["switch", "-"]);
+    }
     let tree = create(&review().unwrap()).unwrap();
     assert_eq!(tree["path"], json!(created));
     assert_eq!(
@@ -189,4 +288,67 @@ fn exercise_creation(configured: bool, run_setup: bool) {
         assert!(!created.join("setup.cwd").exists());
     }
     assert!(!root.join("setup.cwd").exists());
+}
+
+// Pause the actual worktree-add request after all review reads, then let the
+// local host perform its normal dispatch checks against the changed fixture.
+fn change_at_dispatch(
+    fixture: &RemovalFixture,
+    reviewed: &Value,
+    run_setup: bool,
+    change: impl FnOnce(),
+) {
+    use super::{Gate, LocalHost, Notify, PauseAt, PausedGit, ProjectId, window};
+    use std::{sync::Arc, time::Duration};
+    use tauminus_app::{TaskWorktreeError, ports::ExecError};
+
+    let gate = Arc::new(Gate {
+        at: PauseAt::CheckoutAdd,
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let local = Arc::new(LocalHost::new());
+    let projects = tauri::async_runtime::block_on(window(
+        &fixture.scratch.0.join("config"),
+        local.clone(),
+        Arc::new(PausedGit {
+            local,
+            gate: gate.clone(),
+        }),
+    ));
+    let id = ProjectId::parse(fixture.project["id"].as_str().unwrap()).unwrap();
+    let expected = fixture.project["path"].as_str().unwrap();
+    let (source, commands) = serde_json::from_value(reviewed.clone()).unwrap();
+    let create = async {
+        if run_setup {
+            projects
+                .create_with_setup(&id, expected, "gh-71", None, &(source, commands))
+                .await
+                .map(|result| result.0)
+        } else {
+            projects
+                .create_reviewed_without_setup(&id, expected, "gh-71", None, &source)
+                .await
+        }
+    };
+    tokio::pin!(create);
+    tauri::async_runtime::block_on(async {
+        tokio::select! {
+            result = &mut create => panic!("creation ended before Git dispatch: {result:?}"),
+            reached = tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()) => reached.unwrap(),
+        }
+    });
+    change();
+    gate.release.notify_one();
+    let result = tauri::async_runtime::block_on(create);
+    assert!(
+        matches!(
+            &result,
+            Err(TaskWorktreeError::Interrupted {
+                source: ExecError::ScopeChanged(_),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
 }
