@@ -25,6 +25,7 @@ import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 /** A task note is drafted against the selected checkout and line, never the parent project's notes. */
 export function TaskFileReview({
   shell,
+  hostId,
   selection,
   path,
   scope,
@@ -32,6 +33,7 @@ export function TaskFileReview({
   comparison,
 }: {
   shell: Workbench;
+  hostId: string | null;
   selection: TaskCheckoutSelection;
   path: string;
   scope: GitDiffScopeSpec;
@@ -49,10 +51,14 @@ export function TaskFileReview({
     [shell.projects, selection, scope, committedFile],
   );
   const store = shell.diffNotes.taskDrafts;
+  // The SSH prefix identifies a connection for IPC. The suffix identifies the checkout.
+  const draftIdentity =
+    hostId === null ? selection.identity : selection.identity.replace(/^\d+:(?=.)/u, "");
   const checkoutKey = JSON.stringify([
+    hostId,
     selection.projectId,
     selection.projectPath,
-    selection.identity,
+    draftIdentity,
     selection.branch,
     selection.path,
   ]);

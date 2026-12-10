@@ -18,10 +18,12 @@ type Comparison = Awaited<ReturnType<ProjectsStore["taskCommittedDiff"]>>;
 
 function CheckoutResult({
   shell,
+  hostId,
   selection,
   base,
 }: {
   shell: Workbench;
+  hostId: string | null;
   selection: TaskCheckoutSelection;
   base: string;
 }) {
@@ -90,6 +92,7 @@ function CheckoutResult({
           </ul>
           {file && (
             <TaskFileReview
+              hostId={hostId}
               key={JSON.stringify([file.path, file.staged])}
               shell={shell}
               selection={selection}
@@ -121,6 +124,7 @@ function CheckoutResult({
               ))}
               {shown && (
                 <TaskFileReview
+                  hostId={hostId}
                   key={shown.path}
                   shell={shell}
                   selection={selection}
@@ -144,7 +148,7 @@ export function CompareTaskWorktrees({
   shell,
   onClose,
 }: {
-  project: Pick<ProjectView, "id" | "path">;
+  project: Pick<ProjectView, "id" | "path" | "host">;
   entries: readonly TaskWorktreeView[];
   shell: Workbench;
   onClose: () => void;
@@ -223,7 +227,8 @@ export function CompareTaskWorktrees({
               )}
               {selected && (
                 <CheckoutResult
-                  key={JSON.stringify([selected, comparison])}
+                  key={JSON.stringify([project.host, selected, comparison])}
+                  hostId={project.host}
                   selection={selected}
                   shell={shell}
                   base={comparison.base}

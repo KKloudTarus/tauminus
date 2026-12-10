@@ -12,7 +12,7 @@ import type { GitStatusView } from "@/ipc/git.ts";
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import { CompareTaskWorktrees } from "./CompareTaskWorktrees.tsx";
 
-const project = { id: "notes", path: "/notes" };
+const project = { id: "notes", path: "/notes", host: null };
 const tree = (name: string) => ({
   branch: "task/" + name,
   path: "/notes-task-" + name,

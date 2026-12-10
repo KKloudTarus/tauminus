@@ -732,7 +732,14 @@ export function TaskWorktreeDetails({
           )}
           {file && (
             <TaskFileReview
-              key={JSON.stringify([selection, file.path, file.staged, status.branch.oid])}
+              key={JSON.stringify([
+                project.host,
+                selection,
+                file.path,
+                file.staged,
+                status.branch.oid,
+              ])}
+              hostId={project.host}
               shell={shell}
               selection={selection}
               head={status.stale ? null : status.branch.oid}
