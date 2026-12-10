@@ -107,8 +107,7 @@ impl ExecChannels {
     }
 
     fn admit(&self, class: OpenClass) -> Result<Arc<ExecPermits>, ExecError> {
-        let busy =
-            |_| ExecError::Unreachable("too many active exec channels on this connection".into());
+        let busy = |_| ExecError::Unreachable(crate::ports::EXEC_CHANNELS_BUSY.into());
         let passive = if matches!(class, OpenClass::Passive) {
             Some(
                 Arc::clone(&self.passive)
@@ -1313,7 +1312,7 @@ enum OpenFailure {
 impl OpenFailure {
     fn text(self) -> String {
         match self {
-            Self::Busy => "too many channel opens are waiting on this host".to_owned(),
+            Self::Busy => crate::ports::EXEC_OPENS_BUSY.to_owned(),
             Self::Failed(why) => why,
         }
     }
@@ -2139,9 +2138,8 @@ impl BoundHostExec for SshBoundExec {
 
     fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
         Box::pin(async move {
-            let script = format!(
-                r#"p=$1; {REMOTE_CONFIG_FINGERPRINT} && printf '%s:%s' "$id" "$sum""#
-            );
+            let script =
+                format!(r#"p=$1; {REMOTE_CONFIG_FINGERPRINT} && printf '%s:%s' "$id" "$sum""#);
             let output = self.run(path_probe(script, path)).await?;
             if output.code != Some(0) || output.truncated || !output.stderr.is_empty() {
                 return Err(pin_changed());
@@ -2201,6 +2199,49 @@ impl BoundHostExec for SshBoundExec {
         self.run_bound(request, None, Some((directory, identity)), Some(dispatch))
     }
 
+    fn fingerprint_git_index<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<crate::ports::GitIndexFingerprint, ExecError>> {
+        Box::pin(async move {
+            match self.git_config_pin(path).await? {
+                PathPin::RemoteGitConfig { id, sha256, .. } => {
+                    Ok(crate::ports::GitIndexFingerprint { id, sha256 })
+                }
+                _ => Err(pin_changed()),
+            }
+        })
+    }
+
+    fn run_git_branch_merge(
+        &self,
+        request: ExecRequest,
+        common: String,
+        destination: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.git_branch_merge(request, common, destination, None)
+    }
+
+    fn run_git_branch_merge_guarded(
+        &self,
+        request: ExecRequest,
+        common: String,
+        destination: String,
+        dispatch: crate::ports::LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.git_branch_merge(request, common, destination, Some(dispatch))
+    }
+
+    fn run_git_transport(
+        &self,
+        request: ExecRequest,
+        common: String,
+        sha256: bool,
+        dispatch: Option<crate::ports::LocalSetupDispatch>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.git_transport(request, common, sha256, dispatch)
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,
@@ -2219,6 +2260,21 @@ impl SshBoundExec {
         setup: Option<crate::ports::LocalSetupDispatch>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
+            let command =
+                remote_command_at(&request, cwd.as_ref().map(|(p, id)| (p.as_str(), *id)))?;
+            self.run_command(request, command, cancel, setup).await
+        })
+    }
+
+    /// Run an encoded command for `request` with its pins, input and dispatch guard.
+    fn run_command(
+        &self,
+        request: ExecRequest,
+        command: String,
+        cancel: Option<watch::Receiver<bool>>,
+        setup: Option<crate::ports::LocalSetupDispatch>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
             if !self.connection.is_open() {
                 return Err(ExecError::Unreachable("the connection was lost".into()));
             }
@@ -2234,7 +2290,7 @@ impl SshBoundExec {
                 &self.channels.opens,
                 Arc::clone(&permits),
                 &self.connection,
-                &remote_command_at(&request, cwd.as_ref().map(|(p, id)| (p.as_str(), *id)))?,
+                &command,
                 &request,
                 cancel,
                 ExecReceipt {
@@ -2245,7 +2301,11 @@ impl SshBoundExec {
                 },
             )
             .await?;
-            if (!request.pins.is_empty() || !request.dispatch_pins.is_empty())
+            let reviewed_index = request
+                .git_index_transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.reviewed_index.is_some());
+            if (!request.pins.is_empty() || !request.dispatch_pins.is_empty() || reviewed_index)
                 && output.code == Some(124)
                 && output.stdout == PIN_FAILURE.as_bytes()
             {
@@ -2440,6 +2500,52 @@ fn remote_command_at(
     request: &ExecRequest,
     cwd: Option<(&str, DirIdentity)>,
 ) -> Result<String, ExecError> {
+    let sh = if request.trusted_launch {
+        SH_LAUNCHER
+    } else {
+        "sh"
+    };
+    let (words, scrub_git_config, extended) = remote_words(request, cwd.is_some())?;
+    if extended {
+        return extended_remote_command(words, scrub_git_config, request, cwd);
+    }
+    let forwarded = |w: &String| request.forward_path && w == crate::ports::FORWARD_PATH_WORD;
+    if !words.iter().all(|w| forwarded(w) || shell_safe(w)) {
+        return Err(ExecError::Spawn(
+            "an argument holds a control character, which a login shell may misread".to_owned(),
+        ));
+    }
+    // The one word the login shell expands is the account's `PATH`, in double quotes so that spaces
+    // and glob characters survive; the expansion is data and is never read as shell text again.
+    let quoted: Vec<String> = words
+        .iter()
+        .map(|w| {
+            if forwarded(w) {
+                "TAUMINUS_OLDPATH=\"$PATH\"".to_owned()
+            } else {
+                sh_quote(w)
+            }
+        })
+        .collect();
+    Ok(format!(
+        "{sh} -c 'exec \"$@\" 2>/dev/null' sh {}",
+        quoted.join(" ")
+    ))
+}
+
+/// The POSIX script and argument words that run `request` in a nested shell.
+/// The caller encodes them with [`encode_remote_command`].
+fn extended_remote_parts(request: &ExecRequest) -> Result<(String, Vec<String>), ExecError> {
+    let (words, scrub_git_config, _) = remote_words(request, true)?;
+    extended_parts(words, scrub_git_config, request, None)
+}
+
+/// The `env` words of `request`, whether Git configuration variables are scrubbed,
+/// and whether it needs the extended form.
+fn remote_words(
+    request: &ExecRequest,
+    force_extended: bool,
+) -> Result<(Vec<String>, bool, bool), ExecError> {
     if request.github_origin.is_some() {
         return Err(ExecError::ScopeChanged(
             "GitHub issue selection requires a local checkout.".into(),
@@ -2447,13 +2553,13 @@ fn remote_command_at(
     }
     // Only the install path (the facts read, the steps and the stop check) asks for the absolute
     // launchers. Every other command keeps the names, as it always had.
-    let (sh, env) = if request.trusted_launch {
-        (SH_LAUNCHER, ENV_LAUNCHER)
+    let env = if request.trusted_launch {
+        ENV_LAUNCHER
     } else {
-        ("sh", "env")
+        "env"
     };
     let mut words: Vec<String> = vec![env.to_owned()];
-    let extended = cwd.is_some()
+    let extended = force_extended
         || request.max_stderr > 0
         || request.stdin.is_some()
         || request.git_snapshot.is_some()
@@ -2487,41 +2593,27 @@ fn remote_command_at(
         }
     }
     words.extend(request.argv.iter().cloned());
-    if extended {
-        return extended_remote_command(words, scrub_git_config, request, cwd);
-    }
-    let forwarded = |w: &String| request.forward_path && w == crate::ports::FORWARD_PATH_WORD;
-    if !words.iter().all(|w| forwarded(w) || shell_safe(w)) {
-        return Err(ExecError::Spawn(
-            "an argument holds a control character, which a login shell may misread".to_owned(),
-        ));
-    }
-    // The one word the login shell expands is the account's `PATH`, in double quotes so that spaces
-    // and glob characters survive; the expansion is data and is never read as shell text again.
-    let quoted: Vec<String> = words
-        .iter()
-        .map(|w| {
-            if forwarded(w) {
-                "TAUMINUS_OLDPATH=\"$PATH\"".to_owned()
-            } else {
-                sh_quote(w)
-            }
-        })
-        .collect();
-    Ok(format!(
-        "{sh} -c 'exec \"$@\" 2>/dev/null' sh {}",
-        quoted.join(" ")
-    ))
+    Ok((words, scrub_git_config, extended))
 }
 
 /// Use control-free argv words for the login shell. The inner POSIX shell
 /// decodes each word in place, retaining trailing newlines before exec.
 fn extended_remote_command(
-    mut words: Vec<String>,
+    words: Vec<String>,
     scrub_git_config: bool,
     request: &ExecRequest,
     cwd: Option<(&str, DirIdentity)>,
 ) -> Result<String, ExecError> {
+    let (script, words) = extended_parts(words, scrub_git_config, request, cwd)?;
+    encode_remote_command(&script, words, request)
+}
+
+fn extended_parts(
+    mut words: Vec<String>,
+    scrub_git_config: bool,
+    request: &ExecRequest,
+    cwd: Option<(&str, DirIdentity)>,
+) -> Result<(String, Vec<String>), ExecError> {
     use std::fmt::Write as _;
     let mut script = String::new();
     if request.max_stderr == 0 {
@@ -2624,7 +2716,7 @@ fn extended_remote_command(
     if let Some((path, _)) = cwd {
         words.insert(0, path.to_owned());
     }
-    encode_remote_command(&script, words, request)
+    Ok((script, words))
 }
 
 fn encode_remote_command(
@@ -2675,11 +2767,24 @@ fn append_remote_index_transaction(
     }
     script.push_str("gd=$1; cdpath=$2; ref=$3; shift 3; gi=$gd/index; check_pins() { ");
     let env_words = words.len() - request.argv.len();
-    let pins = request.pins.len() + request.dispatch_pins.len();
+    // Check the reviewed index each time the pins are checked, including under its lock.
+    let reviewed = transaction
+        .reviewed_index
+        .as_ref()
+        .map(|index| PathPin::RemoteGitConfig {
+            path: format!("{}/index", transaction.git_dir),
+            id: index.id,
+            sha256: index.sha256.clone(),
+        });
+    let pins = request.pins.len() + request.dispatch_pins.len() + usize::from(reviewed.is_some());
     append_remote_pins(
         script,
         words,
-        request.pins.iter().chain(&request.dispatch_pins),
+        request
+            .pins
+            .iter()
+            .chain(&request.dispatch_pins)
+            .chain(reviewed.as_ref()),
     )?;
     words.splice(
         0..0,
@@ -3219,6 +3324,7 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 #[cfg(test)]
 mod tests;
 
+mod git_actions;
 mod helper;
 pub(crate) mod herdr_cli;
 mod herdr_scan;

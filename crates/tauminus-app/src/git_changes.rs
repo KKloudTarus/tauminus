@@ -106,6 +106,9 @@ impl From<ExecError> for GitError {
     fn from(error: ExecError) -> Self {
         match error {
             ExecError::TimedOut => Self::TimedOut,
+            ExecError::Unreachable(_) if error.is_busy() => {
+                Self::Unreachable("The host is running too many commands. Try again.".into())
+            }
             ExecError::Unreachable(message) => Self::Unreachable(message),
             ExecError::Spawn(message) | ExecError::Unresolved(message) => {
                 Self::Unavailable(message)

@@ -619,6 +619,11 @@ export function TaskWorktreeDetails({
   const [status, setStatus] = useState<GitStatusView>();
   const [error, setError] = useState<string>();
   const [file, setFile] = useState<GitStatusEntryView>();
+  const hostLabel =
+    project.host === null
+      ? undefined
+      : (shell.hosts.getSnapshot().view.hosts.find((host) => host.id === project.host)?.label ??
+        project.host);
   const selection = useMemo(
     () =>
       task.identity
@@ -686,9 +691,10 @@ export function TaskWorktreeDetails({
             />
           )}
           <h3>Changes</h3>
-          {project.host === null && !status.stale && status.branch.oid && (
+          {!status.stale && status.branch.oid && (
             <TaskBranchActions
-              key={JSON.stringify([selection, status.branch.oid])}
+              key={JSON.stringify([project.host, selection, status.branch.oid])}
+              hostLabel={hostLabel}
               run={(branch, approved) =>
                 shell.projects.taskBranchAction(selection, branch, approved)
               }
@@ -718,9 +724,9 @@ export function TaskWorktreeDetails({
               </li>
             ))}
           </ul>
-          {project.host === null && file?.state === "conflicted" && !status.stale && (
+          {file?.state === "conflicted" && !status.stale && (
             <TaskConflictResolution
-              key={JSON.stringify([selection, file.path])}
+              key={JSON.stringify([project.host, selection, file.path])}
               read={(approved) =>
                 shell.projects.taskConflictResolution(selection, file.path, approved)
               }

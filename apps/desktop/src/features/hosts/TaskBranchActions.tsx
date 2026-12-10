@@ -8,8 +8,11 @@ import { visibleText } from "@/features/terminal/visible-text.ts";
 
 export function TaskBranchActions({
   run,
+  hostLabel,
 }: {
   run: (branch: string | null, approved: string | null) => Promise<string>;
+  /** The SSH host whose repository the actions change, or none for this computer. */
+  hostLabel?: string | undefined;
 }) {
   const [mode, setMode] = useState<"merge" | "push">();
   const [branch, setBranch] = useState("");
@@ -51,7 +54,9 @@ export function TaskBranchActions({
       {mode && (
         <>
           {mode === "merge" && (
-            <Field label="Local integration branch">
+            <Field
+              label={hostLabel ? `Integration branch on ${hostLabel}` : "Local integration branch"}
+            >
               {(control) => (
                 <TextInput
                   {...control}

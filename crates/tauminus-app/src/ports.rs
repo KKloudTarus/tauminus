@@ -3180,6 +3180,19 @@ pub enum ExecError {
     Cancelled,
 }
 
+/// An SSH connection refused a command because all of its exec channels are in use.
+pub const EXEC_CHANNELS_BUSY: &str = "too many active exec channels on this connection";
+/// An SSH connection refused a command because too many channel opens are waiting.
+pub const EXEC_OPENS_BUSY: &str = "too many channel opens are waiting on this host";
+
+impl ExecError {
+    /// The connection refused the command before opening its channel, so the host ran nothing.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Unreachable(text) if text == EXEC_CHANNELS_BUSY || text == EXEC_OPENS_BUSY)
+    }
+}
+
 /// Recheck the durable project at launch admission. Keep its guard until the native child
 /// starts or the authenticated SSH channel queues the command.
 pub type LocalSetupDispatch =
@@ -3270,6 +3283,22 @@ pub trait BoundHostExec: Send + Sync + 'static {
         _request: ExecRequest,
         _common: String,
         _destination: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Reviewed merge is unavailable.".into(),
+            ))
+        })
+    }
+
+    /// As [`Self::run_git_branch_merge`], for a caller that does not hold the project:
+    /// `dispatch` takes it after the channel opens and keeps it until the update is queued.
+    fn run_git_branch_merge_guarded(
+        &self,
+        _request: ExecRequest,
+        _common: String,
+        _destination: String,
+        _dispatch: LocalSetupDispatch,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async {
             Err(ExecError::Unreachable(
