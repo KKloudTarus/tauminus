@@ -1,11 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { AgentIcon, BrandMark, ShellIcon } from "@/design/BrandMark.tsx";
 import { osMark } from "@/design/brand.ts";
-import { AgentMark, Layers, Refresh, Server, TerminalMark, UserMark } from "@/design/icons.tsx";
+import {
+  AgentMark,
+  Info,
+  Layers,
+  Refresh,
+  Server,
+  TerminalMark,
+  UserMark,
+} from "@/design/icons.tsx";
 import { Button, Select } from "@/design/index.ts";
 import type {
   InstallClient,
@@ -80,6 +88,38 @@ function probeIcon(probe: Probe) {
   return <AgentIcon agent={GROUP_LABEL[probe.group]} fallback={<AgentMark />} />;
 }
 
+function EnvironmentHelp({
+  text,
+  children,
+  label,
+  className,
+}: {
+  text: string | null | undefined;
+  children?: ReactNode;
+  label?: string;
+  className?: string;
+}) {
+  const description = useId();
+  if (!text) return <span className={className}>{children}</span>;
+  return (
+    <>
+      <button
+        type="button"
+        className={className}
+        aria-label={label}
+        aria-describedby={description}
+        data-tip={text}
+        data-tip-toggle=""
+      >
+        {children ?? <Info aria-hidden="true" />}
+      </button>
+      <span id={description} hidden>
+        {text}
+      </span>
+    </>
+  );
+}
+
 /** What one line found, as chips: a shell's icon, a version, a sign-in state. */
 function FoundChips({ probe, item }: { probe: Probe; item: Found }) {
   const version = shortVersion(item.name, item.version);
@@ -89,7 +129,7 @@ function FoundChips({ probe, item }: { probe: Probe; item: Found }) {
     .filter(Boolean)
     .join(" · ");
   return (
-    <span className="tm-set-found" data-tip={tip || undefined}>
+    <EnvironmentHelp className="tm-set-found" text={tip}>
       {probe.group === "shells" ? <ShellIcon name={item.path || item.name} size={12} /> : null}
       <span>{probe.group === "shells" ? shellLabel(item.name) : item.name}</span>
       {version ? <Chip>{version}</Chip> : null}
@@ -98,7 +138,7 @@ function FoundChips({ probe, item }: { probe: Probe; item: Found }) {
           {SIGNED_IN[item.signedIn] ?? item.signedIn}
         </Pill>
       ) : null}
-    </span>
+    </EnvironmentHelp>
   );
 }
 
@@ -263,12 +303,16 @@ export function EnvironmentPanel({
           <p className="tm-set-meta">
             <span>{inventory?.defaultShell ? "Chosen" : "Login shell"}</span>
             <span>This device only</span>
-            {usable && current ? <code data-tip={current}>{current}</code> : null}
+            {usable && current ? (
+              <EnvironmentHelp className="tm-env-path" text={current}>
+                <code>{current}</code>
+              </EnvironmentHelp>
+            ) : null}
             {inventory && inventory.probes.length === 0 ? <span>Not checked yet.</span> : null}
             {inventory && !inventory.tmuxControl.enabled ? (
-              <span data-tip={inventory.tmuxControl.reason || undefined}>
+              <EnvironmentHelp text={inventory.tmuxControl.reason}>
                 {inventory.tmuxControl.needsUpdate ? "tmux needs an update" : "tmux tabs are off"}
-              </span>
+              </EnvironmentHelp>
             ) : null}
           </p>
         </div>
@@ -299,16 +343,20 @@ export function EnvironmentPanel({
             busy={checking}
             disabled={checking}
             onClick={check}
-            data-tip={
-              usable
-                ? undefined
-                : choices.length > 0
-                  ? "The last check failed. Check again to change the default."
-                  : "No shell found yet. Check the environment first."
-            }
           >
             Check environment
           </Button>
+          {!usable ? (
+            <EnvironmentHelp
+              className="tm-set-info"
+              label="About checking the environment"
+              text={
+                choices.length > 0
+                  ? "The last check failed. Check again to change the default."
+                  : "No shell found yet. Check the environment first."
+              }
+            />
+          ) : null}
         </div>
       </div>
       {error ? (
@@ -337,12 +385,23 @@ export function EnvironmentPanel({
       ) : null}
       {inventory && inventory.probes.length > 0 ? (
         <>
-          <SectionHead title="Environment" tip={`What the last check found on ${label}.`}>
+          <SectionHead
+            title={
+              <>
+                Environment{" "}
+                <EnvironmentHelp
+                  className="tm-set-info"
+                  label="About this environment"
+                  text={`What the last check found on ${label}.`}
+                />
+              </>
+            }
+          >
             {checkedAt !== undefined ? (
-              <span data-tip={at(checkedAt)}>
+              <EnvironmentHelp text={at(checkedAt)}>
                 Checked{" "}
                 {new Date(checkedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
-              </span>
+              </EnvironmentHelp>
             ) : null}
           </SectionHead>
           <ul className="tm-set-items" aria-label={`Environment of ${label}`}>
@@ -354,15 +413,22 @@ export function EnvironmentPanel({
                 chips={p.data.map((d) => (
                   <FoundChips key={`${d.name}${d.path}`} probe={p} item={d} />
                 ))}
-                sub={p.reason}
-                tip={p.reason ?? undefined}
+                sub={
+                  p.reason && (
+                    <EnvironmentHelp className="tm-env-reason" text={p.reason}>
+                      {p.reason}
+                    </EnvironmentHelp>
+                  )
+                }
                 status={
-                  <Pill
-                    tone={STATUS_TONE[p.status] ?? "off"}
-                    tip={p.observedMs !== null ? `Last seen ${at(p.observedMs)}` : undefined}
+                  <EnvironmentHelp
+                    label={`${GROUP_LABEL[p.group] ?? p.group}: ${STATUS_LABEL[p.status] ?? p.status}`}
+                    text={p.observedMs !== null ? `Last seen ${at(p.observedMs)}` : undefined}
                   >
-                    {STATUS_LABEL[p.status] ?? p.status}
-                  </Pill>
+                    <Pill tone={STATUS_TONE[p.status] ?? "off"}>
+                      {STATUS_LABEL[p.status] ?? p.status}
+                    </Pill>
+                  </EnvironmentHelp>
                 }
                 actions={
                   installs && p.group === "runtimes" && read(p) ? (
@@ -383,13 +449,14 @@ export function EnvironmentPanel({
               />
             ))}
             {absent.length > 0 ? (
-              <li
-                className="tm-set-fold"
-                data-tip={absent.map((p) => GROUP_LABEL[p.group] ?? p.group).join(", ")}
-              >
-                {absent.length === 1
-                  ? `${GROUP_LABEL[absent[0]!.group] ?? absent[0]!.group} not installed`
-                  : `${absent.length} agents not installed`}
+              <li className="tm-set-fold">
+                <EnvironmentHelp
+                  text={absent.map((p) => GROUP_LABEL[p.group] ?? p.group).join(", ")}
+                >
+                  {absent.length === 1
+                    ? `${GROUP_LABEL[absent[0]!.group] ?? absent[0]!.group} not installed`
+                    : `${absent.length} agents not installed`}
+                </EnvironmentHelp>
               </li>
             ) : null}
           </ul>

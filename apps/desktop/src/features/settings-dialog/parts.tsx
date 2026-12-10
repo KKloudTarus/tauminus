@@ -27,7 +27,7 @@ export function SectionHead({
   tip,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   tip?: string | undefined;
   children?: ReactNode;
 }) {
