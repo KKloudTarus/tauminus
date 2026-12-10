@@ -364,7 +364,8 @@ mod lock_tests {
             Err(Fault::Unavailable)
         ));
         drop(ledger);
-        drop(inherited);
+        // The copied descriptor stays open: dropping the ledger must still unlock.
         Ledger::open(dir.path(), "fixture").unwrap();
+        drop(inherited);
     }
 }
