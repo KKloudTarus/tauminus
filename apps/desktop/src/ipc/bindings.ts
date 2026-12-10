@@ -352,7 +352,15 @@ export const commands = {
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
 	/**  Returns the active orchestration grant for `parent_session`, if any. */
-	agentOrchestrationGrant: (parentSession: AgentKeyView) => typedError<OrchestrationGrantView | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
+	agentOrchestrationGrant: (parentSession: AgentKeyView) => typedError<{
+	parentSession: AgentKeyView,
+	projectId: string,
+	hostId: string | null,
+	parentMode: LaunchModeView,
+	maxWorkers: number,
+	activeWorkers: number,
+	setupCommands: string[],
+} | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
 	/**  Explicitly revokes an active orchestration grant (spec 26-R5). */
 	agentOrchestrationRevoke: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_revoke", { parentSession })),
 	/**
@@ -1413,40 +1421,6 @@ export type AgentStartView = {
 	executable: string | null,
 	/**  Optional orchestration authorization for this run (spec 26-R5). */
 	orchestration?: OrchestrationStartView | null,
-};
-
-/**  Active orchestration grant for a parent agent session. */
-export type OrchestrationGrantView = {
-	parentSession: AgentKeyView,
-	projectId: string,
-	hostId: string | null,
-	parentMode: LaunchModeView,
-	maxWorkers: number,
-	activeWorkers: number,
-	setupCommands: string[],
-};
-
-/**  Orchestration settings requested when starting a parent agent run. */
-export type OrchestrationStartView = {
-	maxWorkers?: number | null,
-	setupCommands?: string[] | null,
-};
-
-export type OrchestratedTaskWorktreeView = {
-	worktree: TaskWorktreeView,
-	authorizedSetupCommands: string[],
-};
-
-/**  Request from an authorized parent session to start a worker agent. */
-export type WorkerSpawnView = {
-	parentSession: AgentKeyView,
-	hostId: string | null,
-	projectId: string,
-	cli: string,
-	mode?: LaunchModeView | null,
-	args?: string[],
-	folder?: string | null,
-	executable?: string | null,
 };
 
 /**  The user's reply to a prompt. */
@@ -3281,6 +3255,28 @@ export type OpenBranchesSpec = {
 	flipped: TreeNodeSpec[],
 };
 
+export type OrchestratedTaskWorktreeView = {
+	worktree: TaskWorktreeView,
+	authorizedSetupCommands: string[],
+};
+
+/**  Active orchestration grant for a parent agent session. */
+export type OrchestrationGrantView = {
+	parentSession: AgentKeyView,
+	projectId: string,
+	hostId: string | null,
+	parentMode: LaunchModeView,
+	maxWorkers: number,
+	activeWorkers: number,
+	setupCommands: string[],
+};
+
+/**  Orchestration settings requested when starting a parent agent run. */
+export type OrchestrationStartView = {
+	maxWorkers?: number | null,
+	setupCommands?: string[] | null,
+};
+
 /**  Result of an OSC 52 read query from a session. */
 export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind: "denied"; hostId: string | null };
 
@@ -4592,6 +4588,18 @@ export type WindowView = {
 	panes: number,
 	startDir: string | null,
 	currentDir: string | null,
+};
+
+/**  Request from an authorized parent session to start a worker agent. */
+export type WorkerSpawnView = {
+	parentSession: AgentKeyView,
+	hostId: string | null,
+	projectId: string,
+	cli: string,
+	mode?: LaunchModeView | null,
+	args?: string[],
+	folder?: string | null,
+	executable?: string | null,
 };
 
 /**

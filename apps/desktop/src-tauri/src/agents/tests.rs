@@ -452,6 +452,7 @@ mod sessions {
                     project_id: None,
                     folder: None,
                     executable: None,
+                    orchestration: None,
                 }
                 .try_into()
                 .unwrap(),
@@ -468,6 +469,7 @@ mod sessions {
             project_id: None,
             folder: None,
             executable: None,
+            orchestration: None,
         };
         assert_eq!(
             StartRequest::try_from(unknown).unwrap_err().code,
