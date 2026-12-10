@@ -685,7 +685,8 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     use std::{sync::Arc, time::Duration};
 
     let root = f.root.clone();
-    let cases: [(&str, PauseAt, &dyn Fn(&Path)); 2] = [
+    type Change<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, PauseAt, Change<'_>); 2] = [
         (
             "other-untracked",
             PauseAt::CheckoutDiscard,

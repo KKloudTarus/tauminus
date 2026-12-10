@@ -580,10 +580,8 @@ impl Projects {
                 source,
             })?;
         // Record the folder Git just made, so the undo can recognise it later.
-        let created = match (&start, output.code) {
-            (Some(start), Some(0)) => {
-                Some((start.as_str(), directory_identity(bound, &path).await.ok()))
-            }
+        let created = match (start, output.code) {
+            (Some(start), Some(0)) => Some(CreatedCheckout::record(bound, &path, start).await),
             _ => None,
         };
         if let Some(source) = output.post_pin_error {
@@ -597,22 +595,7 @@ impl Projects {
             });
         }
         if output.code != Some(0) {
-            let reference = format!("refs/heads/{branch}");
-            let check = crate::project_git::request(
-                root,
-                &["show-ref", "--verify", "--quiet", &reference],
-                1024,
-                Duration::from_secs(10),
-            );
-            let checked = bound
-                .run(check)
-                .await
-                .map_err(TaskWorktreeError::Execution)?;
-            return Err(if checked.code == Some(0) {
-                TaskWorktreeError::BranchExists
-            } else {
-                TaskWorktreeError::Create
-            });
+            return Err(failed_checkout(bound, root, &branch).await);
         }
         let identity = if let (Some(expected_repo), Some(created)) = (github, created) {
             let Some(identity) =
@@ -1607,6 +1590,81 @@ async fn created_issue_checkout(
         .then(|| selection_identity(directory, &file))
 }
 
+/// Why `git worktree add` failed: the branch name was taken, or something else.
+async fn failed_checkout(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    branch: &str,
+) -> TaskWorktreeError {
+    let reference = format!("refs/heads/{branch}");
+    let check = crate::project_git::request(
+        root,
+        &["show-ref", "--verify", "--quiet", &reference],
+        1024,
+        Duration::from_secs(10),
+    );
+    match bound.run(check).await {
+        Ok(checked) if checked.code == Some(0) => TaskWorktreeError::BranchExists,
+        Ok(_) => TaskWorktreeError::Create,
+        Err(error) => TaskWorktreeError::Execution(error),
+    }
+}
+
+/// What one `git worktree add` created, read right after it returned.
+struct CreatedCheckout {
+    start: String,
+    directory: Option<DirIdentity>,
+    /// The checkout's `.git` file, which names the administrative folder Git made.
+    link: Option<(HostPath, PinnedFile)>,
+}
+
+impl CreatedCheckout {
+    async fn record(bound: &dyn BoundHostExec, path: &HostPath, start: String) -> Self {
+        let directory = directory_identity(bound, path).await.ok();
+        let link = match git_path(path, ".git") {
+            Ok(link) => inspect_git_file(bound, &link)
+                .await
+                .ok()
+                .map(|file| (link, file)),
+            Err(_) => None,
+        };
+        Self {
+            start,
+            directory,
+            link,
+        }
+    }
+
+    /// A fresh checkout's `.git` file names `worktrees/<folder name>`, with a number appended
+    /// when that name was taken. A link to another checkout names a different folder.
+    fn names_own_admin_folder(&self, path: &HostPath) -> bool {
+        let Some((_, file)) = &self.link else {
+            return false;
+        };
+        let folder = path.as_str().rsplit(['/', '\\']).next().unwrap_or_default();
+        let Some(admin) = std::str::from_utf8(&file.bytes)
+            .ok()
+            .and_then(|text| text.strip_prefix("gitdir: "))
+            .and_then(|text| text.strip_suffix('\n'))
+            .map(|text| text.strip_suffix('\r').unwrap_or(text))
+            .and_then(|gitdir| gitdir.rsplit_once(['/', '\\']))
+            .and_then(|(parent, name)| {
+                parent
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|dir| dir == "worktrees")
+                    .then_some(name)
+            })
+        else {
+            return false;
+        };
+        !folder.is_empty()
+            && admin
+                .strip_prefix(folder)
+                .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
 /// The commit an issue checkout starts from, read with the reviewed configuration pinned.
 async fn start_commit(
     bound: &dyn BoundHostExec,
@@ -1631,27 +1689,37 @@ async fn start_commit(
 }
 
 /// Undo a refused issue checkout. Git removes the folder only while it is the registered,
-/// clean checkout recorded after creation, with no untracked or ignored files, then deletes
-/// the branch only while it still names the start commit. Anything another writer created or
-/// changed since stays in place.
+/// clean checkout recorded after creation, whose `.git` file names this attempt's
+/// administrative folder, with no untracked or ignored files. Then the branch is deleted
+/// only while it still names the start commit. Anything another writer created or changed
+/// since stays in place.
 async fn discard_issue_checkout(
     bound: &dyn BoundHostExec,
     root: &HostPath,
     path: &HostPath,
     branch: &str,
-    (start, directory): (&str, Option<DirIdentity>),
+    created: CreatedCheckout,
 ) -> TaskWorktreeError {
     let kept = || TaskWorktreeError::CreatedGithubSource {
         branch: branch.to_owned(),
         path: path.clone(),
     };
-    let Some(directory) = directory else {
+    // A folder swapped for a link to another checkout before the record names that
+    // checkout's administrative folder instead.
+    let (Some(directory), true, Some((link, file))) = (
+        created.directory,
+        created.names_own_admin_folder(path),
+        &created.link,
+    ) else {
         return kept();
     };
-    let pins = [PathPin::Dir {
-        path: path.to_string(),
-        id: directory,
-    }];
+    let pins = [
+        PathPin::Dir {
+            path: path.to_string(),
+            id: directory,
+        },
+        file_pin(link, file),
+    ];
     // `git worktree remove` keeps untracked files but deletes ignored ones.
     let extra = pinned_read(
         bound,
@@ -1689,7 +1757,7 @@ async fn discard_issue_checkout(
     let reference = format!("refs/heads/{branch}");
     let delete = crate::project_git::request(
         root,
-        &["update-ref", "-d", &reference, start],
+        &["update-ref", "-d", &reference, &created.start],
         1024,
         Duration::from_secs(10),
     );
@@ -1854,6 +1922,49 @@ fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_created_checkout_is_recognised_only_by_its_own_admin_folder() {
+        let path = HostPath::parse(OsFamily::Posix, "/p/notes-task-x").unwrap();
+        let created = |link: Option<&str>| CreatedCheckout {
+            start: "a".repeat(40),
+            directory: None,
+            link: link.map(|text| {
+                (
+                    git_path(&path, ".git").unwrap(),
+                    PinnedFile {
+                        id: DirIdentity {
+                            device: 1,
+                            inode: 2,
+                        },
+                        generation: None,
+                        bytes: text.as_bytes().to_vec(),
+                    },
+                )
+            }),
+        };
+        for own in [
+            "gitdir: /p/notes/.git/worktrees/notes-task-x\n",
+            "gitdir: /p/notes/.git/worktrees/notes-task-x1\n",
+            "gitdir: /p/notes/.git/worktrees/notes-task-x\r\n",
+        ] {
+            assert!(created(Some(own)).names_own_admin_folder(&path), "{own}");
+        }
+        for other in [
+            // A link swapped in for an earlier task checkout names that checkout's folder.
+            "gitdir: /p/notes/.git/worktrees/notes-task-other\n",
+            "gitdir: /p/notes/.git/worktrees/notes-task-x-old\n",
+            "gitdir: /p/notes/.git/elsewhere/notes-task-x\n",
+            "gitdir: /p/notes/.git/worktrees/notes-task-x",
+            "/p/notes/.git/worktrees/notes-task-x\n",
+        ] {
+            assert!(
+                !created(Some(other)).names_own_admin_folder(&path),
+                "{other}"
+            );
+        }
+        assert!(!created(None).names_own_admin_folder(&path));
+    }
     use tauminus_domain::OsFamily;
 
     #[cfg(unix)]
