@@ -1,9 +1,9 @@
 use crate::pen::Pen;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Cell(char, Occupancy, Pen, [char; 8]);
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Occupancy {
     Single,
     WideHead,

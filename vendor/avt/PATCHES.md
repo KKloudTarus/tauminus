@@ -16,7 +16,9 @@ preserve the empty last cell left when a wide glyph wraps early.
 
 Large checkpoint grids share one cell budget across both buffers. A row
 being edited stays dense. Other rows store the exact span between repeated
-edge cells, including pen, occupancy and combining scalars. Resize reflows
+edge cells, including pen, occupancy and combining scalars. Spans of 16 or
+more cells use byte indices into a row-local palette when they contain at
+most 256 distinct cells and the palette saves space. Resize reflows
 one row at a time. An unwrapped buffer is painted by positioning the cursor
 at occupied runs. Exhausting the budget invalidates recovery until RIS.
 

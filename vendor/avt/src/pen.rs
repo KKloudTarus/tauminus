@@ -1,6 +1,6 @@
 use crate::color::Color;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Pen {
     pub(crate) foreground: Option<Color>,
     pub(crate) background: Option<Color>,
@@ -8,7 +8,7 @@ pub struct Pen {
     pub(crate) attrs: u8,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Intensity {
     Normal,
     Bold,

@@ -4,6 +4,7 @@
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/headless";
 import { expect, it } from "vitest";
+import dense from "../../../../../ci/fixtures/terminal/dense-palette-checkpoint.json";
 import inputModes from "../../../../../ci/fixtures/terminal/input-modes-checkpoint.json";
 import checkpoint from "../../../../../ci/fixtures/terminal/combining-checkpoint.json";
 import reverseWrap from "../../../../../ci/fixtures/terminal/reverse-wrap-checkpoints.json";
@@ -97,6 +98,44 @@ it("recovers sparse cells on both sides of a resize inside a cursor address", as
   }
 });
 
+it("returns to 250,000 alternating cells and wraps the next write on the original grid", async () => {
+  const live = terminal();
+  const returning = terminal();
+  try {
+    for (const term of [live, returning]) term.resize(dense.cols, dense.rows);
+    await Promise.all([
+      write(live, dense.pair.repeat(dense.pairs)),
+      write(returning, dense.pair.repeat(dense.paintPairs) + dense.paintTail),
+    ]);
+    expect(sameScreen(live, returning)).toBe(true);
+    const restored = returning.buffer.active;
+    expect([restored.cursorX, restored.cursorY]).toEqual([2000, 124]);
+    expect(restored.getLine(124)?.translateToString(true)).toBe("ab".repeat(1000));
+    const cell = restored.getNullCell();
+    for (let row = 0; row < dense.rows; row++) {
+      const line = restored.getLine(row)!;
+      expect(line.isWrapped).toBe(row > 0 && row <= 124);
+      if (row >= 125) {
+        for (let col = 0; col < dense.cols; col++) {
+          line.getCell(col, cell);
+          if (cell.getChars() !== "" || cell.getWidth() !== 1 || !cell.isAttributeDefault())
+            throw new Error("Expected an untouched cell at " + col + "," + row);
+        }
+      }
+    }
+    await Promise.all([live, returning].map((term) => write(term, dense.following)));
+    expect(sameScreen(live, returning)).toBe(true);
+    expect([restored.cursorX, restored.cursorY]).toEqual([1, 125]);
+    expect(restored.getLine(125)?.isWrapped).toBe(true);
+    expect(restored.getLine(126)?.isWrapped).toBe(false);
+    expect(restored.getLine(124)?.getCell(1999)?.getChars()).toBe("b\u0301");
+    expect(restored.getLine(125)?.getCell(0)?.getChars()).toBe("Z");
+  } finally {
+    live.dispose();
+    returning.dispose();
+  }
+}, 60_000);
+
 it.each(editors)(
   "rejoins the editor at $cols ? $rows and returns to its shell",
   async (fixture) => {
@@ -116,7 +155,17 @@ it.each(editors)(
         for (let x = 0; x < fixture.cols; x++) {
           const expected = rowA.getCell(x, cellA)!.getChars();
           const actual = rowB.getCell(x, cellB)!.getChars();
-          if (actual !== expected) expect(actual, "cell " + x + "," + y).toBe(expected);
+          if (actual !== expected)
+            throw new Error(
+              "Expected " +
+                JSON.stringify(expected) +
+                " at " +
+                x +
+                "," +
+                y +
+                ", received " +
+                JSON.stringify(actual),
+            );
         }
       }
     };

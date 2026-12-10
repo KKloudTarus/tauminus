@@ -11,6 +11,7 @@ use tauminus_domain::SessionMeta;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tokio_rustls::rustls;
 
+mod dense;
 mod identities;
 use identities::{CA, HOST, HOST_KEY, PHONE, PHONE_KEY, TABLET, TABLET_KEY};
 
@@ -771,7 +772,14 @@ async fn exercise_unavailable_screen() {
         .unwrap();
     target
         .events
-        .send(TerminalEvent::Output(b"ab".repeat(RECENT_OUTPUT * 35)))
+        .send(TerminalEvent::Output(
+            (0x4e00..0x5000)
+                .filter_map(char::from_u32)
+                .cycle()
+                .take(RECENT_OUTPUT * 35)
+                .collect::<String>()
+                .into_bytes(),
+        ))
         .await
         .unwrap();
     // Grid and following chunks were published in one pump turn. The screen

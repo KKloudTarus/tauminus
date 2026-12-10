@@ -441,11 +441,148 @@ mod tests {
     }
 
     #[test]
-    fn a_dense_screen_exhausts_the_packed_budget_without_losing_live_output() {
+    fn alternating_cells_recover_without_a_viewer_and_keep_the_pending_wrap() {
+        let grid = TerminalSize::new(2000, 2000).unwrap();
+        let mut history = ScreenHistory::new(grid);
+        history.output(&b"ab".repeat(125_000));
+        let (screen, mut updates) = history.subscribe().unwrap();
+        assert_eq!(screen.size, grid);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../ci/fixtures/terminal/dense-palette-checkpoint.json"
+        ))
+        .unwrap();
+        let paint = fixture["pair"]
+            .as_str()
+            .unwrap()
+            .repeat(usize::try_from(fixture["paintPairs"].as_u64().unwrap()).unwrap())
+            + fixture["paintTail"].as_str().unwrap();
+        assert_eq!(screen.contents.len(), paint.len());
+        assert!(
+            screen.contents == paint,
+            "xterm and the native receiver use the same paint"
+        );
+        let mut returning = avt::Terminal::packed_screen_model(2000, 2000, PACKED_BYTES).unwrap();
+        returning.feed(screen.contents.as_str());
+        assert_eq!(returning.cursor().position(), Some((2000, 124)));
+        let painted = returning.screen();
+        let untouched = avt::Cell::default();
+        for row in 0..2000 {
+            let line = painted.line(row).unwrap();
+            assert_eq!(line.is_wrapped(), row < 124, "wrap after row {row}");
+            for col in 0..2000 {
+                if row < 125 {
+                    let expected = if col % 2 == 0 { 'a' } else { 'b' };
+                    assert_eq!(line[col].char(), expected, "at {col},{row}");
+                    assert_eq!(line[col].width(), 1);
+                } else {
+                    assert_eq!(line[col], untouched, "empty cell at {col},{row}");
+                }
+            }
+        }
+        history.output("\u{0301}Z".as_bytes());
+        let ScreenFrame::Bytes(next) = updates.try_recv().unwrap() else {
+            panic!("expected live output")
+        };
+        returning.feed(std::str::from_utf8(&next).unwrap());
+        assert_eq!(returning.cursor().position(), Some((1, 125)));
+        assert!(returning.screen().line(124).unwrap().is_wrapped());
+        assert!(!returning.screen().line(125).unwrap().is_wrapped());
+        assert_eq!(
+            returning.screen().line(124).unwrap()[1999]
+                .chars()
+                .collect::<String>(),
+            "b\u{0301}"
+        );
+        assert_eq!(returning.screen().line(125).unwrap()[0].char(), 'Z');
+    }
+
+    #[test]
+    fn a_full_byte_palette_recovers_and_the_next_distinct_cell_uses_direct_storage() {
+        use std::fmt::Write as _;
+
+        const COLS: usize = 2000;
+        for (distinct, budget, recoverable) in [
+            (256, 32 * 1024, true),
+            (257, 32 * 1024, false),
+            (257, 256 * 1024, true),
+        ] {
+            // Equal edge sentinels leave precisely the colored cells in the span.
+            // The 257th pen is the default foreground after all 256 indexed colors.
+            let mut row = String::from("|");
+            for col in 0..COLS - 2 {
+                match u8::try_from(col % distinct) {
+                    Ok(index) => write!(&mut row, "\x1b[38;5;{index}mx").unwrap(),
+                    Err(_) => row.push_str("\x1b[39mx"),
+                }
+            }
+            row.push_str("\x1b[0m|\r\n!");
+            let mut model = avt::Terminal::packed_screen_model(COLS, 2, budget).unwrap();
+            model.feed(row.as_str());
+            assert_eq!(
+                model.checkpoint_available(),
+                recoverable,
+                "{distinct} cells, {budget} bytes"
+            );
+            if recoverable {
+                let mut returning = avt::Terminal::new(COLS, 2).unwrap();
+                returning.feed(model.dump());
+                assert_eq!(returning.cursor().position(), Some((1, 1)));
+                let screen = returning.screen();
+                let line = screen.line(0).unwrap();
+                assert_eq!(line[0].char(), '|');
+                assert_eq!(line[COLS - 1].char(), '|');
+                for col in 1..COLS - 1 {
+                    let index = u8::try_from((col - 1) % distinct).ok();
+                    assert_eq!(line[col].char(), 'x');
+                    assert_eq!(
+                        line[col].pen().foreground(),
+                        index.map(avt::Color::Indexed),
+                        "column {col}"
+                    );
+                }
+                assert_eq!(screen.line(1).unwrap()[0].char(), '!');
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_rows_keep_wide_cells_combining_marks_and_pens_through_edits() {
+        let mut dense = avt::Terminal::new(128, 20).unwrap();
+        let mut packed = avt::Terminal::packed_screen_model(128, 20, 12 * 1024).unwrap();
+        let text = "\x1b[31m界\u{0301}\x1b[32mx".repeat(30);
+        for row in 1..=20 {
+            let line = format!("\x1b[{row};1H{text}");
+            dense.feed(line.as_str());
+            packed.feed(line.as_str());
+        }
+        let edits = "\x1b[6;2H\x1b[34mQ\x1b[12;7H\x1b[2P\x1b[20;5H!";
+        dense.feed(edits);
+        packed.feed(edits);
+        assert!(packed.checkpoint_available());
+        assert_eq!(packed.cursor().position(), dense.cursor().position());
+        let original_screen = dense.screen();
+        let packed_screen = packed.screen();
+        for row in 0..20 {
+            let original = original_screen.line(row).unwrap();
+            let restored = packed_screen.line(row).unwrap();
+            for col in 0..128 {
+                assert_eq!(restored[col], original[col], "at {col},{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_diversity_cells_still_exhaust_the_shared_budget_without_losing_live_output() {
         let max = TerminalSize::new(2000, 2000).unwrap();
         let mut history = ScreenHistory::new(max);
         let (_, mut live) = history.subscribe().unwrap();
-        let dense = b"ab".repeat(125_000);
+        // More than 256 distinct wide glyphs per physical row require full cells.
+        let dense = (0x4e00..0x5000)
+            .filter_map(char::from_u32)
+            .cycle()
+            .take(125_000)
+            .collect::<String>()
+            .into_bytes();
         history.output(&dense);
         assert!(
             matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == dense.as_slice())

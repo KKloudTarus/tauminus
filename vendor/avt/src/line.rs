@@ -2,6 +2,8 @@ use crate::anchor::{Anchor, Mark};
 use crate::cell::{Cell, Occupancy};
 use crate::pen::Pen;
 use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
+use std::mem::size_of_val;
 use std::ops::{Index, Range, RangeFull};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -37,11 +39,89 @@ impl CellBudget {
     }
 }
 
+// Repeated cells in a dense row often differ only by one glyph. A small
+// row-local palette preserves the full Cell, including its pen and wide tail.
+// A fixed palette limit bounds the search on every row edit.
+enum PackedSpan {
+    Direct(Box<[Cell]>),
+    Indexed {
+        palette: Box<[Cell]>,
+        indices: Box<[u8]>,
+    },
+}
+
+impl PackedSpan {
+    fn from_cells(cells: &[Cell]) -> Self {
+        // Short sparse spans cost less to copy. A byte index limits the
+        // temporary lookup to at most 256 complete cells, even on a 2000-column row.
+        if cells.len() < 16 {
+            return Self::Direct(cells.into());
+        }
+        let mut lookup = HashMap::new();
+        let mut palette = Vec::new();
+        let mut indices = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let index = match lookup.entry(*cell) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let Ok(index) = u8::try_from(palette.len()) else {
+                        return Self::Direct(cells.into());
+                    };
+                    palette.push(*cell);
+                    *entry.insert(index)
+                }
+            };
+            indices.push(index);
+        }
+        if size_of_val(palette.as_slice()) + indices.len() >= size_of_val(cells) {
+            return Self::Direct(cells.into());
+        }
+        Self::Indexed {
+            palette: palette.into_boxed_slice(),
+            indices: indices.into_boxed_slice(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Direct(cells) => size_of_val(&**cells),
+            Self::Indexed { palette, indices } => size_of_val(&**palette) + indices.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&Cell> {
+        match self {
+            Self::Direct(cells) => cells.get(index),
+            Self::Indexed { palette, indices } => {
+                indices.get(index).map(|&i| &palette[usize::from(i)])
+            }
+        }
+    }
+
+    fn restore(&self, target: &mut [Cell]) {
+        match self {
+            Self::Direct(cells) => target[..cells.len()].copy_from_slice(cells),
+            Self::Indexed { palette, indices } => {
+                for (cell, &i) in target.iter_mut().zip(indices.iter()) {
+                    *cell = palette[usize::from(i)];
+                }
+            }
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        match self {
+            Self::Direct(cells) => cells.iter().all(Cell::is_default),
+            Self::Indexed { palette, .. } => palette.iter().all(Cell::is_default),
+        }
+    }
+}
+
 struct PackedCells {
     width: usize,
     start: usize,
     fill: Cell,
-    span: Box<[Cell]>,
+    span: PackedSpan,
     budget: Arc<CellBudget>,
     charged: usize,
     // Only the public dense slice accessor needs a permanent expansion.
@@ -50,13 +130,9 @@ struct PackedCells {
 }
 
 impl PackedCells {
-    fn bytes(cells: usize) -> usize {
-        size_of::<Self>() + 2 * size_of::<usize>() + cells * size_of::<Cell>()
-    }
-
     fn expand(&self) -> Vec<Cell> {
         let mut cells = vec![self.fill; self.width];
-        cells[self.start..self.start + self.span.len()].copy_from_slice(&self.span);
+        self.span.restore(&mut cells[self.start..]);
         cells
     }
 
@@ -145,19 +221,20 @@ impl Line {
         } else {
             (tail, 0, width - trailing)
         };
-        let bytes = PackedCells::bytes(end - start);
+        let span = PackedSpan::from_cells(&self.cells[start..end]);
+        let bytes = size_of::<PackedCells>() + 2 * size_of::<usize>() + span.bytes();
         let (fill, span, charged) = if bytes
             <= budget
                 .limit
                 .saturating_sub(budget.used.load(Ordering::Relaxed))
         {
             budget.used.fetch_add(bytes, Ordering::Relaxed);
-            (fill, self.cells[start..end].into(), bytes)
+            (fill, span, bytes)
         } else {
             // The entire model is now unavailable. Keep a compact blank row
             // so finishing a bulk operation cannot expand a grid.
             budget.exhaust();
-            (Cell::default(), Box::default(), 0)
+            (Cell::default(), PackedSpan::Direct(Box::default()), 0)
         };
         self.cells = Vec::new();
         self.packed = Some(Arc::new(PackedCells {
@@ -611,7 +688,7 @@ impl Line {
     pub(crate) fn is_blank(&self) -> bool {
         self.packed.as_ref().map_or_else(
             || self.cells.iter().all(Cell::is_default),
-            |p| p.fill.is_default() && p.span.iter().all(Cell::is_default),
+            |p| p.fill.is_default() && p.span.is_blank(),
         )
     }
 
