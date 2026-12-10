@@ -92,10 +92,18 @@ import {
   pasteLineCount,
   pastedText,
 } from "./paste.ts";
-import { type RendererPreference, chooseRenderer } from "./renderer.ts";
+import {
+  type RendererPreference,
+  chooseRenderer,
+  isWebKitGtk,
+  isWindowsAutoRenderer,
+  isWindowsBasicRenderDriver,
+  windowsAdapterName,
+} from "./renderer.ts";
 import { hardenParser } from "./repeat-guard.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
+import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
 
 /** What xterm.js sends back for a program's query (DA, DSR, OSC colours, DECRQM). */
@@ -776,6 +784,7 @@ export class TerminalController {
   #ackRetry: ReturnType<typeof setTimeout> | undefined;
   #host: HTMLElement | undefined;
   #webgl: WebglAddon | undefined;
+  readonly #checkWindowsAdapter: boolean;
   /**
    * Set once this terminal gives up WebGL, after a context loss or an
    * eviction from the budget. It stays on the DOM renderer from then on:
@@ -915,8 +924,10 @@ export class TerminalController {
     this.#suggestions = options.suggestions;
     this.#paths = options.paths;
     this.#mac = options.mac ?? false;
-    this.#webglRetired =
-      chooseRenderer(options.renderer ?? "auto", globalThis.navigator?.userAgent ?? "") === "dom";
+    const renderer = options.renderer ?? "auto";
+    const userAgent = globalThis.navigator?.userAgent ?? "";
+    this.#checkWindowsAdapter = isWindowsAutoRenderer(renderer, userAgent);
+    this.#webglRetired = chooseRenderer(renderer, userAgent) === "dom";
     this.#feed = options.config ?? fixedFeed();
     this.#config = this.#feed.current();
     // Only the DOM renderer draws ligatures.
@@ -974,6 +985,7 @@ export class TerminalController {
           this.#acknowledge(ready);
         }
       },
+      () => this.#mac && this.rendererKind === "dom",
     );
     this.terminal.loadAddon(this.#fit);
     this.terminal.loadAddon(this.#search);
@@ -1234,6 +1246,7 @@ export class TerminalController {
         if (raw.includes("\u0003")) this.cancelZmodem();
         return;
       }
+      if (fromUser && this.#mac && this.rendererKind === "dom") this.#output.yieldForInput();
       const data = defusePaste(raw);
       if (!this.#accepting || data === "\u0003") {
         this.#clearGhost();
@@ -3224,8 +3237,11 @@ export class TerminalController {
    */
   #checkFill(): void {
     const prompt = this.#fillPrompt();
-    const line = prompt?.key ?? this.#cursorTail().key;
-    if (this.#fill !== undefined && this.#fill.kind !== "offer" && this.#fill.line !== line) {
+    if (
+      this.#fill !== undefined &&
+      this.#fill.kind !== "offer" &&
+      this.#fill.line !== (prompt?.key ?? this.#cursorTail().key)
+    ) {
       this.#fill = undefined;
       this.#notify();
     }
@@ -3703,6 +3719,9 @@ export class TerminalController {
       host.append(this.terminal.element);
     } else {
       this.terminal.open(host);
+      if (isWebKitGtk(globalThis.navigator?.userAgent ?? "")) {
+        optimizeWebKitScrollback(this.terminal);
+      }
       this.#markLigatures();
       this.#watchPointer();
       const { textarea } = this.terminal;
@@ -4455,9 +4474,21 @@ export class TerminalController {
 
   #loadWebgl(Addon: typeof WebglAddon): WebglAddon | undefined {
     try {
+      if (this.#checkWindowsAdapter && isWindowsBasicRenderDriver(windowsAdapterName())) {
+        this.#webglRetired = true;
+        return undefined;
+      }
       const webgl = new Addon();
       webgl.onContextLoss(() => this.#retireWebgl());
       this.terminal.loadAddon(webgl);
+      if (
+        this.#checkWindowsAdapter &&
+        isWindowsBasicRenderDriver(windowsAdapterName(this.terminal.element))
+      ) {
+        this.#webglRetired = true;
+        webgl.dispose();
+        return undefined;
+      }
       return webgl;
     } catch {
       // No WebGL2 context: xterm.js keeps the DOM renderer.
