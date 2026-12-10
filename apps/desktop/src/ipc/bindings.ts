@@ -961,6 +961,15 @@ export const commands = {
 	 *  host, signing in as a connect to that host would, prompts included.
 	 */
 	identityInstall: (identity: string, host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("identity_install", { identity, host, onPrompt })),
+	/**
+	 *  What copying the vault record's token to `host` (`null` for This
+	 *  computer) for `agent` would do. Writes nothing.
+	 */
+	agentTokenReview: (host: string | null, agent: string, credentialRecord: string) => typedError<AgentTokenReviewView, CommandError>(__TAURI_INVOKE("agent_token_review", { host, agent, credentialRecord })),
+	/**  Runs a reviewed copy once, after the person's yes in the system dialog. */
+	agentTokenCopy: (review: string, host: string | null, agent: string) => typedError<null, CommandError>(__TAURI_INVOKE("agent_token_copy", { review, host, agent })),
+	/**  Drops a review, writing nothing. `false` when no such review waits. */
+	agentTokenCancel: (review: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_token_cancel", { review })),
 	/**  Keeps a command, unless its host has history turned off. */
 	historyRecord: (entry: HistoryRecordSpec) => typedError<RecordedSpec, CommandError>(__TAURI_INVOKE("history_record", { entry })),
 	/**  Commands only, newest first. Local shell history excludes ad hoc connections. */
@@ -1410,6 +1419,20 @@ export type AgentStartView = {
 	folder: string | null,
 	/**  The executable of a custom command. */
 	executable: string | null,
+};
+
+/**  A reviewed copy. Names the vault record; never holds its secret. */
+export type AgentTokenReviewView = {
+	review: string,
+	host: string | null,
+	hostLabel: string,
+	agent: string,
+	agentName: string,
+	credentialRecord: string,
+	destination: string,
+	otherUsers: OtherUsersView,
+	/**  The confirmation warns: other accounts, or none known. */
+	shared: boolean,
 };
 
 /**  The user's reply to a prompt. */
@@ -3274,6 +3297,13 @@ export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind
 
 /**  Result of an OSC 52 write attempt from a session. */
 export type Osc52WriteOutcomeSpec = { kind: "allowed" } | { kind: "denied"; hostId: string | null };
+
+/**  The host's other login accounts, as the confirmation shows them. */
+export type OtherUsersView = 
+/**  `names` lists at most 20 of the `count`. */
+{ kind: "known"; count: number; names: string[] } | 
+/**  The host did not say. */
+{ kind: "unknown" };
 
 export type OutcomeView = {
 	/**  A fixed code: `succeeded`, `tooOld`, `checkFailed`, `failed`, `interrupted`, `rejected`. */

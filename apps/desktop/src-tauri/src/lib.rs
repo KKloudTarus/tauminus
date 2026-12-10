@@ -4,6 +4,7 @@
 //! Composition root: builds the adapters, hands them to the use cases, and
 //! exposes the use cases to the webview as IPC commands.
 
+mod agent_tokens;
 mod agents;
 #[cfg(feature = "bench-terminal-trace")]
 mod bench_echo;
@@ -341,6 +342,9 @@ macro_rules! registered_commands {
             vault::identity_save,
             vault::identity_delete::<tauri::Wry>,
             ssh::identity_install,
+            agent_tokens::agent_token_review,
+            agent_tokens::agent_token_copy,
+            agent_tokens::agent_token_cancel,
             history::history_record,
             history::history_recent_commands,
             history::history_search,
@@ -672,6 +676,7 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
         assignments: None,
         access: None,
     });
+    app.manage(agent_tokens::AgentTokensState(None));
     app.manage(projects::ProjectsState::Unavailable(format!(
         "the saved hosts could not be read: {reason}"
     )));
@@ -779,6 +784,12 @@ fn manage_projects<R: tauri::Runtime>(
             )),
         ),
     );
+    manage_agent_tokens(
+        app,
+        Arc::clone(&vault),
+        Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>,
+        Arc::clone(&hosts),
+    );
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -807,6 +818,29 @@ fn attach_forge_credentials<R: tauri::Runtime>(
             tauminus_app::forge_credentials::VaultForgeCredentials::new(Arc::clone(book), vault),
         ));
     }
+}
+
+/// Agent tokens go to a host only through the reviewed copy and the system
+/// dialog (spec 27-R9). A consent a test managed before `install` stands.
+fn manage_agent_tokens<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    vault: Arc<Vault>,
+    exec: Arc<dyn tauminus_app::ports::HostExec>,
+    hosts: Arc<HostBook>,
+) {
+    app.manage::<agent_tokens::CopyConsentState>(Arc::new(agent_tokens::CopyDialog(
+        app.handle().clone(),
+    )));
+    let consent = Arc::clone(app.state::<agent_tokens::CopyConsentState>().inner());
+    app.manage(agent_tokens::AgentTokensState(Some(Arc::new(
+        tauminus_app::agent_tokens::AgentTokens::new(
+            vault,
+            exec,
+            hosts,
+            consent,
+            Arc::new(rand::random),
+        ),
+    ))));
 }
 
 fn project_state(
