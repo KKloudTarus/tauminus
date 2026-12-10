@@ -93,6 +93,21 @@ fn admitted_task_agent_checks_the_branch_from_its_working_directory() {
         fixture.tree["identity"].as_str().unwrap(),
     ))
     .unwrap();
+    // The registered Git probe must succeed even if the foreground agent's search path
+    // contains only an empty relative directory. The chosen receiver itself uses no PATH.
+    std::fs::create_dir(path.join("agent-bin")).unwrap();
+    let fixed = pin.posix_argv(&["/bin/pwd".into(), "-P".into()]);
+    let receiver = std::process::Command::new(&fixed[0])
+        .args(&fixed[1..])
+        .env("PATH", "agent-bin")
+        .current_dir(path)
+        .output()
+        .unwrap();
+    assert!(receiver.status.success());
+    assert_eq!(
+        std::str::from_utf8(&receiver.stdout).unwrap().trim_end(),
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
     let argv = pin.posix_argv(&[
         "/bin/sh".into(),
         "-c".into(),

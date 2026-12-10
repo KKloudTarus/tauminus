@@ -4103,6 +4103,8 @@ pub struct AgentLink(pub watch::Receiver<()>, pub Option<TaskAgentPin>);
 /// Native identity verified for the checkout where a user chose to start an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAgentPin {
+    /// Git selected on the bound POSIX host before the task process enters its checkout.
+    pub posix_git: Option<String>,
     pub symbolic_head: String,
     pub directory: DirIdentity,
     pub git_link: DirIdentity,
@@ -4114,6 +4116,10 @@ pub struct TaskAgentPin {
 }
 
 impl TaskAgentPin {
+    pub(crate) const GIT_PATHS: &[&str] = &[
+        "/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git",
+    ];
+
     /// Native identities in the order checked by both platform launchers.
     #[must_use]
     pub fn file_ids(&self) -> [String; 4] {
@@ -4125,7 +4131,11 @@ impl TaskAgentPin {
     /// Paths, expectations and the user's argv remain separate shell arguments.
     #[must_use]
     pub fn posix_argv(&self, argv: &[String]) -> Vec<String> {
+        let Some(git) = self.posix_git.as_deref().filter(|path| Self::GIT_PATHS.contains(path)) else {
+            return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
+        };
         const CHECK: &str = concat!(
+            r#"git=$1; shift; "#,
             r#"stat=/usr/bin/stat; test -x "$stat" || stat=/bin/stat; "#,
             r#"ident() { "$stat" -Lc '%d:%i' -- "$1" 2>/dev/null || "$stat" -Lf '%d:%i' "$1"; }; "#,
             r#"n=$1; shift; "#,
@@ -4135,7 +4145,7 @@ impl TaskAgentPin {
             r#"v=$(/usr/bin/head -c 65537 <"$p" | { if test -x /usr/bin/sha256sum; then /usr/bin/sha256sum; else /usr/bin/shasum -a 256; fi; }) && test "${v%% *}" = "$sum" && test "$(ident "$p")" = "$id" || exit 97; "#,
             r#"else test "$k" = d && test -d "$p" || exit 97; fi; n=$((n-1)); done; "#,
             r#"test "$(ident .)" = "$1" && test -f .git && test ! -L .git && test "$(ident .git)" = "$2" || exit 97; "#,
-            r#"m=$(git rev-parse --path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir --symbolic-full-name HEAD 2>/dev/null) || exit 97; "#,
+            r#"m=$("$git" rev-parse --path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir --symbolic-full-name HEAD 2>/dev/null) || exit 97; "#,
             r#"printf '%s\n' "$m" | { IFS= read -r w && IFS= read -r a && IFS= read -r c && IFS= read -r b && test "$b" = "$5" && test "$(ident "$w")" = "$1" && test "$(ident "$a")" = "$3" && test "$(ident "$c")" = "$4"; } || exit 97; "#,
             r#"shift 5; exec "$@""#,
         );
@@ -4148,6 +4158,7 @@ impl TaskAgentPin {
                 crate::project_git::REPOSITORY_SELECTORS.join(" ")
             ),
             "tauminus-worktree".into(),
+            git.into(),
             self.registration.len().to_string(),
         ];
         for pin in &self.registration {

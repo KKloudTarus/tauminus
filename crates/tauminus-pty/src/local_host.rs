@@ -3083,6 +3083,7 @@ mod cancellation_tests {
             });
         }
         let pin = TaskAgentPin {
+            posix_git: Some("/usr/bin/git".into()),
             symbolic_head: "refs/heads/task/selected".into(),
             directory: directory_pin(&checkout).unwrap(),
             git_link: inspect_file(checkout.join(".git").to_str().unwrap())

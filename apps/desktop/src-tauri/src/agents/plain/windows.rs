@@ -2212,6 +2212,7 @@ mod tests {
             .unwrap()
             .unwrap();
         TaskAgentPin {
+            posix_git: None,
             symbolic_head: "refs/heads/task/selected".into(),
             directory: id(tree).await,
             git_link: bound

@@ -670,6 +670,24 @@ impl Projects {
             .await
             .map_err(TaskWorktreeError::Execution)?;
         let connection = bound.ssh_connection_generation();
+        let posix_git = if root.family() == tauminus_domain::OsFamily::Posix {
+            let mut argv = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"for git do if test -f "$git" && test -x "$git"; then printf '%s\n' "$git"; exit 0; fi; done; exit 1"#.into(),
+                "tauminus-git".into(),
+            ];
+            argv.extend(crate::ports::TaskAgentPin::GIT_PATHS.iter().map(|p| (*p).to_owned()));
+            let mut probe = crate::ports::ExecRequest::new(argv).limited(128, Duration::from_secs(10));
+            probe.trusted_launch = true;
+            let result = bound.run(probe).await
+                .map_err(TaskWorktreeError::Execution)?;
+            let path = std::str::from_utf8(&result.stdout).ok().and_then(|s| s.strip_suffix('\n'));
+            Some(path.filter(|p| complete_read(&result) && crate::ports::TaskAgentPin::GIT_PATHS.contains(p))
+                .ok_or(TaskWorktreeError::Check)?.to_owned())
+        } else {
+            None
+        };
         let local_identity = match (host, connection) {
             (HostRef::Local, None) => identity,
             (HostRef::Saved(_), Some(generation)) => {
@@ -731,6 +749,7 @@ impl Projects {
         Ok((
             guard,
             crate::ports::TaskAgentPin {
+                posix_git,
                 symbolic_head,
                 directory,
                 git_link,

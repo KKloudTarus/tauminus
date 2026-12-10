@@ -3932,6 +3932,7 @@ mod tests {
         let replacement = b"ref: refs/heads/other\n";
         assert_eq!(std::fs::read(&head).unwrap(), selected);
         let pin = TaskAgentPin {
+            posix_git: Some("/usr/bin/git".into()),
             symbolic_head: "refs/heads/task/chosen".into(),
             directory: identity(&checkout),
             git_link: identity(&checkout.join(".git")),
