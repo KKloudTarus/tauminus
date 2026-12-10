@@ -1720,8 +1720,9 @@ async fn a_new_path_may_keep_the_project_s_own_folder_but_not_take_another() {
 
 mod forge_tokens {
     use super::*;
-    use crate::forge_credentials::tests::{TOKEN, rig as forge_rig};
+    use crate::forge_credentials::tests::{OTHER_TOKEN, TOKEN, other_record, rig as forge_rig};
     use crate::forge_credentials::{ForgeCredentialError, ForgeService, ForgeToken};
+    use crate::state::StateStore as _;
 
     const LINEAR: &str = "6622a0fa-7fc7-432a-9f73-e4f0a08c6365";
 
@@ -1878,5 +1879,107 @@ mod forge_tokens {
         assert_eq!(next, None);
         assert!(r.exec.count() > before);
         no_token_outside_the_reader(&r, "linear", "LINEAR_API_KEY");
+    }
+
+    fn linear_reply() -> String {
+        serde_json::json!({"data":{"project":{"id":LINEAR,"issues":{
+            "nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})
+        .to_string()
+    }
+
+    /// The token the last `linear` call carried.
+    fn last_linear_token(r: &Rig) -> Option<String> {
+        let calls = r.exec.calls.lock().unwrap();
+        let (_, request) = calls
+            .iter()
+            .rev()
+            .find(|(_, request)| request.argv.first().is_some_and(|a| a == "linear"))
+            .unwrap();
+        request
+            .env
+            .iter()
+            .find(|(name, _)| name == "LINEAR_API_KEY")
+            .map(|(_, value)| value.clone())
+    }
+
+    #[tokio::test]
+    async fn each_project_passes_its_own_record_and_one_without_uses_the_device_default() {
+        let r = rig().await;
+        r.folders.set(&HostRef::Local, "/srv/web", Ok(()));
+        r.folders.set(&HostRef::Local, "/srv/docs", Ok(()));
+        let mut ids = Vec::new();
+        for path in ["/srv/api", "/srv/web", "/srv/docs"] {
+            r.exec.repo(path, Some("main"));
+            ids.push(add(&r, &HostRef::Local, path).await.unwrap().project.id);
+        }
+        let (forge, device) = forge_rig(TOKEN).await;
+        let other = other_record(&forge).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        // api names the device's record itself, web another one, docs none.
+        forge
+            .credentials
+            .set_choice(ForgeService::Linear, &ids[0], Some(&device))
+            .await
+            .unwrap();
+        forge
+            .credentials
+            .set_choice(ForgeService::Linear, &ids[1], Some(&other))
+            .await
+            .unwrap();
+        r.exec.answer("config", Ok(ok(0, &format!("{LINEAR}\n"))));
+        r.exec.answer("api", Ok(ok(0, &linear_reply())));
+        for (id, path, token) in [
+            (&ids[0], "/srv/api", TOKEN),
+            (&ids[1], "/srv/web", OTHER_TOKEN),
+            (&ids[2], "/srv/docs", TOKEN),
+        ] {
+            r.exec.repo(path, Some("main"));
+            r.projects
+                .linear_issues(id, path, None, None)
+                .await
+                .unwrap();
+            assert_eq!(last_linear_token(&r).as_deref(), Some(token), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_drops_its_own_record() {
+        let r = rig().await;
+        r.exec.repo("/srv/api", Some("main"));
+        let project = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+        let (forge, _) = forge_rig(TOKEN).await;
+        let other = other_record(&forge).await;
+        r.projects
+            .attach_forge_credentials(Arc::clone(&forge.credentials) as _);
+        for service in [ForgeService::Github, ForgeService::Linear] {
+            forge
+                .credentials
+                .set_choice(service, &project.id, Some(&other))
+                .await
+                .unwrap();
+        }
+        let notes = DiffNotes::new(Arc::new(crate::state::MemoryStateStore::new()));
+        r.projects.remove(&project.id, &notes).await.unwrap();
+        for service in [ForgeService::Github, ForgeService::Linear] {
+            assert_eq!(
+                forge
+                    .credentials
+                    .choice(service, &project.id)
+                    .await
+                    .unwrap()
+                    .project,
+                None
+            );
+        }
+        assert!(
+            forge
+                .state
+                .settings()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(id, _)| !id.starts_with(crate::forge_credentials::PROJECT_ROW))
+        );
     }
 }

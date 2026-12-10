@@ -17,6 +17,7 @@ mod diff_notes;
 mod drops;
 mod files;
 mod fill;
+mod forge_credentials;
 mod forwards;
 mod fs;
 mod git;
@@ -170,6 +171,8 @@ macro_rules! registered_commands {
             projects::project_check,
             projects::project_linear_issues,
             projects::project_github_issues,
+            forge_credentials::project_forge_credential,
+            forge_credentials::project_forge_credential_set,
             projects::project_task_worktrees,
             projects::project_create_worktree,
             projects::project_worktree_setup,
@@ -677,6 +680,7 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
         access: None,
     });
     app.manage(agent_tokens::AgentTokensState(None));
+    app.manage(forge_credentials::ForgeCredentialsState(None));
     app.manage(projects::ProjectsState::Unavailable(format!(
         "the saved hosts could not be read: {reason}"
     )));
@@ -804,20 +808,32 @@ fn manage_projects<R: tauri::Runtime>(
     Some(saved)
 }
 
-/// The issue readers sign in with the vault record this device chose (spec
-/// 29-R1). Without settings they keep the CLIs' own sign-in.
+/// The issue readers sign in with the vault record the project or this
+/// device chose (spec 29-R1). Without settings they keep the CLIs' own
+/// sign-in.
 fn attach_forge_credentials<R: tauri::Runtime>(
     app: &tauri::App<R>,
     state: &projects::ProjectsState,
     vault: Arc<Vault>,
 ) {
-    if let (projects::ProjectsState::Ready(projects), settings::Settings::Ready(book)) =
-        (state, &*app.state::<settings::Settings>())
-    {
-        projects.attach_forge_credentials(Arc::new(
-            tauminus_app::forge_credentials::VaultForgeCredentials::new(Arc::clone(book), vault),
-        ));
-    }
+    let credentials =
+        if let (projects::ProjectsState::Ready(projects), settings::Settings::Ready(book)) =
+            (state, &*app.state::<settings::Settings>())
+        {
+            // A project's own choice is a state.db row; without the file only
+            // the device's choice applies.
+            let credentials =
+                Arc::new(tauminus_app::forge_credentials::VaultForgeCredentials::new(
+                    Arc::clone(book),
+                    vault,
+                    app.state::<settings::StateDb>().store.clone().ok(),
+                ));
+            projects.attach_forge_credentials(Arc::clone(&credentials) as _);
+            Some(credentials)
+        } else {
+            None
+        };
+    app.manage(forge_credentials::ForgeCredentialsState(credentials));
 }
 
 /// Agent tokens go to a host only through the reviewed copy and the system

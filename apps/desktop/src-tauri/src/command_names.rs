@@ -82,6 +82,8 @@ const COMMANDS: &[&str] = &[
     "project_check",
     "project_linear_issues",
     "project_github_issues",
+    "project_forge_credential",
+    "project_forge_credential_set",
     "project_task_worktrees",
     "project_create_worktree",
     "project_worktree_setup",

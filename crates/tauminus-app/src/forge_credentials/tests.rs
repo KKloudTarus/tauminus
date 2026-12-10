@@ -10,8 +10,14 @@ use crate::vault::IdentityInput;
 use crate::vault::tests::{secret, vault};
 
 pub(crate) const TOKEN: &str = "ghp_fixtureForgeToken0123456789";
+pub(crate) const OTHER_TOKEN: &str = "ghp_fixtureOtherProjectToken42";
+
+pub(crate) fn api() -> ProjectId {
+    ProjectId::parse("api").unwrap()
+}
 
 pub(crate) struct Rig {
+    pub(crate) state: Arc<MemoryStateStore>,
     pub(crate) vault: Arc<Vault>,
     pub(crate) settings: Arc<SettingsBook>,
     pub(crate) credentials: Arc<VaultForgeCredentials>,
@@ -30,11 +36,12 @@ pub(crate) async fn rig(password: &str) -> (Rig, String) {
         })
         .await
         .unwrap();
+    let state = Arc::new(MemoryStateStore::new());
     let settings = Arc::new(
         SettingsBook::open(
             Registry::builtin(),
             Arc::new(MemorySettingsStore::new()),
-            Arc::new(MemoryStateStore::new()),
+            Arc::clone(&state) as Arc<dyn StateStore>,
         )
         .await
         .unwrap(),
@@ -48,9 +55,11 @@ pub(crate) async fn rig(password: &str) -> (Rig, String) {
     let credentials = Arc::new(VaultForgeCredentials::new(
         Arc::clone(&settings),
         Arc::clone(&vault),
+        Some(Arc::clone(&state) as Arc<dyn StateStore>),
     ));
     (
         Rig {
+            state,
             vault,
             settings,
             credentials,
@@ -72,7 +81,7 @@ async fn no_record_chosen_leaves_the_cli_to_its_own_sign_in() {
         .unwrap();
     assert!(
         rig.credentials
-            .token(ForgeService::Github)
+            .token(ForgeService::Github, &api())
             .await
             .unwrap()
             .is_none()
@@ -81,7 +90,7 @@ async fn no_record_chosen_leaves_the_cli_to_its_own_sign_in() {
     rig.vault.lock().await;
     assert!(
         rig.credentials
-            .token(ForgeService::Github)
+            .token(ForgeService::Github, &api())
             .await
             .unwrap()
             .is_none()
@@ -93,7 +102,12 @@ async fn the_chosen_record_gives_its_password_and_never_prints_it() {
     let (rig, id) = rig(TOKEN).await;
     assert_eq!(rig.credentials.chosen(ForgeService::Linear), Some(id));
     for service in [ForgeService::Github, ForgeService::Linear] {
-        let token = rig.credentials.token(service).await.unwrap().unwrap();
+        let token = rig
+            .credentials
+            .token(service, &api())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(token.expose(), TOKEN);
         assert!(!format!("{token:?}").contains(TOKEN));
     }
@@ -105,7 +119,7 @@ async fn a_locked_vault_asks_for_an_unlock() {
     rig.vault.lock().await;
     let error = rig
         .credentials
-        .token(ForgeService::Linear)
+        .token(ForgeService::Linear, &api())
         .await
         .unwrap_err();
     assert_eq!(error, ForgeCredentialError::Locked(ForgeService::Linear));
@@ -118,7 +132,7 @@ async fn a_deleted_or_empty_record_is_missing() {
     rig.vault.delete_identity(id).await.unwrap();
     assert_eq!(
         rig.credentials
-            .token(ForgeService::Github)
+            .token(ForgeService::Github, &api())
             .await
             .unwrap_err(),
         ForgeCredentialError::Missing(ForgeService::Github)
@@ -141,7 +155,7 @@ async fn a_deleted_or_empty_record_is_missing() {
         .unwrap();
     assert_eq!(
         rig.credentials
-            .token(ForgeService::Github)
+            .token(ForgeService::Github, &api())
             .await
             .unwrap_err(),
         ForgeCredentialError::Missing(ForgeService::Github)
@@ -154,7 +168,7 @@ async fn a_secret_that_is_not_one_word_is_refused_without_repeating_it() {
     let (rig, _) = rig(quoted).await;
     let error = rig
         .credentials
-        .token(ForgeService::Github)
+        .token(ForgeService::Github, &api())
         .await
         .unwrap_err();
     assert_eq!(error, ForgeCredentialError::NotToken(ForgeService::Github));
@@ -171,4 +185,129 @@ fn the_choice_is_a_device_setting_that_never_syncs() {
         assert!(!def.host, "{}", def.id);
         assert_eq!(def.sync, SyncPolicy::Local, "{}", def.id);
     }
+}
+
+/// A second record, for a project's own choice.
+pub(crate) async fn other_record(rig: &Rig) -> String {
+    rig.vault
+        .save_identity(IdentityInput {
+            name: "Other bot".into(),
+            password: Some(secret(OTHER_TOKEN)),
+            ..IdentityInput::default()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_project_choice_wins_over_the_device_and_goes_back_to_it() {
+    let (rig, device) = rig(TOKEN).await;
+    let other = other_record(&rig).await;
+    let web = ProjectId::parse("web").unwrap();
+    let choice = rig
+        .credentials
+        .set_choice(ForgeService::Github, &web, Some(&other))
+        .await
+        .unwrap();
+    assert_eq!(
+        choice,
+        ForgeChoice {
+            project: Some(other.clone()),
+            device: Some(device.clone())
+        }
+    );
+    let token = |project: ProjectId| {
+        let credentials = Arc::clone(&rig.credentials);
+        async move {
+            credentials
+                .token(ForgeService::Github, &project)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose()
+                .to_owned()
+        }
+    };
+    assert_eq!(token(web.clone()).await, OTHER_TOKEN);
+    assert_eq!(
+        token(api()).await,
+        TOKEN,
+        "no override: the device's record"
+    );
+    // Linear keeps the device's record: a choice is per service.
+    assert_eq!(
+        rig.credentials
+            .token(ForgeService::Linear, &web)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        TOKEN
+    );
+    let back = rig
+        .credentials
+        .set_choice(ForgeService::Github, &web, None)
+        .await
+        .unwrap();
+    assert_eq!(back.project, None);
+    assert_eq!(token(web).await, TOKEN);
+}
+
+#[tokio::test]
+async fn a_project_choice_is_a_device_row_the_settings_book_ignores() {
+    let (rig, _) = rig(TOKEN).await;
+    let other = other_record(&rig).await;
+    rig.credentials
+        .set_choice(ForgeService::Linear, &api(), Some(&other))
+        .await
+        .unwrap();
+    let rows = rig.state.settings().await.unwrap();
+    assert!(rows.contains(&("forge.project.linear.api".to_owned(), other.clone())));
+    // The book reopens over the same state.db and lists no such setting.
+    let book = SettingsBook::open(
+        Registry::builtin(),
+        Arc::new(MemorySettingsStore::new()),
+        Arc::clone(&rig.state) as Arc<dyn StateStore>,
+    )
+    .await
+    .unwrap();
+    assert!(
+        book.entries(None)
+            .iter()
+            .all(|entry| !entry.def.id.starts_with(PROJECT_ROW))
+    );
+    // A bad id is refused before anything is written.
+    assert_eq!(
+        rig.credentials
+            .set_choice(ForgeService::Linear, &api(), Some("not an id!"))
+            .await,
+        Err(ForgeCredentialError::BadRecord)
+    );
+    rig.credentials.forget_project(&api()).await.unwrap();
+    assert!(
+        rig.state
+            .settings()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(id, _)| !id.starts_with(PROJECT_ROW))
+    );
+}
+
+#[tokio::test]
+async fn a_locked_vault_asks_for_an_unlock_for_a_project_choice_too() {
+    let (rig, _) = rig(TOKEN).await;
+    let other = other_record(&rig).await;
+    rig.credentials
+        .set_choice(ForgeService::Github, &api(), Some(&other))
+        .await
+        .unwrap();
+    rig.vault.lock().await;
+    assert_eq!(
+        rig.credentials
+            .token(ForgeService::Github, &api())
+            .await
+            .unwrap_err(),
+        ForgeCredentialError::Locked(ForgeService::Github)
+    );
 }

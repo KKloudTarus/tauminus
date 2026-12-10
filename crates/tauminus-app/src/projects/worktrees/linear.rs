@@ -157,7 +157,7 @@ impl Projects {
             return Err(TaskWorktreeError::LinearIssues);
         }
         // Before any process starts: a locked vault runs nothing.
-        let token = self.forge_token(ForgeService::Linear).await?;
+        let token = self.forge_token(ForgeService::Linear, id).await?;
         let root = self.local_task_root(id, Some(expected_path)).await?;
         drop(self.hold_task_project(id, &root).await?);
         let configured = self.linear_project(&root).await?;

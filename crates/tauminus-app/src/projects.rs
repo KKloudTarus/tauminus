@@ -690,6 +690,14 @@ impl Projects {
         if notes.clear(id.as_str().to_owned()).await? == 0 && !removed {
             return Err(ProjectError::NoSuch(id.clone()).into());
         }
+        // Its own forge records go with it. The project is gone either way,
+        // so a failure here is logged, not returned: an orphan row names a
+        // project id that no longer exists.
+        if let Some(forge) = self.forge.get()
+            && let Err(error) = forge.forget_project(id).await
+        {
+            tracing::warn!(%error, "a removed project's forge records were kept");
+        }
         Ok(())
     }
 
@@ -838,14 +846,15 @@ impl Projects {
         let _ = self.forge.set(credentials);
     }
 
-    /// The token chosen for `service`, read before the reader runs. `None`
-    /// leaves the CLI to its own sign-in.
+    /// The token `project` reads `service` with: its own record, else this
+    /// device's. `None` leaves the CLI to its own sign-in.
     pub(crate) async fn forge_token(
         &self,
         service: ForgeService,
+        project: &ProjectId,
     ) -> Result<Option<ForgeToken>, ForgeCredentialError> {
         match self.forge.get() {
-            Some(credentials) => credentials.token(service).await,
+            Some(credentials) => credentials.token(service, project).await,
             None => Ok(None),
         }
     }

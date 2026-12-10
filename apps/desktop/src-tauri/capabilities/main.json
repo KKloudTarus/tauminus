@@ -73,6 +73,8 @@
     "allow-project-check",
     "allow-project-linear-issues",
     "allow-project-github-issues",
+    "allow-project-forge-credential",
+    "allow-project-forge-credential-set",
     "allow-project-task-worktrees",
     "allow-project-create-worktree",
     "allow-project-worktree-setup",

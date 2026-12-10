@@ -35,7 +35,9 @@ impl TaskCheckout {
         pr: &str,
     ) -> Result<String, TaskWorktreeError> {
         // Before any process starts: a locked vault runs nothing.
-        let token = projects.forge_token(ForgeService::Github).await?;
+        let token = projects
+            .forge_token(ForgeService::Github, &self.project)
+            .await?;
         let before = self.review_source(branch, head).await?;
         let (id, path, identity) = (
             self.project.clone(),

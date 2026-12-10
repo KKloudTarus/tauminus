@@ -390,7 +390,7 @@ impl Projects {
             return Err(TaskWorktreeError::IssueList);
         }
         // Before any process starts: a locked vault runs nothing.
-        let token = self.forge_token(ForgeService::Github).await?;
+        let token = self.forge_token(ForgeService::Github, id).await?;
         let root = self.local_task_root(id, Some(expected_path)).await?;
         let bound = self
             .exec
