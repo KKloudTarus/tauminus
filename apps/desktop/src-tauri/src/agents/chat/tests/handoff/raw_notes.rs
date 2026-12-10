@@ -170,14 +170,52 @@ impl Handoff<'_> {
                 first_line.push_str(pasted.strip_suffix('\\').unwrap());
             } else {
                 write_keys("\\");
-                if self.scenario == "escaped-enter-backspace" {
-                    write_keys("q");
-                    write_keys("\x7f");
+                match self.scenario {
+                    "escaped-enter-backspace" | "escaped-enter-utf8-backspace" => {
+                        write_keys(if self.scenario == "escaped-enter-backspace" {
+                            "q"
+                        } else {
+                            "é"
+                        });
+                        write_keys("\x7f");
+                    }
+                    "escaped-enter-left" => {
+                        write_keys("q");
+                        write_keys("\x1b[D");
+                    }
+                    "escaped-enter-grapheme-left" => {
+                        write_keys("e\u{301}q");
+                        write_keys("\x1b[D\x1b[D");
+                    }
+                    _ => {}
                 }
             }
             write_keys("\r");
+            let suffix = match self.scenario {
+                "escaped-enter-left" => "q",
+                "escaped-enter-grapheme-left" => "e\u{301}q",
+                _ => "",
+            };
+            let expected = format!("{}\n{first_line}\n{suffix}", first_line.len() + 1);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if fs::read(self.folder.join("continued-draft")).unwrap_or_default()
+                    == expected.as_bytes()
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "PTY editor did not reach {expected:?}"
+                );
+                std::thread::yield_now();
+            }
             self.save_note(None, 1, "note pasted into unfinished prompt");
             let draft_note = self.prepare_notes();
+            eprintln!(
+                "Raw draft witness {}",
+                json!({"case":self.scenario,"editor":format!("{first_line}\n{suffix}"),"cursorByte":first_line.len()+1,"revision":draft_note["notes"]})
+            );
             assert!(
                 self.raw_receipt(&raw, &draft_note)
                     .expect("the fresh note is eligible in the edited draft")
@@ -192,7 +230,7 @@ impl Handoff<'_> {
                 .as_str()
                 .unwrap()
                 .trim_end_matches(['\r', '\n']);
-            let prompt = format!("{first_line}\n{body}second line");
+            let prompt = format!("{first_line}\n{body}second line{suffix}");
             call(
                 &self.app,
                 "session_write",
@@ -205,10 +243,16 @@ impl Handoff<'_> {
                 wire.as_bytes()
             );
             let after = fs::read_to_string(stops).unwrap();
-            assert_eq!(
-                after.strip_prefix(&before).unwrap(),
-                format!("{}\n", json!(prompt))
+            eprintln!(
+                "Raw Stop witness {}",
+                json!({"case":self.scenario,"stops":after.strip_prefix(&before),"wire":wire,"consumed":draft_note["notes"]})
             );
+            let stopped: Vec<String> =
+                serde_json::Deserializer::from_str(after.strip_prefix(&before).unwrap())
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(stopped, [prompt]);
         } else {
             self.acknowledge(session, multiline);
         }
@@ -224,6 +268,10 @@ impl Handoff<'_> {
         self.verify_guarded_paste(&raw, &note, &mut wire, &Value::Null);
         assert_eq!(self.consume_notes(&note["notes"]), 1);
         assert!(self.prepare_notes().is_null());
+        eprintln!(
+            "Raw post-Stop witness {}",
+            json!({"case":self.scenario,"wire":wire,"consumed":note["notes"]})
+        );
         call(&self.app, "session_close", json!({"id":session})).unwrap();
     }
 

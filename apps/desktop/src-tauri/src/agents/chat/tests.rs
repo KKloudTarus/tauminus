@@ -40,6 +40,16 @@ fn fixture(root: &Path) -> PathBuf {
 #include <stdio.h>
 #include <unistd.h>
 #include <string.h>
+#include <pango/pango.h>
+// Use the desktop text stack as an independent editor for the PTY witness.
+static size_t previous_cursor(const char *input, size_t cursor) {
+    if(!cursor)return 0;
+    int index=g_utf8_strlen(input,cursor);
+    PangoLogAttr attrs[4097];
+    pango_get_log_attrs(input,cursor,-1,NULL,attrs,index+1);
+    do { index--; } while(index>0 && !attrs[index].is_cursor_position);
+    return g_utf8_offset_to_pointer(input,index)-input;
+}
 static int raw_input(void) {
     struct termios term;
     if(tcgetattr(STDIN_FILENO,&term))return -1;
@@ -75,28 +85,46 @@ int main(int argc, char **argv) {
     for(;;){
         if(multiline){
             const char begin[]="\033[200~", end[]="\033[201~";
-            size_t n=0, paste_start=0; int byte, in_paste=0;
+            size_t n=0, cursor=0, paste_start=0; int byte, in_paste=0;
             while((byte=getchar())!=EOF){
                 if(!in_paste && (byte==127 || byte==8)){
-                    if(n)n--;
+                    size_t from=cursor;
+                    if(from) {
+                        from=previous_cursor(input,cursor);
+                        memmove(input+from,input+cursor,n-cursor);
+                        n-=cursor-from;
+                        cursor=from;
+                    }
                     continue;
                 }
                 if(!in_paste && byte=='\r'){
-                    if(!n || input[n-1]!='\\')break;
-                    input[n-1]='\n';
+                    if(!cursor || input[cursor-1]!='\\')break;
+                    input[cursor-1]='\n';
+                    FILE *draft=fopen("continued-draft","wb");
+                    if(!draft || fprintf(draft,"%zu\n",cursor)<0 ||
+                       fwrite(input,1,n,draft)!=n || fclose(draft))return 97;
                     continue;
                 }
                 if(n+1>=sizeof input)return 96;
-                input[n++]=(char)byte;
+                memmove(input+cursor+1,input+cursor,n-cursor);
+                input[cursor++]=(char)byte;
+                n++;
                 size_t mark=sizeof begin-1;
-                if(!in_paste && n>=mark && !memcmp(input+n-mark,begin,mark)){
-                    paste_start=n-mark;
+                if(!in_paste && cursor>=3 && !memcmp(input+cursor-3,"\033[D",3)){
+                    memmove(input+cursor-3,input+cursor,n-cursor);
+                    cursor-=3;
+                    n-=3;
+                    cursor=previous_cursor(input,cursor);
+                }else if(!in_paste && cursor>=mark && !memcmp(input+cursor-mark,begin,mark)){
+                    paste_start=cursor-mark;
                     in_paste=1;
-                }else if(in_paste && n>=paste_start+2*mark && !memcmp(input+n-mark,end,mark)){
+                }else if(in_paste && cursor>=paste_start+2*mark && !memcmp(input+cursor-mark,end,mark)){
                     FILE *wire=fopen("raw-pastes","ab");
-                    size_t length=n-paste_start;
+                    size_t length=cursor-paste_start;
                     if(!wire || fwrite(input+paste_start,1,length,wire)!=length || fclose(wire))return 97;
                     memmove(input+paste_start,input+paste_start+mark,length-2*mark);
+                    memmove(input+cursor-2*mark,input+cursor,n-cursor);
+                    cursor-=2*mark;
                     n-=2*mark;
                     in_paste=0;
                 }
@@ -131,9 +159,19 @@ int main(int argc, char **argv) {
 "#,
     )
     .unwrap();
+    let pango = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "pango"])
+        .output()
+        .unwrap();
+    assert!(pango.status.success());
     assert!(
         Command::new("cc")
             .arg(&source)
+            .args(
+                std::str::from_utf8(&pango.stdout)
+                    .unwrap()
+                    .split_whitespace()
+            )
             .arg("-o")
             .arg(&program)
             .status()
@@ -449,6 +487,9 @@ fn actual_foreground_and_sdk_processes_handoff_the_same_project_and_conversation
         "escaped-enter",
         "escaped-enter-backspace",
         "escaped-enter-paste",
+        "escaped-enter-left",
+        "escaped-enter-utf8-backspace",
+        "escaped-enter-grapheme-left",
         "replay-stop",
         "conflicting-replay",
         "overlap-complete",

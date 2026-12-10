@@ -1,16 +1,50 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::VecDeque;
+use icu_properties::props::{ExtendedPictographic, GraphemeClusterBreak, IndicConjunctBreak};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use tauminus_domain::TerminalSize;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Remember only backslash positions in the known text before the cursor. Erasing
-/// ordinary characters can expose a backslash across any number of PTY writes.
+// Keep editing boundaries and literal backslashes without storing the user's text.
+// Representatives have the same Unicode grapheme-break properties as the input.
+fn edit_symbol(ch: char) -> char {
+    use GraphemeClusterBreak as G;
+    use IndicConjunctBreak as I;
+    match ch {
+        '\\' | '\n' => return ch,
+        _ if ch.is_ascii() => return 'x',
+        _ => {}
+    }
+    let indic = CodePointMapData::<I>::new().get(ch);
+    match CodePointMapData::<G>::new().get(ch) {
+        G::Other if indic == I::Consonant => 'क',
+        G::Other if CodePointSetData::new::<ExtendedPictographic>().contains(ch) => '😀',
+        G::Other => 'x',
+        G::Extend if indic == I::Linker => '\u{94d}',
+        G::Extend if indic == I::Extend => '\u{301}',
+        G::Extend => '\u{200c}',
+        G::ZWJ => '\u{200d}',
+        G::SpacingMark => '\u{903}',
+        G::Prepend => '\u{600}',
+        G::RegionalIndicator => '🇦',
+        G::L => '\u{1100}',
+        G::V => '\u{1161}',
+        G::T => '\u{11a8}',
+        G::LV => '가',
+        G::LVT => '각',
+        _ => '\u{0}',
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RawDraft {
-    length: usize,
-    backslashes: VecDeque<usize>,
+    symbols: String,
+    cursor: usize,
+    unknown_edges: bool,
     size: TerminalSize,
+    submissions: u64,
+    application_cursor: bool,
 }
 
 impl RawDraft {
@@ -26,47 +60,46 @@ impl RawDraft {
     }
 
     pub(super) fn forget_prefix(&mut self) {
-        self.length = 0;
-        self.backslashes.clear();
+        self.symbols.clear();
+        self.cursor = 0;
+        self.unknown_edges = true;
+        self.application_cursor = false;
     }
 
-    fn insert(&mut self, byte: u8) {
-        if byte == b'\\' {
-            if self.backslashes.len() == 128 {
-                self.backslashes.pop_front();
-            }
-            self.backslashes.push_back(self.length);
+    fn insert(&mut self, ch: char) {
+        let symbol = edit_symbol(ch);
+        if self.symbols.len() + symbol.len_utf8() > 8192 {
+            self.forget_prefix();
         }
-        self.length = self.length.saturating_add(1);
+        self.symbols.insert(self.cursor, symbol);
+        self.cursor += symbol.len_utf8();
     }
 
-    fn erase(&mut self) -> bool {
-        self.length = self.length.saturating_sub(1);
-        if self.backslashes.back() == Some(&self.length) {
-            self.backslashes.pop_back();
-            return true;
+    fn left(&mut self, erase: bool) {
+        if let Some((at, _)) = self.symbols[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+        {
+            if erase {
+                self.symbols.drain(at..self.cursor);
+            }
+            self.cursor = at;
+        } else if self.unknown_edges {
+            self.forget_prefix();
         }
-        false
     }
 
-    /// Returns true only for a carriage return counted as a submission.
-    pub(super) fn key(&mut self, byte: u8) -> bool {
-        match byte {
-            b'\r' => {
-                if !self.erase() {
-                    self.forget_prefix();
-                    return true;
-                }
-                self.insert(b'\n');
-            }
-            0x08 | 0x7f => {
-                self.erase();
-            }
-            b'\n' | b' '..=b'~' => self.insert(byte),
-            // A cursor command or an unknown grapheme edit breaks the known suffix.
-            _ => self.forget_prefix(),
+    fn right(&mut self) {
+        if let Some(next) = self.symbols[self.cursor..].graphemes(true).next() {
+            self.cursor += next.len();
+        } else if self.unknown_edges {
+            self.forget_prefix();
         }
-        false
+    }
+
+    pub(super) fn keys(&mut self, parser: &mut vte::Parser, bytes: &[u8]) -> u64 {
+        parser.advance(self, bytes);
+        std::mem::take(&mut self.submissions)
     }
 
     pub(super) fn paste(&mut self, body: &[u8]) {
@@ -92,10 +125,121 @@ impl RawDraft {
                 return;
             }
             match ch {
-                '\n' | ' '..='~' => self.insert(ch as u8),
-                '\t' => self.length = self.length.saturating_add(4),
+                '\t' => (0..4).for_each(|_| self.insert(' ')),
+                '\n' => self.insert(ch),
+                _ if ch.is_control() => self.forget_prefix(),
+                _ => self.insert(ch),
+            }
+        }
+    }
+}
+
+impl vte::Perform for RawDraft {
+    fn print(&mut self, ch: char) {
+        if std::mem::take(&mut self.application_cursor) {
+            match ch {
+                'D' => self.left(false),
+                'C' => self.right(),
                 _ => self.forget_prefix(),
             }
+        } else if ch == '\x7f' {
+            self.left(true);
+        } else {
+            self.insert(ch);
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        self.application_cursor = false;
+        match byte {
+            b'\r' if self.symbols[..self.cursor].ends_with('\\') => {
+                self.symbols
+                    .replace_range(self.cursor - 1..self.cursor, "\n");
+            }
+            b'\r' => {
+                self.submissions += 1;
+                self.forget_prefix();
+                self.unknown_edges = false;
+            }
+            b'\n' => self.insert('\n'),
+            0x08 => self.left(true),
+            _ => self.forget_prefix(),
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        self.application_cursor = false;
+        if ignore
+            || !intermediates.is_empty()
+            || params.len() != 1
+            || !matches!(params.iter().next(), Some([0] | [1]))
+        {
+            self.forget_prefix();
+            return;
+        }
+        match action {
+            'D' => self.left(false),
+            'C' => self.right(),
+            _ => self.forget_prefix(),
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() && byte == b'O' {
+            self.application_cursor = true;
+        } else {
+            self.forget_prefix();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_and_grapheme_edits_classify_enter_across_packet_boundaries() {
+        for (keys, submissions) in [
+            ("first\\q\x1b[D\r", 0),
+            ("first\\q\x1b[D\x1b[C\r", 1),
+            ("first\\q\x1bOD\r", 0),
+            ("first\\é\x7f\r", 0),
+            ("first\\e\u{301}q\x1b[D\x1b[D\r", 0),
+            ("first\\e\u{301}\x7f\r", 0),
+            ("first\\👩‍💻\x7f\r", 0),
+            ("first\\🇫🇷\x7f\r", 0),
+            ("first\\\u{301}\x7f\r", 1),
+            ("first\\q\x1b[D\x7f\r", 1),
+            ("first\\q\x1b[D\rp\x1b[C\r", 1),
+            ("ordinary\r", 1),
+        ] {
+            let bytes = keys.as_bytes();
+            for split in 0..=bytes.len() {
+                let mut draft = RawDraft::default();
+                let mut parser = vte::Parser::default();
+                let first = draft.keys(&mut parser, &bytes[..split]);
+                assert_eq!(
+                    first + draft.keys(&mut parser, &bytes[split..]),
+                    submissions,
+                    "{keys:?} at {split}"
+                );
+            }
+            let mut draft = RawDraft::default();
+            let mut parser = vte::Parser::default();
+            assert_eq!(
+                bytes
+                    .chunks(1)
+                    .map(|part| draft.keys(&mut parser, part))
+                    .sum::<u64>(),
+                submissions,
+                "{keys:?} byte by byte"
+            );
         }
     }
 }

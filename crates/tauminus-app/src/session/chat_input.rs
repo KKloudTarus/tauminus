@@ -46,6 +46,7 @@ struct Input {
     raw_epoch: u64,
     pending_stops: u64,
     raw_draft: RawDraft,
+    raw_keys: vte::Parser,
     paste_delivered: Option<Arc<AtomicBool>>,
     uncertain: bool,
     touched: bool,
@@ -188,12 +189,14 @@ impl ChatInput {
             state.raw_draft.paste(body);
         } else {
             state.touched |= !data.is_empty();
-            for &byte in data {
-                if state.raw_draft.key(byte) {
-                    state.raw_epoch = state.raw_epoch.saturating_add(1);
-                    state.pending_stops = state.pending_stops.saturating_add(1);
-                }
-            }
+            let Input {
+                raw_keys,
+                raw_draft,
+                ..
+            } = &mut *state;
+            let submissions = raw_draft.keys(raw_keys, data);
+            state.raw_epoch = state.raw_epoch.saturating_add(submissions);
+            state.pending_stops = state.pending_stops.saturating_add(submissions);
         }
         for &byte in data {
             if matches!(state.phase, Phase::Ambiguous) {
