@@ -45,11 +45,12 @@ impl RawProof {
         raw: &mut LocalShell,
         context: &Prepared,
         id: &AgentRef,
+        size: TerminalSize,
     ) -> Option<Arc<Self>> {
         #[cfg(target_os = "linux")]
         {
             let baseline = evidence::Baseline::capture(context, id.as_str());
-            let input = Arc::new(tauminus_app::ChatInput::default());
+            let input = Arc::new(tauminus_app::ChatInput::new(size));
             Some(Arc::new(Self {
                 stop: stop::Stop::install(raw, Arc::clone(&input), id.as_str().to_owned())?,
                 input,
@@ -58,7 +59,7 @@ impl RawProof {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (raw, context, id);
+            let _ = (raw, context, id, size);
             None
         }
     }
@@ -1001,7 +1002,7 @@ pub(crate) async fn agent_chat_resume_raw(
     if slot.live.has_changed().is_err() {
         return Err(refused("The chat was closed."));
     }
-    let proof = RawProof::install(&mut process, context, &id);
+    let proof = RawProof::install(&mut process, context, &id, size);
     let shells = shells.inner().clone();
     let stream = tauri::async_runtime::spawn_blocking(move || shells.launch_agent(&process, size))
         .await

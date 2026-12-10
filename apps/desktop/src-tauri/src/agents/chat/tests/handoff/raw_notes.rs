@@ -142,22 +142,47 @@ impl Handoff<'_> {
         let session = &raw["session"];
         self.acknowledge(session, "enable multiline input");
         let multiline = "first line\nsecond line";
-        if self.scenario == "escaped-enter" {
+        let mut wire = String::new();
+        if self.scenario.starts_with("escaped-enter") {
             let stops = self.folder.join("stopped-prompts");
             let before = fs::read_to_string(&stops).unwrap();
-            for keys in ["first line", "\\", "\r"] {
+            let write_keys = |keys: &str| {
                 call(
                     &self.app,
                     "session_write",
                     json!({"id":session,"data":keys}),
                 )
                 .unwrap();
-            }
+            };
+            let mut first_line = String::from("first line");
+            write_keys(&first_line);
             self.report_prompt(&raw, 1, HookReport::Idle);
+            if self.scenario == "escaped-enter-paste" {
+                self.save_note(None, 1, "inline note ending in \\");
+                let note = self.prepare_notes();
+                assert!(self.raw_receipt(&raw, &note).unwrap().is_null());
+                self.verify_guarded_paste(&raw, &note, &mut wire, &Value::Null);
+                assert_eq!(self.consume_notes(&note["notes"]), 1);
+                let pasted = note["payload"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches(['\r', '\n']);
+                first_line.push_str(pasted.strip_suffix('\\').unwrap());
+            } else {
+                write_keys("\\");
+                if self.scenario == "escaped-enter-backspace" {
+                    write_keys("q");
+                    write_keys("\x7f");
+                }
+            }
+            write_keys("\r");
             self.save_note(None, 1, "note pasted into unfinished prompt");
             let draft_note = self.prepare_notes();
-            assert!(self.raw_receipt(&raw, &draft_note).unwrap().is_null());
-            let mut wire = String::new();
+            assert!(
+                self.raw_receipt(&raw, &draft_note)
+                    .expect("the fresh note is eligible in the edited draft")
+                    .is_null()
+            );
             self.verify_guarded_paste(&raw, &draft_note, &mut wire, &Value::Null);
             assert_eq!(fs::read_to_string(&stops).unwrap(), before);
             assert_eq!(self.consume_notes(&draft_note["notes"]), 1);
@@ -167,7 +192,7 @@ impl Handoff<'_> {
                 .as_str()
                 .unwrap()
                 .trim_end_matches(['\r', '\n']);
-            let prompt = format!("first line\n{body}second line");
+            let prompt = format!("{first_line}\n{body}second line");
             call(
                 &self.app,
                 "session_write",
@@ -187,13 +212,16 @@ impl Handoff<'_> {
         } else {
             self.acknowledge(session, multiline);
         }
-        fs::write(self.folder.join("capture-pastes"), []).unwrap();
-        self.acknowledge(session, "subsequent ordinary turn");
+        if matches!(self.scenario, "multiline-raw" | "escaped-enter") {
+            fs::write(self.folder.join("capture-pastes"), []).unwrap();
+            self.acknowledge(session, "subsequent ordinary turn");
+            wire.clear();
+        }
         self.report_prompt(&raw, 2, HookReport::Idle);
         self.save_note(None, 1, "fresh note after multiline turn");
         let note = self.prepare_notes();
         assert!(self.raw_receipt(&raw, &note).unwrap().is_null());
-        self.verify_guarded_paste(&raw, &note, &mut String::new(), &Value::Null);
+        self.verify_guarded_paste(&raw, &note, &mut wire, &Value::Null);
         assert_eq!(self.consume_notes(&note["notes"]), 1);
         assert!(self.prepare_notes().is_null());
         call(&self.app, "session_close", json!({"id":session})).unwrap();

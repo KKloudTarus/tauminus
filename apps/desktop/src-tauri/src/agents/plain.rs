@@ -266,7 +266,7 @@ pub(crate) async fn agent_open_plain(
     };
     let proof = match (&mut launch, &prepared, &conversation) {
         (Start::Local(raw, None), Some(context), Some(id)) => {
-            super::chat::RawProof::install(raw, context, id)
+            super::chat::RawProof::install(raw, context, id, size)
         }
         _ => None,
     };

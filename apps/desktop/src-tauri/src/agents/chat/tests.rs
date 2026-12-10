@@ -77,6 +77,10 @@ int main(int argc, char **argv) {
             const char begin[]="\033[200~", end[]="\033[201~";
             size_t n=0, paste_start=0; int byte, in_paste=0;
             while((byte=getchar())!=EOF){
+                if(!in_paste && (byte==127 || byte==8)){
+                    if(n)n--;
+                    continue;
+                }
                 if(!in_paste && byte=='\r'){
                     if(!n || input[n-1]!='\\')break;
                     input[n-1]='\n';
@@ -324,7 +328,7 @@ if os.environ.get("TAUMINUS_CHAT_SENTINEL_CHILD")!="unproven" and not pathlib.Pa
     else:
         notify(event)
         case=os.environ.get("TAUMINUS_CHAT_SENTINEL_CHILD")
-        if case=="escaped-enter":
+        if case and case.startswith("escaped-enter"):
             with open("stopped-prompts","a") as f: print(json.dumps(body),file=f)
         if body=="ready" and case in ("replay-stop","conflicting-replay"):
             if case=="conflicting-replay": event["last_assistant_message"]="different reply"
@@ -443,6 +447,8 @@ fn actual_foreground_and_sdk_processes_handoff_the_same_project_and_conversation
         "first-current",
         "multiline-raw",
         "escaped-enter",
+        "escaped-enter-backspace",
+        "escaped-enter-paste",
         "replay-stop",
         "conflicting-replay",
         "overlap-complete",

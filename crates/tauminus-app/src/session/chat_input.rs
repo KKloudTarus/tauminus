@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A chat handoff may consume a sequence of simple, persisted prompts from this launch.
-use crate::ports::TerminalInput;
+use crate::ports::{ReportComplete, TerminalInput};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use tauminus_domain::TerminalSize;
+
+mod raw_draft;
+use raw_draft::RawDraft;
 
 #[derive(Clone, Copy)]
 pub struct SubmittedPrompt(pub [u8; 32]);
@@ -41,7 +45,8 @@ struct Input {
     // Raw note delivery follows completed turns even when editing makes Chat handoff ambiguous.
     raw_epoch: u64,
     pending_stops: u64,
-    raw_backslash: bool,
+    raw_draft: RawDraft,
+    paste_delivered: Option<Arc<AtomicBool>>,
     uncertain: bool,
     touched: bool,
     parser: vte::Parser,
@@ -80,6 +85,13 @@ impl std::fmt::Debug for ChatInput {
 }
 
 impl ChatInput {
+    pub fn new(size: TerminalSize) -> Self {
+        Self(Mutex::new(Input {
+            raw_draft: RawDraft::new(size),
+            ..Input::default()
+        }))
+    }
+
     /// The PTY output pump observes queries before exposing their bytes to the view.
     pub(super) fn output(&self, bytes: &[u8]) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -111,7 +123,35 @@ impl ChatInput {
         true
     }
 
+    /// A guarded paste can be refused after queue admission. Only trust its
+    /// effect on the cursor once the transport has written the complete frame.
+    pub(super) fn paste_completion(
+        &self,
+        text: &str,
+        complete: &mut Option<ReportComplete>,
+    ) -> Option<Arc<AtomicBool>> {
+        text.strip_prefix("\x1b[200~")?.strip_suffix("\x1b[201~")?;
+        let delivered = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&delivered);
+        let previous = complete.take();
+        *complete = Some(Box::new(move |sent| {
+            mark.store(sent, Ordering::Release);
+            if let Some(report) = previous {
+                report(sent);
+            }
+        }));
+        Some(delivered)
+    }
+
     pub(super) fn record(&self, msg: &TerminalInput) -> bool {
+        self.record_delivery(msg, None)
+    }
+
+    pub(super) fn record_delivery(
+        &self,
+        msg: &TerminalInput,
+        delivered: Option<Arc<AtomicBool>>,
+    ) -> bool {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.admit() {
             return false;
@@ -119,7 +159,10 @@ impl ChatInput {
         let data = match msg {
             TerminalInput::Data(v) => v.as_slice(),
             TerminalInput::Text(v) => v.as_bytes(),
-            TerminalInput::Resize(_) => return true,
+            TerminalInput::Resize(size) => {
+                state.raw_draft.resize(*size);
+                return true;
+            }
             _ => {
                 state.phase = Phase::Ambiguous;
                 state.uncertain = true;
@@ -131,20 +174,25 @@ impl ChatInput {
         let paste = data
             .strip_prefix(b"\x1b[200~")
             .and_then(|s| s.strip_suffix(b"\x1b[201~"));
-        if let Some(body) = paste.filter(|body| !body.contains(&0x1b)) {
-            if !body.is_empty() {
-                state.raw_backslash = false;
+        if !data.is_empty() {
+            if state
+                .paste_delivered
+                .take()
+                .is_some_and(|sent| !sent.load(Ordering::Acquire))
+            {
+                state.raw_draft.forget_prefix();
             }
+            state.paste_delivered = delivered;
+        }
+        if let Some(body) = paste.filter(|body| !body.contains(&0x1b)) {
+            state.raw_draft.paste(body);
         } else {
             state.touched |= !data.is_empty();
             for &byte in data {
-                // Ctrl+J inserts a newline. Backslash-Enter continues the same
-                // prompt even when the two keys arrive in different PTY writes.
-                if byte == b'\r' && !state.raw_backslash {
+                if state.raw_draft.key(byte) {
                     state.raw_epoch = state.raw_epoch.saturating_add(1);
                     state.pending_stops = state.pending_stops.saturating_add(1);
                 }
-                state.raw_backslash = byte == b'\\';
             }
         }
         for &byte in data {
@@ -363,6 +411,43 @@ mod tests {
         assert!(input.with_raw_turn(verified, || ()).is_none());
         input.acknowledge();
         assert!(input.raw_turn().is_some());
+    }
+
+    #[test]
+    fn an_undelivered_guarded_paste_cannot_turn_a_submission_into_a_continuation() {
+        let text = "\x1b[200~note\\\x1b[201~";
+        for sent in [false, true] {
+            let input = ChatInput::default();
+            input.record(&TerminalInput::Text("prior\r".into()));
+            input.acknowledge();
+            let verified = input.raw_turn();
+            let mut complete = None;
+            let delivered = input.paste_completion(text, &mut complete);
+            input.record_delivery(&TerminalInput::Text(text.into()), delivered);
+            complete.unwrap()(sent);
+            input.record(&TerminalInput::Text("\r".into()));
+            assert_eq!(input.raw_turn(), if sent { verified } else { None });
+        }
+    }
+
+    #[test]
+    fn erased_or_collapsed_backslashes_do_not_hide_submissions() {
+        for data in [
+            "draft\\\x7f".to_owned(),
+            "draft\\q\x08\x08".to_owned(),
+            format!("\x1b[200~{}\\\x1b[201~", "x".repeat(800)),
+            "\x1b[200~first\nsecond\nthird\n\\\x1b[201~".to_owned(),
+        ] {
+            let input = ChatInput::default();
+            input.record(&TerminalInput::Text("prior\r".into()));
+            input.acknowledge();
+            let prior = input.raw_turn().unwrap();
+            input.record(&TerminalInput::Text(data));
+            input.record(&TerminalInput::Text("\r".into()));
+            assert!(input.with_raw_turn(prior, || ()).is_none());
+            input.acknowledge();
+            assert!(input.raw_turn().is_some());
+        }
     }
 
     #[test]
