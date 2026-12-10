@@ -773,7 +773,7 @@ fn manage_projects<R: tauri::Runtime>(
         &saved,
         &hosts,
         tauminus_store::SealedGuardAudit::new(
-            vault,
+            Arc::clone(&vault),
             Arc::new(tauminus_store::FileGuardEventStore::new(
                 config_dir.join("guard-events"),
             )),
@@ -786,9 +786,27 @@ fn manage_projects<R: tauri::Runtime>(
         hosts,
         home,
     ));
-    app.manage(project_state(opened, &git));
+    let state = project_state(opened, &git);
+    attach_forge_credentials(app, &state, vault);
+    app.manage(state);
     app.manage(git);
     Some(saved)
+}
+
+/// The issue readers sign in with the vault record this device chose (spec
+/// 29-R1). Without settings they keep the CLIs' own sign-in.
+fn attach_forge_credentials<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    state: &projects::ProjectsState,
+    vault: Arc<Vault>,
+) {
+    if let (projects::ProjectsState::Ready(projects), settings::Settings::Ready(book)) =
+        (state, &*app.state::<settings::Settings>())
+    {
+        projects.attach_forge_credentials(Arc::new(
+            tauminus_app::forge_credentials::VaultForgeCredentials::new(Arc::clone(book), vault),
+        ));
+    }
 }
 
 fn project_state(

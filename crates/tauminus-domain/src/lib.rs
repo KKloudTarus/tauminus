@@ -11,6 +11,7 @@ pub mod agent_gate;
 pub mod agent_journal;
 pub mod agent_launch;
 pub mod agent_status;
+pub mod agent_token;
 pub mod clipboard;
 pub mod diff_notes;
 mod flow;

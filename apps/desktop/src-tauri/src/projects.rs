@@ -9,10 +9,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::avatars::Avatars;
+use tauminus_app::forge_credentials::ForgeCredentialError;
 use tauminus_app::ports::{BoxFuture, FolderProblem};
 use tauminus_app::{
     BookLogins, Browse, BrowsedFolder, ForgeLookup, GitInfo, Login, LoginSource, PathRefusal,
-    ProjectEntry, ProjectMark, Projects, ProjectsError, SavedLiveKey,
+    ProjectEntry, ProjectMark, Projects, ProjectsError, SavedLiveKey, TaskWorktreeError,
 };
 use tauminus_domain::forge::{Forge, GithubOwner};
 use tauminus_domain::{
@@ -290,6 +291,17 @@ pub(crate) enum CheckFor {
 
 pub(crate) fn invalid(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, error.to_string())
+}
+
+/// A forge read's failure: `vault_locked` when the vault record chosen for
+/// it waits for an unlock, so the view offers one.
+fn forge_read_error(error: TaskWorktreeError) -> CommandError {
+    match error {
+        TaskWorktreeError::ForgeCredential(ForgeCredentialError::Locked(_)) => {
+            CommandError::new(ErrorCode::VaultLocked, error.to_string())
+        }
+        other => invalid(other),
+    }
 }
 
 impl From<ProjectsError> for CommandError {
@@ -669,7 +681,7 @@ pub(crate) async fn project_linear_issues(
             after.as_deref(),
         )
         .await
-        .map_err(invalid)
+        .map_err(forge_read_error)
 }
 
 #[tauri::command]
@@ -684,7 +696,7 @@ pub(crate) async fn project_github_issues(
         .projects()?
         .github_issues(&project_id(&id)?, &expected_path, page)
         .await
-        .map_err(invalid)
+        .map_err(forge_read_error)
 }
 
 #[tauri::command]
@@ -1043,7 +1055,7 @@ pub(crate) async fn project_task_review_feedback(
             &pr,
         )
         .await
-        .map_err(invalid)
+        .map_err(forge_read_error)
 }
 
 #[tauri::command]
