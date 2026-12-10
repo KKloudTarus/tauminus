@@ -198,34 +198,10 @@ impl TaskCheckout {
         let address = std::str::from_utf8(&bytes)
             .map_err(|_| TaskWorktreeError::PushDestination)?
             .trim_end_matches(['\r', '\n']);
-        if address.is_empty() || address.len() > 4096 || address.chars().any(char::is_control) {
-            return Err(TaskWorktreeError::PushDestination);
-        }
-        let saved_host = matches!(self.scope.host, tauminus_domain::HostRef::Saved(_));
-        if saved_host && !address.starts_with("https://") {
-            // Other accounts on an SSH host can listen on its loopback interface.
-            return Err(TaskWorktreeError::RemotePushDestination);
-        }
-        if (address.starts_with("https://") || address.starts_with("git://"))
-            && let Ok(url) = url::Url::parse(address)
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-        {
-            let loopback_git = url.scheme() == "git"
-                && url.host_str().is_some_and(|host| {
-                    host.trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|address| address.is_loopback())
-                });
-            if url.scheme() == "https" || loopback_git {
-                return Ok(url.to_string());
-            }
-        }
-        Err(TaskWorktreeError::PushDestination)
+        push_origin(
+            address,
+            matches!(self.scope.host, tauminus_domain::HostRef::Saved(_)),
+        )
     }
 
     /// Review and optionally fast-forward an integration branch of the selected checkout's
@@ -421,6 +397,41 @@ impl TaskCheckout {
     }
 }
 
+/// The origin rules for a reviewed push, the same for every host: an HTTPS URL without
+/// credentials, query or fragment. A `git://` service on the loopback interface is
+/// accepted on this computer only, because other accounts on an SSH host can serve its
+/// loopback interface. SSH (`ssh://`, `user@host:path`), `file://`, local paths and other
+/// `git://` hosts are refused: the push runs with credential helpers and the account's
+/// SSH configuration disabled.
+fn push_origin(address: &str, saved_host: bool) -> Result<String, TaskWorktreeError> {
+    if address.is_empty() || address.len() > 4096 || address.chars().any(char::is_control) {
+        return Err(TaskWorktreeError::PushDestination);
+    }
+    if saved_host && !address.starts_with("https://") {
+        return Err(TaskWorktreeError::RemotePushDestination);
+    }
+    if (address.starts_with("https://") || address.starts_with("git://"))
+        && let Ok(url) = url::Url::parse(address)
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        let loopback_git = url.scheme() == "git"
+            && url.host_str().is_some_and(|host| {
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+            });
+        if url.scheme() == "https" || loopback_git {
+            return Ok(url.to_string());
+        }
+    }
+    Err(TaskWorktreeError::PushDestination)
+}
+
 fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
@@ -434,4 +445,50 @@ fn valid_branch(branch: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaskWorktreeError, push_origin};
+
+    #[test]
+    fn push_origins_follow_the_same_rules_on_this_computer_and_an_ssh_host() {
+        for saved_host in [false, true] {
+            assert_eq!(
+                push_origin("https://github.com/owner/repo.git", saved_host).unwrap(),
+                "https://github.com/owner/repo.git"
+            );
+            for refused in [
+                "git@github.com:owner/repo.git",
+                "ssh://git@github.com/owner/repo.git",
+                "file:///srv/repo.git",
+                "/srv/repo.git",
+                "../repo.git",
+                "git://example.com/repo.git",
+                "http://github.com/owner/repo.git",
+                "https://token@github.com/owner/repo.git",
+                "https://user:secret@github.com/owner/repo.git",
+                "https://github.com/owner/repo.git?ref=main",
+                "https://github.com/owner/repo.git\nhttps://example.com/x.git",
+                "",
+            ] {
+                assert!(
+                    push_origin(refused, saved_host).is_err(),
+                    "{refused} on saved host {saved_host}"
+                );
+            }
+        }
+        // A loopback git:// service is reachable only by this account on this computer.
+        for loopback in ["git://127.0.0.1:9418/repo.git", "git://[::1]/repo.git"] {
+            assert!(push_origin(loopback, false).is_ok(), "{loopback}");
+            assert!(matches!(
+                push_origin(loopback, true),
+                Err(TaskWorktreeError::RemotePushDestination)
+            ));
+        }
+        assert!(matches!(
+            push_origin("git@github.com:owner/repo.git", true),
+            Err(TaskWorktreeError::RemotePushDestination)
+        ));
+    }
 }
