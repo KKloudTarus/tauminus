@@ -610,6 +610,144 @@ mod tests {
     }
 
     #[test]
+    fn alternating_styles_can_have_different_nonzero_scalar_widths() {
+        let mut input = String::new();
+        for index in 0_u32..325 {
+            input.push_str("\x1b[31m");
+            input.push(if index.is_multiple_of(2) { 'A' } else { 'B' });
+            input.push_str("\x1b[34m");
+            input.push(char::from_u32(0x100 + index).unwrap());
+        }
+        input.push_str("\r\n!");
+        let mut dense = avt::Terminal::new(670, 2).unwrap();
+        let mut packed = avt::Terminal::packed_screen_model(670, 2, 4 * 1024).unwrap();
+        dense.feed(input.as_str());
+        packed.feed(input.as_str());
+        assert!(packed.checkpoint_available());
+        let mut replay = avt::Terminal::new(670, 2).unwrap();
+        replay.feed(packed.dump());
+        let dense = dense.screen().line(0).unwrap();
+        for screen in [packed.screen(), replay.screen()] {
+            let actual = screen.line(0).unwrap();
+            for col in 0..670 {
+                assert_eq!(actual.cell_at(col), dense[col], "at column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_full_wide_screens_recover_and_follow_the_original_session() {
+        exercise_full_wide_screens(false);
+    }
+
+    #[test]
+    fn sparse_color_edits_restore_both_screens_and_their_following_writes() {
+        exercise_full_wide_screens(true);
+    }
+
+    fn exercise_full_wide_screens(recolored: bool) {
+        let size = TerminalSize::new(2000, 2000).unwrap();
+        let mut history = ScreenHistory::new(size);
+        for first in [0x4e00, 0x5000] {
+            if first == 0x5000 {
+                history.output(b"\x1b[?1049h\x1b[H");
+            }
+            let alphabet: Vec<_> = (first..first + 512).filter_map(char::from_u32).collect();
+            for row in 0..2000 {
+                let text: String = alphabet
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .skip(row * 1000 % 512)
+                    .take(1000)
+                    .collect();
+                history.output(text.as_bytes());
+            }
+        }
+
+        if recolored {
+            for row in 0_u32..2000 {
+                let glyph = char::from_u32(0x5000 + (row * 1000 + 32) % 512).unwrap();
+                history.output(format!("\x1b[{};65H\x1b[31m{glyph}\x1b[0m", row + 1).as_bytes());
+            }
+        }
+        let (snapshot, mut live) = history.subscribe().unwrap();
+        assert_eq!(snapshot.size, size);
+        assert!(snapshot.contents.len() <= ScreenSnapshot::MAX_BYTES);
+        let mut replay = avt::Terminal::packed_screen_model(2000, 2000, PACKED_BYTES).unwrap();
+        replay.feed(snapshot.contents.as_str());
+        assert_eq!(replay.active_screen_kind(), avt::ScreenKind::Alternate);
+        let column = if recolored { 66 } else { 2000 };
+        assert_eq!(replay.cursor().position(), Some((column, 1999)));
+        assert_full_wide_screen(&replay, 0x5000, recolored);
+
+        let last = char::from_u32(0x5000 + 1_999_999 % 512).unwrap();
+        let following = if recolored {
+            format!("\x1b[2000;1999H{last}\u{301}Z")
+        } else {
+            "\u{301}Z".to_owned()
+        };
+        for bytes in [following.as_str(), "\x1b[?1049l"] {
+            history.output(bytes.as_bytes());
+            assert!(
+                matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == bytes.as_bytes())
+            );
+            replay.feed(bytes);
+            if bytes == following {
+                assert_eq!(replay.cursor().position(), Some((1, 1999)));
+                let screen = replay.screen();
+                assert_eq!(
+                    screen
+                        .line(1998)
+                        .unwrap()
+                        .cell_at(1998)
+                        .chars()
+                        .collect::<String>(),
+                    format!("{last}\u{301}")
+                );
+                assert_eq!(screen.line(1999).unwrap().cell_at(0).char(), 'Z');
+            }
+        }
+        assert_eq!(replay.active_screen_kind(), avt::ScreenKind::Primary);
+        assert_eq!(replay.cursor().position(), Some((1999, 1999)));
+        assert_full_wide_screen(&replay, 0x4e00, false);
+        history.output(b"!");
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == b"!"));
+        replay.feed("!");
+        assert_eq!(replay.cursor().position(), Some((2000, 1999)));
+        assert_eq!(
+            replay.screen().line(1999).unwrap().cell_at(1999).char(),
+            '!'
+        );
+    }
+
+    fn assert_full_wide_screen(terminal: &avt::Terminal, first: u32, recolored: bool) {
+        let blank = avt::Cell::default();
+        let mut sample = avt::Terminal::new(2, 1).unwrap();
+        sample.feed("\x1b[31m界");
+        let red = sample.screen().line(0).unwrap().cell_at(0);
+        for (row, line) in terminal.screen().visible_lines().enumerate() {
+            assert_eq!(line.is_wrapped(), row < 1999);
+            for (offset, col) in (0..2000).step_by(2).enumerate() {
+                let scalar = u32::try_from((row * 1000 + offset) % 512).unwrap() + first;
+                let head = line.cell_at(col);
+                let tail = line.cell_at(col + 1);
+                assert_eq!(
+                    (u32::from(head.char()), head.width(), tail.width()),
+                    (scalar, 2, 0)
+                );
+                let pen = if recolored && col == 64 {
+                    red.pen()
+                } else {
+                    blank.pen()
+                };
+                assert_eq!(head.pen(), pen);
+                assert_eq!(tail.pen(), pen);
+            }
+        }
+    }
+
+    #[test]
     fn distinct_wide_glyphs_restore_the_original_cells_and_next_wrapped_write() {
         let grid = TerminalSize::new(2000, 2000).unwrap();
         let mut history = ScreenHistory::new(grid);
