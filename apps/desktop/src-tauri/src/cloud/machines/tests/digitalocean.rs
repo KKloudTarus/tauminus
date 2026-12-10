@@ -212,33 +212,74 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
 
 #[tokio::test]
 async fn digitalocean_keeps_an_ambiguous_create_reserved_after_restart() {
-    for (status, detail, mode) in [
+    use serde_json::json;
+    let create_denied =
+        "POST https://api.digitalocean.com/v2/droplets: 429 private-fixture-diagnostic";
+    for (error, mode) in [
+        (json!({"detail": create_denied}), "stderr-exit-two"),
+        (json!({"detail": create_denied}), "stderr-signaled"),
         (
-            503,
-            "POST https://api.digitalocean.com/v2/droplets: 503 provider unavailable",
-            "ok",
+            json!({"detail": format!("{create_denied}\nlookup failed")}),
+            "stderr-multiline",
         ),
         (
-            429,
-            "GET https://api.digitalocean.com/v2/droplets/8001: 429 API rate limit exceeded",
-            "ok",
-        ),
-        (429, "API rate limit exceeded", "ok"),
-        (
-            429,
-            "POST https://api.digitalocean.com/v2/droplets: 429 private-fixture-diagnostic",
-            "unexpected-exit",
-        ),
-        (
-            422,
-            "POST https://api.digitalocean.com/v2/droplets: 429 API rate limit exceeded",
-            "ok",
-        ),
-        (
-            429,
-            "POST https://api.digitalocean.com/v2/droplets: 429 API rate limit exceeded",
+            json!({"detail": format!("{create_denied}\nretry later")}),
             "mixed-error",
         ),
+        (
+            json!({"status": 403, "detail": format!("{create_denied}\nretry later")}),
+            "ok",
+        ),
+        (
+            json!({"detail": format!("lookup failed\n{create_denied}")}),
+            "ok",
+        ),
+        (
+            json!({"detail": "POST https://api.digitalocean.com/v2/droplets: 429"}),
+            "ok",
+        ),
+        (
+            json!({"detail": "POST https://other.example/v2/droplets: 429 refused"}),
+            "ok",
+        ),
+        (
+            json!({"detail": "GET https://api.digitalocean.com/v2/droplets: 429 refused"}),
+            "ok",
+        ),
+        (
+            json!({"detail": "POST https://api.digitalocean.com/v2/droplets/8001: 429 refused"}),
+            "ok",
+        ),
+        (
+            json!({"status": 503, "detail": "POST https://api.digitalocean.com/v2/droplets: 503 provider unavailable"}),
+            "ok",
+        ),
+        (
+            json!({"status": 429, "detail": "GET https://api.digitalocean.com/v2/droplets/8001: 429 API rate limit exceeded"}),
+            "ok",
+        ),
+        (
+            json!({"status": 429, "detail": "API rate limit exceeded"}),
+            "ok",
+        ),
+        (
+            json!({"status": 429, "detail": create_denied}),
+            "unexpected-exit",
+        ),
+        (json!({"status": 422, "detail": create_denied}), "ok"),
+        (
+            json!({"status": 429, "detail": create_denied}),
+            "mixed-error",
+        ),
+        (json!({"status": null, "detail": create_denied}), "ok"),
+        (json!({"status": "429", "detail": create_denied}), "ok"),
+        (
+            json!({"detail": "POST https://api.digitalocean.com/v2/droplets: 503 unavailable"}),
+            "ok",
+        ),
+        (json!({"detail": "API rate limit exceeded"}), "ok"),
+        (json!({"detail": create_denied}), "mixed-error"),
+        (json!({"detail": create_denied}), "unexpected-exit"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -246,18 +287,19 @@ async fn digitalocean_keeps_an_ambiguous_create_reserved_after_restart() {
         let folder = dir.join("checkout");
         let response = dir.join("create-error.json");
         std::fs::write(dir.join("do-mode"), mode).unwrap();
-        std::fs::write(
-            &response,
-            serde_json::json!({"errors": [{"status": status, "detail": detail}]}).to_string(),
-        )
-        .unwrap();
-        assert!(machines.create(&request(), &folder).await.is_err());
+        std::fs::write(&response, json!({"errors": [error]}).to_string()).unwrap();
+        let failure = machines.create(&request(), &folder).await.unwrap_err();
+        let ledger =
+            std::fs::read_to_string(machines.directories.cli.join("reservations.json")).unwrap();
+        for value in [&failure.message, &ledger] {
+            assert!(!value.contains("private-fixture-diagnostic"));
+            assert!(!value.contains("fixture-approved"));
+        }
+        let saved: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(saved["reservations"].as_array().unwrap().len(), 1, "{mode}");
         let reopened = Machines::new(dir, machines.clis.clone());
         std::fs::remove_file(response).unwrap();
-        assert!(
-            reopened.create(&request(), &folder).await.is_err(),
-            "{detail}"
-        );
+        assert!(reopened.create(&request(), &folder).await.is_err());
         assert!(!dir.join("droplet-creates").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("droplet-attempts"))
@@ -530,22 +572,71 @@ async fn untagged_gpu_remains_visible_after_restart_until_complete_team_inventor
     assert!(!dir.join("droplet-deletes").exists());
 }
 
+async fn start_droplet_receiver(dir: &Path, mode: &str, ledger: &Path) -> tokio::process::Child {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let script = dir.join("droplet_receiver.py");
+    std::fs::write(&script, include_str!("droplet_receiver.py")).unwrap();
+    let mut receiver = tokio::process::Command::new("python3")
+        .arg(script)
+        .arg(mode)
+        .arg(ledger)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(receiver.stdout.take().unwrap()).lines();
+    let port = tokio::time::timeout(std::time::Duration::from_secs(10), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    std::fs::write(dir.join("receiver-port"), port.to_string()).unwrap();
+    receiver
+}
+
 #[tokio::test]
 async fn denied_droplet_create_releases_only_a_verified_refusal_after_restart() {
-    for (mode, refused) in [
+    check_create_after_restart(&[
         ("rate-limited", true),
         ("rate-limited-json", true),
+        ("rate-limited-detail-only", true),
+        ("bodyless-post", true),
         ("forbidden-json", true),
         ("followup-denied", false),
         ("followup-denied-json", false),
-    ] {
+        ("followup-detail-only", false),
+        ("bodyless-followup", false),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn multiline_droplet_refusals_reconcile_only_the_matching_post_after_restart() {
+    check_create_after_restart(&[
+        ("loopback-detail", true),
+        ("loopback-status", true),
+        ("loopback-followup", false),
+    ])
+    .await;
+}
+
+async fn check_create_after_restart(cases: &[(&str, bool)]) {
+    for &(mode, refused) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let folder = dir.join("checkout");
         let service = fixture(dir);
         std::fs::write(dir.join("do-mode"), mode).unwrap();
-        let error = service.create(&request(), &folder).await.unwrap_err();
         let ledger = service.directories.cli.join("reservations.json");
+        let receiver = if mode.starts_with("loopback-") {
+            Some(start_droplet_receiver(dir, mode, &ledger).await)
+        } else {
+            None
+        };
+        let error = service.create(&request(), &folder).await.unwrap_err();
         let persisted = std::fs::read_to_string(&ledger).unwrap();
         for private in [
             "private-fixture-diagnostic",
@@ -558,7 +649,8 @@ async fn denied_droplet_create_releases_only_a_verified_refusal_after_restart() 
         let saved: serde_json::Value = serde_json::from_str(&persisted).unwrap();
         assert_eq!(
             saved["reservations"].as_array().unwrap().len(),
-            usize::from(!refused)
+            usize::from(!refused),
+            "{mode}"
         );
         assert_eq!(dir.join("droplet-creates").exists(), !refused);
 
@@ -566,9 +658,35 @@ async fn denied_droplet_create_releases_only_a_verified_refusal_after_restart() 
         let restarted = Machines::new(dir, service.clis.clone());
         let result = restarted.create(&request(), &folder).await.unwrap();
         let retry = restarted.create(&request(), &folder).await.unwrap();
+        assert_eq!(result.instance_id, "8001", "{mode}");
         assert_eq!(result.instance_id, retry.instance_id);
         assert_eq!(result.client_token, retry.client_token);
         assert_eq!(result.original_instance_id.is_some(), refused);
+        if let Some(mut receiver) = receiver {
+            receiver.kill().await.unwrap();
+            let events: Vec<serde_json::Value> =
+                std::fs::read_to_string(dir.join("receiver-events"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            let name = format!("tauminus-{}", result.client_token);
+            let accepted = serde_json::json!(["POST", "/v2/droplets", 202, name]);
+            assert_eq!(events.len(), 2, "{mode}");
+            if refused {
+                assert_eq!(events[0][0], "POST");
+                assert_eq!(events[0][1], "/v2/droplets");
+                assert_eq!(events[0][2], 429);
+                assert_ne!(events[0][3], name);
+                assert_eq!(events[1], accepted);
+            } else {
+                assert_eq!(events[0], accepted);
+                assert_eq!(
+                    events[1],
+                    serde_json::json!(["GET", "/v2/droplets/8001", 429, null])
+                );
+            }
+        }
         assert_eq!(
             std::fs::read_to_string(dir.join("droplet-attempts"))
                 .unwrap()

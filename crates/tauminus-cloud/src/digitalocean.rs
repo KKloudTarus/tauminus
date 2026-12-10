@@ -176,7 +176,7 @@ impl Session {
             |stderr, complete| {
                 if complete && stderr.is_empty() {
                     String::new()
-                } else if complete && create_refusal_status(stderr).is_some() {
+                } else if complete && stderr_create_refusal(stderr) {
                     CREATE_DENIED.to_owned()
                 } else {
                     UNVERIFIED.to_owned()
@@ -261,19 +261,22 @@ impl Session {
 
 // godo's ErrorResponse identifies the failed HTTP method, URL and status.
 // A transport failure or a failed lookup after a successful POST has no such proof.
-fn create_refusal_status(detail: &[u8]) -> Option<&str> {
-    let line = std::str::from_utf8(detail)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    if line.contains(['\r', '\n']) {
-        return None;
-    }
-    let line = line.strip_prefix("Error: ").unwrap_or(line);
-    let (status, detail) = line
+fn create_refusal_status(detail: &str) -> Option<&str> {
+    let detail = detail.strip_prefix("Error: ").unwrap_or(detail);
+    // godo always prints the separator after the status. The provider's message
+    // follows it and can be empty or contain line breaks.
+    let (status, _) = detail
         .strip_prefix("POST https://api.digitalocean.com/v2/droplets: ")?
         .split_once(' ')?;
-    (matches!(status, "400" | "401" | "403" | "422" | "429") && !detail.trim().is_empty())
-        .then_some(status)
+    matches!(status, "400" | "401" | "403" | "422" | "429").then_some(status)
+}
+
+fn stderr_create_refusal(stderr: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(stderr) else {
+        return false;
+    };
+    let line = text.trim_end_matches(['\r', '\n']);
+    !line.contains(['\r', '\n']) && create_refusal_status(line).is_some()
 }
 
 fn json_create_refusal(stdout: &[u8]) -> bool {
@@ -288,15 +291,20 @@ fn json_create_refusal(stdout: &[u8]) -> bool {
         return false;
     };
     // doctl's JSON mode reports even a failed follow-up read on stdout.
-    let Some(status) = error["status"].as_u64() else {
+    let Some(status) = error["detail"]
+        .as_str()
+        .and_then(create_refusal_status)
+        .and_then(|code| code.parse::<u64>().ok())
+    else {
         return false;
     };
+    // doctl 1.160.0 emits only detail. In newer envelopes the separate
+    // numeric status must corroborate the refusal.
     reply.len() == 1
-        && error["detail"]
-            .as_str()
-            .and_then(|detail| create_refusal_status(detail.as_bytes()))
-            .and_then(|code| code.parse::<u64>().ok())
-            == Some(status)
+        && match error.get("status") {
+            Some(value) => value.as_u64() == Some(status),
+            None => error.as_object().is_some_and(|fields| fields.len() == 1),
+        }
 }
 
 fn one(value: &Value) -> Option<&Value> {
@@ -451,10 +459,9 @@ impl Clis {
                 )
             })?;
         if !run.status.success() {
-            let denied = (run.error == CREATE_DENIED && run.stdout.is_empty())
-                || (run.status.code() == Some(1)
-                    && run.error.is_empty()
-                    && json_create_refusal(&run.stdout));
+            let denied = run.status.code() == Some(1)
+                && ((run.error == CREATE_DENIED && run.stdout.is_empty())
+                    || (run.error.is_empty() && json_create_refusal(&run.stdout)));
             return Err(if denied {
                 CreateError::Rejected(CREATE_DENIED.into())
             } else {

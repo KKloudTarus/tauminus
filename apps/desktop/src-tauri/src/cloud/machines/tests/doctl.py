@@ -4,6 +4,7 @@
 """Offline doctl fixture for paid dispatch, inventory and Droplet receipts."""
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -19,6 +20,25 @@ def load():
     return json.loads(Path("droplets.json").read_text())
 def save(rows):
     Path("droplets.json").write_text(json.dumps(rows))
+
+def receiver_request(method, path, payload=None):
+    from http.client import HTTPConnection
+    connection = HTTPConnection("127.0.0.1", int(Path("receiver-port").read_text()), timeout=5)
+    try:
+        connection.request(method, path, body=json.dumps(payload) if payload else None)
+        reply = connection.getresponse()
+        data = json.load(reply)
+        if reply.status >= 400:
+            detail = f"{method} {flag('--api-url')}{path}: {reply.status} {data['message']}"
+            error = {"detail": detail}
+            if mode == "loopback-status":
+                error["status"] = reply.status
+            emit({"errors": [error]})
+            sys.exit(1)
+        return data
+    finally:
+        connection.close()
+
 if args[:2] == ["auth", "token"]:
     assert flag("--context") == "review"
     print(Path("context-token").read_text().strip())
@@ -49,12 +69,25 @@ elif args[2] == "create":
         f.write(args[3] + "\n")
     response = Path("create-error.json")
     if response.is_file():
+        if mode in ("stderr-exit-two", "stderr-signaled", "stderr-multiline"):
+            detail = json.loads(response.read_text())["errors"][0]["detail"]
+            print("Error: " + detail, file=sys.stderr, flush=True)
+            if mode == "stderr-signaled":
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.raise_signal(signal.SIGTERM)
+            sys.exit(1 if mode == "stderr-multiline" else 2)
         print(response.read_text())
         if mode == "mixed-error":
             print("connection lost", file=sys.stderr)
         sys.exit(2 if mode == "unexpected-exit" else 1)
     if mode == "forbidden-json":
         emit({"errors": [{"status": 403, "detail": "POST https://api.digitalocean.com/v2/droplets: 403 private-fixture-diagnostic"}]})
+        sys.exit(1)
+    if mode == "rate-limited-detail-only":
+        emit({"errors": [{"detail": 'POST https://api.digitalocean.com/v2/droplets: 429 (request "fixture") private-fixture-diagnostic'}]})
+        sys.exit(1)
+    if mode == "bodyless-post":
+        emit({"errors": [{"detail": "POST https://api.digitalocean.com/v2/droplets: 429 "}]})
         sys.exit(1)
     if mode == "rate-limited-json":
         # doctl 2.16.0 --output json on a rate-limited POST to the loopback API.
@@ -65,6 +98,9 @@ elif args[2] == "create":
     if mode == "rate-limited":
         print('Error: POST https://api.digitalocean.com/v2/droplets: 429 (request "fixture") Too many requests', file=sys.stderr)
         sys.exit(1)
+    instance_id = 8001 + len(rows)
+    if Path("receiver-port").is_file():
+        instance_id = receiver_request("POST", "/v2/droplets", {"name": args[3]})["droplet"]["id"]
     with Path("droplet-creates").open("a") as f:
         f.write(args[3] + "\n")
     captured = flag("--user-data")
@@ -76,10 +112,18 @@ elif args[2] == "create":
     assert "OnCalendar=@" + expiry in captured and "poweroff" in captured
     assert "TAUMINUS_DO_HOST_KEY_V1 " + team in captured and token in captured
     assert "169.254.169.254/metadata/v1/id" in captured
-    m = {"id": 8001 + len(rows), "name": args[3], "region": {"slug": flag("--region")},
+    m = {"id": instance_id, "name": args[3], "region": {"slug": flag("--region")},
          "size_slug": flag("--size"), "networks": {"v4": [{"type":"public","ip_address":"192.0.2.8"}]}, "tags":tags}
     rows.append(m)
     save(rows)
+    if mode == "loopback-followup":
+        receiver_request("GET", f"/v2/droplets/{instance_id}")
+    if mode == "followup-detail-only":
+        emit({"errors": [{"detail": "GET https://api.digitalocean.com/v2/droplets/8001: 429 private-fixture-diagnostic"}]})
+        sys.exit(1)
+    if mode == "bodyless-followup":
+        emit({"errors": [{"detail": "GET https://api.digitalocean.com/v2/droplets/8001: 429 "}]})
+        sys.exit(1)
     if mode == "followup-denied-json":
         emit({"errors": [{"status": 429, "detail": "GET https://api.digitalocean.com/v2/droplets/8001: 429 private-fixture-diagnostic"}]})
         sys.exit(1)
