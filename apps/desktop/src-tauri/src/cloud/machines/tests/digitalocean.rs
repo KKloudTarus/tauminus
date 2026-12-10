@@ -225,6 +225,11 @@ async fn digitalocean_keeps_an_ambiguous_create_reserved_after_restart() {
         ),
         (429, "API rate limit exceeded", "ok"),
         (
+            429,
+            "POST https://api.digitalocean.com/v2/droplets: 429 private-fixture-diagnostic",
+            "unexpected-exit",
+        ),
+        (
             422,
             "POST https://api.digitalocean.com/v2/droplets: 429 API rate limit exceeded",
             "ok",
@@ -254,6 +259,13 @@ async fn digitalocean_keeps_an_ambiguous_create_reserved_after_restart() {
             "{detail}"
         );
         assert!(!dir.join("droplet-creates").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("droplet-attempts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 }
 
@@ -523,17 +535,27 @@ async fn denied_droplet_create_releases_only_a_verified_refusal_after_restart() 
     for (mode, refused) in [
         ("rate-limited", true),
         ("rate-limited-json", true),
+        ("forbidden-json", true),
         ("followup-denied", false),
+        ("followup-denied-json", false),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let folder = dir.join("checkout");
         let service = fixture(dir);
         std::fs::write(dir.join("do-mode"), mode).unwrap();
-        assert!(service.create(&request(), &folder).await.is_err());
+        let error = service.create(&request(), &folder).await.unwrap_err();
         let ledger = service.directories.cli.join("reservations.json");
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        let persisted = std::fs::read_to_string(&ledger).unwrap();
+        for private in [
+            "private-fixture-diagnostic",
+            "fixture-approved",
+            "5ec05149-b85f-48f7-8a01-0b12b56f47e3",
+        ] {
+            assert!(!error.message.contains(private));
+            assert!(!persisted.contains(private));
+        }
+        let saved: serde_json::Value = serde_json::from_str(&persisted).unwrap();
         assert_eq!(
             saved["reservations"].as_array().unwrap().len(),
             usize::from(!refused)

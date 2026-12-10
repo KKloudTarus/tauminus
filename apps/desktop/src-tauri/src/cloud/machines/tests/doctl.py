@@ -52,6 +52,9 @@ elif args[2] == "create":
         print(response.read_text())
         if mode == "mixed-error":
             print("connection lost", file=sys.stderr)
+        sys.exit(2 if mode == "unexpected-exit" else 1)
+    if mode == "forbidden-json":
+        emit({"errors": [{"status": 403, "detail": "POST https://api.digitalocean.com/v2/droplets: 403 private-fixture-diagnostic"}]})
         sys.exit(1)
     if mode == "rate-limited-json":
         # doctl 2.16.0 --output json on a rate-limited POST to the loopback API.
@@ -77,6 +80,9 @@ elif args[2] == "create":
          "size_slug": flag("--size"), "networks": {"v4": [{"type":"public","ip_address":"192.0.2.8"}]}, "tags":tags}
     rows.append(m)
     save(rows)
+    if mode == "followup-denied-json":
+        emit({"errors": [{"status": 429, "detail": "GET https://api.digitalocean.com/v2/droplets/8001: 429 private-fixture-diagnostic"}]})
+        sys.exit(1)
     if mode == "followup-denied":
         print('Error: GET https://api.digitalocean.com/v2/droplets/8001: 429 (request "fixture") Too many requests', file=sys.stderr)
         sys.exit(1)

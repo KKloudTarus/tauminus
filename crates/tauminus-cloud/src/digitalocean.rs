@@ -276,7 +276,7 @@ fn create_refusal_status(detail: &[u8]) -> Option<&str> {
         .then_some(status)
 }
 
-fn json_create_rate_limit(stdout: &[u8]) -> bool {
+fn json_create_refusal(stdout: &[u8]) -> bool {
     let Ok(Value::Object(reply)) = serde_json::from_slice(stdout) else {
         return false;
     };
@@ -288,12 +288,15 @@ fn json_create_rate_limit(stdout: &[u8]) -> bool {
         return false;
     };
     // doctl's JSON mode reports even a failed follow-up read on stdout.
+    let Some(status) = error["status"].as_u64() else {
+        return false;
+    };
     reply.len() == 1
-        && error["status"].as_u64() == Some(429)
         && error["detail"]
             .as_str()
             .and_then(|detail| create_refusal_status(detail.as_bytes()))
-            == Some("429")
+            .and_then(|code| code.parse::<u64>().ok())
+            == Some(status)
 }
 
 fn one(value: &Value) -> Option<&Value> {
@@ -451,7 +454,7 @@ impl Clis {
             let denied = (run.error == CREATE_DENIED && run.stdout.is_empty())
                 || (run.status.code() == Some(1)
                     && run.error.is_empty()
-                    && json_create_rate_limit(&run.stdout));
+                    && json_create_refusal(&run.stdout));
             return Err(if denied {
                 CreateError::Rejected(CREATE_DENIED.into())
             } else {
