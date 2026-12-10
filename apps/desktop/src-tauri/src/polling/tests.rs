@@ -546,19 +546,34 @@ fn launch_recovered(desktop: &Desktop, fixture: &Fixture, offer: &Value, label: 
         unlink_directory_alias(&switch);
         point_to(&switch, &alternate);
     }));
-    open(app, &request).unwrap();
+    let opened = open(app, &request).unwrap();
     assert_eq!(
         project.canonicalize().unwrap(),
         replaced.canonicalize().unwrap()
     );
-    let mut bytes = vec![];
-    while !bytes.contains(&b'\n') {
-        bytes.extend(
-            desktop
-                .output
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
-        );
+    // xterm answers the inherited-cursor query in a real window. Feed its
+    // reply through the session IPC even if ConPTY splits the query in chunks.
+    let expected = format!("issue {label} with the user.");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let mut bytes = Vec::new();
+    while !bytes
+        .windows(expected.len())
+        .any(|w| w == expected.as_bytes())
+    {
+        let chunk = desktop
+            .output
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("the synthetic process must deliver its supervised argv over the PTY");
+        let start = bytes.len().saturating_sub(3);
+        bytes.extend(chunk);
+        for _ in bytes[start..].windows(4).filter(|w| *w == b"\x1b[6n") {
+            call(
+                app,
+                "session_write",
+                json!({"id":opened["session"], "data":"\u{1b}[1;1R"}),
+            )
+            .unwrap();
+        }
     }
     let argv = String::from_utf8(bytes).unwrap();
     assert!(
