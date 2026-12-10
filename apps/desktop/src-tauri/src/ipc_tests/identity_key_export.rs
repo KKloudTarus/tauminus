@@ -215,23 +215,19 @@ fn private_key_export_scanner_detects_a_body_only_marker() {
     assert_eq!(matched, 1);
 }
 
-#[test]
-fn private_key_export_requires_the_current_password_and_a_new_destination() {
-    let canaries = SecretFlowCanaries(vec![
-        MASTER,
-        "incorrect fixture password",
-        "another incorrect password",
-        "BEGIN OPENSSH PRIVATE KEY",
-    ]);
-    let Some(export_dir) = std::env::var_os("TAUMINUS_PRIVATE_EXPORT_TEST_DIR") else {
-        check_export_process(&canaries);
-        return;
-    };
-    crate::init_logging();
-    tracing::trace!("{EXPORT_LOG_RECEIPT}");
-    let profile = Path::new(&export_dir).join("profile");
+struct ExportIdentities {
+    id: Value,
+    login: Value,
+    public: Value,
+    other: Value,
+}
+
+fn prepare_export_fixture(
+    profile: &Path,
+    canaries: SecretFlowCanaries,
+) -> (tauri::App<MockRuntime>, ExportIdentities) {
     let app = app_with_builder_in(
-        &profile,
+        profile,
         |_| {},
         mock_builder()
             .manage(ExportPicker::<MockRuntime> {
@@ -269,12 +265,83 @@ fn private_key_export_requires_the_current_password_and_a_new_destination() {
     let listed = call(&app, "identities_list", json!({})).unwrap();
     let identities = listed.as_array().unwrap();
     assert_eq!(identities.len(), 3);
-    let public = &identities.iter().find(|item| item["id"] == id).unwrap()["publicKey"];
-    let other = &identities
+    let public = identities.iter().find(|item| item["id"] == id).unwrap()["publicKey"].clone();
+    let other = identities
         .iter()
         .find(|item| item["id"] != id && item["id"] != login)
-        .unwrap()["publicKey"];
+        .unwrap()["publicKey"]
+        .clone();
     assert_ne!(public, other);
+    (
+        app,
+        ExportIdentities {
+            id,
+            login,
+            public,
+            other,
+        },
+    )
+}
+
+fn verify_exported_key(path: &Path, public: &Value) -> zeroize::Zeroizing<String> {
+    let bytes = zeroize::Zeroizing::new(std::fs::read_to_string(path).unwrap());
+    assert_eq!(
+        tauminus_ssh::public_key_line(&bytes, None).unwrap(),
+        public.as_str().unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    bytes
+}
+
+fn check_invalidated_approvals(
+    app: &tauri::App<MockRuntime>,
+    profile: &Path,
+    exported: &Path,
+    export: impl Fn() -> Result<Value, Value>,
+) {
+    let chooser = app.state::<Destination>();
+    let after_change = profile.join("after-second-window.key");
+    *chooser.path.lock().unwrap() = Some(after_change.clone());
+    *chooser.second_writer.lock().unwrap() = Some((profile.join("config"), exported.to_path_buf()));
+    assert_eq!(export().unwrap_err()["code"], "store_failed");
+    assert!(!after_change.exists());
+    call(app, "vault_unlock", json!({"password": MASTER})).unwrap();
+    let after_lock = profile.join("after-lock.key");
+    *chooser.path.lock().unwrap() = Some(after_lock.clone());
+    chooser
+        .relock
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(export().unwrap_err()["code"], "vault_locked");
+    assert!(!after_lock.exists());
+    assert_eq!(export().unwrap_err()["code"], "vault_locked");
+}
+
+#[test]
+fn private_key_export_requires_the_current_password_and_a_new_destination() {
+    let canaries = SecretFlowCanaries(vec![
+        MASTER,
+        "incorrect fixture password",
+        "another incorrect password",
+        "BEGIN OPENSSH PRIVATE KEY",
+    ]);
+    let Some(export_dir) = std::env::var_os("TAUMINUS_PRIVATE_EXPORT_TEST_DIR") else {
+        check_export_process(&canaries);
+        return;
+    };
+    crate::init_logging();
+    tracing::trace!("{EXPORT_LOG_RECEIPT}");
+    let profile = Path::new(&export_dir).join("profile");
+    let (app, keys) = prepare_export_fixture(&profile, canaries);
+    let ExportIdentities {
+        id,
+        login,
+        public,
+        other,
+    } = &keys;
     let replies = std::cell::RefCell::new(Vec::new());
     let export = |password: &str, key: &Value| {
         let reply = call(
@@ -339,30 +406,8 @@ fn private_key_export_requires_the_current_password_and_a_new_destination() {
     std::fs::remove_file(&path).unwrap();
     *chooser.path.lock().unwrap() = Some(path.clone());
     assert_eq!(export(MASTER, public).unwrap(), true);
-    let bytes = zeroize::Zeroizing::new(std::fs::read_to_string(&path).unwrap());
-    assert_eq!(
-        tauminus_ssh::public_key_line(&bytes, None).unwrap(),
-        public.as_str().unwrap()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    }
-    let after_change = profile.join("after-second-window.key");
-    *chooser.path.lock().unwrap() = Some(after_change.clone());
-    *chooser.second_writer.lock().unwrap() = Some((profile.join("config"), path.clone()));
-    assert_eq!(export(MASTER, public).unwrap_err()["code"], "store_failed");
-    assert!(!after_change.exists());
-    call(&app, "vault_unlock", json!({"password": MASTER})).unwrap();
-    let after_lock = profile.join("after-lock.key");
-    *chooser.path.lock().unwrap() = Some(after_lock.clone());
-    chooser
-        .relock
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(export(MASTER, public).unwrap_err()["code"], "vault_locked");
-    assert!(!after_lock.exists());
-    assert_eq!(export(MASTER, public).unwrap_err()["code"], "vault_locked");
+    let bytes = verify_exported_key(&path, public);
+    check_invalidated_approvals(&app, &profile, &path, || export(MASTER, public));
     assert_eq!(
         chooser.questions.lock().unwrap().as_slice(),
         vec![format!("Fixture SSH ({})", id.as_str().unwrap()); 6]
