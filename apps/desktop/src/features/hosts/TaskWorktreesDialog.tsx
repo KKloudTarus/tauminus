@@ -18,6 +18,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import type { ProjectView, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
+import { ShellForgeCredentialPicker } from "./ForgeCredentialPicker.tsx";
 import { LinearIssuePicker } from "./LinearIssuePicker.tsx";
 import { ProjectIssuePicker } from "./ProjectIssuePicker.tsx";
 import { projectKey } from "./tree-state.ts";
@@ -547,6 +548,7 @@ function TaskWorktreesForm({
       )}
       {project.host === null && (
         <>
+          <ShellForgeCredentialPicker shell={shell} service="github" disabled={pending} />
           <ProjectIssuePicker
             key={JSON.stringify([project.id, project.path])}
             load={(page) => shell.projects.githubIssues(project, page)}
@@ -556,6 +558,7 @@ function TaskWorktreesForm({
             }}
             disabled={pending || !entries}
           />
+          <ShellForgeCredentialPicker shell={shell} service="linear" disabled={pending} />
           <LinearIssuePicker
             key={JSON.stringify(["linear", project.id, project.path])}
             load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
