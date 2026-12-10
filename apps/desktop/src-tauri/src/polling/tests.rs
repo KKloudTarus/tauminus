@@ -10,7 +10,7 @@ use tauminus_app::ports::{BoxFuture, ExecError, ExecOutput, ExecRequest};
 use tauri::Manager as _;
 
 use super::*;
-use crate::ipc_tests::{app_with_builder, call};
+use crate::ipc_tests::{Scratch, app_with_builder, call};
 
 #[derive(Default)]
 pub(crate) struct AfterClaim(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
@@ -385,18 +385,72 @@ fn verify_windows_receipt(project: &std::path::Path, label: &str) {
     );
 }
 
-fn launch_fixture(
-    app: &tauri::App<tauri::test::MockRuntime>,
-    fixture: &Fixture,
-    project_id: &Value,
+struct Desktop {
+    app: tauri::App<tauri::test::MockRuntime>,
+    config: std::path::PathBuf,
+    output: std::sync::mpsc::Receiver<Vec<u8>>,
+    _scratch: Scratch,
+}
+
+impl Desktop {
+    fn boot(name: &str, fixture: Arc<Fixture>, snapshot: Option<&std::path::Path>) -> Self {
+        use tauri::ipc::{CallbackFn, InvokeResponseBody};
+
+        let (send, output) = std::sync::mpsc::channel();
+        let builder = tauri::test::mock_builder()
+            .manage(Polling::new(fixture))
+            .manage(AfterClaim::default())
+            .channel_interceptor(move |_, CallbackFn(id), _, body| {
+                if let (1, InvokeResponseBody::Raw(bytes)) = (id, body) {
+                    send.send(bytes.clone()).unwrap();
+                }
+                true
+            });
+        let mut config = std::path::PathBuf::new();
+        let (app, scratch) = app_with_builder(
+            name,
+            |to| {
+                config = to.to_owned();
+                if let Some(from) = snapshot {
+                    std::fs::create_dir_all(to).unwrap();
+                    for file in ["state.db", "projects.json"] {
+                        std::fs::copy(from.join(file), to.join(file)).unwrap();
+                    }
+                    // The reverse checkpoint can fail with committed work in the WAL.
+                    let wal = from.join("state.db-wal");
+                    if wal.try_exists().unwrap() {
+                        std::fs::copy(wal, to.join("state.db-wal")).unwrap();
+                    }
+                }
+            },
+            builder,
+        );
+        Self {
+            app,
+            config,
+            output,
+            _scratch: scratch,
+        }
+    }
+
+    fn next(&self, provider: PollProvider) -> Result<Value, Value> {
+        call(&self.app, "polling_next", json!({"provider":provider}))
+    }
+}
+
+fn request_for(offer: &Value) -> Value {
+    json!({"hostId":null,"cli":"claude-code","args":[],"projectId":offer["projectId"],
+        "folder":offer["folder"],"pollTicket":offer["ticket"]})
+}
+
+fn reject_and_repair(
+    desktop: &Desktop,
+    #[cfg(windows)] provider: PollProvider,
     offer: &Value,
-    label: &str,
     executable: &std::path::Path,
-    #[cfg(windows)] config: &std::path::Path,
-    output: &std::sync::mpsc::Receiver<Vec<u8>>,
-    next: impl Fn() -> Result<Value, Value>,
 ) {
-    let request = json!({"hostId":null,"cli":"claude-code","args":[],"projectId":project_id,"folder":offer["folder"],"pollTicket":offer["ticket"]});
+    let app = &desktop.app;
+    let request = request_for(offer);
     let guarded = call(
         app,
         "host_save",
@@ -427,20 +481,14 @@ fn launch_fixture(
             open(app, &request).is_err(),
             "a script is not a native start receipt"
         );
-        assert_eq!(next().unwrap()["ticket"], offer["ticket"]);
+        assert_eq!(desktop.next(provider).unwrap()["ticket"], offer["ticket"]);
         seed_agent(app, executable);
         std::fs::write(executable, b"not a Windows executable").unwrap();
-        let db = app.state::<StateDb>();
-        let expected = tauri::async_runtime::block_on(
-            db.store.as_ref().unwrap().setting(fixture.provider.key()),
-        )
-        .unwrap()
-        .unwrap();
         // An independent SQLite reader starts after the forward checkpoint.
         // Its snapshot blocks the reverse checkpoint, after the reverse CAS.
         let reader = Arc::new(StdMutex::new(None));
         let active = reader.clone();
-        let database = config.join("state.db");
+        let database = desktop.config.join("state.db");
         *app.state::<AfterClaim>().0.lock().unwrap() = Some(Box::new(move || {
             let conn = rusqlite::Connection::open_with_flags(
                 database,
@@ -454,24 +502,16 @@ fn launch_fixture(
         let error = open(app, &request).unwrap_err();
         assert_eq!(error["code"], "store_failed", "{error}");
         assert!(reader.lock().unwrap().take().is_some());
-        assert_eq!(next().unwrap()["ticket"], offer["ticket"]);
-        // Reopen the main file and its outstanding WAL without granting the
-        // original connection a successful retry of the failed checkpoint.
-        let reopened = tempfile::tempdir().unwrap();
-        for name in ["state.db", "state.db-wal"] {
-            std::fs::copy(config.join(name), reopened.path().join(name)).unwrap();
-        }
-        let disk = tauminus_store::state::SqliteStateStore::open(reopened.path()).unwrap();
-        let recovered =
-            tauri::async_runtime::block_on(disk.store.setting(fixture.provider.key())).unwrap();
-        assert_eq!(recovered.as_ref(), Some(&expected));
+        assert_eq!(desktop.next(provider).unwrap()["ticket"], offer["ticket"]);
+        assert!(desktop.config.join("state.db-wal").is_file());
         std::fs::remove_file(executable).unwrap();
         install_windows_fixture(executable);
     }
-    let mut request = request;
-    let retry = next().unwrap();
-    assert_eq!(retry["label"], label);
-    request["pollTicket"] = retry["ticket"].clone();
+}
+
+fn launch_recovered(desktop: &Desktop, fixture: &Fixture, offer: &Value, label: &str) {
+    let app = &desktop.app;
+    let request = request_for(offer);
     let project = std::path::Path::new(offer["folder"].as_str().unwrap());
     for reply in [Reply::AccountChanged, Reply::SourceChanged] {
         *fixture.reply.lock().unwrap() = reply;
@@ -511,7 +551,8 @@ fn launch_fixture(
     let mut bytes = vec![];
     while !bytes.contains(&b'\n') {
         bytes.extend(
-            output
+            desktop
+                .output
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap(),
         );
@@ -532,21 +573,9 @@ fn launch_fixture(
 }
 
 fn offline_run(provider: PollProvider, name: &str) {
-    use tauri::ipc::{CallbackFn, InvokeResponseBody};
-
     let fixture = Arc::new(Fixture::new(provider));
-    let (send, output) = std::sync::mpsc::channel();
-    let builder = tauri::test::mock_builder()
-        .manage(Polling::new(fixture.clone()))
-        .manage(AfterClaim::default())
-        .channel_interceptor(move |_, CallbackFn(id), _, body| {
-            if let (1, InvokeResponseBody::Raw(bytes)) = (id, body) {
-                send.send(bytes.clone()).unwrap();
-            }
-            true
-        });
-    let mut config = std::path::PathBuf::new();
-    let (app, _scratch) = app_with_builder(name, |p| config = p.to_owned(), builder);
+    let initial = Desktop::boot(name, fixture.clone(), None);
+    let app = &initial.app;
     let work = tempfile::tempdir().unwrap();
     let root = work.path();
     std::fs::create_dir_all(root.join("first/project")).unwrap();
@@ -559,76 +588,77 @@ fn offline_run(provider: PollProvider, name: &str) {
         .path()
         .join(format!("fixture-agent{}", std::env::consts::EXE_SUFFIX));
     let project_id = call(
-        &app,
+        app,
         "project_add",
         json!({"input":{"path":path,"name":"Work"}}),
     )
     .unwrap()["added"]["id"]
         .clone();
     let target = json!({"source":fixture.source(),"projectId":project_id});
-    let next = || call(&app, "polling_next", json!({"provider":provider}));
+    let next = || call(app, "polling_next", json!({"provider":provider}));
     let configure = |target: &Value| {
         call(
-            &app,
+            app,
             "polling_configure",
             json!({"provider":provider,"target":target}),
         )
     };
-    let target_read = || call(&app, "polling_target", json!({"provider":provider})).unwrap();
+    let target_read = || call(app, "polling_target", json!({"provider":provider})).unwrap();
     assert!(target_read().is_null());
     assert!(next().unwrap().is_null());
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    seed_agent(&app, &executable);
+    seed_agent(app, &executable);
     configure(&target).unwrap();
     assert_eq!(target_read(), target);
     assert!(
         next().unwrap().is_null(),
         "pre-existing issues are the baseline"
     );
-    let offer = qualifying_issue(&app, &fixture, &project_id, &path, next);
+    let offer = qualifying_issue(app, &fixture, &project_id, &path, next);
     let label = if provider == PollProvider::Github {
         "org/work#4"
     } else {
         "APP-4"
     };
     assert_eq!(offer["label"], label);
-    launch_fixture(
-        &app,
-        &fixture,
-        &project_id,
-        &offer,
-        label,
-        &executable,
+    reject_and_repair(
+        &initial,
         #[cfg(windows)]
-        &config,
-        &output,
-        next,
+        provider,
+        &offer,
+        &executable,
     );
-    assert!(next().unwrap().is_null());
-    // Restart from just the durable files. The first desktop still holds its
-    // exclusive database lock, so the second gets its own profile directory.
-    let (restarted, _restart_scratch) = app_with_builder(
+    let recovered = Desktop::boot(
+        &format!("{name}-recovered"),
+        fixture.clone(),
+        Some(&initial.config),
+    );
+    drop(initial);
+    let retry = recovered.next(provider).unwrap();
+    assert_eq!(retry["label"], label);
+    assert_ne!(retry["ticket"], offer["ticket"]);
+    launch_recovered(&recovered, &fixture, &retry, label);
+    assert!(recovered.next(provider).unwrap().is_null());
+
+    let restarted = Desktop::boot(
         &format!("{name}-restart"),
-        |to| {
-            std::fs::create_dir_all(to).unwrap();
-            for file in ["state.db", "projects.json"] {
-                std::fs::copy(config.join(file), to.join(file)).unwrap();
-            }
-        },
-        tauri::test::mock_builder().manage(Polling::new(fixture.clone())),
+        fixture.clone(),
+        Some(&recovered.config),
     );
-    assert_eq!(
-        call(&restarted, "polling_target", json!({"provider":provider})).unwrap(),
-        target
-    );
-    assert!(
-        call(&restarted, "polling_next", json!({"provider":provider}))
-            .unwrap()
-            .is_null()
-    );
+    drop(recovered);
+    let app = &restarted.app;
+    let next = || restarted.next(provider);
+    let target_read = || call(app, "polling_target", json!({"provider":provider})).unwrap();
+    assert_eq!(target_read(), target);
+    assert!(next().unwrap().is_null());
     fixture.actors.lock().unwrap().push("owner");
     let queued = next().unwrap();
-    configure(&Value::Null).unwrap();
+    call(
+        app,
+        "polling_configure",
+        json!({"provider":provider,"target":null}),
+    )
+    .unwrap();
     assert!(target_read().is_null());
     let count = fixture.calls.load(Ordering::SeqCst);
     assert!(next().unwrap().is_null());
@@ -637,7 +667,7 @@ fn offline_run(provider: PollProvider, name: &str) {
         "hostId": null, "cli": "claude-code", "args": [], "projectId": project_id,
         "folder": queued["folder"], "pollTicket": queued["ticket"]
     });
-    assert!(open(&app, &stale_request).is_err());
+    assert!(open(app, &stale_request).is_err());
 }
 
 #[test]

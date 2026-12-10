@@ -190,13 +190,19 @@ async fn folder(projects: &Projects, target: &PollTarget) -> Result<String, Comm
     if id.is_home() {
         return Err(invalid("Choose a saved project on This computer."));
     }
-    Ok(projects.shell_folder(&id).await?.as_str().to_owned())
+    #[cfg(unix)]
+    let selected = projects.shell_folder(&id).await?;
+    #[cfg(windows)]
+    let selected = projects.local_shell_path(&id).await?;
+    Ok(selected.as_str().to_owned())
 }
 
-fn directory(path: &str) -> Result<(std::fs::File, [u64; 2]), CommandError> {
-    let (handle, id) =
-        tauminus_pty::open_pinned_directory(std::path::Path::new(path)).map_err(|_| stale())?;
-    Ok((handle, [id.device, id.inode]))
+fn directory(path: &str) -> Result<(tauminus_pty::TransferDirectory, [u64; 2]), CommandError> {
+    let held = tauminus_pty::TransferDirectory::open_local(std::path::Path::new(path))
+        .map_err(|_| stale())?;
+    let cwd = held.io_path().map_err(|_| stale())?;
+    let (_, id) = tauminus_pty::open_pinned_directory(&cwd).map_err(|_| stale())?;
+    Ok((held, [id.device, id.inode]))
 }
 
 impl Polling {
@@ -404,11 +410,26 @@ impl Admitted<'_> {
         if path != next.folder {
             return Err(stale());
         }
-        let held = tauminus_pty::TransferDirectory::open(std::path::Path::new(&path))
-            .map_err(|_| stale())?;
+        let (held, id) = directory(&path)?;
         let cwd = held.io_path().map_err(|_| stale())?;
-        let (_, id) = tauminus_pty::open_pinned_directory(&cwd).map_err(|_| stale())?;
-        if Some([id.device, id.inode]) != next.directory {
+        #[cfg(windows)]
+        let cwd = {
+            // A legacy Win32 process can start with a verbatim cwd and then
+            // fail its first relative file operation. Use the ordinary spelling
+            // only where the project's parser validates it without rewriting it.
+            let ordinary = cwd
+                .to_str()
+                .and_then(|p| p.strip_prefix(r"\\?\"))
+                .and_then(|p| {
+                    let parsed =
+                        tauminus_domain::HostPath::parse(tauminus_domain::OsFamily::Windows, p)
+                            .ok()?;
+                    (!parsed.is_network() && parsed.as_str() == p && p.encode_utf16().count() < 260)
+                        .then(|| std::path::PathBuf::from(p))
+                });
+            ordinary.unwrap_or(cwd)
+        };
+        if Some(id) != next.directory {
             return Err(stale());
         }
         save(

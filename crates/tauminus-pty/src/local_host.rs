@@ -1213,7 +1213,7 @@ fn host_links() -> Links<'static> {
     }
 }
 
-fn host_share(target: &Path) -> bool {
+pub(crate) fn host_share(target: &Path) -> bool {
     cfg!(windows) && names_remote(target, &drive_kind)
 }
 

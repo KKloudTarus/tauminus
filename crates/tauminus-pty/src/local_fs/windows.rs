@@ -449,6 +449,81 @@ impl Root {
         })
     }
 
+    /// Open one component at a time relative to an already-held parent.
+    /// Read a junction's target as data and restart the checked walk there.
+    /// Never give CreateFile the complete user-selected alias to follow.
+    pub(super) fn open_local(
+        original: &Path,
+        denied: &dyn Fn(&Path) -> bool,
+        open: &dyn Fn(Option<&File>, &Path, bool) -> Result<File, FsError>,
+    ) -> Result<Self, FsError> {
+        use std::path::Prefix;
+        let mut pending = original.to_owned();
+        'resolve: for _ in 0..=40 {
+            if denied(&pending) || !pending.is_absolute() {
+                return Err(FsError::EscapesRoot);
+            }
+            let mut parts = pending.components().peekable();
+            let Some(Component::Prefix(prefix)) = parts.next() else {
+                return Err(FsError::EscapesRoot);
+            };
+            let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+                return Err(FsError::EscapesRoot);
+            };
+            if parts.next() != Some(Component::RootDir) {
+                return Err(FsError::EscapesRoot);
+            }
+            let root = PathBuf::from(format!(r"\\?\{}:\", char::from(letter)));
+            let mut directory = open(None, &root, parts.peek().is_none())?;
+            let mut path = root;
+            let mut ancestry = Vec::new();
+            while let Some(part) = parts.next() {
+                match part {
+                    Component::CurDir => continue,
+                    Component::ParentDir => {
+                        if let Some(parent) = ancestry.pop() {
+                            directory = parent;
+                            path.pop();
+                        }
+                        continue;
+                    }
+                    Component::Normal(name) => {
+                        let child_path = path.join(name);
+                        let child = open(Some(&directory), &child_path, parts.peek().is_none())?;
+                        let meta = child.metadata().map_err(|e| map_io(e, &child_path))?;
+                        if is_reparse(&meta) {
+                            // This read opens the final component without following it.
+                            // The child and every ancestor still deny delete sharing.
+                            let target =
+                                fs::read_link(&child_path).map_err(|e| map_io(e, &child_path))?;
+                            if denied(&target) {
+                                return Err(FsError::EscapesRoot);
+                            }
+                            let mut target = path.join(target);
+                            for rest in parts {
+                                target.push(rest.as_os_str());
+                            }
+                            pending = target;
+                            continue 'resolve;
+                        }
+                        check_directory(&child, &child_path)?;
+                        ancestry.push(directory);
+                        directory = child;
+                        path = child_path;
+                    }
+                    _ => return Err(FsError::EscapesRoot),
+                }
+            }
+            return Ok(Self {
+                original: original.to_owned(),
+                canonical: path,
+                directory,
+                _ancestry: ancestry,
+            });
+        }
+        Err(FsError::EscapesRoot)
+    }
+
     pub(super) fn descend(&self, relative: &Path) -> Result<Self, FsError> {
         let mut canonical = self.canonical.clone();
         let mut ancestry = self
@@ -1080,6 +1155,26 @@ fn file_stat(file: &File, path: &Path) -> Result<FsStat, FsError> {
 
 pub(super) fn is_reparse(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+pub(super) fn open_local_part(
+    parent: Option<&File>,
+    path: &Path,
+    list: bool,
+) -> Result<File, FsError> {
+    let Some(parent) = parent else {
+        return lock_directory(path, list);
+    };
+    let access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | if list { FILE_LIST_DIRECTORY } else { 0 };
+    relative_open(
+        parent,
+        path.file_name().ok_or(FsError::EscapesRoot)?,
+        access,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+        FILE_SHARE_READ_WRITE,
+        path,
+    )
 }
 
 fn lock_directory(path: &Path, list: bool) -> Result<File, FsError> {
@@ -2415,5 +2510,57 @@ pub(crate) mod tests {
         drop(staged);
         drop(root);
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod local_project_tests {
+    use super::*;
+
+    #[test]
+    fn changing_a_project_alias_to_a_denied_target_never_opens_that_target() {
+        let scratch = tempfile::tempdir().unwrap();
+        let link = scratch.path().join("selected");
+        let allowed = scratch.path().join("allowed");
+        let denied = scratch.path().join("denied");
+        for dir in [&allowed, &denied] {
+            fs::create_dir_all(dir.join("project")).unwrap();
+        }
+        let associate = |target: &Path| {
+            assert!(
+                std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let denied = denied.canonicalize().unwrap();
+        let reject = |path: &Path| normal_path(path).starts_with(normal_path(&denied));
+        let accesses = std::cell::Cell::new(0);
+        let open = |parent: Option<&File>, path: &Path, list: bool| {
+            assert!(!reject(path), "opened denied synthetic target");
+            accesses.set(accesses.get() + 1);
+            open_local_part(parent, path, list)
+        };
+        associate(&allowed);
+        let requested = link.join("project");
+        let first = Root::open_local(&requested, &reject, &open).unwrap();
+        assert_eq!(
+            first.transfer_io_path().unwrap(),
+            allowed.join("project").canonicalize().unwrap()
+        );
+        let first_accesses = accesses.get();
+        fs::remove_dir(&link).unwrap();
+        associate(&denied);
+        assert!(Root::open_local(&requested, &reject, &open).is_err());
+        assert!(accesses.get() > first_accesses);
+        assert_eq!(
+            first.transfer_io_path().unwrap(),
+            allowed.join("project").canonicalize().unwrap()
+        );
+        fs::remove_dir(&link).unwrap();
     }
 }
