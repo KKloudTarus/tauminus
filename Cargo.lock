@@ -5849,6 +5849,7 @@ dependencies = [
 name = "tauminus-serial"
 version = "0.0.0"
 dependencies = [
+ "nix 0.28.0",
  "serialport",
  "tauminus-app",
  "tauminus-charset",

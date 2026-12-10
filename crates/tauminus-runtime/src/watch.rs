@@ -115,10 +115,19 @@ impl Rights {
 }
 
 impl DeviceAuthorizer for Rights {
-    fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess> {
+    fn with_access(
+        &self,
+        connection: u64,
+        session: SessionId,
+        visit: &mut dyn FnMut(DeviceAccess),
+    ) {
         let registry = self.lock();
-        let binding = registry.bindings.get(&connection)?;
-        (binding.session == session && !*binding.revoked.borrow()).then_some(DeviceAccess::Watch)
+        if let Some(binding) = registry.bindings.get(&connection)
+            && binding.session == session
+            && !*binding.revoked.borrow()
+        {
+            visit(DeviceAccess::Watch);
+        }
     }
 }
 

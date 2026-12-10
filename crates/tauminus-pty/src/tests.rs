@@ -123,40 +123,47 @@ fn user_library_path_is_kept_outside_appimage() {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use tauminus_app::ports::{OutputSink, SinkClosed};
+    use tauminus_app::{
+        DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError, LocalShells,
+        SessionConfig, SessionError, SessionManager,
+    };
+    use tauminus_domain::SessionId;
+
+    struct Desktop;
+    impl OutputSink for Desktop {
+        fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+    }
+
+    async fn read_line(device: &mut DeviceSession, mut bytes: Vec<u8>) -> String {
+        tokio::time::timeout(TIMEOUT, async {
+            while !bytes.ends_with(b"\n") {
+                bytes.extend_from_slice(&device.next_output().await.unwrap());
+            }
+        })
+        .await
+        .expect("the running shell reported a line");
+        String::from_utf8(bytes).unwrap().trim_end().to_owned()
+    }
 
     #[tokio::test]
     async fn recovered_device_control_reaches_the_same_native_pty() {
-        use tauminus_app::ports::{OutputSink, SinkClosed};
-        use tauminus_app::{
-            DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError, LocalShells,
-            SessionConfig, SessionError, SessionManager,
-        };
-        use tauminus_domain::SessionId;
-
-        struct Desktop;
-        impl OutputSink for Desktop {
-            fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
-                Ok(())
-            }
-            fn send_exit(&self, _: Option<u32>) {}
-        }
         #[derive(Debug)]
         struct Authorized(SessionId);
         impl DeviceAuthorizer for Authorized {
-            fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess> {
-                (session == self.0 && matches!(connection, 1 | 2))
-                    .then_some(DeviceAccess::MayTakeControl)
-            }
-        }
-        async fn read_line(device: &mut DeviceSession, mut bytes: Vec<u8>) -> String {
-            tokio::time::timeout(TIMEOUT, async {
-                while !bytes.ends_with(b"\n") {
-                    bytes.extend_from_slice(&device.next_output().await.unwrap());
+            fn with_access(
+                &self,
+                connection: u64,
+                session: SessionId,
+                visit: &mut dyn FnMut(DeviceAccess),
+            ) {
+                if session == self.0 && matches!(connection, 1 | 2) {
+                    visit(DeviceAccess::MayTakeControl);
                 }
-            })
-            .await
-            .expect("the running shell reported a line");
-            String::from_utf8(bytes).unwrap().trim_end().to_owned()
+            }
         }
 
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
@@ -213,6 +220,135 @@ mod unix {
             format!("{pid} second 19 71")
         );
         manager.close_and_wait(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_device_operations_need_control_at_the_native_writer() {
+        use tauminus_domain::SessionMeta;
+
+        #[derive(Debug)]
+        struct Rights(Mutex<bool>);
+        impl DeviceAuthorizer for Rights {
+            fn with_access(
+                &self,
+                connection: u64,
+                _: SessionId,
+                visit: &mut dyn FnMut(DeviceAccess),
+            ) {
+                let authorized = self.0.lock().unwrap();
+                match connection {
+                    1 if *authorized => visit(DeviceAccess::MayTakeControl),
+                    2 => visit(DeviceAccess::Watch),
+                    _ => {}
+                }
+            }
+        }
+
+        let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+        let rights = Arc::new(Rights(Mutex::new(true)));
+        manager.set_device_authorizer(rights.clone()).unwrap();
+        let size = TerminalSize::new(80, 24).unwrap();
+        let script = "stty -echo || exit 1; echo ready; while IFS= read -r line; do printf '%s ' \"$line\"; stty size; done";
+        let mut stream = NativePtyLauncher
+            .launch(&shell("/bin/sh", &["-c", script]), size)
+            .unwrap();
+        let (input, mut queued) = mpsc::channel(4);
+        let native = std::mem::replace(&mut stream.input, input);
+        let id = manager.attach(
+            manager.reserve().unwrap(),
+            stream,
+            Desktop,
+            SessionMeta::local(),
+        );
+        let (tail, mut viewer) = manager.attach_authorized_device(2, id).unwrap();
+        assert_eq!(read_line(&mut viewer, tail).await, "ready");
+        let (_, mut controller) = manager.attach_authorized_device(1, id).unwrap();
+        controller.take_control().unwrap();
+        controller.write(b"old\n".to_vec()).await.unwrap();
+        controller
+            .resize(TerminalSize::new(99, 33).unwrap())
+            .await
+            .unwrap();
+        *rights.0.lock().unwrap() = false;
+        for _ in 0..2 {
+            native.send(queued.recv().await.unwrap()).await.unwrap();
+        }
+        // A line behind both operations witnesses the native writer's progress and dimensions.
+        native
+            .send(TerminalInput::Text("ready\n".into()))
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut viewer, Vec::new()).await, "ready 24 80");
+        manager.take_local_control(id).unwrap();
+        manager.write(id, b"local\n".to_vec()).await.unwrap();
+        native.send(queued.recv().await.unwrap()).await.unwrap();
+        assert_eq!(read_line(&mut viewer, Vec::new()).await, "local 24 80");
+        manager.close_and_wait(id).await.unwrap();
+    }
+
+    #[test]
+    fn a_zero_first_pty_write_reports_write_zero_without_sending_a_tail() {
+        struct ZeroOnce(bool);
+        impl Write for ZeroOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(if std::mem::take(&mut self.0) {
+                    0
+                } else {
+                    bytes.len()
+                })
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let guard = InputDelivery::controller_for_test(|effect| {
+            effect();
+            true
+        });
+        let readiness = PtyReadiness {
+            descriptor: Some(Arc::new(std::fs::File::open("/dev/null").unwrap().into())),
+        };
+        let error =
+            write_input(&mut ZeroOnce(true), b"peer", Some(&guard), &readiness).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn a_pty_write_that_encounters_backpressure_rechecks_its_controller() {
+        struct FullOnce {
+            full: bool,
+            sent: Vec<u8>,
+        }
+        impl Write for FullOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.full) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.sent.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let guard = InputDelivery::controller_for_test(move |effect| {
+            let granted = first.swap(false, std::sync::atomic::Ordering::AcqRel);
+            if granted {
+                effect();
+            }
+            granted
+        });
+        let readiness = PtyReadiness {
+            descriptor: Some(Arc::new(std::fs::File::open("/dev/null").unwrap().into())),
+        };
+        let mut writer = FullOnce {
+            full: true,
+            sent: Vec::new(),
+        };
+        write_input(&mut writer, b"peer", Some(&guard), &readiness).unwrap();
+        write_input(&mut writer, b"local", None, &readiness).unwrap();
+        assert_eq!(writer.sent, b"local");
     }
 
     #[tokio::test]

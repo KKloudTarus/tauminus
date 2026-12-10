@@ -238,14 +238,12 @@ impl FakeTmux {
                 if line.starts_with("refresh-client -C ") {
                     let reply = self.state().resize_reply.take();
                     if let Some(reply) = reply {
-                        match reply.await {
-                            Ok(accepted) => ok = accepted,
-                            Err(_) => {
-                                self.emit(b"%exit\n").await;
-                                self.state().to_app = None;
-                                return;
-                            }
-                        }
+                        let Ok(accepted) = reply.await else {
+                            self.emit(b"%exit\n").await;
+                            self.state().to_app = None;
+                            return;
+                        };
+                        ok = accepted;
                     }
                 }
                 let held = (line.starts_with("capture-pane")
@@ -793,10 +791,6 @@ async fn a_tmux_resize_holds_control_through_the_writer_and_the_server_reply() {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            world.sessions.take_local_control(id),
-            Err(crate::session::SessionError::ControlBusy)
-        ));
         assert!(
             !world
                 .tmux
@@ -813,7 +807,7 @@ async fn a_tmux_resize_holds_control_through_the_writer_and_the_server_reply() {
         .await;
         assert!(matches!(
             world.sessions.take_local_control(id),
-            Err(crate::session::SessionError::ControlBusy)
+            Err(SessionError::ControlBusy)
         ));
         if let Some(ok) = answer {
             reply.send(ok).unwrap();
@@ -851,10 +845,67 @@ async fn a_tmux_resize_holds_control_through_the_writer_and_the_server_reply() {
             .await;
             assert!(matches!(
                 world.sessions.take_local_control(id),
-                Err(crate::session::SessionError::NotFound(_))
+                Err(SessionError::NotFound(_))
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn a_closed_tmux_view_cannot_resize_the_remaining_client() {
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    let first = Sink::default();
+    let second = Sink::default();
+    let size = TerminalSize::new(80, 24).unwrap();
+    let closing = world
+        .tmuxes
+        .attach_pane(opened.control, PaneId(1), size, first.clone())
+        .await
+        .unwrap();
+    let live = world
+        .tmuxes
+        .attach_pane(opened.control, PaneId(2), size, second.clone())
+        .await
+        .unwrap();
+    until("both panes confirmed", || {
+        !first.text().is_empty() && !second.text().is_empty()
+    })
+    .await;
+    let (at_writer, waiting) = oneshot::channel();
+    let (resume, ready) = oneshot::channel();
+    world.tmux.state().hold_write = Some((at_writer, ready));
+    world
+        .sessions
+        .resize(closing, TerminalSize::new(121, 41).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    world.sessions.close(closing).unwrap();
+    resume.send(()).unwrap();
+    world
+        .sessions
+        .resize(live, TerminalSize::new(84, 24).unwrap())
+        .await
+        .unwrap();
+    until("surviving pane resized", || {
+        world
+            .tmux
+            .commands()
+            .iter()
+            .any(|c| c == "refresh-client -C 84x24")
+    })
+    .await;
+    assert!(
+        !world
+            .tmux
+            .commands()
+            .iter()
+            .any(|c| c == "refresh-client -C 121x41")
+    );
 }
 
 #[tokio::test]

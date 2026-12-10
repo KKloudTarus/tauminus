@@ -361,10 +361,18 @@ fn write_loop(
                 if delivery.as_ref().is_some_and(InputDelivery::is_conditional) {
                     continue;
                 }
-                let resized = master
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .resize(pty_size(size));
+                let master = master.lock().unwrap_or_else(PoisonError::into_inner);
+                let resize = || master.resize(pty_size(size));
+                let resized = if let Some(guard) = &delivery {
+                    let Poll::Ready(Some(result)) =
+                        guard.poll_start(|| Poll::Ready(resize()), Result::is_ok)
+                    else {
+                        continue;
+                    };
+                    result
+                } else {
+                    resize()
+                };
                 if let Err(e) = resized {
                     warn!(error = %e, "pty resize failed");
                 }
@@ -479,35 +487,47 @@ fn write_input(
     delivery: Option<&InputDelivery>,
     readiness: &PtyReadiness,
 ) -> io::Result<()> {
-    if let Some(guard) = delivery.filter(|d| d.is_conditional()) {
+    if let Some(guard) = delivery.filter(|d| d.is_conditional() || d.is_controller()) {
         if !readiness.nonblocking() {
-            guard.skip_busy();
+            if guard.is_conditional() {
+                guard.skip_busy();
+            } else {
+                let _ = guard.poll_start(|| Poll::Ready(false), |sent| *sent);
+            }
             return Ok(());
         }
-        // Only the first syscall occurs under the prompt/target fence.
-        // EAGAIN sends nothing and never registers a write for later.
-        match guard.poll_start(
-            || match writer.write(bytes) {
-                #[cfg(windows)]
-                Ok(0) if !bytes.is_empty() => Poll::Pending,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    Poll::Pending
+        loop {
+            match guard.poll_start(
+                || match writer.write(bytes) {
+                    #[cfg(windows)]
+                    Ok(0) if !bytes.is_empty() => Poll::Pending,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        Poll::Pending
+                    }
+                    sent => Poll::Ready(sent),
+                },
+                |result| matches!(result, Ok(n) if *n > 0),
+            ) {
+                Poll::Ready(Some(Ok(0))) if !bytes.is_empty() => {
+                    return Err(io::ErrorKind::WriteZero.into());
                 }
-                sent => Poll::Ready(sent),
-            },
-            |result| matches!(result, Ok(n) if *n > 0),
-        ) {
-            Poll::Ready(Some(Ok(n))) => bytes = &bytes[n..],
-            Poll::Ready(Some(Err(e))) => return Err(e),
-            Poll::Ready(None) => return Ok(()),
-            // A pending first handoff is refused above. Pending here means
-            // an earlier chunk already started this delivery.
-            Poll::Pending => {}
+                Poll::Ready(Some(Ok(n))) => {
+                    bytes = &bytes[n..];
+                    break;
+                }
+                Poll::Ready(Some(Err(e))) => return Err(e),
+                Poll::Ready(None) => return Ok(()),
+                Poll::Pending if guard.is_controller() => {
+                    // A full pipe might never become writable after this view closes.
+                    thread::park_timeout(Duration::from_millis(4));
+                }
+                Poll::Pending => break,
+            }
         }
     }
     let written = (|| {

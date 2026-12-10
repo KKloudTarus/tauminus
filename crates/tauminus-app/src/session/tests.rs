@@ -20,6 +20,15 @@ struct Remote {
 }
 
 impl Remote {
+    async fn expect_inputs(&mut self, expected: &[TerminalInput]) {
+        for input in expected {
+            assert_eq!(
+                self.input.recv().await.unwrap().at_writer().unwrap().0,
+                *input
+            );
+        }
+    }
+
     fn terminations(&self) -> usize {
         self.terminated.load(Ordering::Relaxed)
     }
@@ -433,22 +442,12 @@ async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
         .resize_from_peer(other, Some(&other_grant), size)
         .await
         .unwrap();
-    for expected in [
-        TerminalInput::Data(b"other".to_vec()),
-        TerminalInput::Resize(size),
-    ] {
-        assert_eq!(
-            other_remote
-                .input
-                .recv()
-                .await
-                .unwrap()
-                .at_writer()
-                .unwrap()
-                .0,
-            expected
-        );
-    }
+    other_remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"other".to_vec()),
+            TerminalInput::Resize(size),
+        ])
+        .await;
 
     h.sessions
         .write_from_peer(id, Some(&first), b"first".to_vec())
@@ -526,12 +525,14 @@ struct Paired {
     own: SessionId,
 }
 impl DeviceAuthorizer for Paired {
-    fn access(&self, connection: u64, id: SessionId) -> Option<DeviceAccess> {
-        match connection {
+    fn with_access(&self, connection: u64, id: SessionId, visit: &mut dyn FnMut(DeviceAccess)) {
+        if let Some(access) = match connection {
             11 | 12 if id == self.shared => Some(DeviceAccess::MayTakeControl),
             12 if id == self.own => Some(DeviceAccess::MayTakeControl),
             13 if id == self.shared => Some(DeviceAccess::Watch),
             _ => None,
+        } {
+            visit(access);
         }
     }
 }
@@ -712,6 +713,13 @@ async fn a_lagging_device_recovers_output_without_changing_the_controller() {
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
 }
 
+fn assert_watching(result: Result<(), DeviceSessionError>) {
+    assert!(matches!(
+        result.unwrap_err(),
+        DeviceSessionError::Session(SessionError::Watching)
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
     let h = Harness::new(config());
@@ -753,27 +761,18 @@ async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 2);
     assert_eq!(h.sessions.open_count(), 2);
     let size = TerminalSize::new(100, 40).unwrap();
-    assert!(matches!(
-        phone.write(vec![1]).await,
-        Err(DeviceSessionError::Session(SessionError::Watching))
-    ));
-    assert!(matches!(
-        tablet.resize(size).await,
-        Err(DeviceSessionError::Session(SessionError::Watching))
-    ));
+    assert_watching(phone.write(vec![1]).await);
+    assert_watching(tablet.resize(size).await);
 
     phone.take_control().unwrap();
     phone.write(b"phone".to_vec()).await.unwrap();
     phone.resize(size).await.unwrap();
-    for expected in [
-        TerminalInput::Data(b"phone".to_vec()),
-        TerminalInput::Resize(size),
-    ] {
-        assert_eq!(
-            remote.input.recv().await.unwrap().at_writer().unwrap().0,
-            expected
-        );
-    }
+    remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"phone".to_vec()),
+            TerminalInput::Resize(size),
+        ])
+        .await;
 
     // A view on another session belongs only to its own handle. Opening it
     // neither redirects this tablet's subscription nor claims this phone's input.
@@ -785,33 +784,21 @@ async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
     assert_eq!(&*tablet.next_output().await.unwrap(), b" shared");
 
     tablet.take_control().unwrap();
-    assert!(matches!(
-        phone.write(vec![2]).await,
-        Err(DeviceSessionError::Session(SessionError::Watching))
-    ));
-    assert!(matches!(
-        phone.resize(size).await,
-        Err(DeviceSessionError::Session(SessionError::Watching))
-    ));
+    assert_watching(phone.write(vec![2]).await);
+    assert_watching(phone.resize(size).await);
     let next_size = TerminalSize::new(80, 25).unwrap();
     tablet.write(b"tablet".to_vec()).await.unwrap();
     tablet.resize(next_size).await.unwrap();
-    for expected in [
-        TerminalInput::Data(b"tablet".to_vec()),
-        TerminalInput::Resize(next_size),
-    ] {
-        assert_eq!(
-            remote.input.recv().await.unwrap().at_writer().unwrap().0,
-            expected
-        );
-    }
+    remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"tablet".to_vec()),
+            TerminalInput::Resize(next_size),
+        ])
+        .await;
     assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
     drop(tablet);
     let (_, mut reconnected) = h.sessions.attach_authorized_device(12, id).unwrap();
-    assert!(matches!(
-        reconnected.resize(size).await,
-        Err(DeviceSessionError::Session(SessionError::Watching))
-    ));
+    assert_watching(reconnected.resize(size).await);
     reconnected.take_control().unwrap();
     reconnected.write(b"again".to_vec()).await.unwrap();
     assert_eq!(
@@ -836,18 +823,20 @@ async fn two_device_views_observe_one_process_and_only_the_holder_drives_it() {
     ));
 }
 
-#[tokio::test(start_paused = true)]
-async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_once() {
-    // The transport would own these connection IDs and their authenticated
-    // bindings. This fixture drives only the host's session receiver.
-    #[derive(Debug, Default)]
-    struct Connections(Mutex<HashMap<(u64, SessionId), DeviceAccess>>);
-    impl DeviceAuthorizer for Connections {
-        fn access(&self, connection: u64, id: SessionId) -> Option<DeviceAccess> {
-            lock(&self.0).get(&(connection, id)).copied()
+// The transport would own these connection IDs and their authenticated
+// bindings. This fixture drives only the host's session receiver.
+#[derive(Debug, Default)]
+struct Connections(Mutex<HashMap<(u64, SessionId), DeviceAccess>>);
+impl DeviceAuthorizer for Connections {
+    fn with_access(&self, connection: u64, id: SessionId, visit: &mut dyn FnMut(DeviceAccess)) {
+        if let Some(&access) = lock(&self.0).get(&(connection, id)) {
+            visit(access);
         }
     }
+}
 
+#[tokio::test(start_paused = true)]
+async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_once() {
     let h = Harness::new(config());
     let (id, mut remote) = h.open_ok();
     let bindings = Arc::new(Connections::default());
@@ -871,15 +860,12 @@ async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_on
     phone.take_control().unwrap();
     phone.write(b"phone".to_vec()).await.unwrap();
     phone.resize(size).await.unwrap();
-    for expected in [
-        TerminalInput::Data(b"phone".to_vec()),
-        TerminalInput::Resize(size),
-    ] {
-        assert_eq!(
-            remote.input.recv().await.unwrap().at_writer().unwrap().0,
-            expected
-        );
-    }
+    remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"phone".to_vec()),
+            TerminalInput::Resize(size),
+        ])
+        .await;
     assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
 
     tablet.take_control().unwrap();
@@ -919,15 +905,12 @@ async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_on
     ));
     phone.write(b"reconnected".to_vec()).await.unwrap();
     phone.resize(next_size).await.unwrap();
-    for expected in [
-        TerminalInput::Data(b"reconnected".to_vec()),
-        TerminalInput::Resize(next_size),
-    ] {
-        assert_eq!(
-            remote.input.recv().await.unwrap().at_writer().unwrap().0,
-            expected
-        );
-    }
+    remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"reconnected".to_vec()),
+            TerminalInput::Resize(next_size),
+        ])
+        .await;
 
     lock(&bindings.0).remove(&(reconnected, id));
     assert!(matches!(
@@ -948,6 +931,124 @@ async fn device_disconnect_reconnect_takeover_and_revocation_reach_the_stream_on
     ));
     assert!(matches!(remote.input.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_device_input_and_resize_need_control_when_the_writer_resumes() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let bindings = Arc::new(Connections::default());
+    h.sessions.set_device_authorizer(bindings.clone()).unwrap();
+    lock(&bindings.0).insert((11, id), DeviceAccess::MayTakeControl);
+    lock(&bindings.0).insert((12, id), DeviceAccess::Watch);
+    let (_, mut phone) = h.sessions.attach_authorized_device(11, id).unwrap();
+    let (_, mut viewer) = h.sessions.attach_authorized_device(12, id).unwrap();
+    let tap = tap_on(&h, id, TapKind::Recording);
+    phone.take_control().unwrap();
+    phone.write(b"queued".to_vec()).await.unwrap();
+    phone
+        .resize(TerminalSize::new(101, 39).unwrap())
+        .await
+        .unwrap();
+    lock(&bindings.0).remove(&(11, id));
+    assert!(remote.input.recv().await.unwrap().at_writer().is_none());
+    // Tmux can still hold this resize while waiting for a reply that will never come.
+    let unanswered_resize = remote.input.recv().await.unwrap();
+    assert!(unanswered_resize.clone().at_writer().is_none());
+    assert!(lock(&tap.sizes).is_empty());
+    h.sessions.take_local_control(id).unwrap();
+    drop(unanswered_resize);
+    let local_size = TerminalSize::new(79, 23).unwrap();
+    h.sessions.write(id, b"local".to_vec()).await.unwrap();
+    h.sessions.resize(id, local_size).await.unwrap();
+    remote
+        .expect_inputs(&[
+            TerminalInput::Data(b"local".to_vec()),
+            TerminalInput::Resize(local_size),
+        ])
+        .await;
+    assert_eq!(*lock(&tap.sizes), [local_size]);
+    output(&remote, b"still here").await;
+    assert_eq!(&*viewer.next_output().await.unwrap(), b"still here");
+    assert!(matches!(
+        viewer.take_control(),
+        Err(DeviceSessionError::NotAuthorized)
+    ));
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn pending_first_write_rechecks_the_device_and_session_on_takeover() {
+    use std::task::Poll;
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let rights = Arc::new(Connections::default());
+    h.sessions.set_device_authorizer(rights.clone()).unwrap();
+    lock(&rights.0).insert((11, id), DeviceAccess::MayTakeControl);
+    let (_, mut phone) = h.sessions.attach_authorized_device(11, id).unwrap();
+    phone.take_control().unwrap();
+    phone.write(b"old".to_vec()).await.unwrap();
+    let (_, guard) = remote.input.recv().await.unwrap().split_delivery();
+    let guard = guard.unwrap();
+    assert_eq!(
+        guard.poll_start(|| Poll::<usize>::Pending, |n| *n > 0),
+        Poll::Pending
+    );
+    lock(&rights.0).remove(&(11, id));
+    h.sessions.take_local_control(id).unwrap();
+    assert_eq!(
+        guard.poll_start(|| panic!("revoked write"), |_: &usize| true),
+        Poll::Ready(None)
+    );
+    h.sessions.write(id, b"local".to_vec()).await.unwrap();
+    remote
+        .expect_inputs(&[TerminalInput::Data(b"local".to_vec())])
+        .await;
+}
+
+#[tokio::test]
+async fn a_dropped_device_view_cannot_deliver_its_queued_resize() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let rights = Arc::new(Connections::default());
+    h.sessions.set_device_authorizer(rights.clone()).unwrap();
+    lock(&rights.0).insert((11, id), DeviceAccess::MayTakeControl);
+    let (_, mut view) = h.sessions.attach_authorized_device(11, id).unwrap();
+    view.take_control().unwrap();
+    view.resize(TerminalSize::default()).await.unwrap();
+    drop(view);
+    assert!(remote.input.recv().await.unwrap().at_writer().is_none());
+    h.sessions.take_local_control(id).unwrap();
+}
+
+#[tokio::test]
+async fn a_partially_written_device_command_keeps_its_handoff_until_the_tail_finishes() {
+    use std::task::Poll;
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
+    let rights = Arc::new(Connections::default());
+    h.sessions.set_device_authorizer(rights.clone()).unwrap();
+    lock(&rights.0).insert((11, id), DeviceAccess::MayTakeControl);
+    let (_, mut device) = h.sessions.attach_authorized_device(11, id).unwrap();
+    device.take_control().unwrap();
+    device.write(b"ab".to_vec()).await.unwrap();
+    let (_, guard) = remote.input.recv().await.unwrap().split_delivery();
+    let guard = guard.unwrap();
+    assert_eq!(
+        guard.poll_start(|| Poll::Ready(1), |n| *n == 1),
+        Poll::Ready(Some(1))
+    );
+    lock(&rights.0).remove(&(11, id));
+    assert!(matches!(
+        h.sessions.take_local_control(id),
+        Err(SessionError::ControlBusy)
+    ));
+    assert_eq!(
+        guard.poll_start(|| Poll::Ready(1), |n| *n == 1),
+        Poll::Ready(Some(1))
+    );
+    drop(guard);
+    h.sessions.take_local_control(id).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1985,6 +2086,54 @@ mod transfers {
             w.host.events() == vec![TransferEvent::Declined]
         })
         .await;
+    }
+
+    #[derive(Debug)]
+    struct ObservedDeviceGrant {
+        session: Arc<SessionControl>,
+        claimed: AtomicBool,
+        cancelled_offer: AtomicU64,
+    }
+
+    impl DeviceAuthorizer for ObservedDeviceGrant {
+        fn with_access(&self, _: u64, _: SessionId, visit: &mut dyn FnMut(DeviceAccess)) {
+            visit(DeviceAccess::MayTakeControl);
+            // Sample the effects at the instant the host can next change this grant.
+            let controller = self.session.controller.try_lock().unwrap();
+            self.claimed
+                .store(controller.holder.is_some(), Ordering::Relaxed);
+            self.cancelled_offer.store(
+                self.session.transfer_cancel_offer.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_claim_and_transfer_interrupt_complete_inside_the_live_grant() {
+        let w = world();
+        let rights = Arc::new(ObservedDeviceGrant {
+            session: w.sessions.control(w.id).unwrap(),
+            claimed: false.into(),
+            cancelled_offer: 0.into(),
+        });
+        w.sessions.set_device_authorizer(rights.clone()).unwrap();
+        let (_, mut device) = w.sessions.attach_authorized_device(11, w.id).unwrap();
+        device.take_control().unwrap();
+        assert!(rights.claimed.load(Ordering::Relaxed));
+
+        w.events
+            .send(TerminalEvent::Output(OFFER.to_vec()))
+            .await
+            .unwrap();
+        until("transfer offer", || {
+            w.host.offers.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let (offer, _) = w.sessions.waiting_offer(w.id).unwrap().unwrap();
+        device.write(vec![3]).await.unwrap();
+        assert_eq!(rights.cancelled_offer.load(Ordering::Relaxed), offer);
+        until("declined", || w.host.events() == [TransferEvent::Declined]).await;
     }
 
     type Files = [(&'static [u8], Vec<u8>)];

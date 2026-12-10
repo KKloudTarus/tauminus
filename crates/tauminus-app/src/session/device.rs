@@ -6,7 +6,11 @@ use std::{fmt::Debug, sync::Arc};
 use tauminus_domain::{SessionId, TerminalSize};
 use tokio::sync::broadcast;
 
-use super::{RECENT_OUTPUT, SessionError, SessionLease, SessionManager, lock};
+use super::{
+    DeviceView, InputSource, RECENT_OUTPUT, SessionError, SessionLease, SessionManager, lock,
+};
+
+type OutputSubscription = (Vec<u8>, broadcast::Receiver<Arc<[u8]>>);
 
 /// Rights of an authenticated transport connection to one host session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +23,15 @@ pub enum DeviceAccess {
 /// The implementation checks the authenticated and paired connection and
 /// its rights to this session. Unknown and revoked connections return None.
 pub trait DeviceAuthorizer: Debug + Send + Sync {
-    fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess>;
+    /// Keep the grant stable through the synchronous callback. Revocation
+    /// and a transport's nonblocking write are ordered by the same authority.
+    fn with_access(&self, connection: u64, session: SessionId, visit: &mut dyn FnMut(DeviceAccess));
+
+    fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess> {
+        let mut access = None;
+        self.with_access(connection, session, &mut |grant| access = Some(grant));
+        access
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +53,14 @@ pub struct DeviceSession {
     id: SessionId,
     connection: u64,
     grant: Option<SessionLease>,
+    open: Arc<std::sync::Mutex<bool>>,
     output: broadcast::Receiver<Arc<[u8]>>,
+}
+
+impl Drop for DeviceSession {
+    fn drop(&mut self) {
+        *lock(&self.open) = false;
+    }
 }
 
 impl SessionManager {
@@ -83,6 +102,7 @@ impl SessionManager {
                 id,
                 connection,
                 grant: None,
+                open: Arc::new(std::sync::Mutex::new(true)),
                 output,
             },
         ))
@@ -90,17 +110,11 @@ impl SessionManager {
     /// Reattaches the trusted local desktop to the same live process after its
     /// sink has reported a gap. Start a fresh view from this bounded byte tail
     /// and then read the ordered receiver. This does not grant input control.
-    pub fn reattach_local_output(
-        &self,
-        id: SessionId,
-    ) -> Result<(Vec<u8>, broadcast::Receiver<Arc<[u8]>>), SessionError> {
+    pub fn reattach_local_output(&self, id: SessionId) -> Result<OutputSubscription, SessionError> {
         self.subscribe_output(id)
     }
 
-    fn subscribe_output(
-        &self,
-        id: SessionId,
-    ) -> Result<(Vec<u8>, broadcast::Receiver<Arc<[u8]>>), SessionError> {
+    fn subscribe_output(&self, id: SessionId) -> Result<OutputSubscription, SessionError> {
         let control = self.control(id)?;
         let recent = lock(&control.recent);
         let output = control
@@ -146,8 +160,16 @@ impl DeviceSession {
 
     /// Handle the explicit Take control action from this authorized connection.
     pub fn take_control(&mut self) -> Result<(), DeviceSessionError> {
-        self.may_control()?;
-        self.grant = Some(self.sessions.take_control(self.id)?);
+        let grant = SessionLease(Arc::new(Some(DeviceView {
+            connection: self.connection,
+            open: Arc::clone(&self.open),
+        })));
+        InputSource::Peer(Some(&grant))
+            .with_access(self.id, self.sessions.device_authorizer.get(), || {
+                self.sessions.set_controller(self.id, Some(grant.clone()))
+            })
+            .ok_or(DeviceSessionError::NotAuthorized)??;
+        self.grant = Some(grant);
         Ok(())
     }
 

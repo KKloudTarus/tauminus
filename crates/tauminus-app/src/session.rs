@@ -71,12 +71,51 @@ pub enum SessionError {
 /// authenticated connection. Taking control issues a new grant even when a
 /// former controller returns, so its earlier grant cannot send again.
 #[derive(Clone, Debug)]
-pub struct SessionLease(Arc<()>);
+pub struct SessionLease(Arc<Option<DeviceView>>);
+
+#[derive(Debug)]
+struct DeviceView {
+    connection: u64,
+    open: Arc<Mutex<bool>>,
+}
 
 #[derive(Clone, Copy)]
 enum InputSource<'a> {
     Desktop,
     Peer(Option<&'a SessionLease>),
+}
+
+impl InputSource<'_> {
+    /// A device's live view and transport grant stay locked through its effect.
+    /// Acquire them before the session registry or controller, never across an await.
+    fn with_access<T>(
+        self,
+        id: SessionId,
+        authority: Option<&Arc<dyn DeviceAuthorizer>>,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let view = match self {
+            Self::Desktop => None,
+            Self::Peer(lease) => lease?.0.as_ref().as_ref(),
+        };
+        let Some(view) = view else {
+            return Some(effect());
+        };
+        let open = lock(&view.open);
+        if !*open {
+            return None;
+        }
+        let mut effect = Some(effect);
+        let mut result = None;
+        authority?.with_access(view.connection, id, &mut |access| {
+            if access == DeviceAccess::MayTakeControl
+                && let Some(effect) = effect.take()
+            {
+                result = Some(effect());
+            }
+        });
+        result
+    }
 }
 
 /// The longest [`SessionManager::close_and_wait`] waits for a permit.
@@ -126,7 +165,6 @@ pub struct SessionManager {
 
 #[derive(Debug)]
 struct SessionEntry {
-    controller: Option<SessionLease>,
     local_generation: Arc<()>,
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
@@ -139,14 +177,28 @@ pub(crate) struct DesktopInputPermit {
     generation: Arc<()>,
 }
 
+#[derive(Debug, Default)]
+struct ControllerState {
+    holder: Option<SessionLease>,
+    closed: bool,
+}
+
+impl ControllerState {
+    fn allows(&self, source: InputSource<'_>) -> bool {
+        !self.closed
+            && match (&self.holder, source) {
+                (None, InputSource::Desktop) => true,
+                (Some(current), InputSource::Peer(Some(grant))) => {
+                    Arc::ptr_eq(&current.0, &grant.0)
+                }
+                _ => false,
+            }
+    }
+}
+
 impl SessionEntry {
     fn check_controller(&self, source: InputSource<'_>) -> Result<(), SessionError> {
-        let allowed = match (&self.controller, source) {
-            (None, InputSource::Desktop) => true,
-            (Some(current), InputSource::Peer(Some(grant))) => Arc::ptr_eq(&current.0, &grant.0),
-            _ => false,
-        };
-        if allowed {
+        if lock(&self.control.controller).allows(source) {
             Ok(())
         } else {
             Err(SessionError::Watching)
@@ -154,9 +206,16 @@ impl SessionEntry {
     }
 }
 
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        lock(&self.control.controller).closed = true;
+    }
+}
+
 /// Signals from the manager to one session's pump.
 #[derive(Debug, Default)]
 struct SessionControl {
+    controller: Mutex<ControllerState>,
     /// Created on first device attach; existing desktop sessions need no output queue.
     device_output: std::sync::OnceLock<broadcast::Sender<Arc<[u8]>>>,
     /// Managed input queued or in flight at the physical writer.
@@ -498,7 +557,6 @@ impl SessionManager {
         lock(&self.sessions).insert(
             id,
             SessionEntry {
-                controller: None,
                 local_generation: Arc::new(()),
                 input,
                 control: Arc::clone(&control),
@@ -550,7 +608,7 @@ impl SessionManager {
     /// request. Callers keep the returned grant on that connection, never in
     /// client-supplied request data. Watching requires no grant.
     pub fn take_control(&self, id: SessionId) -> Result<SessionLease, SessionError> {
-        let lease = SessionLease(Arc::new(()));
+        let lease = SessionLease(Arc::new(None));
         self.set_controller(id, Some(lease.clone()))?;
         Ok(lease)
     }
@@ -568,7 +626,8 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let mut sessions = lock(&self.sessions);
         let entry = sessions.get_mut(&id).ok_or(SessionError::NotFound(id))?;
-        if entry.controller.is_none() && next.is_none() {
+        let mut controller = lock(&entry.control.controller);
+        if controller.holder.is_none() && next.is_none() {
             return Ok(());
         }
         // Keep admitted bytes and resizes ordered across the handoff, including
@@ -579,7 +638,7 @@ impl SessionManager {
         if next.is_none() {
             entry.local_generation = Arc::new(());
         }
-        entry.controller = next;
+        controller.holder = next;
         Ok(())
     }
 
@@ -793,11 +852,10 @@ impl SessionManager {
         size: TerminalSize,
     ) -> Result<(), SessionError> {
         self.send(id, source, TerminalInput::Resize(size)).await?;
-        if let Ok(control) = self.control(id) {
-            let taps = lock(&control.tap.0).both();
-            for tap in taps.into_iter().flatten() {
-                tap.resize(size);
-            }
+        if matches!(source, InputSource::Desktop)
+            && let Ok(control) = self.control(id)
+        {
+            control.notify_resize(size);
         }
         Ok(())
     }
@@ -930,27 +988,92 @@ impl SessionManager {
             | TerminalInput::Resize(_) => false,
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
-        let (input, delivery) = {
+        let prepare = || -> Result<_, SessionError> {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
             entry.check_controller(source)?;
             if !matches!(message, TerminalInput::Resize(_)) {
                 if !Self::gate(&entry.control, interrupt)? {
-                    return Ok(());
+                    return Ok(None);
                 }
-                if !interrupt {
+                if !interrupt && matches!(source, InputSource::Desktop) {
                     entry.control.inputs.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            (
+            let size = match &message {
+                TerminalInput::Resize(size) => Some(*size),
+                _ => None,
+            };
+            let check = if size.is_some() || matches!(source, InputSource::Peer(_)) {
+                let grant = match source {
+                    InputSource::Peer(lease) => lease.cloned(),
+                    InputSource::Desktop => None,
+                };
+                let live = Arc::clone(&entry.control);
+                let peer = matches!(source, InputSource::Peer(_));
+                let authority = self.device_authorizer.get().cloned();
+                let control = Arc::clone(&entry.control);
+                Some(crate::ports::ControllerWrite {
+                    authorize: Box::new(move |effect| {
+                        let source = grant
+                            .as_ref()
+                            .map_or(InputSource::Desktop, |lease| InputSource::Peer(Some(lease)));
+                        source
+                            .with_access(id, authority.as_ref(), || {
+                                let controller = lock(&live.controller);
+                                if controller.allows(source) {
+                                    effect();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                    }),
+                    admitted: Box::new(move || {
+                        if peer {
+                            if let Some(size) = size {
+                                control.notify_resize(size);
+                            } else if !interrupt {
+                                control.inputs.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }),
+                    counted_at_enqueue: !peer,
+                })
+            } else {
+                None
+            };
+            Ok(Some((
                 entry.input.clone(),
-                InputDelivery::reserve(&entry.control.pending_writes, false, None),
-            )
+                InputDelivery::queued(&entry.control.pending_writes, check),
+            )))
+        };
+        // An interrupt can cancel a transfer during admission, before a writer
+        // sees it. Order that effect with revocation just like the first byte.
+        let prepared = if interrupt && matches!(source, InputSource::Peer(Some(_))) {
+            source
+                .with_access(id, self.device_authorizer.get(), prepare)
+                .ok_or(SessionError::Watching)?
+        } else {
+            prepare()
+        }?;
+        let Some((input, delivery)) = prepared else {
+            return Ok(());
         };
         input
-            .send(message.with_delivery(delivery))
+            .send(message.with_delivery(Some(delivery)))
             .await
             .map_err(|_| SessionError::NotFound(id))
+    }
+}
+
+impl SessionControl {
+    fn notify_resize(&self, size: TerminalSize) {
+        let taps = lock(&self.tap.0).both();
+        for tap in taps.into_iter().flatten() {
+            tap.resize(size);
+        }
     }
 }
 

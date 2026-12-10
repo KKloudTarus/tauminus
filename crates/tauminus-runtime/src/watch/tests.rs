@@ -3,6 +3,7 @@
 
 use super::*;
 use rustls::pki_types::pem::PemObject as _;
+use tauminus_app::SessionConfig;
 use tauminus_app::ports::{
     OutputSink, SinkClosed, TerminalEvent, TerminalInput, TerminalStream, Terminator,
 };
@@ -118,7 +119,7 @@ impl Host {
 #[tokio::test]
 async fn authenticated_endpoints_enforce_watch_grants_and_interrupt_idle_views() {
     timeout(Duration::from_secs(15), async {
-        let sessions = Arc::new(SessionManager::new(Default::default()));
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
         let mut target = session(&sessions);
         let mut other = session(&sessions);
         let host = Host {
@@ -202,7 +203,7 @@ async fn reconnect_requires_the_runtime_that_issued_the_watch_target() {
             WatchHost::install(sessions, roots(), vec![cert(HOST)], key(HOST_KEY)).unwrap()
         };
         let listener = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
-        let first = Arc::new(SessionManager::new(Default::default()));
+        let first = Arc::new(SessionManager::new(SessionConfig::default()));
         let mut original = session(&first);
         let original_id = original.id;
         let host = Host {
@@ -221,7 +222,7 @@ async fn reconnect_requires_the_runtime_that_issued_the_watch_target() {
 
         // The replacement serves the same address and certificate, reuses the
         // same numeric session and explicitly grants the same device access.
-        let replacement = Arc::new(SessionManager::new(Default::default()));
+        let replacement = Arc::new(SessionManager::new(SessionConfig::default()));
         let mut live = session(&replacement);
         assert_eq!(live.id, original_id);
         let host = Host {
@@ -252,7 +253,7 @@ async fn reconnect_requires_the_runtime_that_issued_the_watch_target() {
 #[tokio::test]
 async fn quiet_views_expire_individually_and_preserve_other_grants() {
     timeout(Duration::from_secs(15), async {
-        let sessions = Arc::new(SessionManager::new(Default::default()));
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
         let mut quiet = session(&sessions);
         let mut live = session(&sessions);
         let mut service =
