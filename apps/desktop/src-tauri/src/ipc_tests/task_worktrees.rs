@@ -1078,19 +1078,25 @@ fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
         )
         .unwrap();
     }
-    // Each patch fits the 2 MiB per-file limit. Together they pass the 8 MiB preview budget,
-    // so the file changing the most lines stays listed without hunks.
-    for (i, lines) in [9_400, 9_500, 9_600, 9_700, 9_800].into_iter().enumerate() {
-        std::fs::write(path.join(format!("wide-{i}.txt")), wide_lines(lines)).unwrap();
+    // Single-line bundles sort with the one-line files. Each fits the 2 MiB per-file limit;
+    // together they pass the 8 MiB budget, so only the one read after the budget ran low
+    // stays listed without hunks. The two-line file read after them still fits.
+    for i in 0..5 {
+        let line = format!("{i}{}\n", "b".repeat(1_900_000));
+        std::fs::write(path.join(format!("wide-{i}.js")), line).unwrap();
     }
+    std::fs::write(path.join("zz-two-lines.txt"), "first\nsecond\n").unwrap();
+    // Past the per-file limit whatever the budget: one long line and many wide lines.
+    std::fs::write(path.join("long-line.txt"), "l".repeat(2_500_000)).unwrap();
     std::fs::write(path.join("huge.txt"), wide_lines(16_000)).unwrap();
+    std::fs::write(path.join("image.bin"), [0_u8, 1, 2, 3, 0, 255]).unwrap();
     run_test_git(path, &["add", "--all"]);
     run_test_git(path, &["commit", "-m", "many committed files"]);
 
     let result = committed_preview(&fixture);
     let files = result["files"].as_array().unwrap();
-    assert_eq!(files.len(), 135);
-    assert_eq!(result["totalFiles"], 135);
+    assert_eq!(files.len(), 138);
+    assert_eq!(result["totalFiles"], 138);
     assert_eq!(result["truncated"], false);
     let by_path = |name: &str| files.iter().find(|f| f["path"] == name).unwrap();
     let last_small = by_path("small-128.txt");
@@ -1101,17 +1107,18 @@ fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
         (&json!("addition"), &json!(1), &json!("line 128"))
     );
     for i in 0..4 {
-        assert_eq!(
-            by_path(&format!("wide-{i}.txt"))["content"]["kind"],
-            "patch"
-        );
+        assert_eq!(by_path(&format!("wide-{i}.js"))["content"]["kind"], "patch");
     }
-    for (name, additions) in [("wide-4.txt", 9_800), ("huge.txt", 16_000)] {
+    let two = &by_path("zz-two-lines.txt")["content"];
+    assert_eq!(two["kind"], "patch");
+    assert_eq!(two["hunks"][0]["lines"][1]["text"], "second");
+    for (name, additions) in [("wide-4.js", 1), ("long-line.txt", 1), ("huge.txt", 16_000)] {
         let content = &by_path(name)["content"];
         assert_eq!(content["kind"], "tooLarge", "{name}");
         assert_eq!(content["stats"]["additions"], additions, "{name}");
         assert!(content.get("hunks").is_none());
     }
+    assert_eq!(by_path("image.bin")["content"]["kind"], "binary");
     // Git order is kept for display even though previews are admitted smallest first.
     let names: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
     let mut sorted = names.clone();

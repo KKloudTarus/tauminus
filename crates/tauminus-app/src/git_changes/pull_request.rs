@@ -235,11 +235,62 @@ impl GitHost<'_> {
 
     /// List every changed path once, then read each preview with its own size limit.
     ///
-    /// Previews are admitted smallest first by changed line count, so large files cannot
-    /// starve a small change of its hunks. At most `MAX_COMMITTED_FILES` files are read, each
-    /// with one Git process (two when the private-key check needs full context).
+    /// Previews are admitted smallest first by changed line count. A preview that does not
+    /// fit the remaining budget is skipped alone, so a small change later in the order still
+    /// gets its hunks. Each listed text file costs one Git process (two when the private-key
+    /// check needs full context); binary files are described from the listing.
     async fn committed_patch(&self, old: &str, head: &str) -> Result<CommittedFiles, GitError> {
-        use tauminus_domain::git_status::{DiffContent, parse_diff_with_numstat};
+        let (listed, total, capped) = self.committed_listing(old, head).await?;
+        let mut paths = Vec::with_capacity(listed.len());
+        for (name, stats) in &listed {
+            let path = std::str::from_utf8(name)
+                .map_err(|_| GitError::Unavailable("A changed filename is not UTF-8.".into()))?;
+            super::operand(self.repo().identity.toplevel.family(), path)?;
+            if super::protected_git_filename(path) {
+                return Err(GitError::Unavailable(
+                    "This file cannot be previewed.".into(),
+                ));
+            }
+            paths.push((path, *stats));
+        }
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        order.sort_by_key(|&i| {
+            let stats = paths[i].1;
+            (
+                stats.binary,
+                u64::from(stats.additions) + u64::from(stats.deletions),
+            )
+        });
+        let mut previews: Vec<Option<FileDiff>> = vec![None; paths.len()];
+        let mut budget = MAX_COMMITTED_PREVIEW_BYTES;
+        for i in order {
+            let (path, stats) = paths[i];
+            previews[i] = Some(if stats.binary {
+                FileDiff {
+                    metadata: Vec::new(),
+                    path: path.to_owned(),
+                    orig_path: None,
+                    content: tauminus_domain::git_status::DiffContent::Binary { stats },
+                }
+            } else {
+                self.committed_file(old, head, path, stats, &mut budget)
+                    .await?
+            });
+        }
+        Ok(CommittedFiles {
+            files: previews.into_iter().flatten().collect(),
+            total,
+            truncated: capped || total > listed.len(),
+        })
+    }
+
+    /// The first `MAX_COMMITTED_FILES` changed paths with their counts, the number of complete
+    /// records Git listed, and whether the listing reached its byte limit.
+    async fn committed_listing(
+        &self,
+        old: &str,
+        head: &str,
+    ) -> Result<(Vec<(Vec<u8>, DiffStats)>, usize, bool), GitError> {
         let listing = check(
             self.runner
                 .read(
@@ -272,73 +323,50 @@ impl GitHost<'_> {
             &listing.stdout[..]
         };
         let mut total = 0_usize;
-        let mut listed: Vec<(Vec<u8>, DiffStats)> = Vec::new();
+        let mut listed = Vec::new();
         visit_numstat_z(complete, |path, _, stats| {
             total += 1;
             if listed.len() < MAX_COMMITTED_FILES {
                 listed.push((path.to_vec(), stats));
             }
         })?;
-        let mut paths = Vec::with_capacity(listed.len());
-        for (name, stats) in &listed {
-            let path = std::str::from_utf8(name)
-                .map_err(|_| GitError::Unavailable("A changed filename is not UTF-8.".into()))?;
-            super::operand(self.repo().identity.toplevel.family(), path)?;
-            if super::protected_git_filename(path) {
-                return Err(GitError::Unavailable(
-                    "This file cannot be previewed.".into(),
-                ));
-            }
-            paths.push((path, *stats));
+        Ok((listed, total, capped))
+    }
+
+    /// Read one committed file. A patch over the per-file limit, or over what is left of
+    /// `budget`, is returned without hunks; otherwise its bytes are taken from `budget`.
+    async fn committed_file(
+        &self,
+        old: &str,
+        head: &str,
+        path: &str,
+        stats: DiffStats,
+        budget: &mut usize,
+    ) -> Result<FileDiff, GitError> {
+        use tauminus_domain::git_status::{DiffContent, parse_diff_with_numstat};
+        let mut args = super::diff_args();
+        args.extend(["--no-renames", "--numstat", old, head, "--"]);
+        let exact = super::exact_diff_pathspec(path);
+        args.push(&exact);
+        let mut request = self.runner.request(&args, super::DIFF_OUTPUT, true, false);
+        request
+            .env
+            .retain(|(name, _)| name != "GIT_LITERAL_PATHSPECS");
+        request
+            .env
+            .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
+        let output = check(self.runner.read_request(request.clone()).await?, false)?;
+        let cut = output.truncated || output.stopped_at_cap;
+        let mut diff = parse_diff_with_numstat(path, &output.stdout, cut)?;
+        self.check_diff_content(&diff, &output, request, false)
+            .await?;
+        if let DiffContent::TooLarge { stats: kept, .. } = &mut diff.content {
+            kept.get_or_insert(stats);
+        } else if output.stdout.len() > *budget {
+            diff = FileDiff::oversized(path, Some(stats));
+        } else {
+            *budget -= output.stdout.len();
         }
-        let mut order: Vec<usize> = (0..paths.len()).collect();
-        order.sort_by_key(|&i| {
-            let stats = paths[i].1;
-            (
-                stats.binary,
-                u64::from(stats.additions) + u64::from(stats.deletions),
-            )
-        });
-        let mut previews: Vec<Option<FileDiff>> = vec![None; paths.len()];
-        let mut budget = MAX_COMMITTED_PREVIEW_BYTES;
-        let mut exhausted = false;
-        for i in order {
-            let (path, stats) = paths[i];
-            if exhausted {
-                previews[i] = Some(FileDiff::oversized(path, Some(stats)));
-                continue;
-            }
-            let mut args = super::diff_args();
-            args.extend(["--no-renames", "--numstat", old, head, "--"]);
-            let exact = super::exact_diff_pathspec(path);
-            args.push(&exact);
-            let mut request = self.runner.request(&args, super::DIFF_OUTPUT, true, false);
-            request
-                .env
-                .retain(|(name, _)| name != "GIT_LITERAL_PATHSPECS");
-            request
-                .env
-                .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
-            let output = check(self.runner.read_request(request.clone()).await?, false)?;
-            let cut = output.truncated || output.stopped_at_cap;
-            let mut diff = parse_diff_with_numstat(path, &output.stdout, cut)?;
-            self.check_diff_content(&diff, &output, request, false)
-                .await?;
-            if let DiffContent::TooLarge { stats: kept, .. } = &mut diff.content {
-                kept.get_or_insert(stats);
-            } else if output.stdout.len() > budget {
-                // Later files change at least as many lines. Keep them listed without a read.
-                diff = FileDiff::oversized(path, Some(stats));
-                exhausted = true;
-            } else {
-                budget -= output.stdout.len();
-            }
-            previews[i] = Some(diff);
-        }
-        Ok(CommittedFiles {
-            files: previews.into_iter().flatten().collect(),
-            total,
-            truncated: capped || total > listed.len(),
-        })
+        Ok(diff)
     }
 }
