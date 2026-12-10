@@ -29,6 +29,7 @@ use crate::ports::{
 };
 use crate::project_files::ProjectScope;
 mod pull_request;
+pub use pull_request::{CommittedComparison, MAX_COMMITTED_FILES, MAX_COMMITTED_PREVIEW_BYTES};
 mod task_conflict;
 
 const SMALL_OUTPUT: usize = 16 * 1024;

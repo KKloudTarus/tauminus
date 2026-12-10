@@ -8,7 +8,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
-import type { GitStatusView } from "@/ipc/git.ts";
+import type { GitDiffView, GitStatusView } from "@/ipc/git.ts";
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import { CompareTaskWorktrees } from "./CompareTaskWorktrees.tsx";
 
@@ -64,34 +64,38 @@ function receiver() {
     metadata: [s.identity],
     content: { kind: "empty" },
   }));
-  vi.spyOn(shell.projects, "taskCommittedDiff").mockImplementation(async (s, base) => [
-    "ancestor",
-    s.identity,
-    [
-      {
-        path: "notes.txt",
-        origPath: null,
-        content: {
-          kind: "patch",
-          stats: { additions: 1, deletions: 1, binary: false },
-          hunks: [
-            {
-              header: "@@ -1 +1 @@",
-              oldStart: 1,
-              newStart: 1,
-              oldCount: 1,
-              newCount: 1,
-              lines: [
-                { kind: "deletion", oldLine: 1, newLine: null, noNewline: false, text: base },
-                { kind: "addition", oldLine: null, newLine: 1, noNewline: false, text: s.branch },
-              ],
-            },
-          ],
+  const taskCommittedDiff = vi
+    .spyOn(shell.projects, "taskCommittedDiff")
+    .mockImplementation(async (s, base) => ({
+      mergeBase: "ancestor",
+      head: s.identity,
+      totalFiles: 1,
+      truncated: false,
+      files: [
+        {
+          path: "notes.txt",
+          origPath: null,
+          content: {
+            kind: "patch",
+            stats: { additions: 1, deletions: 1, binary: false },
+            hunks: [
+              {
+                header: "@@ -1 +1 @@",
+                oldStart: 1,
+                newStart: 1,
+                oldCount: 1,
+                newCount: 1,
+                lines: [
+                  { kind: "deletion", oldLine: 1, newLine: null, noNewline: false, text: base },
+                  { kind: "addition", oldLine: null, newLine: 1, noNewline: false, text: s.branch },
+                ],
+              },
+            ],
+          },
         },
-      },
-    ],
-  ]);
-  return { shell, taskStatus, taskDiff };
+      ],
+    }));
+  return { shell, taskStatus, taskDiff, taskCommittedDiff };
 }
 
 it("shows the distinct committed patches of two clean checkouts", async () => {
@@ -174,4 +178,75 @@ it("discards late status and requires a new selection for the replacement at the
     .element(page.getByRole("region", { name: first.branch }).getByText("replacement"))
     .toBeVisible();
   expect(reads.taskStatus).toHaveBeenCalledWith(selection(replacement));
+});
+
+const committedPatch = (path: string): GitDiffView => ({
+  path,
+  origPath: null,
+  content: {
+    kind: "patch",
+    stats: { additions: 1, deletions: 0, binary: false },
+    hunks: [
+      {
+        header: "@@ -0,0 +1 @@",
+        oldStart: 0,
+        newStart: 1,
+        oldCount: 0,
+        newCount: 1,
+        lines: [{ kind: "addition", oldLine: null, newLine: 1, noNewline: false, text: path }],
+      },
+    ],
+  },
+});
+
+it("lists every committed file and marks a file whose preview is too large", async () => {
+  const reads = receiver();
+  reads.taskStatus.mockImplementation(async (s) => ({ ...status(s), entries: [] }));
+  reads.taskCommittedDiff.mockImplementation(async (s) => ({
+    mergeBase: "ancestor",
+    head: s.identity,
+    totalFiles: 1002,
+    truncated: true,
+    files: [
+      {
+        path: "huge.txt",
+        origPath: null,
+        content: {
+          kind: "tooLarge",
+          limitBytes: 2 * 1024 * 1024,
+          stats: { additions: 16000, deletions: 0, binary: false },
+        },
+      },
+      ...Array.from({ length: 129 }, (_, i) => committedPatch("small-" + String(i) + ".txt")),
+    ],
+  }));
+  await render(
+    <CompareTaskWorktrees
+      entries={[first, second]}
+      project={project}
+      shell={reads.shell}
+      onClose={() => {}}
+    />,
+  );
+  await page.getByRole("textbox", { name: "Base branch for committed changes" }).fill("main");
+  await page.getByRole("button", { name: "Refresh comparison" }).click();
+  const pane = page.getByRole("region", { name: first.branch });
+  await expect
+    .element(pane.getByText("Showing the first 130 of 1002 changed files."))
+    .toBeVisible();
+  const list = pane.getByRole("list", { name: "Committed files" });
+  await expect.poll(() => list.getByRole("button").elements().length).toBe(130);
+  await expect
+    .element(list.getByRole("button", { name: "huge.txt (preview too large)", exact: true }))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect.element(pane.getByText("Diff exceeds the display limit.")).toBeVisible();
+  await expect
+    .element(pane.getByRole("button", { name: "Add note on line 1", exact: true }))
+    .not.toBeInTheDocument();
+  await list.getByRole("button", { name: "small-128.txt", exact: true }).click();
+  await expect
+    .element(pane.getByRole("button", { name: "Add note on line 1", exact: true }))
+    .toBeVisible();
+  await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
+  await expect.element(pane.getByText("small-128.txt · New line 1")).toBeVisible();
 });

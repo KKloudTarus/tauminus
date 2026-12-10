@@ -313,7 +313,7 @@ export const commands = {
 	projectTaskStatus: (selection: TaskCheckoutSelection) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("project_task_status", { selection })),
 	projectTaskPortInUse: (selection: TaskCheckoutSelection, port: number) => typedError<boolean, CommandError>(__TAURI_INVOKE("project_task_port_in_use", { selection, port })),
 	projectTaskDiff: (selection: TaskCheckoutSelection, path: string, scope: GitDiffScopeSpec) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("project_task_diff", { selection, path, scope })),
-	projectTaskCommittedDiff: (selection: TaskCheckoutSelection, base: string) => typedError<[string, string, GitDiffView_Serialize[]], CommandError>(__TAURI_INVOKE("project_task_committed_diff", { selection, base })),
+	projectTaskCommittedDiff: (selection: TaskCheckoutSelection, base: string) => typedError<GitCommittedComparisonView_Serialize, CommandError>(__TAURI_INVOKE("project_task_committed_diff", { selection, base })),
 	projectTaskBranchAction: (selection: TaskCheckoutSelection, destination: string | null, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_branch_action", { selection, destination, approved })),
 	projectTaskConflictResolution: (selection: TaskCheckoutSelection, path: string, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_conflict_resolution", { selection, path, approved })),
 	projectTaskPullRequestText: (selection: TaskCheckoutSelection, base: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_pull_request_text", { selection, base })),
@@ -2296,6 +2296,31 @@ export type GitCommitView = {
 	summary: string,
 	branch: string | null,
 	fileCount: number | null,
+};
+
+/**  Committed task changes. Every listed file keeps its own preview state. */
+export type GitCommittedComparisonView = GitCommittedComparisonView_Serialize | GitCommittedComparisonView_Deserialize;
+
+/**  Committed task changes. Every listed file keeps its own preview state. */
+export type GitCommittedComparisonView_Deserialize = {
+	mergeBase: string,
+	head: string,
+	files: GitDiffView_Deserialize[],
+	/**  Changed files Git listed, including those omitted from `files`. */
+	totalFiles: number,
+	/**  `files` omits changed files past the listing limit. */
+	truncated: boolean,
+};
+
+/**  Committed task changes. Every listed file keeps its own preview state. */
+export type GitCommittedComparisonView_Serialize = {
+	mergeBase: string,
+	head: string,
+	files: GitDiffView_Serialize[],
+	/**  Changed files Git listed, including those omitted from `files`. */
+	totalFiles: number,
+	/**  `files` omits changed files past the listing limit. */
+	truncated: boolean,
 };
 
 export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };

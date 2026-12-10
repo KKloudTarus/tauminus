@@ -4,12 +4,38 @@
 use std::fmt::Write as _;
 
 use super::{
-    CommitTarget, GitChanges, GitError, GitHost, MAX_DIFF_BYTES, ProjectScope, SMALL_OUTPUT, check,
+    CommitTarget, GitChanges, GitError, GitHost, MAX_DIFF_BYTES, MAX_STATUS_BYTES, ProjectScope,
+    SMALL_OUTPUT, check,
 };
 use tauminus_domain::{
     ProjectId,
-    git_status::{FileDiff, visit_numstat_z},
+    git_status::{DiffStats, FileDiff, visit_numstat_z},
 };
+
+/// Changed files listed in one committed comparison. Each listed file is read separately.
+pub const MAX_COMMITTED_FILES: usize = 1000;
+/// Patch bytes kept across the previews of one committed comparison. One file keeps at most
+/// `MAX_DIFF_BYTES`; a file past either limit stays listed with its counts and no hunks.
+pub const MAX_COMMITTED_PREVIEW_BYTES: usize = 4 * MAX_DIFF_BYTES;
+
+/// Committed changes from the merge base to the task branch head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedComparison {
+    pub merge_base: String,
+    pub head: String,
+    /// Changed files in Git order, at most `MAX_COMMITTED_FILES`.
+    pub files: Vec<FileDiff>,
+    /// Changed files Git listed. Past the listing byte limit this counts complete records only.
+    pub total_files: usize,
+    /// Set when `files` omits changed files.
+    pub truncated: bool,
+}
+
+struct CommittedFiles {
+    files: Vec<FileDiff>,
+    total: usize,
+    truncated: bool,
+}
 
 struct BranchRange {
     base_ref: String,
@@ -51,14 +77,20 @@ impl GitChanges {
         scope: &ProjectScope,
         base: &str,
         pins: &[crate::ports::PathPin],
-    ) -> Result<(String, String, Vec<FileDiff>), GitError> {
+    ) -> Result<CommittedComparison, GitError> {
         let state = self.project(id, scope)?;
         let _operation = state.operation.lock().await;
         let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, true, pins).await?;
         let range = host.branch_range(base).await?;
-        let files = host.committed_patch(&range.ancestor, &range.head).await?;
+        let listed = host.committed_patch(&range.ancestor, &range.head).await?;
         host.confirm_range(&range).await?;
-        Ok((range.ancestor, range.head, files))
+        Ok(CommittedComparison {
+            merge_base: range.ancestor,
+            head: range.head,
+            files: listed.files,
+            total_files: listed.total,
+            truncated: listed.truncated,
+        })
     }
 }
 
@@ -201,18 +233,21 @@ impl GitHost<'_> {
         ))
     }
 
-    async fn committed_patch(&self, old: &str, head: &str) -> Result<Vec<FileDiff>, GitError> {
+    /// List every changed path once, then read each preview with its own size limit.
+    ///
+    /// Previews are admitted smallest first by changed line count, so large files cannot
+    /// starve a small change of its hunks. At most `MAX_COMMITTED_FILES` files are read, each
+    /// with one Git process (two when the private-key check needs full context).
+    async fn committed_patch(&self, old: &str, head: &str) -> Result<CommittedFiles, GitError> {
         use tauminus_domain::git_status::{DiffContent, parse_diff_with_numstat};
-        let too_large =
-            || GitError::Unavailable("The committed comparison exceeds the preview limit.".into());
-        let names = check(
+        let listing = check(
             self.runner
                 .read(
                     &[
                         "diff",
                         "--no-ext-diff",
                         "--no-textconv",
-                        "--name-only",
+                        "--numstat",
                         "--no-renames",
                         "--no-relative",
                         "-z",
@@ -220,27 +255,59 @@ impl GitHost<'_> {
                         head,
                         "--",
                     ],
-                    MAX_DIFF_BYTES,
+                    MAX_STATUS_BYTES,
                 )
                 .await?,
             false,
         )?;
-        if names.truncated || names.stopped_at_cap {
-            return Err(too_large());
-        }
-        if names.stdout.is_empty() {
-            return Ok(Vec::new());
-        }
-        let paths = names.stdout.strip_suffix(&[0]).ok_or_else(too_large)?;
-        let mut files = Vec::new();
-        let mut bytes = 0;
-        for (i, name) in paths.split(|&b| b == 0).enumerate() {
-            if i >= super::MAX_BATCH_PATHS {
-                return Err(too_large());
+        let capped = listing.truncated || listing.stopped_at_cap;
+        // A capped stream may end inside a record. Each record ends with NUL without renames.
+        let complete = if capped {
+            listing
+                .stdout
+                .iter()
+                .rposition(|&b| b == 0)
+                .map_or(&[][..], |end| &listing.stdout[..=end])
+        } else {
+            &listing.stdout[..]
+        };
+        let mut total = 0_usize;
+        let mut listed: Vec<(Vec<u8>, DiffStats)> = Vec::new();
+        visit_numstat_z(complete, |path, _, stats| {
+            total += 1;
+            if listed.len() < MAX_COMMITTED_FILES {
+                listed.push((path.to_vec(), stats));
             }
+        })?;
+        let mut paths = Vec::with_capacity(listed.len());
+        for (name, stats) in &listed {
             let path = std::str::from_utf8(name)
                 .map_err(|_| GitError::Unavailable("A changed filename is not UTF-8.".into()))?;
             super::operand(self.repo().identity.toplevel.family(), path)?;
+            if super::protected_git_filename(path) {
+                return Err(GitError::Unavailable(
+                    "This file cannot be previewed.".into(),
+                ));
+            }
+            paths.push((path, *stats));
+        }
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        order.sort_by_key(|&i| {
+            let stats = paths[i].1;
+            (
+                stats.binary,
+                u64::from(stats.additions) + u64::from(stats.deletions),
+            )
+        });
+        let mut previews: Vec<Option<FileDiff>> = vec![None; paths.len()];
+        let mut budget = MAX_COMMITTED_PREVIEW_BYTES;
+        let mut exhausted = false;
+        for i in order {
+            let (path, stats) = paths[i];
+            if exhausted {
+                previews[i] = Some(FileDiff::oversized(path, Some(stats)));
+                continue;
+            }
             let mut args = super::diff_args();
             args.extend(["--no-renames", "--numstat", old, head, "--"]);
             let exact = super::exact_diff_pathspec(path);
@@ -253,21 +320,25 @@ impl GitHost<'_> {
                 .env
                 .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
             let output = check(self.runner.read_request(request.clone()).await?, false)?;
-            if output.truncated
-                || output.stopped_at_cap
-                || bytes + output.stdout.len() > MAX_DIFF_BYTES
-            {
-                return Err(too_large());
-            }
-            let diff = parse_diff_with_numstat(path, &output.stdout, false)?;
+            let cut = output.truncated || output.stopped_at_cap;
+            let mut diff = parse_diff_with_numstat(path, &output.stdout, cut)?;
             self.check_diff_content(&diff, &output, request, false)
                 .await?;
-            if matches!(diff.content, DiffContent::TooLarge { .. }) {
-                return Err(too_large());
+            if let DiffContent::TooLarge { stats: kept, .. } = &mut diff.content {
+                kept.get_or_insert(stats);
+            } else if output.stdout.len() > budget {
+                // Later files change at least as many lines. Keep them listed without a read.
+                diff = FileDiff::oversized(path, Some(stats));
+                exhausted = true;
+            } else {
+                budget -= output.stdout.len();
             }
-            bytes += output.stdout.len();
-            files.push(diff);
+            previews[i] = Some(diff);
         }
-        Ok(files)
+        Ok(CommittedFiles {
+            files: previews.into_iter().flatten().collect(),
+            total,
+            truncated: capped || total > listed.len(),
+        })
     }
 }

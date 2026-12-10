@@ -21,6 +21,7 @@ import {
   type ProjectOriginView,
   type ProjectView,
   type TaskCheckoutSelection,
+  type GitCommittedComparisonView,
   type GitDiffView,
   type GitDiffScopeSpec,
   type GitStatusView,
@@ -33,6 +34,7 @@ export type {
   AddedProjectView,
   ForgeView,
   BrowseView,
+  GitCommittedComparisonView,
   CheckFor,
   FamilyView,
   FolderView,
@@ -81,10 +83,14 @@ export interface ProjectsClient {
     page: number,
   ): Promise<[source: string, issues: [string, string][], more: boolean]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
+  /**
+   * Lists every committed change against `base`, up to 1000 files. Each file keeps its own
+   * preview state: a patch over 2 MiB, or past the 8 MiB comparison budget, is `tooLarge`.
+   */
   taskCommittedDiff(
     selection: TaskCheckoutSelection,
     base: string,
-  ): Promise<[mergeBase: string, head: string, files: GitDiffView[]]>;
+  ): Promise<GitCommittedComparisonView>;
   taskBranchAction(
     selection: TaskCheckoutSelection,
     destination: string | null,

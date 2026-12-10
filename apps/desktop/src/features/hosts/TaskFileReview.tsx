@@ -264,9 +264,9 @@ export function TaskFileReview({
                           ranges.get(note.base) ??
                           (await shell.projects.taskCommittedDiff(selection, note.base));
                         ranges.set(note.base, range);
-                        currentHead = range[1];
-                        if (range[0] === note.mergeBase)
-                          diff = range[2].find((file) => file.path === note.path);
+                        currentHead = range.head;
+                        if (range.mergeBase === note.mergeBase)
+                          diff = range.files.find((file) => file.path === note.path);
                       } else {
                         diff = await shell.projects.taskDiff(selection, note.path, note.scope);
                         const status = await shell.projects.taskStatus(selection);

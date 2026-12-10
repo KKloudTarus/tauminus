@@ -283,7 +283,7 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         json!({"selection":selection,"base":"task-base"}),
     )
     .unwrap();
-    let file = &diff[2][0];
+    let file = &diff["files"][0];
     let lines = file["content"]["hunks"][0]["lines"].as_array().unwrap();
     let added = lines
         .iter()
@@ -293,8 +293,8 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
     assert_eq!(added["newLine"], 1);
     let payload = format!(
         "\x1b[200~task/first ({}...{})\n{}:L{}\n> {}\nReview this line\x1b[201~",
-        diff[0].as_str().unwrap(),
-        diff[1].as_str().unwrap(),
+        diff["mergeBase"].as_str().unwrap(),
+        diff["head"].as_str().unwrap(),
         file["path"].as_str().unwrap(),
         added["newLine"],
         added["text"].as_str().unwrap()

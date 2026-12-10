@@ -136,7 +136,7 @@ impl TaskCheckout {
     pub async fn committed_diff(
         &self,
         base: &str,
-    ) -> Result<(String, String, Vec<FileDiff>), GitError> {
+    ) -> Result<crate::CommittedComparison, GitError> {
         let patch = self
             .git
             .task_committed_diff(&self.project, &self.scope, base, &self.pins)

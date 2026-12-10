@@ -978,9 +978,11 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
         .unwrap();
         assert_eq!(status["entries"], json!([]));
         let result = preview(tree).unwrap();
-        assert_eq!(result[0], ancestor.trim());
-        assert_eq!(result[1], status["branch"]["oid"]);
-        let file = &result[2][0];
+        assert_eq!(result["mergeBase"], ancestor.trim());
+        assert_eq!(result["head"], status["branch"]["oid"]);
+        assert_eq!(result["totalFiles"], 1);
+        assert_eq!(result["truncated"], false);
+        let file = &result["files"][0];
         assert_eq!(file["path"], "tracked.txt");
         let lines = file["content"]["hunks"][0]["lines"].as_array().unwrap();
         assert!(lines.iter().any(|line| line["text"] == format!("{own} committed line") && line["newLine"] == 1));
@@ -1020,7 +1022,7 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
     run_test_git(path, &["add", "binary.dat"]);
     run_test_git(path, &["commit", "-m", "binary fixture"]);
     assert!(
-        preview(&second).unwrap()[2]
+        preview(&second).unwrap()["files"]
             .as_array()
             .unwrap()
             .iter()
@@ -1037,6 +1039,110 @@ fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_
     let first = Path::new(fixture.tree["path"].as_str().unwrap());
     run_test_git(first, &["switch", "-c", "replacement"]);
     assert!(preview(&fixture.tree).is_err());
+}
+
+fn committed_preview(fixture: &RemovalFixture) -> serde_json::Value {
+    call(
+        &fixture.app,
+        "project_task_committed_diff",
+        json!({
+            "selection": {
+                "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+                "branch": fixture.tree["branch"], "path": fixture.tree["path"],
+                "identity": fixture.tree["identity"],
+            },
+            "base": "comparison-base",
+        }),
+    )
+    .unwrap()
+}
+
+/// Lines of 200 bytes keep the serialized hunks small while the patch bytes stay large.
+fn wide_lines(count: usize) -> String {
+    (0..count).fold(String::new(), |mut text, i| {
+        use std::fmt::Write as _;
+        let _ = writeln!(text, "{i:08}{}", "x".repeat(191));
+        text
+    })
+}
+
+#[test]
+fn committed_task_comparison_lists_every_file_and_limits_each_preview() {
+    let fixture = RemovalFixture::new("task-committed-many-files");
+    run_test_git(&fixture.root, &["branch", "comparison-base"]);
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    for i in 0..129 {
+        std::fs::write(
+            path.join(format!("small-{i:03}.txt")),
+            format!("line {i}\n"),
+        )
+        .unwrap();
+    }
+    // Each patch fits the 2 MiB per-file limit. Together they pass the 8 MiB preview budget,
+    // so the file changing the most lines stays listed without hunks.
+    for (i, lines) in [9_400, 9_500, 9_600, 9_700, 9_800].into_iter().enumerate() {
+        std::fs::write(path.join(format!("wide-{i}.txt")), wide_lines(lines)).unwrap();
+    }
+    std::fs::write(path.join("huge.txt"), wide_lines(16_000)).unwrap();
+    run_test_git(path, &["add", "--all"]);
+    run_test_git(path, &["commit", "-m", "many committed files"]);
+
+    let result = committed_preview(&fixture);
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 135);
+    assert_eq!(result["totalFiles"], 135);
+    assert_eq!(result["truncated"], false);
+    let by_path = |name: &str| files.iter().find(|f| f["path"] == name).unwrap();
+    let last_small = by_path("small-128.txt");
+    assert_eq!(last_small["content"]["kind"], "patch");
+    let line = &last_small["content"]["hunks"][0]["lines"][0];
+    assert_eq!(
+        (&line["kind"], &line["newLine"], &line["text"]),
+        (&json!("addition"), &json!(1), &json!("line 128"))
+    );
+    for i in 0..4 {
+        assert_eq!(
+            by_path(&format!("wide-{i}.txt"))["content"]["kind"],
+            "patch"
+        );
+    }
+    for (name, additions) in [("wide-4.txt", 9_800), ("huge.txt", 16_000)] {
+        let content = &by_path(name)["content"];
+        assert_eq!(content["kind"], "tooLarge", "{name}");
+        assert_eq!(content["stats"]["additions"], additions, "{name}");
+        assert!(content.get("hunks").is_none());
+    }
+    // Git order is kept for display even though previews are admitted smallest first.
+    let names: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted);
+}
+
+#[test]
+fn committed_task_comparison_reports_files_past_the_listing_limit() {
+    let fixture = RemovalFixture::new("task-committed-listing-limit");
+    run_test_git(&fixture.root, &["branch", "comparison-base"]);
+    let path = Path::new(fixture.tree["path"].as_str().unwrap());
+    let total = tauminus_app::MAX_COMMITTED_FILES + 2;
+    for i in 0..total {
+        std::fs::write(path.join(format!("f{i:05}.txt")), "one line\n").unwrap();
+    }
+    run_test_git(path, &["add", "--all"]);
+    run_test_git(path, &["commit", "-m", "past the listing limit"]);
+
+    let result = committed_preview(&fixture);
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), tauminus_app::MAX_COMMITTED_FILES);
+    assert_eq!(result["totalFiles"], total);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(files[0]["path"], "f00000.txt");
+    let last = files.last().unwrap();
+    assert_eq!(
+        last["path"],
+        format!("f{:05}.txt", tauminus_app::MAX_COMMITTED_FILES - 1)
+    );
+    assert_eq!(last["content"]["kind"], "patch");
 }
 
 #[test]
@@ -1753,7 +1859,10 @@ impl BoundHostExec for PausedCheckout {
             {
                 self.gate.pause(PauseAt::CheckoutAdd).await;
             }
-            if request.argv.iter().any(|arg| arg == "--name-only") {
+            // The committed comparison lists its files once with numstat and no patch.
+            if request.argv.iter().any(|arg| arg == "--numstat")
+                && !request.argv.iter().any(|arg| arg == "--patch")
+            {
                 self.gate.pause(PauseAt::ComparisonRead).await;
             }
             self.gate.pause(PauseAt::GitDispatch).await;

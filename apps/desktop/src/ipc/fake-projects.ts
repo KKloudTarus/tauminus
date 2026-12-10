@@ -747,7 +747,13 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
         truncated: false,
       };
     },
-    taskCommittedDiff: async () => ["base", "head", []],
+    taskCommittedDiff: async () => ({
+      mergeBase: "base",
+      head: "head",
+      files: [],
+      totalFiles: 0,
+      truncated: false,
+    }),
     taskBranchAction: async () => {
       throw new Error("No Git repository");
     },

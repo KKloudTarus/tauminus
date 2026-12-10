@@ -1013,13 +1013,13 @@ pub(crate) async fn project_task_committed_diff(
     state: State<'_, ProjectsState>,
     selection: TaskCheckoutSelection,
     base: String,
-) -> Result<(String, String, Vec<crate::git::GitDiffView>), CommandError> {
+) -> Result<crate::git::GitCommittedComparisonView, CommandError> {
     selection
         .resolve_read(&state)
         .await?
         .committed_diff(&base)
         .await
-        .map(|(base, head, files)| (base, head, files.into_iter().map(Into::into).collect()))
+        .map(Into::into)
         .map_err(Into::into)
 }
 

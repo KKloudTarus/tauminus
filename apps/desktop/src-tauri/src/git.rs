@@ -305,6 +305,31 @@ impl From<FileDiff> for GitDiffView {
     }
 }
 
+/// Committed task changes. Every listed file keeps its own preview state.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommittedComparisonView {
+    merge_base: String,
+    head: String,
+    files: Vec<GitDiffView>,
+    /// Changed files Git listed, including those omitted from `files`.
+    total_files: u32,
+    /// `files` omits changed files past the listing limit.
+    truncated: bool,
+}
+
+impl From<tauminus_app::CommittedComparison> for GitCommittedComparisonView {
+    fn from(comparison: tauminus_app::CommittedComparison) -> Self {
+        Self {
+            merge_base: comparison.merge_base,
+            head: comparison.head,
+            files: comparison.files.into_iter().map(Into::into).collect(),
+            total_files: u32::try_from(comparison.total_files).unwrap_or(u32::MAX),
+            truncated: comparison.truncated,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitCommitView {

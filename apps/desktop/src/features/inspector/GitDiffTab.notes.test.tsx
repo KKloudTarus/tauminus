@@ -616,10 +616,12 @@ describe("GitDiffTab diff line notes", () => {
       let secondLineChanged = false;
       const compare = vi
         .spyOn(shell.projects, "taskCommittedDiff")
-        .mockImplementation(async (s) => [
-          ancestor,
-          s.branch.slice("task/".length),
-          ["same.txt", "next.txt"].map((path): GitDiffView => ({
+        .mockImplementation(async (s) => ({
+          mergeBase: ancestor,
+          head: s.branch.slice("task/".length),
+          totalFiles: 2,
+          truncated: false,
+          files: ["same.txt", "next.txt"].map((path): GitDiffView => ({
             path,
             origPath: null,
             content: {
@@ -648,7 +650,7 @@ describe("GitDiffTab diff line notes", () => {
               ],
             },
           })),
-        ]);
+        }));
       const props = { shell, project: added, onClose: () => {} };
       let view = await render(<CompareTaskWorktrees {...props} entries={tasks} />);
       await view.getByRole("textbox", { name: "Base branch for committed changes" }).fill("main");
@@ -1389,7 +1391,13 @@ describe("GitDiffTab diff line notes", () => {
           hunks: SAMPLE_HUNKS["src/api.ts"]!,
         },
       };
-      vi.spyOn(shell.projects, "taskCommittedDiff").mockResolvedValue(["base", "head", [file]]);
+      vi.spyOn(shell.projects, "taskCommittedDiff").mockResolvedValue({
+        mergeBase: "base",
+        head: "head",
+        files: [file],
+        totalFiles: 1,
+        truncated: false,
+      });
       const review = await render(
         <TaskFileReview
           shell={shell}

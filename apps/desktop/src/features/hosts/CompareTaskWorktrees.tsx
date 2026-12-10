@@ -57,7 +57,7 @@ function CheckoutResult({
       current = false;
     };
   }, [reads, selection, base]);
-  const shown = committedFile ?? committed?.[2][0];
+  const shown = committedFile ?? committed?.files[0];
   return (
     <section aria-label={selection.branch}>
       <h3>{selection.branch}</h3>
@@ -112,26 +112,33 @@ function CheckoutResult({
             <output>Reading committed changes…</output>
           ) : (
             <>
-              {!committed[2].length && <p>No committed changes relative to the base.</p>}
-              {committed[2].map((entry) => (
-                <Button
-                  key={entry.path}
-                  aria-pressed={shown === entry}
-                  onClick={() => setCommittedFile(entry)}
-                >
-                  {visibleText(entry.path)}
-                </Button>
-              ))}
+              {!committed.files.length && <p>No committed changes relative to the base.</p>}
+              {committed.truncated && (
+                <output>
+                  Showing the first {committed.files.length} of {committed.totalFiles} changed
+                  files.
+                </output>
+              )}
+              <ul aria-label="Committed files">
+                {committed.files.map((entry) => (
+                  <li key={entry.path}>
+                    <Button aria-pressed={shown === entry} onClick={() => setCommittedFile(entry)}>
+                      {visibleText(entry.path)}
+                      {entry.content.kind === "tooLarge" && " (preview too large)"}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
               {shown && (
                 <TaskFileReview
                   hostId={hostId}
                   key={shown.path}
                   shell={shell}
                   selection={selection}
-                  head={committed[1]}
+                  head={committed.head}
                   path={shown.path}
                   scope="head"
-                  comparison={{ base, mergeBase: committed[0], file: shown }}
+                  comparison={{ base, mergeBase: committed.mergeBase, file: shown }}
                 />
               )}
             </>
