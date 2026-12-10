@@ -23,6 +23,7 @@ import { Download, File, Folder, Info, Search, Server, Warning } from "@/design/
 import { Select } from "@/design/Select.tsx";
 import type { CloudAsk, CloudPreview, ImportKind } from "@/ipc/index.ts";
 
+import { FileImportForm, type FileImportHandle } from "./FileImportForm.tsx";
 import { IMPORT_SOURCES, importNotice, messageOf } from "./hosts-store.ts";
 import type { ModeView } from "./SshConfigImport.tsx";
 import "./add-host.css";
@@ -138,7 +139,8 @@ export function useFileOrCloudImport({
     setPreview(undefined);
   };
 
-  const fromFile = async (kind: ImportKind) => {
+  const fileForm = useRef<FileImportHandle>(null);
+  const fromFile = async (kind: Exclude<ImportKind, "csv" | "mobaXterm">) => {
     if (busy !== undefined) return;
     setBusy(`Importing from ${IMPORT_SOURCES[kind]}…`);
     setFile(undefined);
@@ -237,7 +239,11 @@ export function useFileOrCloudImport({
               aria-label={source.label}
               aria-disabled={busy !== undefined || undefined}
               onClick={() => {
-                if (busy === undefined) void fromFile(source.kind);
+                if (busy !== undefined) return;
+                // CSV and MobaXterm show what would be saved before anything is.
+                if (source.kind === "csv" || source.kind === "mobaXterm")
+                  fileForm.current?.open(source.kind);
+                else void fromFile(source.kind);
               }}
             >
               {SOURCE_ICON[source.icon]}
@@ -246,6 +252,12 @@ export function useFileOrCloudImport({
             </button>
           ))}
         </div>
+        <FileImportForm
+          ref={fileForm}
+          store={store}
+          busy={busy !== undefined}
+          vault={shell.vault}
+        />
         {file?.kind === "report" && (
           <p
             role={file.partial ? "alert" : "status"}

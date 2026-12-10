@@ -573,8 +573,13 @@ export const tauriSessions: SessionClient = {
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),
       close: () => done(commands.sessionClose(id)),
       foreground: () => unwrap(commands.sessionForeground(id)),
-      fillOffer: () => unwrap(commands.sessionFillOffer(id)),
-      fillPassword: (seen) => done(commands.sessionFillPassword(id, seen)),
+      // A local PTY has no saved host login to offer.
+      ...(spec.kind === "local"
+        ? {}
+        : {
+            fillOffer: () => unwrap(commands.sessionFillOffer(id)),
+            fillPassword: (seen: number) => done(commands.sessionFillPassword(id, seen)),
+          }),
     };
   },
   localShells: () => unwrap(commands.localShells()),

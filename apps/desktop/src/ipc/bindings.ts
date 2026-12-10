@@ -8,1122 +8,1908 @@ import { invoke as __TAURI_INVOKE, Channel } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
-	/**
-	 *  Opens a local shell in the folder of `project`, a project of This
-	 *  computer (`home` for Home). A folder that is gone refuses the shell; it
-	 *  never opens somewhere else. Output arrives on `on_output`, and `on_exit`
-	 *  fires once when the shell ends. Home opens the default shell when the
-	 *  projects cannot be read or no home folder is known.
-	 * 
-	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
-	 *  only; absent, the default shell. Any other path is refused.
-	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
-	/**
-	 *  The shells a new terminal on This computer may start, the default
-	 *  first: the known shells found on `PATH` until the inventory lists them
-	 *  (spec 7.2-R2). Nothing is run to find them.
-	 */
-	localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
-	deviceViewList: () => typedError<LocalDeviceViewTarget[], CommandError>(__TAURI_INVOKE("device_view_list")),
-	deviceViewCapture: (platform: LocalDeviceViewPlatform, id: string) => typedError<string, CommandError>(__TAURI_INVOKE("device_view_capture", { platform, id })),
-	preflightRun: (hostId: string | null) => typedError<InventoryView_Serialize, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
-	inventoryGet: (hostId: string | null) => typedError<InventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
-	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
-	/**
-	 *  Space IDs from the Core layout of one restored project's host. No window,
-	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
-	 */
-	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
-	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
-	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
-	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView_Serialize, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
-	hostDependenciesGet: (hostId: string | null) => typedError<HostDependenciesView, CommandError>(__TAURI_INVOKE("host_dependencies_get", { hostId })),
-	hostDependenciesCheck: (hostId: string | null) => typedError<HostDependenciesView, CommandError>(__TAURI_INVOKE("host_dependencies_check", { hostId })),
-	runtimeUpdatePlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_update_plan", { hostId, runtime })),
-	/**  Reads the host and offers one plan. Nothing on the host changes. */
-	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
-	/**
-	 *  Runs the plan the user confirmed. `typed_name` is what the person typed on a guarded host;
-	 *  the backend compares it with the host's own name. The log streams on `on_event`.
-	 */
-	runtimeInstall: (hostId: string | null, planId: string, typedName: string | null, onEvent: Channel<InstallEvent>) => typedError<RunReply, CommandError>(__TAURI_INVOKE("runtime_install", { hostId, planId, typedName, onEvent })),
-	/**  The slot of a host: what is on offer, what runs, how the last install ended. */
-	runtimeInstallStatus: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_status", { hostId })),
-	/**  Postpones the reviewed operation only while the same offer is still open. */
-	runtimeInstallPostpone: (hostId: string | null, planId: string) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_postpone", { hostId, planId })),
-	/**
-	 *  Withdraws an offer or stops a running install. A stopped install is never reported as
-	 *  installed or as undone.
-	 */
-	runtimeInstallCancel: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_cancel", { hostId })),
-	/**  Closes the result of an ended install. */
-	runtimeInstallDismiss: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_dismiss", { hostId })),
-	/**
-	 *  Looks again, now, at a held install: the check the watcher makes every few seconds. A host
-	 *  whose installer is gone is released by it. The reply is the slot as it stands afterwards.
-	 */
-	runtimeInstallRecheck: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_recheck", { hostId })),
-	/**  Sends text input: keystrokes, paste, or terminal replies. */
-	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
-	/**
-	 *  Whether session `id`'s saved host has a login password to type, and
-	 *  whose; `null` when it has none, the session is not a saved host's, or
-	 *  it runs an agent or is tmux's own client on a PTY.
-	 */
-	sessionFillOffer: (id: SessionHandle) => typedError<{
-	/**  The identity's name; `null` while the vault is locked. */
-	identity: string | null,
-	/**  The login it is for: `user@address`. */
-	login: string,
-} | null, CommandError>(__TAURI_INVOKE("session_fill_offer", { id })),
-	/**
-	 *  Types session `id`'s host's login password, without Enter. `seen` is
-	 *  the output the view had parsed when it read the prompt, in bytes; if
-	 *  the session showed more since, nothing is typed (`cancelled`).
-	 */
-	sessionFillPassword: (id: SessionHandle, seen: number | null) => typedError<null, CommandError>(__TAURI_INVOKE("session_fill_password", { id, seen })),
-	/**  The notice to show, or `None`. O(items). */
-	migrationNoticeGet: () => typedError<{
-	text: string,
-	identity: string,
-	/**  A decimal text: a generation is a clock reading that a number may not hold. */
-	generation: string,
-} | null, CommandError>(__TAURI_INVOKE("migration_notice_get")),
-	/**  Dismisses the notice a window showed, by the identity that came with it. */
-	migrationNoticeDismiss: (shown: NoticeRef) => typedError<null, CommandError>(__TAURI_INVOKE("migration_notice_dismiss", { shown })),
-	/**
-	 *  Attaches the session `key` names on saved host `id`, after the host's
-	 *  server confirmed the key and `witness`. Control mode when the session
-	 *  allows it, else tmux's own client, which streams to `on_output`. The
-	 *  error says why a changed session cannot attach (`session_changed`,
-	 *  `session_gone`) and that a failed check could not tell (`check_failed`).
-	 */
-	runtimeAttach: (id: string, attempt: number, key: SessionKeyView, witness: number | null, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, CommandError>(__TAURI_INVOKE("runtime_attach", { id, attempt, key, witness, size, onTopology, onOutput, onExit, onPrompt })),
-	/**
-	 *  Makes a detached session on saved host `id` and attaches it. `name` is
-	 *  1 to 64 of `[A-Za-z0-9_.-]` and may not start with `-`; without one the
-	 *  session is named after its token. A name that exists is refused
-	 *  (`already_exists`), never joined.
-	 */
-	runtimeCreate: (id: string, attempt: number, request: RuntimeCreateRequest, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, RuntimeCreateError>(__TAURI_INVOKE("runtime_create", { id, attempt, request, size, onTopology, onOutput, onExit, onPrompt })),
-	/**
-	 *  Shows `pane` of `window` of control client `control` in a session of its
-	 *  own. The window must hold the pane: otherwise `window_changed`, and nothing
-	 *  is shown.
-	 */
-	runtimePaneAttach: (control: number, window: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("runtime_pane_attach", { control, window, pane, size, onOutput, onExit })),
-	/**  A new window in the attached session; it comes back as a topology event. */
-	runtimeWindowNew: (control: number) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_window_new", { control })),
-	/**
-	 *  The windows of an attached session whose name or number holds `query`
-	 *  (all when it is empty), `limit` at most 100 from `offset`, read from tmux
-	 *  now. A window on the page can be shown like any other.
-	 */
-	runtimeWindows: (control: number, query: string, offset: number, limit: number) => typedError<WindowPageView, CommandError>(__TAURI_INVOKE("runtime_windows", { control, query, offset, limit })),
-	/**
-	 *  Finds a window a list offered on the host now and tracks it, so showing it
-	 *  works however many pages came after. A window that closed since answers
-	 *  `window_gone`.
-	 */
-	runtimeWindowResolve: (control: number, window: number) => typedError<TabWindowView, CommandError>(__TAURI_INVOKE("runtime_window_resolve", { control, window })),
-	/**
-	 *  Leaves the session running and stops showing it (control mode; a session
-	 *  attached with tmux's own client detaches when its terminal closes).
-	 */
-	runtimeDetach: (control: number) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_detach", { control })),
-	/**
-	 *  Renames the session in the server that holds it, which checks the key and
-	 *  the witness itself.
-	 */
-	runtimeRename: (id: string, key: SessionKeyView, witness: number | null, name: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_rename", { id, key, witness, name, onPrompt })),
-	/**
-	 *  Asks tmux to draw the whole screen of `session`, tmux's own client of a
-	 *  session on saved host `id`, again, and to mark it on the stream once
-	 *  drawn: the empty chunk on `on_output`. Runs on the host's live connection
-	 *  only, and never asks the person anything: with no live connection the
-	 *  check fails as `unavailable`, and the view asks again later. A check whose
-	 *  mark never comes leaves the pane as it was.
-	 */
-	runtimeScreenCheck: (id: string, session: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_screen_check", { id, session })),
-	/**
-	 *  Reads the screen of `session`, a Herdr client of a terminal on saved
-	 *  host `id`, as the terminal's core paints it for a new observer now, on
-	 *  the socket and for the core, terminal and creation time the attach
-	 *  verified. Runs on the host's live connection only, and never asks the
-	 *  person anything: with no live connection it fails as `unavailable`, and
-	 *  the view asks again later. A paint that did not arrive whole fails as
-	 *  `check_failed`.
-	 */
-	runtimeHerdrScreen: (id: string, session: SessionHandle) => typedError<HerdrScreenView, CommandError>(__TAURI_INVOKE("runtime_herdr_screen", { id, session })),
-	/**
-	 *  Ends the session in the server that holds it, bound to the verified key
-	 *  and witness. An answer that is not one of the documented ones is
-	 *  `unconfirmed`: the call is not repeated, and a scan decides.
-	 */
-	runtimeEnd: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<EndView, CommandError>(__TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt })),
-	/**
-	 *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
-	 *  that runs already stays as it is. Only the person's click sends it: Herdr
-	 *  tabs restored on launch, reconnect or wake run no Herdr command.
-	 */
-	runtimeHerdrStart: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_herdr_start", { id, onPrompt })),
-	/**  Where transfer events go from now on. */
-	zmodemListen: (onEvent: Channel<ZmodemView>) => __TAURI_INVOKE<void>("zmodem_listen", { onEvent }),
-	/**
-	 *  The user's answer to `session`'s offer: receive into the folder, or
-	 *  not.
-	 */
-	zmodemReceive: (session: SessionHandle, offer: number | null, accept: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("zmodem_receive", { session, offer, accept })),
-	/**
-	 *  Opens the system's file dialog for `rz` waiting in `session` (offer
-	 *  `offer`), and sends what the user chose; nothing chosen declines. The
-	 *  paths never reach the view. `true` when files went to the session.
-	 */
-	zmodemChoose: (session: SessionHandle, offer: number | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("zmodem_choose", { session, offer })),
-	/**  Stops `session`'s transfer, or declines its offer. */
-	zmodemCancel: (session: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("zmodem_cancel", { session })),
-	/**  Opens the folder files are received into. */
-	zmodemReveal: () => typedError<null, CommandError>(__TAURI_INVOKE("zmodem_reveal")),
-	/**  Sends bytes that are not valid UTF-8, such as legacy mouse reports. */
-	sessionWriteBytes: (id: SessionHandle, data: number[]) => typedError<null, CommandError>(__TAURI_INVOKE("session_write_bytes", { id, data })),
-	sessionResize: (id: SessionHandle, size: GridSize) => typedError<null, CommandError>(__TAURI_INVOKE("session_resize", { id, size })),
-	/**  Reports bytes the terminal view has finished parsing, for flow control. */
-	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
-	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
-	/**
-	 *  The programs running in front of a session's shell, by file name, such
-	 *  as `claude`, so a plain shell that runs an agent CLI shows its mark. Empty
-	 *  for a remote session and when the shell runs nothing.
-	 */
-	sessionForeground: (id: SessionHandle) => typedError<string[], CommandError>(__TAURI_INVOKE("session_foreground", { id })),
-	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
-	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
-	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
-	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
-	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
-	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
-	linkStatusRelease: (id: string, subscription: number) => typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
-	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
-	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
-	linkDisable: (id: string, disabled: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("link_disable", { id, disabled })),
-	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
-	/**  Adds a host, or replaces the one with the same id. */
-	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
-	/**  Applies a tunnel card's change to the latest host under the inventory lock. */
-	hostEditForward: (id: string, edit: ForwardEditSpec) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_edit_forward", { id, edit })),
-	/**  Changes the picker flag without resubmitting connection settings or notes. */
-	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
-	/**  Updates a saved host's highlight assignments if the displayed list is still current. */
-	hostSetHighlightSets: (id: string, expected: string[], sets: string[]) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_highlight_sets", { id, expected, sets })),
-	/**  Changes a single startup choice on the current saved host. */
-	hostSetStartupSnippet: (id: string, snippet: string, enabled: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_startup_snippet", { id, snippet, enabled })),
-	/**
-	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
-	 *  host would once saved with its group's settings, and closes the
-	 *  connection. Nothing is saved. Questions for the user arrive on
-	 *  `on_prompt`, as for `host_connect`.
-	 * 
-	 *  A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
-	 *  the saved host's own (ADR 0005). With `replace`, a changed host key that
-	 *  is the one named there replaces the saved key, when only Tauminus's own
-	 *  file holds it (ADR 0004).
-	 */
-	hostTest: (host: HostInput, limits: {
-	/**  Seconds a connect may take, 5 to 120. */
-	timeout?: number | null,
-	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
-	keepalive?: number | null,
-} | null, replace: {
-	host: string,
-	port: number,
-	/**  `SHA256:…`, the presented key the user saw. */
-	fingerprint: string,
-} | null, onPrompt: Channel<PromptRequest>) => typedError<HostTestView, CommandError>(__TAURI_INVOKE("host_test", { host, limits, replace, onPrompt })),
-	/**
-	 *  Resolves `host` as `host_test` would try it, without connecting, and
-	 *  says who it signs in as: the user and port, and the vault identity that
-	 *  applies, read without counting as use of the vault. Nothing is saved.
-	 */
-	hostLogin: (host: HostInput) => typedError<HostLoginView, CommandError>(__TAURI_INVOKE("host_login", { host })),
-	/**  Copies an existing saved record without trusting settings from the view. */
-	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
-	/**  Moves a saved host relative to another row or by one step in the sidebar. */
-	hostMove: (id: string, target: HostMoveTarget, fallback: string[] | null) => typedError<HostMoveResult, CommandError>(__TAURI_INVOKE("host_move", { id, target, fallback })),
-	hostDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
-	groupSave: (group: GroupInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("group_save", { group })),
-	/**  Removes a group. Its hosts and subgroups move to its parent. */
-	groupDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("group_delete", { id })),
-	/**
-	 *  How many hosts `~/.ssh/config` names, for the first-run offer. Reads the
-	 *  files only; nothing runs.
-	 */
-	sshConfigAliases: () => typedError<number, CommandError>(__TAURI_INVOKE("ssh_config_aliases")),
-	snippetsList: () => typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippets_list")),
-	/**  Adds a snippet with a new id, or replaces the saved one `id` names. */
-	snippetSave: (snippet: SnippetInput) => typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippet_save", { snippet })),
-	/**  Removes a snippet. Hosts that start with it skip it from then on. */
-	snippetDelete: (id: string) => typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippet_delete", { id })),
-	/**
-	 *  The text to type to run a snippet: placeholders filled from `values`
-	 *  or their defaults, each line ended by Enter.
-	 */
-	snippetCommand: (id: string, values: { [key in string]: string }, expectedBody: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("snippet_command", { id, values, expectedBody })),
-	/**  What to type into a new shell on a saved host. */
-	hostStartup: (host: string) => typedError<StartupView, CommandError>(__TAURI_INVOKE("host_startup", { host })),
-	triggerSetsList: () => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_sets_list")),
-	/**
-	 *  Adds a set with a new id, or replaces the saved one `id` names. An id
-	 *  the caller names must be saved already: a deleted set that hosts still
-	 *  list does not come back under its old id.
-	 */
-	triggerSetSave: (set: TriggerSetInput) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_save", { set })),
-	/**  Removes a set. Hosts and groups that name it skip it from then on. */
-	triggerSetDelete: (id: string) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_delete", { id })),
-	projectsList: (refresh: boolean | null) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("projects_list", { refresh })),
-	localTerminalProjectIds: () => typedError<string[], CommandError>(__TAURI_INVOKE("local_terminal_project_ids")),
-	/**
-	 *  Adds a project after checking that the folder exists and can be listed,
-	 *  and reads its Git root and branch. A folder that fails the check is an
-	 *  `invalid_argument` error whose message starts with `path:`.
-	 */
-	projectAdd: (input: ProjectAddInput) => typedError<AddedProjectView, CommandError>(__TAURI_INVOKE("project_add", { input })),
-	projectRename: (id: string, name: string) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_rename", { id, name })),
-	/**
-	 *  Points a project at another folder after the same check as an add. Also
-	 *  how the user chooses the path again when the folder moved.
-	 */
-	projectSetPath: (id: string, path: string) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_set_path", { id, path })),
-	/**
-	 *  Takes a project out of the list. Nothing runs on the host and nothing is
-	 *  deleted there.
-	 */
-	projectRemove: (id: string) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_remove", { id })),
-	/**  Moves a project to `position` among the projects of its own host. */
-	projectMove: (id: string, position: number) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move", { id, position })),
-	/**
-	 *  Moves a project relative to a sibling anchor or direction on its own host,
-	 *  resolved under the same project lock as sync saves so a concurrent sync
-	 *  cannot misplace it.
-	 */
-	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
-	/**  Whether the project's folder works now, and its Git root and branch. */
-	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
-	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
-	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
-	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
-	/**
-	 *  The forge of the project's `origin` remote, and the owner for GitHub.
-	 *  On a saved host it asks only over a connection already open. A GitHub
-	 *  owner is noted, so [`forge_avatar`] serves it.
-	 */
-	projectForge: (id: string) => typedError<ProjectForge, CommandError>(__TAURI_INVOKE("project_forge", { id })),
-	/**
-	 *  A GitHub owner's avatar as a `data:` URL, fetched and cached by the
-	 *  backend; `null` for an owner no project's remote named, with Show
-	 *  repository avatars off, or while a failed fetch is remembered. The
-	 *  webview never contacts the forge.
-	 */
-	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
-	/**
-	 *  The folders inside `path` on a host (absent: This computer), or inside
-	 *  the account's home folder when `path` is absent. One listing per call; a
-	 *  host that cannot be reached is `unavailable`.
-	 */
-	projectBrowse: (host: string | null, path: string | null) => typedError<BrowseView, CommandError>(__TAURI_INVOKE("project_browse", { host, path })),
-	/**
-	 *  Checks a typed folder without saving anything: valid for the host, not
-	 *  another project's, and a folder the host lists.
-	 */
-	projectCheckPath: (target: CheckFor, path: string) => typedError<PathCheckView, CommandError>(__TAURI_INVOKE("project_check_path", { target, path })),
-	/**
-	 *  Logs in to a saved host for browsing, with any question on `on_prompt`,
-	 *  and keeps the connection for the browse and checks that follow. The
-	 *  webview names the host by id; the login comes from the host book.
-	 */
-	projectConnect: (host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("project_connect", { host, onPrompt })),
-	/**
-	 *  Every agent CLI's capabilities on a host of `family`, in the order the
-	 *  launcher lists them. Without a family (the host's OS is not known yet),
-	 *  a capability that depends on it is `limited` with the condition.
-	 */
-	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
-	agentHookEntries: (hostId: string | null) => typedError<HookEntryView[], CommandError>(__TAURI_INVOKE("agent_hook_entries", { hostId })),
-	agentHookRemove: (hostId: string | null, id: string, confirmed: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("agent_hook_remove", { hostId, id, confirmed })),
-	/**
-	 *  Starts an agent in a new runtime session and answers with its key. The
-	 *  session opens without agent forwarding and gets no password fill or
-	 *  vault secret (27-R8).
-	 */
-	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
-	/**
-	 *  Reads the local launch default, reporting unreadable settings. Saved hosts
-	 *  always use supervised mode.
-	 */
-	agentHostMode: (hostId: string | null) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
-	/**
-	 *  Sets the device-local default agent launch mode for a host. Enabling
-	 *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
-	 *  native confirmation dialog naming the host.
-	 */
-	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
-	/**  The current process's approval arguments are fixed at spawn. */
-	agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_session_mode", { key, mode })),
-	/**
-	 *  Opens a foreground agent on its own PTY. Its process belongs to this
-	 *  stream; no detached terminal or persistent runtime identity is created.
-	 */
-	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
-	/**
-	 *  Streams the Agents list of every host: every row, then each change.
-	 *  A lost link marks rows stale and never removes one.
-	 */
-	agentList: (onEvent: Channel<AgentListEventView_Deserialize>) => typedError<null, CommandError>(__TAURI_INVOKE("agent_list", { onEvent })),
-	/**
-	 *  Sends the agent CLI's cancel key to the session: the user asked to stop
-	 *  the turn.
-	 */
-	agentCancel: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
-	/**  Delivers one answer key to its exact live question. */
-	agentAnswer: (key: AgentKeyView, session: SessionHandle, revision: string, hotkey: string) => typedError<null, CommandError>(__TAURI_INVOKE("agent_answer", { key, session, revision, hotkey })),
-	/**
-	 *  Starts the session's conversation again in a new session; the old row
-	 *  stays.
-	 */
-	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
-	/**  Checks one automatic input operation immediately before it types. */
-	agentGateInput: (session: SessionHandle, confirmed: {
-	key: AgentKeyView,
-	stamp: string,
-} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
-	/**
-	 *  Admits one automatic write to the live session. It goes out only if its
-	 *  transport takes it at once and its `guards` still hold there; a busy
-	 *  refusal says so, and the caller checks its target again before it
-	 *  retries.
-	 */
-	agentWriteInput: (session: SessionHandle, data: string, confirmed: {
-	key: AgentKeyView,
-	stamp: string,
-} | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
-	/**  Checks a live agent before a user-requested send. */
-	agentGateUserSend: (session: SessionHandle, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_user_send", { session, offerConfirmation })),
-	/**  Writes an explicit send only while the target and pane guards still hold. */
-	agentWriteUserSend: (session: SessionHandle, data: string, guards: AgentInputGuardView[], confirmed: {
-	key: AgentKeyView,
-	stamp: string,
-} | null, offerConfirmation: boolean | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_user_send", { session, data, guards, confirmed, offerConfirmation })),
-	/**
-	 *  The pane of `session` left or joined a broadcast, or its sign-in state
-	 *  changed: an automatic write the view decided before `epoch` is refused
-	 *  where its transport takes it.
-	 */
-	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
-	/**  This device showed the session's result to the user. */
-	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
-	/**  The live agent pane currently selected on this device, if any. */
-	agentNoticePane: (key: {
-	/**  The saved host; `null` for this computer. */
-	hostId: string | null,
-	instance: string,
-	runtimeId: string,
-} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
-	/**  Read this session's mute state, optionally changing it on this device. */
-	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
-	/**
-	 *  What the host has of the guard helper and of its broker. Reads the host and
-	 *  changes nothing on it.
-	 */
-	guardHelperStatus: (hostId: string) => typedError<GuardHelperStatusView, CommandError>(__TAURI_INVOKE("guard_helper_status", { hostId })),
-	/**
-	 *  The login the host resolves to now, read without connecting and without
-	 *  reading the host: what a view compares the login of a shown status with.
-	 *  `null` when the host does not resolve to a login.
-	 */
-	guardHelperLogin: (hostId: string) => typedError<{
-	binding: string,
-	endpoint: string,
-	via: string[],
-} | null, CommandError>(__TAURI_INVOKE("guard_helper_login", { hostId })),
-	/**
-	 *  Installs the helper on the host, after the user's yes. The dialog's offer
-	 *  comes back as the request: the host and the account are read again and the
-	 *  install runs only if they are what the user saw.
-	 */
-	guardHelperInstall: (request: InstallRequestView) => typedError<GuardInstallResultView, CommandError>(__TAURI_INVOKE("guard_helper_install", { request })),
-	/**
-	 *  Answers a call that waits for the user. The reply is written only if the
-	 *  request names a call of the live run under the revision it was held under.
-	 */
-	guardReply: (reply: GuardReplyView) => typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
-	/**
-	 *  Streams the calls that wait for the user: those waiting now, then each new
-	 *  one once, and the end of each. A subscription that falls behind, or is
-	 *  replaced by a newer one, gets a `closed` event and the view subscribes again.
-	 */
-	guardApprovals: (onEvent: Channel<GuardApprovalEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
-	/**  The current workspace; empty when none was saved. */
-	workspaceLoad: () => typedError<LoadedWorkspaceView_Serialize, CommandError>(__TAURI_INVOKE("workspace_load")),
-	/**  Named snapshots, including previously imported workspaces, in saved order. */
-	workspaceNamedList: () => typedError<NamedWorkspaceView[], CommandError>(__TAURI_INVOKE("workspace_named_list")),
-	/**  Saves this layout as a new named snapshot. */
-	workspaceNamedSave: (name: string, workspace: WorkspaceSpec_Deserialize) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_save", { name, workspace })),
-	/**  Reads a snapshot with fresh tab IDs for the active workspace. */
-	workspaceNamedLoad: (id: string) => typedError<LoadedWorkspaceView_Serialize, CommandError>(__TAURI_INVOKE("workspace_named_load", { id })),
-	/**  Deletes a named snapshot by ID. */
-	workspaceNamedDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_delete", { id })),
-	/**
-	 *  Keeps `workspace` as the current one. It is checked now and written
-	 *  within half a second; a newer save replaces one not written yet.
-	 */
-	workspaceSave: (workspace: WorkspaceSpec_Deserialize) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_save", { workspace })),
-	/**
-	 *  Imports the old saved workspaces, `raw` being the exact text of the
-	 *  webview's old saved-workspaces key. Delete the key only when `deleteKey` is true.
-	 */
-	workspaceImportLegacy: (raw: string) => typedError<LegacyImportView, CommandError>(__TAURI_INVOKE("workspace_import_legacy", { raw })),
-	/**
-	 *  Asks to be told when the window is about to close, so the view can
-	 *  send its last change first. It answers with `workspace_closed`.
-	 */
-	workspaceOnClose: (onClose: Channel<null>) => __TAURI_INVOKE<void>("workspace_on_close", { onClose }),
-	/**  The view sent its last change: write it now, and let the window close. */
-	workspaceClosed: () => typedError<null, CommandError>(__TAURI_INVOKE("workspace_closed")),
-	/**
-	 *  The open branches of the sidebar tree on this device. Hosts open and
-	 *  tab lists closed when nothing was saved or the save cannot be read.
-	 */
-	layoutOpenBranches: (device: "desktop" | "phone" | null) => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches", { device })),
-	/**
-	 *  Saves the open branches of the sidebar tree on this device. At most 512
-	 *  nodes in `flipped`, none twice.
-	 */
-	layoutSaveOpenBranches: (branches: OpenBranchesSpec, device: "desktop" | "phone" | null) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches, device })),
-	/**
-	 *  The sidebar saved on this device, clamped to its bounds, or `null` when
-	 *  none was saved or the save cannot be read.
-	 */
-	layoutSidebar: () => typedError<{
-	form: SidebarFormSpec,
-	width: number,
-} | null, CommandError>(__TAURI_INVOKE("layout_sidebar")),
-	/**  Saves the sidebar of this device. A width out of range is clamped. */
-	layoutSaveSidebar: (sidebar: SidebarSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_sidebar", { sidebar })),
-	/**
-	 *  The Inspector saved on this device, clamped to its bounds, or `null`
-	 *  when none was saved or the save cannot be read.
-	 */
-	layoutInspector: () => typedError<{
-	width: number,
-} | null, CommandError>(__TAURI_INVOKE("layout_inspector")),
-	layoutPaneRatios: (device: PaneLayoutClass) => typedError<{ [key in string]: { [key in string]: (number | null)[] } }, CommandError>(__TAURI_INVOKE("layout_pane_ratios", { device })),
-	layoutSavePaneRatios: (device: PaneLayoutClass, tab: string, ratios: { [key in string]: (number | null)[] }) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_pane_ratios", { device, tab, ratios })),
-	/**  Saves the Inspector of this device. A width out of range is clamped. */
-	layoutSaveInspector: (inspector: InspectorSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_inspector", { inspector })),
-	/**
-	 *  The ids of the projects used last on this device, newest first, at
-	 *  most 50. Home is never listed.
-	 */
-	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
-	/**  Puts a project first among the recent ones. Home is not kept. */
-	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
-	/**  Removes a project from the device's recent list. */
-	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
-	/**  The sets every session gets, in precedence order. */
-	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
-	/**
-	 *  Why `pattern` cannot be a rule's, or `null` when it can; for the editor
-	 *  to say as it is typed.
-	 */
-	triggerPatternCheck: (pattern: string) => __TAURI_INVOKE<string | null>("trigger_pattern_check", { pattern }),
-	/**
-	 *  Compiles the rules for a pane: those of saved host `host` and its
-	 *  groups, then the defaults; only the defaults for a pane with no saved
-	 *  host.
-	 */
-	triggerPrepare: (host: string | null) => typedError<PreparedView, CommandError>(__TAURI_INVOKE("trigger_prepare", { host })),
-	/**
-	 *  Matches `lines` with the rules prepared as `handle`; `null` when the
-	 *  rules changed since, and the pane should prepare again. At most
-	 *  [`MAX_SCAN_LINES`] lines; the matcher reads [`MAX_SCAN_BYTES`] of them.
-	 */
-	triggerScan: (handle: number, lines: string[]) => typedError<HitView[] | null, CommandError>(__TAURI_INVOKE("trigger_scan", { handle, lines })),
-	/**
-	 *  The triggers prepared as `handle` that `lines`, finished lines of
-	 *  output, fire; `null` when the rules changed since, and the pane should
-	 *  prepare again. Bounded as `trigger_scan` is.
-	 */
-	triggerFire: (handle: number, lines: string[]) => typedError<FiredView[] | null, CommandError>(__TAURI_INVOKE("trigger_fire", { handle, lines })),
-	/**
-	 *  Raises a system notification for trigger `rule` of the rules prepared
-	 *  as `handle`, in a pane of saved host `host` (or none). `false` when the
-	 *  window has focus (the app's own notice is enough), the rule notified
-	 *  too recently, or the system refused. Errors only for a rule that is not
-	 *  a notifying one.
-	 */
-	triggerNotify: (host: string | null, handle: number, rule: number) => typedError<boolean, CommandError>(__TAURI_INVOKE("trigger_notify", { host, handle, rule })),
-	/**
-	 *  Connects to a saved Telnet host and streams it to the view. Nothing
-	 *  is asked: Telnet has no host key, and a login, if any, is the
-	 *  remote shell's own prompt.
-	 */
-	telnetConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit })),
-	/**
-	 *  Signs in to a saved Mosh host, starts `mosh-server` there, and streams
-	 *  the local `mosh-client` to the view. Questions the sign-in raises
-	 *  arrive on `on_prompt`, as for an SSH connect.
-	 */
-	moshConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt })),
-	/**
-	 *  Starts recording a pane's session from now on. Works with the vault
-	 *  locked once the recordings key exists; the very first recording needs
-	 *  the vault open (`vault_locked` otherwise).
-	 */
-	recordingStart: (session: SessionHandle, size: GridSize, title: string, host: string | null, initial: string | null, project: string | null, sessionKey: string | null) => typedError<RecordingView, CommandError>(__TAURI_INVOKE("recording_start", { session, size, title, host, initial, project, sessionKey })),
-	/**  Stops recording a pane; `null` when it was not recording. */
-	recordingStop: (session: SessionHandle) => __TAURI_INVOKE<{
-	id: string,
-	title: string,
-	host: string | null,
-	project: string | null,
-	session: string | null,
-	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
-	startedMs: number | null,
-	durationMs: number | null,
-	bytes: number | null,
-	/**
-	 *  Stopped before the session did: the disk fell behind, or the size
-	 *  limit was reached.
-	 */
-	truncated: boolean,
-	/**  Ended cleanly; `false` after a crash, or while still recording. */
-	complete: boolean,
-} | null>("recording_stop", { session }),
-	/**  The panes recording now. */
-	recordingsActive: () => __TAURI_INVOKE<ActiveRecording[]>("recordings_active"),
-	/**  Every recording, newest first. Needs no unlock. */
-	recordingsList: () => typedError<RecordingView[], CommandError>(__TAURI_INVOKE("recordings_list")),
-	/**  Imports a user-selected asciicast v2 recording into personal session logs. */
-	recordingImport: () => typedError<{
-	id: string,
-	title: string,
-	host: string | null,
-	project: string | null,
-	session: string | null,
-	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
-	startedMs: number | null,
-	durationMs: number | null,
-	bytes: number | null,
-	/**
-	 *  Stopped before the session did: the disk fell behind, or the size
-	 *  limit was reached.
-	 */
-	truncated: boolean,
-	/**  Ended cleanly; `false` after a crash, or while still recording. */
-	complete: boolean,
-} | null, CommandError>(__TAURI_INVOKE("recording_import")),
-	/**
-	 *  Sends recording `id`'s asciicast text on `on_chunk`, in order, in
-	 *  pieces of at most 256 KiB. Needs the vault open.
-	 */
-	recordingRead: (id: string, onChunk: Channel<ArrayBuffer>) => typedError<ReadDone, CommandError>(__TAURI_INVOKE("recording_read", { id, onChunk })),
-	/**
-	 *  The player's saved checkpoints for recording `id`, sent on
-	 *  `on_checkpoints` as one piece; `false` and nothing sent when there are
-	 *  none. Needs the vault open.
-	 */
-	recordingCheckpoints: (id: string, onCheckpoints: Channel<ArrayBuffer>) => typedError<boolean, CommandError>(__TAURI_INVOKE("recording_checkpoints", { id, onCheckpoints })),
-	/**  Replaces the player's checkpoints for recording `id`. Needs no unlock. */
-	recordingSaveCheckpoints: (request: TAURI_REQUEST) => typedError<null, CommandError>(__TAURI_INVOKE("recording_save_checkpoints", { request })),
-	recordingBookmarks: (id: string) => typedError<BookmarkSpec[], CommandError>(__TAURI_INVOKE("recording_bookmarks", { id })),
-	/**  Replaces recording `id`'s bookmarks. */
-	recordingSaveBookmarks: (id: string, bookmarks: BookmarkSpec[]) => typedError<null, CommandError>(__TAURI_INVOKE("recording_save_bookmarks", { id, bookmarks })),
-	/**  Deletes recording `id` and everything that goes with it. */
-	recordingDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("recording_delete", { id })),
-	/**  Deletes recordings in the confirmed scope, including those outside the display list. */
-	recordingsDeleteScope: (scope: RecordingDeleteScope_Deserialize) => typedError<RecordingDeleteResult, CommandError>(__TAURI_INVOKE("recordings_delete_scope", { scope })),
-	/**  The ports attached now, and the speeds offered. */
-	serialPorts: () => typedError<SerialPortsView, CommandError>(__TAURI_INVOKE("serial_ports")),
-	/**
-	 *  Opens a serial port in a pane. Output arrives on `on_output`, and
-	 *  `on_exit` fires when the port closes or is unplugged.
-	 */
-	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
-	/**
-	 *  Reads `~/.ssh/config` and shows what importing each alias would do.
-	 *  Nothing is saved.
-	 */
-	sshConfigPreview: () => typedError<SshConfigPreview, CommandError>(__TAURI_INVOKE("ssh_config_preview")),
-	/**
-	 *  Imports the aliases at `chosen`, positions in the preview `token`
-	 *  showed, into the "SSH config" group. An alias a saved host now repeats
-	 *  is skipped and reported. If the deadline expires before rename, nothing
-	 *  is saved. An admitted rename returns `None` at the deadline, and `on_settled`
-	 *  carries the complete result once the host book reconciles the write.
-	 */
-	hostsImportSshConfigChosen: (token: number, chosen: number[], onSettled: Channel<ImportSettlement>) => typedError<{
-	result: ImportResult,
-	preview: SshConfigPreview,
-	durabilityWarning: string | null,
-} | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
-	/**
-	 *  Imports hosts from `kind`: from the file or folder the user picks, or
-	 *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
-	 *  picked nothing. The read and the save after the pick take at most
-	 *  [`IMPORT_LIMIT`] (see [`import_read`]).
-	 */
-	hostsImportFrom: (kind: ImportKind) => typedError<{
-	added: number,
-	/**
-	 *  How many were skipped; `skipped` lists the first 50 for another
-	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
-	 *  import takes at most 10 000 chosen aliases.
-	 */
-	skippedCount: number,
-	skipped: SkippedHost[],
-	view: HostsView,
-	/**
-	 *  Set when a timed import's write could not be confirmed durable, as
-	 *  a file import's can: the hosts are saved and shown, and may be lost
-	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
-	 */
-	durabilityWarning: string | null,
-} | null, CommandError>(__TAURI_INVOKE("hosts_import_from", { kind })),
-	/**
-	 *  Lists a cloud account through its CLI and shows what an import would
-	 *  do. Nothing is saved.
-	 */
-	cloudPreview: (ask: CloudAsk) => typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
-	/**  Imports the listing preview `token` showed. */
-	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
-	cloudMachineScopes: () => typedError<CloudMachineScope[], CommandError>(__TAURI_INVOKE("cloud_machine_scopes")),
-	cloudMachineList: (scope: CloudMachineScope) => typedError<CloudMachineInventory, CommandError>(__TAURI_INVOKE("cloud_machine_list", { scope })),
-	cloudMachineForget: (scope: CloudMachineScope) => typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_forget", { scope })),
-	cloudMachineCreate: (ask: CloudMachineAsk_Deserialize) => typedError<CloudMachineView, CommandError>(__TAURI_INVOKE("cloud_machine_create", { ask })),
-	cloudMachineTerminate: (machine: CloudMachineView) => typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_terminate", { machine })),
-	cloudMachineSsh: (machine: CloudMachineView) => typedError<CloudMachineSshView, CommandError>(__TAURI_INVOKE("cloud_machine_ssh", { machine })),
-	/**
-	 *  Returns the running application's version string and any staged update
-	 *  recovered on startup that can be retried offline. Only re-inspects the
-	 *  local staging directory when a prior startup error was an unresolved read
-	 *  error; completed rejections remain visible until the user retries.
-	 */
-	updateVersion: () => __TAURI_INVOKE<UpdateStatusView>("update_version"),
-	/**
-	 *  Asks the release for a newer version. `update` is `None` when this one is
-	 *  the newest; `current` is always the running app's version.
-	 */
-	updateCheck: () => typedError<UpdateCheckView, CommandError>(__TAURI_INVOKE("update_check")),
-	/**
-	 *  Downloads the update last found, verifies its signature, and prepares it
-	 *  for restart without restarting the app. Call [`update_restart`] once the
-	 *  user confirms the restart impact list, or [`update_postpone`] for Later.
-	 */
-	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
-	/**
-	 *  Marks the prepared update to be applied on the next start (Later).
-	 *  Persists the postponed flag alongside the staged bundle so quitting and
-	 *  reopening offline still applies the verified update.
-	 */
-	updatePostpone: () => typedError<null, CommandError>(__TAURI_INVOKE("update_postpone")),
-	/**
-	 *  Restarts the app into the update prepared by [`update_install`] (or a
-	 *  recovered staged update from a failed postponed launch). On Windows,
-	 *  launches the staged verified installer here rather than during download.
-	 *  Refuses to restart when no update is waiting in Ready to restart.
-	 */
-	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
-	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
-	/**
-	 *  Starts a saved rule, reusing a live connection to its host or logging
-	 *  in, with any question on `on_prompt`. Returns the port listening. A
-	 *  rule already running keeps running as it started, whatever was saved
-	 *  since: that takes `forward_apply`.
-	 */
-	forwardStart: (host: string, ruleId: string, onPrompt: Channel<PromptRequest>) => typedError<number, CommandError>(__TAURI_INVOKE("forward_start", { host, ruleId, onPrompt })),
-	/**  Stops a rule. False when it was not running. */
-	forwardStop: (host: string, ruleId: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("forward_stop", { host, ruleId })),
-	/**
-	 *  Applies the saved rule to a running tunnel, or restarts one with nothing
-	 *  pending. With a new bind address or port the new listener starts first
-	 *  and the old one stops after it is up; if it cannot start, the old one
-	 *  keeps running. Refused while the rule is starting.
-	 */
-	forwardApply: (host: string, ruleId: string, onPrompt: Channel<PromptRequest>) => typedError<number, CommandError>(__TAURI_INVOKE("forward_apply", { host, ruleId, onPrompt })),
-	/**
-	 *  Asks whether the rule's destination answers now (the Check button): one
-	 *  probe, at most once per 2 s per rule. Inside that, the answer held comes
-	 *  back. Fails when the tunnel is not running.
-	 */
-	forwardCheck: (host: string, ruleId: string) => typedError<ServiceSpec, CommandError>(__TAURI_INVOKE("forward_check", { host, ruleId })),
-	/**
-	 *  Saves a copy of a rule under a new id and the name `<name> copy`. It
-	 *  does not start with the host. Returns the copy.
-	 */
-	forwardDuplicate: (host: string, ruleId: string) => typedError<ForwardSpec, CommandError>(__TAURI_INVOKE("forward_duplicate", { host, ruleId })),
-	/**  Every rule that ran or failed since the app started. */
-	forwardsStatus: (waitIfEmpty: boolean | null) => __TAURI_INVOKE<ForwardState[]>("forwards_status", { waitIfEmpty }),
-	/**
-	 *  Whether the preview is available on this platform. The tab shows the
-	 *  reason instead of a view when it is not.
-	 */
-	previewAvailable: () => __TAURI_INVOKE<PreviewAvailability>("preview_available"),
-	/**
-	 *  Opens the preview of a running local rule over the tab's area. The tab
-	 *  passes the project, the rule and where to draw; the host, the
-	 *  destination and the address come from the app. Fails with `notAllowed`
-	 *  and the text "Tunnel not running" when the rule is not Active, and with
-	 *  `needsConfirmation` for a prod host until `confirm_prod` is set.
-	 *  `on_event` hears about blocked navigations and failed loads.
-	 */
-	previewOpen: (project: string, rule: string, bounds: PreviewBounds, confirmProd: boolean, allowWrites: boolean, onEvent: Channel<PreviewEventSpec>) => typedError<PreviewOpenedSpec, CommandError>(__TAURI_INVOKE("preview_open", { project, rule, bounds, confirmProd, allowWrites, onEvent })),
-	/**
-	 *  Loads a path of the preview, or an address whose origin is the
-	 *  preview's or the rule's destination, which becomes a path. Any other
-	 *  address is refused with "outside this preview" and reported to the tab.
-	 */
-	previewNavigate: (id: string, address: string) => typedError<null, CommandError>(__TAURI_INVOKE("preview_navigate", { id, address })),
-	/**  Reloads the page. Its cookies stay. */
-	previewReload: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("preview_reload", { id })),
-	/**  Captures sanitized element context from the selected preview on user request. */
-	previewPickElement: (id: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("preview_pick_element", { id })),
-	/**
-	 *  Moves the view with its tab, in logical pixels of the main window. The
-	 *  backend clamps it to the window.
-	 */
-	previewPlace: (id: string, bounds: PreviewBounds) => typedError<null, CommandError>(__TAURI_INVOKE("preview_place", { id, bounds })),
-	/**
-	 *  Closes the view and its listener. The tunnel keeps running and no
-	 *  command runs on the host. False when no such view was open.
-	 */
-	previewClose: (id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("preview_close", { id })),
-	/**
-	 *  Opens SFTP to a saved host, on the connection its forwards share, with
-	 *  any question on `on_prompt`.
-	 */
-	sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) => typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
-	sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
-	/**  A remote folder's entries, at most 100 000. */
-	sftpList: (id: number, path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
-	/**  One change to the server's files. */
-	sftpChange: (id: number, change: ChangeSpec, plan: number, operation: number | null) => typedError<{
-	id: number,
-	workPath: string,
-} | null, CommandError>(__TAURI_INVOKE("sftp_change", { id, change, plan, operation })),
-	/**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
-	localChange: (change: ChangeSpec, plan: number, operation: number | null) => typedError<{
-	id: number,
-	workPath: string,
-} | null, CommandError>(__TAURI_INVOKE("local_change", { change, plan, operation })),
-	/**  Opens the native multi-file or folder picker for a local transfer source. */
-	transferPick: (folder: boolean) => typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
-	transferAuthorize: (id: number | null, paths: string[], access: TransferAccess, plan: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_authorize", { id, paths, access, plan })),
-	/**  Reads or acknowledges an existing enqueue receipt; this command never starts work. */
-	transferReceipt: (plan: number, operation: number, acknowledge: boolean) => typedError<{ kind: "file"; id: number } | { kind: "directory"; work: DirectoryWork } | { kind: "sealed" } | { kind: "failed"; error: CommandError } | null, CommandError>(__TAURI_INVOKE("transfer_receipt", { plan, operation, acknowledge })),
-	/**  Queues a local file through the same anchored reader used for project downloads. */
-	transferLocal: (path: string, into: string, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_local", { path, into, plan, operation })),
-	/**  A folder on this machine. Links are listed as links, not followed. */
-	localList: (path: string) => typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("local_list", { path })),
-	/**  Checks candidate basenames using the destination's own lookup rules. */
-	transferExistingEntries: (id: number | null, folder: string, names: string[], fingerprint: boolean, plan: number) => typedError<EntryView_Serialize[], CommandError>(__TAURI_INVOKE("transfer_existing_entries", { id, folder, names, fingerprint, plan })),
-	/**  Inspects only the selected local path without following its final symlink. */
-	localEntry: (path: string) => typedError<EntryView_Serialize, CommandError>(__TAURI_INVOKE("local_entry", { path })),
-	/**  The user's home folder, where the local side starts. */
-	localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
-	/**  Copies a remote file into a local folder under its checked name. */
-	transferDownload: (id: number, remote: string, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_download", { id, remote, into, overwrite, plan, operation })),
-	/**  Copies a local file into a remote folder under its name. */
-	transferUpload: (id: number, local: string, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_upload", { id, local, into, overwrite, plan, operation })),
-	/**
-	 *  Copies a file of one host into a folder of another (or the same) host.
-	 *  The bytes stream through this machine and touch no file on it.
-	 */
-	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite, plan, operation })),
-	transferSftpFile: (spec: SftpCopySpec, plan: number, operation: number | null) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_sftp_file", { spec, plan, operation })),
-	transferResolve: (id: number, revision: number, choice: ConflictChoiceSpec, prompts: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts })),
-	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
-	/**
-	 *  Lists device-local evidence after a restart. Opening the transfer queue never
-	 *  logs in to a host, restores a file, removes a backup or modifies a journal.
-	 */
-	transferRecovery: () => typedError<TransferRecoveryView[], CommandError>(__TAURI_INVOKE("transfer_recovery")),
-	/**
-	 *  Stops a transfer for good and removes its part files. False when it
-	 *  had ended already.
-	 */
-	transferCancel: (id: number) => __TAURI_INVOKE<boolean>("transfer_cancel", { id }),
-	/**
-	 *  Cancels each transfer of a group. Returns how many were still running
-	 *  or waiting.
-	 */
-	transferCancelGroup: (ids: number[]) => __TAURI_INVOKE<number>("transfer_cancel_group", { ids }),
-	/**  Stops a transfer and keeps its part file, or holds a waiting one back. */
-	transferPause: (id: number) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_pause", { id })),
-	/**  Puts a paused transfer back in the queue at its old place. */
-	transferResume: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id, onPrompt })),
-	/**  Queues a failed transfer again. */
-	transferRetry: (id: number, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id, onPrompt })),
-	/**  Removes the finished rows from the list. No file is touched. */
-	transfersClearHistory: () => __TAURI_INVOKE<number>("transfers_clear_history"),
-	/**
-	 *  The view handled these finished transfers: they may be dropped from the
-	 *  list as the history setting says. A row that is being cleaned or changed
-	 *  since its revision, and an unknown or unfinished id, are ignored.
-	 */
-	transfersAck: (acks: AckSpec[]) => __TAURI_INVOKE<void>("transfers_ack", { acks }),
-	/**  Sends each later drop of files on the window to `on_drop`. */
-	fileDrops: (onDrop: Channel<DroppedFiles_Deserialize>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
-	/**
-	 *  Checks the readings of a command line about to run on a saved host
-	 *  against its prod guard. Lines are never logged: they may hold a secret
-	 *  typed on the command line.
-	 */
-	guardCheck: (id: string, lines: string[]) => typedError<GuardVerdict, CommandError>(__TAURI_INVOKE("guard_check", { id, lines })),
-	/**  Opens an `http` or `https` link in the default browser. */
-	openLink: (url: string) => typedError<null, CommandError>(__TAURI_INVOKE("open_link", { url })),
-	/**  The clipboard's text, or "" when it holds none. */
-	clipboardReadText: () => typedError<string, CommandError>(__TAURI_INVOKE("clipboard_read_text")),
-	clipboardWriteText: (text: string) => typedError<null, CommandError>(__TAURI_INVOKE("clipboard_write_text", { text })),
-	/**
-	 *  Writes an OSC 52 base64 payload (capped at 1 MiB before decode) to the
-	 *  system clipboard only when the session's clipboard policy allows writes.
-	 */
-	clipboardOsc52Write: (sessionId: SessionHandle, payload: string) => typedError<Osc52WriteOutcomeSpec, CommandError>(__TAURI_INVOKE("clipboard_osc52_write", { sessionId, payload })),
-	/**
-	 *  Reads the system clipboard as a base64 payload for an OSC 52 query only
-	 *  when the session's clipboard policy allows reads.
-	 */
-	clipboardOsc52Read: (sessionId: SessionHandle) => typedError<Osc52ReadOutcomeSpec, CommandError>(__TAURI_INVOKE("clipboard_osc52_read", { sessionId })),
-	/**  Allows OSC 52 clipboard access for this session in memory only. */
-	clipboardAllowSession: (sessionId: SessionHandle, access: ClipboardAccessSpec) => typedError<null, CommandError>(__TAURI_INVOKE("clipboard_allow_session", { sessionId, access })),
-	/**  Persists OSC 52 clipboard access for this session's saved host in settings. */
-	clipboardAllowHost: (sessionId: SessionHandle, access: ClipboardAccessSpec) => typedError<ClipboardHostAllowView_Serialize, CommandError>(__TAURI_INVOKE("clipboard_allow_host", { sessionId, access })),
-	vaultStatus: () => typedError<VaultStatusSpec, CommandError>(__TAURI_INVOKE("vault_status")),
-	/**  Creates the vault with a master password of at least 8 characters. */
-	vaultCreate: (password: string) => typedError<null, CommandError>(__TAURI_INVOKE("vault_create", { password })),
-	vaultUnlock: (password: string) => typedError<null, CommandError>(__TAURI_INVOKE("vault_unlock", { password })),
-	vaultUnlockKeychain: () => typedError<null, CommandError>(__TAURI_INVOKE("vault_unlock_keychain")),
-	vaultLock: () => typedError<null, CommandError>(__TAURI_INVOKE("vault_lock")),
-	/**  Counts as activity for the idle timer. */
-	vaultTouch: () => typedError<null, CommandError>(__TAURI_INVOKE("vault_touch")),
-	vaultSetIdle: (minutes: number) => typedError<null, CommandError>(__TAURI_INVOKE("vault_set_idle", { minutes })),
-	/**
-	 *  Replaces the master password; the current one is asked again. Returns
-	 *  why the keychain was turned off, if it refused its new key: the password
-	 *  changed all the same.
-	 */
-	vaultChangePassword: (current: string, next: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("vault_change_password", { current, next })),
-	/**
-	 *  Lets the OS keychain unlock the vault, or stops it. Turning it on takes
-	 *  the master password again.
-	 */
-	vaultSetKeychain: (on: boolean, password: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("vault_set_keychain", { on, password })),
-	/**
-	 *  Makes unlocking with the keychain ask the OS to confirm the user is
-	 *  present (Touch ID, Windows Hello, polkit), or stop asking. The OS asks
-	 *  once now, either way; the check runs here, not in the view.
-	 */
-	vaultSetPresence: (on: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("vault_set_presence", { on })),
-	knownHostsList: () => typedError<KnownHostView[], CommandError>(__TAURI_INVOKE("known_hosts_list")),
-	knownHostRemove: (line: number, token: string) => typedError<null, CommandError>(__TAURI_INVOKE("known_host_remove", { line, token })),
-	identitiesList: () => typedError<IdentityView[], CommandError>(__TAURI_INVOKE("identities_list")),
-	/**  Adds or edits an identity. Returns its id. */
-	identitySave: (identity: IdentityEdit) => typedError<string, CommandError>(__TAURI_INVOKE("identity_save", { identity })),
-	identityDelete: (id: string, expectedHosts: ([string, string])[]) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id, expectedHosts })),
-	/**
-	 *  Adds an identity's public key to `~/.ssh/authorized_keys` on a saved
-	 *  host, signing in as a connect to that host would, prompts included.
-	 */
-	identityInstall: (identity: string, host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("identity_install", { identity, host, onPrompt })),
-	/**  Keeps a command, unless its host has history turned off. */
-	historyRecord: (entry: HistoryRecordSpec) => typedError<RecordedSpec, CommandError>(__TAURI_INVOKE("history_record", { entry })),
-	/**  Commands only, newest first. Local shell history excludes ad hoc connections. */
-	historyRecentCommands: (host: string) => typedError<string[], CommandError>(__TAURI_INVOKE("history_recent_commands", { host })),
-	/**  Newest first. Needs the vault open. */
-	historySearch: (query: HistoryQuerySpec) => typedError<HistoryHitSpec[], CommandError>(__TAURI_INVOKE("history_search", { query })),
-	/**  One command's full output. */
-	historyOutput: (id: number) => typedError<string | null, CommandError>(__TAURI_INVOKE("history_output", { id })),
-	/**
-	 *  Forgets one saved host's commands (`""` for local sessions), or all.
-	 *  Returns how many went.
-	 */
-	historyClear: (host: string | null) => typedError<number, CommandError>(__TAURI_INVOKE("history_clear", { host })),
-	/**  Deletes only this session's commands, including its indexed output. */
-	historyClearSession: (session: string) => typedError<number, CommandError>(__TAURI_INVOKE("history_clear_session", { session })),
-	/**  Directory on this device containing history.db and the recordings directory. */
-	historyStorage: () => __TAURI_INVOKE<string>("history_storage"),
-	syncStatus: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_status")),
-	/**  Where each scheduled run's status goes; called once. */
-	syncListen: (onStatus: Channel<SyncStatusView>) => __TAURI_INVOKE<void>("sync_listen", { onStatus }),
-	/**
-	 *  Starts sync on an empty folder or remote, with a new key wrapped there
-	 *  under `passphrase`.
-	 */
-	syncCreate: (target: TargetInput, passphrase: string) => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_create", { target, passphrase })),
-	/**  Joins the sync a folder or remote holds, with its passphrase. */
-	syncJoin: (target: TargetInput, passphrase: string) => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_join", { target, passphrase })),
-	syncNow: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_now")),
-	syncPreferences: (preferences: SyncPreferencesView) => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_preferences", { preferences })),
-	syncResolve: (id: string, useRemote: boolean) => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_resolve", { id, useRemote })),
-	/**
-	 *  Stops syncing on this device. The target and the other devices keep
-	 *  everything.
-	 */
-	syncLeave: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_leave")),
-	/**  The first page of hosts another device changed, waiting for the user. */
-	syncReviews: () => typedError<ReviewsView, CommandError>(__TAURI_INVOKE("sync_reviews")),
-	/**
-	 *  Lets each host be used as the user saw it. Returns the hosts that
-	 *  changed since they were shown; those still wait.
-	 */
-	syncReviewAccept: (seen: SeenInput[]) => typedError<string[], CommandError>(__TAURI_INVOKE("sync_review_accept", { seen })),
-	/**  Opens the system's folder dialog; `None` when nothing was chosen. */
-	syncChooseFolder: () => typedError<string | null, CommandError>(__TAURI_INVOKE("sync_choose_folder")),
-	/**
-	 *  Every setting with its value for the App scope, or for the host `host`
-	 *  names (its override, else the App value, else the default).
-	 */
-	settingsList: (host: string | null) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_list", { host })),
-	/**
-	 *  Every override that hosts hold, in one call: what a terminal needs to
-	 *  resolve a setting for its own host (spec 22.2-R1). A host with no override
-	 *  is absent, and a value that no longer fits its setting is left out.
-	 */
-	settingsOverrides: () => typedError<HostOverridesView[], CommandError>(__TAURI_INVOKE("settings_overrides")),
-	/**  Sets a value in the App scope. A device setting is kept on this device. */
-	settingsSet: (id: string, value: SettingValueSpec) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_set", { id, value })),
-	/**
-	 *  Sets a value in the App scope, or removes it when `value` is absent, only
-	 *  when the App value is `expected` now: a compare-and-set, so a view that
-	 *  builds the new value from the one it read never overwrites a change saved
-	 *  in between. Answers `Stale` and saves nothing when the value differs.
-	 */
-	settingsSetIf: (id: string, expected: SettingValueSpec, value: ({ bool: boolean }) & { int?: never; text?: never } | ({ int: number }) & { bool?: never; text?: never } | ({ text: string }) & { bool?: never; int?: never } | null) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_set_if", { id, expected, value })),
-	/**
-	 *  Removes the App value of one setting, so it reads its default again.
-	 *  Host overrides stay.
-	 */
-	settingsReset: (id: string) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_reset", { id })),
-	/**
-	 *  Overrides a setting for one host. Refused for a setting that is not
-	 *  overridable per host. The App value does not change.
-	 */
-	settingsOverride: (host: string, id: string, value: SettingValueSpec) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_override", { host, id, value })),
-	/**  Removes a host's override, so the host inherits the App value again. */
-	settingsClearOverride: (host: string, id: string) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_clear_override", { host, id })),
-	/**
-	 *  Resets one group in one scope: the App scope when `host` is absent, else
-	 *  that host's overrides. Other groups and the other scopes stay.
-	 */
-	settingsResetGroup: (host: string | null, group: string) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_reset_group", { host, group })),
-	/**
-	 *  Imports the old webview keys once. The webview deletes exactly the keys
-	 *  in `delete`, after this returns.
-	 */
-	settingsImportLegacy: (entries: LegacyEntryInput[]) => typedError<LegacyReportView, CommandError>(__TAURI_INVOKE("settings_import_legacy", { entries })),
-	/**
-	 *  Waits up to 30 s for the change that was still being saved when its
-	 *  command answered Busy, then returns whether one is still pending and the
-	 *  settings now. The view asks again while `pending` is true.
-	 */
-	settingsSettled: () => typedError<SettledView_Serialize, CommandError>(__TAURI_INVOKE("settings_settled")),
-	/**  Resolves only effective connection metadata; never reads credentials or opens a link. */
-	inspectorContext: (projectId: string) => typedError<string, CommandError>(__TAURI_INVOKE("inspector_context", { projectId })),
-	/**  Lists TCP listeners owned by the current account after the user requests a scan. */
-	inspectorScanPorts: (projectId: string) => typedError<ListeningService[], CommandError>(__TAURI_INVOKE("inspector_scan_ports", { projectId })),
-	inspectorMutate: (projectId: string, scope: InspectorReadScope, action: InspectorAction) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_mutate", { projectId, scope, action })),
-	/**
-	 *  Saves editor text over the connection and root the file was read from,
-	 *  with the staged replace of `fs_write`. A scope that changed since the read
-	 *  is refused before any I/O, as for a read or a mutation. The text and its
-	 *  metadata arrive as `fs_write`'s do: a raw body and the
-	 *  `x-tauminus-fs-write` header.
-	 * 
-	 *  With `expected`, the file is compared with it before staging and again
-	 *  before the rename (ADR 0041). Without it the save never replaces a file:
-	 *  Save as. An automatic save also passes the host's policy twice.
-	 */
-	inspectorWrite: (request: TAURI_REQUEST) => typedError<InspectorSaveView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
-	inspectorRead: (projectId: string, scope: InspectorReadScope, path: string, onData: Channel<ArrayBuffer>) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("inspector_read", { projectId, scope, path, onData })),
-	inspectorReadRange: (projectId: string, scope: InspectorReadScope, path: string, range: InspectorRange, onData: Channel<ArrayBuffer>) => typedError<FsRangeView, CommandError>(__TAURI_INVOKE("inspector_read_range", { projectId, scope, path, range, onData })),
-	/**
-	 *  Scan one bounded range on the backend. The caller can stop between ranges.
-	 *  A short overlap counts matches starting in this range but ending in the next.
-	 */
-	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string, version: SearchVersion) => typedError<SearchPageView, CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query, version })),
-	/**
-	 *  Queue a scoped project file into the selected local folder. The target
-	 *  is never overwritten, including when two jobs select the same name.
-	 */
-	inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) => typedError<number | null, CommandError>(__TAURI_INVOKE("inspector_download", { projectId, scope, path })),
-	agentUploadFile: (projectId: string, host: string | null) => typedError<[number, string] | null, CommandError>(__TAURI_INVOKE("agent_upload_file", { projectId, host })),
-	/**  Prepares the fixed, read-only pager helper for the currently selected project. */
-	inspectorPreparePager: (projectId: string, scope: InspectorReadScope) => typedError<string | null, CommandError>(__TAURI_INVOKE("inspector_prepare_pager", { projectId, scope })),
-	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
-	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
-	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<BranchSnapshot, CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
-	inspectorBranchesSet: (projectId: string, paths: string[], scopePath: string, scopeContext: string) => typedError<null, CommandError>(__TAURI_INVOKE("inspector_branches_set", { projectId, paths, scopePath, scopeContext })),
-	inspectorReveal: (projectId: string, path: string) => typedError<null, CommandError>(__TAURI_INVOKE("inspector_reveal", { projectId, path })),
-	inspectorLinkTarget: (projectId: string, path: string) => typedError<LinkTargetView, CommandError>(__TAURI_INVOKE("inspector_link_target", { projectId, path })),
-	/**  Lists one directory inside a project root, sorted folders-first. */
-	fsList: (projectId: string, path: string, liveOnly: boolean | null) => typedError<FsListingView, CommandError>(__TAURI_INVOKE("fs_list", { projectId, path, liveOnly })),
-	/**  Stats one path inside a project root. */
-	fsStat: (projectId: string, path: string, liveOnly: boolean | null) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_stat", { projectId, path, liveOnly })),
-	/**
-	 *  Reads a file inside a project root. Editable text bytes stream over
-	 *  `on_data` as raw `ArrayBuffer` chunks, never as JSON.
-	 */
-	fsRead: (projectId: string, path: string, encoding: string | null, onData: Channel<ArrayBuffer>, liveOnly: boolean | null) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("fs_read", { projectId, path, encoding, onData, liveOnly })),
-	/**
-	 *  Reads a bounded byte range of a read-only file up to 100 MiB and streams
-	 *  the raw bytes over `on_data` (`ArrayBuffer`).
-	 */
-	fsReadRange: (projectId: string, path: string, offset: number | null, length: number | null, onData: Channel<ArrayBuffer>, liveOnly: boolean | null) => typedError<FsRangeView, CommandError>(__TAURI_INVOKE("fs_read_range", { projectId, path, offset, length, onData, liveOnly })),
-	/**
-	 *  Writes UTF-8 LF text bytes received as a raw binary IPC request body
-	 *  (`ArrayBuffer` / `Uint8Array`, metadata in `x-tauminus-fs-write` header)
-	 *  via staged atomic replace.
-	 */
-	fsWrite: (request: TAURI_REQUEST) => typedError<FsWriteView, CommandError>(__TAURI_INVOKE("fs_write", { request })),
-	/**  Creates a new empty file or directory inside a project root. */
-	fsCreate: (projectId: string, path: string, kind: CreateKindSpec) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_create", { projectId, path, kind })),
-	/**  Renames or moves an entry inside a project root. */
-	fsRename: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_rename", { projectId, from, to, replace })),
-	/**  Copies a regular file inside a project root via staged atomic rename. */
-	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
-	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger, withCounts })),
-	gitDiff: (projectId: string, path: string, scope: "head" | "tabHead" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
-	gitDiffNotesList: (projectId: string) => typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
-	gitDiffNotesSave: (note: SaveDiffNoteSpec) => typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
-	gitDiffNotesDelete: (projectId: string, id: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
-	gitDiffNotesPrepareSend: (projectId: string) => typedError<{
-	payload: string,
-	notes: DiffNoteVersionSpec[],
-} | null, CommandError>(__TAURI_INVOKE("git_diff_notes_prepare_send", { projectId })),
-	gitDiffNotesConsume: (projectId: string, notes: DiffNoteVersionSpec[]) => typedError<number, CommandError>(__TAURI_INVOKE("git_diff_notes_consume", { projectId, notes })),
-	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
-	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
-	gitCommit: (projectId: string, message: string, amend: boolean | null) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message, amend })),
-	/**  Pushes the current branch to its upstream, never forced. */
-	gitPush: (projectId: string) => typedError<GitPushView, CommandError>(__TAURI_INVOKE("git_push", { projectId })),
-	/**  Returns tracked files to HEAD; their local changes are lost. */
-	gitRollback: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_rollback", { projectId, paths })),
-	/**  The last commit's message, for an amend to start from. */
-	gitHeadMessage: (projectId: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("git_head_message", { projectId })),
-	/**
-	 *  Which of `paths` (repository-relative) Git ignores, so the Files tree
-	 *  dims them. The entries of one listed folder at a time.
-	 */
-	gitIgnored: (projectId: string, paths: string[]) => typedError<string[], CommandError>(__TAURI_INVOKE("git_ignored", { projectId, paths })),
-	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
-	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
-	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
-	appWindowToggleMaximize: () => typedError<boolean, CommandError>(__TAURI_INVOKE("app_window_toggle_maximize")),
-	appWindowCloseRequest: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
-	appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
-	appQuitRequest: () => __TAURI_INVOKE<void>("app_quit_request"),
-	appQuitConfirm: () => __TAURI_INVOKE<void>("app_quit_confirm"),
+  /**
+   *  Opens a local shell in the folder of `project`, a project of This
+   *  computer (`home` for Home). A folder that is gone refuses the shell; it
+   *  never opens somewhere else. Output arrives on `on_output`, and `on_exit`
+   *  fires once when the shell ends. Home opens the default shell when the
+   *  projects cannot be read or no home folder is known.
+   *
+   *  `shell` is the path of a shell [`local_shells`] lists, for this session
+   *  only; absent, the default shell. Any other path is refused.
+   */
+  sessionOpen: (
+    project: string,
+    size: GridSize,
+    shell: string | null,
+    folder: string | null,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+  ) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit }),
+    ),
+  /**
+   *  The shells a new terminal on This computer may start, the default
+   *  first: the known shells found on `PATH` until the inventory lists them
+   *  (spec 7.2-R2). Nothing is run to find them.
+   */
+  localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
+  deviceViewList: () =>
+    typedError<LocalDeviceViewTarget[], CommandError>(__TAURI_INVOKE("device_view_list")),
+  deviceViewCapture: (platform: LocalDeviceViewPlatform, id: string) =>
+    typedError<string, CommandError>(__TAURI_INVOKE("device_view_capture", { platform, id })),
+  preflightRun: (hostId: string | null) =>
+    typedError<InventoryView_Serialize, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
+  inventoryGet: (hostId: string | null) =>
+    typedError<InventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
+  inventoryScan: (hostId: string) =>
+    typedError<SessionInventoryView_Serialize, CommandError>(
+      __TAURI_INVOKE("inventory_scan", { hostId }),
+    ),
+  /**
+   *  Space IDs from the Core layout of one restored project's host. No window,
+   *  no usable connection or an unreadable listing leaves existence unconfirmed.
+   */
+  inventoryHerdrSpaces: (hostId: string) =>
+    typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
+  inventorySessionsGet: (hostId: string) =>
+    typedError<SessionInventoryView_Serialize, CommandError>(
+      __TAURI_INVOKE("inventory_sessions_get", { hostId }),
+    ),
+  inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId }),
+    ),
+  hostDefaultShellSet: (hostId: string | null, path: string) =>
+    typedError<InventoryView_Serialize, CommandError>(
+      __TAURI_INVOKE("host_default_shell_set", { hostId, path }),
+    ),
+  hostDependenciesGet: (hostId: string | null) =>
+    typedError<HostDependenciesView, CommandError>(
+      __TAURI_INVOKE("host_dependencies_get", { hostId }),
+    ),
+  hostDependenciesCheck: (hostId: string | null) =>
+    typedError<HostDependenciesView, CommandError>(
+      __TAURI_INVOKE("host_dependencies_check", { hostId }),
+    ),
+  runtimeUpdatePlan: (hostId: string | null, runtime: string) =>
+    typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_update_plan", { hostId, runtime })),
+  /**  Reads the host and offers one plan. Nothing on the host changes. */
+  runtimeInstallPlan: (hostId: string | null, runtime: string) =>
+    typedError<PlanReply, CommandError>(
+      __TAURI_INVOKE("runtime_install_plan", { hostId, runtime }),
+    ),
+  /**
+   *  Runs the plan the user confirmed. `typed_name` is what the person typed on a guarded host;
+   *  the backend compares it with the host's own name. The log streams on `on_event`.
+   */
+  runtimeInstall: (
+    hostId: string | null,
+    planId: string,
+    typedName: string | null,
+    onEvent: Channel<InstallEvent>,
+  ) =>
+    typedError<RunReply, CommandError>(
+      __TAURI_INVOKE("runtime_install", { hostId, planId, typedName, onEvent }),
+    ),
+  /**  The slot of a host: what is on offer, what runs, how the last install ended. */
+  runtimeInstallStatus: (hostId: string | null) =>
+    typedError<InstallStatusView, CommandError>(
+      __TAURI_INVOKE("runtime_install_status", { hostId }),
+    ),
+  /**  Postpones the reviewed operation only while the same offer is still open. */
+  runtimeInstallPostpone: (hostId: string | null, planId: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_postpone", { hostId, planId })),
+  /**
+   *  Withdraws an offer or stops a running install. A stopped install is never reported as
+   *  installed or as undone.
+   */
+  runtimeInstallCancel: (hostId: string | null) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_cancel", { hostId })),
+  /**  Closes the result of an ended install. */
+  runtimeInstallDismiss: (hostId: string | null) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_dismiss", { hostId })),
+  /**
+   *  Looks again, now, at a held install: the check the watcher makes every few seconds. A host
+   *  whose installer is gone is released by it. The reply is the slot as it stands afterwards.
+   */
+  runtimeInstallRecheck: (hostId: string | null) =>
+    typedError<InstallStatusView, CommandError>(
+      __TAURI_INVOKE("runtime_install_recheck", { hostId }),
+    ),
+  /**  Sends text input: keystrokes, paste, or terminal replies. */
+  sessionWrite: (id: SessionHandle, data: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
+  /**
+   *  Whether session `id`'s saved host has a login password to type, and
+   *  whose; `null` when it has none, the session is not a saved host's, or
+   *  it runs an agent or is tmux's own client on a PTY.
+   */
+  sessionFillOffer: (id: SessionHandle) =>
+    typedError<
+      {
+        /**  The identity's name; `null` while the vault is locked. */
+        identity: string | null;
+        /**  The login it is for: `user@address`. */
+        login: string;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("session_fill_offer", { id })),
+  /**
+   *  Types session `id`'s host's login password, without Enter. `seen` is
+   *  the output the view had parsed when it read the prompt, in bytes; if
+   *  the session showed more since, nothing is typed (`cancelled`).
+   */
+  sessionFillPassword: (id: SessionHandle, seen: number | null) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_fill_password", { id, seen })),
+  /**  The notice to show, or `None`. O(items). */
+  migrationNoticeGet: () =>
+    typedError<
+      {
+        text: string;
+        identity: string;
+        /**  A decimal text: a generation is a clock reading that a number may not hold. */
+        generation: string;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("migration_notice_get")),
+  /**  Dismisses the notice a window showed, by the identity that came with it. */
+  migrationNoticeDismiss: (shown: NoticeRef) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("migration_notice_dismiss", { shown })),
+  /**
+   *  Attaches the session `key` names on saved host `id`, after the host's
+   *  server confirmed the key and `witness`. Control mode when the session
+   *  allows it, else tmux's own client, which streams to `on_output`. The
+   *  error says why a changed session cannot attach (`session_changed`,
+   *  `session_gone`) and that a failed check could not tell (`check_failed`).
+   */
+  runtimeAttach: (
+    id: string,
+    attempt: number,
+    key: SessionKeyView,
+    witness: number | null,
+    size: GridSize,
+    onTopology: Channel<TopologyView>,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<RuntimeAttachedView, CommandError>(
+      __TAURI_INVOKE("runtime_attach", {
+        id,
+        attempt,
+        key,
+        witness,
+        size,
+        onTopology,
+        onOutput,
+        onExit,
+        onPrompt,
+      }),
+    ),
+  /**
+   *  Makes a detached session on saved host `id` and attaches it. `name` is
+   *  1 to 64 of `[A-Za-z0-9_.-]` and may not start with `-`; without one the
+   *  session is named after its token. A name that exists is refused
+   *  (`already_exists`), never joined.
+   */
+  runtimeCreate: (
+    id: string,
+    attempt: number,
+    request: RuntimeCreateRequest,
+    size: GridSize,
+    onTopology: Channel<TopologyView>,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<RuntimeAttachedView, RuntimeCreateError>(
+      __TAURI_INVOKE("runtime_create", {
+        id,
+        attempt,
+        request,
+        size,
+        onTopology,
+        onOutput,
+        onExit,
+        onPrompt,
+      }),
+    ),
+  /**
+   *  Shows `pane` of `window` of control client `control` in a session of its
+   *  own. The window must hold the pane: otherwise `window_changed`, and nothing
+   *  is shown.
+   */
+  runtimePaneAttach: (
+    control: number,
+    window: number,
+    pane: number,
+    size: GridSize,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+  ) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("runtime_pane_attach", { control, window, pane, size, onOutput, onExit }),
+    ),
+  /**  A new window in the attached session; it comes back as a topology event. */
+  runtimeWindowNew: (control: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_window_new", { control })),
+  /**
+   *  The windows of an attached session whose name or number holds `query`
+   *  (all when it is empty), `limit` at most 100 from `offset`, read from tmux
+   *  now. A window on the page can be shown like any other.
+   */
+  runtimeWindows: (control: number, query: string, offset: number, limit: number) =>
+    typedError<WindowPageView, CommandError>(
+      __TAURI_INVOKE("runtime_windows", { control, query, offset, limit }),
+    ),
+  /**
+   *  Finds a window a list offered on the host now and tracks it, so showing it
+   *  works however many pages came after. A window that closed since answers
+   *  `window_gone`.
+   */
+  runtimeWindowResolve: (control: number, window: number) =>
+    typedError<TabWindowView, CommandError>(
+      __TAURI_INVOKE("runtime_window_resolve", { control, window }),
+    ),
+  /**
+   *  Leaves the session running and stops showing it (control mode; a session
+   *  attached with tmux's own client detaches when its terminal closes).
+   */
+  runtimeDetach: (control: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_detach", { control })),
+  /**
+   *  Renames the session in the server that holds it, which checks the key and
+   *  the witness itself.
+   */
+  runtimeRename: (
+    id: string,
+    key: SessionKeyView,
+    witness: number | null,
+    name: string,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("runtime_rename", { id, key, witness, name, onPrompt }),
+    ),
+  /**
+   *  Asks tmux to draw the whole screen of `session`, tmux's own client of a
+   *  session on saved host `id`, again, and to mark it on the stream once
+   *  drawn: the empty chunk on `on_output`. Runs on the host's live connection
+   *  only, and never asks the person anything: with no live connection the
+   *  check fails as `unavailable`, and the view asks again later. A check whose
+   *  mark never comes leaves the pane as it was.
+   */
+  runtimeScreenCheck: (id: string, session: SessionHandle) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_screen_check", { id, session })),
+  /**
+   *  Reads the screen of `session`, a Herdr client of a terminal on saved
+   *  host `id`, as the terminal's core paints it for a new observer now, on
+   *  the socket and for the core, terminal and creation time the attach
+   *  verified. Runs on the host's live connection only, and never asks the
+   *  person anything: with no live connection it fails as `unavailable`, and
+   *  the view asks again later. A paint that did not arrive whole fails as
+   *  `check_failed`.
+   */
+  runtimeHerdrScreen: (id: string, session: SessionHandle) =>
+    typedError<HerdrScreenView, CommandError>(
+      __TAURI_INVOKE("runtime_herdr_screen", { id, session }),
+    ),
+  /**
+   *  Ends the session in the server that holds it, bound to the verified key
+   *  and witness. An answer that is not one of the documented ones is
+   *  `unconfirmed`: the call is not repeated, and a scan decides.
+   */
+  runtimeEnd: (
+    id: string,
+    key: SessionKeyView,
+    witness: number | null,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<EndView, CommandError>(
+      __TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt }),
+    ),
+  /**
+   *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
+   *  that runs already stays as it is. Only the person's click sends it: Herdr
+   *  tabs restored on launch, reconnect or wake run no Herdr command.
+   */
+  runtimeHerdrStart: (id: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("runtime_herdr_start", { id, onPrompt })),
+  /**  Where transfer events go from now on. */
+  zmodemListen: (onEvent: Channel<ZmodemView>) =>
+    __TAURI_INVOKE<void>("zmodem_listen", { onEvent }),
+  /**
+   *  The user's answer to `session`'s offer: receive into the folder, or
+   *  not.
+   */
+  zmodemReceive: (session: SessionHandle, offer: number | null, accept: boolean) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("zmodem_receive", { session, offer, accept })),
+  /**
+   *  Opens the system's file dialog for `rz` waiting in `session` (offer
+   *  `offer`), and sends what the user chose; nothing chosen declines. The
+   *  paths never reach the view. `true` when files went to the session.
+   */
+  zmodemChoose: (session: SessionHandle, offer: number | null) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("zmodem_choose", { session, offer })),
+  /**  Stops `session`'s transfer, or declines its offer. */
+  zmodemCancel: (session: SessionHandle) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("zmodem_cancel", { session })),
+  /**  Opens the folder files are received into. */
+  zmodemReveal: () => typedError<null, CommandError>(__TAURI_INVOKE("zmodem_reveal")),
+  /**  Sends bytes that are not valid UTF-8, such as legacy mouse reports. */
+  sessionWriteBytes: (id: SessionHandle, data: number[]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_write_bytes", { id, data })),
+  sessionResize: (id: SessionHandle, size: GridSize) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_resize", { id, size })),
+  /**  Reports bytes the terminal view has finished parsing, for flow control. */
+  sessionAcknowledge: (id: SessionHandle, bytes: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
+  sessionClose: (id: SessionHandle) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
+  /**
+   *  The programs running in front of a session's shell, by file name, such
+   *  as `claude`, so a plain shell that runs an agent CLI shows its mark. Empty
+   *  for a remote session and when the shell runs nothing.
+   */
+  sessionForeground: (id: SessionHandle) =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("session_foreground", { id })),
+  /**  Answers a prompt. Returns false when the prompt is no longer waiting. */
+  sshPromptReply: (id: number, answer: AnswerSpec) =>
+    __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
+  hostOpenBegin: (hostId: string, kind: HostOpenKind) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
+  hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
+  hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
+  linkStatus: (id: string, onStatus: Channel<LinkView>) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+  linkStatusRelease: (id: string, subscription: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
+  linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
+  linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
+  linkDisable: (id: string, disabled: boolean) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("link_disable", { id, disabled })),
+  linkWake: () => __TAURI_INVOKE<void>("link_wake"),
+  /**  Adds a host, or replaces the one with the same id. */
+  hostSave: (host: HostInput) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+  /**  Applies a tunnel card's change to the latest host under the inventory lock. */
+  hostEditForward: (id: string, edit: ForwardEditSpec) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("host_edit_forward", { id, edit })),
+  /**  Changes the picker flag without resubmitting connection settings or notes. */
+  hostSetFavourite: (id: string, favourite: boolean) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
+  /**  Updates a saved host's highlight assignments if the displayed list is still current. */
+  hostSetHighlightSets: (id: string, expected: string[], sets: string[]) =>
+    typedError<HostsView, CommandError>(
+      __TAURI_INVOKE("host_set_highlight_sets", { id, expected, sets }),
+    ),
+  /**  Changes a single startup choice on the current saved host. */
+  hostSetStartupSnippet: (id: string, snippet: string, enabled: boolean) =>
+    typedError<HostsView, CommandError>(
+      __TAURI_INVOKE("host_set_startup_snippet", { id, snippet, enabled }),
+    ),
+  /**
+   *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+   *  host would once saved with its group's settings, and closes the
+   *  connection. Nothing is saved. Questions for the user arrive on
+   *  `on_prompt`, as for `host_connect`.
+   *
+   *  A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+   *  the saved host's own (ADR 0005). With `replace`, a changed host key that
+   *  is the one named there replaces the saved key, when only Tauminus's own
+   *  file holds it (ADR 0004).
+   */
+  hostTest: (
+    host: HostInput,
+    limits: {
+      /**  Seconds a connect may take, 5 to 120. */
+      timeout?: number | null;
+      /**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+      keepalive?: number | null;
+    } | null,
+    replace: {
+      host: string;
+      port: number;
+      /**  `SHA256:…`, the presented key the user saw. */
+      fingerprint: string;
+    } | null,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<HostTestView, CommandError>(
+      __TAURI_INVOKE("host_test", { host, limits, replace, onPrompt }),
+    ),
+  /**
+   *  Resolves `host` as `host_test` would try it, without connecting, and
+   *  says who it signs in as: the user and port, and the vault identity that
+   *  applies, read without counting as use of the vault. Nothing is saved.
+   */
+  hostLogin: (host: HostInput) =>
+    typedError<HostLoginView, CommandError>(__TAURI_INVOKE("host_login", { host })),
+  /**  Copies an existing saved record without trusting settings from the view. */
+  hostDuplicate: (id: string) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
+  /**  Moves a saved host relative to another row or by one step in the sidebar. */
+  hostMove: (id: string, target: HostMoveTarget, fallback: string[] | null) =>
+    typedError<HostMoveResult, CommandError>(__TAURI_INVOKE("host_move", { id, target, fallback })),
+  hostDelete: (id: string) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
+  groupSave: (group: GroupInput) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("group_save", { group })),
+  /**  Removes a group. Its hosts and subgroups move to its parent. */
+  groupDelete: (id: string) =>
+    typedError<HostsView, CommandError>(__TAURI_INVOKE("group_delete", { id })),
+  /**
+   *  How many hosts `~/.ssh/config` names, for the first-run offer. Reads the
+   *  files only; nothing runs.
+   */
+  sshConfigAliases: () => typedError<number, CommandError>(__TAURI_INVOKE("ssh_config_aliases")),
+  snippetsList: () => typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippets_list")),
+  /**  Adds a snippet with a new id, or replaces the saved one `id` names. */
+  snippetSave: (snippet: SnippetInput) =>
+    typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippet_save", { snippet })),
+  /**  Removes a snippet. Hosts that start with it skip it from then on. */
+  snippetDelete: (id: string) =>
+    typedError<SnippetView[], CommandError>(__TAURI_INVOKE("snippet_delete", { id })),
+  /**
+   *  The text to type to run a snippet: placeholders filled from `values`
+   *  or their defaults, each line ended by Enter.
+   */
+  snippetCommand: (id: string, values: { [key in string]: string }, expectedBody: string | null) =>
+    typedError<string, CommandError>(
+      __TAURI_INVOKE("snippet_command", { id, values, expectedBody }),
+    ),
+  /**  What to type into a new shell on a saved host. */
+  hostStartup: (host: string) =>
+    typedError<StartupView, CommandError>(__TAURI_INVOKE("host_startup", { host })),
+  triggerSetsList: () =>
+    typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_sets_list")),
+  /**
+   *  Adds a set with a new id, or replaces the saved one `id` names. An id
+   *  the caller names must be saved already: a deleted set that hosts still
+   *  list does not come back under its old id.
+   */
+  triggerSetSave: (set: TriggerSetInput) =>
+    typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_save", { set })),
+  /**  Removes a set. Hosts and groups that name it skip it from then on. */
+  triggerSetDelete: (id: string) =>
+    typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_set_delete", { id })),
+  projectsList: (refresh: boolean | null) =>
+    typedError<ProjectView[], CommandError>(__TAURI_INVOKE("projects_list", { refresh })),
+  localTerminalProjectIds: () =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("local_terminal_project_ids")),
+  /**
+   *  Adds a project after checking that the folder exists and can be listed,
+   *  and reads its Git root and branch. A folder that fails the check is an
+   *  `invalid_argument` error whose message starts with `path:`.
+   */
+  projectAdd: (input: ProjectAddInput) =>
+    typedError<AddedProjectView, CommandError>(__TAURI_INVOKE("project_add", { input })),
+  projectRename: (id: string, name: string) =>
+    typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_rename", { id, name })),
+  /**
+   *  Points a project at another folder after the same check as an add. Also
+   *  how the user chooses the path again when the folder moved.
+   */
+  projectSetPath: (id: string, path: string) =>
+    typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_set_path", { id, path })),
+  /**
+   *  Takes a project out of the list. Nothing runs on the host and nothing is
+   *  deleted there.
+   */
+  projectRemove: (id: string) =>
+    typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_remove", { id })),
+  /**  Moves a project to `position` among the projects of its own host. */
+  projectMove: (id: string, position: number) =>
+    typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move", { id, position })),
+  /**
+   *  Moves a project relative to a sibling anchor or direction on its own host,
+   *  resolved under the same project lock as sync saves so a concurrent sync
+   *  cannot misplace it.
+   */
+  projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) =>
+    typedError<ProjectMoveResult, CommandError>(
+      __TAURI_INVOKE("project_move_relative", { id, target }),
+    ),
+  /**  Whether the project's folder works now, and its Git root and branch. */
+  projectCheck: (id: string) =>
+    typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
+  projectTaskWorktrees: (id: string) =>
+    typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
+  projectCreateWorktree: (id: string, expectedPath: string, name: string) =>
+    typedError<TaskWorktreeView, CommandError>(
+      __TAURI_INVOKE("project_create_worktree", { id, expectedPath, name }),
+    ),
+  projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) =>
+    typedError<string, CommandError>(
+      __TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path }),
+    ),
+  /**
+   *  The forge of the project's `origin` remote, and the owner for GitHub.
+   *  On a saved host it asks only over a connection already open. A GitHub
+   *  owner is noted, so [`forge_avatar`] serves it.
+   */
+  projectForge: (id: string) =>
+    typedError<ProjectForge, CommandError>(__TAURI_INVOKE("project_forge", { id })),
+  /**
+   *  A GitHub owner's avatar as a `data:` URL, fetched and cached by the
+   *  backend; `null` for an owner no project's remote named, with Show
+   *  repository avatars off, or while a failed fetch is remembered. The
+   *  webview never contacts the forge.
+   */
+  forgeAvatar: (owner: string) =>
+    typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
+  /**
+   *  The folders inside `path` on a host (absent: This computer), or inside
+   *  the account's home folder when `path` is absent. One listing per call; a
+   *  host that cannot be reached is `unavailable`.
+   */
+  projectBrowse: (host: string | null, path: string | null) =>
+    typedError<BrowseView, CommandError>(__TAURI_INVOKE("project_browse", { host, path })),
+  /**
+   *  Checks a typed folder without saving anything: valid for the host, not
+   *  another project's, and a folder the host lists.
+   */
+  projectCheckPath: (target: CheckFor, path: string) =>
+    typedError<PathCheckView, CommandError>(__TAURI_INVOKE("project_check_path", { target, path })),
+  /**
+   *  Logs in to a saved host for browsing, with any question on `on_prompt`,
+   *  and keeps the connection for the browse and checks that follow. The
+   *  webview names the host by id; the login comes from the host book.
+   */
+  projectConnect: (host: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("project_connect", { host, onPrompt })),
+  /**
+   *  Every agent CLI's capabilities on a host of `family`, in the order the
+   *  launcher lists them. Without a family (the host's OS is not known yet),
+   *  a capability that depends on it is `limited` with the condition.
+   */
+  agentCapabilities: (family: "posix" | "windows" | null) =>
+    __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
+  agentHookEntries: (hostId: string | null) =>
+    typedError<HookEntryView[], CommandError>(__TAURI_INVOKE("agent_hook_entries", { hostId })),
+  agentHookRemove: (hostId: string | null, id: string, confirmed: boolean) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("agent_hook_remove", { hostId, id, confirmed })),
+  /**
+   *  Starts an agent in a new runtime session and answers with its key. The
+   *  session opens without agent forwarding and gets no password fill or
+   *  vault secret (27-R8).
+   */
+  agentStart: (request: AgentStartView) =>
+    typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+  /**
+   *  Reads the local launch default, reporting unreadable settings. Saved hosts
+   *  always use supervised mode.
+   */
+  agentHostMode: (hostId: string | null) =>
+    typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
+  /**
+   *  Sets the device-local default agent launch mode for a host. Enabling
+   *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
+   *  native confirmation dialog naming the host.
+   */
+  agentSetHostMode: (hostId: string | null, mode: LaunchModeView) =>
+    typedError<LaunchModeView, CommandError>(
+      __TAURI_INVOKE("agent_set_host_mode", { hostId, mode }),
+    ),
+  /**  The current process's approval arguments are fixed at spawn. */
+  agentSetSessionMode: (key: AgentKeyView, mode: LaunchModeView) =>
+    typedError<LaunchModeView, CommandError>(
+      __TAURI_INVOKE("agent_set_session_mode", { key, mode }),
+    ),
+  /**
+   *  Opens a foreground agent on its own PTY. Its process belongs to this
+   *  stream; no detached terminal or persistent runtime identity is created.
+   */
+  agentOpenPlain: (
+    request: AgentStartView,
+    size: GridSize,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+  ) =>
+    typedError<PlainAgentOpened, CommandError>(
+      __TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit }),
+    ),
+  /**
+   *  Streams the Agents list of every host: every row, then each change.
+   *  A lost link marks rows stale and never removes one.
+   */
+  agentList: (onEvent: Channel<AgentListEventView_Deserialize>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("agent_list", { onEvent })),
+  /**
+   *  Sends the agent CLI's cancel key to the session: the user asked to stop
+   *  the turn.
+   */
+  agentCancel: (key: AgentKeyView) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
+  /**  Delivers one answer key to its exact live question. */
+  agentAnswer: (key: AgentKeyView, session: SessionHandle, revision: string, hotkey: string) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("agent_answer", { key, session, revision, hotkey }),
+    ),
+  /**
+   *  Starts the session's conversation again in a new session; the old row
+   *  stays.
+   */
+  agentResume: (key: AgentKeyView) =>
+    typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
+  /**  Checks one automatic input operation immediately before it types. */
+  agentGateInput: (
+    session: SessionHandle,
+    confirmed: {
+      key: AgentKeyView;
+      stamp: string;
+    } | null,
+  ) =>
+    typedError<AgentInputGateView, CommandError>(
+      __TAURI_INVOKE("agent_gate_input", { session, confirmed }),
+    ),
+  /**
+   *  Admits one automatic write to the live session. It goes out only if its
+   *  transport takes it at once and its `guards` still hold there; a busy
+   *  refusal says so, and the caller checks its target again before it
+   *  retries.
+   */
+  agentWriteInput: (
+    session: SessionHandle,
+    data: string,
+    confirmed: {
+      key: AgentKeyView;
+      stamp: string;
+    } | null,
+    guards: AgentInputGuardView[],
+  ) =>
+    typedError<AgentInputGateView, CommandError>(
+      __TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards }),
+    ),
+  /**  Checks a live agent before a user-requested send. */
+  agentGateUserSend: (session: SessionHandle, offerConfirmation: boolean | null) =>
+    typedError<AgentInputGateView, CommandError>(
+      __TAURI_INVOKE("agent_gate_user_send", { session, offerConfirmation }),
+    ),
+  /**  Writes an explicit send only while the target and pane guards still hold. */
+  agentWriteUserSend: (
+    session: SessionHandle,
+    data: string,
+    guards: AgentInputGuardView[],
+    confirmed: {
+      key: AgentKeyView;
+      stamp: string;
+    } | null,
+    offerConfirmation: boolean | null,
+  ) =>
+    typedError<AgentInputGateView, CommandError>(
+      __TAURI_INVOKE("agent_write_user_send", {
+        session,
+        data,
+        guards,
+        confirmed,
+        offerConfirmation,
+      }),
+    ),
+  /**
+   *  The pane of `session` left or joined a broadcast, or its sign-in state
+   *  changed: an automatic write the view decided before `epoch` is refused
+   *  where its transport takes it.
+   */
+  agentInputChanged: (session: SessionHandle, epoch: number) =>
+    __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
+  /**  This device showed the session's result to the user. */
+  agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
+  /**  The live agent pane currently selected on this device, if any. */
+  agentNoticePane: (
+    key: {
+      /**  The saved host; `null` for this computer. */
+      hostId: string | null;
+      instance: string;
+      runtimeId: string;
+    } | null,
+  ) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+  /**  Read this session's mute state, optionally changing it on this device. */
+  agentNoticeMute: (key: AgentKeyView, muted: boolean | null) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
+  /**
+   *  What the host has of the guard helper and of its broker. Reads the host and
+   *  changes nothing on it.
+   */
+  guardHelperStatus: (hostId: string) =>
+    typedError<GuardHelperStatusView, CommandError>(
+      __TAURI_INVOKE("guard_helper_status", { hostId }),
+    ),
+  /**
+   *  The login the host resolves to now, read without connecting and without
+   *  reading the host: what a view compares the login of a shown status with.
+   *  `null` when the host does not resolve to a login.
+   */
+  guardHelperLogin: (hostId: string) =>
+    typedError<
+      {
+        binding: string;
+        endpoint: string;
+        via: string[];
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("guard_helper_login", { hostId })),
+  /**
+   *  Installs the helper on the host, after the user's yes. The dialog's offer
+   *  comes back as the request: the host and the account are read again and the
+   *  install runs only if they are what the user saw.
+   */
+  guardHelperInstall: (request: InstallRequestView) =>
+    typedError<GuardInstallResultView, CommandError>(
+      __TAURI_INVOKE("guard_helper_install", { request }),
+    ),
+  /**
+   *  Answers a call that waits for the user. The reply is written only if the
+   *  request names a call of the live run under the revision it was held under.
+   */
+  guardReply: (reply: GuardReplyView) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
+  /**
+   *  Streams the calls that wait for the user: those waiting now, then each new
+   *  one once, and the end of each. A subscription that falls behind, or is
+   *  replaced by a newer one, gets a `closed` event and the view subscribes again.
+   */
+  guardApprovals: (onEvent: Channel<GuardApprovalEventView>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
+  /**  The current workspace; empty when none was saved. */
+  workspaceLoad: () =>
+    typedError<LoadedWorkspaceView_Serialize, CommandError>(__TAURI_INVOKE("workspace_load")),
+  /**  Named snapshots, including previously imported workspaces, in saved order. */
+  workspaceNamedList: () =>
+    typedError<NamedWorkspaceView[], CommandError>(__TAURI_INVOKE("workspace_named_list")),
+  /**  Saves this layout as a new named snapshot. */
+  workspaceNamedSave: (name: string, workspace: WorkspaceSpec_Deserialize) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_save", { name, workspace })),
+  /**  Reads a snapshot with fresh tab IDs for the active workspace. */
+  workspaceNamedLoad: (id: string) =>
+    typedError<LoadedWorkspaceView_Serialize, CommandError>(
+      __TAURI_INVOKE("workspace_named_load", { id }),
+    ),
+  /**  Deletes a named snapshot by ID. */
+  workspaceNamedDelete: (id: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_delete", { id })),
+  /**
+   *  Keeps `workspace` as the current one. It is checked now and written
+   *  within half a second; a newer save replaces one not written yet.
+   */
+  workspaceSave: (workspace: WorkspaceSpec_Deserialize) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("workspace_save", { workspace })),
+  /**
+   *  Imports the old saved workspaces, `raw` being the exact text of the
+   *  webview's old saved-workspaces key. Delete the key only when `deleteKey` is true.
+   */
+  workspaceImportLegacy: (raw: string) =>
+    typedError<LegacyImportView, CommandError>(__TAURI_INVOKE("workspace_import_legacy", { raw })),
+  /**
+   *  Asks to be told when the window is about to close, so the view can
+   *  send its last change first. It answers with `workspace_closed`.
+   */
+  workspaceOnClose: (onClose: Channel<null>) =>
+    __TAURI_INVOKE<void>("workspace_on_close", { onClose }),
+  /**  The view sent its last change: write it now, and let the window close. */
+  workspaceClosed: () => typedError<null, CommandError>(__TAURI_INVOKE("workspace_closed")),
+  /**
+   *  The open branches of the sidebar tree on this device. Hosts open and
+   *  tab lists closed when nothing was saved or the save cannot be read.
+   */
+  layoutOpenBranches: (device: "desktop" | "phone" | null) =>
+    typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches", { device })),
+  /**
+   *  Saves the open branches of the sidebar tree on this device. At most 512
+   *  nodes in `flipped`, none twice.
+   */
+  layoutSaveOpenBranches: (branches: OpenBranchesSpec, device: "desktop" | "phone" | null) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("layout_save_open_branches", { branches, device }),
+    ),
+  /**
+   *  The sidebar saved on this device, clamped to its bounds, or `null` when
+   *  none was saved or the save cannot be read.
+   */
+  layoutSidebar: () =>
+    typedError<
+      {
+        form: SidebarFormSpec;
+        width: number;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("layout_sidebar")),
+  /**  Saves the sidebar of this device. A width out of range is clamped. */
+  layoutSaveSidebar: (sidebar: SidebarSpec) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("layout_save_sidebar", { sidebar })),
+  /**
+   *  The Inspector saved on this device, clamped to its bounds, or `null`
+   *  when none was saved or the save cannot be read.
+   */
+  layoutInspector: () =>
+    typedError<
+      {
+        width: number;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("layout_inspector")),
+  layoutPaneRatios: (device: PaneLayoutClass) =>
+    typedError<{ [key in string]: { [key in string]: (number | null)[] } }, CommandError>(
+      __TAURI_INVOKE("layout_pane_ratios", { device }),
+    ),
+  layoutSavePaneRatios: (
+    device: PaneLayoutClass,
+    tab: string,
+    ratios: { [key in string]: (number | null)[] },
+  ) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("layout_save_pane_ratios", { device, tab, ratios }),
+    ),
+  /**  Saves the Inspector of this device. A width out of range is clamped. */
+  layoutSaveInspector: (inspector: InspectorSpec) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("layout_save_inspector", { inspector })),
+  /**
+   *  The ids of the projects used last on this device, newest first, at
+   *  most 50. Home is never listed.
+   */
+  recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
+  /**  Puts a project first among the recent ones. Home is not kept. */
+  recentProjectNote: (project: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+  /**  Removes a project from the device's recent list. */
+  recentProjectForget: (project: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
+  /**  The sets every session gets, in precedence order. */
+  triggerDefaultsSave: (ids: string[]) =>
+    typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
+  /**
+   *  Why `pattern` cannot be a rule's, or `null` when it can; for the editor
+   *  to say as it is typed.
+   */
+  triggerPatternCheck: (pattern: string) =>
+    __TAURI_INVOKE<string | null>("trigger_pattern_check", { pattern }),
+  /**
+   *  Compiles the rules for a pane: those of saved host `host` and its
+   *  groups, then the defaults; only the defaults for a pane with no saved
+   *  host.
+   */
+  triggerPrepare: (host: string | null) =>
+    typedError<PreparedView, CommandError>(__TAURI_INVOKE("trigger_prepare", { host })),
+  /**
+   *  Matches `lines` with the rules prepared as `handle`; `null` when the
+   *  rules changed since, and the pane should prepare again. At most
+   *  [`MAX_SCAN_LINES`] lines; the matcher reads [`MAX_SCAN_BYTES`] of them.
+   */
+  triggerScan: (handle: number, lines: string[]) =>
+    typedError<HitView[] | null, CommandError>(__TAURI_INVOKE("trigger_scan", { handle, lines })),
+  /**
+   *  The triggers prepared as `handle` that `lines`, finished lines of
+   *  output, fire; `null` when the rules changed since, and the pane should
+   *  prepare again. Bounded as `trigger_scan` is.
+   */
+  triggerFire: (handle: number, lines: string[]) =>
+    typedError<FiredView[] | null, CommandError>(__TAURI_INVOKE("trigger_fire", { handle, lines })),
+  /**
+   *  Raises a system notification for trigger `rule` of the rules prepared
+   *  as `handle`, in a pane of saved host `host` (or none). `false` when the
+   *  window has focus (the app's own notice is enough), the rule notified
+   *  too recently, or the system refused. Errors only for a rule that is not
+   *  a notifying one.
+   */
+  triggerNotify: (host: string | null, handle: number, rule: number) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("trigger_notify", { host, handle, rule })),
+  /**
+   *  Connects to a saved Telnet host and streams it to the view. Nothing
+   *  is asked: Telnet has no host key, and a login, if any, is the
+   *  remote shell's own prompt.
+   */
+  telnetConnect: (
+    id: string,
+    size: GridSize,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+  ) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit }),
+    ),
+  /**
+   *  Signs in to a saved Mosh host, starts `mosh-server` there, and streams
+   *  the local `mosh-client` to the view. Questions the sign-in raises
+   *  arrive on `on_prompt`, as for an SSH connect.
+   */
+  moshConnect: (
+    id: string,
+    size: GridSize,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt }),
+    ),
+  /**
+   *  Starts recording a pane's session from now on. Works with the vault
+   *  locked once the recordings key exists; the very first recording needs
+   *  the vault open (`vault_locked` otherwise).
+   */
+  recordingStart: (
+    session: SessionHandle,
+    size: GridSize,
+    title: string,
+    host: string | null,
+    initial: string | null,
+    project: string | null,
+    sessionKey: string | null,
+  ) =>
+    typedError<RecordingView, CommandError>(
+      __TAURI_INVOKE("recording_start", {
+        session,
+        size,
+        title,
+        host,
+        initial,
+        project,
+        sessionKey,
+      }),
+    ),
+  /**  Stops recording a pane; `null` when it was not recording. */
+  recordingStop: (session: SessionHandle) =>
+    __TAURI_INVOKE<{
+      id: string;
+      title: string;
+      host: string | null;
+      project: string | null;
+      session: string | null;
+      /**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
+      startedMs: number | null;
+      durationMs: number | null;
+      bytes: number | null;
+      /**
+       *  Stopped before the session did: the disk fell behind, or the size
+       *  limit was reached.
+       */
+      truncated: boolean;
+      /**  Ended cleanly; `false` after a crash, or while still recording. */
+      complete: boolean;
+    } | null>("recording_stop", { session }),
+  /**  The panes recording now. */
+  recordingsActive: () => __TAURI_INVOKE<ActiveRecording[]>("recordings_active"),
+  /**  Every recording, newest first. Needs no unlock. */
+  recordingsList: () =>
+    typedError<RecordingView[], CommandError>(__TAURI_INVOKE("recordings_list")),
+  /**  Imports a user-selected asciicast v2 recording into personal session logs. */
+  recordingImport: () =>
+    typedError<
+      {
+        id: string;
+        title: string;
+        host: string | null;
+        project: string | null;
+        session: string | null;
+        /**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
+        startedMs: number | null;
+        durationMs: number | null;
+        bytes: number | null;
+        /**
+         *  Stopped before the session did: the disk fell behind, or the size
+         *  limit was reached.
+         */
+        truncated: boolean;
+        /**  Ended cleanly; `false` after a crash, or while still recording. */
+        complete: boolean;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("recording_import")),
+  /**
+   *  Sends recording `id`'s asciicast text on `on_chunk`, in order, in
+   *  pieces of at most 256 KiB. Needs the vault open.
+   */
+  recordingRead: (id: string, onChunk: Channel<ArrayBuffer>) =>
+    typedError<ReadDone, CommandError>(__TAURI_INVOKE("recording_read", { id, onChunk })),
+  /**
+   *  The player's saved checkpoints for recording `id`, sent on
+   *  `on_checkpoints` as one piece; `false` and nothing sent when there are
+   *  none. Needs the vault open.
+   */
+  recordingCheckpoints: (id: string, onCheckpoints: Channel<ArrayBuffer>) =>
+    typedError<boolean, CommandError>(
+      __TAURI_INVOKE("recording_checkpoints", { id, onCheckpoints }),
+    ),
+  /**  Replaces the player's checkpoints for recording `id`. Needs no unlock. */
+  recordingSaveCheckpoints: (request: TAURI_REQUEST) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("recording_save_checkpoints", { request })),
+  recordingBookmarks: (id: string) =>
+    typedError<BookmarkSpec[], CommandError>(__TAURI_INVOKE("recording_bookmarks", { id })),
+  /**  Replaces recording `id`'s bookmarks. */
+  recordingSaveBookmarks: (id: string, bookmarks: BookmarkSpec[]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("recording_save_bookmarks", { id, bookmarks })),
+  /**  Deletes recording `id` and everything that goes with it. */
+  recordingDelete: (id: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("recording_delete", { id })),
+  /**  Deletes recordings in the confirmed scope, including those outside the display list. */
+  recordingsDeleteScope: (scope: RecordingDeleteScope_Deserialize) =>
+    typedError<RecordingDeleteResult, CommandError>(
+      __TAURI_INVOKE("recordings_delete_scope", { scope }),
+    ),
+  /**  The ports attached now, and the speeds offered. */
+  serialPorts: () => typedError<SerialPortsView, CommandError>(__TAURI_INVOKE("serial_ports")),
+  /**
+   *  Opens a serial port in a pane. Output arrives on `on_output`, and
+   *  `on_exit` fires when the port closes or is unplugged.
+   */
+  serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("serial_open", { spec, onOutput, onExit }),
+    ),
+  /**
+   *  Reads `~/.ssh/config` and shows what importing each alias would do.
+   *  Nothing is saved.
+   */
+  sshConfigPreview: () =>
+    typedError<SshConfigPreview, CommandError>(__TAURI_INVOKE("ssh_config_preview")),
+  /**
+   *  Imports the aliases at `chosen`, positions in the preview `token`
+   *  showed, into the "SSH config" group. An alias a saved host now repeats
+   *  is skipped and reported. If the deadline expires before rename, nothing
+   *  is saved. An admitted rename returns `None` at the deadline, and `on_settled`
+   *  carries the complete result once the host book reconciles the write.
+   */
+  hostsImportSshConfigChosen: (
+    token: number,
+    chosen: number[],
+    onSettled: Channel<ImportSettlement>,
+  ) =>
+    typedError<
+      {
+        result: ImportResult;
+        preview: SshConfigPreview;
+        durabilityWarning: string | null;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
+  /**
+   *  Imports hosts from `kind`: from the file or folder the user picks, or
+   *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
+   *  picked nothing. The read and the save after the pick take at most
+   *  [`IMPORT_LIMIT`] (see [`import_read`]).
+   */
+  hostsImportFrom: (kind: ImportKind) =>
+    typedError<
+      {
+        added: number;
+        /**
+         *  How many were skipped; `skipped` lists the first 50 for another
+         *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+         *  import takes at most 10 000 chosen aliases.
+         */
+        skippedCount: number;
+        skipped: SkippedHost[];
+        view: HostsView;
+        /**
+         *  Set when a timed import's write could not be confirmed durable, as
+         *  a file import's can: the hosts are saved and shown, and may be lost
+         *  after a crash. `~/.ssh/config` carries it beside the result instead.
+         */
+        durabilityWarning: string | null;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("hosts_import_from", { kind })),
+  csvPreview: () =>
+    typedError<
+      {
+        previewId: number;
+        columns: CsvColumn[];
+        rows: CsvRow[];
+        changedIdentities?: string[];
+        omittedRows: number;
+        omittedColumns: number;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("csv_preview")),
+  mobaPreview: () =>
+    typedError<
+      {
+        previewId: number;
+        columns: CsvColumn[];
+        rows: CsvRow[];
+        changedIdentities?: string[];
+        omittedRows: number;
+        omittedColumns: number;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("moba_preview")),
+  csvRemap: (token: number, fields: (CsvField | null)[]) =>
+    typedError<CsvPreview_Serialize, CommandError>(__TAURI_INVOKE("csv_remap", { token, fields })),
+  csvImportChosen: (token: number, chosen: number[]) =>
+    typedError<CsvImported, CommandError>(__TAURI_INVOKE("csv_import_chosen", { token, chosen })),
+  csvDiscard: (token: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("csv_discard", { token })),
+  /**
+   *  Lists a cloud account through its CLI and shows what an import would
+   *  do. Nothing is saved.
+   */
+  cloudPreview: (ask: CloudAsk) =>
+    typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
+  /**  Imports the listing preview `token` showed. */
+  cloudImport: (token: number) =>
+    typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
+  cloudMachineScopes: () =>
+    typedError<CloudMachineScope[], CommandError>(__TAURI_INVOKE("cloud_machine_scopes")),
+  cloudMachineList: (scope: CloudMachineScope) =>
+    typedError<CloudMachineInventory_Serialize, CommandError>(
+      __TAURI_INVOKE("cloud_machine_list", { scope }),
+    ),
+  cloudMachineForget: (scope: CloudMachineScope) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_forget", { scope })),
+  cloudMachineCreate: (ask: CloudMachineAsk_Deserialize) =>
+    typedError<CloudMachineView_Serialize, CommandError>(
+      __TAURI_INVOKE("cloud_machine_create", { ask }),
+    ),
+  cloudMachineTerminate: (machine: CloudMachineView_Deserialize) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("cloud_machine_terminate", { machine })),
+  cloudMachineSsh: (machine: CloudMachineView_Deserialize) =>
+    typedError<CloudMachineSshView, CommandError>(__TAURI_INVOKE("cloud_machine_ssh", { machine })),
+  /**
+   *  Returns the running application's version string and any staged update
+   *  recovered on startup that can be retried offline. Only re-inspects the
+   *  local staging directory when a prior startup error was an unresolved read
+   *  error; completed rejections remain visible until the user retries.
+   */
+  updateVersion: () => __TAURI_INVOKE<UpdateStatusView>("update_version"),
+  /**
+   *  Asks the release for a newer version. `update` is `None` when this one is
+   *  the newest; `current` is always the running app's version.
+   */
+  updateCheck: () => typedError<UpdateCheckView, CommandError>(__TAURI_INVOKE("update_check")),
+  /**
+   *  Downloads the update last found, verifies its signature, and prepares it
+   *  for restart without restarting the app. Call [`update_restart`] once the
+   *  user confirms the restart impact list, or [`update_postpone`] for Later.
+   */
+  updateInstall: (onProgress: Channel<number>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
+  /**
+   *  Marks the prepared update to be applied on the next start (Later).
+   *  Persists the postponed flag alongside the staged bundle so quitting and
+   *  reopening offline still applies the verified update.
+   */
+  updatePostpone: () => typedError<null, CommandError>(__TAURI_INVOKE("update_postpone")),
+  /**
+   *  Restarts the app into the update prepared by [`update_install`] (or a
+   *  recovered staged update from a failed postponed launch). On Windows,
+   *  launches the staged verified installer here rather than during download.
+   *  Refuses to restart when no update is waiting in Ready to restart.
+   */
+  updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
+  /**  Connects to a saved host, with its settings and its groups' applied. */
+  hostConnect: (
+    id: string,
+    attempt: number,
+    plain: boolean | null,
+    size: GridSize,
+    project: string | null,
+    folder: { kind: "project" } | { kind: "path"; path: string } | null,
+    onOutput: Channel<ArrayBuffer>,
+    onExit: Channel<SessionExit>,
+    onPrompt: Channel<PromptRequest>,
+  ) =>
+    typedError<SessionHandle, CommandError>(
+      __TAURI_INVOKE("host_connect", {
+        id,
+        attempt,
+        plain,
+        size,
+        project,
+        folder,
+        onOutput,
+        onExit,
+        onPrompt,
+      }),
+    ),
+  /**
+   *  Starts a saved rule, reusing a live connection to its host or logging
+   *  in, with any question on `on_prompt`. Returns the port listening. A
+   *  rule already running keeps running as it started, whatever was saved
+   *  since: that takes `forward_apply`.
+   */
+  forwardStart: (host: string, ruleId: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("forward_start", { host, ruleId, onPrompt })),
+  /**  Stops a rule. False when it was not running. */
+  forwardStop: (host: string, ruleId: string) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("forward_stop", { host, ruleId })),
+  /**
+   *  Applies the saved rule to a running tunnel, or restarts one with nothing
+   *  pending. With a new bind address or port the new listener starts first
+   *  and the old one stops after it is up; if it cannot start, the old one
+   *  keeps running. Refused while the rule is starting.
+   */
+  forwardApply: (host: string, ruleId: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("forward_apply", { host, ruleId, onPrompt })),
+  /**
+   *  Asks whether the rule's destination answers now (the Check button): one
+   *  probe, at most once per 2 s per rule. Inside that, the answer held comes
+   *  back. Fails when the tunnel is not running.
+   */
+  forwardCheck: (host: string, ruleId: string) =>
+    typedError<ServiceSpec, CommandError>(__TAURI_INVOKE("forward_check", { host, ruleId })),
+  /**
+   *  Saves a copy of a rule under a new id and the name `<name> copy`. It
+   *  does not start with the host. Returns the copy.
+   */
+  forwardDuplicate: (host: string, ruleId: string) =>
+    typedError<ForwardSpec, CommandError>(__TAURI_INVOKE("forward_duplicate", { host, ruleId })),
+  /**  Every rule that ran or failed since the app started. */
+  forwardsStatus: (waitIfEmpty: boolean | null) =>
+    __TAURI_INVOKE<ForwardState[]>("forwards_status", { waitIfEmpty }),
+  /**
+   *  Whether the preview is available on this platform. The tab shows the
+   *  reason instead of a view when it is not.
+   */
+  previewAvailable: () => __TAURI_INVOKE<PreviewAvailability>("preview_available"),
+  /**
+   *  Opens the preview of a running local rule over the tab's area. The tab
+   *  passes the project, the rule and where to draw; the host, the
+   *  destination and the address come from the app. Fails with `notAllowed`
+   *  and the text "Tunnel not running" when the rule is not Active, and with
+   *  `needsConfirmation` for a prod host until `confirm_prod` is set.
+   *  `on_event` hears about blocked navigations and failed loads.
+   */
+  previewOpen: (
+    project: string,
+    rule: string,
+    bounds: PreviewBounds,
+    confirmProd: boolean,
+    allowWrites: boolean,
+    onEvent: Channel<PreviewEventSpec>,
+  ) =>
+    typedError<PreviewOpenedSpec, CommandError>(
+      __TAURI_INVOKE("preview_open", { project, rule, bounds, confirmProd, allowWrites, onEvent }),
+    ),
+  /**
+   *  Loads a path of the preview, or an address whose origin is the
+   *  preview's or the rule's destination, which becomes a path. Any other
+   *  address is refused with "outside this preview" and reported to the tab.
+   */
+  previewNavigate: (id: string, address: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("preview_navigate", { id, address })),
+  /**  Reloads the page. Its cookies stay. */
+  previewReload: (id: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("preview_reload", { id })),
+  /**  Captures sanitized element context from the selected preview on user request. */
+  previewPickElement: (id: string) =>
+    typedError<string | null, CommandError>(__TAURI_INVOKE("preview_pick_element", { id })),
+  /**
+   *  Moves the view with its tab, in logical pixels of the main window. The
+   *  backend clamps it to the window.
+   */
+  previewPlace: (id: string, bounds: PreviewBounds) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("preview_place", { id, bounds })),
+  /**
+   *  Closes the view and its listener. The tunnel keeps running and no
+   *  command runs on the host. False when no such view was open.
+   */
+  previewClose: (id: string) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("preview_close", { id })),
+  /**
+   *  Opens SFTP to a saved host, on the connection its forwards share, with
+   *  any question on `on_prompt`.
+   */
+  sftpOpen: (host: string, onPrompt: Channel<PromptRequest>, onClosed: Channel<null>) =>
+    typedError<SftpHandle, CommandError>(__TAURI_INVOKE("sftp_open", { host, onPrompt, onClosed })),
+  sftpClose: (id: number) => __TAURI_INVOKE<void>("sftp_close", { id }),
+  /**  A remote folder's entries, at most 100 000. */
+  sftpList: (id: number, path: string) =>
+    typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("sftp_list", { id, path })),
+  /**  One change to the server's files. */
+  sftpChange: (id: number, change: ChangeSpec, plan: number, operation: number | null) =>
+    typedError<
+      {
+        id: number;
+        workPath: string;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("sftp_change", { id, change, plan, operation })),
+  /**  Local changes initiated in a file pane. Removing a directory requires it to be empty. */
+  localChange: (change: ChangeSpec, plan: number, operation: number | null) =>
+    typedError<
+      {
+        id: number;
+        workPath: string;
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("local_change", { change, plan, operation })),
+  /**  Opens the native multi-file or folder picker for a local transfer source. */
+  transferPick: (folder: boolean) =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("transfer_pick", { folder })),
+  transferAuthorize: (
+    id: number | null,
+    paths: string[],
+    access: TransferAccess,
+    plan: number | null,
+  ) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_authorize", { id, paths, access, plan }),
+    ),
+  /**  Reads or acknowledges an existing enqueue receipt; this command never starts work. */
+  transferReceipt: (plan: number, operation: number, acknowledge: boolean) =>
+    typedError<
+      | { kind: "file"; id: number }
+      | { kind: "directory"; work: DirectoryWork }
+      | { kind: "sealed" }
+      | { kind: "failed"; error: CommandError }
+      | null,
+      CommandError
+    >(__TAURI_INVOKE("transfer_receipt", { plan, operation, acknowledge })),
+  /**  Queues a local file through the same anchored reader used for project downloads. */
+  transferLocal: (path: string, into: string, plan: number, operation: number | null) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_local", { path, into, plan, operation }),
+    ),
+  /**  A folder on this machine. Links are listed as links, not followed. */
+  localList: (path: string) =>
+    typedError<Listing_Serialize, CommandError>(__TAURI_INVOKE("local_list", { path })),
+  /**  Checks candidate basenames using the destination's own lookup rules. */
+  transferExistingEntries: (
+    id: number | null,
+    folder: string,
+    names: string[],
+    fingerprint: boolean,
+    plan: number,
+  ) =>
+    typedError<EntryView_Serialize[], CommandError>(
+      __TAURI_INVOKE("transfer_existing_entries", { id, folder, names, fingerprint, plan }),
+    ),
+  /**  Inspects only the selected local path without following its final symlink. */
+  localEntry: (path: string) =>
+    typedError<EntryView_Serialize, CommandError>(__TAURI_INVOKE("local_entry", { path })),
+  /**  The user's home folder, where the local side starts. */
+  localHome: () => typedError<string, CommandError>(__TAURI_INVOKE("local_home")),
+  /**  Copies a remote file into a local folder under its checked name. */
+  transferDownload: (
+    id: number,
+    remote: string,
+    into: string,
+    overwrite: boolean,
+    plan: number,
+    operation: number | null,
+  ) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_download", { id, remote, into, overwrite, plan, operation }),
+    ),
+  /**  Copies a local file into a remote folder under its name. */
+  transferUpload: (
+    id: number,
+    local: string,
+    into: string,
+    overwrite: boolean,
+    plan: number,
+    operation: number | null,
+  ) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_upload", { id, local, into, overwrite, plan, operation }),
+    ),
+  /**
+   *  Copies a file of one host into a folder of another (or the same) host.
+   *  The bytes stream through this machine and touch no file on it.
+   */
+  transferCopy: (
+    from: number,
+    path: string,
+    to: number,
+    into: string,
+    overwrite: boolean,
+    plan: number,
+    operation: number | null,
+  ) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite, plan, operation }),
+    ),
+  transferSftpFile: (spec: SftpCopySpec, plan: number, operation: number | null) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("transfer_sftp_file", { spec, plan, operation }),
+    ),
+  transferResolve: (
+    id: number,
+    revision: number,
+    choice: ConflictChoiceSpec,
+    prompts: Channel<PromptRequest>,
+  ) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("transfer_resolve", { id, revision, choice, prompts }),
+    ),
+  transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
+  /**
+   *  Lists device-local evidence after a restart. Opening the transfer queue never
+   *  logs in to a host, restores a file, removes a backup or modifies a journal.
+   */
+  transferRecovery: () =>
+    typedError<TransferRecoveryView[], CommandError>(__TAURI_INVOKE("transfer_recovery")),
+  /**
+   *  Stops a transfer for good and removes its part files. False when it
+   *  had ended already.
+   */
+  transferCancel: (id: number) => __TAURI_INVOKE<boolean>("transfer_cancel", { id }),
+  /**
+   *  Cancels each transfer of a group. Returns how many were still running
+   *  or waiting.
+   */
+  transferCancelGroup: (ids: number[]) => __TAURI_INVOKE<number>("transfer_cancel_group", { ids }),
+  /**  Stops a transfer and keeps its part file, or holds a waiting one back. */
+  transferPause: (id: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("transfer_pause", { id })),
+  /**  Puts a paused transfer back in the queue at its old place. */
+  transferResume: (id: number, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("transfer_resume", { id, onPrompt })),
+  /**  Queues a failed transfer again. */
+  transferRetry: (id: number, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("transfer_retry", { id, onPrompt })),
+  /**  Removes the finished rows from the list. No file is touched. */
+  transfersClearHistory: () => __TAURI_INVOKE<number>("transfers_clear_history"),
+  /**
+   *  The view handled these finished transfers: they may be dropped from the
+   *  list as the history setting says. A row that is being cleaned or changed
+   *  since its revision, and an unknown or unfinished id, are ignored.
+   */
+  transfersAck: (acks: AckSpec[]) => __TAURI_INVOKE<void>("transfers_ack", { acks }),
+  /**  Sends each later drop of files on the window to `on_drop`. */
+  fileDrops: (onDrop: Channel<DroppedFiles_Deserialize>) =>
+    __TAURI_INVOKE<void>("file_drops", { onDrop }),
+  /**
+   *  Checks the readings of a command line about to run on a saved host
+   *  against its prod guard. Lines are never logged: they may hold a secret
+   *  typed on the command line.
+   */
+  guardCheck: (id: string, lines: string[]) =>
+    typedError<GuardVerdict, CommandError>(__TAURI_INVOKE("guard_check", { id, lines })),
+  /**  Opens an `http` or `https` link in the default browser. */
+  openLink: (url: string) => typedError<null, CommandError>(__TAURI_INVOKE("open_link", { url })),
+  /**  The clipboard's text, or "" when it holds none. */
+  clipboardReadText: () => typedError<string, CommandError>(__TAURI_INVOKE("clipboard_read_text")),
+  clipboardWriteText: (text: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("clipboard_write_text", { text })),
+  /**
+   *  Writes an OSC 52 base64 payload (capped at 1 MiB before decode) to the
+   *  system clipboard only when the session's clipboard policy allows writes.
+   */
+  clipboardOsc52Write: (sessionId: SessionHandle, payload: string) =>
+    typedError<Osc52WriteOutcomeSpec, CommandError>(
+      __TAURI_INVOKE("clipboard_osc52_write", { sessionId, payload }),
+    ),
+  /**
+   *  Reads the system clipboard as a base64 payload for an OSC 52 query only
+   *  when the session's clipboard policy allows reads.
+   */
+  clipboardOsc52Read: (sessionId: SessionHandle) =>
+    typedError<Osc52ReadOutcomeSpec, CommandError>(
+      __TAURI_INVOKE("clipboard_osc52_read", { sessionId }),
+    ),
+  /**  Allows OSC 52 clipboard access for this session in memory only. */
+  clipboardAllowSession: (sessionId: SessionHandle, access: ClipboardAccessSpec) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("clipboard_allow_session", { sessionId, access }),
+    ),
+  /**  Persists OSC 52 clipboard access for this session's saved host in settings. */
+  clipboardAllowHost: (sessionId: SessionHandle, access: ClipboardAccessSpec) =>
+    typedError<ClipboardHostAllowView_Serialize, CommandError>(
+      __TAURI_INVOKE("clipboard_allow_host", { sessionId, access }),
+    ),
+  vaultStatus: () => typedError<VaultStatusSpec, CommandError>(__TAURI_INVOKE("vault_status")),
+  /**  Creates the vault with a master password of at least 8 characters. */
+  vaultCreate: (password: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_create", { password })),
+  vaultUnlock: (password: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_unlock", { password })),
+  vaultUnlockKeychain: () =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_unlock_keychain")),
+  vaultLock: () => typedError<null, CommandError>(__TAURI_INVOKE("vault_lock")),
+  /**  Counts as activity for the idle timer. */
+  vaultTouch: () => typedError<null, CommandError>(__TAURI_INVOKE("vault_touch")),
+  vaultSetIdle: (minutes: number) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_set_idle", { minutes })),
+  /**
+   *  Replaces the master password; the current one is asked again. Returns
+   *  why the keychain was turned off, if it refused its new key: the password
+   *  changed all the same.
+   */
+  vaultChangePassword: (current: string, next: string) =>
+    typedError<string | null, CommandError>(
+      __TAURI_INVOKE("vault_change_password", { current, next }),
+    ),
+  /**
+   *  Lets the OS keychain unlock the vault, or stops it. Turning it on takes
+   *  the master password again.
+   */
+  vaultSetKeychain: (on: boolean, password: string | null) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_set_keychain", { on, password })),
+  /**
+   *  Makes unlocking with the keychain ask the OS to confirm the user is
+   *  present (Touch ID, Windows Hello, polkit), or stop asking. The OS asks
+   *  once now, either way; the check runs here, not in the view.
+   */
+  vaultSetPresence: (on: boolean) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("vault_set_presence", { on })),
+  knownHostsList: () =>
+    typedError<KnownHostView[], CommandError>(__TAURI_INVOKE("known_hosts_list")),
+  knownHostRemove: (line: number, token: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("known_host_remove", { line, token })),
+  identitiesList: (previewToken: number | null) =>
+    typedError<IdentityView[], CommandError>(__TAURI_INVOKE("identities_list", { previewToken })),
+  /**  Adds or edits an identity. Returns its id. */
+  identitySave: (identity: IdentityEdit) =>
+    typedError<string, CommandError>(__TAURI_INVOKE("identity_save", { identity })),
+  identityDelete: (id: string, expectedHosts: [string, string][]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id, expectedHosts })),
+  /**
+   *  Adds an identity's public key to `~/.ssh/authorized_keys` on a saved
+   *  host, signing in as a connect to that host would, prompts included.
+   */
+  identityInstall: (identity: string, host: string, onPrompt: Channel<PromptRequest>) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("identity_install", { identity, host, onPrompt }),
+    ),
+  /**  Keeps a command, unless its host has history turned off. */
+  historyRecord: (entry: HistoryRecordSpec) =>
+    typedError<RecordedSpec, CommandError>(__TAURI_INVOKE("history_record", { entry })),
+  /**  Commands only, newest first. Local shell history excludes ad hoc connections. */
+  historyRecentCommands: (host: string) =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("history_recent_commands", { host })),
+  /**  Newest first. Needs the vault open. */
+  historySearch: (query: HistoryQuerySpec) =>
+    typedError<HistoryHitSpec[], CommandError>(__TAURI_INVOKE("history_search", { query })),
+  /**  One command's full output. */
+  historyOutput: (id: number) =>
+    typedError<string | null, CommandError>(__TAURI_INVOKE("history_output", { id })),
+  /**
+   *  Forgets one saved host's commands (`""` for local sessions), or all.
+   *  Returns how many went.
+   */
+  historyClear: (host: string | null) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("history_clear", { host })),
+  /**  Deletes only this session's commands, including its indexed output. */
+  historyClearSession: (session: string) =>
+    typedError<number, CommandError>(__TAURI_INVOKE("history_clear_session", { session })),
+  /**  Directory on this device containing history.db and the recordings directory. */
+  historyStorage: () => __TAURI_INVOKE<string>("history_storage"),
+  syncStatus: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_status")),
+  /**  Where each scheduled run's status goes; called once. */
+  syncListen: (onStatus: Channel<SyncStatusView>) =>
+    __TAURI_INVOKE<void>("sync_listen", { onStatus }),
+  /**
+   *  Starts sync on an empty folder or remote, with a new key wrapped there
+   *  under `passphrase`.
+   */
+  syncCreate: (target: TargetInput, passphrase: string) =>
+    typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_create", { target, passphrase })),
+  /**  Joins the sync a folder or remote holds, with its passphrase. */
+  syncJoin: (target: TargetInput, passphrase: string) =>
+    typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_join", { target, passphrase })),
+  syncNow: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_now")),
+  syncPreferences: (preferences: SyncPreferencesView) =>
+    typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_preferences", { preferences })),
+  syncResolve: (id: string, useRemote: boolean) =>
+    typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_resolve", { id, useRemote })),
+  /**
+   *  Stops syncing on this device. The target and the other devices keep
+   *  everything.
+   */
+  syncLeave: () => typedError<SyncStatusView, CommandError>(__TAURI_INVOKE("sync_leave")),
+  /**  The first page of hosts another device changed, waiting for the user. */
+  syncReviews: () => typedError<ReviewsView, CommandError>(__TAURI_INVOKE("sync_reviews")),
+  /**
+   *  Lets each host be used as the user saw it. Returns the hosts that
+   *  changed since they were shown; those still wait.
+   */
+  syncReviewAccept: (seen: SeenInput[]) =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("sync_review_accept", { seen })),
+  /**  Opens the system's folder dialog; `None` when nothing was chosen. */
+  syncChooseFolder: () =>
+    typedError<string | null, CommandError>(__TAURI_INVOKE("sync_choose_folder")),
+  /**
+   *  Every setting with its value for the App scope, or for the host `host`
+   *  names (its override, else the App value, else the default).
+   */
+  settingsList: (host: string | null) =>
+    typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_list", { host })),
+  /**
+   *  Every override that hosts hold, in one call: what a terminal needs to
+   *  resolve a setting for its own host (spec 22.2-R1). A host with no override
+   *  is absent, and a value that no longer fits its setting is left out.
+   */
+  settingsOverrides: () =>
+    typedError<HostOverridesView[], CommandError>(__TAURI_INVOKE("settings_overrides")),
+  /**  Sets a value in the App scope. A device setting is kept on this device. */
+  settingsSet: (id: string, value: SettingValueSpec) =>
+    typedError<SettingView_Serialize[], CommandError>(
+      __TAURI_INVOKE("settings_set", { id, value }),
+    ),
+  /**
+   *  Sets a value in the App scope, or removes it when `value` is absent, only
+   *  when the App value is `expected` now: a compare-and-set, so a view that
+   *  builds the new value from the one it read never overwrites a change saved
+   *  in between. Answers `Stale` and saves nothing when the value differs.
+   */
+  settingsSetIf: (
+    id: string,
+    expected: SettingValueSpec,
+    value:
+      | ({ bool: boolean } & { int?: never; text?: never })
+      | ({ int: number } & { bool?: never; text?: never })
+      | ({ text: string } & { bool?: never; int?: never })
+      | null,
+  ) =>
+    typedError<SettingView_Serialize[], CommandError>(
+      __TAURI_INVOKE("settings_set_if", { id, expected, value }),
+    ),
+  /**
+   *  Removes the App value of one setting, so it reads its default again.
+   *  Host overrides stay.
+   */
+  settingsReset: (id: string) =>
+    typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_reset", { id })),
+  /**
+   *  Overrides a setting for one host. Refused for a setting that is not
+   *  overridable per host. The App value does not change.
+   */
+  settingsOverride: (host: string, id: string, value: SettingValueSpec) =>
+    typedError<SettingView_Serialize[], CommandError>(
+      __TAURI_INVOKE("settings_override", { host, id, value }),
+    ),
+  /**  Removes a host's override, so the host inherits the App value again. */
+  settingsClearOverride: (host: string, id: string) =>
+    typedError<SettingView_Serialize[], CommandError>(
+      __TAURI_INVOKE("settings_clear_override", { host, id }),
+    ),
+  /**
+   *  Resets one group in one scope: the App scope when `host` is absent, else
+   *  that host's overrides. Other groups and the other scopes stay.
+   */
+  settingsResetGroup: (host: string | null, group: string) =>
+    typedError<SettingView_Serialize[], CommandError>(
+      __TAURI_INVOKE("settings_reset_group", { host, group }),
+    ),
+  /**
+   *  Imports the old webview keys once. The webview deletes exactly the keys
+   *  in `delete`, after this returns.
+   */
+  settingsImportLegacy: (entries: LegacyEntryInput[]) =>
+    typedError<LegacyReportView, CommandError>(
+      __TAURI_INVOKE("settings_import_legacy", { entries }),
+    ),
+  /**
+   *  Waits up to 30 s for the change that was still being saved when its
+   *  command answered Busy, then returns whether one is still pending and the
+   *  settings now. The view asks again while `pending` is true.
+   */
+  settingsSettled: () =>
+    typedError<SettledView_Serialize, CommandError>(__TAURI_INVOKE("settings_settled")),
+  /**  Resolves only effective connection metadata; never reads credentials or opens a link. */
+  inspectorContext: (projectId: string) =>
+    typedError<string, CommandError>(__TAURI_INVOKE("inspector_context", { projectId })),
+  /**  Lists TCP listeners owned by the current account after the user requests a scan. */
+  inspectorScanPorts: (projectId: string) =>
+    typedError<ListeningService[], CommandError>(
+      __TAURI_INVOKE("inspector_scan_ports", { projectId }),
+    ),
+  inspectorMutate: (projectId: string, scope: InspectorReadScope, action: InspectorAction) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("inspector_mutate", { projectId, scope, action }),
+    ),
+  /**
+   *  Saves editor text over the connection and root the file was read from,
+   *  with the staged replace of `fs_write`. A scope that changed since the read
+   *  is refused before any I/O, as for a read or a mutation. The text and its
+   *  metadata arrive as `fs_write`'s do: a raw body and the
+   *  `x-tauminus-fs-write` header.
+   *
+   *  With `expected`, the file is compared with it before staging and again
+   *  before the rename (ADR 0041). Without it the save never replaces a file:
+   *  Save as. An automatic save also passes the host's policy twice.
+   */
+  inspectorWrite: (request: TAURI_REQUEST) =>
+    typedError<InspectorSaveView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
+  inspectorRead: (
+    projectId: string,
+    scope: InspectorReadScope,
+    path: string,
+    onData: Channel<ArrayBuffer>,
+  ) =>
+    typedError<FsReadView, CommandError>(
+      __TAURI_INVOKE("inspector_read", { projectId, scope, path, onData }),
+    ),
+  inspectorReadRange: (
+    projectId: string,
+    scope: InspectorReadScope,
+    path: string,
+    range: InspectorRange,
+    onData: Channel<ArrayBuffer>,
+  ) =>
+    typedError<FsRangeView, CommandError>(
+      __TAURI_INVOKE("inspector_read_range", { projectId, scope, path, range, onData }),
+    ),
+  /**
+   *  Scan one bounded range on the backend. The caller can stop between ranges.
+   *  A short overlap counts matches starting in this range but ending in the next.
+   */
+  inspectorSearchRange: (
+    projectId: string,
+    scope: InspectorReadScope,
+    path: string,
+    offset: number,
+    query: string,
+    version: SearchVersion,
+  ) =>
+    typedError<SearchPageView, CommandError>(
+      __TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query, version }),
+    ),
+  /**
+   *  Queue a scoped project file into the selected local folder. The target
+   *  is never overwritten, including when two jobs select the same name.
+   */
+  inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) =>
+    typedError<number | null, CommandError>(
+      __TAURI_INVOKE("inspector_download", { projectId, scope, path }),
+    ),
+  agentUploadFile: (projectId: string, host: string | null) =>
+    typedError<[number, string] | null, CommandError>(
+      __TAURI_INVOKE("agent_upload_file", { projectId, host }),
+    ),
+  /**  Prepares the fixed, read-only pager helper for the currently selected project. */
+  inspectorPreparePager: (projectId: string, scope: InspectorReadScope) =>
+    typedError<string | null, CommandError>(
+      __TAURI_INVOKE("inspector_prepare_pager", { projectId, scope }),
+    ),
+  inspectorGitStatus: (projectId: string) =>
+    typedError<InspectorGitView, CommandError>(
+      __TAURI_INVOKE("inspector_git_status", { projectId }),
+    ),
+  inspectorGitDiff: (
+    projectId: string,
+    path: string,
+    staged: boolean,
+    onData: Channel<ArrayBuffer>,
+  ) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData }),
+    ),
+  inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) =>
+    typedError<BranchSnapshot, CommandError>(
+      __TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext }),
+    ),
+  inspectorBranchesSet: (
+    projectId: string,
+    paths: string[],
+    scopePath: string,
+    scopeContext: string,
+  ) =>
+    typedError<null, CommandError>(
+      __TAURI_INVOKE("inspector_branches_set", { projectId, paths, scopePath, scopeContext }),
+    ),
+  inspectorReveal: (projectId: string, path: string) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("inspector_reveal", { projectId, path })),
+  inspectorLinkTarget: (projectId: string, path: string) =>
+    typedError<LinkTargetView, CommandError>(
+      __TAURI_INVOKE("inspector_link_target", { projectId, path }),
+    ),
+  /**  Lists one directory inside a project root, sorted folders-first. */
+  fsList: (projectId: string, path: string, liveOnly: boolean | null) =>
+    typedError<FsListingView, CommandError>(
+      __TAURI_INVOKE("fs_list", { projectId, path, liveOnly }),
+    ),
+  /**  Stats one path inside a project root. */
+  fsStat: (projectId: string, path: string, liveOnly: boolean | null) =>
+    typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_stat", { projectId, path, liveOnly })),
+  /**
+   *  Reads a file inside a project root. Editable text bytes stream over
+   *  `on_data` as raw `ArrayBuffer` chunks, never as JSON.
+   */
+  fsRead: (
+    projectId: string,
+    path: string,
+    encoding: string | null,
+    onData: Channel<ArrayBuffer>,
+    liveOnly: boolean | null,
+  ) =>
+    typedError<FsReadView, CommandError>(
+      __TAURI_INVOKE("fs_read", { projectId, path, encoding, onData, liveOnly }),
+    ),
+  /**
+   *  Reads a bounded byte range of a read-only file up to 100 MiB and streams
+   *  the raw bytes over `on_data` (`ArrayBuffer`).
+   */
+  fsReadRange: (
+    projectId: string,
+    path: string,
+    offset: number | null,
+    length: number | null,
+    onData: Channel<ArrayBuffer>,
+    liveOnly: boolean | null,
+  ) =>
+    typedError<FsRangeView, CommandError>(
+      __TAURI_INVOKE("fs_read_range", { projectId, path, offset, length, onData, liveOnly }),
+    ),
+  /**
+   *  Writes UTF-8 LF text bytes received as a raw binary IPC request body
+   *  (`ArrayBuffer` / `Uint8Array`, metadata in `x-tauminus-fs-write` header)
+   *  via staged atomic replace.
+   */
+  fsWrite: (request: TAURI_REQUEST) =>
+    typedError<FsWriteView, CommandError>(__TAURI_INVOKE("fs_write", { request })),
+  /**  Creates a new empty file or directory inside a project root. */
+  fsCreate: (projectId: string, path: string, kind: CreateKindSpec) =>
+    typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_create", { projectId, path, kind })),
+  /**  Renames or moves an entry inside a project root. */
+  fsRename: (projectId: string, from: string, to: string, replace: boolean) =>
+    typedError<FsEntryView, CommandError>(
+      __TAURI_INVOKE("fs_rename", { projectId, from, to, replace }),
+    ),
+  /**  Copies a regular file inside a project root via staged atomic rename. */
+  fsCopy: (projectId: string, from: string, to: string, replace: boolean) =>
+    typedError<FsEntryView, CommandError>(
+      __TAURI_INVOKE("fs_copy", { projectId, from, to, replace }),
+    ),
+  gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) =>
+    typedError<GitStatusView_Serialize, CommandError>(
+      __TAURI_INVOKE("git_status", { projectId, trigger, withCounts }),
+    ),
+  gitDiff: (
+    projectId: string,
+    path: string,
+    scope: "head" | "tabHead" | "staged" | "unstaged" | null,
+  ) =>
+    typedError<GitDiffView_Serialize, CommandError>(
+      __TAURI_INVOKE("git_diff", { projectId, path, scope }),
+    ),
+  gitDiffNotesList: (projectId: string) =>
+    typedError<DiffNoteView[], CommandError>(__TAURI_INVOKE("git_diff_notes_list", { projectId })),
+  gitDiffNotesSave: (note: SaveDiffNoteSpec) =>
+    typedError<DiffNoteView, CommandError>(__TAURI_INVOKE("git_diff_notes_save", { note })),
+  gitDiffNotesDelete: (projectId: string, id: string) =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("git_diff_notes_delete", { projectId, id })),
+  gitDiffNotesPrepareSend: (projectId: string) =>
+    typedError<
+      {
+        payload: string;
+        notes: DiffNoteVersionSpec[];
+      } | null,
+      CommandError
+    >(__TAURI_INVOKE("git_diff_notes_prepare_send", { projectId })),
+  gitDiffNotesConsume: (projectId: string, notes: DiffNoteVersionSpec[]) =>
+    typedError<number, CommandError>(
+      __TAURI_INVOKE("git_diff_notes_consume", { projectId, notes }),
+    ),
+  gitStage: (projectId: string, paths: string[]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
+  gitUnstage: (projectId: string, paths: string[]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
+  gitCommit: (projectId: string, message: string, amend: boolean | null) =>
+    typedError<GitCommitView, CommandError>(
+      __TAURI_INVOKE("git_commit", { projectId, message, amend }),
+    ),
+  /**  Pushes the current branch to its upstream, never forced. */
+  gitPush: (projectId: string) =>
+    typedError<GitPushView, CommandError>(__TAURI_INVOKE("git_push", { projectId })),
+  /**  Returns tracked files to HEAD; their local changes are lost. */
+  gitRollback: (projectId: string, paths: string[]) =>
+    typedError<null, CommandError>(__TAURI_INVOKE("git_rollback", { projectId, paths })),
+  /**  The last commit's message, for an amend to start from. */
+  gitHeadMessage: (projectId: string) =>
+    typedError<string | null, CommandError>(__TAURI_INVOKE("git_head_message", { projectId })),
+  /**
+   *  Which of `paths` (repository-relative) Git ignores, so the Files tree
+   *  dims them. The entries of one listed folder at a time.
+   */
+  gitIgnored: (projectId: string, paths: string[]) =>
+    typedError<string[], CommandError>(__TAURI_INVOKE("git_ignored", { projectId, paths })),
+  appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
+  appLifecycleWatch: (events: Channel<LifecycleEvent>) =>
+    __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
+  appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
+  appWindowToggleMaximize: () =>
+    typedError<boolean, CommandError>(__TAURI_INVOKE("app_window_toggle_maximize")),
+  appWindowCloseRequest: () =>
+    typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
+  appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
+  appQuitRequest: () => __TAURI_INVOKE<void>("app_quit_request"),
+  appQuitConfirm: () => __TAURI_INVOKE<void>("app_quit_confirm"),
 };
 
 /* Types */
@@ -1132,98 +1918,106 @@ export const commands = {
  *  the view applied.
  */
 export type AckSpec = {
-	id: number,
-	revision: number,
+  id: number;
+  revision: number;
 };
 
 /**  What a rule does when it matches. */
-export type ActionSpec = 
-/**  Colours the match where it shows. */
-{ kind: "highlight"; style: StyleSpec } | 
-/**
- *  Tells the user: in the app, and from the system while the window is
- *  in the back.
- */
-{ kind: "notify" } | 
-/**  Keeps the line, for the user to read and copy. */
-{ kind: "capture" } | 
-/**  Types `text`, then Enter if `enter`, as the user would. */
-{ kind: "send"; text: string; enter: boolean };
+export type ActionSpec =
+  /**  Colours the match where it shows. */
+  | { kind: "highlight"; style: StyleSpec }
+  /**
+   *  Tells the user: in the app, and from the system while the window is
+   *  in the back.
+   */
+  | { kind: "notify" }
+  /**  Keeps the line, for the user to read and copy. */
+  | { kind: "capture" }
+  /**  Types `text`, then Enter if `enter`, as the user would. */
+  | { kind: "send"; text: string; enter: boolean };
 
 /**  A recording in progress, and the pane's session. */
 export type ActiveRecording = {
-	session: SessionHandle,
-	recording: RecordingView,
+  session: SessionHandle;
+  recording: RecordingView;
 };
 
 /**  What the agent does now (spec 2.1). The same words everywhere (2.3-R9). */
 export type ActivityView = "starting" | "working" | "needsInput" | "idle" | "unknown";
 
 /**  How a project the user adds came to be. */
-export type AddOrigin = "manual" | "assignSession" | 
-/**
- *  A Herdr space the tree showed, kept as a project when the user acts on
- *  it (spec 5-R5). Needs `space`.
- */
-"herdr";
+export type AddOrigin =
+  | "manual"
+  | "assignSession"
+  /**
+   *  A Herdr space the tree showed, kept as a project when the user acts on
+   *  it (spec 5-R5). Needs `space`.
+   */
+  | "herdr";
 
 /**  A project just added. */
 export type AddedProjectView = {
-	projects: ProjectView[],
-	added: ProjectView,
-	/**  `null` for a folder outside a repository, or when Git is missing. */
-	git: GitView | null,
+  projects: ProjectView[];
+  added: ProjectView;
+  /**  `null` for a folder outside a repository, or when Git is missing. */
+  git: GitView | null;
 };
 
 /**  Answer keys belong to one live input stream and one prompt revision. */
 export type AgentAnswersView = {
-	session: string,
-	revision: string,
-	keys: ([string, string])[],
+  session: string;
+  revision: string;
+  keys: [string, string][];
 };
 
 export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
 
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
-	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
-	id: string,
-	name: string,
-	launch: SupportView,
-	guardedLaunch: SupportView,
-	status: StatusSourceView,
-	/**  What limits the status source. */
-	statusNote: string | null,
-	structured: SupportView,
-	resume: SupportView,
-	preToolHook: SupportView,
+  /**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
+  id: string;
+  name: string;
+  launch: SupportView;
+  guardedLaunch: SupportView;
+  status: StatusSourceView;
+  /**  What limits the status source. */
+  statusNote: string | null;
+  structured: SupportView;
+  resume: SupportView;
+  preToolHook: SupportView;
 };
 
 export type AgentEvidenceView = {
-	source: EvidenceSourceView,
-	observedMs: number | null,
-	text: string,
-	rule: string | null,
-	version: number | null,
+  source: EvidenceSourceView;
+  observedMs: number | null;
+  text: string;
+  rule: string | null;
+  version: number | null;
 };
 
 export type AgentExplanationView = {
-	confirmed: AgentEvidenceView,
-	disagreement: AgentEvidenceView | null,
-	cause: string | null,
+  confirmed: AgentEvidenceView;
+  disagreement: AgentEvidenceView | null;
+  cause: string | null;
 };
 
 export type AgentInputConfirmationView = {
-	key: AgentKeyView,
-	stamp: string,
+  key: AgentKeyView;
+  stamp: string;
 };
 
-export type AgentInputGateView = { kind: "allowed" } | { kind: "skipped"; reason: string; confirmation: AgentInputConfirmationView | null; 
-/**
- *  Only the queue or the transport stood in the way: the same write
- *  may succeed once the caller has checked its target again.
- */
-busy: boolean };
+export type AgentInputGateView =
+  | { kind: "allowed" }
+  | {
+      kind: "skipped";
+      reason: string;
+      confirmation: AgentInputConfirmationView | null;
+      /**
+       *  Only the queue or the transport stood in the way: the same write
+       *  may succeed once the caller has checked its target again.
+       */
+      busy: boolean;
+    };
 
 /**
  *  What the view decided an automatic write on, for one pane's session:
@@ -1231,10 +2025,10 @@ busy: boolean };
  *  belongs to the line shown.
  */
 export type AgentInputGuardView = {
-	session: SessionHandle,
-	epoch: number,
-	/**  Bytes of output parsed; a count below 2^53. */
-	seen: number | null,
+  session: SessionHandle;
+  epoch: number;
+  /**  Bytes of output parsed; a count below 2^53. */
+  seen: number | null;
 };
 
 /**
@@ -1242,10 +2036,10 @@ export type AgentInputGuardView = {
  *  runtime gave the session. Opaque to the view, which compares keys whole.
  */
 export type AgentKeyView = {
-	/**  The saved host; `null` for this computer. */
-	hostId: string | null,
-	instance: string,
-	runtimeId: string,
+  /**  The saved host; `null` for this computer. */
+  hostId: string | null;
+  instance: string;
+  runtimeId: string;
 };
 
 /**
@@ -1258,167 +2052,191 @@ export type AgentListEventView = AgentListEventView_Serialize | AgentListEventVi
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView_Deserialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Deserialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
+export type AgentListEventView_Deserialize =
+  | ({ kind: "rows"; rows: AgentRowView_Deserialize[] } & {
+      attention?: never;
+      key?: never;
+      row?: never;
+    })
+  | ({ kind: "row"; row: AgentRowView_Deserialize; attention?: AgentAttentionView | null } & {
+      key?: never;
+      rows?: never;
+    })
+  | ({ kind: "removed"; key: AgentKeyView } & { attention?: never; row?: never; rows?: never });
 
 /**
  *  What the list stream sends: every row first, and again after the view
  *  fell behind; then one change per update.
  */
-export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
+export type AgentListEventView_Serialize =
+  | ({ kind: "rows"; rows: AgentRowView_Serialize[] } & {
+      attention?: never;
+      key?: never;
+      row?: never;
+    })
+  | ({ kind: "row"; row: AgentRowView_Serialize; attention?: AgentAttentionView | null } & {
+      key?: never;
+      rows?: never;
+    })
+  | ({ kind: "removed"; key: AgentKeyView } & { attention?: never; row?: never; rows?: never });
 
 /**  One agent session of the Agents list. */
 export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
 
 /**  One agent session of the Agents list. */
 export type AgentRowView_Deserialize = {
-	agent?: string | null,
-	guardHeld?: boolean | null,
-	launchMode?: LaunchModeView | null,
-	guardedFullAccess?: boolean,
-	/**  The helper acknowledged this exact launch on its original broker run. */
-	guardRegistrationConfirmed?: boolean | null,
-	key: AgentKeyView,
-	/**  The agent CLI's id; `null` for a session found without a launch. */
-	cli: string | null,
-	projectId: string | null,
-	activity: ActivityView,
-	inputKind: InputKindView | null,
-	/**  Display text supplied by the current request, when available. */
-	question: string | null,
-	/**  Single-key answers explicitly supplied by this question. */
-	answers?: AgentAnswersView | null,
-	/**  When this question text first appeared, on the host's clock. */
-	askedMs: number | null,
-	result: TurnResultView | null,
-	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
-	resultSerial: string,
-	source: EvidenceSourceView | null,
-	explanation: AgentExplanationView | null,
-	/**
-	 *  Evidence may have been missed: a lost link, a detach or a journal
-	 *  gap. The status may be cached.
-	 */
-	stale: boolean,
-	/**  When the status last changed, on the host's clock. */
-	changedMs: number | null,
-	/**  When the host last confirmed the status, including a repeated report. */
-	confirmedMs: number | null,
-	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
-	unseen: boolean,
-	/**  Present for a result the phone has not shown. */
-	phoneUnseen?: boolean | null,
-	/**  Changes on fresh status evidence after a local cancel request. */
-	cancelReport: number,
-	/**  The agent CLI's conversation id, to resume it; never the identity. */
-	conversation: string | null,
-	/**  What reports status on the session's host. */
-	tracked: string,
-	/**
-	 *  The tmux pane the agent runs in (`%N` without the `%`), or `null` when
-	 *  it is not known: the pane a row focuses among its tab's panes.
-	 */
-	pane: number | null,
-	/**
-	 *  Stable chronological sort key, compared lexically. A tmux session number
-	 *  breaks ties only within its host and server.
-	 */
-	startOrder: string,
+  agent?: string | null;
+  guardHeld?: boolean | null;
+  launchMode?: LaunchModeView | null;
+  guardedFullAccess?: boolean;
+  /**  The helper acknowledged this exact launch on its original broker run. */
+  guardRegistrationConfirmed?: boolean | null;
+  key: AgentKeyView;
+  /**  The agent CLI's id; `null` for a session found without a launch. */
+  cli: string | null;
+  projectId: string | null;
+  activity: ActivityView;
+  inputKind: InputKindView | null;
+  /**  Display text supplied by the current request, when available. */
+  question: string | null;
+  /**  Single-key answers explicitly supplied by this question. */
+  answers?: AgentAnswersView | null;
+  /**  When this question text first appeared, on the host's clock. */
+  askedMs: number | null;
+  result: TurnResultView | null;
+  /**  The exact turn-end serial, encoded as decimal for JavaScript. */
+  resultSerial: string;
+  source: EvidenceSourceView | null;
+  explanation: AgentExplanationView | null;
+  /**
+   *  Evidence may have been missed: a lost link, a detach or a journal
+   *  gap. The status may be cached.
+   */
+  stale: boolean;
+  /**  When the status last changed, on the host's clock. */
+  changedMs: number | null;
+  /**  When the host last confirmed the status, including a repeated report. */
+  confirmedMs: number | null;
+  attached: boolean;
+  /**  A Completed or Failed result this device has not shown. */
+  unseen: boolean;
+  /**  Present for a result the phone has not shown. */
+  phoneUnseen?: boolean | null;
+  /**  Changes on fresh status evidence after a local cancel request. */
+  cancelReport: number;
+  /**  The agent CLI's conversation id, to resume it; never the identity. */
+  conversation: string | null;
+  /**  What reports status on the session's host. */
+  tracked: string;
+  /**
+   *  The tmux pane the agent runs in (`%N` without the `%`), or `null` when
+   *  it is not known: the pane a row focuses among its tab's panes.
+   */
+  pane: number | null;
+  /**
+   *  Stable chronological sort key, compared lexically. A tmux session number
+   *  breaks ties only within its host and server.
+   */
+  startOrder: string;
 };
 
 /**  One agent session of the Agents list. */
 export type AgentRowView_Serialize = {
-	agent?: string | null,
-	guardHeld?: boolean | null,
-	launchMode?: LaunchModeView | null,
-	guardedFullAccess?: boolean,
-	/**  The helper acknowledged this exact launch on its original broker run. */
-	guardRegistrationConfirmed?: boolean | null,
-	key: AgentKeyView,
-	/**  The agent CLI's id; `null` for a session found without a launch. */
-	cli: string | null,
-	projectId: string | null,
-	activity: ActivityView,
-	inputKind: InputKindView | null,
-	/**  Display text supplied by the current request, when available. */
-	question: string | null,
-	/**  Single-key answers explicitly supplied by this question. */
-	answers?: AgentAnswersView | null,
-	/**  When this question text first appeared, on the host's clock. */
-	askedMs: number | null,
-	result: TurnResultView | null,
-	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
-	resultSerial: string,
-	source: EvidenceSourceView | null,
-	explanation?: AgentExplanationView | null,
-	/**
-	 *  Evidence may have been missed: a lost link, a detach or a journal
-	 *  gap. The status may be cached.
-	 */
-	stale: boolean,
-	/**  When the status last changed, on the host's clock. */
-	changedMs: number | null,
-	/**  When the host last confirmed the status, including a repeated report. */
-	confirmedMs: number | null,
-	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
-	unseen: boolean,
-	/**  Present for a result the phone has not shown. */
-	phoneUnseen?: boolean | null,
-	/**  Changes on fresh status evidence after a local cancel request. */
-	cancelReport: number,
-	/**  The agent CLI's conversation id, to resume it; never the identity. */
-	conversation: string | null,
-	/**  What reports status on the session's host. */
-	tracked: string,
-	/**
-	 *  The tmux pane the agent runs in (`%N` without the `%`), or `null` when
-	 *  it is not known: the pane a row focuses among its tab's panes.
-	 */
-	pane: number | null,
-	/**
-	 *  Stable chronological sort key, compared lexically. A tmux session number
-	 *  breaks ties only within its host and server.
-	 */
-	startOrder: string,
+  agent?: string | null;
+  guardHeld?: boolean | null;
+  launchMode?: LaunchModeView | null;
+  guardedFullAccess?: boolean;
+  /**  The helper acknowledged this exact launch on its original broker run. */
+  guardRegistrationConfirmed?: boolean | null;
+  key: AgentKeyView;
+  /**  The agent CLI's id; `null` for a session found without a launch. */
+  cli: string | null;
+  projectId: string | null;
+  activity: ActivityView;
+  inputKind: InputKindView | null;
+  /**  Display text supplied by the current request, when available. */
+  question: string | null;
+  /**  Single-key answers explicitly supplied by this question. */
+  answers?: AgentAnswersView | null;
+  /**  When this question text first appeared, on the host's clock. */
+  askedMs: number | null;
+  result: TurnResultView | null;
+  /**  The exact turn-end serial, encoded as decimal for JavaScript. */
+  resultSerial: string;
+  source: EvidenceSourceView | null;
+  explanation?: AgentExplanationView | null;
+  /**
+   *  Evidence may have been missed: a lost link, a detach or a journal
+   *  gap. The status may be cached.
+   */
+  stale: boolean;
+  /**  When the status last changed, on the host's clock. */
+  changedMs: number | null;
+  /**  When the host last confirmed the status, including a repeated report. */
+  confirmedMs: number | null;
+  attached: boolean;
+  /**  A Completed or Failed result this device has not shown. */
+  unseen: boolean;
+  /**  Present for a result the phone has not shown. */
+  phoneUnseen?: boolean | null;
+  /**  Changes on fresh status evidence after a local cancel request. */
+  cancelReport: number;
+  /**  The agent CLI's conversation id, to resume it; never the identity. */
+  conversation: string | null;
+  /**  What reports status on the session's host. */
+  tracked: string;
+  /**
+   *  The tmux pane the agent runs in (`%N` without the `%`), or `null` when
+   *  it is not known: the pane a row focuses among its tab's panes.
+   */
+  pane: number | null;
+  /**
+   *  Stable chronological sort key, compared lexically. A tmux session number
+   *  breaks ties only within its host and server.
+   */
+  startOrder: string;
 };
 
 /**  What to start. */
 export type AgentStartView = {
-	/**  The saved host; `null` for this computer. */
-	hostId: string | null,
-	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
-	cli: string,
-	args: string[],
-	projectId: string | null,
-	folder: string | null,
-	/**  The executable of a custom command. */
-	executable: string | null,
+  /**  The saved host; `null` for this computer. */
+  hostId: string | null;
+  /**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
+  cli: string;
+  args: string[];
+  projectId: string | null;
+  folder: string | null;
+  /**  The executable of a custom command. */
+  executable: string | null;
 };
 
 /**  The user's reply to a prompt. */
-export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "secret"; value: string } | { kind: "responses"; values: string[] } | { kind: "cancel" };
+export type AnswerSpec =
+  | { kind: "trustHostKey"; remember: boolean }
+  | { kind: "secret"; value: string }
+  | { kind: "responses"; values: string[] }
+  | { kind: "cancel" };
 
 export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
 
 /**  A call that waits for the user, once. */
 export type ApprovalView = {
-	hostId: string,
-	/**
-	 *  The channel run and the broker's request id: a call is named by the two,
-	 *  and a run number is never used twice.
-	 */
-	run: string,
-	id: string,
-	/**  The policy revision the call was held under. */
-	revision: string,
-	/**  An Allow needs the typed host name; the name is not here. */
-	confirmRequired: boolean,
-	agent: string,
-	session: string | null,
-	cwd: string,
-	command: string,
-	findings: FindingView[],
+  hostId: string;
+  /**
+   *  The channel run and the broker's request id: a call is named by the two,
+   *  and a run number is never used twice.
+   */
+  run: string;
+  id: string;
+  /**  The policy revision the call was held under. */
+  revision: string;
+  /**  An Allow needs the typed host name; the name is not here. */
+  confirmRequired: boolean;
+  agent: string;
+  session: string | null;
+  cwd: string;
+  command: string;
+  findings: FindingView[];
 };
 
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
@@ -1428,84 +2246,102 @@ export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "pa
  *  since the epoch) and the SHA-256 of its bytes.
  */
 export type BaselineView = {
-	size: number | null,
-	modified: number | null,
-	sha256: string,
+  size: number | null;
+  modified: number | null;
+  sha256: string;
 };
 
 export type BookmarkSpec = {
-	atMs: number | null,
-	label: string,
-	comment: string,
+  atMs: number | null;
+  label: string;
+  comment: string;
 };
 
 export type BranchSnapshot = {
-	paths: string[],
-	maxCount: number,
-	maxPathBytes: number,
-	maxPathsBytes: number,
+  paths: string[];
+  maxCount: number;
+  maxPathBytes: number;
+  maxPathsBytes: number;
 };
 
-export type BrokerStateView = 
-/**  No broker runs for the host. */
-{ state: "none" } | { state: "starting" } | { state: "live" } | 
-/**  The channel ended; the next try is after a wait. */
-{ state: "waiting"; reason: string } | 
-/**  A retry cannot cure it. */
-{ state: "needsAttention"; reason: string } | 
-/**  The host cannot run a broker until the user acts. */
-{ state: "blocked"; reason: string };
+export type BrokerStateView =
+  /**  No broker runs for the host. */
+  | { state: "none" }
+  | { state: "starting" }
+  | { state: "live" }
+  /**  The channel ended; the next try is after a wait. */
+  | { state: "waiting"; reason: string }
+  /**  A retry cannot cure it. */
+  | { state: "needsAttention"; reason: string }
+  /**  The host cannot run a broker until the user acts. */
+  | { state: "blocked"; reason: string };
 
 /**  One opened folder of the folder browser. */
 export type BrowseView = {
-	family: FamilyView,
-	path: string,
-	/**  `null` at a root. */
-	parent: string | null,
-	/**  From the root down to `path`. */
-	crumbs: CrumbView[],
-	/**  The project that already uses this folder. */
-	project: ProjectMarkView | null,
-	/**  Sorted by name, at most 5 000. */
-	folders: FolderView[],
-	/**  Folders found and not shown. */
-	more: number,
-	/**
-	 *  `false` when the host held too many entries to read them all, so
-	 *  folders may be neither shown nor counted.
-	 */
-	complete: boolean,
-	/**  Links that were not followed, so they are not shown. */
-	linksSkipped: number,
+  family: FamilyView;
+  path: string;
+  /**  `null` at a root. */
+  parent: string | null;
+  /**  From the root down to `path`. */
+  crumbs: CrumbView[];
+  /**  The project that already uses this folder. */
+  project: ProjectMarkView | null;
+  /**  Sorted by name, at most 5 000. */
+  folders: FolderView[];
+  /**  Folders found and not shown. */
+  more: number;
+  /**
+   *  `false` when the host held too many entries to read them all, so
+   *  folders may be neither shown nor counted.
+   */
+  complete: boolean;
+  /**  Links that were not followed, so they are not shown. */
+  linksSkipped: number;
 };
 
 export type CapabilityView = {
-	enabled: boolean,
-	needsUpdate: boolean,
-	reason: string | null,
+  enabled: boolean;
+  needsUpdate: boolean;
+  reason: string | null;
 };
 
 export type ChallengeFieldSpec = {
-	text: string,
-	echo: boolean,
+  text: string;
+  echo: boolean;
 };
 
-export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "transferMkdir"; interactive?: boolean; parent: string; name: string; local_source: boolean; source_sessions?: number[]; mode: number | null; modified?: number | null } | { kind: "sealDirectory"; id: number; children: number[] } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+export type ChangeSpec =
+  | { kind: "mkdir"; path: string }
+  | {
+      kind: "transferMkdir";
+      interactive?: boolean;
+      parent: string;
+      name: string;
+      local_source: boolean;
+      source_sessions?: number[];
+      mode: number | null;
+      modified?: number | null;
+    }
+  | { kind: "sealDirectory"; id: number; children: number[] }
+  | { kind: "removeFile"; path: string }
+  | { kind: "removeDir"; path: string }
+  | { kind: "rename"; from: string; to: string }
+  | { kind: "chmod"; path: string; mode: number };
 
 export type ChangeView = {
-	path: string,
-	status: string,
+  path: string;
+  status: string;
 };
 
 /**  Whose folder a typed path is checked for. */
-export type CheckFor = 
-/**
- *  A new project of a saved host, or of This computer when `host` is
- *  absent.
- */
-{ kind: "host"; host?: string | null } | 
-/**  A new folder for this project, on its own host. Its own folder passes. */
-{ kind: "project"; id: string };
+export type CheckFor =
+  /**
+   *  A new project of a saved host, or of This computer when `host` is
+   *  absent.
+   */
+  | { kind: "host"; host?: string | null }
+  /**  A new folder for this project, on its own host. Its own folder passes. */
+  | { kind: "project"; id: string };
 
 /**
  *  A login: the one a status was read under, or the one a host resolves to
@@ -1515,136 +2351,167 @@ export type CheckFor =
  *  any identity override, and `via` the jump hosts in order.
  */
 export type CheckedLoginView = {
-	binding: string,
-	endpoint: string,
-	via: string[],
+  binding: string;
+  endpoint: string;
+  via: string[];
 };
 
 export type ClashView = {
-	record: string,
-	field: string,
-	kept: string,
-	lost: string,
+  record: string;
+  field: string;
+  kept: string;
+  lost: string;
 };
 
 /**  Which OSC 52 clipboard operation the user is allowing. */
 export type ClipboardAccessSpec = "write" | "read";
 
 /**  Updated host settings after allowing clipboard access for a saved host. */
-export type ClipboardHostAllowView = ClipboardHostAllowView_Serialize | ClipboardHostAllowView_Deserialize;
+export type ClipboardHostAllowView =
+  | ClipboardHostAllowView_Serialize
+  | ClipboardHostAllowView_Deserialize;
 
 /**  Updated host settings after allowing clipboard access for a saved host. */
 export type ClipboardHostAllowView_Deserialize = {
-	hostId: string,
-	settings: SettingView_Deserialize[],
+  hostId: string;
+  settings: SettingView_Deserialize[];
 };
 
 /**  Updated host settings after allowing clipboard access for a saved host. */
 export type ClipboardHostAllowView_Serialize = {
-	hostId: string,
-	settings: SettingView_Serialize[],
+  hostId: string;
+  settings: SettingView_Serialize[];
 };
 
 /**  Which address a new host takes. */
 export type CloudAddress = "public" | "private";
 
 export type CloudAsk = {
-	provider: CloudProvider,
-	/**
-	 *  An AWS profile, a doctl context, an Azure subscription or a GCP
-	 *  project; none for the CLI's own default.
-	 */
-	scope: string | null,
-	address: CloudAddress,
+  provider: CloudProvider;
+  /**
+   *  An AWS profile, a doctl context, an Azure subscription or a GCP
+   *  project; none for the CLI's own default.
+   */
+  scope: string | null;
+  address: CloudAddress;
 };
 
 export type CloudCounts = {
-	add: number,
-	moved: number,
-	back: number,
-	gone: number,
-	skipped: number,
+  add: number;
+  moved: number;
+  back: number;
+  gone: number;
+  skipped: number;
 };
 
 export type CloudMachineAsk = CloudMachineAsk_Serialize | CloudMachineAsk_Deserialize;
 
 export type CloudMachineAsk_Deserialize = {
-	scope: CloudMachineScope,
-	worktree: string,
-	checkout?: string | null,
-	imageId: string,
-	instanceType: string,
-	subnetId: string,
-	securityGroupId: string,
-	keyName: string,
-	ttlHours: number,
-};
+  scope: CloudMachineScope;
+  worktree: string;
+  checkout?: string | null;
+  ttlHours: number;
+} & CloudMachineSettings;
 
 export type CloudMachineAsk_Serialize = {
-	scope: CloudMachineScope,
-	worktree: string,
-	checkout?: string | null,
-	imageId: string,
-	instanceType: string,
-	subnetId: string,
-	securityGroupId: string,
-	keyName: string,
-	ttlHours: number,
+  scope: CloudMachineScope;
+  worktree: string;
+  checkout?: string | null;
+  ttlHours: number;
+} & CloudMachineSettings;
+
+export type CloudMachineInventory =
+  | CloudMachineInventory_Serialize
+  | CloudMachineInventory_Deserialize;
+
+export type CloudMachineInventory_Deserialize = {
+  machines: CloudMachineView_Deserialize[];
+  incomplete: boolean;
 };
 
-export type CloudMachineInventory = {
-	machines: CloudMachineView[],
-	incomplete: boolean,
+export type CloudMachineInventory_Serialize = {
+  machines: CloudMachineView_Serialize[];
+  incomplete: boolean;
 };
 
-export type CloudMachineScope = {
-	profile: string,
-	account: string,
-	region: string,
-};
+/**  The original AWS object remains valid in saved reservations and IPC requests. */
+export type CloudMachineScope = Ec2Scope | GceScope;
+
+export type CloudMachineSettings =
+  | ({
+      imageId: string;
+      instanceType: string;
+      subnetId: string;
+      securityGroupId: string;
+      keyName: string;
+    } & { machineType?: never; subnet?: never })
+  | ({ machineType: string; subnet: string } & {
+      imageId?: never;
+      instanceType?: never;
+      keyName?: never;
+      securityGroupId?: never;
+      subnetId?: never;
+    });
 
 export type CloudMachineSshView = {
-	address: string,
-	hostKey: string,
-	configPath: string,
+  address: string;
+  hostKey: string;
+  configPath: string;
 };
 
-export type CloudMachineView = {
-	scope: CloudMachineScope,
-	worktree: string,
-	projectId?: string | null,
-	checkout?: string | null,
-	instanceId: string,
-	clientToken: string,
-	expiresAt: number,
-	address: string | null,
+export type CloudMachineView = CloudMachineView_Serialize | CloudMachineView_Deserialize;
+
+export type CloudMachineView_Deserialize = {
+  scope: CloudMachineScope;
+  worktree: string;
+  projectId?: string | null;
+  checkout?: string | null;
+  instanceId: string;
+  clientToken: string;
+  expiresAt: number;
+  address: string | null;
+  cleanupReason?: string | null;
+  originalInstanceId?: string | null;
+};
+
+export type CloudMachineView_Serialize = {
+  scope: CloudMachineScope;
+  worktree: string;
+  projectId: string | null;
+  checkout: string | null;
+  instanceId: string;
+  clientToken: string;
+  expiresAt: number;
+  address: string | null;
+  cleanupReason?: string | null;
+  originalInstanceId?: string | null;
 };
 
 export type CloudMoved = {
-	label: string,
-	from: string,
-	to: string,
+  label: string;
+  from: string;
+  to: string;
 };
 
 export type CloudPlanned = {
-	label: string,
-	address: string,
-	region: string,
+  label: string;
+  address: string;
+  region: string;
 };
 
 /**  What an import would do, for the user to accept by `token`. */
 export type CloudPreview = {
-	previewId: number,
-	/**  The program that ran, so the user sees which. */
-	program: string,
-	account: string,
-	add: CloudPlanned[],
-	moved: CloudMoved[],
-	back: string[],
-	gone: string[],
-	skipped: CloudSkipped[],
-	/**  How many of each there are in all, past what is shown. */
-	counts: CloudCounts,
+  previewId: number;
+  /**  The program that ran, so the user sees which. */
+  program: string;
+  account: string;
+  add: CloudPlanned[];
+  moved: CloudMoved[];
+  back: string[];
+  gone: string[];
+  skipped: CloudSkipped[];
+  /**  How many of each there are in all, past what is shown. */
+  counts: CloudCounts;
 };
 
 /**  The provider asked. */
@@ -1652,319 +2519,443 @@ export type CloudProvider = "ec2" | "lightsail" | "digitalOcean" | "azure" | "gc
 
 /**  What an import did. */
 export type CloudResult = {
-	moved: number,
-	back: number,
-	gone: number,
-	result: ImportResult,
+  moved: number;
+  back: number;
+  gone: number;
+  result: ImportResult;
 };
 
 export type CloudSkipped = {
-	name: string,
-	reason: string,
+  name: string;
+  reason: string;
 };
 
 export type CommandError = {
-	code: ErrorCode,
-	message: string,
-	/**
-	 *  For a failed connect, which of the eight classes of spec 4.3 it is,
-	 *  so the pane names the real cause rather than one per code.
-	 */
-	class?: ErrorClassView | null,
+  code: ErrorCode;
+  message: string;
+  /**
+   *  For a failed connect, which of the eight classes of spec 4.3 it is,
+   *  so the pane names the real cause rather than one per code.
+   */
+  class?: ErrorClassView | null;
 };
 
 export type ConflictChoiceSpec = "replace" | "skip" | "keepBoth";
 
-export type ConnectionView = { kind: "connecting"; 
-/**  The link is up and the host's current state is being read. */
-syncing: boolean } | { kind: "connected" } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null; reason: string; class: ErrorClassView } | { kind: "needsAttention"; reason: string; retryAtMs: number | null; class: ErrorClassView } | { kind: "unreachable"; sinceMs: number | null; reason: string; class: ErrorClassView } | { kind: "disabled" };
+export type ConnectionView =
+  | {
+      kind: "connecting";
+      /**  The link is up and the host's current state is being read. */
+      syncing: boolean;
+    }
+  | { kind: "connected" }
+  | {
+      kind: "reconnecting";
+      attempt: number;
+      retryAtMs: number | null;
+      reason: string;
+      class: ErrorClassView;
+    }
+  | { kind: "needsAttention"; reason: string; retryAtMs: number | null; class: ErrorClassView }
+  | { kind: "unreachable"; sinceMs: number | null; reason: string; class: ErrorClassView }
+  | { kind: "disabled" };
 
 export type ConversationSpec = ConversationSpec_Serialize | ConversationSpec_Deserialize;
 
 export type ConversationSpec_Deserialize = {
-	cli: string,
-	id: string,
-	/**  Null explicitly identifies This computer. */
-	hostId: string | null,
+  cli: string;
+  id: string;
+  /**  Null explicitly identifies This computer. */
+  hostId: string | null;
 };
 
 export type ConversationSpec_Serialize = {
-	cli: string,
-	id: string,
-	/**  Null explicitly identifies This computer. */
-	hostId: string | null,
+  cli: string;
+  id: string;
+  /**  Null explicitly identifies This computer. */
+  hostId: string | null;
 };
 
 export type CreateKindSpec = "file" | "dir";
 
 /**  The identity of a session a create made before it failed. */
 export type CreatedSessionView = {
-	key: SessionKeyView,
-	witness: number | null,
+  key: SessionKeyView;
+  witness: number | null;
 };
 
 /**  One step of the path above an opened folder. */
 export type CrumbView = {
-	/**  The folder's own name; the whole root for a root. */
-	name: string,
-	path: string,
+  /**  The folder's own name; the whole root for a root. */
+  name: string;
+  path: string;
+};
+
+export type CsvColumn = {
+  name: string;
+  field: CsvField | null;
+  locked: boolean;
+};
+
+/**  CSV field names exposed by desktop IPC. */
+export type CsvField =
+  | "name"
+  | "host"
+  | "port"
+  | "user"
+  | "group"
+  | "protocol"
+  | "id"
+  | "parent"
+  | "nodeType";
+
+export type CsvImported = {
+  folderChangeCount: number;
+  folderChanges: string[];
+  result: ImportResult;
+  ignoredFields: string[];
+  omittedColumns: number;
+  omittedRows: number;
+};
+
+export type CsvPreview = CsvPreview_Serialize | CsvPreview_Deserialize;
+
+export type CsvPreview_Deserialize = {
+  previewId: number;
+  columns: CsvColumn[];
+  rows: CsvRow[];
+  changedIdentities?: string[];
+  omittedRows: number;
+  omittedColumns: number;
+};
+
+export type CsvPreview_Serialize = {
+  previewId: number;
+  columns: CsvColumn[];
+  rows: CsvRow[];
+  changedIdentities?: string[];
+  omittedRows: number;
+  omittedColumns: number;
+};
+
+export type CsvRow = {
+  sourceItem: number;
+  name: string;
+  address: string;
+  user: string | null;
+  identity: string | null;
+  port: number;
+  group: string[];
+  folderAvailable: boolean;
+  folderShortened: boolean;
+  keyOmitted: boolean;
+  problem: string | null;
 };
 
 export type DependencyActionView = "install" | "update";
 
-export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailable" | "unsupported" | "unknown" | "checkFailed";
+export type DependencyStatusView =
+  | "notInstalled"
+  | "upToDate"
+  | "updateAvailable"
+  | "unsupported"
+  | "unknown"
+  | "checkFailed";
 
 export type DiffNoteSideSpec = "old" | "new";
 
 export type DiffNoteVersionSpec = {
-	id: string,
-	revision: number,
+  id: string;
+  revision: number;
 };
 
 export type DiffNoteView = {
-	id: string,
-	projectId: string,
-	path: string,
-	side: DiffNoteSideSpec,
-	startLine: number,
-	endLine: number,
-	quoted: string,
-	body: string,
-	createdMs: number,
-	revision: number,
+  id: string;
+  projectId: string;
+  path: string;
+  side: DiffNoteSideSpec;
+  startLine: number;
+  endLine: number;
+  quoted: string;
+  body: string;
+  createdMs: number;
+  revision: number;
 };
 
 /**  Which way an offer's files go. */
-export type Direction = 
-/**  The host sends (`sz`): the user receives. */
-"receive" | 
-/**  The host takes (`rz`): the user sends. */
-"send";
+export type Direction =
+  /**  The host sends (`sz`): the user receives. */
+  | "receive"
+  /**  The host takes (`rz`): the user sends. */
+  | "send";
 
-export type DirectionSpec = "download" | "upload" | 
-/**  From one host to another, through this machine. */
-"copy";
+export type DirectionSpec =
+  | "download"
+  | "upload"
+  /**  From one host to another, through this machine. */
+  | "copy";
 
 /**  One change to the server's files. */
 export type DirectoryWork = {
-	id: number,
-	workPath: string,
+  id: number;
+  workPath: string;
 };
 
 export type DiscoveryView = DiscoveryView_Serialize | DiscoveryView_Deserialize;
 
 export type DiscoveryView_Deserialize = {
-	name: string,
-	path: string,
-	version: string | null,
-	distroId?: string | null,
-	signedIn: string,
-	login: boolean,
-	args: string[],
-	observedMs: number | null,
+  name: string;
+  path: string;
+  version: string | null;
+  distroId?: string | null;
+  signedIn: string;
+  login: boolean;
+  args: string[];
+  observedMs: number | null;
 };
 
 export type DiscoveryView_Serialize = {
-	name: string,
-	path: string,
-	version: string | null,
-	distroId?: string | null,
-	signedIn: string,
-	login: boolean,
-	args: string[],
-	observedMs: number | null,
+  name: string;
+  path: string;
+  version: string | null;
+  distroId?: string | null;
+  signedIn: string;
+  login: boolean;
+  args: string[];
+  observedMs: number | null;
 };
 
 export type DroppedFiles = DroppedFiles_Serialize | DroppedFiles_Deserialize;
 
 export type DroppedFiles_Deserialize = {
-	paths: string[],
-	error: string | null,
-	/**  Where they were dropped, in CSS pixels from the window's top left. */
-	x: number | null,
-	y: number | null,
+  paths: string[];
+  error: string | null;
+  /**  Where they were dropped, in CSS pixels from the window's top left. */
+  x: number | null;
+  y: number | null;
 };
 
 export type DroppedFiles_Serialize = {
-	paths: string[],
-	error?: string | null,
-	/**  Where they were dropped, in CSS pixels from the window's top left. */
-	x: number | null,
-	y: number | null,
+  paths: string[];
+  error?: string | null;
+  /**  Where they were dropped, in CSS pixels from the window's top left. */
+  x: number | null;
+  y: number | null;
+};
+
+export type Ec2Scope = {
+  profile: string;
+  account: string;
+  region: string;
 };
 
 /**  A character set a host's shell may speak, by its WHATWG name. */
-export type EncodingSpec = "UTF-8" | "windows-1252" | "windows-1251" | "KOI8-R" | "ISO-8859-2" | "Shift_JIS" | "EUC-JP" | "gb18030" | "Big5" | "EUC-KR";
+export type EncodingSpec =
+  | "UTF-8"
+  | "windows-1252"
+  | "windows-1251"
+  | "KOI8-R"
+  | "ISO-8859-2"
+  | "Shift_JIS"
+  | "EUC-JP"
+  | "gb18030"
+  | "Big5"
+  | "EUC-KR";
 
-export type EndView = 
-/**  The server ran the kill. A scan confirms it. */
-"requested" | 
-/**  No server runs: the session is gone, and this call killed nothing. */
-"alreadyGone";
+export type EndView =
+  /**  The server ran the kill. A scan confirms it. */
+  | "requested"
+  /**  No server runs: the session is gone, and this call killed nothing. */
+  | "alreadyGone";
 
 /**  `user@host:port` as the view sends it. */
 export type EndpointSpec = {
-	/**  Empty means the local user name, as `ssh` does. */
-	user: string,
-	host: string,
-	port: number,
+  /**  Empty means the local user name, as `ssh` does. */
+  user: string;
+  host: string;
+  port: number;
 };
 
-export type EntryKindSpec = "file" | "dir" | "link" | "other" | "noAccess" | 
-/**  The server left the type out. */
-"unknown";
+export type EntryKindSpec =
+  | "file"
+  | "dir"
+  | "link"
+  | "other"
+  | "noAccess"
+  /**  The server left the type out. */
+  | "unknown";
 
 /**  One entry of a folder, here or on the server. */
 export type EntryView = EntryView_Serialize | EntryView_Deserialize;
 
 /**  One entry of a folder, here or on the server. */
 export type EntryView_Deserialize = {
-	/**  As the system or the server named it; shown as text only. */
-	name: string,
-	kind: EntryKindSpec,
-	/**  Bytes; a JS number is exact up to 8 PiB. */
-	size: number | null,
-	/**  Seconds since the epoch. */
-	modified: number | null,
-	digest: string | null,
-	canReplace: boolean | null,
-	mode: number | null,
+  /**  As the system or the server named it; shown as text only. */
+  name: string;
+  kind: EntryKindSpec;
+  /**  Bytes; a JS number is exact up to 8 PiB. */
+  size: number | null;
+  /**  Seconds since the epoch. */
+  modified: number | null;
+  digest: string | null;
+  canReplace: boolean | null;
+  mode: number | null;
 };
 
 /**  One entry of a folder, here or on the server. */
 export type EntryView_Serialize = {
-	/**  As the system or the server named it; shown as text only. */
-	name: string,
-	kind: EntryKindSpec,
-	/**  Bytes; a JS number is exact up to 8 PiB. */
-	size: number | null,
-	/**  Seconds since the epoch. */
-	modified: number | null,
-	digest?: string | null,
-	canReplace?: boolean | null,
-	mode: number | null,
+  /**  As the system or the server named it; shown as text only. */
+  name: string;
+  kind: EntryKindSpec;
+  /**  Bytes; a JS number is exact up to 8 PiB. */
+  size: number | null;
+  /**  Seconds since the epoch. */
+  modified: number | null;
+  digest?: string | null;
+  canReplace?: boolean | null;
+  mode: number | null;
 };
 
 /**  One environment variable, as OpenSSH `SetEnv NAME=value`. */
 export type EnvSpec = {
-	name: string,
-	value: string,
+  name: string;
+  value: string;
 };
 
 /**  The eight connection error classes of spec 4.3. */
-export type ErrorClassView = "networkOrDns" | "timeout" | "authentication" | "hostKey" | "proxyOrJump" | "missingPermission" | "runtimeNeedsUpdate" | "unsupportedPlatform";
+export type ErrorClassView =
+  | "networkOrDns"
+  | "timeout"
+  | "authentication"
+  | "hostKey"
+  | "proxyOrJump"
+  | "missingPermission"
+  | "runtimeNeedsUpdate"
+  | "unsupportedPlatform";
 
 /**
  *  Stable error codes the view can branch on. Messages are for logs and may
  *  change.
  */
-export type ErrorCode = "invalid_argument" | "not_found" | 
-/**  A tmux window a list offered is closed on the host now. */
-"window_gone" | 
-/**  A tmux window holds another pane than the one the view asked for. */
-"window_changed" | "limit_reached" | "launch_failed" | 
-/**  Could not reach the host: DNS, refused, timeout, proxy, or network. */
-"connect_failed" | 
-/**  The host key differs from the one on record. Never offered for trust. */
-"host_key_changed" | "host_key_revoked" | "auth_failed" | 
-/**
- *  A password manager did not give an identity's secret: it is locked,
- *  signed out, or its CLI is missing.
- */
-"secret_unavailable" | 
-/**  The user declined a prompt or closed it. */
-"cancelled" | "protocol_error" | 
-/**  The saved hosts could not be read or written. */
-"store_failed" | 
-/**  The vault must be unlocked first. */
-"vault_locked" | "wrong_password" | 
-/**  A system service, such as the OS keychain, is missing. */
-"unavailable" | 
-/**
- *  This host cannot do it: an old tmux, say. The view takes the
- *  plain way instead.
- */
-"unsupported" | 
-/**
- *  The host has no runtime to run the session: tmux is not installed,
- *  or not on the login shell's PATH. Installing it is the fix, not
- *  another platform.
- */
-"runtime_missing" | 
-/**
- *  tmux is on the host, and its client ended while the session was set
- *  up. Whether a session was made is known apart: a create that made one
- *  keeps its key.
- */
-"runtime_failed" | 
-/**
- *  The state of the session forbids it, such as a transfer that is
- *  still running.
- */
-"not_allowed" | 
-/**  An automatic editor write was refused by policy before it could replace the file. */
-"auto_save_refused" | 
-/**
- *  Another device changed this saved host: the view shows what a
- *  connect to it now does, and the user accepts it first.
- */
-"needs_review" | 
-/**  Something like it is running; try again when it ends. */
-"busy" | 
-/**
- *  A tunnel's port is held by another listener. The message names the
- *  holder when the OS says, and a free port nearby.
- */
-"port_in_use" | 
-/**  This account may not listen at the tunnel's address. */
-"bind_denied" | 
-/**  The server refused to listen for a remote rule. */
-"server_refused" | 
-/**
- *  The person must confirm first, such as before a preview of a prod
- *  host. Ask, then call again with the confirmation set.
- */
-"needs_confirmation" | 
-/**
- *  The value changed since the view read it, so a conditional write
- *  saved nothing. Read it again and retry.
- */
-"stale" | 
-/**
- *  The preview is off on this platform until its engine's isolation
- *  checks were run. The message says so.
- */
-"unsupported_platform" | 
-/**  A target file or directory already exists and replace was not allowed. */
-"already_exists" | 
-/**
- *  The transport or filesystem cannot replace the destination atomically
- *  without removing it first or changing ownership / detaching hard links.
- */
-"cannot_replace" | 
-/**  The host took longer than the limit to answer. Trying again may work. */
-"timed_out" | 
-/**
- *  The runtime instance or the witness a tab holds is not the one the
- *  host has now: the server restarted, or another session took the id.
- *  The tab keeps its place and offers a new session.
- */
-"session_changed" | 
-/**
- *  The runtime instance is the same and the session ended, or no server
- *  runs. The tab keeps its place and offers a new session.
- */
-"session_gone" | 
-/**
- *  The host could not be asked, or its answer cannot be trusted. The tab
- *  keeps its state and offers Retry.
- */
-"check_failed" | 
-/**
- *  A request was sent and its result is not known. It is never repeated
- *  by itself.
- */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
+export type ErrorCode =
+  | "invalid_argument"
+  | "not_found"
+  /**  A tmux window a list offered is closed on the host now. */
+  | "window_gone"
+  /**  A tmux window holds another pane than the one the view asked for. */
+  | "window_changed"
+  | "limit_reached"
+  | "launch_failed"
+  /**  Could not reach the host: DNS, refused, timeout, proxy, or network. */
+  | "connect_failed"
+  /**  The host key differs from the one on record. Never offered for trust. */
+  | "host_key_changed"
+  | "host_key_revoked"
+  | "auth_failed"
+  /**
+   *  A password manager did not give an identity's secret: it is locked,
+   *  signed out, or its CLI is missing.
+   */
+  | "secret_unavailable"
+  /**  The user declined a prompt or closed it. */
+  | "cancelled"
+  | "protocol_error"
+  /**  The saved hosts could not be read or written. */
+  | "store_failed"
+  /**  The vault must be unlocked first. */
+  | "vault_locked"
+  | "wrong_password"
+  /**  A system service, such as the OS keychain, is missing. */
+  | "unavailable"
+  /**
+   *  This host cannot do it: an old tmux, say. The view takes the
+   *  plain way instead.
+   */
+  | "unsupported"
+  /**
+   *  The host has no runtime to run the session: tmux is not installed,
+   *  or not on the login shell's PATH. Installing it is the fix, not
+   *  another platform.
+   */
+  | "runtime_missing"
+  /**
+   *  tmux is on the host, and its client ended while the session was set
+   *  up. Whether a session was made is known apart: a create that made one
+   *  keeps its key.
+   */
+  | "runtime_failed"
+  /**
+   *  The state of the session forbids it, such as a transfer that is
+   *  still running.
+   */
+  | "not_allowed"
+  /**  An automatic editor write was refused by policy before it could replace the file. */
+  | "auto_save_refused"
+  /**
+   *  Another device changed this saved host: the view shows what a
+   *  connect to it now does, and the user accepts it first.
+   */
+  | "needs_review"
+  /**  Something like it is running; try again when it ends. */
+  | "busy"
+  /**
+   *  A tunnel's port is held by another listener. The message names the
+   *  holder when the OS says, and a free port nearby.
+   */
+  | "port_in_use"
+  /**  This account may not listen at the tunnel's address. */
+  | "bind_denied"
+  /**  The server refused to listen for a remote rule. */
+  | "server_refused"
+  /**
+   *  The person must confirm first, such as before a preview of a prod
+   *  host. Ask, then call again with the confirmation set.
+   */
+  | "needs_confirmation"
+  /**
+   *  The value changed since the view read it, so a conditional write
+   *  saved nothing. Read it again and retry.
+   */
+  | "stale"
+  /**
+   *  The preview is off on this platform until its engine's isolation
+   *  checks were run. The message says so.
+   */
+  | "unsupported_platform"
+  /**  A target file or directory already exists and replace was not allowed. */
+  | "already_exists"
+  /**
+   *  The transport or filesystem cannot replace the destination atomically
+   *  without removing it first or changing ownership / detaching hard links.
+   */
+  | "cannot_replace"
+  /**  The host took longer than the limit to answer. Trying again may work. */
+  | "timed_out"
+  /**
+   *  The runtime instance or the witness a tab holds is not the one the
+   *  host has now: the server restarted, or another session took the id.
+   *  The tab keeps its place and offers a new session.
+   */
+  | "session_changed"
+  /**
+   *  The runtime instance is the same and the session ended, or no server
+   *  runs. The tab keeps its place and offers a new session.
+   */
+  | "session_gone"
+  /**
+   *  The host could not be asked, or its answer cannot be trusted. The tab
+   *  keeps its state and offers Retry.
+   */
+  | "check_failed"
+  /**
+   *  A request was sent and its result is not known. It is never repeated
+   *  by itself.
+   */
+  | "unconfirmed"
+  | "internal"
+  | "not_a_repository"
+  | "git_file_absent"
+  | "folder_unavailable";
 
 /**
  *  The source of the latest report that changed or confirmed the status.
@@ -1975,49 +2966,49 @@ export type EvidenceSourceView = "hook" | "osc7501" | "screen" | "weak" | "proce
 export type ExitFilterSpec = "any" | "success" | "failure";
 
 export type ExposedView = {
-	/**  0 for the host, then each group up to the top. */
-	level: number,
-	place: string,
-	field: string,
-	value: string,
+  /**  0 for the host, then each group up to the top. */
+  level: number;
+  place: string;
+  field: string;
+  value: string;
 };
 
 export type FailedTabView = {
-	id: string,
-	why: string,
-	/**
-	 *  `true` when saves write the tab back as stored; `false` when the
-	 *  store would refuse it, so the next save drops it.
-	 */
-	kept: boolean,
+  id: string;
+  why: string;
+  /**
+   *  `true` when saves write the tab back as stored; `false` when the
+   *  store would refuse it, so the next save drops it.
+   */
+  kept: boolean;
 };
 
 export type FailureView = {
-	/**  A fixed message from the closed set of reasons. */
-	message: string,
-	atMs: number | null,
+  /**  A fixed message from the closed set of reasons. */
+  message: string;
+  atMs: number | null;
 };
 
 export type FamilyView = "posix" | "windows";
 
 export type FileVersionSpec = {
-	digest: string,
-	size: string,
-	modified: string | null,
-	mode: number | null,
+  digest: string;
+  size: string;
+  modified: string | null;
+  mode: number | null;
 };
 
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
-	/**  The identity's name; `null` while the vault is locked. */
-	identity: string | null,
-	/**  The login it is for: `user@address`. */
-	login: string,
+  /**  The identity's name; `null` while the vault is locked. */
+  identity: string | null;
+  /**  The login it is for: `user@address`. */
+  login: string;
 };
 
 export type FindingView = {
-	rule: string,
-	command: string,
+  rule: string;
+  command: string;
 };
 
 /**
@@ -2026,32 +3017,33 @@ export type FindingView = {
  *  hidden and control characters out, for the app's notice or a capture.
  */
 export type FiredView = {
-	line: number,
-	rule: number,
-	start: number,
-	end: number,
-	text: string,
+  line: number;
+  rule: number;
+  start: number;
+  end: number;
+  text: string;
 };
 
-export type FlowSpec = "none" | 
-/**  XON/XOFF. */
-"software" | 
-/**  RTS/CTS. */
-"hardware";
+export type FlowSpec =
+  | "none"
+  /**  XON/XOFF. */
+  | "software"
+  /**  RTS/CTS. */
+  | "hardware";
 
 export type FolderView = {
-	/**  As the host wrote it. Show it as text only. */
-	name: string,
-	/**  `null` when the name cannot be opened from here; `denied` says why. */
-	path: string | null,
-	link: boolean,
-	denied: string | null,
-	/**
-	 *  Why it probably cannot be opened, from mode bits alone. A hint: the
-	 *  folder stays usable and the check when it is picked decides.
-	 */
-	likelyDenied: string | null,
-	project: ProjectMarkView | null,
+  /**  As the host wrote it. Show it as text only. */
+  name: string;
+  /**  `null` when the name cannot be opened from here; `denied` says why. */
+  path: string | null;
+  link: boolean;
+  denied: string | null;
+  /**
+   *  Why it probably cannot be opened, from mode bits alone. A hint: the
+   *  folder stays usable and the check when it is picked decides.
+   */
+  likelyDenied: string | null;
+  project: ProjectMarkView | null;
 };
 
 /**
@@ -2060,21 +3052,25 @@ export type FolderView = {
  */
 export type ForgeView = "github" | "gitlab" | "bitbucket";
 
-export type ForwardEditSpec = { kind: "add"; rule: ForwardSpec } | { kind: "save"; rule: ForwardSpec } | { kind: "port"; id: string; port: number } | { kind: "delete"; id: string };
+export type ForwardEditSpec =
+  | { kind: "add"; rule: ForwardSpec }
+  | { kind: "save"; rule: ForwardSpec }
+  | { kind: "port"; id: string; port: number }
+  | { kind: "delete"; id: string };
 
 /**  Why a rule is not running, or why its last Apply did not take. */
 export type ForwardFailure = {
-	kind: ForwardFailureKind,
-	message: string,
-	/**  The busy port, for `portInUse`. */
-	port: number | null,
-	/**
-	 *  Who holds it: a process name, or another rule of the app. Absent
-	 *  when the OS did not say, which the view shows as unknown.
-	 */
-	owner: string | null,
-	/**  A free port among the next 50. */
-	suggestion: number | null,
+  kind: ForwardFailureKind;
+  message: string;
+  /**  The busy port, for `portInUse`. */
+  port: number | null;
+  /**
+   *  Who holds it: a process name, or another rule of the app. Absent
+   *  when the OS did not say, which the view shows as unknown.
+   */
+  owner: string | null;
+  /**  A free port among the next 50. */
+  suggestion: number | null;
 };
 
 export type ForwardFailureKind = "portInUse" | "bindPermission" | "serverRefused" | "other";
@@ -2085,12 +3081,12 @@ export type ForwardPhase = "starting" | "active" | "failed";
 
 /**  A rule's kind, bind and destination as the view reads them. */
 export type ForwardShape = {
-	kind: ForwardKindSpec,
-	/**  `loopback`, `any`, or an IP address. */
-	bind: string,
-	port: number,
-	toHost: string | null,
-	toPort: number | null,
+  kind: ForwardKindSpec;
+  /**  `loopback`, `any`, or an IP address. */
+  bind: string;
+  port: number;
+  toHost: string | null;
+  toPort: number | null;
 };
 
 /**
@@ -2099,267 +3095,308 @@ export type ForwardShape = {
  *  network.
  */
 export type ForwardSpec = {
-	/**  Absent for a new rule. */
-	id?: string | null,
-	label: string,
-	kind: ForwardKindSpec,
-	bind: string,
-	port: number,
-	/**  Required for local and remote rules, absent for dynamic ones. */
-	toHost?: string | null,
-	toPort?: number | null,
-	autoStart?: boolean,
-	/**  The project the rule belongs to, if any. */
-	project?: string | null,
+  /**  Absent for a new rule. */
+  id?: string | null;
+  label: string;
+  kind: ForwardKindSpec;
+  bind: string;
+  port: number;
+  /**  Required for local and remote rules, absent for dynamic ones. */
+  toHost?: string | null;
+  toPort?: number | null;
+  autoStart?: boolean;
+  /**  The project the rule belongs to, if any. */
+  project?: string | null;
 };
 
 /**  A rule that ran or failed since the app started. */
 export type ForwardState = {
-	host: string,
-	rule: string,
-	/**  The port listening, while it runs. */
-	port: number | null,
-	/**  The running listener has an authorized, open SSH transport. */
-	transportConnected: boolean,
-	/**  Logging in or binding now. */
-	starting: boolean,
-	open: number,
-	total: number,
-	/**  Connections reset because their client fell too far behind. */
-	resets: number,
-	/**  Why it stopped or could not start. */
-	ended: string | null,
-	phase: ForwardPhase,
-	/**
-	 *  A busy port, a missing permission, the server's refusal, or another
-	 *  cause; also why the last Apply left the old tunnel running.
-	 */
-	failure: ForwardFailure | null,
-	service: ServiceSpec,
-	/**
-	 *  The rule as it runs. The saved rule differs from it while an edit
-	 *  waits for Apply.
-	 */
-	running: ForwardShape | null,
-	/**  The listener takes connections from other machines. */
-	exposed: boolean,
-	/**  An Apply is under way. */
-	applying: boolean,
+  host: string;
+  rule: string;
+  /**  The port listening, while it runs. */
+  port: number | null;
+  /**  The running listener has an authorized, open SSH transport. */
+  transportConnected: boolean;
+  /**  Logging in or binding now. */
+  starting: boolean;
+  open: number;
+  total: number;
+  /**  Connections reset because their client fell too far behind. */
+  resets: number;
+  /**  Why it stopped or could not start. */
+  ended: string | null;
+  phase: ForwardPhase;
+  /**
+   *  A busy port, a missing permission, the server's refusal, or another
+   *  cause; also why the last Apply left the old tunnel running.
+   */
+  failure: ForwardFailure | null;
+  service: ServiceSpec;
+  /**
+   *  The rule as it runs. The saved rule differs from it while an edit
+   *  waits for Apply.
+   */
+  running: ForwardShape | null;
+  /**  The listener takes connections from other machines. */
+  exposed: boolean;
+  /**  An Apply is under way. */
+  applying: boolean;
 };
 
 /**
  *  The freshness axis: live, cached at the time the host's state was last
  *  fresh, or never read (spec 2.4-R1, 4.6-R6).
  */
-export type FreshnessView = 
-/**  Read at `at_ms`, and the link still holds that state. */
-{ kind: "live"; atMs: number | null } | { kind: "cached"; atMs: number | null } | { kind: "neverRead" };
+export type FreshnessView =
+  /**  Read at `at_ms`, and the link still holds that state. */
+  | { kind: "live"; atMs: number | null }
+  | { kind: "cached"; atMs: number | null }
+  | { kind: "neverRead" };
 
 export type FsEntryView = {
-	/**  Host component name; never join onto a local path without `local_name`. */
-	rawName: string,
-	/**  Sanitized name safe for display (control & bidi characters removed). */
-	name: string,
-	kind: EntryKindSpec,
-	/**  Bytes; exact in JS up to 8 PiB. */
-	size: number | null,
-	/**  Seconds since the epoch. */
-	modified: number | null,
-	mode: number | null,
-	uid: number | null,
-	gid: number | null,
-	owner: string | null,
-	group: string | null,
-	sizeClass: SizeClassSpec | null,
+  /**  Host component name; never join onto a local path without `local_name`. */
+  rawName: string;
+  /**  Sanitized name safe for display (control & bidi characters removed). */
+  name: string;
+  kind: EntryKindSpec;
+  /**  Bytes; exact in JS up to 8 PiB. */
+  size: number | null;
+  /**  Seconds since the epoch. */
+  modified: number | null;
+  mode: number | null;
+  uid: number | null;
+  gid: number | null;
+  owner: string | null;
+  group: string | null;
+  sizeClass: SizeClassSpec | null;
 };
 
 export type FsListingView = {
-	path: string,
-	entries: FsEntryView[],
+  path: string;
+  entries: FsEntryView[];
 };
 
 export type FsRangeView = {
-	bom: RangeBom,
-	entry: FsEntryView,
-	offset: number | null,
-	length: number | null,
-	eof: boolean,
+  bom: RangeBom;
+  entry: FsEntryView;
+  offset: number | null;
+  length: number | null;
+  eof: boolean;
 };
 
-export type FsReadView = { kind: "image"; entry: FsEntryView; mime: string; byteLength: number | null } | 
-/**  Editable text streamed over the raw `Channel<OutputChunk>` as UTF-8 LF bytes. */
-{ kind: "text"; entry: FsEntryView; encoding: string; bom: boolean; lineEnding: LineEndingSpec; mixedLineEndings: boolean; sha256: string; 
-/**
- *  Exact byte length streamed over the `on_data` channel so the
- *  frontend can wait for all chunks without truncation.
- */
-byteLength: number | null } | 
-/**  Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`. */
-{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string; encodingProvisional: boolean; bom: RangeBom } | 
-/**  Over 100 MiB, binary, private key, or non-regular file: metadata only. */
-{ kind: "metadataOnly"; entry: FsEntryView; reason: MetadataReasonSpec } | { kind: "pdf"; entry: FsEntryView; byteLength: number | null };
+export type FsReadView =
+  | { kind: "image"; entry: FsEntryView; mime: string; byteLength: number | null }
+  /**  Editable text streamed over the raw `Channel<OutputChunk>` as UTF-8 LF bytes. */
+  | {
+      kind: "text";
+      entry: FsEntryView;
+      encoding: string;
+      bom: boolean;
+      lineEnding: LineEndingSpec;
+      mixedLineEndings: boolean;
+      sha256: string;
+      /**
+       *  Exact byte length streamed over the `on_data` channel so the
+       *  frontend can wait for all chunks without truncation.
+       */
+      byteLength: number | null;
+    }
+  /**  Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`. */
+  | {
+      kind: "readOnlyRange";
+      entry: FsEntryView;
+      rangeSize: number | null;
+      encoding: string;
+      encodingProvisional: boolean;
+      bom: RangeBom;
+    }
+  /**  Over 100 MiB, binary, private key, or non-regular file: metadata only. */
+  | { kind: "metadataOnly"; entry: FsEntryView; reason: MetadataReasonSpec }
+  | { kind: "pdf"; entry: FsEntryView; byteLength: number | null };
 
 export type FsWriteView = {
-	entry: FsEntryView,
-	sha256: string,
-	bytesWritten: number | null,
+  entry: FsEntryView;
+  sha256: string;
+  bytesWritten: number | null;
+};
+
+export type GceScope = {
+  project: string;
+  zone: string;
 };
 
 export type GitBranchView = {
-	name: string | null,
-	oid: string | null,
-	detached: boolean,
-	upstream: string | null,
-	ahead: number,
-	behind: number,
+  name: string | null;
+  oid: string | null;
+  detached: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
 };
 
 export type GitCommitView = {
-	summary: string,
-	branch: string | null,
-	fileCount: number | null,
+  summary: string;
+  branch: string | null;
+  fileCount: number | null;
 };
 
-export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
+export type GitDiffContentView =
+  | { kind: "empty" }
+  | { kind: "conflicted" }
+  | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView }
+  | { kind: "binary"; stats: GitDiffStatsView }
+  | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
 
 export type GitDiffHunkView = {
-	header: string,
-	oldStart: number,
-	oldCount: number,
-	newStart: number,
-	newCount: number,
-	lines: GitDiffLineView[],
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: GitDiffLineView[];
 };
 
 export type GitDiffLineKindSpec = "context" | "addition" | "deletion";
 
 export type GitDiffLineView = {
-	kind: GitDiffLineKindSpec,
-	oldLine: number | null,
-	newLine: number | null,
-	text: string,
-	noNewline: boolean,
+  kind: GitDiffLineKindSpec;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+  noNewline: boolean;
 };
 
 export type GitDiffScopeSpec = "head" | "tabHead" | "staged" | "unstaged";
 
 export type GitDiffStatsView = {
-	additions: number,
-	deletions: number,
-	binary: boolean,
+  additions: number;
+  deletions: number;
+  binary: boolean;
 };
 
 export type GitDiffView = GitDiffView_Serialize | GitDiffView_Deserialize;
 
 export type GitDiffView_Deserialize = {
-	metadata: string[],
-	path: string,
-	origPath: string | null,
-	content: GitDiffContentView,
+  metadata: string[];
+  path: string;
+  origPath: string | null;
+  content: GitDiffContentView;
 };
 
 export type GitDiffView_Serialize = {
-	metadata?: string[],
-	path: string,
-	origPath: string | null,
-	content: GitDiffContentView,
+  metadata?: string[];
+  path: string;
+  origPath: string | null;
+  content: GitDiffContentView;
 };
 
-export type GitFileStateSpec = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+export type GitFileStateSpec =
+  | "modified"
+  | "added"
+  | "deleted"
+  | "renamed"
+  | "untracked"
+  | "conflicted";
 
 export type GitPushView = {
-	branch: string,
-	upstream: string,
-	commits: number,
+  branch: string;
+  upstream: string;
+  commits: number;
 };
 
-export type GitRefreshTriggerSpec = "openChanges" | "editorSaved" | "commandEnded" | "agentTurnEnded" | "manual";
+export type GitRefreshTriggerSpec =
+  | "openChanges"
+  | "editorSaved"
+  | "commandEnded"
+  | "agentTurnEnded"
+  | "manual";
 
 export type GitStatusEntryView = GitStatusEntryView_Serialize | GitStatusEntryView_Deserialize;
 
 export type GitStatusEntryView_Deserialize = {
-	path: string,
-	origPath: string | null,
-	state: GitFileStateSpec,
-	staged: boolean,
-	exactPath: boolean,
-	stats: GitDiffStatsView | null,
+  path: string;
+  origPath: string | null;
+  state: GitFileStateSpec;
+  staged: boolean;
+  exactPath: boolean;
+  stats: GitDiffStatsView | null;
 };
 
 export type GitStatusEntryView_Serialize = {
-	path: string,
-	origPath: string | null,
-	state: GitFileStateSpec,
-	staged: boolean,
-	exactPath: boolean,
-	stats?: GitDiffStatsView | null,
+  path: string;
+  origPath: string | null;
+  state: GitFileStateSpec;
+  staged: boolean;
+  exactPath: boolean;
+  stats?: GitDiffStatsView | null;
 };
 
 export type GitStatusView = GitStatusView_Serialize | GitStatusView_Deserialize;
 
 export type GitStatusView_Deserialize = {
-	repoRoot: string,
-	branch: GitBranchView,
-	entries: GitStatusEntryView_Deserialize[],
-	truncated: boolean,
-	stale: boolean,
+  repoRoot: string;
+  branch: GitBranchView;
+  entries: GitStatusEntryView_Deserialize[];
+  truncated: boolean;
+  stale: boolean;
 };
 
 export type GitStatusView_Serialize = {
-	repoRoot: string,
-	branch: GitBranchView,
-	entries: GitStatusEntryView_Serialize[],
-	truncated: boolean,
-	stale: boolean,
+  repoRoot: string;
+  branch: GitBranchView;
+  entries: GitStatusEntryView_Serialize[];
+  truncated: boolean;
+  stale: boolean;
 };
 
 export type GitView = {
-	root: string,
-	/**  `null` on a detached HEAD or a branch name over 256 characters. */
-	branch: string | null,
-	/**
-	 *  The root holds the project folder as written. `false` for a symlinked
-	 *  folder or a root git reports elsewhere: show it as unconfirmed.
-	 */
-	confirmed: boolean,
+  root: string;
+  /**  `null` on a detached HEAD or a branch name over 256 characters. */
+  branch: string | null;
+  /**
+   *  The root holds the project folder as written. `false` for a symlinked
+   *  folder or a root git reports elsewhere: show it as unconfirmed.
+   */
+  confirmed: boolean;
 };
 
 /**  Grid size from the webview, validated before it reaches the use case. */
 export type GridSize = {
-	cols: number,
-	rows: number,
+  cols: number;
+  rows: number;
 };
 
 export type GroupInput = {
-	id?: string | null,
-	name: string,
-	parent?: string | null,
-	settings?: SettingsSpec,
+  id?: string | null;
+  name: string;
+  parent?: string | null;
+  settings?: SettingsSpec;
 };
 
 export type GroupView = {
-	id: string,
-	name: string,
-	parent: string | null,
-	settings: SettingsSpec,
+  id: string;
+  name: string;
+  parent: string | null;
+  settings: SettingsSpec;
 };
 
 export type GuardActionView = "install" | "update" | "retry";
 
-export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView } | 
-/**  A call the view showed is over, with the sentence for the dialog. */
-{ kind: "withdrawn"; hostId: string; run: string; id: string; reason: string } | 
-/**
- *  The subscription ended: the backend dropped it because the view fell
- *  behind, or a newer subscription took its place. Subscribing again gives
- *  the calls that wait, once more.
- */
-{ kind: "closed" } | 
-/**
- *  Nothing happened: sent now and then so a channel whose window is gone is
- *  noticed and its subscription released.
- */
-{ kind: "alive" };
+export type GuardApprovalEventView =
+  | { kind: "request"; approval: ApprovalView }
+  /**  A call the view showed is over, with the sentence for the dialog. */
+  | { kind: "withdrawn"; hostId: string; run: string; id: string; reason: string }
+  /**
+   *  The subscription ended: the backend dropped it because the view fell
+   *  behind, or a newer subscription took its place. Subscribing again gives
+   *  the calls that wait, once more.
+   */
+  | { kind: "closed" }
+  /**
+   *  Nothing happened: sent now and then so a channel whose window is gone is
+   *  noticed and its subscription released.
+   */
+  | { kind: "alive" };
 
 /**
  *  What a verdict asks of the user, from least to most. On a host tagged
@@ -2371,89 +3408,97 @@ export type GuardClass = "clean" | "ask" | "unread" | "highImpact";
 export type GuardDecisionView = "allow" | "deny";
 
 export type GuardFinding = {
-	/**  A stable rule name such as `recursive-delete`. */
-	rule: string,
-	reason: string,
-	/**  The command as the shell would run it, at most 200 characters. */
-	command: string,
+  /**  A stable rule name such as `recursive-delete`. */
+  rule: string;
+  reason: string;
+  /**  The command as the shell would run it, at most 200 characters. */
+  command: string;
 };
 
 export type GuardHelperStatusView = {
-	hostId: string,
-	/**  `null` when the host could not be reached: no advice is given then. */
-	login: CheckedLoginView | null,
-	helper: HelperStateView,
-	broker: BrokerStateView,
+  hostId: string;
+  /**  `null` when the host could not be reached: no advice is given then. */
+  login: CheckedLoginView | null;
+  helper: HelperStateView;
+  broker: BrokerStateView;
 };
 
 export type GuardInstallResultView = {
-	installed: boolean,
-	/**
-	 *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
-	 *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
-	 *  `unsafe`, `publishUnsupported` (the host's SFTP server lacks the
-	 *  extension `message` names) or `failed`.
-	 */
-	kind: string,
-	message: string,
+  installed: boolean;
+  /**
+   *  A fixed id: `installed`, `rejected`, `left` (the partial file may remain
+   *  at the path `message` names), `corrupted`, `noExec`, `checkFailed`,
+   *  `unsafe`, `publishUnsupported` (the host's SFTP server lacks the
+   *  extension `message` names) or `failed`.
+   */
+  kind: string;
+  message: string;
 };
 
 /**  The reply of the user to one call that waits. */
 export type GuardReplyView = {
-	hostId: string,
-	/**  The run and request id the approval named, as it gave them. */
-	run: string,
-	id: string,
-	/**  The policy revision the approval named. */
-	revision: string,
-	decision: GuardDecisionView,
-	/**
-	 *  The host name the user typed. An Allow on a host that asks for it
-	 *  (`ApprovalView::confirm_required`) is refused without the right one; a
-	 *  Deny never needs it.
-	 */
-	confirmName: string | null,
+  hostId: string;
+  /**  The run and request id the approval named, as it gave them. */
+  run: string;
+  id: string;
+  /**  The policy revision the approval named. */
+  revision: string;
+  decision: GuardDecisionView;
+  /**
+   *  The host name the user typed. An Allow on a host that asks for it
+   *  (`ApprovalView::confirm_required`) is refused without the right one; a
+   *  Deny never needs it.
+   */
+  confirmName: string | null;
 };
 
 /**  The prod guard's settings on a host or group. */
 export type GuardSpec = {
-	/**
-	 *  `null` inherits; with no level setting it, hosts tagged `prod` are
-	 *  guarded.
-	 */
-	enabled?: boolean | null,
-	/**  Command globs the built-in rules never ask about. */
-	allow?: string[],
-	/**  Command globs that always ask. */
-	deny?: string[],
+  /**
+   *  `null` inherits; with no level setting it, hosts tagged `prod` are
+   *  guarded.
+   */
+  enabled?: boolean | null;
+  /**  Command globs the built-in rules never ask about. */
+  allow?: string[];
+  /**  Command globs that always ask. */
+  deny?: string[];
 };
 
 /**  Why a command line needs confirmation, empty when it may run. */
 export type GuardVerdict = {
-	findings: GuardFinding[],
-	/**  The shell waits for another line before running this one. */
-	incomplete: boolean,
-	/**
-	 *  Which question the pane asks, as the domain decides it for this
-	 *  host (`pane_decision`).
-	 */
-	class: GuardClass,
+  findings: GuardFinding[];
+  /**  The shell waits for another line before running this one. */
+  incomplete: boolean;
+  /**
+   *  Which question the pane asks, as the domain decides it for this
+   *  host (`pane_decision`).
+   */
+  class: GuardClass;
 };
 
-export type HelperStateView = { state: "installed"; path: string; version: string } | 
-/**
- *  Agents are unavailable on the host: `reason` says why in words and `code`
- *  is a fixed id. `action` is what the user can do, and `offer` is the
- *  install that action confirms. `remove` is the step the user takes by
- *  hand when a file that fails its check is at the helper's path: the app
- *  never replaces it.
- */
-{ state: "unavailable"; code: string; reason: string; action: GuardActionView | null; offer: InstallOfferView | null; remove: RemoveStepView | null };
+export type HelperStateView =
+  | { state: "installed"; path: string; version: string }
+  /**
+   *  Agents are unavailable on the host: `reason` says why in words and `code`
+   *  is a fixed id. `action` is what the user can do, and `offer` is the
+   *  install that action confirms. `remove` is the step the user takes by
+   *  hand when a file that fails its check is at the helper's path: the app
+   *  never replaces it.
+   */
+  | {
+      state: "unavailable";
+      code: string;
+      reason: string;
+      action: GuardActionView | null;
+      offer: InstallOfferView | null;
+      remove: RemoveStepView | null;
+    };
 
 /**  A Herdr terminal's name, and the space its label names. */
 export type HerdrOriginView = {
-	session: string,
-	space: string | null,
+  session: string;
+  space: string | null;
 };
 
 /**
@@ -2461,54 +3506,54 @@ export type HerdrOriginView = {
  *  terminal's size, and the paint from its start to the mode that ends it.
  */
 export type HerdrScreenView = {
-	cols: number,
-	rows: number,
-	paint: number[],
+  cols: number;
+  rows: number;
+  paint: number[];
 };
 
 export type HistoryHitSpec = {
-	/**  Pass to `history_output` for the full output. */
-	id: number,
-	host: string | null,
-	project: string | null,
-	session: string | null,
-	label: string,
-	/**  Seconds since the Unix epoch. */
-	at: number,
-	exit: number | null,
-	command: string,
-	/**  Matched output, with matches between U+0001 and U+0002. */
-	snippet: string,
+  /**  Pass to `history_output` for the full output. */
+  id: number;
+  host: string | null;
+  project: string | null;
+  session: string | null;
+  label: string;
+  /**  Seconds since the Unix epoch. */
+  at: number;
+  exit: number | null;
+  command: string;
+  /**  Matched output, with matches between U+0001 and U+0002. */
+  snippet: string;
 };
 
 export type HistoryQuerySpec = {
-	text?: string,
-	/**  A saved host's id; `""` for local and ad hoc sessions; `null` for all. */
-	host?: string | null,
-	project?: string | null,
-	session?: string | null,
-	fromMs?: number | null,
-	toMs?: number | null,
-	exit?: ExitFilterSpec,
-	limit: number,
+  text?: string;
+  /**  A saved host's id; `""` for local and ad hoc sessions; `null` for all. */
+  host?: string | null;
+  project?: string | null;
+  session?: string | null;
+  fromMs?: number | null;
+  toMs?: number | null;
+  exit?: ExitFilterSpec;
+  limit: number;
 };
 
 /**  A command the view saw run. */
 export type HistoryRecordSpec = {
-	/**  The saved host, or `null` for a local shell or an ad hoc connect. */
-	host?: string | null,
-	project?: string | null,
-	session?: string | null,
-	label: string,
-	command: string,
-	output?: string,
-	exit?: number | null,
-	/**
-	 *  When the command started, in seconds since the Unix epoch; the
-	 *  entry is recorded later, when its output ends. Within the last day,
-	 *  or now.
-	 */
-	started?: number | null,
+  /**  The saved host, or `null` for a local shell or an ad hoc connect. */
+  host?: string | null;
+  project?: string | null;
+  session?: string | null;
+  label: string;
+  command: string;
+  output?: string;
+  exit?: number | null;
+  /**
+   *  When the command started, in seconds since the Unix epoch; the
+   *  entry is recorded later, when its output ends. Within the last day,
+   *  or now.
+   */
+  started?: number | null;
 };
 
 /**
@@ -2516,18 +3561,18 @@ export type HistoryRecordSpec = {
  *  `end`, coloured as style `style`.
  */
 export type HitView = {
-	line: number,
-	style: number,
-	start: number,
-	end: number,
+  line: number;
+  style: number;
+  start: number;
+  end: number;
 };
 
 export type HookEntryView = {
-	id: string,
-	confirmed: boolean,
-	agent: string,
-	file: string,
-	line: string,
+  id: string;
+  confirmed: boolean;
+  agent: string;
+  file: string;
+  line: string;
 };
 
 /**
@@ -2535,146 +3580,168 @@ export type HookEntryView = {
  *  command with its path, and the case it runs in (`null`: it always runs).
  */
 export type HostActionView = {
-	transport: TransportView,
-	action: string,
-	when: string | null,
+  transport: TransportView;
+  action: string;
+  when: string | null;
 };
 
 export type HostDependenciesView = {
-	rows: HostDependencyView[],
+  rows: HostDependencyView[];
 };
 
 export type HostDependencyView = {
-	id: string,
-	status: DependencyStatusView,
-	version: string | null,
-	availableVersion: string | null,
-	source: string | null,
-	permission: string | null,
-	compatibility: string | null,
-	reason: string | null,
-	instructions: string | null,
-	checkedMs: number | null,
-	action: DependencyActionView | null,
+  id: string;
+  status: DependencyStatusView;
+  version: string | null;
+  availableVersion: string | null;
+  source: string | null;
+  permission: string | null;
+  compatibility: string | null;
+  reason: string | null;
+  instructions: string | null;
+  checkedMs: number | null;
+  action: DependencyActionView | null;
 };
 
 /**  The OS of the host an agent would run on. */
 export type HostFamilyView = "posix" | "windows";
 
 export type HostInput = {
-	/**  Omitted keeps the saved notes. An empty string clears them. */
-	notes?: string | null,
-	/**  Omitted keeps the saved flag. */
-	favourite?: boolean | null,
-	/**  Absent for a new host. */
-	id?: string | null,
-	label: string,
-	address: string,
-	group?: string | null,
-	tags?: string[],
-	settings?: SettingsSpec,
-	/**  Absent keeps the rules saved now. */
-	forwards?: ForwardSpec[] | null,
-	/**  Absent keeps the startup snippets saved now. */
-	startup?: string[] | null,
-	/**  Absent is SSH. */
-	protocol?: ProtocolSpec,
+  /**  Omitted keeps the saved notes. An empty string clears them. */
+  notes?: string | null;
+  /**  Omitted keeps the saved flag. */
+  favourite?: boolean | null;
+  /**  Absent for a new host. */
+  id?: string | null;
+  label: string;
+  address: string;
+  group?: string | null;
+  tags?: string[];
+  settings?: SettingsSpec;
+  /**  Absent keeps the rules saved now. */
+  forwards?: ForwardSpec[] | null;
+  /**  Absent keeps the startup snippets saved now. */
+  startup?: string[] | null;
+  /**  Absent is SSH. */
+  protocol?: ProtocolSpec;
 };
 
 /**  Who a host signs in as, before it is tried or saved. */
 export type HostLoginView = {
-	/**
-	 *  The user from the host, its groups or the Connections settings. A
-	 *  vault identity that names a user signs in as that one instead
-	 *  (ADR 0007).
-	 */
-	user: string,
-	/**  The port, the host's own or the one it inherits. */
-	port: number,
-	/**
-	 *  The methods a try offers, in order: the host's own, or those it
-	 *  inherits. A vault key is offered only when one of them takes keys.
-	 */
-	methods: AuthMethodSpec[],
-	/**  The vault identity the host signs in with, if any. */
-	identity: LoginIdentityView | null,
+  /**
+   *  The user from the host, its groups or the Connections settings. A
+   *  vault identity that names a user signs in as that one instead
+   *  (ADR 0007).
+   */
+  user: string;
+  /**  The port, the host's own or the one it inherits. */
+  port: number;
+  /**
+   *  The methods a try offers, in order: the host's own, or those it
+   *  inherits. A vault key is offered only when one of them takes keys.
+   */
+  methods: AuthMethodSpec[];
+  /**  The vault identity the host signs in with, if any. */
+  identity: LoginIdentityView | null;
 };
 
 export type HostMoveResult = {
-	moved: boolean,
-	view: HostsView,
+  moved: boolean;
+  view: HostsView;
 };
 
-export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
+export type HostMoveTarget =
+  | { kind: "afterLocal" }
+  | { kind: "before"; id: string }
+  | { kind: "after"; id: string }
+  | { kind: "stepUp" }
+  | { kind: "stepDown" };
 
 export type HostOpenKind = "shell" | "runtime";
 
 /**  The overrides one host holds, for the readers that resolve a value per host. */
 export type HostOverridesView = {
-	host: string,
-	values: OverrideView[],
+  host: string;
+  values: OverrideView[];
 };
 
-export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | 
-/**  tmux is not on the host and Herdr does not run: why, for the row. */
-{ kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; 
-/**  The runtime to update, as `runtimes` names it: `tmux` or `herdr`. */
-name: string; version: string | null; 
-/**  Which runtime, and the range Tauminus supports, when known. */
-reason: string | null } | { kind: "checkFailed"; reason: string };
+export type HostRuntimeView =
+  | { kind: "unchecked" }
+  | { kind: "running"; version: string | null }
+  | { kind: "notRunning" }
+  /**  tmux is not on the host and Herdr does not run: why, for the row. */
+  | { kind: "notInstalled"; reason: string }
+  | {
+      kind: "needsUpdate";
+      /**  The runtime to update, as `runtimes` names it: `tmux` or `herdr`. */
+      name: string;
+      version: string | null;
+      /**  Which runtime, and the range Tauminus supports, when known. */
+      reason: string | null;
+    }
+  | { kind: "checkFailed"; reason: string };
 
 /**  How a try of a host went, when it reached the host. */
-export type HostTestView = 
-/**  Signed in, and closed again. */
-{ kind: "connected" } | 
-/**
- *  The host presented another key than the one saved for it, so the try
- *  stopped before signing in. `replaceable` is false when a saved line
- *  is in `~/.ssh` or names other hosts too: Tauminus never edits those.
- */
-{ kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
-/**  The saved line, as `file:line`. */
-recorded: string; replaceable: boolean; 
-/**
- *  A line for the host in that file also names other hosts, or is a
- *  pattern, so removing the host's lines there would unpin them.
- */
-shared: boolean };
+export type HostTestView =
+  /**  Signed in, and closed again. */
+  | { kind: "connected" }
+  /**
+   *  The host presented another key than the one saved for it, so the try
+   *  stopped before signing in. `replaceable` is false when a saved line
+   *  is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+   */
+  | {
+      kind: "hostKeyChanged";
+      host: string;
+      port: number;
+      algorithm: string;
+      fingerprint: string;
+      savedAlgorithm: string;
+      savedFingerprint: string;
+      /**  The saved line, as `file:line`. */
+      recorded: string;
+      replaceable: boolean;
+      /**
+       *  A line for the host in that file also names other hosts, or is a
+       *  pattern, so removing the host's lines there would unpin them.
+       */
+      shared: boolean;
+    };
 
 export type HostView = {
-	notes: string,
-	favourite: boolean,
-	id: string,
-	label: string,
-	address: string,
-	group: string | null,
-	tags: string[],
-	settings: SettingsSpec,
-	/**
-	 *  The resolved SSH display target. A saved identity may still supply the user
-	 *  when this is null. A problem prevents opening the terminal.
-	 */
-	target: SshTargetSpec | null,
-	problem: string | null,
-	/**  Commands typed into this host are checked by the prod guard. */
-	guarded: boolean,
-	/**  The agent is forwarded, by the host's setting or a group's. */
-	forwardsAgent: boolean,
-	forwards: ForwardSpec[],
-	/**  Ids of the snippets typed into each new shell, in order. */
-	startup: string[],
-	protocol: ProtocolSpec,
+  notes: string;
+  favourite: boolean;
+  id: string;
+  label: string;
+  address: string;
+  group: string | null;
+  tags: string[];
+  settings: SettingsSpec;
+  /**
+   *  The resolved SSH display target. A saved identity may still supply the user
+   *  when this is null. A problem prevents opening the terminal.
+   */
+  target: SshTargetSpec | null;
+  problem: string | null;
+  /**  Commands typed into this host are checked by the prod guard. */
+  guarded: boolean;
+  /**  The agent is forwarded, by the host's setting or a group's. */
+  forwardsAgent: boolean;
+  forwards: ForwardSpec[];
+  /**  Ids of the snippets typed into each new shell, in order. */
+  startup: string[];
+  protocol: ProtocolSpec;
 };
 
 export type HostsView = {
-	groups: GroupView[],
-	hosts: HostView[],
-	order: string[],
-	/**
-	 *  The revision of the list shown: a later list has a higher one, so a
-	 *  reply that arrives late never replaces a newer view. Saturates.
-	 */
-	revision: number,
+  groups: GroupView[];
+  hosts: HostView[];
+  order: string[];
+  /**
+   *  The revision of the list shown: a later list has a higher one, so a
+   *  reply that arrives late never replaces a newer view. Saturates.
+   */
+  revision: number;
 };
 
 /**
@@ -2682,167 +3749,174 @@ export type HostsView = {
  *  remove it. `generate` makes a new key in place of `private_key`.
  */
 export type IdentityEdit = {
-	id?: string | null,
-	name: string,
-	user?: string | null,
-	password?: string | null,
-	privateKey?: string | null,
-	certificate?: string | null,
-	passphrase?: string | null,
-	generate?: KeyKindSpec | null,
-	/**  Whether this device shares it through sync; left out keeps it. */
-	sync?: boolean | null,
-	/**
-	 *  Where a password manager holds a secret; left out keeps them. A new
-	 *  one is read only once the user allows it in a system dialog.
-	 */
-	references?: SecretRefsSpec | null,
+  id?: string | null;
+  name: string;
+  user?: string | null;
+  password?: string | null;
+  privateKey?: string | null;
+  certificate?: string | null;
+  passphrase?: string | null;
+  generate?: KeyKindSpec | null;
+  /**  Whether this device shares it through sync; left out keeps it. */
+  sync?: boolean | null;
+  /**
+   *  Where a password manager holds a secret; left out keeps them. A new
+   *  one is read only once the user allows it in a system dialog.
+   */
+  references?: SecretRefsSpec | null;
 };
 
 /**  An identity as the view sees it: no secret, only whether one is stored. */
 export type IdentityView = {
-	id: string,
-	name: string,
-	user: string | null,
-	hasPassword: boolean,
-	hasKey: boolean,
-	publicKey: string | null,
-	certificateValidity: [string, string] | null,
-	/**  This device shares it through sync. */
-	sync: boolean,
-	/**  Where a password manager holds a secret: names only. */
-	references: SecretRefsView,
+  id: string;
+  name: string;
+  user: string | null;
+  hasPassword: boolean;
+  hasKey: boolean;
+  publicKey: string | null;
+  certificateValidity: [string, string] | null;
+  /**  This device shares it through sync. */
+  sync: boolean;
+  /**  Where a password manager holds a secret: names only. */
+  references: SecretRefsView;
 };
 
 /**  Where the hosts come from. */
-export type ImportKind = 
-/**  A CSV host list the user picks. */
-"csv" | 
-/**
- *  The sessions PuTTY (or KiTTY) keeps on this machine: the registry
- *  on Windows, `~/.putty/sessions` elsewhere.
- */
-"putty" | 
-/**  A `.reg` file of PuTTY's sessions `regedit` exported. */
-"puttyExport" | 
-/**  A `MobaXterm.ini` or `.mxtsessions` file the user picks. */
-"mobaXterm" | 
-/**  SecureCRT's `Config` or `Sessions` folder the user picks. */
-"secureCrt";
+export type ImportKind =
+  /**  A CSV host list the user picks. */
+  | "csv"
+  /**
+   *  The sessions PuTTY (or KiTTY) keeps on this machine: the registry
+   *  on Windows, `~/.putty/sessions` elsewhere.
+   */
+  | "putty"
+  /**  A `.reg` file of PuTTY's sessions `regedit` exported. */
+  | "puttyExport"
+  /**  A `MobaXterm.ini` or `.mxtsessions` file the user picks. */
+  | "mobaXterm"
+  /**  SecureCRT's `Config` or `Sessions` folder the user picks. */
+  | "secureCrt";
 
 export type ImportResult = {
-	added: number,
-	/**
-	 *  How many were skipped; `skipped` lists the first 50 for another
-	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
-	 *  import takes at most 10 000 chosen aliases.
-	 */
-	skippedCount: number,
-	skipped: SkippedHost[],
-	view: HostsView,
-	/**
-	 *  Set when a timed import's write could not be confirmed durable, as
-	 *  a file import's can: the hosts are saved and shown, and may be lost
-	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
-	 */
-	durabilityWarning: string | null,
+  added: number;
+  /**
+   *  How many were skipped; `skipped` lists the first 50 for another
+   *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+   *  import takes at most 10 000 chosen aliases.
+   */
+  skippedCount: number;
+  skipped: SkippedHost[];
+  view: HostsView;
+  /**
+   *  Set when a timed import's write could not be confirmed durable, as
+   *  a file import's can: the hosts are saved and shown, and may be lost
+   *  after a crash. `~/.ssh/config` carries it beside the result instead.
+   */
+  durabilityWarning: string | null;
 };
 
-export type ImportSettlement = { kind: "complete"; done: SshConfigImported } | { kind: "failed"; error: CommandError };
+export type ImportSettlement =
+  | { kind: "complete"; done: SshConfigImported }
+  | { kind: "failed"; error: CommandError };
 
 /**  What Needs input waits for. */
 export type InputKindView = "permission" | "question" | "signIn";
 
-export type InspectorAction = { kind: "create"; path: string; entry: CreateKindSpec } | { kind: "rename"; from: string; to: string; replace: boolean } | { kind: "copy"; from: string; to: string; replace: boolean };
+export type InspectorAction =
+  | { kind: "create"; path: string; entry: CreateKindSpec }
+  | { kind: "rename"; from: string; to: string; replace: boolean }
+  | { kind: "copy"; from: string; to: string; replace: boolean };
 
 export type InspectorGitView = {
-	skipped: number,
-	changes: ChangeView[],
-	branch: string | null,
+  skipped: number;
+  changes: ChangeView[];
+  branch: string | null;
 };
 
 export type InspectorRange = {
-	offset: number | null,
-	length: number | null,
+  offset: number | null;
+  length: number | null;
 };
 
 export type InspectorReadScope = {
-	host: string | null,
-	root: string,
-	context: string,
+  host: string | null;
+  root: string;
+  context: string;
 };
 
 /**
  *  How a save from the editor ended. A conflict and a missing file are
  *  answers the editor offers choices for, not failures of the command.
  */
-export type InspectorSaveView = 
-/**
- *  The host confirmed the write: the new baseline is the entry's size and
- *  time with this hash.
- */
-{ kind: "saved"; entry: FsEntryView; sha256: string; bytesWritten: number | null } | 
-/**
- *  The file changed since the baseline: what it holds now, which
- *  Overwrite may approve.
- */
-{ kind: "conflict"; observed: BaselineView } | 
-/**  The file is gone: Recreate or Save as. */
-{ kind: "gone" };
+export type InspectorSaveView =
+  /**
+   *  The host confirmed the write: the new baseline is the entry's size and
+   *  time with this hash.
+   */
+  | { kind: "saved"; entry: FsEntryView; sha256: string; bytesWritten: number | null }
+  /**
+   *  The file changed since the baseline: what it holds now, which
+   *  Overwrite may approve.
+   */
+  | { kind: "conflict"; observed: BaselineView }
+  /**  The file is gone: Recreate or Save as. */
+  | { kind: "gone" };
 
 /**
  *  The Inspector of this device. `width` is in whole CSS px; the backend
  *  clamps it to 200 to 460.
  */
 export type InspectorSpec = {
-	width: number,
+  width: number;
 };
 
-export type InstallEvent = { kind: "step"; index: number; total: number; command: string } | { kind: "log"; line: string };
+export type InstallEvent =
+  | { kind: "step"; index: number; total: number; command: string }
+  | { kind: "log"; line: string };
 
 /**  What the dialog of **Install helper** shows and confirms. */
 export type InstallOfferView = {
-	version: string,
-	sha256: string,
-	size: number,
-	account: string,
-	path: string,
-	/**
-	 *  What the install does on the host, in the order it does it, as the
-	 *  backend builds it from the steps it runs.
-	 */
-	steps: HostActionView[],
-	/**  The read-only lookups, in summary. */
-	lookups: HostActionView[],
-	/**
-	 *  The guard is on for the host: the install asks for its typed name. The
-	 *  name is not here, so a caller has nothing to echo: the backend compares
-	 *  what was typed with the host's own name.
-	 */
-	confirmRequired: boolean,
-	/**
-	 *  The digest of this offer (host, version, bundled digest, size, account,
-	 *  path, folders, the host's policy revision and the steps). The install must carry it
-	 *  back and the backend recomputes it, so an install is bound to the offer
-	 *  the user was shown.
-	 */
-	digest: string,
-	update: boolean,
+  version: string;
+  sha256: string;
+  size: number;
+  account: string;
+  path: string;
+  /**
+   *  What the install does on the host, in the order it does it, as the
+   *  backend builds it from the steps it runs.
+   */
+  steps: HostActionView[];
+  /**  The read-only lookups, in summary. */
+  lookups: HostActionView[];
+  /**
+   *  The guard is on for the host: the install asks for its typed name. The
+   *  name is not here, so a caller has nothing to echo: the backend compares
+   *  what was typed with the host's own name.
+   */
+  confirmRequired: boolean;
+  /**
+   *  The digest of this offer (host, version, bundled digest, size, account,
+   *  path, folders, the host's policy revision and the steps). The install must carry it
+   *  back and the backend recomputes it, so an install is bound to the offer
+   *  the user was shown.
+   */
+  digest: string;
+  update: boolean;
 };
 
 export type InstallPlanView = {
-	operation: DependencyActionView,
-	sessions: string[],
-	sessionsAtRisk: boolean,
-	id: string,
-	hostLabel: string,
-	runtime: string,
-	account: string,
-	permission: string,
-	changes: string,
-	commands: string[],
-	confirmName: string | null,
-	expiresMs: number | null,
+  operation: DependencyActionView;
+  sessions: string[];
+  sessionsAtRisk: boolean;
+  id: string;
+  hostLabel: string;
+  runtime: string;
+  account: string;
+  permission: string;
+  changes: string;
+  commands: string[];
+  confirmName: string | null;
+  expiresMs: number | null;
 };
 
 /**
@@ -2850,97 +3924,105 @@ export type InstallPlanView = {
  *  shown, and the host name typed when the offer asks for it.
  */
 export type InstallRequestView = {
-	hostId: string,
-	digest: string,
-	confirmName: string | null,
+  hostId: string;
+  digest: string;
+  confirmName: string | null;
 };
 
 export type InstallStatusView = {
-	/**
-	 *  `idle`, `offered`, `running`, `stopping`, `held` or `ended`. `stopping` and `held` keep the
-	 *  host locked for installs.
-	 */
-	phase: string,
-	plan: InstallPlanView | null,
-	step: StepView | null,
-	outcome: OutcomeView | null,
-	ready: boolean,
-	/**  Sanitized and bounded: the tail of the log. */
-	log: string,
-	logCut: boolean,
-	/**  A fixed sentence while the slot is held: the installer is not yet known to be gone. */
-	note: string | null,
-	/**
-	 *  When the run of this slot started, in unix milliseconds: the time an interrupted run is
-	 *  shown with, also after a restart. Set while the host is unknown (the run is held, or its
-	 *  installer is gone and no check has read the host since), and unset once a check has.
-	 */
-	sinceMs: number | null,
-	/**
-	 *  While what is installed on the host is unknown (a run was interrupted and no check has
-	 *  read the host since): when that run started. It does not depend on the result being shown
-	 *  or dismissed, so the host keeps its warning until a check ends it.
-	 */
-	unknownSinceMs: number | null,
-	/**
-	 *  Every interruption no check has resolved, each with its endpoint and whether the host
-	 *  points at that endpoint now. One on another endpoint does not make this host's state
-	 *  unknown.
-	 */
-	interrupted: InterruptedView[],
+  /**
+   *  `idle`, `offered`, `running`, `stopping`, `held` or `ended`. `stopping` and `held` keep the
+   *  host locked for installs.
+   */
+  phase: string;
+  plan: InstallPlanView | null;
+  step: StepView | null;
+  outcome: OutcomeView | null;
+  ready: boolean;
+  /**  Sanitized and bounded: the tail of the log. */
+  log: string;
+  logCut: boolean;
+  /**  A fixed sentence while the slot is held: the installer is not yet known to be gone. */
+  note: string | null;
+  /**
+   *  When the run of this slot started, in unix milliseconds: the time an interrupted run is
+   *  shown with, also after a restart. Set while the host is unknown (the run is held, or its
+   *  installer is gone and no check has read the host since), and unset once a check has.
+   */
+  sinceMs: number | null;
+  /**
+   *  While what is installed on the host is unknown (a run was interrupted and no check has
+   *  read the host since): when that run started. It does not depend on the result being shown
+   *  or dismissed, so the host keeps its warning until a check ends it.
+   */
+  unknownSinceMs: number | null;
+  /**
+   *  Every interruption no check has resolved, each with its endpoint and whether the host
+   *  points at that endpoint now. One on another endpoint does not make this host's state
+   *  unknown.
+   */
+  interrupted: InterruptedView[];
 };
 
 export type InterruptedView = {
-	/**  `user@host:port` of the endpoint the run was on. No secret is in it. */
-	endpoint: string,
-	sinceMs: number | null,
-	/**  The host points at this endpoint now. */
-	current: boolean,
+  /**  `user@host:port` of the endpoint the run was on. No secret is in it. */
+  endpoint: string;
+  sinceMs: number | null;
+  /**  The host points at this endpoint now. */
+  current: boolean;
 };
 
 export type InventoryView = InventoryView_Serialize | InventoryView_Deserialize;
 
 export type InventoryView_Deserialize = {
-	probes: ProbeView_Deserialize[],
-	defaultShell: string | null,
-	tmuxControl: CapabilityView,
-	herdrBackgroundSessions: CapabilityView,
+  probes: ProbeView_Deserialize[];
+  defaultShell: string | null;
+  tmuxControl: CapabilityView;
+  herdrBackgroundSessions: CapabilityView;
 };
 
 export type InventoryView_Serialize = {
-	probes: ProbeView_Serialize[],
-	defaultShell: string | null,
-	tmuxControl: CapabilityView,
-	herdrBackgroundSessions: CapabilityView,
+  probes: ProbeView_Serialize[];
+  defaultShell: string | null;
+  tmuxControl: CapabilityView;
+  herdrBackgroundSessions: CapabilityView;
 };
 
 /**  A key Tauminus generates for an identity. */
-export type KeyKindSpec = "ed25519" | "ecdsa-p256" | "ecdsa-p384" | "ecdsa-p521" | "rsa3072" | "rsa4096";
+export type KeyKindSpec =
+  | "ed25519"
+  | "ecdsa-p256"
+  | "ecdsa-p384"
+  | "ecdsa-p521"
+  | "rsa3072"
+  | "rsa4096";
 
 /**  The changed host key the user chose to replace, as `host_test` named it. */
 export type KeyReplacementSpec = {
-	host: string,
-	port: number,
-	/**  `SHA256:…`, the presented key the user saw. */
-	fingerprint: string,
+  host: string;
+  port: number;
+  /**  `SHA256:…`, the presented key the user saw. */
+  fingerprint: string;
 };
 
-export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "off" } | 
-/**
- *  With `presence`, the OS confirms the user is present before the
- *  keychain's key is used.
- */
-{ kind: "on"; presence: boolean };
+export type KeychainSpec =
+  | { kind: "unavailable"; reason: string }
+  | { kind: "off" }
+  /**
+   *  With `presence`, the OS confirms the user is present before the
+   *  keychain's key is used.
+   */
+  | { kind: "on"; presence: boolean };
 
 /**  One known host key, with public metadata and an opaque token for owned records. */
 export type KnownHostView = {
-	host: string,
-	algorithm: string,
-	fingerprint: string,
-	source: string,
-	status: string,
-	line: number,
-	lineDigest: string | null,
+  host: string;
+  algorithm: string;
+  fingerprint: string;
+  source: string;
+  status: string;
+  line: number;
+  lineDigest: string | null;
 };
 
 export type KnownView = "yes" | "no" | "unknown";
@@ -2953,30 +4035,30 @@ export type LaunchModeView = "supervised" | "fullAccess";
  *  endpoint is shown once and not stored.
  */
 export type LegacyConversionView = {
-	workspace: string,
-	endpoint: string,
+  workspace: string;
+  endpoint: string;
 };
 
 /**  A legacy webview key and the text it held. */
 export type LegacyEntryInput = {
-	key: string,
-	value: string,
+  key: string;
+  value: string;
 };
 
 /**  What the import of the old saved workspaces did. */
 export type LegacyImportView = {
-	/**  Delete the old key now: its exact text is stored and read back. */
-	deleteKey: boolean,
-	imported: string[],
-	skipped: LegacySkipView[],
-	converted: LegacyConversionView[],
-	/**  Why the key stays, when it does. */
-	kept: string | null,
+  /**  Delete the old key now: its exact text is stored and read back. */
+  deleteKey: boolean;
+  imported: string[];
+  skipped: LegacySkipView[];
+  converted: LegacyConversionView[];
+  /**  Why the key stays, when it does. */
+  kept: string | null;
 };
 
 export type LegacyKeptView = {
-	key: string,
-	why: string,
+  key: string;
+  why: string;
 };
 
 /**
@@ -2984,41 +4066,41 @@ export type LegacyKeptView = {
  *  must keep, with why.
  */
 export type LegacyReportView = {
-	delete: string[],
-	kept: LegacyKeptView[],
+  delete: string[];
+  kept: LegacyKeptView[];
 };
 
 export type LegacySkipView = {
-	workspace: string,
-	why: string,
+  workspace: string;
+  why: string;
 };
 
 /**  Events pushed from Rust to the main webview over `app_lifecycle_watch`. */
-export type LifecycleEvent = 
-/**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
-{ kind: "quitRequested" } | 
-/**  The user clicked the native notification for this agent session. */
-{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
-/**  The main window was hidden into the tray. */
-{ kind: "hiddenToTray" } | 
-/**  The main window was restored from the tray. */
-{ kind: "restoredFromTray" } | 
-/**  The window maximized state changed. */
-{ kind: "maximizedChanged"; maximized: boolean } | 
-/**  System tray availability changed while the window was running. */
-{ kind: "trayAvailabilityChanged"; trayAvailable: boolean; linuxTrayFallback: boolean };
+export type LifecycleEvent =
+  /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
+  | { kind: "quitRequested" }
+  /**  The user clicked the native notification for this agent session. */
+  | { kind: "agentNoticeOpened"; key: AgentKeyView }
+  /**  The main window was hidden into the tray. */
+  | { kind: "hiddenToTray" }
+  /**  The main window was restored from the tray. */
+  | { kind: "restoredFromTray" }
+  /**  The window maximized state changed. */
+  | { kind: "maximizedChanged"; maximized: boolean }
+  /**  System tray availability changed while the window was running. */
+  | { kind: "trayAvailabilityChanged"; trayAvailable: boolean; linuxTrayFallback: boolean };
 
 /**  Current tray and window lifecycle capabilities reported to the webview. */
 export type LifecycleStatus = {
-	/**  Whether the OS desktop provides a usable system tray icon. */
-	trayAvailable: boolean,
-	/**
-	 *  True on Linux when no system tray host is available, so Close falls back
-	 *  to minimizing and Settings explains why.
-	 */
-	linuxTrayFallback: boolean,
-	/**  Whether the main window is currently maximized. */
-	maximized: boolean,
+  /**  Whether the OS desktop provides a usable system tray icon. */
+  trayAvailable: boolean;
+  /**
+   *  True on Linux when no system tray host is available, so Close falls back
+   *  to minimizing and Settings explains why.
+   */
+  linuxTrayFallback: boolean;
+  /**  Whether the main window is currently maximized. */
+  maximized: boolean;
 };
 
 export type LineEndingSpec = "lf" | "crlf" | "cr";
@@ -3028,31 +4110,39 @@ export type LineEndingSpec = "lf" | "crlf" | "cr";
  *  Connections setting's.
  */
 export type LinkLimitsSpec = {
-	/**  Seconds a connect may take, 5 to 120. */
-	timeout?: number | null,
-	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
-	keepalive?: number | null,
+  /**  Seconds a connect may take, 5 to 120. */
+  timeout?: number | null;
+  /**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+  keepalive?: number | null;
 };
 
 export type LinkTargetView = {
-	path: string,
-	directory: boolean,
+  path: string;
+  directory: boolean;
 };
 
 /**  A saved host's status on its three axes (spec 2.4), as the view reads it. */
-export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; freshness: FreshnessView; 
-/**
- *  Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
- *  confirmed running; empty unless freshness is live.
- */
-runtimes: string[]; survivesLogout: KnownView; survivesReboot: KnownView } | 
-/**  The saved host was deleted; the stream ends. */
-{ kind: "removed" };
+export type LinkView =
+  | {
+      kind: "status";
+      connection: ConnectionView;
+      runtime: HostRuntimeView;
+      freshness: FreshnessView;
+      /**
+       *  Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
+       *  confirmed running; empty unless freshness is live.
+       */
+      runtimes: string[];
+      survivesLogout: KnownView;
+      survivesReboot: KnownView;
+    }
+  /**  The saved host was deleted; the stream ends. */
+  | { kind: "removed" };
 
 export type ListeningService = {
-	address: string,
-	port: number,
-	process: string | null,
+  address: string;
+  port: number;
+  process: string | null;
 };
 
 /**  A folder's entries and where it is, so the view can go up. */
@@ -3060,94 +4150,94 @@ export type Listing = Listing_Serialize | Listing_Deserialize;
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing_Deserialize = {
-	path: string,
-	parent: string | null,
-	entries: EntryView_Deserialize[],
+  path: string;
+  parent: string | null;
+  entries: EntryView_Deserialize[];
 };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing_Serialize = {
-	path: string,
-	parent: string | null,
-	entries: EntryView_Serialize[],
+  path: string;
+  parent: string | null;
+  entries: EntryView_Serialize[];
 };
 
 export type LoadedWorkspaceView = LoadedWorkspaceView_Serialize | LoadedWorkspaceView_Deserialize;
 
 export type LoadedWorkspaceView_Deserialize = {
-	workspace: WorkspaceSpec_Deserialize,
-	/**
-	 *  Saved hosts that panes name but that are gone. Show those panes in
-	 *  an error state; never open a local shell in their place.
-	 */
-	missingHosts: string[],
-	/**  Tabs whose saved panes did not read; each holds one unavailable pane. */
-	unreadableTabs: string[],
-	/**
-	 *  Saved tabs that did not load, left out of `workspace`, each with the
-	 *  reason: a tab without a project or a kind, or with one that is not
-	 *  valid. Every save after the load writes the kept ones back as they
-	 *  are and drops the others.
-	 */
-	failedTabs: FailedTabView[],
+  workspace: WorkspaceSpec_Deserialize;
+  /**
+   *  Saved hosts that panes name but that are gone. Show those panes in
+   *  an error state; never open a local shell in their place.
+   */
+  missingHosts: string[];
+  /**  Tabs whose saved panes did not read; each holds one unavailable pane. */
+  unreadableTabs: string[];
+  /**
+   *  Saved tabs that did not load, left out of `workspace`, each with the
+   *  reason: a tab without a project or a kind, or with one that is not
+   *  valid. Every save after the load writes the kept ones back as they
+   *  are and drops the others.
+   */
+  failedTabs: FailedTabView[];
 };
 
 export type LoadedWorkspaceView_Serialize = {
-	workspace: WorkspaceSpec_Serialize,
-	/**
-	 *  Saved hosts that panes name but that are gone. Show those panes in
-	 *  an error state; never open a local shell in their place.
-	 */
-	missingHosts: string[],
-	/**  Tabs whose saved panes did not read; each holds one unavailable pane. */
-	unreadableTabs: string[],
-	/**
-	 *  Saved tabs that did not load, left out of `workspace`, each with the
-	 *  reason: a tab without a project or a kind, or with one that is not
-	 *  valid. Every save after the load writes the kept ones back as they
-	 *  are and drops the others.
-	 */
-	failedTabs: FailedTabView[],
+  workspace: WorkspaceSpec_Serialize;
+  /**
+   *  Saved hosts that panes name but that are gone. Show those panes in
+   *  an error state; never open a local shell in their place.
+   */
+  missingHosts: string[];
+  /**  Tabs whose saved panes did not read; each holds one unavailable pane. */
+  unreadableTabs: string[];
+  /**
+   *  Saved tabs that did not load, left out of `workspace`, each with the
+   *  reason: a tab without a project or a kind, or with one that is not
+   *  valid. Every save after the load writes the kept ones back as they
+   *  are and drops the others.
+   */
+  failedTabs: FailedTabView[];
 };
 
 export type LocalDeviceViewPlatform = "android" | "ios";
 
 export type LocalDeviceViewTarget = {
-	platform: LocalDeviceViewPlatform,
-	id: string,
-	name: string,
+  platform: LocalDeviceViewPlatform;
+  id: string;
+  name: string;
 };
 
 /**  A shell This computer offers a new terminal. */
 export type LocalShellView = {
-	/**  Where it is; what [`session_open`] takes as `shell`. */
-	path: string,
-	/**  The name a user knows it by, such as `zsh` or `pwsh`. */
-	name: string,
-	/**  The shell a terminal starts when none is picked. */
-	default: boolean,
+  /**  Where it is; what [`session_open`] takes as `shell`. */
+  path: string;
+  /**  The name a user knows it by, such as `zsh` or `pwsh`. */
+  name: string;
+  /**  The shell a terminal starts when none is picked. */
+  default: boolean;
 };
 
 /**  The vault identity a host signs in with, as far as it can be read now. */
 export type LoginIdentityView = {
-	id: string,
-	/**  From a group or the Connections settings, not the host's own. */
-	inherited: boolean,
-	/**
-	 *  Its name and user. Absent while the vault is locked, or when no
-	 *  identity has the id.
-	 */
-	name: string | null,
-	user: string | null,
-	/**  The vault is locked, so what the identity holds is not known yet. */
-	locked: boolean,
+  id: string;
+  /**  From a group or the Connections settings, not the host's own. */
+  inherited: boolean;
+  /**
+   *  Its name and user. Absent while the vault is locked, or when no
+   *  identity has the id.
+   */
+  name: string | null;
+  user: string | null;
+  /**  The vault is locked, so what the identity holds is not known yet. */
+  locked: boolean;
 };
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";
 
 export type NamedWorkspaceView = {
-	id: string,
-	name: string,
+  id: string;
+  name: string;
 };
 
 /**
@@ -3155,8 +4245,8 @@ export type NamedWorkspaceView = {
  *  whose words were on screen.
  */
 export type NoticeRef = {
-	identity: string,
-	generation: string,
+  identity: string;
+  generation: string;
 };
 
 /**
@@ -3165,10 +4255,10 @@ export type NoticeRef = {
  *  backend remembers which notice a window saw.
  */
 export type NoticeView = {
-	text: string,
-	identity: string,
-	/**  A decimal text: a generation is a clock reading that a number may not hold. */
-	generation: string,
+  text: string;
+  identity: string;
+  /**  A decimal text: a generation is a clock reading that a number may not hold. */
+  generation: string;
 };
 
 /**
@@ -3176,36 +4266,38 @@ export type NoticeView = {
  *  `projectsOpen`, except the nodes in `flipped`, which take the opposite.
  */
 export type OpenBranchesSpec = {
-	hostsOpen: boolean,
-	projectsOpen: boolean,
-	flipped: TreeNodeSpec[],
+  hostsOpen: boolean;
+  projectsOpen: boolean;
+  flipped: TreeNodeSpec[];
 };
 
 /**  Result of an OSC 52 read query from a session. */
-export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind: "denied"; hostId: string | null };
+export type Osc52ReadOutcomeSpec =
+  | { kind: "allowed"; payload: string }
+  | { kind: "denied"; hostId: string | null };
 
 /**  Result of an OSC 52 write attempt from a session. */
 export type Osc52WriteOutcomeSpec = { kind: "allowed" } | { kind: "denied"; hostId: string | null };
 
 export type OutcomeView = {
-	/**  A fixed code: `succeeded`, `tooOld`, `checkFailed`, `failed`, `interrupted`, `rejected`. */
-	kind: string,
-	message: string,
-	retry: boolean,
-	exit: number | null,
-	version: string | null,
+  /**  A fixed code: `succeeded`, `tooOld`, `checkFailed`, `failed`, `interrupted`, `rejected`. */
+  kind: string;
+  message: string;
+  retry: boolean;
+  exit: number | null;
+  version: string | null;
 };
 
 /**  One override a host holds. */
 export type OverrideView = {
-	id: string,
-	value: SettingValueSpec,
+  id: string;
+  value: SettingValueSpec;
 };
 
 export type PaneDirectoryView = {
-	id: string,
-	startDir: string | null,
-	currentDir: string | null,
+  id: string;
+  startDir: string | null;
+  currentDir: string | null;
 };
 
 /**
@@ -3218,31 +4310,291 @@ export type PaneLaunchSpec = PaneLaunchSpec_Serialize | PaneLaunchSpec_Deseriali
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Deserialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
-/**
- *  A persistent session by its key (ADR 0044). The witness is the
- *  creation second, below 2^53.
- */
-({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
-/**  The person detached the tab: a restore shows it detached. */
-detached?: boolean; conversation?: ConversationSpec_Deserialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
-/**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation?: ConversationSpec_Deserialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+export type PaneLaunchSpec_Deserialize =
+  | ({ kind: "preview"; rule: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({
+      kind: "diff";
+      path: string;
+      root: string;
+      scope?: string | null;
+      opener?: string | null;
+      editorPath?: string | null;
+    } & {
+      conversation?: never;
+      detached?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      port?: never;
+      reason?: never;
+      rule?: never;
+      runtimeId?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({ kind: "local"; folder?: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({ kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      witness?: never;
+    })
+  /**
+   *  A persistent session by its key (ADR 0044). The witness is the
+   *  creation second, below 2^53.
+   */
+  | ({
+      kind: "session";
+      hostId: string;
+      instance: string;
+      runtimeId: string;
+      witness: number | null;
+      /**  The person detached the tab: a restore shows it detached. */
+      detached?: boolean;
+      conversation?: ConversationSpec_Deserialize | null;
+    } & {
+      editorPath?: never;
+      folder?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      scope?: never;
+      transport?: never;
+    })
+  | ({ kind: "serial"; port: SerialSpec } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  /**  Shown in an error state; opens nothing. */
+  | ({
+      kind: "unavailable";
+      label: string;
+      reason: UnavailableReasonSpec;
+      conversation?: ConversationSpec_Deserialize | null;
+    } & {
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    });
 
 /**
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec_Serialize = ({ kind: "preview"; rule: string | null }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "diff"; path: string; root: string; scope: string | null; opener: string | null; editorPath: string | null }) & { conversation?: never; detached?: never; folder?: never; hostId?: never; instance?: never; label?: never; port?: never; reason?: never; rule?: never; runtimeId?: never; transport?: never; witness?: never } | ({ kind: "local"; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null }) & { conversation?: never; detached?: never; editorPath?: never; instance?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; witness?: never } | 
-/**
- *  A persistent session by its key (ADR 0044). The witness is the
- *  creation second, below 2^53.
- */
-({ kind: "session"; hostId: string; instance: string; runtimeId: string; witness: number | null; 
-/**  The person detached the tab: a restore shows it detached. */
-detached: boolean; conversation: ConversationSpec_Serialize | null }) & { editorPath?: never; folder?: never; label?: never; opener?: never; path?: never; port?: never; reason?: never; root?: never; rule?: never; scope?: never; transport?: never } | ({ kind: "serial"; port: SerialSpec }) & { conversation?: never; detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; label?: never; opener?: never; path?: never; reason?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never } | 
-/**  Shown in an error state; opens nothing. */
-({ kind: "unavailable"; label: string; reason: UnavailableReasonSpec; conversation: ConversationSpec_Serialize | null }) & { detached?: never; editorPath?: never; folder?: never; hostId?: never; instance?: never; opener?: never; path?: never; port?: never; root?: never; rule?: never; runtimeId?: never; scope?: never; transport?: never; witness?: never };
+export type PaneLaunchSpec_Serialize =
+  | ({ kind: "preview"; rule: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({
+      kind: "diff";
+      path: string;
+      root: string;
+      scope: string | null;
+      opener: string | null;
+      editorPath: string | null;
+    } & {
+      conversation?: never;
+      detached?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      port?: never;
+      reason?: never;
+      rule?: never;
+      runtimeId?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({ kind: "local"; folder: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  | ({ kind: "host"; hostId: string; transport: TransportSpec; folder: string | null } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      witness?: never;
+    })
+  /**
+   *  A persistent session by its key (ADR 0044). The witness is the
+   *  creation second, below 2^53.
+   */
+  | ({
+      kind: "session";
+      hostId: string;
+      instance: string;
+      runtimeId: string;
+      witness: number | null;
+      /**  The person detached the tab: a restore shows it detached. */
+      detached: boolean;
+      conversation: ConversationSpec_Serialize | null;
+    } & {
+      editorPath?: never;
+      folder?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      scope?: never;
+      transport?: never;
+    })
+  | ({ kind: "serial"; port: SerialSpec } & {
+      conversation?: never;
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      label?: never;
+      opener?: never;
+      path?: never;
+      reason?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    })
+  /**  Shown in an error state; opens nothing. */
+  | ({
+      kind: "unavailable";
+      label: string;
+      reason: UnavailableReasonSpec;
+      conversation: ConversationSpec_Serialize | null;
+    } & {
+      detached?: never;
+      editorPath?: never;
+      folder?: never;
+      hostId?: never;
+      instance?: never;
+      opener?: never;
+      path?: never;
+      port?: never;
+      root?: never;
+      rule?: never;
+      runtimeId?: never;
+      scope?: never;
+      transport?: never;
+      witness?: never;
+    });
 
 export type PaneLayoutClass = "desktop" | "phone";
 
@@ -3256,29 +4608,51 @@ export type PaneTreeSpec = PaneTreeSpec_Serialize | PaneTreeSpec_Deserialize;
  *  A tab's panes: a pane, or a split of panes. `sizes` are shares of the
  *  split, one per child.
  */
-export type PaneTreeSpec_Deserialize = ({ kind: "pane"; launch: PaneLaunchSpec_Deserialize }) & { children?: never; direction?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; sizes: (number | null)[]; children: PaneTreeSpec_Deserialize[] }) & { launch?: never };
+export type PaneTreeSpec_Deserialize =
+  | ({ kind: "pane"; launch: PaneLaunchSpec_Deserialize } & {
+      children?: never;
+      direction?: never;
+      sizes?: never;
+    })
+  | ({
+      kind: "split";
+      direction: SplitDirectionSpec;
+      sizes: (number | null)[];
+      children: PaneTreeSpec_Deserialize[];
+    } & { launch?: never });
 
 /**
  *  A tab's panes: a pane, or a split of panes. `sizes` are shares of the
  *  split, one per child.
  */
-export type PaneTreeSpec_Serialize = ({ kind: "pane"; launch: PaneLaunchSpec_Serialize }) & { children?: never; direction?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; sizes: (number | null)[]; children: PaneTreeSpec_Serialize[] }) & { launch?: never };
+export type PaneTreeSpec_Serialize =
+  | ({ kind: "pane"; launch: PaneLaunchSpec_Serialize } & {
+      children?: never;
+      direction?: never;
+      sizes?: never;
+    })
+  | ({
+      kind: "split";
+      direction: SplitDirectionSpec;
+      sizes: (number | null)[];
+      children: PaneTreeSpec_Serialize[];
+    } & { launch?: never });
 
 export type ParitySpec = "none" | "odd" | "even";
 
 /**  What the path field shows under a typed folder. */
-export type PathCheckView = 
-/**  The folder can be used; `path` is how the host writes it. */
-{ kind: "ok"; path: string } | 
-/**
- *  The text is not a path for this host. Refused before any host call
- *  (the text is parsed first), so it says nothing about the host.
- */
-{ kind: "invalid"; reason: PathReason; message: string } | 
-/**  Another project uses the folder. */
-{ kind: "taken"; project: ProjectMarkView } | 
-/**  The host was asked and said no, or did not answer. */
-{ kind: "problem"; problem: ProblemView };
+export type PathCheckView =
+  /**  The folder can be used; `path` is how the host writes it. */
+  | { kind: "ok"; path: string }
+  /**
+   *  The text is not a path for this host. Refused before any host call
+   *  (the text is parsed first), so it says nothing about the host.
+   */
+  | { kind: "invalid"; reason: PathReason; message: string }
+  /**  Another project uses the folder. */
+  | { kind: "taken"; project: ProjectMarkView }
+  /**  The host was asked and said no, or did not answer. */
+  | { kind: "problem"; problem: ProblemView };
 
 export type PathReason = "empty" | "notAbsolute" | "other";
 
@@ -3287,41 +4661,52 @@ export type PathReason = "empty" | "notAbsolute" | "other";
  *  why none does. The tree shows the first two as proposed rows under the
  *  project and the last in the host's Unassigned group.
  */
-export type PlacementView = { kind: "project"; 
-/**  The project's id on the session's host. */
-projectId: string; 
-/**  A mapping the user confirmed, or a match the app suggests. */
-confirmed: boolean } | { kind: "space"; 
-/**  The id of the space in the view's `spaces`. */
-spaceId: string } | { kind: "unassigned"; 
-/**  The words the group shows: from a fixed set, with a window number. */
-reason: string };
+export type PlacementView =
+  | {
+      kind: "project";
+      /**  The project's id on the session's host. */
+      projectId: string;
+      /**  A mapping the user confirmed, or a match the app suggests. */
+      confirmed: boolean;
+    }
+  | {
+      kind: "space";
+      /**  The id of the space in the view's `spaces`. */
+      spaceId: string;
+    }
+  | {
+      kind: "unassigned";
+      /**  The words the group shows: from a fixed set, with a window number. */
+      reason: string;
+    };
 
 export type PlainAgentOpened = {
-	session: SessionHandle,
-	key: AgentKeyView,
-	conversation: string | null,
+  session: SessionHandle;
+  key: AgentKeyView;
+  conversation: string | null;
 };
 
-export type PlanReply = { kind: "offered"; plan: InstallPlanView } | { kind: "refused"; refusal: RefusalView };
+export type PlanReply =
+  | { kind: "offered"; plan: InstallPlanView }
+  | { kind: "refused"; refusal: RefusalView };
 
 export type PreparedDiffNotesView = {
-	payload: string,
-	notes: DiffNoteVersionSpec[],
+  payload: string;
+  notes: DiffNoteVersionSpec[];
 };
 
 export type PreparedView = {
-	handle: number,
-	/**
-	 *  By the index hits carry; empty when no highlight applies, and the
-	 *  pane need not scan its screen.
-	 */
-	styles: StyleSpec[],
-	/**
-	 *  By the index fired triggers carry; empty when no trigger applies,
-	 *  and the pane need not watch its output.
-	 */
-	triggers: TriggerView[],
+  handle: number;
+  /**
+   *  By the index hits carry; empty when no highlight applies, and the
+   *  pane need not scan its screen.
+   */
+  styles: StyleSpec[];
+  /**
+   *  By the index fired triggers carry; empty when no trigger applies,
+   *  and the pane need not watch its output.
+   */
+  triggers: TriggerView[];
 };
 
 /**
@@ -3329,231 +4714,269 @@ export type PreparedView = {
  *  here, when it cannot.
  */
 export type PresenceSpec = {
-	name: string,
-	unavailable: string | null,
+  name: string;
+  unavailable: string | null;
 };
 
 /**  Whether the preview can be opened here, and if not why. */
 export type PreviewAvailability = {
-	available: boolean,
-	reason: string | null,
+  available: boolean;
+  reason: string | null;
 };
 
 export type PreviewBounds = {
-	x: number | null,
-	y: number | null,
-	width: number | null,
-	height: number | null,
+  x: number | null;
+  y: number | null;
+  width: number | null;
+  height: number | null;
 };
 
 /**  What the tab hears from the view. */
-export type PreviewEventSpec = 
-/**  A load on the checked loopback origin. Only a finished address within the path limit is sent. */
-{ kind: "page"; address: string | null; loading: boolean } | 
-/**
- *  A navigation, popup or download the view refused. `url` is cleaned,
- *  has no query, fragment or user part, and is cut to 200 bytes.
- *  `suppressed` counts the reports dropped since the last one sent.
- */
-{ kind: "blocked"; url: string; suppressed: number } | 
-/**  A load failed, by class. */
-{ kind: "failed"; class: PreviewFailureClass; message: string };
+export type PreviewEventSpec =
+  /**  A load on the checked loopback origin. Only a finished address within the path limit is sent. */
+  | { kind: "page"; address: string | null; loading: boolean }
+  /**
+   *  A navigation, popup or download the view refused. `url` is cleaned,
+   *  has no query, fragment or user part, and is cut to 200 bytes.
+   *  `suppressed` counts the reports dropped since the last one sent.
+   */
+  | { kind: "blocked"; url: string; suppressed: number }
+  /**  A load failed, by class. */
+  | { kind: "failed"; class: PreviewFailureClass; message: string };
 
-export type PreviewFailureClass = "tunnelNotRunning" | "dnsError" | "tlsError" | "serviceNotResponding" | 
-/**
- *  Refused over SSH with the cause not known: DNS cannot be told from
- *  a stopped service.
- */
-"remoteUnknown";
+export type PreviewFailureClass =
+  | "tunnelNotRunning"
+  | "dnsError"
+  | "tlsError"
+  | "serviceNotResponding"
+  /**
+   *  Refused over SSH with the cause not known: DNS cannot be told from
+   *  a stopped service.
+   */
+  | "remoteUnknown";
 
 /**  An open preview, as the tab needs it. */
 export type PreviewOpenedSpec = {
-	/**
-	 *  Names this open, to pass to the other commands. Opaque, and never
-	 *  the id of a later open. The webview's label stays in the backend.
-	 */
-	id: string,
-	/**  `http://127.0.0.1:<port>`, the only origin the view loads. */
-	origin: string,
+  /**
+   *  Names this open, to pass to the other commands. Opaque, and never
+   *  the id of a later open. The webview's label stays in the backend.
+   */
+  id: string;
+  /**  `http://127.0.0.1:<port>`, the only origin the view loads. */
+  origin: string;
 };
 
 export type ProbeView = ProbeView_Serialize | ProbeView_Deserialize;
 
 export type ProbeView_Deserialize = {
-	group: string,
-	status: string,
-	reason: string | null,
-	checkedMs: number | null,
-	observedMs: number | null,
-	data: DiscoveryView_Deserialize[],
+  group: string;
+  status: string;
+  reason: string | null;
+  checkedMs: number | null;
+  observedMs: number | null;
+  data: DiscoveryView_Deserialize[];
 };
 
 export type ProbeView_Serialize = {
-	group: string,
-	status: string,
-	reason: string | null,
-	checkedMs: number | null,
-	observedMs: number | null,
-	data: DiscoveryView_Serialize[],
+  group: string;
+  status: string;
+  reason: string | null;
+  checkedMs: number | null;
+  observedMs: number | null;
+  data: DiscoveryView_Serialize[];
 };
 
 export type ProblemKind = "missing" | "notADirectory" | "unreadable" | "unreachable" | "timedOut";
 
 /**  Why a project's folder cannot be used now. */
 export type ProblemView = {
-	kind: ProblemKind,
-	message: string,
+  kind: ProblemKind;
+  message: string;
 };
 
 export type ProjectAddInput = {
-	/**  A saved host's id; absent for This computer. */
-	host?: string | null,
-	path: string,
-	/**  Absent: the folder's last name. */
-	name?: string | null,
-	/**  Absent: added manually. */
-	origin?: AddOrigin | null,
-	/**  The Herdr space of an `herdr` origin; ignored for the others. */
-	space?: string | null,
+  /**  A saved host's id; absent for This computer. */
+  host?: string | null;
+  path: string;
+  /**  Absent: the folder's last name. */
+  name?: string | null;
+  /**  Absent: added manually. */
+  origin?: AddOrigin | null;
+  /**  The Herdr space of an `herdr` origin; ignored for the others. */
+  space?: string | null;
 };
 
 /**  The state of one project: whether its folder works, and its Git root. */
 export type ProjectCheck = {
-	problem: ProblemView | null,
-	git: GitView | null,
+  problem: ProblemView | null;
+  git: GitView | null;
 };
 
 export type ProjectForge = {
-	/**
-	 *  `null` for no remote, another forge, or a saved host that is not
-	 *  connected.
-	 */
-	forge: ForgeView | null,
-	/**  The GitHub owner, lower case, for a `github` forge. */
-	owner: string | null,
-	/**
-	 *  `false` when a saved host is not connected: `forge` is then unknown,
-	 *  not absent.
-	 */
-	reachable: boolean,
+  /**
+   *  `null` for no remote, another forge, or a saved host that is not
+   *  connected.
+   */
+  forge: ForgeView | null;
+  /**  The GitHub owner, lower case, for a `github` forge. */
+  owner: string | null;
+  /**
+   *  `false` when a saved host is not connected: `forge` is then unknown,
+   *  not absent.
+   */
+  reachable: boolean;
 };
 
 /**  A project named next to a folder it already uses. */
 export type ProjectMarkView = {
-	id: string,
-	name: string,
+  id: string;
+  name: string;
 };
 
 /**  Outcome of a relative or keyboard project move. */
 export type ProjectMoveResult = {
-	moved: boolean,
-	projects: ProjectView[],
+  moved: boolean;
+  projects: ProjectView[];
 };
 
 /**  Where a sidebar move places a project within its own host's list. */
-export type ProjectMoveTargetSpec = { kind: "afterHome" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
+export type ProjectMoveTargetSpec =
+  | { kind: "afterHome" }
+  | { kind: "before"; id: string }
+  | { kind: "after"; id: string }
+  | { kind: "stepUp" }
+  | { kind: "stepDown" };
 
-export type ProjectOriginView = { kind: "manual" } | { kind: "herdr"; space: string } | { kind: "assignSession" };
+export type ProjectOriginView =
+  | { kind: "manual" }
+  | { kind: "herdr"; space: string }
+  | { kind: "assignSession" };
 
 /**  The tab selected in one project. */
 export type ProjectSelectionSpec = {
-	projectId: string,
-	tabId: string,
+  projectId: string;
+  tabId: string;
 };
 
 export type ProjectView = {
-	id: string,
-	/**  The saved host's id; `null` for This computer. */
-	host: string | null,
-	/**  `false` when the saved host was deleted. The project is kept. */
-	hostKnown: boolean,
-	path: string,
-	name: string,
-	origin: ProjectOriginView,
-	/**
-	 *  Place among the stored projects of its host, from 0. Home is listed
-	 *  first and takes no place: its `order` is 0 and counts for nothing.
-	 */
-	order: number,
-	/**  The Home project of This computer: it never moves or goes away. */
-	home: boolean,
+  id: string;
+  /**  The saved host's id; `null` for This computer. */
+  host: string | null;
+  /**  `false` when the saved host was deleted. The project is kept. */
+  hostKnown: boolean;
+  path: string;
+  name: string;
+  origin: ProjectOriginView;
+  /**
+   *  Place among the stored projects of its host, from 0. Home is listed
+   *  first and takes no place: its `order` is 0 and counts for nothing.
+   */
+  order: number;
+  /**  The Home project of This computer: it never moves or goes away. */
+  home: boolean;
 };
 
-export type PromptKind = { kind: "unknownHostKey"; host: string; port: number; algorithm: string; fingerprint: string; certificateExpected: boolean } | { kind: "password"; endpoint: string } | { kind: "passphrase"; keyPath: string } | 
-/**  The PIN of the FIDO2 security key the key file names. */
-{ kind: "securityKeyPin"; keyPath: string } | 
-/**  Touch the security key; withdrawn once it answers. */
-{ kind: "securityKeyTouch"; keyPath: string } | 
-/**  The question with this id is no longer asked: hide it. */
-{ kind: "withdrawn" } | { kind: "keyboardInteractive"; endpoint: string; name: string; instructions: string; fields: ChallengeFieldSpec[] };
+export type PromptKind =
+  | {
+      kind: "unknownHostKey";
+      host: string;
+      port: number;
+      algorithm: string;
+      fingerprint: string;
+      certificateExpected: boolean;
+    }
+  | { kind: "password"; endpoint: string }
+  | { kind: "passphrase"; keyPath: string }
+  /**  The PIN of the FIDO2 security key the key file names. */
+  | { kind: "securityKeyPin"; keyPath: string }
+  /**  Touch the security key; withdrawn once it answers. */
+  | { kind: "securityKeyTouch"; keyPath: string }
+  /**  The question with this id is no longer asked: hide it. */
+  | { kind: "withdrawn" }
+  | {
+      kind: "keyboardInteractive";
+      endpoint: string;
+      name: string;
+      instructions: string;
+      fields: ChallengeFieldSpec[];
+    };
 
 /**  A question for the user, sent on the connect's prompt channel. */
 export type PromptRequest = {
-	id: number,
-	prompt: PromptKind,
+  id: number;
+  prompt: PromptKind;
 };
 
 /**  How a saved host is reached. */
-export type ProtocolSpec = "ssh" | 
-/**  Clear text, for devices and old systems. */
-"telnet" | 
-/**  Signs in over SSH; the terminal runs over Mosh. */
-"mosh";
+export type ProtocolSpec =
+  | "ssh"
+  /**  Clear text, for devices and old systems. */
+  | "telnet"
+  /**  Signs in over SSH; the terminal runs over Mosh. */
+  | "mosh";
 
 export type RangeBom = "none" | "utf8" | "utf16Le" | "utf16Be";
 
 /**  How a playback read ended. */
 export type ReadDone = {
-	/**  The recording ended cleanly; `false`: it stops where a crash cut it. */
-	complete: boolean,
+  /**  The recording ended cleanly; `false`: it stops where a crash cut it. */
+  complete: boolean;
 };
 
 /**  A staged update recovered on startup so the user can retry offline. */
 export type ReadyUpdateView = {
-	version: string,
-	current: string,
-	postponed: boolean,
-	error: string | null,
+  version: string;
+  current: string;
+  postponed: boolean;
+  error: string | null;
 };
 
 export type RecordedSpec = "stored" | "sealed" | "dropped";
 
 export type RecordingDeleteResult = {
-	deleted: number,
-	active: number,
-	unclassified: number,
+  deleted: number;
+  active: number;
+  unclassified: number;
 };
 
-export type RecordingDeleteScope = RecordingDeleteScope_Serialize | RecordingDeleteScope_Deserialize;
+export type RecordingDeleteScope =
+  | RecordingDeleteScope_Serialize
+  | RecordingDeleteScope_Deserialize;
 
-export type RecordingDeleteScope_Deserialize = ({ kind: "all" }) & { host?: never; sessions?: never } | ({ kind: "host"; host: string | null }) & { sessions?: never } | ({ kind: "sessions"; sessions: string[] }) & { host?: never };
+export type RecordingDeleteScope_Deserialize =
+  | ({ kind: "all" } & { host?: never; sessions?: never })
+  | ({ kind: "host"; host: string | null } & { sessions?: never })
+  | ({ kind: "sessions"; sessions: string[] } & { host?: never });
 
-export type RecordingDeleteScope_Serialize = ({ kind: "all" }) & { host?: never; sessions?: never } | ({ kind: "host"; host: string | null }) & { sessions?: never } | ({ kind: "sessions"; sessions: string[] }) & { host?: never };
+export type RecordingDeleteScope_Serialize =
+  | ({ kind: "all" } & { host?: never; sessions?: never })
+  | ({ kind: "host"; host: string | null } & { sessions?: never })
+  | ({ kind: "sessions"; sessions: string[] } & { host?: never });
 
 /**  A recording, as the list shows it. */
 export type RecordingView = {
-	id: string,
-	title: string,
-	host: string | null,
-	project: string | null,
-	session: string | null,
-	/**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
-	startedMs: number | null,
-	durationMs: number | null,
-	bytes: number | null,
-	/**
-	 *  Stopped before the session did: the disk fell behind, or the size
-	 *  limit was reached.
-	 */
-	truncated: boolean,
-	/**  Ended cleanly; `false` after a crash, or while still recording. */
-	complete: boolean,
+  id: string;
+  title: string;
+  host: string | null;
+  project: string | null;
+  session: string | null;
+  /**  Milliseconds since the Unix epoch, as a JavaScript `Date` takes. */
+  startedMs: number | null;
+  durationMs: number | null;
+  bytes: number | null;
+  /**
+   *  Stopped before the session did: the disk fell behind, or the size
+   *  limit was reached.
+   */
+  truncated: boolean;
+  /**  Ended cleanly; `false` after a crash, or while still recording. */
+  complete: boolean;
 };
 
 export type RefusalView = {
-	id: string,
-	message: string,
-	manual: string | null,
+  id: string;
+  message: string;
+  manual: string | null;
 };
 
 /**
@@ -3562,99 +4985,117 @@ export type RefusalView = {
  *  command that removes it, quoted for a POSIX shell.
  */
 export type RemoveStepView = {
-	target: string,
-	/**  `user@host:port` of each jump host, in order; empty for a direct login. */
-	via: string[],
-	path: string,
-	command: string,
+  target: string;
+  /**  `user@host:port` of each jump host, in order; empty for a direct login. */
+  via: string[];
+  path: string;
+  command: string;
 };
 
 export type ReportView = {
-	/**  Milliseconds since the Unix epoch. */
-	at: number | null,
-	/**  The saved hosts or snippets changed while it ran. */
-	changed: boolean,
-	error: string | null,
-	clashes: ClashView[],
-	repairs: string[],
-	notices: string[],
+  /**  Milliseconds since the Unix epoch. */
+  at: number | null;
+  /**  The saved hosts or snippets changed while it ran. */
+  changed: boolean;
+  error: string | null;
+  clashes: ClashView[];
+  repairs: string[];
+  notices: string[];
 };
 
 /**  The working directory a restored pane must enter on its own shell channel. */
 export type RestoredSshFolder = { kind: "project" } | { kind: "path"; path: string };
 
 /**  What a resume of a paused or failed transfer would do. */
-export type ResumeSpec = 
-/**  Continue the part file from this byte. */
-{ kind: "from"; offset: number | null } | 
-/**  It must transfer again from the start. */
-{ kind: "again" } | { kind: "chooseFile" };
+export type ResumeSpec =
+  /**  Continue the part file from this byte. */
+  | { kind: "from"; offset: number | null }
+  /**  It must transfer again from the start. */
+  | { kind: "again" }
+  | { kind: "chooseFile" };
 
 export type ReviewView = {
-	/**  A host's id, or `identity:<id>` for a vault identity. */
-	host: string,
-	label: string,
-	new: boolean,
-	lines: ExposedView[],
-	startup: string,
-	/**  Sent back to accept exactly what was shown. */
-	fingerprint: string,
+  /**  A host's id, or `identity:<id>` for a vault identity. */
+  host: string;
+  label: string;
+  new: boolean;
+  lines: ExposedView[];
+  startup: string;
+  /**  Sent back to accept exactly what was shown. */
+  fingerprint: string;
 };
 
 export type ReviewsView = {
-	/**  The first hosts waiting, at most a page. */
-	reviews: ReviewView[],
-	/**  Hosts noted in all; a few may turn out approved at the next sync. */
-	noted: number,
+  /**  The first hosts waiting, at most a page. */
+  reviews: ReviewView[];
+  /**  Hosts noted in all; a few may turn out approved at the next sync. */
+  noted: number;
 };
 
-export type RouteSpec = { kind: "direct" } | { kind: "proxyCommand"; command: string } | { kind: "socks5"; host: string; port: number } | { kind: "httpConnect"; host: string; port: number };
+export type RouteSpec =
+  | { kind: "direct" }
+  | { kind: "proxyCommand"; command: string }
+  | { kind: "socks5"; host: string; port: number }
+  | { kind: "httpConnect"; host: string; port: number };
 
 export type RuleSpec = {
-	name: string,
-	pattern: string,
-	enabled: boolean,
-	action: ActionSpec,
+  name: string;
+  pattern: string;
+  enabled: boolean;
+  action: ActionSpec;
 };
 
-export type RunReply = { kind: "ended"; status: InstallStatusView } | { kind: "refused"; refusal: RefusalView };
+export type RunReply =
+  | { kind: "ended"; status: InstallStatusView }
+  | { kind: "refused"; refusal: RefusalView };
 
 /**
  *  What an attach or a create gives the view: the key and witness the host
  *  confirmed, and how the session reaches the view.
  */
-export type RuntimeAttachedView = 
-/**
- *  Control mode: the view shows each window's pane with
- *  `runtime_pane_attach`.
- */
-{ path: "control"; key: SessionKeyView; witness: number | null; control: number; windows: TabWindowView[]; 
-/**  How many windows the session has: `windows` lists the first 256. */
-total: number } | 
-/**  tmux's own client on a PTY: one session streams to the channels given. */
-{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle; 
-/**  A Herdr terminal's name and space, from the record its check read. */
-herdr: HerdrOriginView | null; 
-/**
- *  The stream may send an empty chunk where its first screen is
- *  complete. Without it (tmux before 3.2, a Herdr client) nothing
- *  says so. With it the chunk may still never come (tmux set not to
- *  write synchronized output). A pane waiting for a fresh screen opens
- *  input only on the chunk, the first screen's or a screen check's.
- */
-firstScreenMark: boolean; 
-/**
- *  `runtime_screen_check` can ask tmux to draw this client's whole
- *  screen again: the stream then sends the empty chunk after that
- *  redraw. Not for a Herdr client.
- */
-screenCheck: boolean; 
-/**
- *  `runtime_herdr_screen` can read this Herdr client's screen as its
- *  core paints it for a new observer: a view whose screen matches it
- *  has a whole screen.
- */
-screenRead: boolean };
+export type RuntimeAttachedView =
+  /**
+   *  Control mode: the view shows each window's pane with
+   *  `runtime_pane_attach`.
+   */
+  | {
+      path: "control";
+      key: SessionKeyView;
+      witness: number | null;
+      control: number;
+      windows: TabWindowView[];
+      /**  How many windows the session has: `windows` lists the first 256. */
+      total: number;
+    }
+  /**  tmux's own client on a PTY: one session streams to the channels given. */
+  | {
+      path: "pty";
+      key: SessionKeyView;
+      witness: number | null;
+      session: SessionHandle;
+      /**  A Herdr terminal's name and space, from the record its check read. */
+      herdr: HerdrOriginView | null;
+      /**
+       *  The stream may send an empty chunk where its first screen is
+       *  complete. Without it (tmux before 3.2, a Herdr client) nothing
+       *  says so. With it the chunk may still never come (tmux set not to
+       *  write synchronized output). A pane waiting for a fresh screen opens
+       *  input only on the chunk, the first screen's or a screen check's.
+       */
+      firstScreenMark: boolean;
+      /**
+       *  `runtime_screen_check` can ask tmux to draw this client's whole
+       *  screen again: the stream then sends the empty chunk after that
+       *  redraw. Not for a Herdr client.
+       */
+      screenCheck: boolean;
+      /**
+       *  `runtime_herdr_screen` can read this Herdr client's screen as its
+       *  core paints it for a new observer: a view whose screen matches it
+       *  has a whole screen.
+       */
+      screenRead: boolean;
+    };
 
 /**
  *  A failed create. When the host had made the session already, `created`
@@ -3662,11 +5103,11 @@ screenRead: boolean };
  *  session and never creates another.
  */
 export type RuntimeCreateError = {
-	code: ErrorCode,
-	message: string,
-	/**  The failure's class of spec 4.3, as a [`CommandError`] carries it. */
-	class?: ErrorClassView | null,
-	created: CreatedSessionView | null,
+  code: ErrorCode;
+  message: string;
+  /**  The failure's class of spec 4.3, as a [`CommandError`] carries it. */
+  class?: ErrorClassView | null;
+  created: CreatedSessionView | null;
 };
 
 /**
@@ -3674,53 +5115,53 @@ export type RuntimeCreateError = {
  *  try of one create.
  */
 export type RuntimeCreateRequest = {
-	name: string | null,
-	folder: string | null,
-	token: string | null,
+  name: string | null;
+  folder: string | null;
+  token: string | null;
 };
 
 export type RuntimeView = RuntimeView_Serialize | RuntimeView_Deserialize;
 
 export type RuntimeView_Deserialize = {
-	/**  `tmux` or `herdr`. */
-	kind: string,
-	/**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
-	state: string,
-	version: string | null,
-	/**
-	 *  Why the runtime needs an update, or why it is unconfirmed; set with
-	 *  those two states only.
-	 */
-	reason: string | null,
-	/**
-	 *  When this runtime was last read, failed reads included. Quit orders a
-	 *  Herdr read against the connection snapshot by it, apart from the exec
-	 *  scan time.
-	 */
-	observedMs?: number | null,
-	/**  Whether all session identities were read, independently of child details. */
-	sessionListComplete?: boolean | null,
+  /**  `tmux` or `herdr`. */
+  kind: string;
+  /**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
+  state: string;
+  version: string | null;
+  /**
+   *  Why the runtime needs an update, or why it is unconfirmed; set with
+   *  those two states only.
+   */
+  reason: string | null;
+  /**
+   *  When this runtime was last read, failed reads included. Quit orders a
+   *  Herdr read against the connection snapshot by it, apart from the exec
+   *  scan time.
+   */
+  observedMs?: number | null;
+  /**  Whether all session identities were read, independently of child details. */
+  sessionListComplete?: boolean | null;
 };
 
 export type RuntimeView_Serialize = {
-	/**  `tmux` or `herdr`. */
-	kind: string,
-	/**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
-	state: string,
-	version: string | null,
-	/**
-	 *  Why the runtime needs an update, or why it is unconfirmed; set with
-	 *  those two states only.
-	 */
-	reason: string | null,
-	/**
-	 *  When this runtime was last read, failed reads included. Quit orders a
-	 *  Herdr read against the connection snapshot by it, apart from the exec
-	 *  scan time.
-	 */
-	observedMs?: number | null,
-	/**  Whether all session identities were read, independently of child details. */
-	sessionListComplete?: boolean | null,
+  /**  `tmux` or `herdr`. */
+  kind: string;
+  /**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
+  state: string;
+  version: string | null;
+  /**
+   *  Why the runtime needs an update, or why it is unconfirmed; set with
+   *  those two states only.
+   */
+  reason: string | null;
+  /**
+   *  When this runtime was last read, failed reads included. Quit orders a
+   *  Herdr read against the connection snapshot by it, apart from the exec
+   *  scan time.
+   */
+  observedMs?: number | null;
+  /**  Whether all session identities were read, independently of child details. */
+  sessionListComplete?: boolean | null;
 };
 
 /**
@@ -3728,124 +5169,124 @@ export type RuntimeView_Serialize = {
  *  read or not.
  */
 export type S3Input = {
-	endpoint: string,
-	region: string,
-	bucket: string,
-	prefix?: string,
-	keyId: string,
-	secret: string,
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix?: string;
+  keyId: string;
+  secret: string;
 };
 
 export type SaveDiffNoteSpec = {
-	id: string | null,
-	projectId: string,
-	path: string,
-	side: DiffNoteSideSpec,
-	startLine: number,
-	endLine: number,
-	quoted: string,
-	body: string,
+  id: string | null;
+  projectId: string;
+  path: string;
+  side: DiffNoteSideSpec;
+  startLine: number;
+  endLine: number;
+  quoted: string;
+  body: string;
 };
 
 export type SavedTabSpec = SavedTabSpec_Serialize | SavedTabSpec_Deserialize;
 
 export type SavedTabSpec_Deserialize = {
-	id: string,
-	/**
-	 *  The name the user gave the tab; empty while it is named by what
-	 *  runs in it.
-	 */
-	title: string,
-	/**  The saved host the tab belongs to; `null` for This computer. */
-	hostId: string | null,
-	/**  The project the tab belongs to; `home` is This computer's Home. */
-	projectId: string,
-	kind: TabKindSpec,
-	folder?: string | null,
-	tree: PaneTreeSpec_Deserialize,
+  id: string;
+  /**
+   *  The name the user gave the tab; empty while it is named by what
+   *  runs in it.
+   */
+  title: string;
+  /**  The saved host the tab belongs to; `null` for This computer. */
+  hostId: string | null;
+  /**  The project the tab belongs to; `home` is This computer's Home. */
+  projectId: string;
+  kind: TabKindSpec;
+  folder?: string | null;
+  tree: PaneTreeSpec_Deserialize;
 };
 
 export type SavedTabSpec_Serialize = {
-	id: string,
-	/**
-	 *  The name the user gave the tab; empty while it is named by what
-	 *  runs in it.
-	 */
-	title: string,
-	/**  The saved host the tab belongs to; `null` for This computer. */
-	hostId: string | null,
-	/**  The project the tab belongs to; `home` is This computer's Home. */
-	projectId: string,
-	kind: TabKindSpec,
-	folder: string | null,
-	tree: PaneTreeSpec_Serialize,
+  id: string;
+  /**
+   *  The name the user gave the tab; empty while it is named by what
+   *  runs in it.
+   */
+  title: string;
+  /**  The saved host the tab belongs to; `null` for This computer. */
+  hostId: string | null;
+  /**  The project the tab belongs to; `home` is This computer's Home. */
+  projectId: string;
+  kind: TabKindSpec;
+  folder: string | null;
+  tree: PaneTreeSpec_Serialize;
 };
 
 export type SearchPageView = {
-	matches: number[],
-	windows1252Matches: number[],
-	invalidUtf8: boolean,
+  matches: number[];
+  windows1252Matches: number[];
+  invalidUtf8: boolean;
 };
 
 export type SearchVersion = {
-	bom: RangeBom,
-	encoding: string,
-	size: number,
-	modified: number | null,
+  bom: RangeBom;
+  encoding: string;
+  size: number;
+  modified: number | null;
 };
 
 /**  Where a password manager holds one secret. */
-export type SecretRefSpec = 
-/**  `op://vault/item/[section/]field`. */
-{ manager: "onePassword"; reference: string } | 
-/**  A Bitwarden item's id. */
-{ manager: "bitwarden"; item: string } | 
-/**  A field in HashiCorp Vault's KV engine. */
-{ manager: "vault"; address: string; mount: string; path: string; field: string };
+export type SecretRefSpec =
+  /**  `op://vault/item/[section/]field`. */
+  | { manager: "onePassword"; reference: string }
+  /**  A Bitwarden item's id. */
+  | { manager: "bitwarden"; item: string }
+  /**  A field in HashiCorp Vault's KV engine. */
+  | { manager: "vault"; address: string; mount: string; path: string; field: string };
 
 /**  An identity's references, by slot. */
 export type SecretRefsSpec = {
-	password?: SecretRefSpec | null,
-	privateKey?: SecretRefSpec | null,
-	passphrase?: SecretRefSpec | null,
+  password?: SecretRefSpec | null;
+  privateKey?: SecretRefSpec | null;
+  passphrase?: SecretRefSpec | null;
 };
 
 /**  The locations returned by identities_list. Write requests keep their existing slot names. */
 export type SecretRefsView = {
-	passwordRef: SecretRefSpec | null,
-	privateKeyRef: SecretRefSpec | null,
-	passphraseRef: SecretRefSpec | null,
+  passwordRef: SecretRefSpec | null;
+  privateKeyRef: SecretRefSpec | null;
+  passphraseRef: SecretRefSpec | null;
 };
 
 /**  A host as the user saw it. */
 export type SeenInput = {
-	/**  As [`ReviewView::host`]. */
-	host: string,
-	fingerprint: string,
+  /**  As [`ReviewView::host`]. */
+  host: string;
+  fingerprint: string;
 };
 
 export type SerialPortView = {
-	path: string,
-	/**  What the system says the port is; empty when it says nothing. */
-	description: string,
+  path: string;
+  /**  What the system says the port is; empty when it says nothing. */
+  description: string;
 };
 
 export type SerialPortsView = {
-	ports: SerialPortView[],
-	/**  The speeds a session may use. */
-	baudRates: number[],
+  ports: SerialPortView[];
+  /**  The speeds a session may use. */
+  baudRates: number[];
 };
 
 /**  A port and its line settings, as the view sends them. */
 export type SerialSpec = {
-	path: string,
-	baud: number,
-	dataBits: number,
-	parity: ParitySpec,
-	/**  1 or 2. */
-	stopBits: number,
-	flow: FlowSpec,
-	encoding?: EncodingSpec | null,
+  path: string;
+  baud: number;
+  dataBits: number;
+  parity: ParitySpec;
+  /**  1 or 2. */
+  stopBits: number;
+  flow: FlowSpec;
+  encoding?: EncodingSpec | null;
 };
 
 export type ServiceKind = "notChecked" | "notApplicable" | "answering" | "notResponding";
@@ -3855,22 +5296,22 @@ export type ServiceKind = "notChecked" | "notApplicable" | "answering" | "notRes
  *  tunnel: the tunnel can run while the service does not answer.
  */
 export type ServiceSpec = {
-	state: ServiceKind,
-	/**  Milliseconds since the epoch, when it was asked. */
-	at: number | null,
-	/**  Why it did not answer. */
-	cause: string | null,
+  state: ServiceKind;
+  /**  Milliseconds since the epoch, when it was asked. */
+  at: number | null;
+  /**  Why it did not answer. */
+  cause: string | null;
 };
 
 /**  Sent once when a session ends. */
 export type SessionExit = {
-	/**  `null` when the process ended without an exit status, e.g. by signal. */
-	exitCode: number | null,
-	/**
-	 *  The connection went away before the remote side ended; connecting
-	 *  again may find the shell, or its tmux session, still there.
-	 */
-	lost: boolean,
+  /**  `null` when the process ended without an exit status, e.g. by signal. */
+  exitCode: number | null;
+  /**
+   *  The connection went away before the remote side ended; connecting
+   *  again may find the shell, or its tmux session, still there.
+   */
+  lost: boolean;
 };
 
 /**
@@ -3879,52 +5320,54 @@ export type SessionExit = {
  */
 export type SessionHandle = number;
 
-export type SessionInventoryView = SessionInventoryView_Serialize | SessionInventoryView_Deserialize;
+export type SessionInventoryView =
+  | SessionInventoryView_Serialize
+  | SessionInventoryView_Deserialize;
 
 export type SessionInventoryView_Deserialize = {
-	/**  A scan of this host is running now. */
-	scanning: boolean,
-	/**  When the last good scan ended. */
-	scannedMs: number | null,
-	runtimes: RuntimeView_Deserialize[],
-	sessions: SessionView[],
-	/**  Lines of the last scan that could not be read and were left out. */
-	skipped: number,
-	/**  Sessions that no project takes; `None` when projects could not be read. */
-	unassigned: number | null,
-	/**  Sessions the last scan listed for the first time. */
-	new: number,
-	/**  Why the last scan failed. The sessions above are from the scan before. */
-	failure: FailureView | null,
-	/**
-	 *  The live Herdr spaces whose shared folder no project holds, in the
-	 *  order their first session is listed. Each shows as a project of the
-	 *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
-	 */
-	spaces: SpaceView[],
+  /**  A scan of this host is running now. */
+  scanning: boolean;
+  /**  When the last good scan ended. */
+  scannedMs: number | null;
+  runtimes: RuntimeView_Deserialize[];
+  sessions: SessionView[];
+  /**  Lines of the last scan that could not be read and were left out. */
+  skipped: number;
+  /**  Sessions that no project takes; `None` when projects could not be read. */
+  unassigned: number | null;
+  /**  Sessions the last scan listed for the first time. */
+  new: number;
+  /**  Why the last scan failed. The sessions above are from the scan before. */
+  failure: FailureView | null;
+  /**
+   *  The live Herdr spaces whose shared folder no project holds, in the
+   *  order their first session is listed. Each shows as a project of the
+   *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
+   */
+  spaces: SpaceView[];
 };
 
 export type SessionInventoryView_Serialize = {
-	/**  A scan of this host is running now. */
-	scanning: boolean,
-	/**  When the last good scan ended. */
-	scannedMs: number | null,
-	runtimes: RuntimeView_Serialize[],
-	sessions: SessionView[],
-	/**  Lines of the last scan that could not be read and were left out. */
-	skipped: number,
-	/**  Sessions that no project takes; `None` when projects could not be read. */
-	unassigned: number | null,
-	/**  Sessions the last scan listed for the first time. */
-	new: number,
-	/**  Why the last scan failed. The sessions above are from the scan before. */
-	failure: FailureView | null,
-	/**
-	 *  The live Herdr spaces whose shared folder no project holds, in the
-	 *  order their first session is listed. Each shows as a project of the
-	 *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
-	 */
-	spaces: SpaceView[],
+  /**  A scan of this host is running now. */
+  scanning: boolean;
+  /**  When the last good scan ended. */
+  scannedMs: number | null;
+  runtimes: RuntimeView_Serialize[];
+  sessions: SessionView[];
+  /**  Lines of the last scan that could not be read and were left out. */
+  skipped: number;
+  /**  Sessions that no project takes; `None` when projects could not be read. */
+  unassigned: number | null;
+  /**  Sessions the last scan listed for the first time. */
+  new: number;
+  /**  Why the last scan failed. The sessions above are from the scan before. */
+  failure: FailureView | null;
+  /**
+   *  The live Herdr spaces whose shared folder no project holds, in the
+   *  order their first session is listed. Each shows as a project of the
+   *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
+   */
+  spaces: SpaceView[];
 };
 
 /**
@@ -3933,37 +5376,41 @@ export type SessionInventoryView_Serialize = {
  *  was given.
  */
 export type SessionKeyView = {
-	instance: string,
-	runtimeId: string,
+  instance: string;
+  runtimeId: string;
 };
 
 export type SessionView = {
-	runtime: string,
-	/**  Opaque: compared for equality, shown only in Session info. */
-	instance: string,
-	id: string,
-	/**
-	 *  The creation second the runtime reported, kept beside the key and sent
-	 *  back with an attach, a rename and an end.
-	 */
-	witness: number | null,
-	name: string,
-	attached: number,
-	windows: WindowView[],
-	paneDirectories: PaneDirectoryView[],
-	/**  Where the project list puts the session (spec 6.2, 6.3). */
-	placement: PlacementView,
-	/**  The Herdr space of a Herdr terminal. */
-	space: string | null,
-	/**
-	 *  Only the session's identity could be read; it can still be attached by
-	 *  hand (spec 6.4-R5).
-	 */
-	metadataUnavailable: boolean,
+  runtime: string;
+  /**  Opaque: compared for equality, shown only in Session info. */
+  instance: string;
+  id: string;
+  /**
+   *  The creation second the runtime reported, kept beside the key and sent
+   *  back with an attach, a rename and an end.
+   */
+  witness: number | null;
+  name: string;
+  attached: number;
+  windows: WindowView[];
+  paneDirectories: PaneDirectoryView[];
+  /**  Where the project list puts the session (spec 6.2, 6.3). */
+  placement: PlacementView;
+  /**  The Herdr space of a Herdr terminal. */
+  space: string | null;
+  /**
+   *  Only the session's identity could be read; it can still be attached by
+   *  hand (spec 6.4-R5).
+   */
+  metadataUnavailable: boolean;
 };
 
 /**  What a setting accepts. */
-export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };
+export type SettingKindSpec =
+  | { type: "bool" }
+  | { type: "int"; min: number; max: number }
+  | { type: "choice"; options: string[] }
+  | { type: "text"; max: number };
 
 export type SettingSourceSpec = "default" | "app" | "host" | "device";
 
@@ -3971,7 +5418,10 @@ export type SettingSourceSpec = "default" | "app" | "host" | "device";
  *  A value on the wire. Whole numbers travel as JavaScript numbers, so they
  *  stay within 2^53.
  */
-export type SettingValueSpec = ({ bool: boolean }) & { int?: never; text?: never } | ({ int: number }) & { bool?: never; text?: never } | ({ text: string }) & { bool?: never; int?: never };
+export type SettingValueSpec =
+  | ({ bool: boolean } & { int?: never; text?: never })
+  | ({ int: number } & { bool?: never; text?: never })
+  | ({ text: string } & { bool?: never; int?: never });
 
 /**
  *  One setting as Settings shows it: its definition, its value in the
@@ -3984,19 +5434,19 @@ export type SettingView = SettingView_Serialize | SettingView_Deserialize;
  *  scope asked for, and where that value comes from.
  */
 export type SettingView_Deserialize = {
-	id: string,
-	group: string,
-	kind: SettingKindSpec,
-	apply: ApplyModeSpec,
-	/**  A host may override it. */
-	host: boolean,
-	/**  Kept on this device and never synced. */
-	device: boolean,
-	/**  A device-specific value may also live in the per-host settings file. */
-	localOnly: boolean,
-	default: SettingValueSpec,
-	value: SettingValueSpec,
-	source: SettingSourceSpec,
+  id: string;
+  group: string;
+  kind: SettingKindSpec;
+  apply: ApplyModeSpec;
+  /**  A host may override it. */
+  host: boolean;
+  /**  Kept on this device and never synced. */
+  device: boolean;
+  /**  A device-specific value may also live in the per-host settings file. */
+  localOnly: boolean;
+  default: SettingValueSpec;
+  value: SettingValueSpec;
+  source: SettingSourceSpec;
 };
 
 /**
@@ -4004,19 +5454,19 @@ export type SettingView_Deserialize = {
  *  scope asked for, and where that value comes from.
  */
 export type SettingView_Serialize = {
-	id: string,
-	group: string,
-	kind: SettingKindSpec,
-	apply: ApplyModeSpec,
-	/**  A host may override it. */
-	host: boolean,
-	/**  Kept on this device and never synced. */
-	device: boolean,
-	/**  A device-specific value may also live in the per-host settings file. */
-	localOnly?: boolean,
-	default: SettingValueSpec,
-	value: SettingValueSpec,
-	source: SettingSourceSpec,
+  id: string;
+  group: string;
+  kind: SettingKindSpec;
+  apply: ApplyModeSpec;
+  /**  A host may override it. */
+  host: boolean;
+  /**  Kept on this device and never synced. */
+  device: boolean;
+  /**  A device-specific value may also live in the per-host settings file. */
+  localOnly?: boolean;
+  default: SettingValueSpec;
+  value: SettingValueSpec;
+  source: SettingSourceSpec;
 };
 
 /**
@@ -4024,38 +5474,38 @@ export type SettingView_Serialize = {
  *  inherits from the group.
  */
 export type SettingsSpec = {
-	user?: string | null,
-	port?: number | null,
-	/**  `ssh -J` form, one hop each. An empty list means no jump hosts. */
-	jumps?: string[] | null,
-	route?: RouteSpec | null,
-	methods?: AuthMethodSpec[] | null,
-	identityFiles?: string[] | null,
-	identitiesOnly?: boolean | null,
-	/**
-	 *  `IdentityAgent`: `none`, `SSH_AUTH_SOCK` or a socket path; `null`
-	 *  or empty inherits.
-	 */
-	identityAgent?: string | null,
-	guard?: GuardSpec | null,
-	/**  `ssh -A`; `null` inherits. */
-	forwardAgent?: boolean | null,
-	/**  Record commands in the history; `null` inherits (on at the root). */
-	history?: boolean | null,
-	/**
-	 *  Variables sent before the shell starts. A host's value for a name
-	 *  wins over its groups'.
-	 */
-	env?: EnvSpec[] | null,
-	/**  The vault identity to log in with; `null` inherits. */
-	identity?: string | null,
-	/**  The shell's character set; `null` inherits (UTF-8 at the root). */
-	encoding?: EncodingSpec | null,
-	/**
-	 *  Highlight set ids, in precedence order; they add up with the
-	 *  groups', this level's first.
-	 */
-	triggers?: string[] | null,
+  user?: string | null;
+  port?: number | null;
+  /**  `ssh -J` form, one hop each. An empty list means no jump hosts. */
+  jumps?: string[] | null;
+  route?: RouteSpec | null;
+  methods?: AuthMethodSpec[] | null;
+  identityFiles?: string[] | null;
+  identitiesOnly?: boolean | null;
+  /**
+   *  `IdentityAgent`: `none`, `SSH_AUTH_SOCK` or a socket path; `null`
+   *  or empty inherits.
+   */
+  identityAgent?: string | null;
+  guard?: GuardSpec | null;
+  /**  `ssh -A`; `null` inherits. */
+  forwardAgent?: boolean | null;
+  /**  Record commands in the history; `null` inherits (on at the root). */
+  history?: boolean | null;
+  /**
+   *  Variables sent before the shell starts. A host's value for a name
+   *  wins over its groups'.
+   */
+  env?: EnvSpec[] | null;
+  /**  The vault identity to log in with; `null` inherits. */
+  identity?: string | null;
+  /**  The shell's character set; `null` inherits (UTF-8 at the root). */
+  encoding?: EncodingSpec | null;
+  /**
+   *  Highlight set ids, in precedence order; they add up with the
+   *  groups', this level's first.
+   */
+  triggers?: string[] | null;
 };
 
 /**  The answer to waiting for a change that was still being saved. */
@@ -4063,36 +5513,39 @@ export type SettledView = SettledView_Serialize | SettledView_Deserialize;
 
 /**  The answer to waiting for a change that was still being saved. */
 export type SettledView_Deserialize = {
-	/**  A change is still being saved: ask again. */
-	pending: boolean,
-	/**  The settings for the App scope as they are now. */
-	settings: SettingView_Deserialize[],
+  /**  A change is still being saved: ask again. */
+  pending: boolean;
+  /**  The settings for the App scope as they are now. */
+  settings: SettingView_Deserialize[];
 };
 
 /**  The answer to waiting for a change that was still being saved. */
 export type SettledView_Serialize = {
-	/**  A change is still being saved: ask again. */
-	pending: boolean,
-	/**  The settings for the App scope as they are now. */
-	settings: SettingView_Serialize[],
+  /**  A change is still being saved: ask again. */
+  pending: boolean;
+  /**  The settings for the App scope as they are now. */
+  settings: SettingView_Serialize[];
 };
 
-export type SetupSpec = { kind: "locked" } | { kind: "off" } | { kind: "on"; through: TargetKind; shown: string };
+export type SetupSpec =
+  | { kind: "locked" }
+  | { kind: "off" }
+  | { kind: "on"; through: TargetKind; shown: string };
 
 /**  A file picked in the SFTP page. None means this computer. */
 export type SftpCopySpec = {
-	from: number | null,
-	path: string,
-	to: number | null,
-	into: string,
-	name: string,
-	replace: FileVersionSpec | null,
+  from: number | null;
+  path: string;
+  to: number | null;
+  into: string;
+  name: string;
+  replace: FileVersionSpec | null;
 };
 
 export type SftpHandle = {
-	id: number,
-	/**  The login folder, where browsing starts. */
-	home: string,
+  id: number;
+  /**  The login folder, where browsing starts. */
+  home: string;
 };
 
 /**  The sidebar's form: the full tree or the icon rail. */
@@ -4103,40 +5556,40 @@ export type SidebarFormSpec = "tree" | "rail";
  *  while the rail shows; the backend clamps it to 184 to 420.
  */
 export type SidebarSpec = {
-	form: SidebarFormSpec,
-	width: number,
+  form: SidebarFormSpec;
+  width: number;
 };
 
 export type SizeClassSpec = "editable" | "readOnlyRange" | "metadataOnly";
 
 export type SkippedHost = {
-	alias: string,
-	reason: string,
+  alias: string;
+  reason: string;
 };
 
 export type SkippedView = {
-	id: string,
-	reason: string,
+  id: string;
+  reason: string;
 };
 
 export type SnippetInput = {
-	/**  Absent for a new snippet. */
-	id?: string | null,
-	name: string,
-	folder?: string | null,
-	description?: string | null,
-	body: string,
+  /**  Absent for a new snippet. */
+  id?: string | null;
+  name: string;
+  folder?: string | null;
+  description?: string | null;
+  body: string;
 };
 
 export type SnippetView = {
-	id: string,
-	startup_ref: string,
-	name: string,
-	folder: string | null,
-	description: string,
-	body: string,
-	/**  Its placeholders in first-use order, for the form that fills them. */
-	variables: VariableView[],
+  id: string;
+  startup_ref: string;
+  name: string;
+  folder: string | null;
+  description: string;
+  body: string;
+  /**  Its placeholders in first-use order, for the form that fills them. */
+  variables: VariableView[];
 };
 
 /**
@@ -4144,89 +5597,89 @@ export type SnippetView = {
  *  sessions that run in it and lasts while they do.
  */
 export type SpaceView = {
-	/**
-	 *  Stable while the space is live: the core and the space's id. Never a
-	 *  stored project's id.
-	 */
-	id: string,
-	/**
-	 *  The space's id, from the `herdr.space` label. Its display name is not
-	 *  in the core's API (ADR 0044, open item 5).
-	 */
-	space: string,
-	/**  The folder its terminals share, as the host wrote it. */
-	folder: string,
-	/**  What the row is called: the folder's last part. */
-	name: string,
+  /**
+   *  Stable while the space is live: the core and the space's id. Never a
+   *  stored project's id.
+   */
+  id: string;
+  /**
+   *  The space's id, from the `herdr.space` label. Its display name is not
+   *  in the core's API (ADR 0044, open item 5).
+   */
+  space: string;
+  /**  The folder its terminals share, as the host wrote it. */
+  folder: string;
+  /**  What the row is called: the folder's last part. */
+  name: string;
 };
 
 export type SplitDirectionSpec = "row" | "column";
 
 /**  One alias of the config, as the user chooses it. */
 export type SshConfigHost = {
-	alias: string,
-	/**  The user it resolves to: the local one when the config names none. */
-	user: string | null,
-	/**  `HostName`, or the alias when none is set. */
-	address: string,
-	port: number,
-	/**
-	 *  The first `IdentityFile` it resolves to, OpenSSH's default keys when
-	 *  the config names none.
-	 */
-	identityFile: string | null,
-	/**  How many more it names. */
-	moreIdentityFiles: number,
-	state: SshConfigState,
+  alias: string;
+  /**  The user it resolves to: the local one when the config names none. */
+  user: string | null;
+  /**  `HostName`, or the alias when none is set. */
+  address: string;
+  port: number;
+  /**
+   *  The first `IdentityFile` it resolves to, OpenSSH's default keys when
+   *  the config names none.
+   */
+  identityFile: string | null;
+  /**  How many more it names. */
+  moreIdentityFiles: number;
+  state: SshConfigState;
 };
 
 /**  What an import did, and the same reading shown again after it. */
 export type SshConfigImported = {
-	result: ImportResult,
-	preview: SshConfigPreview,
-	durabilityWarning: string | null,
+  result: ImportResult;
+  preview: SshConfigPreview;
+  durabilityWarning: string | null;
 };
 
 /**  The config as read, for the user to choose from by `token`. */
 export type SshConfigPreview = {
-	previewId: number,
-	/**  The first 10 000 aliases, in the config's order. */
-	hosts: SshConfigHost[],
-	/**  How many aliases the config names in all. */
-	total: number,
+  previewId: number;
+  /**  The first 10 000 aliases, in the config's order. */
+  hosts: SshConfigHost[];
+  /**  How many aliases the config names in all. */
+  total: number;
 };
 
 /**  What importing an alias would do. */
-export type SshConfigState = 
-/**  No saved host repeats it. */
-{ kind: "new" } | 
-/**  A saved host has its name or connects the same way: `label`. */
-{ kind: "added"; label: string } | 
-/**  It cannot be saved, and why. */
-{ kind: "problem"; reason: string };
+export type SshConfigState =
+  /**  No saved host repeats it. */
+  | { kind: "new" }
+  /**  A saved host has its name or connects the same way: `label`. */
+  | { kind: "added"; label: string }
+  /**  It cannot be saved, and why. */
+  | { kind: "problem"; reason: string };
 
 /**
  *  Where and how to connect. Omitted auth fields take the defaults: agent,
  *  default key files, keyboard-interactive, then password.
  */
 export type SshTargetSpec = {
-	destination: EndpointSpec,
-	jumps?: EndpointSpec[],
-	route: RouteSpec,
-	methods?: AuthMethodSpec[] | null,
-	identityFiles?: string[],
-	identitiesOnly?: boolean,
-	/**
-	 *  `IdentityAgent`: `none`, `SSH_AUTH_SOCK` or a socket path; absent
-	 *  is the app's default agent.
-	 */
-	identityAgent?: string | null,
+  destination: EndpointSpec;
+  jumps?: EndpointSpec[];
+  route: RouteSpec;
+  methods?: AuthMethodSpec[] | null;
+  identityFiles?: string[];
+  identitiesOnly?: boolean;
+  /**
+   *  `IdentityAgent`: `none`, `SSH_AUTH_SOCK` or a socket path; absent
+   *  is the app's default agent.
+   */
+  identityAgent?: string | null;
 };
 
 /**  What a host's startup snippets type, and those skipped with why. */
 export type StartupView = {
-	text: string,
-	skipped: SkippedView[],
+  text: string;
+  skipped: SkippedView[];
 };
 
 /**
@@ -4236,8 +5689,8 @@ export type StartupView = {
 export type StatusSourceView = "hook" | "osc7501" | "screen" | "process";
 
 export type StepView = {
-	index: number,
-	total: number,
+  index: number;
+  total: number;
 };
 
 /**
@@ -4245,48 +5698,50 @@ export type StepView = {
  *  palette, or `"#rrggbb"`.
  */
 export type StyleSpec = {
-	fg?: string | null,
-	bg?: string | null,
-	/**  The whole line, not only the match. */
-	line?: boolean,
+  fg?: string | null;
+  bg?: string | null;
+  /**  The whole line, not only the match. */
+  line?: boolean;
 };
 
 /**  Whether a capability can be used, and why not. */
-export type SupportView = { state: "available" } | 
-/**  Available on some hosts only; the reason names which. */
-{ state: "limited"; reason: string } | 
-/**  Needs the user's yes first. */
-{ state: "needsConsent"; reason: string } | { state: "unavailable"; reason: string };
+export type SupportView =
+  | { state: "available" }
+  /**  Available on some hosts only; the reason names which. */
+  | { state: "limited"; reason: string }
+  /**  Needs the user's yes first. */
+  | { state: "needsConsent"; reason: string }
+  | { state: "unavailable"; reason: string };
 
 export type SyncChoiceView = {
-	id: string,
-	record: string,
-	field: string,
-	local: string,
-	remote: string,
-	device: string,
-	held: boolean,
+  id: string;
+  record: string;
+  field: string;
+  local: string;
+  remote: string;
+  device: string;
+  held: boolean;
 };
 
 export type SyncPreferencesView = {
-	hosts: boolean,
-	snippets: boolean,
-	projects: boolean,
-	settings: boolean,
-	credentials: boolean,
-	automatic: boolean,
+  hosts: boolean;
+  snippets: boolean;
+  projects: boolean;
+  settings: boolean;
+  credentials: boolean;
+  automatic: boolean;
 };
 
 export type SyncStatusView = {
-	preferences: SyncPreferencesView,
-	conflicts: SyncChoiceView[],
-	lastSuccess: number | null,
-	pending: boolean,
-	device: string | null,
-	offline: boolean,
-	setup: SetupSpec,
-	running: boolean,
-	last: ReportView | null,
+  preferences: SyncPreferencesView;
+  conflicts: SyncChoiceView[];
+  lastSuccess: number | null;
+  pending: boolean;
+  device: string | null;
+  offline: boolean;
+  setup: SetupSpec;
+  running: boolean;
+  last: ReportView | null;
 };
 
 export type TAURI_REQUEST = null;
@@ -4296,9 +5751,9 @@ export type TabKindSpec = "terminal" | "agent" | "preview" | "diff";
 
 /**  A window of the session, as the view shows it. */
 export type TabWindowView = {
-	window: number,
-	pane: number,
-	name: string,
+  window: number;
+  pane: number;
+  name: string;
 };
 
 /**
@@ -4306,149 +5761,221 @@ export type TabWindowView = {
  *  or a remote, `s3` for a bucket.
  */
 export type TargetInput = {
-	kind: TargetKind,
-	address?: string,
-	s3?: S3Input | null,
+  kind: TargetKind;
+  address?: string;
+  s3?: S3Input | null;
 };
 
 export type TargetKind = "folder" | "git" | "s3";
 
 export type TaskWorktreeView = {
-	branch: string,
-	path: string,
+  branch: string;
+  path: string;
 };
 
 /**  What changes in a session attached through control mode. */
-export type TopologyView = {
-	kind: "window",
-} & TabWindowView | ({ kind: "renamed"; window: number; name: string }) & { lost?: never; panes?: never; reason?: never; shown?: never; total?: never } | ({ kind: "closed"; window: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; total?: never } | 
-/**
- *  How many windows the session has: more than the bar lists when it is
- *  past 256, the rest found through `runtime_windows`.
- */
-({ kind: "total"; total: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; window?: never } | 
-/**
- *  Another client split a window: it holds more panes, and `shown` is the
- *  one the view has, which stays attached.
- */
-({ kind: "windowSplit"; window: number; panes: number[]; shown: number }) & { lost?: never; name?: never; reason?: never; total?: never } | 
-/**  A window that was split holds one pane again: its notice goes. */
-({ kind: "windowUnsplit"; window: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; total?: never } | 
-/**  Detached, the session gone, or the link lost. */
-({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; panes?: never; shown?: never; total?: never; window?: never };
+export type TopologyView =
+  | ({
+      kind: "window";
+    } & TabWindowView)
+  | ({ kind: "renamed"; window: number; name: string } & {
+      lost?: never;
+      panes?: never;
+      reason?: never;
+      shown?: never;
+      total?: never;
+    })
+  | ({ kind: "closed"; window: number } & {
+      lost?: never;
+      name?: never;
+      panes?: never;
+      reason?: never;
+      shown?: never;
+      total?: never;
+    })
+  /**
+   *  How many windows the session has: more than the bar lists when it is
+   *  past 256, the rest found through `runtime_windows`.
+   */
+  | ({ kind: "total"; total: number } & {
+      lost?: never;
+      name?: never;
+      panes?: never;
+      reason?: never;
+      shown?: never;
+      window?: never;
+    })
+  /**
+   *  Another client split a window: it holds more panes, and `shown` is the
+   *  one the view has, which stays attached.
+   */
+  | ({ kind: "windowSplit"; window: number; panes: number[]; shown: number } & {
+      lost?: never;
+      name?: never;
+      reason?: never;
+      total?: never;
+    })
+  /**  A window that was split holds one pane again: its notice goes. */
+  | ({ kind: "windowUnsplit"; window: number } & {
+      lost?: never;
+      name?: never;
+      panes?: never;
+      reason?: never;
+      shown?: never;
+      total?: never;
+    })
+  /**  Detached, the session gone, or the link lost. */
+  | ({ kind: "ended"; reason: string | null; lost: boolean } & {
+      name?: never;
+      panes?: never;
+      shown?: never;
+      total?: never;
+      window?: never;
+    });
 
 export type TransferAccess = "read" | "write";
 
 /**  Which protocol an offer came in. */
-export type TransferProtocolView = "zmodem" | 
-/**  trzsz (ADR 0031). */
-"trzsz";
+export type TransferProtocolView =
+  | "zmodem"
+  /**  trzsz (ADR 0031). */
+  | "trzsz";
 
 /**  A completed mutation. Lookup failures remain errors of the receipt command. */
-export type TransferReceipt = { kind: "file"; id: number } | { kind: "directory"; work: DirectoryWork } | { kind: "sealed" } | { kind: "failed"; error: CommandError };
+export type TransferReceipt =
+  | { kind: "file"; id: number }
+  | { kind: "directory"; work: DirectoryWork }
+  | { kind: "sealed" }
+  | { kind: "failed"; error: CommandError };
 
-export type TransferRecoveryView = { kind: "local"; record: string; destination: string; original: string; published: boolean } | { kind: "remote"; record: string; host: string; destination: string; original: string; published: boolean } | { kind: "unavailableHost"; host: string | null; destination: string; original: string; record: string; published: boolean } | { kind: "unreadable"; record: string } | { kind: "more"; directory: string };
+export type TransferRecoveryView =
+  | { kind: "local"; record: string; destination: string; original: string; published: boolean }
+  | {
+      kind: "remote";
+      record: string;
+      host: string;
+      destination: string;
+      original: string;
+      published: boolean;
+    }
+  | {
+      kind: "unavailableHost";
+      host: string | null;
+      destination: string;
+      original: string;
+      record: string;
+      published: boolean;
+    }
+  | { kind: "unreadable"; record: string }
+  | { kind: "more"; directory: string };
 
-export type TransferStatusSpec = { kind: "queued" } | { kind: "transferring" } | { kind: "paused" } | { kind: "completed" } | { kind: "cancelled" } | { kind: "skipped" } | { kind: "conflict"; reason: string; can_replace: boolean } | 
-/**  With the cause, for the row and its tooltip. */
-{ kind: "failed"; reason: string };
+export type TransferStatusSpec =
+  | { kind: "queued" }
+  | { kind: "transferring" }
+  | { kind: "paused" }
+  | { kind: "completed" }
+  | { kind: "cancelled" }
+  | { kind: "skipped" }
+  | { kind: "conflict"; reason: string; can_replace: boolean }
+  /**  With the cause, for the row and its tooltip. */
+  | { kind: "failed"; reason: string };
 
 export type TransferView = {
-	id: number,
-	session: number,
-	direction: DirectionSpec,
-	name: string,
-	/**  Where the bytes come from, and where they go. */
-	source: string,
-	destination: string,
-	publicationPending: boolean,
-	/**
-	 *  The ids of the saved hosts it reaches: its own and, for a host-to-host
-	 *  copy, the source's.
-	 */
-	hosts: string[],
-	done: number | null,
-	total: number | null,
-	resumedFrom: number | null,
-	status: TransferStatusSpec,
-	/**  What a Transferring item waits for, such as the connection. */
-	note: string | null,
-	/**  A pause or cancel was asked and the transfer has not stopped yet. */
-	stopping: boolean,
-	resume: ResumeSpec | null,
-	/**  Bytes a second and seconds left, once 3 s of data exist. */
-	speed: number | null,
-	secondsLeft: number | null,
-	/**  On a Cancelled row: why its part file was not removed. */
-	leftover: string | null,
-	/**  Its part files are being removed: `leftover` is final once false. */
-	cleaning: boolean,
-	/**
-	 *  Moves on with every change of the row: an acknowledgement names the
-	 *  one the view handled.
-	 */
-	revision: number,
+  id: number;
+  session: number;
+  direction: DirectionSpec;
+  name: string;
+  /**  Where the bytes come from, and where they go. */
+  source: string;
+  destination: string;
+  publicationPending: boolean;
+  /**
+   *  The ids of the saved hosts it reaches: its own and, for a host-to-host
+   *  copy, the source's.
+   */
+  hosts: string[];
+  done: number | null;
+  total: number | null;
+  resumedFrom: number | null;
+  status: TransferStatusSpec;
+  /**  What a Transferring item waits for, such as the connection. */
+  note: string | null;
+  /**  A pause or cancel was asked and the transfer has not stopped yet. */
+  stopping: boolean;
+  resume: ResumeSpec | null;
+  /**  Bytes a second and seconds left, once 3 s of data exist. */
+  speed: number | null;
+  secondsLeft: number | null;
+  /**  On a Cancelled row: why its part file was not removed. */
+  leftover: string | null;
+  /**  Its part files are being removed: `leftover` is final once false. */
+  cleaning: boolean;
+  /**
+   *  Moves on with every change of the row: an acknowledgement names the
+   *  one the view handled.
+   */
+  revision: number;
 };
 
 export type TransportSpec = "ssh" | "plainSsh" | "telnet" | "mosh";
 
 /**  How an install step reaches the host. */
-export type TransportView = 
-/**  A request on the SFTP channel. */
-"sftp" | 
-/**  A command on an SSH exec channel, which the account's login shell reads. */
-"exec";
+export type TransportView =
+  /**  A request on the SFTP channel. */
+  | "sftp"
+  /**  A command on an SSH exec channel, which the account's login shell reads. */
+  | "exec";
 
 /**  A branch of the sidebar tree. A host with no id is This computer. */
 export type TreeNodeSpec = { kind: "host"; id: string | null } | { kind: "project"; id: string };
 
 export type TriggerSetInput = {
-	/**  Absent for a new set. */
-	id?: string | null,
-	name: string,
-	rules: RuleSpec[],
+  /**  Absent for a new set. */
+  id?: string | null;
+  name: string;
+  rules: RuleSpec[];
 };
 
 export type TriggerSetView = {
-	id: string,
-	name: string,
-	rules: RuleSpec[],
-	/**
-	 *  Where it stands among the sets every session gets, below what hosts
-	 *  and groups name, 0 first; `null` when it is not one of them.
-	 */
-	rank: number | null,
+  id: string;
+  name: string;
+  rules: RuleSpec[];
+  /**
+   *  Where it stands among the sets every session gets, below what hosts
+   *  and groups name, 0 first; `null` when it is not one of them.
+   */
+  rank: number | null;
 };
 
 /**  A trigger rule a pane runs, by the index fired triggers carry. */
 export type TriggerView = {
-	name: string,
-	action: ActionSpec,
+  name: string;
+  action: ActionSpec;
 };
 
 /**  How the last turn ended (spec 2.2); `null` is not known, never success. */
 export type TurnResultView = "completed" | "failed" | "cancelled" | "interrupted" | "unconfirmed";
 
-export type UnavailableReasonSpec = 
-/**
- *  The pane was opened over a connection typed in by hand, which is not
- *  kept. Re-select a saved host to open it.
- */
-"connectionNotSaved" | 
-/**  The pane cannot be opened again, or its saved form did not read. */
-"notRestorable" | 
-/**  The old foreground PTY cannot be reattached. */
-"plainAgent" | 
-/**  An exit was observed before saving the workspace. */
-"plainAgentExited";
+export type UnavailableReasonSpec =
+  /**
+   *  The pane was opened over a connection typed in by hand, which is not
+   *  kept. Re-select a saved host to open it.
+   */
+  | "connectionNotSaved"
+  /**  The pane cannot be opened again, or its saved form did not read. */
+  | "notRestorable"
+  /**  The old foreground PTY cannot be reattached. */
+  | "plainAgent"
+  /**  An exit was observed before saving the workspace. */
+  | "plainAgentExited";
 
 /**
  *  Answer to `update_check`: always carries the running app's version, plus the
  *  newer release when one is available.
  */
 export type UpdateCheckView = {
-	current: string,
-	update: UpdateView | null,
+  current: string;
+  update: UpdateView | null;
 };
 
 /**
@@ -4457,52 +5984,52 @@ export type UpdateCheckView = {
  *  startup rejection/read error from a postponed update.
  */
 export type UpdateStatusView = {
-	current: string,
-	ready: ReadyUpdateView | null,
-	startupError: string | null,
-	startupUnresolved: boolean,
+  current: string;
+  ready: ReadyUpdateView | null;
+  startupError: string | null;
+  startupUnresolved: boolean;
 };
 
 /**  A newer version, as the user sees it. */
 export type UpdateView = {
-	version: string,
-	current: string,
-	date: string | null,
-	notes: string,
+  version: string;
+  current: string;
+  date: string | null;
+  notes: string;
 };
 
 export type VariableView = {
-	name: string,
-	default: string | null,
+  name: string;
+  default: string | null;
 };
 
 export type VaultStatusSpec = {
-	exists: boolean,
-	unlocked: boolean,
-	keychain: KeychainSpec,
-	presence: PresenceSpec,
-	/**  Minutes unused before the vault locks itself. */
-	idleMinutes: number,
+  exists: boolean;
+  unlocked: boolean;
+  keychain: KeychainSpec;
+  presence: PresenceSpec;
+  /**  Minutes unused before the vault locks itself. */
+  idleMinutes: number;
 };
 
 /**  One page of the windows of an attached session, for the overflow list. */
 export type WindowPageView = {
-	/**  Every window the session has. */
-	total: number,
-	/**  How many match the query. */
-	matched: number,
-	/**  The page. Each window on it can be shown with `runtime_pane_attach`. */
-	windows: TabWindowView[],
+  /**  Every window the session has. */
+  total: number;
+  /**  How many match the query. */
+  matched: number;
+  /**  The page. Each window on it can be shown with `runtime_pane_attach`. */
+  windows: TabWindowView[];
 };
 
 export type WindowView = {
-	index: number,
-	/**  The runtime's stable window id. Null when unknown. Never the index. */
-	id: number | null,
-	name: string,
-	panes: number,
-	startDir: string | null,
-	currentDir: string | null,
+  index: number;
+  /**  The runtime's stable window id. Null when unknown. Never the index. */
+  id: number | null;
+  name: string;
+  panes: number;
+  startDir: string | null;
+  currentDir: string | null;
 };
 
 /**
@@ -4516,9 +6043,9 @@ export type WorkspaceSpec = WorkspaceSpec_Serialize | WorkspaceSpec_Deserialize;
  *  selected in each project. At most 64 panes in all, 16 per tab.
  */
 export type WorkspaceSpec_Deserialize = {
-	tabs: SavedTabSpec_Deserialize[],
-	activeTab?: string | null,
-	selections?: ProjectSelectionSpec[],
+  tabs: SavedTabSpec_Deserialize[];
+  activeTab?: string | null;
+  selections?: ProjectSelectionSpec[];
 };
 
 /**
@@ -4526,31 +6053,50 @@ export type WorkspaceSpec_Deserialize = {
  *  selected in each project. At most 64 panes in all, 16 per tab.
  */
 export type WorkspaceSpec_Serialize = {
-	tabs: SavedTabSpec_Serialize[],
-	activeTab: string | null,
-	selections: ProjectSelectionSpec[],
+  tabs: SavedTabSpec_Serialize[];
+  activeTab: string | null;
+  selections: ProjectSelectionSpec[];
 };
 
 /**  What a session's transfer tells the view. */
-export type ZmodemView = 
-/**
- *  The host offers to send files (`sz`) or to take them (`rz`);
- *  nothing is sent back until the user answers this offer, by its
- *  number.
- */
-{ kind: "offered"; session: SessionHandle; offer: number | null; wants: Direction; protocol: TransferProtocolView } | 
-/**  Files come into `folder`, or, with none, go to the host. */
-{ kind: "started"; session: SessionHandle; folder: string | null } | { kind: "file"; session: SessionHandle; name: string; size: number | null } | { kind: "progress"; session: SessionHandle; bytes: number | null; size: number | null } | 
-/**  The first 100 names of each list, and how many more. */
-{ kind: "finished"; session: SessionHandle; folder: string | null; files: string[]; moreFiles: number | null; skipped: string[]; moreSkipped: number | null } | { kind: "failed"; session: SessionHandle; reason: string } | { kind: "declined"; session: SessionHandle };
+export type ZmodemView =
+  /**
+   *  The host offers to send files (`sz`) or to take them (`rz`);
+   *  nothing is sent back until the user answers this offer, by its
+   *  number.
+   */
+  | {
+      kind: "offered";
+      session: SessionHandle;
+      offer: number | null;
+      wants: Direction;
+      protocol: TransferProtocolView;
+    }
+  /**  Files come into `folder`, or, with none, go to the host. */
+  | { kind: "started"; session: SessionHandle; folder: string | null }
+  | { kind: "file"; session: SessionHandle; name: string; size: number | null }
+  | { kind: "progress"; session: SessionHandle; bytes: number | null; size: number | null }
+  /**  The first 100 names of each list, and how many more. */
+  | {
+      kind: "finished";
+      session: SessionHandle;
+      folder: string | null;
+      files: string[];
+      moreFiles: number | null;
+      skipped: string[];
+      moreSkipped: number | null;
+    }
+  | { kind: "failed"; session: SessionHandle; reason: string }
+  | { kind: "declined"; session: SessionHandle };
 
 /* Tauri Specta runtime */
-async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
-    try {
-        return { status: "ok", data: await result };
-    } catch (e) {
-        if (e instanceof Error) throw e;
-        return { status: "error", error: e as any };
-    }
+async function typedError<T, E>(
+  result: Promise<T>,
+): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
+  try {
+    return { status: "ok", data: await result };
+  } catch (e) {
+    if (e instanceof Error) throw e;
+    return { status: "error", error: e as any };
+  }
 }
-
