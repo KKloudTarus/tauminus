@@ -355,7 +355,14 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         std::fs::write(&gate, b"hold").unwrap();
         let start = tmux_start("selected-agent", 7, &gate);
         assert!(new_access.start(host, Some(&lease), &start).await.is_err());
-        access.start(host, Some(&lease), &start).await.unwrap();
+        let created = access.start(host, Some(&lease), &start).await.unwrap();
+        let pane = created
+            .pane
+            .expect("successful task launch has a checked pane receipt");
+        assert_eq!(
+            access.pane_of(&created.key, &start.agent).await.unwrap(),
+            Some(pane)
+        );
         expected.push_str(&format!("{}\nrefs/heads/task/chosen\n", added.path));
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
         std::fs::remove_file(&gate).unwrap();
@@ -380,7 +387,18 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     .unwrap();
     if tmux_available {
         let start = tmux_start("wrong-branch-agent", 31, &gate);
-        assert!(access.start(host, Some(&lease), &start).await.is_err());
+        let error = access.start(host, Some(&lease), &start).await.unwrap_err();
+        assert!(
+            matches!(error, tauminus_app::ports::AgentRuntimeError::Failed(ref reason) if reason.contains("selected task checkout changed")),
+            "{error:?}"
+        );
+        assert!(
+            access
+                .find(host, Some(&lease), &start.session, &start.agent)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
     assert_eq!(
