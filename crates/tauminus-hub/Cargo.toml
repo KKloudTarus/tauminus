@@ -15,10 +15,10 @@ publish.workspace = true
 # Blocking local PostgreSQL transactions for the operator process (ADR 0002).
 postgres = "=0.19.15"
 tauminus-team.workspace = true
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-ring = "0.17"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+ring = "=0.17.14"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
