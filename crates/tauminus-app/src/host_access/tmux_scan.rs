@@ -1002,10 +1002,10 @@ impl SshHosts {
     /// Makes a detached session that runs an agent, on `connection`, and
     /// returns its identity. Never attaches.
     ///
-    /// The request is checked, then the program and folder on the host, then
-    /// the session is made, then it is probed once: a program that ended at
-    /// once is [`TmuxError::Refused`] and leaves nothing. A reply that is
-    /// lost or unreadable is settled by the session's own token: a session
+    /// Checks the request, program and folder before creating the session.
+    /// The wrapper tags its pane before exec. An observed pane exit refuses
+    /// the start, but the tag and pid alone cannot confirm a successful exec.
+    /// A lost or unreadable create reply is settled by the session's own token: a session
     /// that carries it is the answer. Where none can be found or asked for the
     /// result is [`TmuxError::Unconfirmed`]: the session may exist, and is
     /// never ended here, since the user may have attached it. The create is
@@ -3961,8 +3961,8 @@ mod tests {
         assert!(!real.dir.join("marker").exists());
     }
 
-    /// tmux 3.4 prints a session for a program that cannot start and exits 0,
-    /// and the session is gone at once: only a probe after it tells.
+    /// tmux can report a new session while its wrapper is still running.
+    /// When exec fails, the only pane exits and tmux removes its session.
     #[tokio::test]
     #[cfg(unix)]
     async fn a_real_tmux_loses_the_session_of_a_program_that_cannot_start() {
@@ -3977,22 +3977,23 @@ mod tests {
             argv: &["/nonexistent/agent".to_owned()],
             tmux: &tmux_path(),
         };
-        let args = new_session_args(
-            &name,
-            "00000000000000000000000000000001",
-            None,
-            Some(&launch),
-        );
-        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
-        let dead = real.identity(&name, real.sh(&command, &[]).await);
-        let reply = real
-            .sh(&probe_command(dead.key.runtime_id.as_str()).unwrap(), &[])
+        let (created, _) = real
+            .launch_unread(&name, &launch, "00000000000000000000000000000001")
             .await;
-        let probe = read_probe(&dead.key.runtime_id, reply.0, &reply.1);
-        assert!(
-            matches!(probe, Err(ProbeError::Gone(_) | ProbeError::NotRunning)),
-            "the program ended and took its session: {reply:?}"
-        );
+        let id = &created.key.runtime_id;
+        let probe = probe_command(id.as_str()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = real.sh(&probe, &[]).await;
+                match read_probe(id, reply.0, &reply.1) {
+                    Err(ProbeError::Gone(_) | ProbeError::NotRunning) => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    Err(error) => panic!("could not probe session {id}: {error:?}, {reply:?}"),
+                }
+            }
+        })
+        .await
+        .expect("tmux did not report the failed program's session gone within five seconds");
     }
 
     /// A folder that does not exist does not stop tmux: it starts the session
