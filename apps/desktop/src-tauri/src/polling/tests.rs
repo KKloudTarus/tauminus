@@ -12,6 +12,39 @@ use tauri::Manager as _;
 use super::*;
 use crate::ipc_tests::{app_with_builder, call};
 
+#[derive(Default)]
+pub(crate) struct AfterClaim(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AfterClaim {
+    pub(crate) fn run(&self) {
+        if let Some(action) = self.0.lock().unwrap().take() {
+            action();
+        }
+    }
+}
+
+fn point_to(link: &std::path::Path, target: &std::path::Path) {
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+fn unlink_directory_alias(link: &std::path::Path) {
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+}
+
 const LINEAR_PROJECT: &str = "12345678-1234-4234-8234-123456789abc";
 
 /// The CLI boundary has no Hub, network, or credentials. Serve the same issue
@@ -345,7 +378,11 @@ fn verify_windows_receipt(project: &std::path::Path, label: &str) {
             .count(),
         1
     );
-    eprintln!("synthetic supervised process pid={pid}, project and argv verified");
+    eprintln!(
+        "synthetic supervised process pid={pid}, cwd={}, argv={:?}",
+        lines[1],
+        &lines[2..]
+    );
 }
 
 fn launch_fixture(
@@ -355,6 +392,7 @@ fn launch_fixture(
     offer: &Value,
     label: &str,
     executable: &std::path::Path,
+    #[cfg(windows)] config: &std::path::Path,
     output: &std::sync::mpsc::Receiver<Vec<u8>>,
     next: impl Fn() -> Result<Value, Value>,
 ) {
@@ -381,7 +419,55 @@ fn launch_fixture(
     #[cfg(unix)]
     std::os::unix::fs::symlink("/bin/echo", executable).unwrap();
     #[cfg(windows)]
-    install_windows_fixture(executable);
+    {
+        let shim = executable.with_extension("cmd");
+        std::fs::write(&shim, "@echo off\r\nexit /b 1\r\n").unwrap();
+        seed_agent(app, &shim);
+        assert!(
+            open(app, &request).is_err(),
+            "a script is not a native start receipt"
+        );
+        assert_eq!(next().unwrap()["ticket"], offer["ticket"]);
+        seed_agent(app, executable);
+        std::fs::write(executable, b"not a Windows executable").unwrap();
+        let db = app.state::<StateDb>();
+        let expected = tauri::async_runtime::block_on(
+            db.store.as_ref().unwrap().setting(fixture.provider.key()),
+        )
+        .unwrap()
+        .unwrap();
+        // An independent SQLite reader starts after the forward checkpoint.
+        // Its snapshot blocks the reverse checkpoint, after the reverse CAS.
+        let reader = Arc::new(StdMutex::new(None));
+        let active = reader.clone();
+        let database = config.join("state.db");
+        *app.state::<AfterClaim>().0.lock().unwrap() = Some(Box::new(move || {
+            let conn = rusqlite::Connection::open_with_flags(
+                database,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.execute_batch("BEGIN; SELECT count(*) FROM device_settings;")
+                .unwrap();
+            *active.lock().unwrap() = Some(conn);
+        }));
+        let error = open(app, &request).unwrap_err();
+        assert_eq!(error["code"], "store_failed", "{error}");
+        assert!(reader.lock().unwrap().take().is_some());
+        assert_eq!(next().unwrap()["ticket"], offer["ticket"]);
+        // Reopen the main file and its outstanding WAL without granting the
+        // original connection a successful retry of the failed checkpoint.
+        let reopened = tempfile::tempdir().unwrap();
+        for name in ["state.db", "state.db-wal"] {
+            std::fs::copy(config.join(name), reopened.path().join(name)).unwrap();
+        }
+        let disk = tauminus_store::state::SqliteStateStore::open(reopened.path()).unwrap();
+        let recovered =
+            tauri::async_runtime::block_on(disk.store.setting(fixture.provider.key())).unwrap();
+        assert_eq!(recovered.as_ref(), Some(&expected));
+        std::fs::remove_file(executable).unwrap();
+        install_windows_fixture(executable);
+    }
     let mut request = request;
     let retry = next().unwrap();
     assert_eq!(retry["label"], label);
@@ -401,7 +487,27 @@ fn launch_fixture(
     assert!(!original.join("process-receipt.txt").exists());
     std::fs::remove_dir(project).unwrap();
     std::fs::rename(&original, project).unwrap();
+    // Swap the selector's ancestor after the durable claim and immediately
+    // before the production PTY adapter receives the working directory.
+    let link = project.parent().unwrap().to_owned();
+    let root = link.parent().unwrap();
+    let selected = root.join("first/project");
+    let alternate = root.join("second");
+    let replaced = alternate.join("project");
+    assert_eq!(
+        project.canonicalize().unwrap(),
+        selected.canonicalize().unwrap()
+    );
+    let switch = link.clone();
+    *app.state::<AfterClaim>().0.lock().unwrap() = Some(Box::new(move || {
+        unlink_directory_alias(&switch);
+        point_to(&switch, &alternate);
+    }));
     open(app, &request).unwrap();
+    assert_eq!(
+        project.canonicalize().unwrap(),
+        replaced.canonicalize().unwrap()
+    );
     let mut bytes = vec![];
     while !bytes.contains(&b'\n') {
         bytes.extend(
@@ -418,7 +524,10 @@ fn launch_fixture(
     );
     assert!(!argv.contains("bypassPermissions"));
     #[cfg(windows)]
-    verify_windows_receipt(project, label);
+    verify_windows_receipt(&selected, label);
+    assert!(!replaced.join("process-receipt.txt").exists());
+    unlink_directory_alias(&link);
+    point_to(&link, selected.parent().unwrap());
     assert_eq!(open(app, &request).unwrap_err()["code"], "stale");
 }
 
@@ -429,6 +538,7 @@ fn offline_run(provider: PollProvider, name: &str) {
     let (send, output) = std::sync::mpsc::channel();
     let builder = tauri::test::mock_builder()
         .manage(Polling::new(fixture.clone()))
+        .manage(AfterClaim::default())
         .channel_interceptor(move |_, CallbackFn(id), _, body| {
             if let (1, InvokeResponseBody::Raw(bytes)) = (id, body) {
                 send.send(bytes.clone()).unwrap();
@@ -438,10 +548,12 @@ fn offline_run(provider: PollProvider, name: &str) {
     let mut config = std::path::PathBuf::new();
     let (app, _scratch) = app_with_builder(name, |p| config = p.to_owned(), builder);
     let work = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    let path = work.path().canonicalize().unwrap();
-    #[cfg(windows)]
-    let path = work.path().to_owned();
+    let root = work.path();
+    std::fs::create_dir_all(root.join("first/project")).unwrap();
+    std::fs::create_dir_all(root.join("second/project")).unwrap();
+    let link = root.join("selected");
+    point_to(&link, &root.join("first"));
+    let path = link.join("project");
     let tools = tempfile::tempdir().unwrap();
     let executable = tools
         .path()
@@ -487,6 +599,8 @@ fn offline_run(provider: PollProvider, name: &str) {
         &offer,
         label,
         &executable,
+        #[cfg(windows)]
+        &config,
         &output,
         next,
     );
@@ -596,5 +710,37 @@ async fn linear_cursor_visits_each_issue_across_a_page_boundary() {
             .unwrap()
             .issues
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn failed_rollback_barrier_keeps_a_known_unstarted_issue_retryable() {
+    use tauminus_app::state::MemoryStateStore;
+    let db = MemoryStateStore::new();
+    let provider = PollProvider::Github;
+    replace(&db, provider, None, "prior".into()).await.unwrap();
+    replace(&db, provider, Some("prior".into()), "claimed".into())
+        .await
+        .unwrap();
+    db.fail_make_durable(true);
+    assert!(
+        restore_unstarted(&db, provider, "claimed".into(), "prior".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.setting(provider.key()).await.unwrap().as_deref(),
+        Some("prior")
+    );
+    db.fail_make_durable(false);
+    db.make_durable().await.unwrap();
+    assert_eq!(db.settings_at_barrier().unwrap()[&provider.key()], "prior");
+    replace(&db, provider, Some("prior".into()), "claimed".into())
+        .await
+        .unwrap();
+    assert!(
+        replace(&db, provider, Some("prior".into()), "claimed".into())
+            .await
+            .is_err()
     );
 }

@@ -19,6 +19,8 @@ use crate::{
 mod provider;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::AfterClaim;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +165,24 @@ async fn replace(
         return Err(store_error(error));
     }
     Ok(())
+}
+
+// A failed checkpoint must leave a known-unstarted issue retryable. Never
+// write the consumed cursor back as compensation for this reverse CAS.
+async fn restore_unstarted(
+    store: &dyn StateStore,
+    provider: PollProvider,
+    claimed: String,
+    previous: String,
+) -> Result<(), CommandError> {
+    if !store
+        .swap_setting(provider.key(), Some(claimed), previous)
+        .await
+        .map_err(store_error)?
+    {
+        return Err(stale());
+    }
+    store.make_durable().await.map_err(store_error)
 }
 
 async fn folder(projects: &Projects, target: &PollTarget) -> Result<String, CommandError> {
@@ -351,16 +371,19 @@ pub(crate) struct Admitted<'a> {
 
 impl Admitted<'_> {
     pub(crate) async fn retry_unstarted(&self) -> Result<(), CommandError> {
-        replace(
+        restore_unstarted(
             self.store,
             self.pending.offer.ticket.provider,
-            Some(serde_json::to_string(&self.pending.next).map_err(store_error)?),
+            serde_json::to_string(&self.pending.next).map_err(store_error)?,
             self.pending.previous.clone(),
         )
         .await
     }
 
-    pub(crate) async fn claim(&self, projects: &Projects) -> Result<std::fs::File, CommandError> {
+    pub(crate) async fn claim(
+        &self,
+        projects: &Projects,
+    ) -> Result<(tauminus_pty::TransferDirectory, std::path::PathBuf), CommandError> {
         let next = &self.pending.next;
         let fresh = self
             .pending
@@ -377,8 +400,15 @@ impl Admitted<'_> {
         if !self.pending.matches(&fresh) {
             return Err(stale());
         }
-        let (held, id) = directory(&next.folder)?;
-        if Some(id) != next.directory || folder(projects, &next.target).await? != next.folder {
+        let path = folder(projects, &next.target).await?;
+        if path != next.folder {
+            return Err(stale());
+        }
+        let held = tauminus_pty::TransferDirectory::open(std::path::Path::new(&path))
+            .map_err(|_| stale())?;
+        let cwd = held.io_path().map_err(|_| stale())?;
+        let (_, id) = tauminus_pty::open_pinned_directory(&cwd).map_err(|_| stale())?;
+        if Some([id.device, id.inode]) != next.directory {
             return Err(stale());
         }
         save(
@@ -388,7 +418,7 @@ impl Admitted<'_> {
             Some(next),
         )
         .await?;
-        Ok(held)
+        Ok((held, cwd))
     }
 }
 

@@ -5788,6 +5788,7 @@ dependencies = [
  "prost",
  "rand",
  "ring",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",

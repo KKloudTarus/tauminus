@@ -10,13 +10,13 @@ export const providerNames = { github: "GitHub", linear: "Linear" } as const;
 /** Each provider waits a minute after its previous read, including failed reads. */
 export function watchIssues(shell: Workbench): () => void {
   let live = true;
-  const retries = new Map<PollProvider, () => void>();
+  const retries = new Map<PollProvider, () => boolean>();
   const timers = new Map<PollProvider, ReturnType<typeof setTimeout>>();
   async function watch(provider: PollProvider, lastTicket?: string, lastError?: string) {
     try {
       const issue = await polling.next(provider);
       if (!live) return;
-      if (issue && issue.ticket.id !== lastTicket) {
+      if (issue && (issue.ticket.id !== lastTicket || !retries.get(provider)?.())) {
         const opened = shell.tabs.openPlainAgent(
           {
             hostId: null,
@@ -34,12 +34,15 @@ export function watchIssues(shell: Workbench): () => void {
           lastTicket = issue.ticket.id;
           const pane = shell.workspace.activeTab?.focused;
           if (pane !== undefined) {
-            retries.set(provider, () => shell.workspace.terminal(pane)?.retry({ focus: false }));
+            retries.set(provider, () => {
+              const terminal = shell.workspace.terminal(pane);
+              if (!terminal) return false;
+              terminal.retry({ focus: false });
+              return true;
+            });
           }
         }
-      } else if (issue) {
-        retries.get(provider)?.();
-      } else {
+      } else if (!issue) {
         retries.delete(provider);
         lastTicket = undefined;
       }

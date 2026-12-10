@@ -607,8 +607,8 @@ fn sweep() -> String {
     )
 }
 
-/// A missing polled launcher cannot consume the durable cursor. Keep the
-/// existing Windows adapters for scripts and batch launchers.
+/// Polling requires a direct process start. Wrapper startup alone cannot
+/// acknowledge delivery to the configured agent.
 pub(super) fn polling_native_executable(
     plan: &LaunchPlan,
     folder: Option<&str>,
@@ -620,10 +620,16 @@ pub(super) fn polling_native_executable(
             "The configured polling executable is unavailable.",
         ));
     }
-    Ok(matches!(target, Target::Process { .. })
-        && path
+    if !matches!(target, Target::Process { .. })
+        || !path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(launch_error(
+            "Local issue polling requires a native Windows agent executable.",
+        ));
+    }
+    Ok(true)
 }
 
 /// The environment variables that carry a local launch's fields. The

@@ -168,7 +168,10 @@ impl Start {
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         size: TerminalSize,
-        polled: Option<&crate::polling::Admitted<'_>>,
+        polled: Option<(
+            &crate::polling::Admitted<'_>,
+            tauminus_pty::TransferDirectory,
+        )>,
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
@@ -176,7 +179,9 @@ impl Start {
         Ok(match self {
             Self::Local(process, stop) => {
                 let local = shells.clone();
+                let (permit, directory) = polled.unzip();
                 let result = tauri::async_runtime::spawn_blocking(move || {
+                    let _directory = directory;
                     local.launch_agent(&process, size)
                 })
                 .await
@@ -189,7 +194,7 @@ impl Start {
                         tauminus_app::ports::LaunchError::Spawn { .. }
                             | tauminus_app::ports::LaunchError::FolderUnavailable { .. }
                     ))
-                ) && let Some(permit) = polled
+                ) && let Some(permit) = permit
                 {
                     permit.retry_unstarted().await?;
                 }
@@ -297,7 +302,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
-    let launch = start_of(
+    let mut launch = start_of(
         plan,
         &host,
         family,
@@ -306,25 +311,24 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     )?;
     let session_slot = sessions.reserve()?;
     let directory = if let Some(permit) = &polled {
-        Some(
-            permit
-                .claim(app.state::<crate::projects::ProjectsState>().projects()?)
-                .await?,
-        )
+        let Start::Local(process, _) = &mut launch else {
+            return Err(launch_error("Polling requires a local process."));
+        };
+        let (held, cwd) = permit
+            .claim(app.state::<crate::projects::ProjectsState>().projects()?)
+            .await?;
+        process.cwd = Some(cwd);
+        #[cfg(test)]
+        if let Some(observer) = app.try_state::<crate::polling::AfterClaim>() {
+            observer.run();
+        }
+        Some((permit, held))
     } else {
         None
     };
     let (stream, mut meta) = launch
-        .open(
-            &shells,
-            &preflight,
-            &host,
-            link.as_ref(),
-            size,
-            polled.as_ref(),
-        )
+        .open(&shells, &preflight, &host, link.as_ref(), size, directory)
         .await?;
-    drop(directory);
     drop(polled);
     meta.agent = true;
     let (sink, handle) = agents.sessions.sink(ChannelSink {

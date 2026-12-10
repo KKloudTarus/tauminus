@@ -137,3 +137,41 @@ it("retries an unclaimed issue in the same pane after its launcher is repaired",
     stop();
   }
 });
+
+it("recovers a pending issue after its failed pane is closed", async () => {
+  const { shell, id, sessions } = await localProject();
+  const launches = vi.spyOn(sessions, "open").mockRejectedValueOnce(new Error("Missing agent"));
+  let sequence = 1;
+  vi.spyOn(polling, "next").mockImplementation(async (provider) =>
+    provider !== "github"
+      ? null
+      : {
+          projectId: id,
+          folder: "/work",
+          label: `org/work#${sequence}`,
+          ticket: { provider, id: String(sequence) },
+        },
+  );
+  const tabs = vi.spyOn(shell.tabs, "openPlainAgent");
+  vi.useFakeTimers();
+  const stop = watchIssues(shell);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const failed = shell.workspace.activeTab!;
+    await expect
+      .poll(() => shell.workspace.terminal(failed.focused)?.getStatus().kind)
+      .toBe("failed");
+    shell.workspace.closeTab(failed.id);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await launches.mock.results[1]!.value;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(tabs).toHaveBeenCalledTimes(2);
+    sequence = 2;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await launches.mock.results[2]!.value;
+    expect(tabs).toHaveBeenCalledTimes(3);
+    expect(launches).toHaveBeenCalledTimes(3);
+  } finally {
+    stop();
+  }
+});
