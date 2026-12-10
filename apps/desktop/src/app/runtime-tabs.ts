@@ -20,6 +20,8 @@
 
 import { SessionCommandError } from "@/ipc/index.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
+import type { AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
@@ -84,6 +86,7 @@ interface Record {
   witness: number;
   /** The agent of this witnessed session, retained while only another window is shown. */
   conversation?: ConversationSpec | undefined;
+  taskCheckout?: TaskCheckoutSelection | undefined;
   /** The pane that opened the session. */
   primary: PaneId;
   control: number | undefined;
@@ -449,6 +452,44 @@ export class RuntimeTabs {
     this.#publish();
   }
 
+  /** Keep the launched checkout on the witnessed tmux session across client replacement. */
+  rememberTaskCheckout(
+    hostId: string,
+    key: SessionKeyView,
+    witness: number,
+    selection: TaskCheckoutSelection,
+  ): void {
+    const record = this.#byKey.get(keyText(hostId, key));
+    if (record && !record.ended && !record.detached && record.witness === witness)
+      record.taskCheckout = selection;
+  }
+
+  taskCheckoutFor(paneId: PaneId, key: AgentKeyView): TaskCheckoutSelection | undefined {
+    if (!key.hostId) return undefined;
+    const record = this.#byKey.get(keyText(key.hostId, key));
+    if (!record?.taskCheckout || record.ended || record.detached || record.control === undefined)
+      return undefined;
+    const terminal = this.#host.workspace.terminal(paneId);
+    if (!terminal) return undefined;
+    const spec = terminal.spec;
+    if (
+      spec.kind !== "runtime" ||
+      spec.hostId !== key.hostId ||
+      spec.key.instance !== key.instance ||
+      spec.key.runtimeId !== key.runtimeId ||
+      spec.witness !== record.witness
+    )
+      return undefined;
+    // Only the window whose current control maps this workspace pane to the live tmux pane.
+    if (
+      !record.windows.some(
+        (window) => window.pane === terminal.tmuxPane && record.shown.get(window.window) === paneId,
+      )
+    )
+      return undefined;
+    return record.taskCheckout;
+  }
+
   /** A pane moved from another session keeps its own agent identity in the Agents list. */
   rememberConversation(pane: PaneId, key: SessionKeyView, conversation: ConversationSpec): void {
     const record = this.#recordOf(pane);
@@ -564,7 +605,10 @@ export class RuntimeTabs {
     record.shown = new Map();
     for (const pane of stale) this.#host.workspace.closePane(pane);
     record.reattaching = undefined;
-    if (record.witness !== info.witness) record.conversation = undefined;
+    if (record.witness !== info.witness) {
+      record.conversation = undefined;
+      record.taskCheckout = undefined;
+    }
     record.key = info.key;
     record.witness = info.witness;
     record.primary = paneId;

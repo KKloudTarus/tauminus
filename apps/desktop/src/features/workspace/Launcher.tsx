@@ -8,7 +8,6 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import { agentKeyId } from "@/ipc/agents.ts";
 import type { AgentCapabilitiesView, AgentKeyView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
@@ -400,12 +399,8 @@ export function Launcher({
         row.witness,
         { host: hostId, project: project ?? HOME_PROJECT, kind: "agent" },
       );
-      if (attached.ok && taskCheckout) {
-        const tab = shell.workspace.activeTab;
-        const controller = tab && shell.workspace.terminal(tab.focused);
-        if (controller)
-          shell.diffNotes.rememberTaskRuntime(controller, agentKeyId(key), taskCheckout);
-      }
+      if (attached.ok && taskCheckout)
+        shell.runtimeTabs.rememberTaskCheckout(hostId, key, row.witness, taskCheckout);
       if (attached.ok && pending.get(identity) === start) pending.delete(identity);
     } catch (error) {
       shell.hosts.notify(error instanceof Error ? error.message : String(error));

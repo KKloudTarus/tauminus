@@ -1272,6 +1272,107 @@ describe("GitDiffTab diff line notes", () => {
     }
   });
 
+  it("sends a fresh task note after tmux reattachment and cancels the old send", async () => {
+    let release!: () => void;
+    const admission = vi
+      .fn<() => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValue(undefined);
+    const pane = 71;
+    const { shell, hosts, projects, agents, writesBySession } = createHarness({
+      bracketedTmuxPane: pane,
+      awaitUserAdmission: admission,
+    });
+    const host = (await hosts.saveHost({ label: "Task host", address: "task.test" })).hosts[0]!;
+    await shell.hosts.load();
+    const folder = { host: host.id, path: "/srv/task-project" };
+    projects.setFolder(folder);
+    const { added } = await projects.add({ ...folder, name: "Task project", origin: "manual" });
+    await shell.projects.load();
+    const selection = {
+      projectId: added.id,
+      projectPath: added.path,
+      branch: "task/review",
+      path: added.path + "-task-review",
+      identity: "3:checkout",
+    };
+    const agent = {
+      hostId: host.id,
+      instance: fakeRuntimeControls.instance(host.id),
+      runtimeId: "$5",
+    };
+    agents.restore(agent, "codex", pane);
+    agents.report(agent, { projectId: added.id, activity: "idle", source: "hook" });
+    const witness = 11;
+    fakeRuntimeControls.setSessions(host.id, [
+      {
+        id: agent.runtimeId,
+        name: "review",
+        witness,
+        windows: [
+          { index: 0, name: "agent", panes: 1, pane },
+          { index: 1, name: "shell", panes: 1, pane: 81 },
+        ],
+      },
+    ]);
+    const view = await render(<Root shell={shell} />);
+    expect(
+      shell.tabs.attachRuntimeSession(host.id, agent, witness, {
+        host: host.id,
+        project: added.id,
+        kind: "agent",
+      }).ok,
+    ).toBe(true);
+    shell.runtimeTabs.rememberTaskCheckout(host.id, agent, witness, selection);
+    const targets = () => shell.diffNotes.targets(added.id, undefined, selection);
+    await expect.poll(() => targets().length).toBe(1);
+    const initial = targets()[0]!;
+    const initialController = shell.workspace.terminal(initial.paneId)!;
+    await expect.poll(() => initialController.agentPasteProblem(false)).toBeUndefined();
+    agents.bindSession(initial.sessionId!, agent);
+    const source = {
+      checkout: selection,
+      sourceProblem: () => undefined,
+      verifySource: vi.fn(async () => undefined),
+    };
+    const pending = shell.agentContext.sendAgentContext(
+      added.id,
+      initial,
+      "Old note",
+      undefined,
+      source,
+    );
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+    shell.commands.run("tmux.detach");
+    await expect.poll(() => shell.tabs.focusedDetached()).toBe(true);
+    await expect.poll(() => shell.runtimeTabs.focused()?.kind).not.toBe("control");
+    expect(targets()).toEqual([]);
+    shell.commands.run("tmux.attachAgain");
+    await expect.poll(() => targets().length).toBe(1);
+    const current = targets()[0]!;
+    expect(current.sessionId).not.toBe(initial.sessionId);
+    expect(current.paneId).not.toBe(initial.paneId);
+    const receiver = shell.workspace.terminal(current.paneId)!;
+    await expect.poll(() => receiver.agentPasteProblem(false)).toBeUndefined();
+    expect(receiver.tmuxPane).toBe(pane);
+    agents.bindSession(current.sessionId!, agent);
+    release();
+    expect((await pending).ok).toBe(false);
+    expect(
+      (await shell.agentContext.sendAgentContext(added.id, current, "New note", undefined, source))
+        .ok,
+    ).toBe(true);
+    expect(writesBySession.get(current.sessionId!)).toEqual(["\u001b[200~New note\u001b[201~"]);
+    for (const [id, writes] of writesBySession)
+      if (id !== current.sessionId) expect(writes).toEqual([]);
+    await view.unmount();
+  });
+
   it.each([
     { change: "its pane moves to another session", sessionId: "$6" },
     { change: "its session is reassigned without changing ID", sessionId: "$5" },

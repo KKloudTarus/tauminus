@@ -37,18 +37,6 @@ export class DiffNoteDelivery {
   readonly taskDrafts = new TaskLineDrafts();
   readonly client: DiffNotesClient | undefined;
   readonly #app: Workbench;
-  readonly #taskRuntime = new WeakMap<
-    TerminalController,
-    { key: string; selection: TaskCheckoutSelection }
-  >();
-
-  rememberTaskRuntime(
-    controller: TerminalController,
-    key: string,
-    selection: TaskCheckoutSelection,
-  ): void {
-    this.#taskRuntime.set(controller, { key, selection });
-  }
   readonly #gate: AgentsClient["gateUserSend"];
 
   constructor(app: Workbench, options: WorkbenchOptions) {
@@ -273,7 +261,6 @@ export class DiffNoteDelivery {
     if (tab.kind === "diff" || tab.kind === "preview") return false;
     if (checkout) {
       const spec = controller.spec;
-      const runtime = this.#taskRuntime.get(controller);
       const admitted =
         spec.kind === "plain-agent" && spec.key
           ? spec.taskCheckout
@@ -281,9 +268,8 @@ export class DiffNoteDelivery {
               row &&
               !row.stale &&
               row.pane != null &&
-              row.pane === controller.tmuxPane &&
-              runtime?.key === agentKeyId(row.key)
-            ? runtime.selection
+              row.pane === controller.tmuxPane
+            ? this.#app.runtimeTabs.taskCheckoutFor(paneId, row.key)
             : undefined;
       if (
         !admitted ||
