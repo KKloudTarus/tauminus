@@ -1330,11 +1330,12 @@ describe("GitDiffTab diff line notes", () => {
       )
       .mockResolvedValue(undefined);
     const pane = 71;
-    const { shell, hosts, projects, agents, writesBySession, openAgent } = createHarness({
+    const harness = createHarness({
       bracketedTmuxPane: pane,
       inventory: new FakeSessionInventory(),
       awaitUserAdmission: admission,
     });
+    const { shell, hosts, projects, agents, writesBySession } = harness;
     const host = (await hosts.saveHost({ label: "Task host", address: "task.test" })).hosts[0]!;
     setFakeLink(host.id, { kind: "connected" });
     await shell.hosts.load();
@@ -1351,7 +1352,7 @@ describe("GitDiffTab diff line notes", () => {
     };
     let listed = selection;
     const lookup = vi.spyOn(projects, "taskWorktrees").mockImplementation(async () => [listed]);
-    const sibling = openAgent({
+    const sibling = harness.openAgent({
       hostId: host.id,
       hostLabel: host.label,
       projectId: added.id,
@@ -1400,7 +1401,7 @@ describe("GitDiffTab diff line notes", () => {
     const source = {
       checkout: selection,
       sourceProblem: () => undefined,
-      verifySource: vi.fn(async () => undefined),
+      verifySource: vi.fn<() => Promise<undefined>>(async () => undefined),
     };
     const pending = shell.agentContext.sendAgentContext(
       added.id,
@@ -1470,18 +1471,38 @@ describe("GitDiffTab diff line notes", () => {
       expect(otherWrites.flatMap(([, writes]) => writes)).toEqual([]);
       await review.unmount();
     }
-    if (action === "reattach in tab") {
+    async function detachAndReattachInTab() {
       shell.commands.run("tmux.detach");
       await expect.poll(() => shell.tabs.focusedDetached()).toBe(true);
       await expect.poll(() => shell.runtimeTabs.focused()?.kind).not.toBe("control");
       expect(targets()).toEqual([]);
       shell.commands.run("tmux.attachAgain");
-    } else {
+    }
+    async function closeTheControlTab() {
       const tab = shell.workspace.activeTab!;
       shell.tabs.requestCloseTab(tab.id);
       await page.getByRole("dialog").getByRole("button", { name: "Detach", exact: true }).click();
       expect(shell.workspace.getSnapshot().tabs.some((open) => open.id === tab.id)).toBe(false);
       expect(targets()).toEqual([]);
+    }
+    async function reopenFromAgentsPanel() {
+      await page
+        .getByRole("region", { name: "Agents" })
+        .getByRole("button", { name: /^review/ })
+        .click();
+      await expect.poll(() => shell.runtimeTabs.focused()?.kind).toBe("control");
+    }
+    async function refuseTheReplacement() {
+      expect(targets()).toEqual([]);
+      release();
+      expect((await pending).ok).toBe(false);
+      expect([...writesBySession.values()].flat()).toEqual([]);
+      await view.unmount();
+    }
+    if (action === "reattach in tab") {
+      await detachAndReattachInTab();
+    } else {
+      await closeTheControlTab();
       if (action.startsWith("reconnect")) {
         setFakeLink(host.id, { kind: "connecting", syncing: false });
         fakeRuntimeControls.loseLink(host.id);
@@ -1496,22 +1517,14 @@ describe("GitDiffTab diff line notes", () => {
       await shell.inventory!.scan(host.id);
       if (action === "reconnect with busy SSH slots")
         lookup.mockRejectedValueOnce(new Error("All SSH execution slots are in use"));
-      await page
-        .getByRole("region", { name: "Agents" })
-        .getByRole("button", { name: /^review/ })
-        .click();
-      await expect.poll(() => shell.runtimeTabs.focused()?.kind).toBe("control");
+      await reopenFromAgentsPanel();
       if (action === "reconnect with busy SSH slots") {
         await reviewNoteAfterBusyLookup();
         await view.unmount();
         return;
       }
       if (action === "reopen a replacement" || action === "reconnect to a changed checkout") {
-        expect(targets()).toEqual([]);
-        release();
-        expect((await pending).ok).toBe(false);
-        for (const writes of writesBySession.values()) expect(writes).toEqual([]);
-        await view.unmount();
+        await refuseTheReplacement();
         return;
       }
     }
@@ -1535,8 +1548,11 @@ describe("GitDiffTab diff line notes", () => {
     ).toBe(true);
     expect(writesBySession.get(current.sessionId!)).toEqual(["\u001b[200~New note\u001b[201~"]);
     expect(writesBySession.get(shell.workspace.terminal(sibling.paneId)!.sessionId!)).toEqual([]);
-    for (const [id, writes] of writesBySession)
-      if (id !== current.sessionId) expect(writes).toEqual([]);
+    expect(
+      [...writesBySession]
+        .filter(([id]) => id !== current.sessionId)
+        .flatMap(([, writes]) => writes),
+    ).toEqual([]);
     await view.unmount();
   });
 

@@ -122,9 +122,10 @@ export function TaskFileReview({
     if (opener.current?.isConnected) opener.current.focus();
   };
   const invalid = notes.some(
-    ({ path, anchor, body }) =>
-      !body.trim() ||
-      diffNoteByteLength({ path, quoted: anchor.quoted, body }) > MAX_DIFF_NOTE_BYTES,
+    (note) =>
+      !note.body.trim() ||
+      diffNoteByteLength({ path: note.path, quoted: note.anchor.quoted, body: note.body }) >
+        MAX_DIFF_NOTE_BYTES,
   );
   const reviewNotes = async () => {
     const request = ++generation.current;
@@ -137,12 +138,19 @@ export function TaskFileReview({
     }
     const payload = visibleText(
       notes
-        .map(({ path, scope, head, base, mergeBase, anchor, body }) =>
+        .map((note) =>
           [
-            selection.branch + " (" + (base ? mergeBase + "..." + head : scope) + ")",
-            path + ":" + (anchor.side === "old" ? "old " : "") + "L" + String(anchor.startLine),
-            "> " + anchor.quoted,
-            body.trim(),
+            selection.branch +
+              " (" +
+              (note.base ? note.mergeBase + "..." + note.head : note.scope) +
+              ")",
+            note.path +
+              ":" +
+              (note.anchor.side === "old" ? "old " : "") +
+              "L" +
+              String(note.anchor.startLine),
+            "> " + note.anchor.quoted,
+            note.body.trim(),
           ].join("\n"),
         )
         .join("\n\n"),
