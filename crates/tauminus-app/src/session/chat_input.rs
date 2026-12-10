@@ -406,7 +406,10 @@ mod tests {
         let idle = input.raw_turn().unwrap();
         record("\r");
         assert_eq!(input.with_raw_turn(idle, || ()), Some(()));
-        record("ordinary\r");
+        record("\u{feff}\r");
+        assert_eq!(input.with_raw_turn(idle, || ()), Some(()));
+        record("\u{feff}ordinary\r");
+        record("\u{feff}\r");
         record("\r");
         assert_eq!(input.with_raw_turn(idle, || ()), None);
         assert!(input.raw_turn().is_none());

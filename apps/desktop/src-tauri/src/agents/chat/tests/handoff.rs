@@ -66,8 +66,10 @@ pub(super) fn run(scenario: &str) {
     let opened = fixture.open(old).unwrap();
     assert_eq!(opened["conversation"], raw["conversation"]);
     let first = &opened["generation"];
-    if matches!(scenario, "multiline-raw" | "idle-empty-enter")
-        || scenario.starts_with("escaped-enter")
+    if matches!(
+        scenario,
+        "multiline-raw" | "idle-empty-enter" | "idle-feff-enter"
+    ) || scenario.starts_with("escaped-enter")
     {
         fixture.check_multiline_turn(old, first);
         return;

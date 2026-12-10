@@ -14,7 +14,7 @@ fn edit_symbol(ch: char) -> char {
     use GraphemeClusterBreak as G;
     use IndicConjunctBreak as I;
     match ch {
-        '\\' | '\n' | ' ' => return ch,
+        '\\' | '\n' | ' ' | '\u{feff}' => return ch,
         _ if ch.is_whitespace() => return ' ',
         _ if ch.is_ascii() => return 'x',
         _ => {}
@@ -184,7 +184,10 @@ impl vte::Perform for RawDraft {
             b'\r' => {
                 // The CLI leaves an empty or whitespace-only draft in its editor.
                 // A gap in our bounded window may still contain submitted text.
-                if self.unknown_left || self.unknown_right || !self.symbols.trim().is_empty() {
+                // Claude also treats U+FEFF as blank. Keep its editing boundary
+                // in the draft until Enter, so cursor movement still sees it.
+                let blank = self.symbols.trim_matches([' ', '\n', '\u{feff}']).is_empty();
+                if self.unknown_left || self.unknown_right || !blank {
                     self.submissions += 1;
                     self.symbols.clear();
                     self.cursor = 0;
@@ -276,6 +279,10 @@ mod tests {
         for (keys, submissions) in [
             ("\r\r", 0),
             (" \n \r", 0),
+            ("\u{feff}\r", 0),
+            (" \u{feff} \r", 0),
+            ("\u{feff}x\u{feff}\r", 1),
+            ("\u{feff}\u{301}\x7f\r", 0),
             ("x\x7f\r", 0),
             ("x\x1b[D\r", 1),
             ("\x1b[A\r", 1),

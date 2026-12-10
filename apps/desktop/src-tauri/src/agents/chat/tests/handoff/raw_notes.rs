@@ -261,17 +261,24 @@ impl Handoff<'_> {
                     .collect::<Result<_, _>>()
                     .unwrap();
             assert_eq!(stopped, [prompt]);
-        } else if self.scenario == "idle-empty-enter" {
+        } else if matches!(self.scenario, "idle-empty-enter" | "idle-feff-enter") {
             let stops = self.folder.join("stopped-prompts");
             let before = fs::read_to_string(&stops).unwrap();
+            let draft = if self.scenario == "idle-feff-enter" {
+                "\u{feff}"
+            } else {
+                ""
+            };
             call(
                 &self.app,
                 "session_write",
-                json!({"id":session,"data":"\r"}),
+                json!({"id":session,"data":format!("{draft}\r")}),
             )
             .unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !self.folder.join("empty-enter-seen").exists() {
+            while fs::read(self.folder.join("empty-enter-seen")).ok().as_deref()
+                != Some(draft.as_bytes())
+            {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the PTY did not read empty Enter"
