@@ -69,9 +69,7 @@ async fn relay(backend: &str, relay: Rc<Relay>) -> (String, Server) {
                     .replace(Some(serde_json::from_slice(&bytes).unwrap()));
             }
             let inventory = matches!(action.as_str(), "list" | "operatorInventory");
-            let (status, body) = if !authorized {
-                ("401 Unauthorized", Vec::new())
-            } else {
+            let (status, body) = if authorized {
                 relay.received.borrow_mut().push(action.clone());
                 if action == "inspectApproval"
                     && let Some(fault) = relay.proof_fault.get()
@@ -100,6 +98,8 @@ async fn relay(backend: &str, relay: Rc<Relay>) -> (String, Server) {
                         Err(_) => ("409 Conflict", Vec::new()),
                     }
                 }
+            } else {
+                ("401 Unauthorized", Vec::new())
             };
             if action == "inspectApproval" {
                 let gate = relay.pause_proof.borrow_mut().take();

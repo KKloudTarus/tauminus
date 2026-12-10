@@ -730,6 +730,154 @@ fn native_settings_distinguish_unset_invalid_and_persisted_selections() {
     );
 }
 
+/// Serves `provider` on a loopback port with the real clock.
+async fn listen(
+    path: &Path,
+    provider: &Fake,
+    token: &'static str,
+) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+    server_with_token(path, provider, token, http::unix_seconds, "127.0.0.1:0").await
+}
+
+async fn previous_count(app: &tauri::App<tauri::test::MockRuntime>) -> u32 {
+    use tauri::Manager as _;
+    managed_machine_previous_leases(app.state())
+        .await
+        .unwrap()
+        .count
+}
+
+/// Approves a launch from `source`; the prompt must name `endpoint`.
+async fn approve_at(
+    managed: &Managed,
+    ask: &ManagedAsk,
+    source: &Path,
+    endpoint: &str,
+) -> Result<ManagedLease, CommandError> {
+    approved_create(
+        managed,
+        ask,
+        || std::future::ready(Ok(Checkout::fixture(source))),
+        async |prompt| {
+            assert!(prompt.contains(endpoint));
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Approves a launch at `from` while the prompt switches the selection to `to`.
+async fn approve_while_switching(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    ask: &ManagedAsk,
+    source: &Path,
+    from: &str,
+    to: &str,
+) -> ManagedLease {
+    use tauri::Manager as _;
+    approved_create(
+        &app.state::<Managed>(),
+        ask,
+        || std::future::ready(Ok(Checkout::fixture(source))),
+        async |prompt| {
+            assert!(prompt.contains(from));
+            managed_machine_set_endpoint(app.state(), Some(to.to_owned()))?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// After a restart the saved selection is `b`, the lease at A counts as
+/// history, and `wrong_token` cannot read that history completely.
+async fn assert_restart_selects(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    b: &str,
+    wrong_token: Managed,
+) {
+    use tauri::Manager as _;
+    assert_eq!(
+        managed_machine_settings(app.state())
+            .unwrap()
+            .endpoint
+            .as_deref(),
+        Some(b)
+    );
+    assert!(
+        managed_machine_list(app.state(), b.to_owned())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(previous_count(app).await, 1);
+    let wrong_token = desktop_app(wrong_token);
+    assert!(
+        managed_machine_previous_leases(wrong_token.state())
+            .await
+            .unwrap()
+            .incomplete
+    );
+}
+
+/// Each endpoint lists and connects only the lease it received, with its own credential.
+async fn assert_endpoints_stay_separate(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    (a, lease_a): (&str, &ManagedLease),
+    (b, lease_b): (&str, &ManagedLease),
+    receiver_a: &Fake,
+) {
+    use tauri::Manager as _;
+    let list_b = managed_machine_list(app.state(), b.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(list_b.len(), 1);
+    assert_eq!(list_b[0].lease_id, lease_b.lease_id);
+    managed_machine_set_endpoint(app.state(), Some(a.to_owned())).unwrap();
+    let list_a = managed_machine_list(app.state(), a.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(list_a.len(), 1);
+    assert_eq!(list_a[0].lease_id, lease_a.lease_id);
+    assert!(
+        managed_machine_list(app.state(), b.to_owned())
+            .await
+            .is_err()
+    );
+    assert!(
+        managed_machine_ssh(
+            app.state(),
+            b.to_owned(),
+            lease_b.lease_id.clone(),
+            lease_b.checkout_id.clone()
+        )
+        .await
+        .is_err()
+    );
+    receiver_a.0.borrow_mut().key = public_key(42);
+    let ssh_a = managed_machine_ssh(
+        app.state(),
+        a.to_owned(),
+        lease_a.lease_id.clone(),
+        lease_a.checkout_id.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ssh_a.host_key, public_key(42));
+}
+
+/// Upgrades a claim written before its canonical endpoint was retained.
+fn forget_claim_endpoint(ledger: &Path, lease_id: &str) {
+    let mut rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(ledger).unwrap()).unwrap();
+    for row in &mut rows {
+        if row["lease"] == lease_id {
+            row.as_object_mut().unwrap().remove("endpoint");
+        }
+    }
+    fs::write(ledger, serde_json::to_vec(&rows).unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn endpoint_switch_persists_and_keeps_approval_and_credentials_at_their_receivers() {
     use tauri::Manager as _;
@@ -739,22 +887,8 @@ async fn endpoint_switch_persists_and_keeps_approval_and_credentials_at_their_re
             let tmp = tempfile::tempdir().unwrap();
             let receiver_a = Fake(Rc::default(), "fixture-account/old-ami");
             let receiver_b = Fake(Rc::default(), "fixture-account/old-ami");
-            let (a, first) = server_with_token(
-                &tmp.path().join("a"),
-                &receiver_a,
-                TOKEN,
-                http::unix_seconds,
-                "127.0.0.1:0",
-            )
-            .await;
-            let (b, second) = server_with_token(
-                &tmp.path().join("b"),
-                &receiver_b,
-                OTHER_TOKEN,
-                http::unix_seconds,
-                "127.0.0.1:0",
-            )
-            .await;
+            let (a, first) = listen(&tmp.path().join("a"), &receiver_a, TOKEN).await;
+            let (b, second) = listen(&tmp.path().join("b"), &receiver_b, OTHER_TOKEN).await;
             let app = || {
                 desktop_app(Managed {
                     dir: tmp.path().join("desktop"),
@@ -773,140 +907,43 @@ async fn endpoint_switch_persists_and_keeps_approval_and_credentials_at_their_re
             let source_b = tmp.path().join("checkout-b");
             fs::create_dir(&source_a).unwrap();
             fs::create_dir(&source_b).unwrap();
-            let lease_a = approved_create(
-                &before_restart.state::<Managed>(),
-                &ask,
-                || std::future::ready(Ok(Checkout::fixture(source_a.clone()))),
-                async |prompt| {
-                    assert!(prompt.contains(&a));
-                    managed_machine_set_endpoint(before_restart.state(), Some(b.clone()))?;
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap();
+            let lease_a = approve_while_switching(&before_restart, &ask, &source_a, &a, &b).await;
             assert_eq!(receiver_a.0.borrow().creates, 1);
             assert_eq!(receiver_b.0.borrow().creates, 0);
             drop(before_restart);
             let after_restart = app();
-            assert_eq!(
-                managed_machine_settings(after_restart.state())
-                    .unwrap()
-                    .endpoint
-                    .as_ref(),
-                Some(&b)
-            );
-            assert!(
-                managed_machine_list(after_restart.state(), b.clone())
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            assert_eq!(
-                managed_machine_previous_leases(after_restart.state())
-                    .await
-                    .unwrap()
-                    .count,
-                1
-            );
-            let wrong_token = desktop_app(Managed {
-                dir: tmp.path().join("desktop"),
-                endpoint: None,
-                tokens: fixture_tokens(&[(&a, OTHER_TOKEN), (&b, OTHER_TOKEN)]),
-            });
-            assert!(
-                managed_machine_previous_leases(wrong_token.state())
-                    .await
-                    .unwrap()
-                    .incomplete
-            );
-            assert_eq!(receiver_b.0.borrow().creates, 0);
-            managed_machine_set_endpoint(after_restart.state(), None).unwrap();
-            assert_eq!(
-                managed_machine_previous_leases(after_restart.state())
-                    .await
-                    .unwrap()
-                    .count,
-                1
-            );
-            managed_machine_set_endpoint(after_restart.state(), Some(b.clone())).unwrap();
-            let try_same_checkout = || async {
-                approved_create(
-                    &after_restart.state::<Managed>(),
-                    &ask,
-                    || std::future::ready(Ok(Checkout::fixture(source_a.clone()))),
-                    async |prompt| {
-                        assert!(prompt.contains(&b));
-                        Ok(())
-                    },
-                )
-                .await
-            };
-            assert!(try_same_checkout().await.is_err());
-            assert_eq!(receiver_b.0.borrow().creates, 0);
-            let lease_b = approved_create(
-                &after_restart.state::<Managed>(),
-                &ask,
-                || std::future::ready(Ok(Checkout::fixture(source_b.clone()))),
-                async |prompt| {
-                    assert!(prompt.contains(&b));
-                    Ok(())
+            assert_restart_selects(
+                &after_restart,
+                &b,
+                Managed {
+                    dir: tmp.path().join("desktop"),
+                    endpoint: None,
+                    tokens: fixture_tokens(&[(&a, OTHER_TOKEN), (&b, OTHER_TOKEN)]),
                 },
             )
-            .await
-            .unwrap();
+            .await;
+            assert_eq!(receiver_b.0.borrow().creates, 0);
+            managed_machine_set_endpoint(after_restart.state(), None).unwrap();
+            assert_eq!(previous_count(&after_restart).await, 1);
+            managed_machine_set_endpoint(after_restart.state(), Some(b.clone())).unwrap();
+            let selected = after_restart.state::<Managed>().inner();
+            let try_same_checkout = || approve_at(selected, &ask, &source_a, &b);
+            assert!(try_same_checkout().await.is_err());
+            assert_eq!(receiver_b.0.borrow().creates, 0);
+            let lease_b = approve_at(selected, &ask, &source_b, &b).await.unwrap();
             assert_ne!(lease_a.checkout_id, lease_b.checkout_id);
             assert_eq!(receiver_b.0.borrow().creates, 1);
-            let list_b = managed_machine_list(after_restart.state(), b.clone())
-                .await
-                .unwrap();
-            assert_eq!(list_b.len(), 1);
-            assert_eq!(list_b[0].lease_id, lease_b.lease_id);
-            managed_machine_set_endpoint(after_restart.state(), Some(a.clone())).unwrap();
-            let list_a = managed_machine_list(after_restart.state(), a.clone())
-                .await
-                .unwrap();
-            assert_eq!(list_a.len(), 1);
-            assert_eq!(list_a[0].lease_id, lease_a.lease_id);
-            assert!(
-                managed_machine_list(after_restart.state(), b.clone())
-                    .await
-                    .is_err()
-            );
-            assert!(
-                managed_machine_ssh(
-                    after_restart.state(),
-                    b.clone(),
-                    lease_b.lease_id.clone(),
-                    lease_b.checkout_id.clone()
-                )
-                .await
-                .is_err()
-            );
-            receiver_a.0.borrow_mut().key = public_key(42);
-            let ssh_a = managed_machine_ssh(
-                after_restart.state(),
-                a.clone(),
-                lease_a.lease_id.clone(),
-                lease_a.checkout_id.clone(),
+            assert_endpoints_stay_separate(
+                &after_restart,
+                (&a, &lease_a),
+                (&b, &lease_b),
+                &receiver_a,
             )
-            .await
-            .unwrap();
-            assert_eq!(ssh_a.host_key, public_key(42));
-            let selected = after_restart.state::<Managed>();
-            // Upgrade a claim written before its canonical endpoint was retained.
-            let ledger = selected.dir.join("admission.json");
-            let mut rows: Vec<serde_json::Value> =
-                serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
-            for row in &mut rows {
-                if row["lease"] == lease_a.lease_id {
-                    row.as_object_mut().unwrap().remove("endpoint");
-                }
-            }
-            fs::write(ledger, serde_json::to_vec(&rows).unwrap()).unwrap();
+            .await;
+            forget_claim_endpoint(&selected.dir.join("admission.json"), &lease_a.lease_id);
             receiver_a.0.borrow_mut().delayed_termination = true;
             approved_remove(
-                &selected,
+                selected,
                 &selected.displayed_endpoint(&a).unwrap(),
                 lease_a.lease_id.clone(),
                 lease_a.checkout_id.clone(),
@@ -919,14 +956,8 @@ async fn endpoint_switch_persists_and_keeps_approval_and_credentials_at_their_re
             .await
             .unwrap();
             assert_eq!(receiver_a.0.borrow().terminations, ["vm-1"]);
-            assert!(receiver_b.0.borrow().terminations.is_empty());
-            assert_eq!(
-                managed_machine_previous_leases(after_restart.state())
-                    .await
-                    .unwrap()
-                    .count,
-                1
-            );
+            assert_eq!(receiver_b.0.borrow().terminations, Vec::<String>::new());
+            assert_eq!(previous_count(&after_restart).await, 1);
             assert!(try_same_checkout().await.is_err());
             assert_eq!(receiver_b.0.borrow().creates, 1);
             receiver_a
@@ -941,13 +972,7 @@ async fn endpoint_switch_persists_and_keeps_approval_and_credentials_at_their_re
             assert_ne!(replacement.lease_id, lease_a.lease_id);
             assert_eq!(receiver_a.0.borrow().creates, 1);
             assert_eq!(receiver_b.0.borrow().creates, 2);
-            assert_eq!(
-                managed_machine_previous_leases(after_restart.state())
-                    .await
-                    .unwrap()
-                    .count,
-                0
-            );
+            assert_eq!(previous_count(&after_restart).await, 0);
             stop(first).await;
             stop(second).await;
         })
@@ -1010,31 +1035,171 @@ async fn replacement_ledger_at_the_approved_address_cannot_receive_a_paid_launch
         .await;
 }
 
+// Invoke the three startup commands through the real command dispatcher.
+// The blocking mock webview runs separately from the two loopback servers.
+async fn scan(
+    managed: Managed,
+) -> (
+    String,
+    serde_json::Value,
+    Result<serde_json::Value, serde_json::Value>,
+) {
+    use serde_json::json;
+    tokio::task::spawn_blocking(move || {
+        use crate::ipc_tests::call;
+        let app = tauri::test::mock_builder()
+            .manage(managed)
+            .invoke_handler(crate::bounded_invoke_handler(crate::invoke_handler()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let settings = call(&app, "managed_machine_settings", json!({})).unwrap();
+        let selected = settings["endpoint"].as_str().unwrap().to_owned();
+        let current = call(&app, "managed_machine_list", json!({"endpoint": selected})).unwrap();
+        let previous = call(&app, "managed_machine_previous_leases", json!({}));
+        (selected, current, previous)
+    })
+    .await
+    .unwrap()
+}
+
+/// Startup at B counts the lease at A once, whatever the local admission
+/// ledger holds.
+async fn assert_admission_rows_do_not_change_the_count(
+    restart: impl Fn() -> Managed,
+    file: &Path,
+    tracked: &[u8],
+    b: &str,
+) {
+    use serde_json::json;
+    for admission in [None, Some(b"[]".as_slice()), Some(tracked)] {
+        if let Some(bytes) = admission {
+            fs::write(file, bytes).unwrap();
+        }
+        let (selected, current, previous) = scan(restart()).await;
+        assert_eq!(selected, b);
+        assert_eq!(current, json!([]));
+        assert_eq!(
+            previous.unwrap(),
+            json!({"count":1,"incomplete":false,"selectedCount":0,"selectedIncomplete":false}),
+            "startup missed or double-counted the lease at A"
+        );
+    }
+}
+
+/// A slow historical operator does not hold the paid admission locks while
+/// startup waits on HTTP.
+async fn assert_slow_origin_holds_no_locks(
+    root: &Path,
+    mut desktop: Managed,
+    origins: &Path,
+    (known, c_id): (&serde_json::Value, &str),
+    token: &str,
+) {
+    use serde_json::json;
+    let slow = bind_fixture("127.0.0.1:0").await;
+    let slow_url = format!("http://{}", slow.local_addr().unwrap());
+    fs::write(
+        origins,
+        json!([known, {"endpoint":slow_url,"operatorId":c_id}]).to_string(),
+    )
+    .unwrap();
+    desktop.tokens.insert(
+        Managed::credential_name(&Managed::parse_endpoint(&slow_url).unwrap()),
+        token.into(),
+    );
+    let slow_receiver = async {
+        let (socket, _) = slow.accept().await.unwrap();
+        let locks = crate::cloud::quota::Directories::new(root)
+            .lock()
+            .expect("startup held paid admission locks during HTTP");
+        drop(locks);
+        drop(socket);
+    };
+    let ((_, _, previous), ()) = tokio::join!(scan(desktop), slow_receiver);
+    assert_eq!(
+        previous.unwrap(),
+        json!({"count":1,"incomplete":true,"selectedCount":0,"selectedIncomplete":false})
+    );
+}
+
+/// Launches one lease from `source` at `a`, and returns it with the operator
+/// IDs of `a` and `c`.
+async fn lease_at(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    source: &Path,
+    a: &str,
+    c: &str,
+) -> (ManagedLease, String, String) {
+    use tauri::Manager as _;
+    managed_machine_set_endpoint(app.state(), Some(a.to_owned())).unwrap();
+    let owner = app.state::<Managed>();
+    let ask = ManagedAsk {
+        project_id: "project".into(),
+        checkout: None,
+        ttl_hours: 1,
+    };
+    fs::create_dir(source).unwrap();
+    let lease = approved_create(
+        &owner,
+        &ask,
+        || std::future::ready(Ok(Checkout::fixture(source))),
+        async |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    let id = owner
+        .operator_id(&Managed::parse_endpoint(a).unwrap())
+        .await
+        .unwrap();
+    let c_id = owner
+        .operator_id(&Managed::parse_endpoint(c).unwrap())
+        .await
+        .unwrap();
+    (lease, id, c_id)
+}
+
+/// An unreachable historical operator marks history incomplete in either order.
+async fn assert_unavailable_origin_is_incomplete(
+    restart: impl Fn() -> Managed,
+    origins: &Path,
+    [known, unavailable]: [&serde_json::Value; 2],
+    b: &str,
+) {
+    use serde_json::json;
+    for mixed in [json!([known, unavailable]), json!([unavailable, known])] {
+        fs::write(origins, mixed.to_string()).unwrap();
+        let (selected, current, previous) = scan(restart()).await;
+        assert_eq!(selected, b);
+        assert_eq!(current, json!([]));
+        assert_eq!(
+            previous.unwrap(),
+            json!({"count":1,"incomplete":true,"selectedCount":0,"selectedIncomplete":false})
+        );
+    }
+}
+
+/// Startup at B must not fence a separately approved old-client create at A.
+async fn assert_old_client_create_is_not_fenced(managed: &Managed, a: &str) {
+    let legacy = Request::Create {
+        operator_id: None,
+        checkout_id: "ce".repeat(32),
+        ttl_hours: 1,
+        approval_id: "fd".repeat(16),
+        approved_at: http::unix_seconds(),
+    };
+    assert!(matches!(
+        managed
+            .call_at(&Managed::parse_endpoint(a).unwrap(), &legacy)
+            .await
+            .unwrap(),
+        Reply::Lease { .. }
+    ));
+}
+
 #[tokio::test]
 async fn startup_reports_legacy_inventory_without_admission_and_counts_overlapping_leases_once() {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tauri::Manager as _;
-
-    // Invoke the three startup commands through the real command dispatcher.
-    // The blocking mock webview runs separately from the two loopback servers.
-    async fn scan(managed: Managed) -> (String, Value, Result<Value, Value>) {
-        tokio::task::spawn_blocking(move || {
-            use crate::ipc_tests::call;
-            let app = tauri::test::mock_builder()
-                .manage(managed)
-                .invoke_handler(crate::bounded_invoke_handler(crate::invoke_handler()))
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
-                .unwrap();
-            let settings = call(&app, "managed_machine_settings", json!({})).unwrap();
-            let selected = settings["endpoint"].as_str().unwrap().to_owned();
-            let current =
-                call(&app, "managed_machine_list", json!({"endpoint": selected})).unwrap();
-            let previous = call(&app, "managed_machine_previous_leases", json!({}));
-            (selected, current, previous)
-        })
-        .await
-        .unwrap()
-    }
 
     const TOKEN_B: &str = "fixture-second-account-key-of-sufficient-length";
     tokio::task::LocalSet::new()
@@ -1042,31 +1207,10 @@ async fn startup_reports_legacy_inventory_without_admission_and_counts_overlappi
             let tmp = tempfile::tempdir().unwrap();
             let first = Fake(Rc::default(), "fixture-account/old-ami");
             let second = Fake(Rc::default(), "fixture-account/old-ami");
-            let (a, server_a) = server_with_token(
-                &tmp.path().join("a"),
-                &first,
-                TOKEN,
-                http::unix_seconds,
-                "127.0.0.1:0",
-            )
-            .await;
-            let (b, server_b) = server_with_token(
-                &tmp.path().join("b"),
-                &second,
-                TOKEN_B,
-                http::unix_seconds,
-                "127.0.0.1:0",
-            )
-            .await;
+            let (a, server_a) = listen(&tmp.path().join("a"), &first, TOKEN).await;
+            let (b, server_b) = listen(&tmp.path().join("b"), &second, TOKEN_B).await;
             let offline = Fake(Rc::default(), "fixture-account/old-ami");
-            let (c, server_c) = server_with_token(
-                &tmp.path().join("c"),
-                &offline,
-                TOKEN_B,
-                http::unix_seconds,
-                "127.0.0.1:0",
-            )
-            .await;
+            let (c, server_c) = listen(&tmp.path().join("c"), &offline, TOKEN_B).await;
             let dir = tmp.path().join("desktop");
             let restart = || Managed {
                 dir: dir.clone(),
@@ -1074,31 +1218,7 @@ async fn startup_reports_legacy_inventory_without_admission_and_counts_overlappi
                 tokens: fixture_tokens(&[(&a, TOKEN), (&b, TOKEN_B), (&c, TOKEN_B)]),
             };
             let initial = desktop_app(restart());
-            managed_machine_set_endpoint(initial.state(), Some(a.clone())).unwrap();
-            let owner = initial.state::<Managed>();
-            let ask = ManagedAsk {
-                project_id: "project".into(),
-                checkout: None,
-                ttl_hours: 1,
-            };
-            let source = tmp.path().join("checkout");
-            fs::create_dir(&source).unwrap();
-            let lease = approved_create(
-                &owner,
-                &ask,
-                || std::future::ready(Ok(Checkout::fixture(&source))),
-                async |_| Ok(()),
-            )
-            .await
-            .unwrap();
-            let id = owner
-                .operator_id(&Managed::parse_endpoint(&a).unwrap())
-                .await
-                .unwrap();
-            let c_id = owner
-                .operator_id(&Managed::parse_endpoint(&c).unwrap())
-                .await
-                .unwrap();
+            let (lease, id, c_id) = lease_at(&initial, &tmp.path().join("checkout"), &a, &c).await;
             stop(server_c).await;
             let origins = serde_json::json!([{"endpoint":a,"operatorId":id}]);
             fs::write(dir.join("legacy-operators.json"), origins.to_string()).unwrap();
@@ -1108,54 +1228,25 @@ async fn startup_reports_legacy_inventory_without_admission_and_counts_overlappi
             let tracked = fs::read(&file).unwrap();
             fs::remove_file(dir.join("quota-tracked")).unwrap();
             fs::remove_file(&file).unwrap();
-            for admission in [None, Some(b"[]".as_slice()), Some(tracked.as_slice())] {
-                if let Some(bytes) = admission {
-                    fs::write(&file, bytes).unwrap();
-                }
-                let (selected, current, previous) = scan(restart()).await;
-                assert_eq!(selected, b);
-                assert_eq!(current, json!([]));
-                assert_eq!(
-                    previous.unwrap(),
-                    json!({"count":1,"incomplete":false,"selectedCount":0,"selectedIncomplete":false}),
-                    "startup missed or double-counted the lease at A"
-                );
-            }
+            assert_admission_rows_do_not_change_the_count(restart, &file, &tracked, &b).await;
             fs::remove_file(&file).unwrap();
             let unavailable = json!({"endpoint":c,"operatorId":c_id});
-            for mixed in [
-                json!([origins[0], unavailable]),
-                json!([unavailable, origins[0]]),
-            ] {
-                fs::write(dir.join("legacy-operators.json"), mixed.to_string()).unwrap();
-                let (selected, current, previous) = scan(restart()).await;
-                assert_eq!(selected, b);
-                assert_eq!(current, json!([]));
-                assert_eq!(previous.unwrap(), json!({"count":1,"incomplete":true,"selectedCount":0,"selectedIncomplete":false}));
-            }
-            fs::write(dir.join("legacy-operators.json"), origins.to_string()).unwrap();
-            let slow = bind_fixture("127.0.0.1:0").await;
-            let slow_url = format!("http://{}", slow.local_addr().unwrap());
-            fs::write(
-                dir.join("legacy-operators.json"),
-                json!([origins[0], {"endpoint":slow_url,"operatorId":c_id}]).to_string(),
+            assert_unavailable_origin_is_incomplete(
+                restart,
+                &dir.join("legacy-operators.json"),
+                [&origins[0], &unavailable],
+                &b,
             )
-            .unwrap();
-            let mut desktop = restart();
-            desktop.tokens.insert(
-                Managed::credential_name(&Managed::parse_endpoint(&slow_url).unwrap()),
-                TOKEN_B.into(),
-            );
-            let slow_receiver = async {
-                let (socket, _) = slow.accept().await.unwrap();
-                let locks = crate::cloud::quota::Directories::new(tmp.path())
-                    .lock()
-                    .expect("startup held paid admission locks during HTTP");
-                drop(locks);
-                drop(socket);
-            };
-            let ((_, _, previous), ()) = tokio::join!(scan(desktop), slow_receiver);
-            assert_eq!(previous.unwrap(), json!({"count":1,"incomplete":true,"selectedCount":0,"selectedIncomplete":false}));
+            .await;
+            fs::write(dir.join("legacy-operators.json"), origins.to_string()).unwrap();
+            assert_slow_origin_holds_no_locks(
+                tmp.path(),
+                restart(),
+                &dir.join("legacy-operators.json"),
+                (&origins[0], &c_id),
+                TOKEN_B,
+            )
+            .await;
             fs::write(dir.join("legacy-operators.json"), origins.to_string()).unwrap();
             fs::write(&file, &tracked).unwrap();
             let app = desktop_app(restart());
@@ -1163,29 +1254,21 @@ async fn startup_reports_legacy_inventory_without_admission_and_counts_overlappi
             let (_, current, previous) = scan(restart()).await;
             assert_eq!(current.as_array().unwrap().len(), 1);
             assert_eq!(current[0]["leaseId"], lease.lease_id);
-            assert_eq!(previous.unwrap(), json!({"count":0,"incomplete":false,"selectedCount":1,"selectedIncomplete":false}));
+            assert_eq!(
+                previous.unwrap(),
+                json!({"count":0,"incomplete":false,"selectedCount":1,"selectedIncomplete":false})
+            );
             managed_machine_set_endpoint(app.state(), Some(b.clone())).unwrap();
             fs::remove_file(&file).unwrap();
             let mut wrong_credential = restart();
             wrong_credential.tokens = fixture_tokens(&[(&a, TOKEN_B), (&b, TOKEN_B)]);
             let (_, current, previous) = scan(wrong_credential).await;
             assert_eq!(current, json!([]));
-            assert_eq!(previous.unwrap(), json!({"count":0,"incomplete":true,"selectedCount":0,"selectedIncomplete":false}));
-            // Startup at B must not fence a separately approved old-client create at A.
-            let legacy = Request::Create {
-                operator_id: None,
-                checkout_id: "ce".repeat(32),
-                ttl_hours: 1,
-                approval_id: "fd".repeat(16),
-                approved_at: http::unix_seconds(),
-            };
-            assert!(matches!(
-                restart()
-                    .call_at(&Managed::parse_endpoint(&a).unwrap(), &legacy)
-                    .await
-                    .unwrap(),
-                Reply::Lease { .. }
-            ));
+            assert_eq!(
+                previous.unwrap(),
+                json!({"count":0,"incomplete":true,"selectedCount":0,"selectedIncomplete":false})
+            );
+            assert_old_client_create_is_not_fenced(&restart(), &a).await;
             stop(server_a).await;
             let (_, current, previous) = scan(restart()).await;
             assert_eq!(current, json!([]));

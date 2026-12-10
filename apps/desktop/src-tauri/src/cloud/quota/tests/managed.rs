@@ -33,35 +33,39 @@ struct State {
 #[derive(Clone, Default)]
 struct Vms(Rc<RefCell<State>>);
 impl Provider for Vms {
-    fn configuration(&self) -> &str {
+    fn configuration(&self) -> &'static str {
         "local-fixture"
     }
-    async fn create(&self, r: &Record) -> Result<String, LaunchFailure> {
+    fn create(&self, r: &Record) -> impl Future<Output = Result<String, LaunchFailure>> {
         let mut state = self.0.borrow_mut();
         let failure = state.failure.take();
         if failure == Some(LaunchFailure::Rejected) {
-            return Err(LaunchFailure::Rejected);
+            return std::future::ready(Err(LaunchFailure::Rejected));
         }
         assert!(
             state.vms.insert(r.id.clone(), false).is_none(),
             "second allocation"
         );
-        failure.map_or_else(|| Ok(r.id.clone()), Err)
+        std::future::ready(failure.map_or_else(|| Ok(r.id.clone()), Err))
     }
-    async fn observe(&self, r: &Record) -> Result<Observed, Fault> {
-        Ok(match self.0.borrow().vms.get(&r.id) {
+    fn observe(&self, r: &Record) -> impl Future<Output = Result<Observed, Fault>> {
+        std::future::ready(Ok(match self.0.borrow().vms.get(&r.id) {
             Some(true) => Observed::Terminated(r.id.clone()),
             Some(false) => Observed::Active(r.id.clone()),
             None => Observed::Absent,
-        })
+        }))
     }
-    async fn terminate(&self, r: &Record, id: &str) -> Result<(), Fault> {
+    fn terminate(&self, r: &Record, id: &str) -> impl Future<Output = Result<(), Fault>> {
         assert_eq!(r.id, id);
         self.0.borrow_mut().terminated.push(id.into());
-        Ok(())
+        std::future::ready(Ok(()))
     }
-    async fn connection(&self, _: &Record, _: &str) -> Result<(std::net::IpAddr, String), Fault> {
-        Err(Fault::Unavailable)
+    fn connection(
+        &self,
+        _: &Record,
+        _: &str,
+    ) -> impl Future<Output = Result<(std::net::IpAddr, String), Fault>> {
+        std::future::ready(Err(Fault::Unavailable))
     }
 }
 async fn server(
@@ -199,7 +203,7 @@ async fn managed_ambiguity_blocks_both_clis_across_restart_until_exact_operator_
                         .await
                         .is_err()
                 );
-                assert!(vms.0.borrow().terminated.is_empty());
+                assert_eq!(vms.0.borrow().terminated, Vec::<String>::new());
                 assert_eq!(
                     remote
                         .call(&Request::Remove {
@@ -407,12 +411,72 @@ fn re_registered_project_cannot_launch_azure_until_legacy_operator_confirms_clea
             .await
             .unwrap();
         assert!(launch().await.is_err());
-        assert!(f.writes("azure-writes").is_empty());
+        assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
         *vms.0.borrow_mut().vms.get_mut(&lease.lease_id).unwrap() = true;
         launch().await.unwrap();
         assert_eq!(f.writes("azure-writes").len(), 1);
         stop(second).await;
     }));
+}
+
+/// Creates a lease through desktop admission and returns its checkout and lease IDs.
+async fn tracked_lease(
+    f: &Fixture,
+    desktop: &Managed,
+    url: &str,
+    projects: &crate::projects::ProjectsState,
+    project: &str,
+) -> (String, String) {
+    let ask =
+        serde_json::from_value(json!({"projectId":project,"checkout":null,"ttlHours":1})).unwrap();
+    let clis = Clis::in_dirs(vec![f.root.path().to_owned()], Duration::from_secs(10));
+    let lease = managed::approved_create_with_clis(
+        desktop,
+        &clis,
+        &tauminus_cloud::managed_http::Endpoint::parse(url).unwrap(),
+        &ask,
+        || machines::project_folder(projects, project, None),
+        approved,
+    )
+    .await
+    .unwrap();
+    let lease = serde_json::to_value(lease).unwrap();
+    (
+        lease["checkoutId"].as_str().unwrap().to_owned(),
+        lease["leaseId"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Rewrites the saved record of a path-only lease so that only its pathname
+/// associates it with the checkout.
+async fn keep_only_the_path(
+    f: &Fixture,
+    desktop: &Managed,
+    saved: SavedLease,
+    cid: &str,
+    original: &Path,
+) {
+    let dir = f.root.path().join("managed-worktree-machines");
+    match saved {
+        SavedLease::PathOnlyHistorical => {
+            let Reply::Identity { operator_id } = desktop.call(&Request::Identity).await.unwrap()
+            else {
+                panic!("operator")
+            };
+            fs::write(
+                dir.join(format!("legacy-folders-{operator_id}.json")),
+                json!({(cid): original}).to_string(),
+            )
+            .unwrap();
+        }
+        SavedLease::PathOnlyClaim => {
+            let path = dir.join("admission.json");
+            let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            rows[0].as_object_mut().unwrap().remove("directory");
+            fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        }
+        SavedLease::Historical | SavedLease::Tracked => {}
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -453,27 +517,7 @@ fn moved_checkout_keeps_its_managed_quota_through_replacement_restart_and_cleanu
                     (lease.checkout_id, lease.lease_id)
                 }
                 SavedLease::Tracked | SavedLease::PathOnlyClaim => {
-                    let ask = serde_json::from_value(
-                        json!({"projectId":project,"checkout":null,"ttlHours":1}),
-                    )
-                    .unwrap();
-                    let clis =
-                        Clis::in_dirs(vec![f.root.path().to_owned()], Duration::from_secs(10));
-                    let lease = managed::approved_create_with_clis(
-                        &desktop,
-                        &clis,
-                        &tauminus_cloud::managed_http::Endpoint::parse(&url).unwrap(),
-                        &ask,
-                        || machines::project_folder(&projects, project, None),
-                        approved,
-                    )
-                    .await
-                    .unwrap();
-                    let lease = serde_json::to_value(lease).unwrap();
-                    (
-                        lease["checkoutId"].as_str().unwrap().to_owned(),
-                        lease["leaseId"].as_str().unwrap().to_owned(),
-                    )
+                    tracked_lease(&f, &desktop, &url, &projects, project).await
                 }
             };
             let azure_launch = || async {
@@ -488,30 +532,8 @@ fn moved_checkout_keeps_its_managed_quota_through_replacement_restart_and_cleanu
                 .await
             };
             assert!(azure_launch().await.is_err()); // recognizes the original before it moves
-            assert!(f.writes("azure-writes").is_empty());
-            let dir = f.root.path().join("managed-worktree-machines");
-            match saved {
-                SavedLease::PathOnlyHistorical => {
-                    let Reply::Identity { operator_id } =
-                        desktop.call(&Request::Identity).await.unwrap()
-                    else {
-                        panic!("operator")
-                    };
-                    fs::write(
-                        dir.join(format!("legacy-folders-{operator_id}.json")),
-                        json!({(cid.as_str()): original}).to_string(),
-                    )
-                    .unwrap();
-                }
-                SavedLease::PathOnlyClaim => {
-                    let path = dir.join("admission.json");
-                    let mut rows: Vec<Value> =
-                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                    rows[0].as_object_mut().unwrap().remove("directory");
-                    fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
-                }
-                _ => {}
-            }
+            assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
+            keep_only_the_path(&f, &desktop, saved, &cid, &original).await;
             fs::rename(&original, &moved).unwrap();
             fs::create_dir(&original).unwrap();
             project_set_path(app.state(), project.into(), moved.to_str().unwrap().into())
@@ -547,7 +569,7 @@ fn moved_checkout_keeps_its_managed_quota_through_replacement_restart_and_cleanu
                 .await
                 .unwrap();
             assert!(azure_launch().await.is_err());
-            assert!(f.writes("azure-writes").is_empty());
+            assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
             *vms.0.borrow_mut().vms.get_mut(&id).unwrap() = true;
             azure_launch().await.unwrap();
             assert_eq!(f.writes("azure-writes").len(), 1);
@@ -600,7 +622,7 @@ async fn legacy_installation_requires_every_original_operator_before_switching_p
                     &origins,
                     json!([{"endpoint":url,"operatorId":a_id}]).to_string(),
                 )
-                .unwrap()
+                .unwrap();
             };
             save(&url_b);
             assert!(own(&f, &url_b, &selected, true).await.is_err()); // B cannot speak for A.
@@ -728,7 +750,7 @@ async fn google_and_other_providers_share_checkout_admission_after_restart() {
                     launch_other().await.unwrap();
                     let err = launch_google().await.unwrap_err();
                     assert!(err.message.contains("checkout"), "{err:?}");
-                    assert!(f.writes("attempted-zones").is_empty());
+                    assert_eq!(f.writes("attempted-zones"), Vec::<String>::new());
                     assert_eq!(f.writes("azure-writes").len() + vms.0.borrow().vms.len(), 1);
                 }
                 stop(task).await;

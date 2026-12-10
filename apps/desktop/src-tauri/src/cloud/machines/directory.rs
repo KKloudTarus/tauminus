@@ -53,6 +53,13 @@ impl PartialEq for HeldDirectory {
 impl Eq for HeldDirectory {}
 
 impl HeldDirectory {
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Only Windows has locked-path directories without a persistent ID"
+        )
+    )]
     pub(super) fn persistent_id(&self) -> Option<DirectoryId> {
         match &self.id {
             DirectoryIdentity::File(id) => Some(id.clone()),

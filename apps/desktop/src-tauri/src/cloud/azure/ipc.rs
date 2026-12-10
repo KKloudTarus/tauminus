@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_cloud::azure as provider;
 
-/// An existing DevTest Lab in a specific subscription.
+/// An existing `DevTest` Lab in a specific subscription.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AzureScope {

@@ -218,13 +218,13 @@ fn now() -> Result<u32, CommandError> {
 
 impl AzureAsk {
     fn request(&self, folder: &Path, at: u32) -> Result<AzureLaunch, CommandError> {
+        use std::fmt::Write as _;
         let path = folder
             .to_str()
             .ok_or_else(|| failed("Azure requires a UTF-8 checkout path"))?;
         if !(1..=24).contains(&self.ttl_hours) {
             return Err(failed("Choose an expiry of 1–24 hours"));
         }
-        use std::fmt::Write as _;
         let mut checkout = String::with_capacity(67);
         checkout.push_str("wt-");
         for byte in Sha256::digest(path.as_bytes()) {
@@ -330,66 +330,10 @@ where
     )
     .await?;
     revalidate().await?;
-    let mut candidates = book
-        .rows
-        .iter_mut()
-        .filter(|r| DirectoryId::may_match(r.directory.as_ref(), directory.as_ref()));
-    if let Some(r) = candidates.next() {
-        if directory.is_none() || r.directory.is_none() || candidates.next().is_some() {
-            return Err(failed(
-                "An existing Azure reservation may own this checkout. Review the original lab inventory before retrying.",
-            ));
-        }
-        if r.ttl_hours != ask.ttl_hours
-            || r.request.scope != request.scope
-            || r.request.image != request.image
-            || r.request.size != request.size
-            || r.request.network != request.network
-            || r.request.subnet != request.subnet
-            || r.request.login != request.login
-            || r.request.public_key != request.public_key
-        {
-            return Err(failed(
-                "This checkout has a reservation for different Azure launch settings",
-            ));
-        }
-        let existing = list
-            .machines
-            .into_iter()
-            .find(|m| {
-                m.launch_token == r.request.token
-                    && m.checkout == r.request.checkout
-                    && m.expiry == r.request.expiry
-                    && r.identity.as_ref().is_none_or(|id| id == &m.identity)
-            })
-            .ok_or_else(|| {
-                failed("An Azure launch is unresolved for this checkout. Refresh the inventory.")
-            })?;
-        if r.identity.is_none() {
-            r.identity = Some(existing.identity.clone());
-            book.save()?;
-        }
+    if let Some(existing) = resume(book, directory.as_ref(), ask, &request, &list.machines)? {
         return Ok(existing);
     }
-    if list.machines.iter().any(|m| m.checkout == request.checkout) {
-        return Err(failed("An Azure VM already owns this checkout"));
-    }
-    let pending = book
-        .rows
-        .iter()
-        .filter(|r| {
-            r.request.scope == request.scope
-                && !list
-                    .machines
-                    .iter()
-                    .any(|m| m.launch_token == r.request.token)
-        })
-        .count();
-    if list.machines.len().saturating_add(pending) >= 4 {
-        return Err(failed(
-            "Four VMs or unresolved launches occupy this Azure lab",
-        ));
-    }
+    ensure_capacity(book, &request, &list.machines)?;
     book.rows.push(Reservation {
         request: request.clone(),
         folder: folder.clone(),
@@ -421,6 +365,85 @@ where
         .identity = Some(vm.identity.clone());
     book.save()?;
     Ok(vm)
+}
+
+/// Returns the VM an earlier launch created for this checkout, when exactly one
+/// reservation for the same launch settings owns it.
+fn resume(
+    book: &mut Book,
+    directory: Option<&DirectoryId>,
+    ask: &AzureAsk,
+    request: &AzureLaunch,
+    machines: &[AzureMachine],
+) -> Result<Option<AzureMachine>, CommandError> {
+    let mut candidates = book
+        .rows
+        .iter_mut()
+        .filter(|r| DirectoryId::may_match(r.directory.as_ref(), directory));
+    let Some(r) = candidates.next() else {
+        return Ok(None);
+    };
+    if directory.is_none() || r.directory.is_none() || candidates.next().is_some() {
+        return Err(failed(
+            "An existing Azure reservation may own this checkout. Review the original lab inventory before retrying.",
+        ));
+    }
+    if r.ttl_hours != ask.ttl_hours
+        || r.request.scope != request.scope
+        || r.request.image != request.image
+        || r.request.size != request.size
+        || r.request.network != request.network
+        || r.request.subnet != request.subnet
+        || r.request.login != request.login
+        || r.request.public_key != request.public_key
+    {
+        return Err(failed(
+            "This checkout has a reservation for different Azure launch settings",
+        ));
+    }
+    let existing = machines
+        .iter()
+        .find(|m| {
+            m.launch_token == r.request.token
+                && m.checkout == r.request.checkout
+                && m.expiry == r.request.expiry
+                && r.identity.as_ref().is_none_or(|id| id == &m.identity)
+        })
+        .cloned()
+        .ok_or_else(|| {
+            failed("An Azure launch is unresolved for this checkout. Refresh the inventory.")
+        })?;
+    if r.identity.is_none() {
+        r.identity = Some(existing.identity.clone());
+        book.save()?;
+    }
+    Ok(Some(existing))
+}
+
+/// Refuses a launch when a VM already owns the checkout or the lab holds four
+/// VMs and unresolved launches.
+fn ensure_capacity(
+    book: &Book,
+    request: &AzureLaunch,
+    machines: &[AzureMachine],
+) -> Result<(), CommandError> {
+    if machines.iter().any(|m| m.checkout == request.checkout) {
+        return Err(failed("An Azure VM already owns this checkout"));
+    }
+    let pending = book
+        .rows
+        .iter()
+        .filter(|r| {
+            r.request.scope == request.scope
+                && !machines.iter().any(|m| m.launch_token == r.request.token)
+        })
+        .count();
+    if machines.len().saturating_add(pending) >= 4 {
+        return Err(failed(
+            "Four VMs or unresolved launches occupy this Azure lab",
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]

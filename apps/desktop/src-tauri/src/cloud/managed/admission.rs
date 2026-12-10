@@ -255,16 +255,15 @@ impl Managed {
         &self,
     ) -> Result<super::ManagedStartupInventory, CommandError> {
         let mut summary = super::ManagedStartupInventory::default();
-        let selected = match self.settings().and_then(|s| {
+        let selected = if let Ok(endpoint) = self.settings().and_then(|s| {
             s.endpoint
                 .map(|base| Self::parse_endpoint(&base))
                 .transpose()
         }) {
-            Ok(endpoint) => endpoint,
-            Err(_) => {
-                summary.selected_incomplete = true;
-                None
-            }
+            endpoint
+        } else {
+            summary.selected_incomplete = true;
+            None
         };
         let selected_route = selected.as_ref().map(route_id);
         let claims =
@@ -272,37 +271,15 @@ impl Managed {
                 summary.incomplete = true;
                 Vec::new()
             });
-        let mut owners = Vec::new();
-        for claim in &claims {
-            match claim.owner(selected.as_ref()) {
-                Ok(owner) if valid_id(&claim.operator_id, 16) => {
-                    owners.push((owner, claim.operator_id.clone()))
-                }
-                _ => summary.incomplete = true,
-            }
-        }
-        match self.historical_operators() {
-            Ok(origins) => {
-                for origin in origins {
-                    match origin.owner() {
-                        Ok(owner) => owners.push(owner),
-                        Err(_) => summary.incomplete = true,
-                    }
-                }
-            }
-            Err(_) => summary.incomplete = true,
-        }
+        let mut owners = self.known_owners(selected.as_ref(), &claims, &mut summary);
 
         let selected_id = if let Some(endpoint) = selected {
-            match self.operator_id(&endpoint).await {
-                Ok(id) => {
-                    owners.insert(0, (endpoint, id.clone()));
-                    Some(id)
-                }
-                Err(_) => {
-                    summary.selected_incomplete = true;
-                    None
-                }
+            if let Ok(id) = self.operator_id(&endpoint).await {
+                owners.insert(0, (endpoint, id.clone()));
+                Some(id)
+            } else {
+                summary.selected_incomplete = true;
+                None
             }
         } else {
             None
@@ -321,27 +298,13 @@ impl Managed {
                 summary.incomplete = true;
                 continue;
             }
-            let reply = self
-                .call_at(
-                    &owner,
-                    &Request::OperatorInventory {
-                        operator_id: id.clone(),
-                    },
-                )
-                .await;
-            let leases = match reply {
-                Ok(Reply::OperatorInventory {
-                    operator_id,
-                    leases,
-                }) if operator_id == id && valid_inventory(&leases) => leases,
-                _ => {
-                    if is_selected {
-                        summary.selected_incomplete = true;
-                    } else {
-                        summary.incomplete = true;
-                    }
-                    continue;
+            let Some(leases) = self.operator_inventory(&owner, &id).await else {
+                if is_selected {
+                    summary.selected_incomplete = true;
+                } else {
+                    summary.incomplete = true;
                 }
+                continue;
             };
             let observed = if is_selected {
                 &mut current
@@ -355,15 +318,14 @@ impl Managed {
             {
                 continue;
             }
-            for claim in claims
-                .iter()
-                .filter(|c| c.route == route && c.operator_id == id)
-            {
-                if leases.iter().any(|l| {
-                    Some(&l.lease_id) == claim.lease.as_ref() || l.checkout_id == claim.checkout
-                }) {
-                    continue;
-                }
+            let unlisted = claims.iter().filter(|c| {
+                c.route == route
+                    && c.operator_id == id
+                    && !leases.iter().any(|l| {
+                        Some(&l.lease_id) == c.lease.as_ref() || l.checkout_id == c.checkout
+                    })
+            });
+            for claim in unlisted {
                 match self.settled_receipt(&owner, claim).await {
                     Ok(true) => {
                         settled.insert(claim.approval.clone(), claim);
@@ -381,6 +343,57 @@ impl Managed {
             summary.incomplete = true;
         }
         Ok(summary)
+    }
+
+    /// Returns the operator's lease inventory, or `None` when the reply is
+    /// missing, for another operator, or invalid.
+    async fn operator_inventory(&self, owner: &Endpoint, id: &str) -> Option<Vec<Lease>> {
+        let reply = self
+            .call_at(
+                owner,
+                &Request::OperatorInventory {
+                    operator_id: id.to_owned(),
+                },
+            )
+            .await;
+        match reply {
+            Ok(Reply::OperatorInventory {
+                operator_id,
+                leases,
+            }) if operator_id == id && valid_inventory(&leases) => Some(leases),
+            _ => None,
+        }
+    }
+
+    /// Lists the operators recorded in admission claims and historical
+    /// operator files, marking the summary incomplete for unreadable rows.
+    fn known_owners(
+        &self,
+        selected: Option<&Endpoint>,
+        claims: &[Claim],
+        summary: &mut super::ManagedStartupInventory,
+    ) -> Vec<(Endpoint, String)> {
+        let mut owners = Vec::new();
+        for claim in claims {
+            match claim.owner(selected) {
+                Ok(owner) if valid_id(&claim.operator_id, 16) => {
+                    owners.push((owner, claim.operator_id.clone()));
+                }
+                _ => summary.incomplete = true,
+            }
+        }
+        match self.historical_operators() {
+            Ok(origins) => {
+                for origin in origins {
+                    match origin.owner() {
+                        Ok(owner) => owners.push(owner),
+                        Err(_) => summary.incomplete = true,
+                    }
+                }
+            }
+            Err(_) => summary.incomplete = true,
+        }
+        owners
     }
 
     async fn settled_receipt(&self, owner: &Endpoint, claim: &Claim) -> Result<bool, CommandError> {
@@ -512,6 +525,12 @@ impl Managed {
         checkout: &str,
         target: Option<(&str, &str)>,
     ) -> Result<Option<String>, CommandError> {
+        #[derive(Deserialize, Serialize, PartialEq)]
+        #[serde(untagged)]
+        enum HistoricalFolder {
+            Identified(DirectoryId),
+            PathOnly(PathBuf),
+        }
         if !self.requires_migration()? {
             return Ok(None);
         }
@@ -524,12 +543,6 @@ impl Managed {
             // Only a locally reproduced hash can associate an old lease with a
             // folder. Retain proven associations while those leases are outstanding.
             let path = self.dir.join(format!("legacy-folders-{operator_id}.json"));
-            #[derive(Deserialize, Serialize, PartialEq)]
-            #[serde(untagged)]
-            enum HistoricalFolder {
-                Identified(DirectoryId),
-                PathOnly(PathBuf),
-            }
             let known: BTreeMap<String, HistoricalFolder> = read_rows(&path)?;
             let mut live = BTreeMap::new();
             for l in &leases {
@@ -559,9 +572,7 @@ impl Managed {
             }
             for l in leases {
                 match (live.get(&l.checkout_id), directory) {
-                    (Some(HistoricalFolder::Identified(old)), Some(current)) if old != current => {
-                        continue;
-                    }
+                    (Some(HistoricalFolder::Identified(old)), Some(current)) if old != current => {}
                     _ if l.checkout_id == checkout
                         && target == Some((route.as_str(), operator_id.as_str())) =>
                     {
@@ -616,14 +627,25 @@ impl Managed {
     }
 }
 
+/// The approved checkout and operator a managed launch targets.
+pub(super) struct Launch<'a> {
+    pub(super) endpoint: &'a Endpoint,
+    pub(super) operator_id: String,
+    pub(super) current: &'a Checkout,
+    pub(super) checkout: &'a str,
+    pub(super) ttl: u8,
+}
+
 pub(super) async fn create(
     managed: &Managed,
     clis: &Clis,
-    endpoint: &Endpoint,
-    operator_id: String,
-    current: &Checkout,
-    checkout: &str,
-    ttl: u8,
+    Launch {
+        endpoint,
+        operator_id,
+        current,
+        checkout,
+        ttl,
+    }: Launch<'_>,
     revalidate: impl Future<Output = Result<(), CommandError>>,
 ) -> Result<ManagedLease, CommandError> {
     let folder = current.folder.as_path();

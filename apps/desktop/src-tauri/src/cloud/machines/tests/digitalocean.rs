@@ -111,9 +111,20 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
         "TAUMINUS_DO_HOST_KEY_V1 {TEAM} {} {} {KEY}",
         m.instance_id, m.client_token
     );
-    let yes = async |_: String| Ok(());
-    let no = async |_: String| Err(CommandError::new(ErrorCode::Cancelled, "Cancelled"));
-    // Mutable expiry tags cannot extend the deadline approved on this desktop.
+    assert_edited_expiry_blocks_the_pin(dir, &machines, &scope, &m, &line).await;
+    assert_refused_pins_write_nothing(dir, &machines, &m, &line).await;
+    assert_confirmed_pin_is_strict(&machines, &m, &line).await;
+    assert_cleanup_needs_no_ssh(dir, &machines, &scope, &m, &folder).await;
+}
+
+// Mutable expiry tags cannot extend the deadline approved on this desktop.
+async fn assert_edited_expiry_blocks_the_pin(
+    dir: &Path,
+    machines: &Machines,
+    scope: &CloudMachineScope,
+    m: &CloudMachineView,
+    line: &str,
+) {
     let path = dir.join("droplets.json");
     let saved = std::fs::read_to_string(&path).unwrap();
     let later = saved.replace(
@@ -122,16 +133,26 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
     );
     assert_ne!(later, saved);
     std::fs::write(&path, later).unwrap();
-    let edited = machines.list(&scope).await.unwrap().machines.pop().unwrap();
+    let edited = machines.list(scope).await.unwrap().machines.pop().unwrap();
     assert!(edited.cleanup_reason.is_some());
     assert!(
-        import_droplet_pin(&machines, &edited, Some(&line), async |_| panic!(
+        import_droplet_pin(machines, &edited, Some(line), async |_| panic!(
             "expiry differs"
         ))
         .await
         .is_err()
     );
     std::fs::write(&path, &saved).unwrap();
+}
+
+async fn assert_refused_pins_write_nothing(
+    dir: &Path,
+    machines: &Machines,
+    m: &CloudMachineView,
+    line: &str,
+) {
+    let yes = async |_: String| Ok(());
+    let no = async |_: String| Err(CommandError::new(ErrorCode::Cancelled, "Cancelled"));
     for invalid in [
         None,
         Some(KEY),
@@ -139,21 +160,17 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
         Some(&line.replace("ssh-ed25519", "ssh-rsa")),
         Some(&line.replace(&m.client_token, "other")),
     ] {
-        assert!(
-            import_droplet_pin(&machines, &m, invalid, yes)
-                .await
-                .is_err()
-        );
+        assert!(import_droplet_pin(machines, m, invalid, yes).await.is_err());
     }
     assert!(
-        import_droplet_pin(&machines, &m, Some(&line), no)
+        import_droplet_pin(machines, m, Some(line), no)
             .await
             .is_err()
     );
     assert!(!machines.directories.cli.join("pins").exists());
     let credential = dir.join("context-token");
     assert!(
-        import_droplet_pin(&machines, &m, Some(&line), async |_| {
+        import_droplet_pin(machines, m, Some(line), async |_| {
             std::fs::write(&credential, "fixture-replaced").unwrap();
             Ok(())
         })
@@ -162,7 +179,11 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
     );
     assert!(!machines.directories.cli.join("pins").exists());
     std::fs::write(&credential, "fixture-approved").unwrap();
-    let accepted = import_droplet_pin(&machines, &m, Some(&line), async |question| {
+}
+
+async fn assert_confirmed_pin_is_strict(machines: &Machines, m: &CloudMachineView, line: &str) {
+    let yes = async |_: String| Ok(());
+    let accepted = import_droplet_pin(machines, m, Some(line), async |question| {
         assert!(
             question.contains(TEAM)
                 && question.contains("8001")
@@ -177,37 +198,43 @@ async fn digitalocean_pins_only_the_confirmed_console_line_and_can_clean_up_with
     let changed = line.replace("AAAAIAAAAA", "AAAAIBAAAA");
     assert_ne!(line, changed);
     assert!(
-        import_droplet_pin(&machines, &m, Some(&changed), yes)
+        import_droplet_pin(machines, m, Some(&changed), yes)
             .await
             .is_err()
     );
+}
+
+async fn assert_cleanup_needs_no_ssh(
+    dir: &Path,
+    machines: &Machines,
+    scope: &CloudMachineScope,
+    m: &CloudMachineView,
+    folder: &Path,
+) {
+    let yes = async |_: String| Ok(());
+    let no = async |_: String| Err(CommandError::new(ErrorCode::Cancelled, "Cancelled"));
     let reopened = Machines::new(dir, machines.clis.clone());
-    assert_eq!(reopened.list(&scope).await.unwrap().machines.len(), 1);
+    assert_eq!(reopened.list(scope).await.unwrap().machines.len(), 1);
     assert!(
         reopened
-            .create(&ask("other-project"), &folder)
+            .create(&ask("other-project"), folder)
             .await
             .is_err()
     );
-    approved_termination(&reopened, &m, no).await.unwrap_err();
-    assert_eq!(reopened.list(&scope).await.unwrap().machines.len(), 1);
+    approved_termination(&reopened, m, no).await.unwrap_err();
+    assert_eq!(reopened.list(scope).await.unwrap().machines.len(), 1);
     std::fs::write(dir.join("do-mode"), "deleting").unwrap();
-    approved_termination(&reopened, &m, yes).await.unwrap_err();
+    approved_termination(&reopened, m, yes).await.unwrap_err();
     assert!(
         reopened
-            .create(&ask("other-project"), &folder)
+            .create(&ask("other-project"), folder)
             .await
             .is_err()
     );
     std::fs::write(dir.join("do-mode"), "ok").unwrap();
-    approved_termination(&reopened, &m, yes).await.unwrap();
-    assert!(reopened.list(&scope).await.unwrap().machines.is_empty());
-    assert!(
-        reopened
-            .create(&ask("other-project"), &folder)
-            .await
-            .is_ok()
-    );
+    approved_termination(&reopened, m, yes).await.unwrap();
+    assert_eq!(reopened.list(scope).await.unwrap().machines, []);
+    assert!(reopened.create(&ask("other-project"), folder).await.is_ok());
 }
 
 #[tokio::test]
@@ -522,7 +549,7 @@ async fn untagged_gpu_remains_visible_after_restart_until_complete_team_inventor
     let reopened = Machines::new(dir, machines.clis.clone());
     let tagged = reopened.list(&scope).await.unwrap();
     assert!(!tagged.incomplete);
-    assert_eq!(tagged.machines, [target.clone()]);
+    assert_eq!(tagged.machines, std::slice::from_ref(&target));
     rows[0].as_object_mut().unwrap().remove("tags");
     rows[0]["name"] = "renamed".into();
     std::fs::write(&path, rows.to_string()).unwrap();
@@ -567,7 +594,7 @@ async fn untagged_gpu_remains_visible_after_restart_until_complete_team_inventor
     );
     std::fs::write(dir.join("do-mode"), "ok").unwrap();
     Machines::expire_droplets(&reopened.directories.cli, &reopened.clis, u32::MAX).await;
-    assert!(reopened.list(&scope).await.unwrap().machines.is_empty());
+    assert_eq!(reopened.list(&scope).await.unwrap().machines, []);
     reopened.create(&ask("other"), &folder).await.unwrap();
     assert!(!dir.join("droplet-deletes").exists());
 }
@@ -746,11 +773,11 @@ async fn failed_manual_delete_keeps_original_droplet_eligible_for_expiry() {
         serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(&path).unwrap()).unwrap(),
         [replacement]
     );
-    assert!(
+    assert_eq!(
         Book::open(&restarted.directories.cli)
             .unwrap()
-            .expired_droplets(u32::MAX)
-            .is_empty()
+            .expired_droplets(u32::MAX),
+        []
     );
 }
 

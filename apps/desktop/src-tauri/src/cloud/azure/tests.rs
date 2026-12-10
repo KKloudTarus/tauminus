@@ -3,6 +3,10 @@
 use super::*;
 
 #[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "The test copies the lock descriptor that the book only holds to keep it locked"
+)]
 fn releasing_azure_admission_unlocks_even_while_a_descriptor_copy_exists() {
     let dir = tempfile::tempdir().unwrap();
     let book = Book::open(dir.path()).unwrap();
@@ -312,8 +316,8 @@ else:sys.exit(2)
 #[cfg(unix)]
 #[tokio::test]
 async fn declined_or_moved_checkout_never_reaches_azure() {
-    let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
     let fixture = dir.path().join("az");
     fs::write(&fixture,r#"#!/bin/sh
 case "$1 $2" in "lab show") echo '{"id":"/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg/providers/Microsoft.DevTestLab/labs/lab","uniqueIdentifier":"11111111-2222-3333-4444-dddddddddddd","location":"eastus"}';; *) exit 3;; esac"#).unwrap();

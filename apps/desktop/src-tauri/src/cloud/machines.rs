@@ -267,15 +267,14 @@ impl Machines {
             }
             // A tagged inventory omits a Droplet whose tags have changed. Check the
             // immutable ID in the approved team, without holding the desktop ledger.
-            match scope
-                .launch_state(&self.clis, &local.client_token, Some(&local.instance_id))
-                .await
-            {
-                Ok(tauminus_cloud::machines::LaunchState::Absent) => {}
-                _ => {
-                    result.incomplete = true;
-                    result.machines.push(local);
-                }
+            if !matches!(
+                scope
+                    .launch_state(&self.clis, &local.client_token, Some(&local.instance_id))
+                    .await,
+                Ok(tauminus_cloud::machines::LaunchState::Absent)
+            ) {
+                result.incomplete = true;
+                result.machines.push(local);
             }
         }
         Ok(result)

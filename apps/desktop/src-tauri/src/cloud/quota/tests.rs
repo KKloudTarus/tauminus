@@ -14,7 +14,7 @@ use crate::ipc::{CommandError, ErrorCode};
 use serde_json::json;
 use tauminus_cloud::Clis;
 
-const FIXTURE: &str = r#"#!/usr/bin/env python3
+const FIXTURE: &str = r"#!/usr/bin/env python3
 import json, pathlib, sys, time
 root=pathlib.Path(__file__).parent
 args=sys.argv[1:]
@@ -77,7 +77,7 @@ else:
         (root/'azure-vm').write_text(json.dumps(row))
     elif args[:3]==['lab','vm','show']:print((root/'azure-vm').read_text())
     else:sys.exit(4)
-"#;
+";
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -93,7 +93,7 @@ impl Fixture {
         }
         Self {
             root,
-            managed_credentials: Default::default(),
+            managed_credentials: std::cell::RefCell::default(),
         }
     }
     fn mode(&self, value: &str) {
@@ -158,7 +158,7 @@ async fn aws_in_flight_and_ambiguous_after_restart_block_azure_until_the_native_
         let decision = azure::create(&az, &b, folder, approved).await;
         fs::write(f.root.path().join("resume"), "").unwrap();
         assert!(decision.is_err());
-        assert!(f.writes("azure-writes").is_empty());
+        assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
     };
     let (result, ()) = tokio::join!(creating, concurrent);
     assert!(result.is_err());
@@ -172,7 +172,7 @@ async fn aws_in_flight_and_ambiguous_after_restart_block_azure_until_the_native_
                 .await
                 .is_err()
         );
-        assert!(f.writes("azure-writes").is_empty());
+        assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
     }
     assert!(f.writes("tokens-probed").iter().all(|s| s == &writes[0]));
     assert_eq!(f.writes("tokens-probed").len(), 3);
@@ -185,7 +185,7 @@ async fn aws_in_flight_and_ambiguous_after_restart_block_azure_until_the_native_
         .await
         .is_err()
     );
-    assert!(f.writes("azure-writes").is_empty());
+    assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
     let vm = azure::create(&restarted, &b, folder, approved)
         .await
         .unwrap();
@@ -209,14 +209,14 @@ async fn a_replaced_ec2_receipt_and_a_live_azure_checkout_retain_their_slots() {
             .await
             .is_err()
     );
-    assert!(f.writes("azure-writes").is_empty());
+    assert_eq!(f.writes("azure-writes"), Vec::<String>::new());
     // Distinct registered sibling checkouts in the same project have independent slots.
     let sibling = f.root.path().join("work/sibling");
     fs::create_dir(&sibling).unwrap();
     azure::create(
         &az,
         &azure_ask(sibling.to_str()),
-        || async { Ok(machines::Checkout::fixture(sibling.to_owned())) },
+        || async { Ok(machines::Checkout::fixture(sibling.clone())) },
         approved,
     )
     .await
@@ -277,7 +277,7 @@ async fn only_termination_of_the_original_ec2_id_allows_a_google_insert_after_re
         .unwrap_err();
     assert!(denied.message.contains("different instance"), "{denied:?}");
     assert_eq!(fs::read(&ledger).unwrap(), saved);
-    assert!(f.writes("attempted-zones").is_empty());
+    assert_eq!(f.writes("attempted-zones"), Vec::<String>::new());
     f.mode("terminated");
     machines::approved_create(&google(), &ask, folder, approved)
         .await
@@ -291,10 +291,24 @@ async fn only_termination_of_the_original_ec2_id_allows_a_google_insert_after_re
 
 mod managed;
 
+async fn added_project_id(app: &tauri::App<tauri::test::MockRuntime>, path: &Path) -> String {
+    use tauri::Manager as _;
+    let added = crate::projects::project_add(
+        app.state(),
+        serde_json::from_value(json!({"path":path})).unwrap(),
+    )
+    .await
+    .unwrap();
+    serde_json::to_value(added).unwrap()["added"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn azure_retry_recovers_only_the_original_receipt_after_move_and_registration() {
     use crate::ipc_tests::{app, call};
-    use crate::projects::{project_add, project_remove, project_set_path};
+    use crate::projects::{project_remove, project_set_path};
     use tauri::Manager as _;
 
     let f = Fixture::new();
@@ -330,20 +344,13 @@ fn azure_retry_recovers_only_the_original_receipt_after_move_and_registration() 
         fs::create_dir(&original).unwrap();
         f.mode("visible");
         let retry = launch(original_id.to_owned()).await.unwrap();
-        assert_eq!(f.writes("azure-writes"), [first.name.clone()]);
+        assert_eq!(f.writes("azure-writes"), std::slice::from_ref(&first.name));
         assert_eq!(retry.identity, first.identity);
         assert_eq!(retry.launch_token, first.launch_token);
         project_remove(app.state(), app.state(), original_id.into())
             .await
             .unwrap();
-        let added = project_add(
-            app.state(),
-            serde_json::from_value(json!({"path":moved})).unwrap(),
-        )
-        .await
-        .unwrap();
-        let added = serde_json::to_value(added).unwrap();
-        let new_id = added["added"]["id"].as_str().unwrap();
+        let new_id = &added_project_id(&app, &moved).await;
         assert_ne!(new_id, original_id);
         assert_eq!(
             launch(new_id.into()).await.unwrap().launch_token,
@@ -373,29 +380,15 @@ fn azure_retry_recovers_only_the_original_receipt_after_move_and_registration() 
             .path()
             .join("azure-worktree-machines/reservations.json");
         assert_eq!(saved, fs::read(&ledger).unwrap());
-        let replacement = project_add(
-            app.state(),
-            serde_json::from_value(json!({"path":original})).unwrap(),
-        )
-        .await
-        .unwrap();
-        let replacement = serde_json::to_value(replacement).unwrap();
-        assert!(
-            launch(replacement["added"]["id"].as_str().unwrap().into())
-                .await
-                .is_err()
-        );
+        let replacement = &added_project_id(&app, &original).await;
+        assert!(launch(replacement.into()).await.is_err());
         assert_eq!(saved, fs::read(&ledger).unwrap());
         let mut legacy: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         legacy[0].as_object_mut().unwrap().remove("directory");
         let legacy = serde_json::to_vec(&legacy).unwrap();
         fs::write(&ledger, &legacy).unwrap();
         assert!(launch(new_id.into()).await.is_err());
-        assert!(
-            launch(replacement["added"]["id"].as_str().unwrap().into())
-                .await
-                .is_err()
-        );
+        assert!(launch(replacement.into()).await.is_err());
         assert_eq!(legacy, fs::read(&ledger).unwrap());
         assert_eq!(f.writes("azure-writes"), [first.name]);
     });

@@ -5,12 +5,12 @@ use super::provider::Ec2Scope;
 use super::*;
 
 pub(super) fn ledger_checkout(ledger: &Path, folder: &Path) -> Checkout {
+    use sha2::{Digest as _, Sha256};
     if folder.is_dir() {
         return Checkout::fixture(folder);
     }
     // These provider fixtures use synthetic display paths. Hold a real directory
     // across retries and ledger reopens, including for oversized display paths.
-    use sha2::{Digest as _, Sha256};
     let key = Sha256::digest(folder.as_os_str().as_encoded_bytes());
     let physical = ledger
         .join("test-checkouts")
