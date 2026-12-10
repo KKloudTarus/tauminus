@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
 import { Field } from "@/design/Field.tsx";
@@ -17,37 +17,19 @@ const SERVICES: Record<ForgeService, { name: string; setting: string }> = {
   linear: { name: "Linear", setting: "forge.linearCredential" },
 };
 
-/**
- * Which vault record an issue reader signs in with (spec 29-R1). Lists
- * records by name; the backend reads the token and the view never sees it.
- * The empty choice keeps the CLI's own sign-in.
- */
-export function ForgeCredentialPicker({
-  service,
-  value,
-  identities,
-  unlocked,
-  choose,
-  unlock,
-  disabled = false,
-}: {
-  service: ForgeService;
-  /** The chosen record's id, or "" for the CLI's own sign-in. */
-  value: string;
-  identities: readonly IdentityView[];
-  unlocked: boolean;
-  choose: (record: string) => Promise<void>;
-  unlock: () => void;
-  disabled?: boolean;
-}) {
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string>();
-  const { name } = SERVICES[service];
-  const records = identities.filter((identity) => identity.hasPassword);
-  const options: SelectOption[] = [
-    { value: "", label: `Signed-in ${name} CLI` },
-    ...records.map((record) => ({ value: record.id, label: record.name })),
-  ];
+/** The value of the project choice that uses this device's default. */
+const DEVICE_DEFAULT = "";
+
+/** The record's option, or a disabled one when the list cannot show it. */
+function recordOptions(
+  records: readonly IdentityView[],
+  value: string,
+  unlocked: boolean,
+): SelectOption[] {
+  const options: SelectOption[] = records.map((record) => ({
+    value: record.id,
+    label: record.name,
+  }));
   if (value && !records.some((record) => record.id === value)) {
     options.push({
       value,
@@ -55,36 +37,98 @@ export function ForgeCredentialPicker({
       disabled: true,
     });
   }
-  async function pick(record: string) {
-    if (record === value) return;
+  return options;
+}
+
+/**
+ * Which vault record an issue reader signs in with (spec 29-R1): the
+ * project's own, or this device's default, or the CLI's own sign-in. Lists
+ * records by name; the backend reads the token and the view never sees it.
+ */
+export function ForgeCredentialPicker({
+  service,
+  project,
+  device,
+  identities,
+  unlocked,
+  chooseProject,
+  chooseDevice,
+  unlock,
+  disabled = false,
+}: {
+  service: ForgeService;
+  /** The project's own record id, `null` for this device's default, `undefined` while it loads. */
+  project: string | null | undefined;
+  /** This device's default record id, or "" for the CLI's own sign-in. */
+  device: string;
+  identities: readonly IdentityView[];
+  unlocked: boolean;
+  chooseProject: (record: string | null) => Promise<void>;
+  chooseDevice: (record: string) => Promise<void>;
+  unlock: () => void;
+  disabled?: boolean;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const { name } = SERVICES[service];
+  const records = identities.filter((identity) => identity.hasPassword);
+  const deviceName = device
+    ? (records.find((record) => record.id === device)?.name ?? "a vault record")
+    : `the signed-in ${name} CLI`;
+  const projectOptions: SelectOption[] = [
+    { value: DEVICE_DEFAULT, label: "Use the default for this device" },
+    ...recordOptions(records, project ?? "", unlocked),
+  ];
+  const deviceOptions: SelectOption[] = [
+    { value: "", label: `Signed-in ${name} CLI` },
+    ...recordOptions(records, device, unlocked),
+  ];
+  async function save(job: () => Promise<void>) {
     setSaving(true);
     setError(undefined);
     try {
-      await choose(record);
+      await job();
     } catch (cause) {
       setError(messageOf(cause));
     } finally {
       setSaving(false);
     }
   }
+  const effective = project ?? device;
   return (
     <div>
       <Field
-        label={`${name} sign-in`}
-        hint={`Issues are read with the chosen vault record's password as the ${name} token. The token stays in the backend.`}
+        label={`${name} sign-in for this project`}
+        hint={`The default for this device is ${deviceName}. The token stays in the backend.`}
         error={error}
       >
         {(control) => (
           <Select
             {...control}
-            value={value}
-            options={options}
-            disabled={disabled || saving}
-            onChange={(record) => void pick(record)}
+            value={project === undefined ? undefined : (project ?? DEVICE_DEFAULT)}
+            options={projectOptions}
+            disabled={disabled || saving || project === undefined}
+            onChange={(record) => {
+              const next = record === DEVICE_DEFAULT ? null : record;
+              if (next !== project) void save(() => chooseProject(next));
+            }}
           />
         )}
       </Field>
-      {value && !unlocked && (
+      <Field label={`${name} default for this device`}>
+        {(control) => (
+          <Select
+            {...control}
+            value={device}
+            options={deviceOptions}
+            disabled={disabled || saving}
+            onChange={(record) => {
+              if (record !== device) void save(() => chooseDevice(record));
+            }}
+          />
+        )}
+      </Field>
+      {effective && !unlocked && (
         <Button type="button" onClick={unlock}>
           Unlock the vault
         </Button>
@@ -93,33 +137,60 @@ export function ForgeCredentialPicker({
   );
 }
 
-/** The picker wired to the vault store and this device's settings. */
+/** The picker wired to the vault store, the project's choice and this device's settings. */
 export function ShellForgeCredentialPicker({
   shell,
   service,
+  project,
   disabled,
 }: {
   shell: Workbench;
   service: ForgeService;
+  /** The project's id. */
+  project: string;
   disabled?: boolean;
 }) {
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const views = useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
+  const [own, setOwn] = useState<{ project: string; record: string | null }>();
+  const [error, setError] = useState<string>();
   const { setting } = SERVICES[service];
   const chosen = valueOf(views, setting);
+  useEffect(() => {
+    let live = true;
+    shell.vault.projectForgeCredential(project, service).then(
+      (view) => {
+        if (live) setOwn({ project, record: view.credentialRecord });
+      },
+      (cause: unknown) => {
+        if (live) setError(messageOf(cause));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [shell.vault, project, service]);
   return (
-    <ForgeCredentialPicker
-      service={service}
-      value={typeof chosen === "string" ? chosen : ""}
-      identities={vault.identities}
-      unlocked={vault.status?.unlocked === true}
-      disabled={disabled === true || !shell.settings.available}
-      unlock={() => shell.hostActions.unlockVaultThen(() => undefined)}
-      choose={async (record) => {
-        const client = shell.settings.client;
-        if (!client) throw new Error("Settings are unavailable.");
-        shell.settings.take(await client.set(setting, record));
-      }}
-    />
+    <>
+      <ForgeCredentialPicker
+        service={service}
+        project={own?.project === project ? own.record : undefined}
+        device={typeof chosen === "string" ? chosen : ""}
+        identities={vault.identities}
+        unlocked={vault.status?.unlocked === true}
+        disabled={disabled === true || !shell.settings.available}
+        unlock={() => shell.hostActions.unlockVaultThen(() => undefined)}
+        chooseProject={async (record) => {
+          const view = await shell.vault.setProjectForgeCredential(project, service, record);
+          setOwn({ project, record: view.credentialRecord });
+        }}
+        chooseDevice={async (record) => {
+          const client = shell.settings.client;
+          if (!client) throw new Error("Settings are unavailable.");
+          shell.settings.take(await client.set(setting, record));
+        }}
+      />
+      {error && <p role="alert">{error}</p>}
+    </>
   );
 }

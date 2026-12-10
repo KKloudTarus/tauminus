@@ -19,100 +19,166 @@ async function identities(): Promise<IdentityView[]> {
   const vault = fakeVault();
   await vault.create("fixture master");
   await vault.saveIdentity({ name: "GitHub bot", password: SECRET });
+  await vault.saveIdentity({ name: "Project bot", password: "ghp_fixtureOther" });
   await vault.saveIdentity({ name: "Key only", user: "ops" });
   return vault.identities();
 }
 
+const byName = (records: IdentityView[], name: string) =>
+  records.find((record) => record.name === name)!.id;
+
+function mocks() {
+  return {
+    chooseProject: vi.fn<(record: string | null) => Promise<void>>().mockResolvedValue(),
+    chooseDevice: vi.fn<(record: string) => Promise<void>>().mockResolvedValue(),
+    unlock: vi.fn<() => void>(),
+  };
+}
+
+const options = () =>
+  [...document.body.querySelectorAll('[role="option"]')].map((o) => o.textContent);
+
 describe("ForgeCredentialPicker", () => {
-  it("lists vault records with a password by name and saves the chosen id", async () => {
+  it("sets the project's own record from records with a password, by name", async () => {
     const records = await identities();
-    const bot = records.find((r) => r.name === "GitHub bot")!;
-    const choose = vi.fn<(record: string) => Promise<void>>().mockResolvedValue();
+    const m = mocks();
     await render(
       <ForgeCredentialPicker
         service="github"
-        value=""
+        project={null}
+        device=""
         identities={records}
         unlocked
-        choose={choose}
-        unlock={vi.fn<() => void>()}
+        {...m}
       />,
     );
-    const trigger = page.getByRole("button", { name: "GitHub sign-in" });
-    await expect.element(trigger).toHaveTextContent("Signed-in GitHub CLI");
+    const trigger = page.getByRole("button", { name: "GitHub sign-in for this project" });
+    await expect.element(trigger).toHaveTextContent("Use the default for this device");
+    await expect
+      .element(page.getByText(/The default for this device is the signed-in GitHub CLI\./u))
+      .toBeVisible();
     await trigger.click();
-    const options = [...document.body.querySelectorAll('[role="option"]')].map(
-      (o) => o.textContent,
-    );
-    expect(options).toEqual(["Signed-in GitHub CLI", "GitHub bot"]);
-    await page.getByRole("option", { name: "GitHub bot" }).click();
-    expect(choose).toHaveBeenCalledExactlyOnceWith(bot.id);
+    expect(options()).toEqual(["Use the default for this device", "GitHub bot", "Project bot"]);
+    await page.getByRole("option", { name: "Project bot" }).click();
+    expect(m.chooseProject).toHaveBeenCalledExactlyOnceWith(byName(records, "Project bot"));
+    expect(m.chooseDevice).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toContain(SECRET);
   });
 
-  it("goes back to the CLI's own sign-in", async () => {
+  it("goes back to the default for this device", async () => {
     const records = await identities();
-    const bot = records.find((r) => r.name === "GitHub bot")!;
-    const choose = vi.fn<(record: string) => Promise<void>>().mockResolvedValue();
+    const m = mocks();
     await render(
       <ForgeCredentialPicker
         service="linear"
-        value={bot.id}
+        project={byName(records, "Project bot")}
+        device={byName(records, "GitHub bot")}
         identities={records}
         unlocked
-        choose={choose}
-        unlock={vi.fn<() => void>()}
-      />,
-    );
-    const trigger = page.getByRole("button", { name: "Linear sign-in" });
-    await expect.element(trigger).toHaveTextContent("GitHub bot");
-    await trigger.click();
-    await page.getByRole("option", { name: "Signed-in Linear CLI" }).click();
-    expect(choose).toHaveBeenCalledExactlyOnceWith("");
-  });
-
-  it("offers an unlock when the chosen record waits behind a locked vault", async () => {
-    const unlock = vi.fn<() => void>();
-    await render(
-      <ForgeCredentialPicker
-        service="github"
-        value="identity1"
-        identities={[]}
-        unlocked={false}
-        choose={vi.fn<(record: string) => Promise<void>>()}
-        unlock={unlock}
+        {...m}
       />,
     );
     await expect
-      .element(page.getByRole("button", { name: "GitHub sign-in" }))
-      .toHaveTextContent("Vault record, vault locked");
-    await page.getByRole("button", { name: "Unlock the vault" }).click();
-    expect(unlock).toHaveBeenCalledOnce();
+      .element(page.getByText(/The default for this device is GitHub bot\./u))
+      .toBeVisible();
+    const trigger = page.getByRole("button", { name: "Linear sign-in for this project" });
+    await expect.element(trigger).toHaveTextContent("Project bot");
+    await trigger.click();
+    await page.getByRole("option", { name: "Use the default for this device" }).click();
+    expect(m.chooseProject).toHaveBeenCalledExactlyOnceWith(null);
   });
 
-  it("shows a failed save and keeps the choice", async () => {
+  it("sets this device's default apart from the project's choice", async () => {
     const records = await identities();
-    const choose = vi
-      .fn<(record: string) => Promise<void>>()
-      .mockRejectedValue(new Error("this device's settings are unavailable"));
+    const m = mocks();
     await render(
       <ForgeCredentialPicker
         service="github"
-        value=""
+        project={null}
+        device={byName(records, "GitHub bot")}
         identities={records}
         unlocked
-        choose={choose}
-        unlock={vi.fn<() => void>()}
+        {...m}
       />,
     );
-    await page.getByRole("button", { name: "GitHub sign-in" }).click();
+    const trigger = page.getByRole("button", { name: "GitHub default for this device" });
+    await trigger.click();
+    expect(options()).toEqual(["Signed-in GitHub CLI", "GitHub bot", "Project bot"]);
+    await page.getByRole("option", { name: "Signed-in GitHub CLI" }).click();
+    expect(m.chooseDevice).toHaveBeenCalledExactlyOnceWith("");
+    expect(m.chooseProject).not.toHaveBeenCalled();
+  });
+
+  it("offers an unlock when the record in use waits behind a locked vault", async () => {
+    const m = mocks();
+    await render(
+      <ForgeCredentialPicker
+        service="github"
+        project="identity1"
+        device=""
+        identities={[]}
+        unlocked={false}
+        {...m}
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "GitHub sign-in for this project" }))
+      .toHaveTextContent("Vault record, vault locked");
+    await page.getByRole("button", { name: "Unlock the vault" }).click();
+    expect(m.unlock).toHaveBeenCalledOnce();
+  });
+
+  it("shows a failed save", async () => {
+    const records = await identities();
+    const m = mocks();
+    m.chooseProject.mockRejectedValue(new Error("this device's state file is unavailable"));
+    await render(
+      <ForgeCredentialPicker
+        service="github"
+        project={null}
+        device=""
+        identities={records}
+        unlocked
+        {...m}
+      />,
+    );
+    await page.getByRole("button", { name: "GitHub sign-in for this project" }).click();
     await page.getByRole("option", { name: "GitHub bot" }).click();
     await expect
       .element(page.getByRole("alert"))
-      .toHaveTextContent("this device's settings are unavailable");
+      .toHaveTextContent("this device's state file is unavailable");
   });
 
-  it("is stored as a device setting the fake registry knows", async () => {
+  it("waits for the project's choice before it can be changed", async () => {
+    await render(
+      <ForgeCredentialPicker
+        service="github"
+        project={undefined}
+        device=""
+        identities={await identities()}
+        unlocked
+        {...mocks()}
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "GitHub sign-in for this project" }))
+      .toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps a project's choice per project and service in the fake vault", async () => {
+    const vault = fakeVault();
+    await vault.setProjectForgeCredential("api", "github", "identity1");
+    expect(await vault.projectForgeCredential("api", "github")).toEqual({
+      credentialRecord: "identity1",
+      deviceCredentialRecord: null,
+    });
+    expect((await vault.projectForgeCredential("web", "github")).credentialRecord).toBeNull();
+    expect((await vault.projectForgeCredential("api", "linear")).credentialRecord).toBeNull();
+    await vault.setProjectForgeCredential("api", "github", null);
+    expect((await vault.projectForgeCredential("api", "github")).credentialRecord).toBeNull();
+  });
+
+  it("stores this device's default as a device setting the fake registry knows", async () => {
     const settings = fakeSettings();
     const views = await settings.set("forge.githubCredential", "identity1");
     const view = views.find((v) => v.id === "forge.githubCredential");

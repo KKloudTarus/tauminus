@@ -548,7 +548,12 @@ function TaskWorktreesForm({
       )}
       {project.host === null && (
         <>
-          <ShellForgeCredentialPicker shell={shell} service="github" disabled={pending} />
+          <ShellForgeCredentialPicker
+            shell={shell}
+            service="github"
+            project={project.id}
+            disabled={pending}
+          />
           <ProjectIssuePicker
             key={JSON.stringify([project.id, project.path])}
             load={(page) => shell.projects.githubIssues(project, page)}
@@ -558,7 +563,12 @@ function TaskWorktreesForm({
             }}
             disabled={pending || !entries}
           />
-          <ShellForgeCredentialPicker shell={shell} service="linear" disabled={pending} />
+          <ShellForgeCredentialPicker
+            shell={shell}
+            service="linear"
+            project={project.id}
+            disabled={pending}
+          />
           <LinearIssuePicker
             key={JSON.stringify(["linear", project.id, project.path])}
             load={(provider, after) => shell.projects.linearIssues(project, provider, after)}

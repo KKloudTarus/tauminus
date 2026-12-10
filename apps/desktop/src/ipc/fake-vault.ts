@@ -59,6 +59,12 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
   let identities: Stored[] = [];
   const reviews = new Map<string, { host: string | null; agent: string; record: string }>();
   const copied: string[] = [];
+  // A project's own issue-reader record, by `project service`.
+  const projectRecords = new Map<string, string>();
+  const forgeChoice = (project: string, service: string) => ({
+    credentialRecord: projectRecords.get(`${project} ${service}`) ?? null,
+    deviceCredentialRecord: null,
+  });
   let records = [
     {
       host: "build.test",
@@ -287,6 +293,16 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       return reviews.delete(review);
     },
     copiedTokens: () => copied,
+    async projectForgeCredential(project, service) {
+      return forgeChoice(project, service);
+    },
+    async setProjectForgeCredential(project, service, credentialRecord) {
+      if (credentialRecord === null) projectRecords.delete(`${project} ${service}`);
+      else if (/^[A-Za-z0-9_-]{1,128}$/u.test(credentialRecord))
+        projectRecords.set(`${project} ${service}`, credentialRecord);
+      else fail("invalid_argument", "Choose a vault record by its id.");
+      return forgeChoice(project, service);
+    },
     async deleteIdentity(id) {
       open();
       identities = identities.filter((i) => i.id !== id);
