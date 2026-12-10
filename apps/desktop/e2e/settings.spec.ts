@@ -105,6 +105,59 @@ test("a shortcut recorded in Settings runs the action, shows in the palette and 
   await expect(row.locator("kbd")).toHaveText("Ctrl+Alt+N");
 });
 
+test.describe("Environment help", () => {
+  test.use({ hasTouch: true });
+
+  test("reveals the missing agents with touch, mouse and keyboard", async ({ page }) => {
+    await page.goto("/");
+    await expect(frame(page).tabs.first()).toBeVisible();
+    await settings(page).openWithShortcut();
+    await settings(page).group("Terminal");
+    const dialog = settings(page).dialog;
+    const check = dialog.getByRole("button", { name: "Check environment" });
+    await check.click();
+    const missing = dialog.getByText("2 agents not installed", { exact: true });
+    const tip = page.getByRole("tooltip");
+    await missing.hover();
+    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await page.keyboard.press("Escape");
+    await missing.tap();
+    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await dialog.getByRole("heading", { name: "Environment" }).click();
+    await expect(tip).toHaveCount(0);
+    await missing.click();
+    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await page.keyboard.press("Escape");
+    await expect(tip).toHaveCount(0);
+    await expect(missing).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(missing).toBeFocused();
+    expect(
+      await missing.evaluate(
+        (el) => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none",
+      ),
+    ).toBe(true);
+    const openAndDismiss = async (key: "Enter" | "Space") => {
+      await page.keyboard.press(key);
+      await expect(tip).toHaveText("Claude Code, Gemini CLI");
+      await page.keyboard.press("Escape");
+      await expect(tip).toHaveCount(0);
+      await page.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          ),
+      );
+      await expect(missing).toBeFocused();
+      await expect(dialog).toBeVisible();
+    };
+    await openAndDismiss("Enter");
+    await openAndDismiss("Space");
+    await expect(dialog.getByText("Login shell", { exact: true })).toBeVisible();
+  });
+});
+
 test("the Terminal group checks This computer and chooses its default shell", async ({ page }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();

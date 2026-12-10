@@ -94,8 +94,13 @@ export function TooltipLayer() {
     let armed = false;
     // True while a tooltip is on screen: Escape then belongs to the tooltip.
     let visible = false;
+    // Only explicit help buttons keep their explanation open after activation.
+    let pinned: HTMLElement | null = null;
+    let changes: MutationObserver | undefined;
     const hide = () => {
       if (!armed) return;
+      changes?.disconnect();
+      pinned = null;
       armed = false;
       visible = false;
       clearTimeout(timer);
@@ -106,10 +111,10 @@ export function TooltipLayer() {
       clearTimeout(timer);
       clearTimeout(leave);
       armed = true;
-      const open = () => {
+      const update = () => {
         const text = tooltipText(el);
         if (text === null) {
-          armed = false;
+          hide();
           return;
         }
         const r = el.getBoundingClientRect();
@@ -123,11 +128,30 @@ export function TooltipLayer() {
           bottom: r.bottom,
         });
       };
+      const open = () => {
+        changes?.disconnect();
+        if (!el.isConnected) {
+          hide();
+          return;
+        }
+        update();
+        if (!el.hasAttribute("data-tip-toggle")) return;
+        changes = new MutationObserver((records) => {
+          if (!el.isConnected || !el.dataset["tip"]) hide();
+          else if (records.some((record) => record.type === "attributes")) update();
+        });
+        changes.observe(el, { attributes: true, attributeFilter: ["data-tip"] });
+        // A refresh may replace the trigger or its container. Observe direct
+        // children only, so output in an unrelated terminal is ignored.
+        for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+          changes.observe(parent, { childList: true });
+        }
+      };
       if (delay === 0) open();
       else timer = setTimeout(open, delay);
     };
     const over = (e: PointerEvent) => {
-      if (e.pointerType === "touch") return;
+      if (pinned || e.pointerType === "touch") return;
       if (e.target instanceof Element && e.target.closest(".tm-tooltip")) {
         clearTimeout(leave);
         return;
@@ -145,6 +169,20 @@ export function TooltipLayer() {
       if (el && e.target instanceof Element && e.target.matches(":focus-visible")) show(el, 0);
       else hide();
     };
+    const press = (e: PointerEvent) => {
+      if (!pinned || !(e.target instanceof Node && pinned.contains(e.target))) hide();
+    };
+    const activate = (e: MouseEvent) => {
+      const button =
+        e.target instanceof Element &&
+        e.target.closest<HTMLButtonElement>("button[data-tip-toggle]");
+      if (!button) return;
+      if (pinned === button) hide();
+      else {
+        pinned = button;
+        show(button, 0);
+      }
+    };
     // On the window in the capture phase, ahead of an enclosing dialog's
     // listener: the first Escape dismisses the tooltip and goes no further.
     const key = (e: KeyboardEvent) => {
@@ -157,16 +195,19 @@ export function TooltipLayer() {
     document.addEventListener("pointerover", over);
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
-    document.addEventListener("pointerdown", hide);
+    document.addEventListener("pointerdown", press);
+    document.addEventListener("click", activate);
     window.addEventListener("keydown", key, true);
     window.addEventListener("scroll", hide, true);
     return () => {
+      changes?.disconnect();
       clearTimeout(timer);
       clearTimeout(leave);
       document.removeEventListener("pointerover", over);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);
-      document.removeEventListener("pointerdown", hide);
+      document.removeEventListener("pointerdown", press);
+      document.removeEventListener("click", activate);
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("scroll", hide, true);
     };

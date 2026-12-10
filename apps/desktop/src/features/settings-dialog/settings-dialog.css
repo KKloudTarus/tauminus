@@ -1042,7 +1042,8 @@ fieldset.tm-set-confirm {
   font-size: var(--tm-fs-xs);
 }
 
-.tm-set-meta > code {
+.tm-env-path,
+.tm-env-reason {
   min-width: 0;
   max-width: 260px;
   overflow: hidden;
@@ -1050,6 +1051,15 @@ fieldset.tm-set-confirm {
   font-family: var(--tm-font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tm-env-reason {
+  max-width: 100%;
+}
+
+.tm-set-env [data-tip-toggle]:focus-visible {
+  outline: 2px solid var(--tm-focus-border);
+  outline-offset: -2px;
 }
 
 /* At most one dim line of explanation on a page. */
