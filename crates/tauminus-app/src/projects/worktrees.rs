@@ -671,20 +671,35 @@ impl Projects {
             .map_err(TaskWorktreeError::Execution)?;
         let connection = bound.ssh_connection_generation();
         let posix_git = if root.family() == tauminus_domain::OsFamily::Posix {
-            let mut argv = vec![
+            let argv = vec![
+                "/usr/bin/env".into(),
+                "-i".into(),
+                "PATH=/usr/bin:/bin".into(),
+                crate::ports::FORWARD_PATH_WORD.into(),
                 "/bin/sh".into(),
                 "-c".into(),
-                r#"for git do if test -f "$git" && test -x "$git"; then printf '%s\n' "$git"; exit 0; fi; done; exit 1"#.into(),
+                include_str!("worktrees/task_git.sh").into(),
                 "tauminus-git".into(),
+                "/usr/bin/git".into(),
+                "/bin/git".into(),
+                "/usr/local/bin/git".into(),
+                "/opt/homebrew/bin/git".into(),
             ];
-            argv.extend(crate::ports::TaskAgentPin::GIT_PATHS.iter().map(|p| (*p).to_owned()));
-            let mut probe = crate::ports::ExecRequest::new(argv).limited(128, Duration::from_secs(10));
+            let mut probe = crate::ports::ExecRequest::new(argv)
+                .limited(8192, Duration::from_secs(10))
+                .with_stderr(1024);
             probe.trusted_launch = true;
-            let result = bound.run(probe).await
+            probe.forward_path = true;
+            let result = bound
+                .run(probe)
+                .await
                 .map_err(TaskWorktreeError::Execution)?;
-            let path = std::str::from_utf8(&result.stdout).ok().and_then(|s| s.strip_suffix('\n'));
-            Some(path.filter(|p| complete_read(&result) && crate::ports::TaskAgentPin::GIT_PATHS.contains(p))
-                .ok_or(TaskWorktreeError::Check)?.to_owned())
+            let path = std::str::from_utf8(&result.stdout)
+                .ok()
+                .and_then(|s| s.strip_suffix('\n'))
+                .filter(|p| complete_read(&result) && crate::ports::TaskAgentPin::valid_posix_git(p))
+                .ok_or(TaskWorktreeError::Check)?;
+            Some(path.to_owned())
         } else {
             None
         };
@@ -1529,6 +1544,45 @@ fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
 mod tests {
     use super::*;
     use tauminus_domain::OsFamily;
+
+    #[cfg(unix)]
+    #[test]
+    fn task_git_uses_the_physical_installation_from_absolute_host_path_entries() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let relative = scratch.path().join("relative");
+        let installation = scratch.path().join("private tools");
+        std::fs::create_dir(&relative).unwrap();
+        std::fs::create_dir(&installation).unwrap();
+        symlink("/bin/sh", relative.join("git")).unwrap();
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        symlink(&git, installation.join("git")).unwrap();
+        // Supply no default candidates, as on a host with only a custom installation.
+        let select = |path: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", include_str!("worktrees/task_git.sh"), "tauminus-git"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("TAUMINUS_OLDPATH", path)
+                .current_dir(scratch.path())
+                .output()
+                .unwrap()
+        };
+        let selected = select(&format!(":relative:{}", installation.display()));
+        assert!(selected.status.success(), "{selected:?}");
+        assert_eq!(selected.stdout, format!("{}\n", git.display()).as_bytes());
+        let refused = select("relative::.");
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+    }
 
     #[test]
     fn discovers_task_worktrees_from_git_for_windows_porcelain() {

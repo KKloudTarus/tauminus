@@ -4116,9 +4116,12 @@ pub struct TaskAgentPin {
 }
 
 impl TaskAgentPin {
-    pub(crate) const GIT_PATHS: &[&str] = &[
-        "/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git",
-    ];
+    pub(crate) fn valid_posix_git(path: &str) -> bool {
+        path.strip_prefix('/').is_some_and(|absolute| {
+            absolute.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && !absolute.chars().any(char::is_control)
+        })
+    }
 
     /// Native identities in the order checked by both platform launchers.
     #[must_use]
@@ -4131,7 +4134,7 @@ impl TaskAgentPin {
     /// Paths, expectations and the user's argv remain separate shell arguments.
     #[must_use]
     pub fn posix_argv(&self, argv: &[String]) -> Vec<String> {
-        let Some(git) = self.posix_git.as_deref().filter(|path| Self::GIT_PATHS.contains(path)) else {
+        let Some(git) = self.posix_git.as_deref().filter(|p| Self::valid_posix_git(p)) else {
             return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
         };
         const CHECK: &str = concat!(
