@@ -10,6 +10,15 @@ fn changed() -> TaskWorktreeError {
     TaskWorktreeError::ActionChanged
 }
 
+/// A busy SSH connection refuses a command before the host runs it, so the write did not start.
+fn busy_or(error: &TaskWorktreeError, other: TaskWorktreeError) -> TaskWorktreeError {
+    match error {
+        TaskWorktreeError::HostBusy => TaskWorktreeError::HostBusy,
+        TaskWorktreeError::Execution(source) if source.is_busy() => TaskWorktreeError::HostBusy,
+        _ => other,
+    }
+}
+
 impl TaskCheckout {
     /// Preview or push the selected commit to the same branch on the configured origin.
     /// The destination must be unchanged and the update must be a fast-forward.
@@ -34,12 +43,18 @@ impl TaskCheckout {
         let head = self.action_oid(&src).await?;
         let url = self.push_url().await?;
         drop(self._project_guard.take());
+        // The selected host's null device, which differs from this computer's for an SSH checkout.
+        let null = if self.scope.root.family() == tauminus_domain::OsFamily::Windows {
+            "NUL"
+        } else {
+            "/dev/null"
+        };
         let git_transport =
             async |args: Vec<String>, dispatch: Option<crate::ports::LocalSetupDispatch>| {
                 let mut argv = vec![
                     "git".to_owned(),
                     "-c".into(),
-                    "core.hooksPath=".to_owned() + if cfg!(windows) { "NUL" } else { "/dev/null" },
+                    "core.hooksPath=".to_owned() + null,
                     "-c".into(),
                     "credential.helper=".into(),
                     "-c".into(),
@@ -59,14 +74,7 @@ impl TaskCheckout {
                 request.env_remove = vec!["GIT_*".to_owned(), "SSH_ASKPASS".to_owned()];
                 request.env = vec![
                     ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                    (
-                        "GIT_CONFIG_GLOBAL".into(),
-                        if cfg!(windows) {
-                            "NUL".into()
-                        } else {
-                            "/dev/null".into()
-                        },
-                    ),
+                    ("GIT_CONFIG_GLOBAL".into(), null.into()),
                     ("GIT_TERMINAL_PROMPT".into(), "0".into()),
                     ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
                     (
@@ -87,7 +95,7 @@ impl TaskCheckout {
                         dispatch,
                     )
                     .await
-                    .map_err(TaskWorktreeError::Execution)?;
+                    .map_err(super::exec_failure)?;
                 if out.code != Some(0)
                     || out.post_pin_error.is_some()
                     || out.truncated
@@ -133,29 +141,30 @@ impl TaskCheckout {
             before.as_deref().unwrap_or("(new branch)"),
             self.scope.root
         );
-        let mut current = projects
-            .task_checkout(
-                &self.project,
-                project_root,
-                branch,
-                self.scope.root.as_str(),
-                &self.identity,
-            )
-            .await?;
-        if current.push_url().await? != url || current.action_oid(&src).await? != head {
-            return Err(changed());
-        }
         if let Some(approved) = approved {
             if approved != preview {
+                return Err(changed());
+            }
+            let mut current = projects
+                .task_checkout(
+                    &self.project,
+                    project_root,
+                    branch,
+                    self.scope.root.as_str(),
+                    &self.identity,
+                )
+                .await?;
+            if current.push_url().await? != url || current.action_oid(&src).await? != head {
                 return Err(changed());
             }
             let lease = format!(
                 "--force-with-lease={src}:{}",
                 before.as_deref().unwrap_or("")
             );
-            let guard = current._project_guard.take().ok_or_else(changed)?;
-            let dispatch: crate::ports::LocalSetupDispatch =
-                Box::new(move || Box::pin(async move { Ok(guard) }));
+            let dispatch: crate::ports::LocalSetupDispatch = match current._project_guard.take() {
+                Some(guard) => Box::new(move || Box::pin(async move { Ok(guard) })),
+                None => current.project_dispatch(),
+            };
             git_transport(
                 vec![
                     "push".into(),
@@ -170,7 +179,7 @@ impl TaskCheckout {
                 Some(dispatch),
             )
             .await
-            .map_err(|_| TaskWorktreeError::ActionUnconfirmed)?;
+            .map_err(|error| busy_or(&error, TaskWorktreeError::ActionUnconfirmed))?;
             if read_tip()
                 .await
                 .map_err(|_| TaskWorktreeError::ActionUnconfirmed)?
@@ -189,32 +198,14 @@ impl TaskCheckout {
         let address = std::str::from_utf8(&bytes)
             .map_err(|_| TaskWorktreeError::PushDestination)?
             .trim_end_matches(['\r', '\n']);
-        if address.is_empty() || address.len() > 4096 || address.chars().any(char::is_control) {
-            return Err(TaskWorktreeError::PushDestination);
-        }
-        if (address.starts_with("https://") || address.starts_with("git://"))
-            && let Ok(url) = url::Url::parse(address)
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-        {
-            let loopback_git = url.scheme() == "git"
-                && url.host_str().is_some_and(|host| {
-                    host.trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|address| address.is_loopback())
-                });
-            if url.scheme() == "https" || loopback_git {
-                return Ok(url.to_string());
-            }
-        }
-        Err(TaskWorktreeError::PushDestination)
+        push_origin(
+            address,
+            matches!(self.scope.host, tauminus_domain::HostRef::Saved(_)),
+        )
     }
 
-    /// Review and optionally fast-forward a local integration branch to this task's committed head.
+    /// Review and optionally fast-forward an integration branch of the selected checkout's
+    /// repository, on this computer or its SSH host, to this task's committed head.
     /// Git refuses a destination in use by a worktree or a non-fast-forward update.
     ///
     /// # Errors
@@ -263,14 +254,35 @@ impl TaskCheckout {
             let mut req = self.action_request(&["update-ref", "--no-deref", "--stdin"]);
             req.stdin = Some(transaction.into_bytes());
             req.atomic_stdin = true;
-            let output = self
-                .bound
-                .run_git_branch_merge(req, repo.common_dir.to_string(), destination.to_owned())
-                .await
-                .map_err(|error| match error {
-                    crate::ports::ExecError::Unresolved(_) => TaskWorktreeError::Execution(error),
-                    _ => TaskWorktreeError::ActionUnconfirmed,
-                })?;
+            let common = repo.common_dir.to_string();
+            let written = if self.holds_project() {
+                self.bound
+                    .run_git_branch_merge(req, common, destination.to_owned())
+                    .await
+            } else {
+                self.bound
+                    .run_git_branch_merge_guarded(
+                        req,
+                        common,
+                        destination.to_owned(),
+                        self.project_dispatch(),
+                    )
+                    .await
+            };
+            let output = written.map_err(|error| match error {
+                _ if error.is_busy() => TaskWorktreeError::HostBusy,
+                // The pins or the project are checked before the update is sent.
+                crate::ports::ExecError::ScopeChanged(_) => TaskWorktreeError::ActionChanged,
+                crate::ports::ExecError::Unresolved(_) => TaskWorktreeError::Execution(error),
+                _ => TaskWorktreeError::ActionUnconfirmed,
+            })?;
+            // The SSH reservation refuses before the update: 120 when Git will not
+            // reserve the destination, 122 when the reservation changed.
+            match output.code {
+                Some(120) => return Err(TaskWorktreeError::ActionCheckedOut),
+                Some(122) => return Err(TaskWorktreeError::ActionChanged),
+                _ => {}
+            }
             if output.code != Some(0)
                 || output.post_pin_error.is_some()
                 || output.truncated
@@ -317,11 +329,7 @@ impl TaskCheckout {
         req
     }
     async fn action_output(&self, req: ExecRequest) -> Result<Vec<u8>, TaskWorktreeError> {
-        let out = self
-            .bound
-            .run(req)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
+        let out = self.bound.run(req).await.map_err(super::exec_failure)?;
         if out.post_pin_error.is_some()
             || out.truncated
             || out.stopped_at_cap
@@ -354,7 +362,7 @@ impl TaskCheckout {
             .bound
             .run(self.action_request(&["merge-base", "--is-ancestor", old, new]))
             .await
-            .map_err(TaskWorktreeError::Execution)?;
+            .map_err(super::exec_failure)?;
         if out.code != Some(0) || out.post_pin_error.is_some() {
             return Err(TaskWorktreeError::ActionDiverged);
         }
@@ -389,6 +397,41 @@ impl TaskCheckout {
     }
 }
 
+/// The origin rules for a reviewed push, the same for every host: an HTTPS URL without
+/// credentials, query or fragment. A `git://` service on the loopback interface is
+/// accepted on this computer only, because other accounts on an SSH host can serve its
+/// loopback interface. SSH (`ssh://`, `user@host:path`), `file://`, local paths and other
+/// `git://` hosts are refused: the push runs with credential helpers and the account's
+/// SSH configuration disabled.
+fn push_origin(address: &str, saved_host: bool) -> Result<String, TaskWorktreeError> {
+    if address.is_empty() || address.len() > 4096 || address.chars().any(char::is_control) {
+        return Err(TaskWorktreeError::PushDestination);
+    }
+    if saved_host && !address.starts_with("https://") {
+        return Err(TaskWorktreeError::RemotePushDestination);
+    }
+    if (address.starts_with("https://") || address.starts_with("git://"))
+        && let Ok(url) = url::Url::parse(address)
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        let loopback_git = url.scheme() == "git"
+            && url.host_str().is_some_and(|host| {
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+            });
+        if url.scheme() == "https" || loopback_git {
+            return Ok(url.to_string());
+        }
+    }
+    Err(TaskWorktreeError::PushDestination)
+}
+
 fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
@@ -402,4 +445,50 @@ fn valid_branch(branch: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaskWorktreeError, push_origin};
+
+    #[test]
+    fn push_origins_follow_the_same_rules_on_this_computer_and_an_ssh_host() {
+        for saved_host in [false, true] {
+            assert_eq!(
+                push_origin("https://github.com/owner/repo.git", saved_host).unwrap(),
+                "https://github.com/owner/repo.git"
+            );
+            for refused in [
+                "git@github.com:owner/repo.git",
+                "ssh://git@github.com/owner/repo.git",
+                "file:///srv/repo.git",
+                "/srv/repo.git",
+                "../repo.git",
+                "git://example.com/repo.git",
+                "http://github.com/owner/repo.git",
+                "https://token@github.com/owner/repo.git",
+                "https://user:secret@github.com/owner/repo.git",
+                "https://github.com/owner/repo.git?ref=main",
+                "https://github.com/owner/repo.git\nhttps://example.com/x.git",
+                "",
+            ] {
+                assert!(
+                    push_origin(refused, saved_host).is_err(),
+                    "{refused} on saved host {saved_host}"
+                );
+            }
+        }
+        // A loopback git:// service is reachable only by this account on this computer.
+        for loopback in ["git://127.0.0.1:9418/repo.git", "git://[::1]/repo.git"] {
+            assert!(push_origin(loopback, false).is_ok(), "{loopback}");
+            assert!(matches!(
+                push_origin(loopback, true),
+                Err(TaskWorktreeError::RemotePushDestination)
+            ));
+        }
+        assert!(matches!(
+            push_origin("git@github.com:owner/repo.git", true),
+            Err(TaskWorktreeError::RemotePushDestination)
+        ));
+    }
 }

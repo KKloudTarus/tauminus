@@ -23,6 +23,8 @@ use super::{app, call, init_test_git, run_test_git};
 mod github_issue_source;
 #[cfg(target_os = "linux")]
 mod review_feedback;
+#[cfg(unix)]
+mod ssh_actions;
 
 #[cfg(unix)]
 #[test]

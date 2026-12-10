@@ -109,6 +109,9 @@ impl From<ExecError> for GitError {
     fn from(error: ExecError) -> Self {
         match error {
             ExecError::TimedOut => Self::TimedOut,
+            ExecError::Unreachable(_) if error.is_busy() => {
+                Self::Unreachable("The host is running too many commands. Try again.".into())
+            }
             ExecError::Unreachable(message) => Self::Unreachable(message),
             ExecError::Spawn(message) | ExecError::Unresolved(message) => {
                 Self::Unavailable(message)
@@ -1024,6 +1027,8 @@ enum CommitTarget {
 struct GitWriteDispatch {
     pins: Vec<PathPin>,
     index_transaction: Option<GitIndexTransaction>,
+    /// A worktree file the transaction stages, as (checkout root, relative path).
+    contained_file: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -2462,6 +2467,7 @@ impl<'a> GitHost<'a> {
         Ok(GitWriteDispatch {
             pins,
             index_transaction,
+            contained_file: None,
         })
     }
 
@@ -4619,6 +4625,7 @@ impl GitRunner<'_> {
         request.stdin = input;
         request.dispatch_pins = dispatch.pins;
         request.git_index_transaction = dispatch.index_transaction;
+        request.contained_file = dispatch.contained_file;
         if request.git_index_transaction.is_some() {
             request
                 .argv

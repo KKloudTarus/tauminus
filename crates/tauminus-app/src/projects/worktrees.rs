@@ -84,6 +84,44 @@ impl std::fmt::Debug for TaskCheckout {
 }
 
 impl TaskCheckout {
+    /// The host whose checkout this is.
+    #[must_use]
+    pub fn host(&self) -> &HostRef {
+        &self.scope.host
+    }
+
+    /// Whether this checkout keeps the project selected, as a local checkout does.
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the guard is kept for its drop; a write reads it to choose how to take the project"
+    )]
+    fn holds_project(&self) -> bool {
+        self._project_guard.is_some()
+    }
+
+    /// Take the selected project when a single write is queued on a saved host. The
+    /// SSH reads before it run without the project list lock, which other windows
+    /// wait for only briefly.
+    fn project_dispatch(&self) -> crate::ports::LocalSetupDispatch {
+        let store = Arc::clone(&self.store);
+        let id = self.project.clone();
+        let host = self.scope.host.clone();
+        let root = self.project_root.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                let (guard, saved) = store.hold_project(&id).await.map_err(|_| {
+                    ExecError::ScopeChanged("Could not verify the selected project.".into())
+                })?;
+                if !saved.is_some_and(|p| p.host == host && p.path == root) {
+                    return Err(ExecError::ScopeChanged(
+                        TaskWorktreeError::ProjectChanged.to_string(),
+                    ));
+                }
+                Ok(guard)
+            })
+        })
+    }
+
     /// Preview the saved contents of a conflicted file or apply the exact approved resolution.
     ///
     /// # Errors
@@ -94,6 +132,11 @@ impl TaskCheckout {
         approved: Option<&str>,
         filesystem: Arc<dyn ProjectFs>,
     ) -> Result<String, GitError> {
+        if approved.is_some() && !self.holds_project() {
+            // A saved host's checkout is resolved without the project list lock.
+            // Confirm the project and the checkout again just before the write.
+            self.confirm_identity().await?;
+        }
         self.git
             .task_conflict(
                 &self.project,
@@ -161,11 +204,17 @@ impl TaskCheckout {
     /// # Errors
     /// Returns a scope change if the checkout directory or its Git link was replaced.
     pub async fn confirm_identity(&self) -> Result<(), GitError> {
-        if task_agent_identity(self.bound.as_ref(), &self.scope.root)
-            .await
-            .as_deref()
-            != Some(self.identity.as_str())
-        {
+        let current = match checked_identity(self.bound.as_ref(), &self.scope.root).await {
+            Ok(identity) => Some(match self.bound.ssh_connection_generation() {
+                Some(generation) => format!("{generation}:{identity}"),
+                None => identity,
+            }),
+            Err(TaskWorktreeError::HostBusy) => {
+                return Err(ExecError::Unreachable(crate::ports::EXEC_CHANNELS_BUSY.into()).into());
+            }
+            Err(_) => None,
+        };
+        if current.as_deref() != Some(self.identity.as_str()) {
             return Err(GitError::ScopeChanged(
                 TaskWorktreeError::Selection.to_string(),
             ));
@@ -192,7 +241,11 @@ pub enum TaskWorktreeError {
         "Choose an HTTPS origin without embedded credentials, or a Git service on the loopback interface."
     )]
     PushDestination,
-    #[error("Choose an existing local branch with an exact Git branch name.")]
+    #[error(
+        "Choose an HTTPS origin without embedded credentials. A Git service on the host's loopback interface is open to its other users."
+    )]
+    RemotePushDestination,
+    #[error("Choose an existing integration branch with an exact Git branch name.")]
     ActionInput,
     #[error("The source or destination changed. Review the action again.")]
     ActionChanged,
@@ -301,6 +354,10 @@ pub enum TaskWorktreeError {
     },
     #[error("Git did not finish the request. Refresh the worktree list before trying again.")]
     Execution(#[source] ExecError),
+    #[error("The host is running too many commands. Nothing was changed. Try again.")]
+    HostBusy,
+    #[error("The host is not connected. Connect to it, then review the action again.")]
+    HostOffline,
     #[error(
         "Git did not confirm the checkout. Inspect branch {branch} and folder {path} before retrying."
     )]
@@ -918,7 +975,10 @@ impl Projects {
         ))
     }
 
-    /// Resolves a row selection independently for every status and file read.
+    /// Resolve a row for a reviewed write, on this computer or on the project's SSH host.
+    /// A local project stays selected until the returned checkout is dropped. A saved
+    /// host's write takes the project when it is queued, and the host must still be on
+    /// the connection that listed the row.
     pub async fn task_checkout(
         &self,
         id: &ProjectId,
@@ -951,9 +1011,9 @@ impl Projects {
         branch: &str,
         path: &str,
         identity: &str,
-        local_only: bool,
+        hold: bool,
     ) -> Result<TaskCheckout, TaskWorktreeError> {
-        let (guard, project) = if local_only {
+        let (guard, project) = if hold {
             let (guard, project) = self
                 .store
                 .hold_project(id)
@@ -969,20 +1029,23 @@ impl Projects {
             (None, list.get(id).cloned())
         };
         let saved = project
-            .filter(|p| {
-                !id.is_home()
-                    && p.path.as_str() == expected_path
-                    && (!local_only || p.host == HostRef::Local)
-            })
+            .filter(|p| !id.is_home() && p.path.as_str() == expected_path)
             .ok_or(TaskWorktreeError::ProjectChanged)?;
         let root = saved.path;
         let host = saved.host;
+        // SSH reads take many round trips. Release the project list for them; the
+        // write takes the project again when its channel is queued.
+        let guard = guard.filter(|_| host == HostRef::Local);
         let checkout = selected_path(&root, branch, path)?;
         let bound = self
             .exec
             .bind(&host, host != HostRef::Local)
             .await
-            .map_err(TaskWorktreeError::Execution)?;
+            .map_err(|error| match (&host, error) {
+                (_, error) if error.is_busy() => TaskWorktreeError::HostBusy,
+                (HostRef::Saved(_), ExecError::Unreachable(_)) => TaskWorktreeError::HostOffline,
+                (_, error) => TaskWorktreeError::Execution(error),
+            })?;
         let native_identity = match (&host, bound.ssh_connection_generation()) {
             (HostRef::Local, None) => identity,
             (HostRef::Saved(_), Some(generation)) => identity
@@ -1244,6 +1307,28 @@ impl WorktreeRecovery {
     }
 }
 
+/// A busy SSH connection refused the command before the host ran it. Report that
+/// separately so the caller knows nothing changed and can try again.
+fn exec_failure(error: ExecError) -> TaskWorktreeError {
+    if error.is_busy() {
+        TaskWorktreeError::HostBusy
+    } else {
+        TaskWorktreeError::Execution(error)
+    }
+}
+
+/// Keep a busy refusal distinct from a changed selection.
+fn or_busy<T>(
+    result: Result<Option<T>, ExecError>,
+    otherwise: TaskWorktreeError,
+) -> Result<T, TaskWorktreeError> {
+    match result {
+        Ok(Some(value)) => Ok(value),
+        Err(error) if error.is_busy() => Err(TaskWorktreeError::HostBusy),
+        _ => Err(otherwise),
+    }
+}
+
 fn selected_path(root: &HostPath, branch: &str, path: &str) -> Result<HostPath, TaskWorktreeError> {
     branch
         .strip_prefix("task/")
@@ -1262,10 +1347,18 @@ async fn task_agent_identity(bound: &dyn BoundHostExec, checkout: &HostPath) -> 
 }
 
 async fn checkout_identity(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option<String> {
-    let directory = directory_identity(bound, checkout).await.ok()?;
-    let link = git_path(checkout, ".git").ok()?;
-    let file = inspect_git_file(bound, &link).await.ok()?;
-    Some(selection_identity(directory, &file))
+    checked_identity(bound, checkout).await.ok()
+}
+
+/// The checkout's identity, or why it could not be read, keeping a busy host distinct.
+async fn checked_identity(
+    bound: &dyn BoundHostExec,
+    checkout: &HostPath,
+) -> Result<String, TaskWorktreeError> {
+    let directory = directory_identity(bound, checkout).await?;
+    let link = git_path(checkout, ".git")?;
+    let file = inspect_git_file(bound, &link).await?;
+    Ok(selection_identity(directory, &file))
 }
 
 fn selection_identity(directory: DirIdentity, link: &PinnedFile) -> String {
@@ -1375,12 +1468,10 @@ async fn inspect_git_file(
     bound: &dyn BoundHostExec,
     path: &HostPath,
 ) -> Result<PinnedFile, TaskWorktreeError> {
-    bound
-        .inspect_file(path.as_str())
-        .await
-        .ok()
-        .flatten()
-        .ok_or(TaskWorktreeError::Selection)
+    or_busy(
+        bound.inspect_file(path.as_str()).await,
+        TaskWorktreeError::Selection,
+    )
 }
 
 fn file_pin(path: &HostPath, file: &PinnedFile) -> PathPin {
@@ -1792,12 +1883,10 @@ async fn directory_identity(
     bound: &dyn BoundHostExec,
     path: &HostPath,
 ) -> Result<DirIdentity, TaskWorktreeError> {
-    bound
-        .dir_identity(path.as_str())
-        .await
-        .ok()
-        .flatten()
-        .ok_or(TaskWorktreeError::Selection)
+    or_busy(
+        bound.dir_identity(path.as_str()).await,
+        TaskWorktreeError::Selection,
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -1824,7 +1913,10 @@ async fn worktree_repository(
     }
     let output = pinned_read(bound, checkout, &args, 16_384, pins)
         .await
-        .map_err(|_| TaskWorktreeError::Selection)?;
+        .map_err(|error| match error {
+            TaskWorktreeError::HostBusy => error,
+            _ => TaskWorktreeError::Selection,
+        })?;
     let mut lines = std::str::from_utf8(&output.stdout)
         .map_err(|_| TaskWorktreeError::Selection)?
         .lines();
@@ -1883,10 +1975,13 @@ async fn pinned_read(
     let mut request =
         crate::project_git::request(path, args, cap, Duration::from_secs(15)).with_stderr(4096);
     request.pins = pins.to_vec();
-    let output = bound
-        .run(request)
-        .await
-        .map_err(|_| TaskWorktreeError::Check)?;
+    let output = bound.run(request).await.map_err(|error| {
+        if error.is_busy() {
+            TaskWorktreeError::HostBusy
+        } else {
+            TaskWorktreeError::Check
+        }
+    })?;
     if !complete_read(&output) {
         return Err(TaskWorktreeError::Check);
     }

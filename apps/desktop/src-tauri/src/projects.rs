@@ -974,20 +974,29 @@ pub(crate) async fn project_task_branch_action(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn project_task_conflict_resolution(
+pub(crate) async fn project_task_conflict_resolution<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, ProjectsState>,
     selection: TaskCheckoutSelection,
     path: String,
     approved: Option<String>,
 ) -> Result<String, CommandError> {
-    selection
-        .resolve(&state)
-        .await?
-        .review_conflict(
-            &path,
-            approved.as_deref(),
-            Arc::new(tauminus_pty::LocalProjectFs::new()),
-        )
+    let task = selection.resolve(&state).await?;
+    // Read the saved file through the host's file session, on the selected SSH host or here.
+    let filesystem: Arc<dyn tauminus_app::ports::ProjectFs> = match task.host() {
+        HostRef::Local => Arc::new(tauminus_pty::LocalProjectFs::new()),
+        host @ HostRef::Saved(_) => {
+            use tauminus_app::ports::HostFs as _;
+            use tauri::Manager as _;
+            let files = app
+                .try_state::<Arc<tauminus_ssh::SshHostFs>>()
+                .ok_or_else(|| invalid("The host's files are unavailable."))?;
+            files.open_live(host).await.map_err(|_| {
+                invalid("The host is not connected. Connect to it, then review the action again.")
+            })?
+        }
+    };
+    task.review_conflict(&path, approved.as_deref(), filesystem)
         .await
         .map_err(Into::into)
 }
@@ -1041,6 +1050,19 @@ pub(crate) async fn project_task_committed_file(
         .map_err(Into::into)
 }
 
+/// Review feedback and the service port check read this computer's GitHub CLI and ports.
+fn local_only(
+    task: tauminus_app::TaskCheckout,
+) -> Result<tauminus_app::TaskCheckout, CommandError> {
+    if *task.host() == HostRef::Local {
+        Ok(task)
+    } else {
+        Err(invalid(
+            "This action is available for task checkouts on this computer.",
+        ))
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn project_task_review_feedback(
@@ -1050,9 +1072,7 @@ pub(crate) async fn project_task_review_feedback(
     pr: String,
 ) -> Result<String, CommandError> {
     let projects = state.projects()?;
-    selection
-        .resolve(&state)
-        .await?
+    local_only(selection.resolve(&state).await?)?
         .review_feedback(
             projects,
             &selection.project_path,
@@ -1073,7 +1093,7 @@ pub(crate) async fn project_task_port_in_use(
 ) -> Result<bool, CommandError> {
     let port = std::num::NonZeroU16::new(port)
         .ok_or_else(|| invalid("Choose a TCP port between 1 and 65535."))?;
-    let checkout = selection.resolve(&state).await?;
+    let checkout = local_only(selection.resolve(&state).await?)?;
     let busy = tauminus_ssh::OsPorts::loopback_port_in_use(port)
         .await
         .map_err(|_| {

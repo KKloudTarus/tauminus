@@ -3389,6 +3389,8 @@ async fn every_probe_group_of_both_families_passes_every_layer_to_the_wire() {
 }
 
 mod install;
+#[cfg(unix)]
+mod task_actions;
 
 /// The tmux scan script of `tauminus-runtime`, the file the adapter compiles in.
 const TMUX_SCAN_SCRIPT: &str = include_str!("../../../tauminus-runtime/src/tmux/scan.sh");

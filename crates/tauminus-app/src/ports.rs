@@ -3069,6 +3069,11 @@ pub struct ExecRequest {
     /// The adapter owns the live index lock while checking the dispatch pins
     /// and publishes the temporary index only if the pins still hold.
     pub git_index_transaction: Option<GitIndexTransaction>,
+    /// A worktree file, as (checkout root, path relative to it), that the SSH adapter
+    /// checks inside the index transaction's shell each time it checks the pins: every
+    /// parent below the root is a real directory, and the file stays inside the root.
+    /// The local adapter opens files relative to a directory handle instead.
+    pub contained_file: Option<(String, String)>,
     /// The call is stopped and reported [`ExecError::TimedOut`] after this.
     pub timeout: std::time::Duration,
     /// Variables set for the command.
@@ -3118,6 +3123,7 @@ impl ExecRequest {
             atomic_stdin: false,
             git_snapshot: None,
             git_index_transaction: None,
+            contained_file: None,
             timeout: EXEC_TIMEOUT,
             env: Vec::new(),
             env_remove: Vec::new(),
@@ -3194,6 +3200,19 @@ pub enum ExecError {
     TimedOut,
     #[error("the command was cancelled")]
     Cancelled,
+}
+
+/// An SSH connection refused a command because all of its exec channels are in use.
+pub const EXEC_CHANNELS_BUSY: &str = "too many active exec channels on this connection";
+/// An SSH connection refused a command because too many channel opens are waiting.
+pub const EXEC_OPENS_BUSY: &str = "too many channel opens are waiting on this host";
+
+impl ExecError {
+    /// The connection refused the command before opening its channel, so the host ran nothing.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Unreachable(text) if text == EXEC_CHANNELS_BUSY || text == EXEC_OPENS_BUSY)
+    }
 }
 
 /// Recheck the durable project at launch admission. Keep its guard until the native child
@@ -3286,6 +3305,22 @@ pub trait BoundHostExec: Send + Sync + 'static {
         _request: ExecRequest,
         _common: String,
         _destination: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Reviewed merge is unavailable.".into(),
+            ))
+        })
+    }
+
+    /// As [`Self::run_git_branch_merge`], for a caller that does not hold the project:
+    /// `dispatch` takes it after the channel opens and keeps it until the update is queued.
+    fn run_git_branch_merge_guarded(
+        &self,
+        _request: ExecRequest,
+        _common: String,
+        _destination: String,
+        _dispatch: LocalSetupDispatch,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async {
             Err(ExecError::Unreachable(

@@ -506,6 +506,220 @@ describe("GitDiffTab diff line notes", () => {
       read.mock.calls.every(([s]) => s.identity === task.identity && s.path === task.path),
     ).toBe(true);
   });
+  it("reviews merge and push for an SSH checkout and sends no approval after a cancel", async () => {
+    const h = createHarness();
+    const { shell } = h;
+    const remote = (await h.hosts.saveHost({ label: "Build SSH", address: "build.test" }))
+      .hosts[0]!;
+    await shell.hosts.load();
+    h.projects.setFolder({ host: remote.id, path: "/srv/app" });
+    const { added } = await h.projects.add({
+      host: remote.id,
+      path: "/srv/app",
+      name: "Remote",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
+    vi.spyOn(shell.projects, "taskStatus").mockResolvedValue({
+      repoRoot: task.path,
+      branch: {
+        name: task.branch,
+        oid: "b".repeat(40),
+        detached: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+      },
+      stale: false,
+      truncated: false,
+      entries: [],
+    });
+    const preview = "Fast-forward integration from aaaa to bbbb";
+    let busy = true;
+    const action = vi
+      .spyOn(shell.projects, "taskBranchAction")
+      .mockImplementation(async (_selection, _dest, approved) => {
+        if (approved !== null && busy) {
+          busy = false;
+          throw new Error("The host is running too many commands. Nothing was changed. Try again.");
+        }
+        return preview;
+      });
+    await render(
+      <TaskWorktreeDetails shell={shell} project={added} task={task} onClose={() => {}} />,
+    );
+    const details = page.getByRole("dialog", { name: task.branch });
+    const button = (name: string) => details.getByRole("button", { name, exact: true });
+    const destination = details.getByRole("textbox", { name: "Integration branch on Build SSH" });
+    await button("Merge task branch").click();
+    await destination.fill("integration");
+    await button("Review merge").click();
+    await expect.element(details.getByText(preview)).toBeVisible();
+    await expect.element(destination).toBeDisabled();
+    await button("Cancel merge").click();
+    await expect.element(details.getByText(preview)).not.toBeInTheDocument();
+    // A changed destination needs its own review: the cancelled preview is never sent.
+    await button("Merge task branch").click();
+    await destination.fill("release");
+    await button("Review merge").click();
+    await button("Confirm merge").click();
+    await expect
+      .element(details.getByRole("status"))
+      .toHaveTextContent("The host is running too many commands. Nothing was changed. Try again.");
+    await expect.element(button("Review merge")).toBeVisible();
+    await button("Review merge").click();
+    await button("Confirm merge").click();
+    await expect.element(details.getByText("Integration branch advanced.")).toBeVisible();
+    await button("Push task branch").click();
+    await button("Review push").click();
+    await button("Cancel push").click();
+    expect(action.mock.calls.map(([, dest, approval]) => [dest, approval])).toEqual([
+      ["integration", null],
+      ["release", null],
+      ["release", preview],
+      ["release", null],
+      ["release", preview],
+      [null, null],
+    ]);
+    expect(
+      action.mock.calls.every(
+        ([s]) => s.projectId === added.id && s.path === task.path && s.identity === task.identity,
+      ),
+    ).toBe(true);
+  });
+
+  it("drops a reviewed SSH merge when another checkout is selected before the confirmation", async () => {
+    const h = createHarness();
+    const { shell } = h;
+    const remote = (await h.hosts.saveHost({ label: "Build SSH", address: "build.test" }))
+      .hosts[0]!;
+    await shell.hosts.load();
+    h.projects.setFolder({ host: remote.id, path: "/srv/app" });
+    const { added } = await h.projects.add({
+      host: remote.id,
+      path: "/srv/app",
+      name: "Remote",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const tasks = ["first", "second"].map((name) => ({
+      branch: "task/" + name,
+      path: "/srv/app-task-" + name,
+      identity: "7:" + name,
+    }));
+    const first = tasks[0]!,
+      second = tasks[1]!;
+    vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (selection) => ({
+      repoRoot: selection.path,
+      branch: {
+        name: selection.branch,
+        oid: "c".repeat(40),
+        detached: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+      },
+      stale: false,
+      truncated: false,
+      entries: [],
+    }));
+    const action = vi
+      .spyOn(shell.projects, "taskBranchAction")
+      .mockImplementation(async (selection) => "Fast-forward integration for " + selection.branch);
+    const view = await render(
+      <TaskWorktreeDetails shell={shell} project={added} task={first} onClose={() => {}} />,
+    );
+    const details = page.getByRole("dialog");
+    const button = (name: string) => details.getByRole("button", { name, exact: true });
+    await button("Merge task branch").click();
+    await details
+      .getByRole("textbox", { name: "Integration branch on Build SSH" })
+      .fill("integration");
+    await button("Review merge").click();
+    await expect.element(button("Confirm merge")).toBeVisible();
+    await view.rerender(
+      <TaskWorktreeDetails shell={shell} project={added} task={second} onClose={() => {}} />,
+    );
+    await expect.element(page.getByRole("dialog", { name: second.branch })).toBeVisible();
+    await expect.element(button("Confirm merge")).not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Fast-forward integration for task/first"))
+      .not.toBeInTheDocument();
+    expect(action.mock.calls.map(([s, dest, approval]) => [s.identity, dest, approval])).toEqual([
+      [first.identity, "integration", null],
+    ]);
+  });
+
+  it("reviews a saved conflict on an SSH checkout and stages nothing after a cancel", async () => {
+    const h = createHarness();
+    const { shell } = h;
+    const remote = (await h.hosts.saveHost({ label: "Build SSH", address: "build.test" }))
+      .hosts[0]!;
+    await shell.hosts.load();
+    h.projects.setFolder({ host: remote.id, path: "/srv/app" });
+    const { added } = await h.projects.add({
+      host: remote.id,
+      path: "/srv/app",
+      name: "Remote",
+      origin: "manual",
+    });
+    await shell.projects.load();
+    const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
+    let resolved = false;
+    vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (selection) => ({
+      repoRoot: selection.path,
+      branch: {
+        name: task.branch,
+        oid: "b".repeat(40),
+        detached: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+      },
+      stale: false,
+      truncated: false,
+      entries: [
+        {
+          path: "one.txt",
+          origPath: null,
+          exactPath: true,
+          staged: resolved,
+          state: resolved ? "modified" : "conflicted",
+          stats: { additions: 1, deletions: 1, binary: false },
+        },
+      ],
+    }));
+    vi.spyOn(shell.projects, "taskDiff").mockResolvedValue({
+      path: "one.txt",
+      origPath: null,
+      content: { kind: "empty" },
+    });
+    const approved = "Mark one.txt resolved\n\nsaved contents on the host";
+    const apply = vi
+      .spyOn(shell.projects, "taskConflictResolution")
+      .mockImplementation(async (_selection, _file, preview) => {
+        if (preview === approved) resolved = true;
+        return approved;
+      });
+    await render(
+      <TaskWorktreeDetails shell={shell} project={added} task={task} onClose={() => {}} />,
+    );
+    const details = page.getByRole("dialog", { name: task.branch });
+    await details.getByRole("button", { name: /one.txt/ }).click();
+    const review = details.getByRole("button", { name: "Review saved resolution" });
+    await review.click();
+    await details.getByRole("button", { name: "Cancel resolution" }).click();
+    expect(resolved).toBe(false);
+    await review.click();
+    await details.getByRole("button", { name: "Mark resolved" }).click();
+    await expect.poll(() => resolved).toBe(true);
+    expect(apply.mock.calls.map((call) => call[2])).toEqual([null, null, approved]);
+    expect(
+      apply.mock.calls.every(([s]) => s.projectId === added.id && s.identity === task.identity),
+    ).toBe(true);
+  });
+
   it.each([
     "deliver",
     "cancel",
