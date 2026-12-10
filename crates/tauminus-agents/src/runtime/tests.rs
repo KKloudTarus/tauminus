@@ -1278,6 +1278,7 @@ async fn a_lost_reply_then_a_reconnect_and_a_retry_leave_one_session_and_one_row
         project: None,
         folder: Some("/srv/web".into()),
         executable: None,
+        orchestration: None,
     };
     *tmux.lose_reply.lock().unwrap() = true;
     *tmux.lookup_fails.lock().unwrap() = true;
@@ -1428,6 +1429,7 @@ fn request() -> tauminus_app::agents::StartRequest {
         project: None,
         folder: Some("/srv/web".into()),
         executable: None,
+        orchestration: None,
     }
 }
 

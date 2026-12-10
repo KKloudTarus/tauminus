@@ -1122,6 +1122,7 @@ pub(super) mod runtime {
             project: None,
             folder: None,
             executable: None,
+            orchestration: None,
         };
         tmux.lose_replies.store(true, Ordering::Relaxed);
         for n in 0..16 {
@@ -1348,6 +1349,7 @@ pub(super) mod runtime {
             project: None,
             folder: None,
             executable: None,
+            orchestration: None,
         };
         let error = sessions.start(request).await.unwrap_err();
         let AgentError::Runtime(AgentRuntimeError::Unavailable(why)) = error else {
@@ -1638,6 +1640,7 @@ pub(super) mod runtime {
             project: None,
             folder: None,
             executable: None,
+            orchestration: None,
         };
         let error = sessions.start(request.clone()).await.unwrap_err();
         assert!(error.to_string().contains("--no-daemon"), "{error}");
@@ -3740,6 +3743,7 @@ pub(super) mod runtime {
                 project: None,
                 folder: None,
                 executable: None,
+                orchestration: None,
             })
             .await
             .unwrap();
@@ -5996,6 +6000,7 @@ pub(super) mod runtime {
             project: None,
             folder: None,
             executable: None,
+            orchestration: None,
         };
         let mut keys = Vec::new();
         for n in 0..=MAX_ATTACHED {
@@ -6377,6 +6382,155 @@ pub(super) mod runtime {
             )
             .unwrap_err()["code"],
             "invalid_argument"
+        );
+    }
+
+    #[test]
+    fn orchestration_ipc_commands_enforce_scope_rights_cap_and_revoke() {
+        let (app, _scratch, _tmux, _events, _consent) =
+            app_with_consent("agent-orchestration-ipc-scope");
+
+        let parent = call(
+            &app,
+            "agent_start",
+            json!({
+                "request": {
+                    "hostId": null, "cli": "claude-code", "args": [],
+                    "projectId": "web-app", "folder": "/tmp/web-app", "executable": null,
+                    "orchestration": { "maxWorkers": 2, "setupCommands": ["pnpm install"] }
+                }
+            }),
+        )
+        .unwrap();
+
+        let grant = call(
+            &app,
+            "agent_orchestration_grant",
+            json!({ "parentSession": parent }),
+        )
+        .unwrap();
+        assert_eq!(grant["projectId"], "web-app");
+        assert_eq!(grant["parentMode"], "supervised");
+        assert_eq!(grant["maxWorkers"], 2);
+        assert_eq!(grant["setupCommands"], json!(["pnpm install"]));
+
+        for bad_req in [
+            json!({ "parentSession": parent, "hostId": null, "projectId": "web-app", "cli": "codex", "mode": "fullAccess", "args": [] }),
+            json!({ "parentSession": parent, "hostId": "web", "projectId": "web-app", "cli": "codex", "args": [] }),
+            json!({ "parentSession": parent, "hostId": null, "projectId": "other", "cli": "codex", "args": [] }),
+        ] {
+            let err = call(
+                &app,
+                "agent_orchestration_spawn_worker",
+                json!({ "request": bad_req }),
+            )
+            .unwrap_err();
+            assert_eq!(err["code"], "not_allowed");
+        }
+
+        let worker_req = json!({ "request": { "parentSession": parent, "hostId": null, "projectId": "web-app", "cli": "codex", "args": [] } });
+        let w1 = call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap();
+        let _w2 = call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap();
+        assert_eq!(
+            call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap_err()["code"],
+            "limit_reached"
+        );
+
+        call(&app, "agent_orchestration_end_run", json!({ "key": w1 })).unwrap();
+        let _w3 = call(&app, "agent_orchestration_spawn_worker", worker_req.clone()).unwrap();
+
+        assert_eq!(
+            call(
+                &app,
+                "agent_orchestration_revoke",
+                json!({ "parentSession": parent })
+            )
+            .unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            call(
+                &app,
+                "agent_orchestration_grant",
+                json!({ "parentSession": parent })
+            )
+            .unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            call(&app, "agent_orchestration_spawn_worker", worker_req).unwrap_err()["code"],
+            "not_allowed"
+        );
+    }
+
+    #[test]
+    fn orchestration_ipc_full_access_parent_and_end_run_lifecycle() {
+        let (app, _scratch, _tmux, _events, consent) =
+            app_with_consent("agent-orchestration-ipc-full");
+
+        consent.allow.store(true, Ordering::SeqCst);
+        call(
+            &app,
+            "agent_set_host_mode",
+            json!({ "hostId": null, "mode": "fullAccess" }),
+        )
+        .unwrap();
+        let full_parent = call(
+            &app,
+            "agent_start",
+            json!({
+                "request": {
+                    "hostId": null, "cli": "claude-code", "args": [],
+                    "projectId": "other-app", "folder": "/tmp/other-app", "executable": null,
+                    "orchestration": {}
+                }
+            }),
+        )
+        .unwrap();
+        let full_grant = call(
+            &app,
+            "agent_orchestration_grant",
+            json!({ "parentSession": full_parent }),
+        )
+        .unwrap();
+        assert_eq!(full_grant["parentMode"], "fullAccess");
+        assert_eq!(full_grant["maxWorkers"], 4);
+
+        let full_worker = call(
+            &app,
+            "agent_orchestration_spawn_worker",
+            json!({
+                "request": {
+                    "parentSession": full_parent, "hostId": null, "projectId": "other-app",
+                    "cli": "codex", "mode": "fullAccess", "args": []
+                }
+            }),
+        )
+        .unwrap();
+        let sessions = tauri::Manager::state::<AgentsState>(&app);
+        let full_worker_key: SessionKey = serde_json::from_value::<AgentKeyView>(full_worker)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            sessions.sessions.row(&full_worker_key).unwrap().launch_mode,
+            Some(AgentMode::FullAccess)
+        );
+
+        call(
+            &app,
+            "agent_orchestration_end_run",
+            json!({ "key": full_parent }),
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "agent_orchestration_grant",
+                json!({ "parentSession": full_parent })
+            )
+            .unwrap(),
+            json!(null)
         );
     }
 }

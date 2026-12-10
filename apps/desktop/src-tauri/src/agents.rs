@@ -13,7 +13,8 @@ use tauminus_agents::journal::{JournalReader, ReadEnd, Watched, journal_channel}
 use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::HostBook;
 use tauminus_app::agents::{
-    AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
+    AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, OrchestrationStart, StartRequest,
+    WorkerStartRequest,
 };
 use tauminus_app::guard_broker::LaunchGuard;
 use tauminus_app::ports::{
@@ -23,6 +24,7 @@ use tauminus_app::ports::{
 };
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
+use tauminus_domain::agent_orchestration::OrchestrationError;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
@@ -1388,12 +1390,27 @@ impl AgentRuntime for Offline {
 impl From<AgentError> for CommandError {
     fn from(error: AgentError) -> Self {
         let code = match &error {
-            AgentError::Cap => ErrorCode::LimitReached,
+            AgentError::Cap
+            | AgentError::Orchestration(OrchestrationError::WorkerLimitReached { .. }) => {
+                ErrorCode::LimitReached
+            }
             AgentError::NotFound | AgentError::Runtime(AgentRuntimeError::NotFound) => {
                 ErrorCode::NotFound
             }
             AgentError::Duplicate => ErrorCode::Internal,
-            AgentError::NoConversation => ErrorCode::NotAllowed,
+            AgentError::NoConversation
+            | AgentError::Orchestration(
+                OrchestrationError::NotAuthorized
+                | OrchestrationError::Revoked
+                | OrchestrationError::CrossHostDenied
+                | OrchestrationError::CrossProjectDenied
+                | OrchestrationError::ModeExceedsParent,
+            ) => ErrorCode::NotAllowed,
+            AgentError::Orchestration(
+                OrchestrationError::InvalidMaxWorkers
+                | OrchestrationError::HostMismatch
+                | OrchestrationError::MissingProject,
+            ) => ErrorCode::InvalidArgument,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
             AgentError::Runtime(AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)) => {
@@ -1732,6 +1749,52 @@ impl AgentListEventView {
     }
 }
 
+/// Orchestration settings requested when starting a parent agent run.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrchestrationStartView {
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) max_workers: Option<u32>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) setup_commands: Option<Vec<String>>,
+}
+
+/// Active orchestration grant for a parent agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrchestrationGrantView {
+    pub(crate) parent_session: AgentKeyView,
+    pub(crate) project_id: String,
+    pub(crate) host_id: Option<String>,
+    pub(crate) parent_mode: LaunchModeView,
+    pub(crate) max_workers: u32,
+    pub(crate) active_workers: u32,
+    pub(crate) setup_commands: Vec<String>,
+}
+
+/// Request from an authorized parent session to start a worker agent.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkerSpawnView {
+    pub(crate) parent_session: AgentKeyView,
+    pub(crate) host_id: Option<String>,
+    pub(crate) project_id: String,
+    pub(crate) cli: String,
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) mode: Option<LaunchModeView>,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) folder: Option<String>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) executable: Option<String>,
+}
+
 /// What to start.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1745,6 +1808,10 @@ pub(crate) struct AgentStartView {
     pub(crate) folder: Option<String>,
     /// The executable of a custom command.
     pub(crate) executable: Option<String>,
+    /// Optional orchestration authorization for this run (spec 26-R5).
+    #[serde(default)]
+    #[specta(optional)]
+    pub(crate) orchestration: Option<OrchestrationStartView>,
 }
 
 impl TryFrom<AgentStartView> for StartRequest {
@@ -1752,6 +1819,22 @@ impl TryFrom<AgentStartView> for StartRequest {
 
     fn try_from(view: AgentStartView) -> Result<Self, CommandError> {
         let invalid = |what: String| CommandError::new(ErrorCode::InvalidArgument, what);
+        let orchestration = view
+            .orchestration
+            .map(|orch| {
+                let max_workers = orch
+                    .max_workers
+                    .map(|value| {
+                        usize::try_from(value)
+                            .map_err(|_| invalid("invalid max_workers".to_owned()))
+                    })
+                    .transpose()?;
+                Ok::<_, CommandError>(OrchestrationStart {
+                    max_workers,
+                    setup_commands: orch.setup_commands.unwrap_or_default(),
+                })
+            })
+            .transpose()?;
         Ok(Self {
             host: host_ref(view.host_id.as_deref())?,
             cli: AgentCli::from_id(&view.cli)
@@ -1764,6 +1847,7 @@ impl TryFrom<AgentStartView> for StartRequest {
                 .transpose()?,
             folder: view.folder,
             executable: view.executable,
+            orchestration,
         })
     }
 }
@@ -1943,6 +2027,92 @@ pub(crate) async fn agent_start(
         tauri::async_runtime::spawn(async move { sessions.start_on_link(request, link).await })
             .await
             .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    followed(&agents, &hosts, &links, &host, &started).await;
+    Ok((&started?).into())
+}
+
+/// Returns the active orchestration grant for `parent_session`, if any.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_orchestration_grant(
+    agents: State<'_, AgentsState>,
+    parent_session: AgentKeyView,
+) -> Result<Option<OrchestrationGrantView>, CommandError> {
+    let key: SessionKey = parent_session.try_into()?;
+    let Some(grant) = agents.sessions.orchestration_grant(&key) else {
+        return Ok(None);
+    };
+    let active_workers = agents.sessions.active_project_workers(&grant.project_id);
+    Ok(Some(OrchestrationGrantView {
+        parent_session: (&grant.parent_session).into(),
+        project_id: grant.project_id.as_str().to_owned(),
+        host_id: match &grant.host_id {
+            HostRef::Local => None,
+            HostRef::Saved(id) => Some(id.as_str().to_owned()),
+        },
+        parent_mode: grant.parent_mode.into(),
+        max_workers: u32::try_from(grant.max_workers).unwrap_or(u32::MAX),
+        active_workers: u32::try_from(active_workers).unwrap_or(u32::MAX),
+        setup_commands: grant.setup_commands,
+    }))
+}
+
+/// Explicitly revokes an active orchestration grant (spec 26-R5).
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_orchestration_revoke(
+    agents: State<'_, AgentsState>,
+    parent_session: AgentKeyView,
+) -> Result<bool, CommandError> {
+    let key: SessionKey = parent_session.try_into()?;
+    Ok(agents.sessions.revoke_orchestration(&key))
+}
+
+/// Marks an agent run as ended, revoking any orchestration grant and freeing
+/// any worker concurrency slot (spec 26-R4, 26-R5).
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_orchestration_end_run(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+) -> Result<(), CommandError> {
+    let key: SessionKey = key.try_into()?;
+    Ok(agents.sessions.end_run(&key)?)
+}
+
+/// Spawns a worker agent verified against its parent session's orchestration
+/// grant (spec 26-R4, 26-R5).
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_orchestration_spawn_worker(
+    agents: State<'_, AgentsState>,
+    hosts: State<'_, crate::hosts::Hosts>,
+    links: State<'_, Arc<crate::host_links::SavedLinks>>,
+    request: WorkerSpawnView,
+) -> Result<AgentKeyView, CommandError> {
+    let invalid = |what: String| CommandError::new(ErrorCode::InvalidArgument, what);
+    let host = host_ref(request.host_id.as_deref())?;
+    let worker_request = WorkerStartRequest {
+        parent_session: request.parent_session.try_into()?,
+        host: host.clone(),
+        project: ProjectId::parse(&request.project_id).map_err(|e| invalid(e.to_string()))?,
+        cli: AgentCli::from_id(&request.cli)
+            .ok_or_else(|| invalid(format!("no agent CLI is called {:?}", request.cli)))?,
+        requested_mode: request.mode.map(Into::into),
+        args: request.args,
+        folder: request.folder,
+        executable: request.executable,
+    };
+    let link = launch_link(&hosts, &links, &host).await?;
+    let sessions = Arc::clone(&agents.sessions);
+    let started = tauri::async_runtime::spawn(async move {
+        sessions.spawn_worker_on_link(worker_request, link).await
+    })
+    .await
+    .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
     Ok((&started?).into())
 }

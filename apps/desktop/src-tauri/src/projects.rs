@@ -648,6 +648,31 @@ impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrchestratedTaskWorktreeView {
+    worktree: TaskWorktreeView,
+    authorized_setup_commands: Vec<String>,
+}
+
+impl From<tauminus_app::OrchestratedTaskWorktree> for OrchestratedTaskWorktreeView {
+    fn from(created: tauminus_app::OrchestratedTaskWorktree) -> Self {
+        Self {
+            worktree: created.worktree.into(),
+            authorized_setup_commands: created.authorized_setup_commands,
+        }
+    }
+}
+
+fn worktree_error(error: tauminus_app::TaskWorktreeError) -> CommandError {
+    match error {
+        tauminus_app::TaskWorktreeError::Orchestration(err) => {
+            tauminus_app::agents::AgentError::Orchestration(err).into()
+        }
+        other => invalid(other),
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn project_task_worktrees(
@@ -676,6 +701,33 @@ pub(crate) async fn project_create_worktree(
         .await
         .map(Into::into)
         .map_err(invalid)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_orchestrated_create_worktree(
+    state: State<'_, ProjectsState>,
+    agents: State<'_, crate::agents::AgentsState>,
+    parent_session: crate::agents::AgentKeyView,
+    id: String,
+    expected_path: String,
+    name: String,
+    run_setup_commands: bool,
+) -> Result<OrchestratedTaskWorktreeView, CommandError> {
+    let parent_session = parent_session.try_into()?;
+    state
+        .projects()?
+        .create_orchestrated_task_worktree(
+            &agents.sessions,
+            &parent_session,
+            &project_id(&id)?,
+            &expected_path,
+            &name,
+            run_setup_commands,
+        )
+        .await
+        .map(Into::into)
+        .map_err(worktree_error)
 }
 
 #[tauri::command]

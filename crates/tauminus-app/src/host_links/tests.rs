@@ -1922,6 +1922,7 @@ async fn a_monitored_link_that_drops_keeps_the_agent_rows_and_marks_them_stale()
             project: None,
             folder: None,
             executable: None,
+            orchestration: None,
         })
         .await
         .unwrap();

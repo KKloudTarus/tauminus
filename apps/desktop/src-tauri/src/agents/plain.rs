@@ -215,6 +215,11 @@ pub(crate) async fn agent_open_plain(
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
     let mut request: StartRequest = request.try_into()?;
+    tauminus_app::agents::AgentSessions::validate_orchestration_start(
+        request.project.as_ref(),
+        request.orchestration.as_ref(),
+    )
+    .map_err(AgentError::from)?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
     let link = super::launch_link(&hosts, &links, &host).await?;

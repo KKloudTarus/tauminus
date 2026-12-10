@@ -211,6 +211,7 @@ fn request(on: &HostRef) -> StartRequest {
         project: Some(project()),
         folder: Some("/srv/web".into()),
         executable: None,
+        orchestration: None,
     }
 }
 
@@ -6073,4 +6074,269 @@ async fn host_became_guarded_marks_known_full_access_launches_for_attention() {
         row(&world.agents, &fresh_sup).launch_mode,
         Some(AgentMode::Supervised)
     );
+}
+
+#[tokio::test]
+async fn orchestration_grant_enforces_scope_and_rights() {
+    use tauminus_domain::{DEFAULT_MAX_WORKERS, OrchestrationError, WorktreeCreateRequest};
+
+    let world = world();
+    let web = host("web");
+    let other_host = host("other");
+    let web_project = project();
+    let other_project = ProjectId::parse("api").unwrap();
+
+    // Starting with orchestration without a project is refused before runtime start.
+    let no_project = StartRequest {
+        project: None,
+        orchestration: Some(OrchestrationStart::default()),
+        ..request(&web)
+    };
+    assert!(matches!(
+        world.agents.start(no_project).await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::MissingProject
+        ))
+    ));
+    assert!(world.runtime.starts.lock().unwrap().is_empty());
+
+    let parent_req = StartRequest {
+        orchestration: Some(OrchestrationStart {
+            max_workers: None,
+            setup_commands: vec!["pnpm install".into()],
+        }),
+        ..request(&web)
+    };
+    let parent = world.agents.start(parent_req).await.unwrap();
+    let grant = world
+        .agents
+        .orchestration_grant(&parent)
+        .expect("grant should be active");
+    assert_eq!(grant.max_workers, DEFAULT_MAX_WORKERS);
+    assert_eq!(grant.parent_mode, AgentMode::Supervised);
+    assert_eq!(grant.setup_commands, vec!["pnpm install"]);
+
+    let wt_ok = world
+        .agents
+        .authorize_worktree(&WorktreeCreateRequest {
+            parent_session: parent.clone(),
+            project_id: web_project.clone(),
+            host_id: web.clone(),
+            run_setup_commands: true,
+        })
+        .unwrap();
+    assert_eq!(wt_ok.setup_commands, vec!["pnpm install"]);
+
+    assert!(matches!(
+        world.agents.authorize_worktree(&WorktreeCreateRequest {
+            parent_session: parent.clone(),
+            project_id: other_project.clone(),
+            host_id: web.clone(),
+            run_setup_commands: false,
+        }),
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossProjectDenied
+        ))
+    ));
+
+    let worker_req =
+        |host_id: &HostRef, project_id: &ProjectId, mode: Option<AgentMode>| WorkerStartRequest {
+            parent_session: parent.clone(),
+            host: host_id.clone(),
+            project: project_id.clone(),
+            cli: AgentCli::Codex,
+            requested_mode: mode,
+            args: Vec::new(),
+            folder: Some("/srv/web-task-1".into()),
+            executable: None,
+        };
+    assert!(matches!(
+        world
+            .agents
+            .spawn_worker(worker_req(&other_host, &web_project, None))
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossHostDenied
+        ))
+    ));
+    assert!(matches!(
+        world
+            .agents
+            .spawn_worker(worker_req(&web, &other_project, None))
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossProjectDenied
+        ))
+    ));
+    assert!(matches!(
+        world
+            .agents
+            .spawn_worker(worker_req(&web, &web_project, Some(AgentMode::FullAccess)))
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::ModeExceedsParent
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn orchestration_grant_enforces_concurrency_cap_and_revoke() {
+    use tauminus_domain::{DEFAULT_MAX_WORKERS, OrchestrationError};
+
+    let world = world();
+    let web = host("web");
+    let web_project = project();
+
+    let parent_req = StartRequest {
+        orchestration: Some(OrchestrationStart::default()),
+        ..request(&web)
+    };
+    let parent = world.agents.start(parent_req).await.unwrap();
+    let worker_req = || WorkerStartRequest {
+        parent_session: parent.clone(),
+        host: web.clone(),
+        project: web_project.clone(),
+        cli: AgentCli::Codex,
+        requested_mode: None,
+        args: Vec::new(),
+        folder: Some("/srv/web-task-1".into()),
+        executable: None,
+    };
+
+    let mut workers = Vec::new();
+    for _ in 0..DEFAULT_MAX_WORKERS {
+        let w = world.agents.spawn_worker(worker_req()).await.unwrap();
+        assert_eq!(
+            row(&world.agents, &w).launch_mode,
+            Some(AgentMode::Supervised)
+        );
+        workers.push(w);
+    }
+    assert_eq!(world.agents.active_project_workers(&web_project), 4);
+    assert!(matches!(
+        world.agents.spawn_worker(worker_req()).await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::WorkerLimitReached { max: 4 }
+        ))
+    ));
+
+    world
+        .agents
+        .process(
+            &workers[0],
+            Stamp {
+                seq: 1,
+                at: HostTime(10),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 0 }),
+        )
+        .unwrap();
+    assert_eq!(world.agents.active_project_workers(&web_project), 3);
+    let replacement = world.agents.spawn_worker(worker_req()).await.unwrap();
+    assert_eq!(world.agents.active_project_workers(&web_project), 4);
+
+    world.agents.remove(&replacement).unwrap();
+    assert_eq!(world.agents.active_project_workers(&web_project), 3);
+
+    assert!(world.agents.revoke_orchestration(&parent));
+    assert!(!world.agents.revoke_orchestration(&parent));
+    assert!(world.agents.orchestration_grant(&parent).is_none());
+    assert_eq!(world.agents.active_project_workers(&web_project), 3);
+    assert!(matches!(
+        world.agents.spawn_worker(worker_req()).await,
+        Err(AgentError::Orchestration(OrchestrationError::Revoked))
+    ));
+}
+
+#[tokio::test]
+async fn orchestration_grant_ends_on_parent_exit_end_run_and_host_guard() {
+    use tauminus_domain::OrchestrationError;
+
+    let world = world();
+    let web = host("web");
+    let proj = project();
+
+    // FullAccess parent allows Supervised or FullAccess workers until host becomes guarded.
+    let mut full_req = request(&web);
+    full_req.mode = AgentMode::FullAccess;
+    full_req.orchestration = Some(OrchestrationStart {
+        max_workers: Some(2),
+        setup_commands: Vec::new(),
+    });
+    let parent_a = world.agents.start(full_req.clone()).await.unwrap();
+    let full_worker = world
+        .agents
+        .spawn_worker(WorkerStartRequest {
+            parent_session: parent_a.clone(),
+            host: web.clone(),
+            project: proj.clone(),
+            cli: AgentCli::ClaudeCode,
+            requested_mode: Some(AgentMode::FullAccess),
+            args: Vec::new(),
+            folder: None,
+            executable: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        row(&world.agents, &full_worker).launch_mode,
+        Some(AgentMode::FullAccess)
+    );
+
+    // Host becomes guarded -> grant downgrades to Supervised, FullAccess worker request is rejected.
+    let _ = world.agents.host_became_guarded(&web);
+    assert!(matches!(
+        world
+            .agents
+            .spawn_worker(WorkerStartRequest {
+                parent_session: parent_a.clone(),
+                host: web.clone(),
+                project: proj.clone(),
+                cli: AgentCli::ClaudeCode,
+                requested_mode: Some(AgentMode::FullAccess),
+                args: Vec::new(),
+                folder: None,
+                executable: None,
+            })
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::ModeExceedsParent
+        ))
+    ));
+
+    // end_run ends the parent grant.
+    world.agents.end_run(&parent_a).unwrap();
+    assert!(world.agents.orchestration_grant(&parent_a).is_none());
+    assert!(matches!(
+        world
+            .agents
+            .spawn_worker(WorkerStartRequest {
+                parent_session: parent_a.clone(),
+                host: web.clone(),
+                project: proj.clone(),
+                cli: AgentCli::ClaudeCode,
+                requested_mode: None,
+                args: Vec::new(),
+                folder: None,
+                executable: None,
+            })
+            .await,
+        Err(AgentError::Orchestration(OrchestrationError::Revoked))
+    ));
+
+    // Parent process exit also ends the grant automatically.
+    let parent_b = world.agents.start(full_req).await.unwrap();
+    assert!(world.agents.orchestration_grant(&parent_b).is_some());
+    world
+        .agents
+        .process(
+            &parent_b,
+            Stamp {
+                seq: 1,
+                at: HostTime(20),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 0 }),
+        )
+        .unwrap();
+    assert!(world.agents.orchestration_grant(&parent_b).is_none());
 }

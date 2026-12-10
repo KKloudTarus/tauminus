@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauminus_domain::{HostPath, HostRef, ProjectId};
+use tauminus_domain::{
+    HostPath, HostRef, OrchestrationError, ProjectId, SessionKey, WorktreeCreateRequest,
+};
 use thiserror::Error;
 
 use super::{Projects, ProjectsError};
@@ -20,10 +22,18 @@ pub struct TaskWorktree {
     pub path: HostPath,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratedTaskWorktree {
+    pub worktree: TaskWorktree,
+    pub authorized_setup_commands: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum TaskWorktreeError {
     #[error(transparent)]
     Project(#[from] ProjectsError),
+    #[error(transparent)]
+    Orchestration(#[from] OrchestrationError),
     #[error("Choose a local project whose folder is the root of a Git working tree.")]
     Repository,
     #[error("The project folder changed. Reopen Task worktrees to review the new location.")]
@@ -150,6 +160,38 @@ impl Projects {
             .filter(|git| git.confirmed && git.root == project.path)
             .ok_or(TaskWorktreeError::Repository)?;
         Ok(root.root)
+    }
+
+    /// Creates a new branch and sibling checkout after verifying the parent
+    /// agent session's orchestration grant (spec 26-R4, 26-R5).
+    pub async fn create_orchestrated_task_worktree(
+        &self,
+        agents: &crate::agents::AgentSessions,
+        parent_session: &SessionKey,
+        id: &ProjectId,
+        expected_path: &str,
+        name: &str,
+        run_setup_commands: bool,
+    ) -> Result<OrchestratedTaskWorktree, TaskWorktreeError> {
+        let project = self.find(id)?;
+        let authorized = agents
+            .authorize_worktree(&WorktreeCreateRequest {
+                parent_session: parent_session.clone(),
+                project_id: id.clone(),
+                host_id: project.host,
+                run_setup_commands,
+            })
+            .map_err(|error| match error {
+                crate::agents::AgentError::Orchestration(err) => {
+                    TaskWorktreeError::Orchestration(err)
+                }
+                _ => TaskWorktreeError::Orchestration(OrchestrationError::NotAuthorized),
+            })?;
+        let worktree = self.create_task_worktree(id, expected_path, name).await?;
+        Ok(OrchestratedTaskWorktree {
+            worktree,
+            authorized_setup_commands: authorized.setup_commands,
+        })
     }
 
     /// Creates a new branch and sibling checkout without reusing an existing branch.

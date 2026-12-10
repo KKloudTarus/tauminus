@@ -305,6 +305,7 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	projectOrchestratedCreateWorktree: (parentSession: AgentKeyView, id: string, expectedPath: string, name: string, runSetupCommands: boolean) => typedError<OrchestratedTaskWorktreeView, CommandError>(__TAURI_INVOKE("project_orchestrated_create_worktree", { parentSession, id, expectedPath, name, runSetupCommands })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	/**
 	 *  The forge of the project's `origin` remote, and the owner for GitHub.
@@ -350,6 +351,20 @@ export const commands = {
 	 *  vault secret (27-R8).
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	/**  Returns the active orchestration grant for `parent_session`, if any. */
+	agentOrchestrationGrant: (parentSession: AgentKeyView) => typedError<OrchestrationGrantView | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
+	/**  Explicitly revokes an active orchestration grant (spec 26-R5). */
+	agentOrchestrationRevoke: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_revoke", { parentSession })),
+	/**
+	 *  Marks an agent run as ended, revoking any orchestration grant and freeing
+	 *  any worker concurrency slot (spec 26-R4, 26-R5).
+	 */
+	agentOrchestrationEndRun: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_orchestration_end_run", { key })),
+	/**
+	 *  Spawns a worker agent verified against its parent session's orchestration
+	 *  grant (spec 26-R4, 26-R5).
+	 */
+	agentOrchestrationSpawnWorker: (request: WorkerSpawnView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_orchestration_spawn_worker", { request })),
 	/**
 	 *  Reads the local launch default, reporting unreadable settings. Saved hosts
 	 *  always use supervised mode.
@@ -1396,6 +1411,42 @@ export type AgentStartView = {
 	folder: string | null,
 	/**  The executable of a custom command. */
 	executable: string | null,
+	/**  Optional orchestration authorization for this run (spec 26-R5). */
+	orchestration?: OrchestrationStartView | null,
+};
+
+/**  Active orchestration grant for a parent agent session. */
+export type OrchestrationGrantView = {
+	parentSession: AgentKeyView,
+	projectId: string,
+	hostId: string | null,
+	parentMode: LaunchModeView,
+	maxWorkers: number,
+	activeWorkers: number,
+	setupCommands: string[],
+};
+
+/**  Orchestration settings requested when starting a parent agent run. */
+export type OrchestrationStartView = {
+	maxWorkers?: number | null,
+	setupCommands?: string[] | null,
+};
+
+export type OrchestratedTaskWorktreeView = {
+	worktree: TaskWorktreeView,
+	authorizedSetupCommands: string[],
+};
+
+/**  Request from an authorized parent session to start a worker agent. */
+export type WorkerSpawnView = {
+	parentSession: AgentKeyView,
+	hostId: string | null,
+	projectId: string,
+	cli: string,
+	mode?: LaunchModeView | null,
+	args?: string[],
+	folder?: string | null,
+	executable?: string | null,
 };
 
 /**  The user's reply to a prompt. */

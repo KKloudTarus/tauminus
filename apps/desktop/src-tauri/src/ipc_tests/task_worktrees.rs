@@ -841,3 +841,101 @@ fn saved_project_ownership_orders_task_checkout_against_other_windows() {
         assert!(!physical.join("replacement-task-review").exists());
     }
 }
+
+#[test]
+fn orchestrated_worktree_creation_verifies_grant_scope_and_revocation() {
+    let (app, scratch) = crate::agents::app_with_test_agents("orchestrated-worktree");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    std::fs::write(root.join("README.md"), b"hello\n").unwrap();
+    run_test_git(&root, &["add", "README.md"]);
+    run_test_git(&root, &["commit", "-m", "init"]);
+
+    let project =
+        call(&app, "project_add", json!({"input":{"path":root}})).unwrap()["added"].clone();
+    let other_root = scratch.0.join("other");
+    init_test_git(&other_root);
+    std::fs::write(other_root.join("README.md"), b"other\n").unwrap();
+    run_test_git(&other_root, &["add", "README.md"]);
+    run_test_git(&other_root, &["commit", "-m", "init"]);
+    let other_project =
+        call(&app, "project_add", json!({"input":{"path":other_root}})).unwrap()["added"].clone();
+
+    let parent = call(
+        &app,
+        "agent_start",
+        json!({
+            "request": {
+                "hostId": null,
+                "cli": "claude-code",
+                "args": [],
+                "projectId": project["id"],
+                "folder": project["path"],
+                "executable": null,
+                "orchestration": {
+                    "setupCommands": ["pnpm install", "cargo check"]
+                }
+            }
+        }),
+    )
+    .unwrap();
+
+    // Authorized parent creates worktree and receives configured setup commands.
+    let created = call(
+        &app,
+        "project_orchestrated_create_worktree",
+        json!({
+            "parentSession": parent,
+            "id": project["id"],
+            "expectedPath": project["path"],
+            "name": "worker-1",
+            "runSetupCommands": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["worktree"]["branch"], "task/worker-1");
+    assert_eq!(
+        created["authorizedSetupCommands"],
+        json!(["pnpm install", "cargo check"])
+    );
+
+    // Cross-project worktree request is denied before creating anything.
+    let cross_project = call(
+        &app,
+        "project_orchestrated_create_worktree",
+        json!({
+            "parentSession": parent,
+            "id": other_project["id"],
+            "expectedPath": other_project["path"],
+            "name": "worker-other",
+            "runSetupCommands": true
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(cross_project["code"], "not_allowed");
+    assert!(run_test_git(&other_root, &["branch", "--list", "task/worker-other"]).is_empty());
+
+    // Revoking the grant blocks subsequent orchestrated worktree creation.
+    assert_eq!(
+        call(
+            &app,
+            "agent_orchestration_revoke",
+            json!({ "parentSession": parent })
+        )
+        .unwrap(),
+        json!(true)
+    );
+    let after_revoke = call(
+        &app,
+        "project_orchestrated_create_worktree",
+        json!({
+            "parentSession": parent,
+            "id": project["id"],
+            "expectedPath": project["path"],
+            "name": "worker-2",
+            "runSetupCommands": true
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(after_revoke["code"], "not_allowed");
+}
