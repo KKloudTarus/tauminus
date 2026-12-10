@@ -533,6 +533,73 @@ fn reviewed_task_merge_refuses_a_checkout_that_claims_the_branch_at_dispatch() {
     assert_eq!(run_test_git(&f.root, &["show", ":tracked.txt"]), b"base");
 }
 
+fn write_task_index(checkout: &Path, records: &str) {
+    let mut child = std::process::Command::new("git")
+        .current_dir(checkout)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), records.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn reviewed_task_conflict_protected_files_show_only_metadata() {
+    use std::fmt::Write as _;
+
+    let f = RemovalFixture::new("task-conflict-metadata");
+    let checkout = Path::new(f.tree["path"].as_str().unwrap());
+    let selection = json!({"projectId":f.project["id"],"projectPath":f.project["path"],"branch":f.tree["branch"],"path":f.tree["path"],"identity":f.tree["identity"]});
+    std::fs::create_dir(checkout.join("nested")).unwrap();
+    let sample = "Synthetic conflict fixture";
+    let protected = ["nested/identity", "nested/ordinary.txt"];
+    std::fs::write(checkout.join(protected[0]), sample).unwrap();
+    std::fs::write(
+        checkout.join(protected[1]),
+        format!("-----BEGIN PRIVATE KEY-----\n{sample}\n"),
+    )
+    .unwrap();
+    let base = run_test_git(checkout, &["rev-parse", "HEAD:tracked.txt"]);
+    let base = std::str::from_utf8(&base).unwrap().trim();
+    let mut records = String::new();
+    for path in protected {
+        let saved = run_test_git(checkout, &["hash-object", "-w", path]);
+        let saved = std::str::from_utf8(&saved).unwrap().trim();
+        writeln!(records, "100644 {base} 2\t{path}\n100644 {saved} 3\t{path}").unwrap();
+    }
+    write_task_index(checkout, &records);
+    let before = run_test_git(checkout, &["ls-files", "-u"]);
+    assert!(!before.is_empty());
+    let status = call(
+        &f.app,
+        "project_task_status",
+        json!({"selection":selection}),
+    )
+    .unwrap();
+    assert!(!status.to_string().contains(sample));
+    for path in protected {
+        assert!(
+            status["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == path)
+        );
+        for approved in [None, Some("stale approval")] {
+            let error = call(
+                &f.app,
+                "project_task_conflict_resolution",
+                json!({"selection":selection,"path":path,"approved":approved}),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("This file cannot be previewed."));
+            assert!(!error.to_string().contains(sample));
+        }
+    }
+    assert_eq!(run_test_git(checkout, &["ls-files", "-u"]), before);
+}
+
 #[test]
 fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
     let f = RemovalFixture::new("task-reviewed-resolution");
@@ -553,14 +620,7 @@ fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
         use std::fmt::Write as _;
         writeln!(records, "100644 {}\tlarge/file-{idx:04}.txt", oid(&ours)).unwrap();
     }
-    let mut child = std::process::Command::new("git")
-        .current_dir(checkout)
-        .args(["update-index", "--index-info"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(&mut child.stdin.take().unwrap(), records.as_bytes()).unwrap();
-    assert!(child.wait().unwrap().success());
+    write_task_index(checkout, &records);
     let action = |approved: Option<&str>| {
         call(
             &f.app,

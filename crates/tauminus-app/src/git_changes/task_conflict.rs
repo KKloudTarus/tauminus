@@ -4,7 +4,7 @@
 use crate::ProjectScope;
 use crate::git_changes::{
     GitChanges, GitError, GitHost, GitWriteDispatch, SMALL_OUTPUT, check, check_write,
-    file_snapshot, operand, repo_file,
+    file_snapshot, operand, protected_git_filename, repo_file,
 };
 use crate::ports::{GitIndexTransaction, PathPin, sha256_hex};
 use tauminus_domain::ProjectId;
@@ -34,6 +34,10 @@ impl GitHost<'_> {
         approved: Option<&str>,
         filesystem: std::sync::Arc<dyn crate::ports::ProjectFs>,
     ) -> Result<String, GitError> {
+        let protected = || GitError::Unavailable("This file cannot be previewed.".into());
+        if protected_git_filename(path) {
+            return Err(protected());
+        }
         let unavailable = || {
             GitError::Unavailable(
                 "Choose an unresolved regular text file with a saved resolution of up to 64 KiB."
@@ -80,8 +84,8 @@ impl GitHost<'_> {
         if bytes != file.bytes {
             return Err(changed());
         }
-        if tauminus_domain::project_files::is_private_key(path, &file.bytes) {
-            return Err(unavailable());
+        if tauminus_domain::project_files::is_private_key("", &file.bytes) {
+            return Err(protected());
         }
         let contents = std::str::from_utf8(&file.bytes).map_err(|_| unavailable())?;
         if contents

@@ -804,6 +804,12 @@ fn operand(family: OsFamily, path: &str) -> Result<String, GitPathError> {
     })
 }
 
+/// Git reports normalized repository-relative paths, while the classifier expects a basename.
+fn protected_git_filename(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    tauminus_domain::project_files::is_private_key(name, &[])
+}
+
 async fn mutate<T, F>(
     state: Arc<ProjectGitState>,
     work: impl FnOnce(Arc<ProjectGitState>, watch::Receiver<bool>) -> F + Send + 'static,
@@ -1839,11 +1845,7 @@ impl<'a> GitHost<'a> {
         use tauminus_domain::project_files::is_private_key;
         let protected = || GitError::Unavailable("This file cannot be previewed.".into());
         let names = [Some(diff.path.as_str()), diff.orig_path.as_deref()];
-        if names
-            .into_iter()
-            .flatten()
-            .any(|p| is_private_key(p.rsplit('/').next().unwrap_or(p), &[]))
-        {
+        if names.into_iter().flatten().any(protected_git_filename) {
             return Err(protected());
         }
         if !matches!(&diff.content, DiffContent::Patch { hunks, .. } if !hunks.is_empty()) {
