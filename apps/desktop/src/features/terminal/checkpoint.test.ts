@@ -6,6 +6,9 @@ import { Terminal } from "@xterm/headless";
 import { expect, it } from "vitest";
 import inputModes from "../../../../../ci/fixtures/terminal/input-modes-checkpoint.json";
 import checkpoint from "../../../../../ci/fixtures/terminal/combining-checkpoint.json";
+import reverseWrap from "../../../../../ci/fixtures/terminal/reverse-wrap-checkpoints.json";
+import sparse from "../../../../../ci/fixtures/terminal/sparse-resize-checkpoint.json";
+import { sameScreen } from "./screen-compare.ts";
 
 function terminal(): Terminal {
   const term = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
@@ -16,6 +19,47 @@ function terminal(): Terminal {
 
 const write = (term: Terminal, data: string) => new Promise<void>((done) => term.write(data, done));
 
+function viewport(term: Terminal) {
+  const buffer = term.buffer.active;
+  return {
+    grid: [term.cols, term.rows],
+    buffer: buffer.type,
+    cursor: [buffer.cursorX, buffer.cursorY],
+    modes: term.modes,
+    rows: Array.from({ length: term.rows }, (_row, y) => {
+      const line = buffer.getLine(buffer.baseY + y)!;
+      return [
+        line.isWrapped,
+        Array.from({ length: term.cols }, (_, x) => {
+          const cell = line.getCell(x)!;
+          return [cell.getChars(), cell.getWidth(), cell.getFgColor(), cell.getBgColor()];
+        }),
+      ];
+    }),
+  };
+}
+
+it.each(reverseWrap.stages.map((_, index) => index))(
+  "restores reverse-wrap checkpoint %i and follows the next write in xterm",
+  async (index) => {
+    const live = terminal();
+    const returning = terminal();
+    try {
+      for (const term of [live, returning]) term.resize(reverseWrap.cols, reverseWrap.rows);
+      const history = reverseWrap.stages.slice(0, index + 1).map((stage) => stage.output);
+      await write(live, history.join(""));
+      await write(returning, reverseWrap.stages[index]!.checkpoint);
+      expect(viewport(returning)).toEqual(viewport(live));
+      const next = reverseWrap.stages[index + 1]?.output ?? "\b+NEXT";
+      await Promise.all([live, returning].map((term) => write(term, next)));
+      expect(viewport(returning)).toEqual(viewport(live));
+    } finally {
+      live.dispose();
+      returning.dispose();
+    }
+  },
+);
+
 function screen(term: Terminal) {
   const buffer = term.buffer.active;
   const line = buffer.getLine(0)!;
@@ -25,6 +69,32 @@ function screen(term: Terminal) {
   });
   return [buffer.type, buffer.cursorX, buffer.cursorY, cells];
 }
+
+it("recovers sparse cells on both sides of a resize inside a cursor address", async () => {
+  const live = terminal();
+  const returning = terminal();
+  try {
+    await write(live, sparse.before + "\r".repeat(65_537) + sparse.beforeResize);
+    live.resize(sparse.cols, sparse.rows);
+    await write(live, sparse.afterResize);
+    returning.resize(sparse.cols, sparse.rows);
+    await write(returning, sparse.checkpoint);
+    expect(sameScreen(live, returning)).toBe(true);
+    expect(returning.modes).toEqual(live.modes);
+    expect(returning.modes.bracketedPasteMode).toBe(true);
+    expect(returning.buffer.active.cursorY).toBe(299);
+    expect(returning.buffer.active.getLine(0)?.translateToString(true)).toBe("BEFORE");
+    expect(returning.buffer.active.getLine(299)?.getCell(395)?.getChars()).toBe("A");
+    expect(returning.buffer.active.getLine(299)?.getCell(394)?.getChars()).toBe("");
+    await Promise.all([live, returning].map((view) => write(view, sparse.next)));
+    expect(sameScreen(live, returning)).toBe(true);
+    expect(returning.buffer.active.getLine(299)?.getCell(80)?.getChars()).toBe("l");
+    expect(returning.buffer.active.cursorX).toBe(84);
+  } finally {
+    live.dispose();
+    returning.dispose();
+  }
+});
 
 it("restores the host checkpoint with the same combining cells and next write as live xterm", async () => {
   const live = terminal();
@@ -49,28 +119,32 @@ it("restores paste, focus and mouse modes before the next write in xterm", async
   try {
     await write(live, inputModes.output);
     await write(restored, inputModes.checkpoint);
-    for (const term of [live, restored]) {
-      expect(term.modes).toMatchObject({
-        bracketedPasteMode: true,
-        mouseTrackingMode: "vt200",
-        sendFocusMode: true,
-      });
-      const replies: string[] = [];
-      const subscription = term.onData((data) => replies.push(data));
-      await write(term, "\x1b[?1006$p\x08!");
-      subscription.dispose();
-      expect(replies.join("")).toBe("\x1b[?1006;1$y");
-      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("read!");
-    }
+    await Promise.all(
+      [live, restored].map(async (term) => {
+        expect(term.modes).toMatchObject({
+          bracketedPasteMode: true,
+          mouseTrackingMode: "vt200",
+          sendFocusMode: true,
+        });
+        const replies: string[] = [];
+        const subscription = term.onData((data) => replies.push(data));
+        await write(term, "\x1b[?1006$p\x08!");
+        subscription.dispose();
+        expect(replies.join("")).toBe("\x1b[?1006;1$y");
+        expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("read!");
+      }),
+    );
     expect(screen(restored)).toEqual(screen(live));
-    for (const term of [live, restored]) {
-      await write(term, "\x1b[?9;1016;1004;2004l");
-      expect(term.modes).toMatchObject({
-        bracketedPasteMode: false,
-        mouseTrackingMode: "none",
-        sendFocusMode: false,
-      });
-    }
+    await Promise.all(
+      [live, restored].map(async (term) => {
+        await write(term, "\x1b[?9;1016;1004;2004l");
+        expect(term.modes).toMatchObject({
+          bracketedPasteMode: false,
+          mouseTrackingMode: "none",
+          sendFocusMode: false,
+        });
+      }),
+    );
   } finally {
     live.dispose();
     restored.dispose();

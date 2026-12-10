@@ -476,6 +476,117 @@ async fn exercise_screen_recovery() {
     assert!(view.next_frame().await.is_err());
 }
 
+async fn screen_server(
+    sessions: Arc<SessionManager>,
+    session: SessionId,
+    connections: usize,
+) -> (WatchHost, WatchTarget, std::net::SocketAddr, JoinHandle<()>) {
+    let host = WatchHost::install(sessions, roots(), vec![cert(HOST)], key(HOST_KEY)).unwrap();
+    let grant = host.allow(&cert(PHONE), session).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = host.clone();
+    let serving = tokio::spawn(async move {
+        for _ in 0..connections {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = server.serve(socket).await;
+        }
+    });
+    (host, grant, addr, serving)
+}
+
+async fn connect_phone_screen(
+    addr: std::net::SocketAddr,
+    grant: WatchTarget,
+) -> io::Result<(tauminus_app::ScreenSnapshot, WatchScreen)> {
+    WatchScreen::connect(
+        TcpStream::connect(addr).await?,
+        ServerName::try_from("localhost").unwrap(),
+        roots(),
+        vec![cert(PHONE)],
+        key(PHONE_KEY),
+        grant,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn tls_reverse_wrap_checkpoints_match_xterm_and_follow_the_original_session() {
+    timeout(Duration::from_secs(30), async {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../ci/fixtures/terminal/reverse-wrap-checkpoints.json"
+        )).unwrap();
+        let stages = fixture["stages"].as_array().unwrap();
+        let grid = tauminus_domain::TerminalSize::new(
+            fixture["cols"].as_u64().unwrap().try_into().unwrap(),
+            fixture["rows"].as_u64().unwrap().try_into().unwrap(),
+        ).unwrap();
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let mut target = session(&sessions);
+        let (host, grant, addr, serving) = screen_server(sessions, target.id, stages.len() + 2).await;
+        let connect = || connect_phone_screen(addr, grant);
+        let (_, mut view) = connect().await.unwrap();
+        target.events.send(TerminalEvent::Resized(grid)).await.unwrap();
+        assert!(matches!(view.next_frame().await.unwrap(), WatchScreenFrame::Grid(size) if size == grid));
+        for (index, stage) in stages.iter().enumerate() {
+            let bytes = stage["output"].as_str().unwrap().as_bytes();
+            target.emit(bytes).await;
+            assert!(matches!(view.next_frame().await.unwrap(), WatchScreenFrame::Bytes(actual) if actual == bytes));
+            drop(view);
+            if index == 0 {
+                // Evict the input that created the wrapped lines from the recent byte ring.
+                target.emit(&vec![b'\r'; RECENT_OUTPUT + 1]).await;
+            }
+            let (snapshot, returning) = connect().await.unwrap();
+            assert_eq!(snapshot.size, grid);
+            assert!(snapshot.utf8_prefix.is_empty());
+            assert_eq!(snapshot.contents, stage["checkpoint"].as_str().unwrap());
+            view = returning;
+        }
+        target.emit(b"\x08+NEXT").await;
+        assert!(matches!(view.next_frame().await.unwrap(), WatchScreenFrame::Bytes(bytes) if bytes == b"\x08+NEXT"));
+        host.revoke(&cert(PHONE)).await;
+        assert!(view.next_frame().await.is_err());
+        assert!(connect().await.is_err());
+        serving.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_sparse_resize_rejoins_after_the_original_bytes_have_left_history() {
+    use tauminus_domain::TerminalSize;
+    timeout(Duration::from_secs(30), async {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../ci/fixtures/terminal/sparse-resize-checkpoint.json"
+        )).unwrap();
+        let grid = TerminalSize::new(400, 300).unwrap();
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let mut target = session(&sessions);
+        let (host, grant, addr, serving) = screen_server(sessions, target.id, 3).await;
+        let connect = || connect_phone_screen(addr, grant);
+        let (_, original) = connect().await.unwrap();
+        drop(original);
+        target.emit(fixture["before"].as_str().unwrap().as_bytes()).await;
+        for _ in 0..5 {
+            target.emit(&[b'\r'; RECENT_OUTPUT]).await;
+        }
+        target.emit(fixture["beforeResize"].as_str().unwrap().as_bytes()).await;
+        target.events.send(TerminalEvent::Resized(grid)).await.unwrap();
+        target.emit(fixture["afterResize"].as_str().unwrap().as_bytes()).await;
+        let (snapshot, mut returning) = connect().await.unwrap();
+        assert_eq!(snapshot.size, grid);
+        assert_eq!(snapshot.contents, fixture["checkpoint"].as_str().unwrap());
+        assert!(snapshot.utf8_prefix.is_empty());
+        let next = fixture["next"].as_str().unwrap().as_bytes();
+        target.emit(next).await;
+        assert!(matches!(returning.next_frame().await.unwrap(), WatchScreenFrame::Bytes(bytes) if bytes == next));
+        host.revoke(&cert(PHONE)).await;
+        assert!(returning.next_frame().await.is_err());
+        assert!(connect().await.is_err());
+        serving.await.unwrap();
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn blocked_screen_write_cannot_resume_with_a_replaced_grant() {
     use std::future::{Future, poll_fn};

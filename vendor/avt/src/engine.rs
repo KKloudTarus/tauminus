@@ -25,7 +25,8 @@ pub(crate) struct Engine {
     cols: usize,
     rows: usize,
     primary_buffer: Buffer,
-    alternate_buffer: Buffer,
+    alternate_buffer: Option<Buffer>,
+    primary_only: bool,
     active: ScreenKind,
     scrollback_limit: Option<usize>,
     cursor: Cursor,
@@ -199,10 +200,19 @@ impl<'a> Screen<'a> {
 
 impl Engine {
     pub fn new((cols, rows): (usize, usize), scrollback_limit: Option<usize>) -> Self {
+        Self::with_buffer_limit((cols, rows), scrollback_limit, false)
+    }
+
+    pub(crate) fn with_buffer_limit(
+        (cols, rows): (usize, usize),
+        scrollback_limit: Option<usize>,
+        primary_only: bool,
+    ) -> Self {
         assert!(cols > 0 && rows > 0, "terminal size must be at least 1x1");
 
         let primary_buffer = Buffer::new(cols, rows, scrollback_limit, Pen::default());
-        let alternate_buffer = Buffer::new(cols, rows, Some(0), Pen::default());
+        let alternate_buffer =
+            (!primary_only).then(|| Buffer::new(cols, rows, Some(0), Pen::default()));
 
         Engine {
             checkpoint_available: true,
@@ -211,6 +221,7 @@ impl Engine {
             rows,
             primary_buffer,
             alternate_buffer,
+            primary_only,
             active: ScreenKind::Primary,
             scrollback_limit,
             tabs: Tabs::new(cols),
@@ -247,15 +258,21 @@ impl Engine {
     pub fn anchor_at(&mut self, position: Position) -> Option<Anchor> {
         match position.screen {
             ScreenKind::Primary => self.primary_buffer.anchor_at(position.col, position.row),
-            ScreenKind::Alternate => self.alternate_buffer.anchor_at(position.col, position.row),
+            ScreenKind::Alternate => self
+                .alternate_buffer
+                .as_mut()?
+                .anchor_at(position.col, position.row),
         }
     }
 
     pub fn resolve(&self, anchor: &Anchor) -> Option<Position> {
-        for (screen, contents) in [
-            (ScreenKind::Primary, &self.primary_buffer),
-            (ScreenKind::Alternate, &self.alternate_buffer),
-        ] {
+        for (screen, contents) in std::iter::once((ScreenKind::Primary, &self.primary_buffer))
+            .chain(
+                self.alternate_buffer
+                    .as_ref()
+                    .map(|buffer| (ScreenKind::Alternate, buffer)),
+            )
+        {
             if let Some((col, row)) = contents.resolve(anchor) {
                 return Some(Position { screen, col, row });
             }
@@ -268,7 +285,10 @@ impl Engine {
     fn active_buffer(&self) -> &Buffer {
         match self.active {
             ScreenKind::Primary => &self.primary_buffer,
-            ScreenKind::Alternate => &self.alternate_buffer,
+            ScreenKind::Alternate => self
+                .alternate_buffer
+                .as_ref()
+                .expect("active alternate buffer"),
         }
     }
 
@@ -276,7 +296,10 @@ impl Engine {
     fn active_buffer_mut(&mut self) -> &mut Buffer {
         match self.active {
             ScreenKind::Primary => &mut self.primary_buffer,
-            ScreenKind::Alternate => &mut self.alternate_buffer,
+            ScreenKind::Alternate => self
+                .alternate_buffer
+                .as_mut()
+                .expect("active alternate buffer"),
         }
     }
 
@@ -309,7 +332,7 @@ impl Engine {
             self.preceding_print = false;
         }
         match *function {
-            Bs => self.bs(),
+            Bs => self.bs(observer),
 
             Cbt(n) => self.cbt(n),
 
@@ -417,7 +440,7 @@ impl Engine {
 
     pub fn pop_evicted(&mut self) -> Option<Line> {
         if self.active == ScreenKind::Alternate {
-            while self.alternate_buffer.pop_evicted().is_some() {}
+            while self.active_buffer_mut().pop_evicted().is_some() {}
         }
 
         self.primary_buffer.pop_evicted()
@@ -574,9 +597,13 @@ impl Engine {
 
     fn switch_to_alternate_buffer(&mut self, observer: &mut impl Effects) {
         if let ScreenKind::Primary = self.active {
+            if self.primary_only {
+                self.checkpoint_available = false;
+                return;
+            }
             self.primary_cursor = (self.cursor.col, self.cursor.row);
             self.active = ScreenKind::Alternate;
-            self.alternate_buffer = Buffer::new(self.cols, self.rows, Some(0), self.pen);
+            self.alternate_buffer = Some(Buffer::new(self.cols, self.rows, Some(0), self.pen));
             observer.dirty(0..self.rows);
         }
     }
@@ -656,7 +683,7 @@ impl Engine {
     }
 
     fn hard_reset(&mut self, observer: &mut impl Effects) {
-        *self = Self::new(self.size(), self.scrollback_limit);
+        *self = Self::with_buffer_limit(self.size(), self.scrollback_limit, self.primary_only);
         observer.dirty(0..self.rows);
     }
 
@@ -691,8 +718,11 @@ impl Engine {
             assert!(saved.cursor_row < self.rows);
         }
 
-        let buffers = std::iter::once(&self.primary_buffer)
-            .chain((self.active == ScreenKind::Alternate).then_some(&self.alternate_buffer));
+        let buffers = std::iter::once(&self.primary_buffer).chain(
+            self.alternate_buffer
+                .iter()
+                .filter(|_| self.active == ScreenKind::Alternate),
+        );
 
         for buffer in buffers {
             assert_eq!(buffer.view().len(), self.rows);
@@ -726,6 +756,7 @@ impl Engine {
         assert_eq!(self.insert_mode, other.insert_mode);
         assert_eq!(self.origin_mode, other.origin_mode);
         assert_eq!(self.auto_wrap_mode, other.auto_wrap_mode);
+        assert_eq!(self.reverse_wrap, other.reverse_wrap);
         assert_eq!(self.new_line_mode, other.new_line_mode);
         assert_eq!(self.cursor_keys_mode, other.cursor_keys_mode);
         assert_eq!(self.top_margin, other.top_margin);
@@ -733,17 +764,28 @@ impl Engine {
         assert_eq!(self.primary_saved_cursor, other.primary_saved_cursor);
         assert_eq!(self.alternate_saved_cursor, other.alternate_saved_cursor);
 
-        assert_eq!(
-            self.primary_buffer.view().collect::<Vec<_>>(),
-            other.primary_buffer.view().collect::<Vec<_>>()
-        );
+        for (row, (left, right)) in self
+            .primary_buffer
+            .view()
+            .zip(other.primary_buffer.view())
+            .enumerate()
+        {
+            for (col, (a, b)) in left.cells().iter().zip(right.cells()).enumerate() {
+                assert_eq!(a, b, "primary cell ({col},{row})");
+            }
+            assert_eq!(
+                left.is_wrapped(),
+                right.is_wrapped(),
+                "primary wrap at row {row}"
+            );
+        }
 
         if self.active == ScreenKind::Alternate {
             assert_eq!(self.primary_cursor, other.primary_cursor);
 
             assert_eq!(
-                self.alternate_buffer.view().collect::<Vec<_>>(),
-                other.alternate_buffer.view().collect::<Vec<_>>()
+                self.active_buffer().view().collect::<Vec<_>>(),
+                other.active_buffer().view().collect::<Vec<_>>()
             );
         }
     }
@@ -756,8 +798,11 @@ impl Engine {
         self.primary_buffer
             .assert_execution_equivalent(&other.primary_buffer);
 
-        self.alternate_buffer
-            .assert_execution_equivalent(&other.alternate_buffer);
+        match (&self.alternate_buffer, &other.alternate_buffer) {
+            (Some(a), Some(b)) => a.assert_execution_equivalent(b),
+            (None, None) => (),
+            _ => panic!("alternate buffer allocation differs"),
+        }
     }
 
     fn print(&mut self, mut ch: char, observer: &mut impl Effects) {
@@ -815,6 +860,15 @@ impl Engine {
         let row = self.cursor.row;
         let pen = self.pen;
 
+        if self.cursor.col < self.cols {
+            // A wide glyph wrapped early. xterm leaves an empty cell here,
+            // even if this row previously held a printed character at its edge.
+            let col = self.cursor.col;
+            let cols = self.cols;
+            self.active_buffer_mut()[row].clear(col..cols, &pen);
+            observer.dirty(row..row + 1);
+        }
+
         if row == self.bottom_margin {
             let range = self.top_margin..self.bottom_margin + 1;
 
@@ -856,16 +910,33 @@ impl Engine {
         self.cursor.col = self.cols - 1;
     }
 
-    fn bs(&mut self) {
-        // The model does not implement xterm's reverse-wrap cursor and line edits.
-        // Turning DECRLM off later cannot undo an already divergent edit.
-        if self.reverse_wrap {
-            self.checkpoint_available = false;
+    fn bs(&mut self, observer: &mut impl Effects) {
+        self.cursor.row = self
+            .cursor
+            .row
+            .clamp(self.actual_top_margin(), self.actual_bottom_margin());
+        if !self.reverse_wrap {
+            self.cursor.col = self.cursor.col.min(self.cols - 1);
         }
-        if self.cursor.col == self.cols {
-            self.move_cursor_to_rel_col(-2);
-        } else {
-            self.move_cursor_to_rel_col(-1);
+        if self.cursor.col > 0 {
+            self.cursor.col -= 1;
+            return;
+        }
+        let row = self.cursor.row;
+        if self.reverse_wrap
+            && row > self.top_margin
+            && row <= self.bottom_margin
+            && self.active_buffer()[row - 1].wrapped
+        {
+            // avt records the soft break on the preceding row. A printed
+            // space and the tail of a wide glyph both occupy the last column.
+            let last = self.cols - 1;
+            let preceding = &mut self.active_buffer_mut()[row - 1];
+            preceding.wrapped = false;
+            let empty = preceding[last].is_empty();
+            self.cursor.col = last.saturating_sub(usize::from(empty));
+            self.cursor.row -= 1;
+            observer.dirty(row - 1..row + 1);
         }
     }
 
@@ -875,10 +946,13 @@ impl Engine {
 
     fn lf(&mut self, observer: &mut impl Effects) {
         self.move_cursor_down_with_scroll(observer);
-
-        if self.new_line_mode {
-            self.cursor.col = 0;
-        }
+        // LF cancels pending wrap even at the bottom margin, where the
+        // cursor stays on its row and the buffer scrolls beneath it.
+        self.cursor.col = if self.new_line_mode {
+            0
+        } else {
+            self.cursor.col.min(self.cols - 1)
+        };
     }
 
     fn cr(&mut self) {
@@ -1402,11 +1476,33 @@ impl Engine {
     pub fn dump(&self) -> Vec<Function> {
         let primary_ctx = &self.primary_saved_cursor;
         let alternate_ctx = &self.alternate_saved_cursor;
+        // Switching into a fresh alternate buffer can leave its cursor just
+        // past a genuinely empty last cell. Reprinting a space there would
+        // change that cell; the switch itself restores the pending wrap.
+        let initial_alt_pen = self.active_buffer()[(0, 0)].pen();
+        let inherited_wrap = self.active == ScreenKind::Alternate
+            && self.cursor.col == self.cols
+            && self.primary_cursor == (self.cursor.col, self.cursor.row)
+            && !self.origin_mode
+            && self.top_margin == 0
+            && self.bottom_margin == self.rows - 1
+            && alternate_ctx.is_default()
+            && self.active_buffer().view().all(|line| {
+                !line.is_wrapped()
+                    && line
+                        .cells()
+                        .iter()
+                        .all(|cell| cell.is_empty() && cell.pen() == initial_alt_pen)
+            });
 
         // 1. dump primary screen buffer
 
         let mut funs = Vec::new();
-        dump_buffer(&self.primary_buffer, &mut funs);
+        if self.primary_only && !self.primary_buffer.view().any(Line::is_wrapped) {
+            dump_unwrapped_buffer(&self.primary_buffer, &mut funs);
+        } else {
+            dump_buffer(&self.primary_buffer, &mut funs);
+        }
 
         // 2. setup tab stops
 
@@ -1433,7 +1529,12 @@ impl Engine {
         }
 
         // Reset the pen before switching: the alternate buffer is created with it.
-        funs.push(to_sgr(&Pen::default()));
+        let fill = if inherited_wrap {
+            *initial_alt_pen
+        } else {
+            Pen::default()
+        };
+        funs.push(to_sgr(&fill));
 
         // 4. dump alternate screen buffer
 
@@ -1442,12 +1543,12 @@ impl Engine {
             funs.push(Function::Decset(DecModes::one(DecMode::AltScreenBuffer)));
         }
 
-        if self.active == ScreenKind::Alternate {
+        if self.active == ScreenKind::Alternate && !inherited_wrap {
             // move cursor home
             funs.push(Function::Cup(1, 1));
 
             // dump alternate buffer
-            dump_buffer(&self.alternate_buffer, &mut funs);
+            dump_buffer(self.active_buffer(), &mut funs);
         }
 
         // 5. configure the alternate saved cursor while its buffer is active
@@ -1521,17 +1622,19 @@ impl Engine {
                 row -= self.top_margin;
                 funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
             }
-        } else {
+        } else if !inherited_wrap {
             funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
         }
 
-        dump_pending_wrap(
-            self.active_buffer(),
-            self.cursor.col,
-            self.cursor.row,
-            self.cols,
-            &mut funs,
-        );
+        if !inherited_wrap {
+            dump_pending_wrap(
+                self.active_buffer(),
+                self.cursor.col,
+                self.cursor.row,
+                self.cols,
+                &mut funs,
+            );
+        }
 
         // configure pen
         funs.push(to_sgr(&self.pen));
@@ -1589,6 +1692,7 @@ impl Engine {
         }
 
         for mode in [
+            self.reverse_wrap.then_some(DecMode::ReverseWrap),
             self.mouse_protocol,
             self.mouse_encoding,
             self.focus_events.then_some(DecMode::FocusEvents),
@@ -1603,7 +1707,16 @@ impl Engine {
     }
 
     pub fn checkpoint_available(&self) -> bool {
-        self.checkpoint_available && !self.reverse_wrap
+        self.checkpoint_available
+    }
+
+    pub(crate) fn set_primary_only(&mut self, primary_only: bool) {
+        if primary_only {
+            assert_eq!(self.active, ScreenKind::Primary);
+            // Each entry into the alternate screen creates a fresh buffer.
+            self.alternate_buffer = None;
+        }
+        self.primary_only = primary_only;
     }
 }
 
@@ -1634,12 +1747,48 @@ fn dump_pending_wrap(
     }
 }
 
+// On a large unwrapped screen, skip untouched cells with CUP. Printing
+// spaces up to a distant label would change those cells in the receiver.
+fn dump_unwrapped_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
+    let mut pen = Pen::default();
+    for (row, line) in buffer.view().enumerate() {
+        let mut col = 0;
+        for run in line
+            .cells()
+            .chunk_by(|a, b| a.is_empty() == b.is_empty() && a.pen() == b.pen())
+        {
+            if !run[0].is_default() {
+                funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
+                if let Some(sgr) = to_sgr_diff(&pen, run[0].pen()) {
+                    funs.push(sgr);
+                    pen = *run[0].pen();
+                }
+                if run[0].is_empty() {
+                    funs.push(Function::Ech(as_u16(run.len())));
+                } else {
+                    dump_cells(run, funs);
+                }
+            }
+            col += run.len();
+        }
+    }
+}
+
 fn dump_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
     let cutoff = buffer.occupied_prefix_len(false);
     let last = buffer.rows - 1;
     let mut pen = Pen::default();
 
     for (i, line) in buffer.view().take(cutoff).enumerate() {
+        if i > 0 && buffer[i - 1].wrapped && !line.wrapped && line.is_blank() {
+            // An erased continuation still participates in reverse wrap. CR/LF
+            // alone would cancel the pending wrap before entering this row.
+            if let Some(sgr) = to_sgr_diff(&pen, &Pen::default()) {
+                funs.push(sgr);
+                pen = Pen::default();
+            }
+            funs.extend([Function::Print(' '), Function::Cr, Function::Ech(1)]);
+        }
         for cells in line.dump_chunks() {
             if cells[0].pen() != &pen {
                 if let Some(sgr) = to_sgr_diff(&pen, cells[0].pen()) {
@@ -1655,6 +1804,24 @@ fn dump_buffer(buffer: &Buffer, funs: &mut Vec<Function>) {
         if i < last && !line.wrapped {
             funs.push(Function::Cr);
             funs.push(Function::Lf);
+        }
+    }
+    // Printing across a hole establishes wrap links but would turn empty
+    // cells into literal spaces. Restore their occupancy after painting.
+    for (row, line) in buffer.view().take(cutoff).enumerate() {
+        let mut col = 0;
+        for run in line.cells()[..line.dump_len()]
+            .chunk_by(|a, b| a.is_empty() == b.is_empty() && a.pen() == b.pen())
+        {
+            if run[0].is_empty() {
+                funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
+                if let Some(sgr) = to_sgr_diff(&pen, run[0].pen()) {
+                    funs.push(sgr);
+                    pen = *run[0].pen();
+                }
+                funs.push(Function::Ech(as_u16(run.len())));
+            }
+            col += run.len();
         }
     }
 }
@@ -1750,6 +1917,18 @@ fn dump_cells(cells: &[Cell], funs: &mut Vec<Function>) {
 
     while i < cells.len() {
         let cell = &cells[i];
+        if cell.occupancy() == Occupancy::WideTail {
+            i += 1;
+            continue;
+        }
+        if crate::is_combining(cell.char()) {
+            // A standalone combining scalar must not join the preceding
+            // printed cell in the checkpoint stream.
+            funs.push(to_sgr(cell.pen()));
+            funs.extend(cell.chars().map(Function::Print));
+            i += 1;
+            continue;
+        }
         let mut run_len = 1;
 
         while i + run_len < cells.len() && cells[i + run_len] == *cell {
@@ -2098,12 +2277,11 @@ mod tests {
     }
 
     #[test]
-    fn ed2_counts_styled_blanks_but_not_default_spaces_as_occupied() {
+    fn ed2_counts_a_printed_space_as_occupied_with_or_without_style() {
         for style in ["0", "31", "41", "1", "2", "3", "4", "5", "7", "9"] {
             let mut terminal = Terminal::with_scrollback(6, 5, None).unwrap();
             terminal.feed(format!("one\x1b[4;1H\x1b[{style}m \x1b[0m\x1b[2J"));
-            let preserved = if style == "0" { 1 } else { 4 };
-            assert_eq!(terminal.primary_screen().all_lines().count(), 5 + preserved);
+            assert_eq!(terminal.primary_screen().all_lines().count(), 9);
 
             assert!(
                 terminal
@@ -2359,6 +2537,32 @@ mod tests {
         term.execute(Bs);
 
         assert_eq!(text(&term), "abcd\n|ef");
+    }
+
+    #[test]
+    fn reverse_backspace_obeys_soft_wraps_and_scroll_margins() {
+        for (input, expected) in [
+            ("abcdE\r", (3, 0)),                       // soft wrap
+            ("abc E\r", (3, 0)),                       // printed space
+            ("ab界E\r", (3, 0)),                       // wide tail
+            ("abc界\r", (2, 0)),                       // early wide wrap
+            ("abcd", (3, 0)),                          // pending wrap
+            ("abcd\r\n", (0, 1)),                      // hard break
+            ("abcdE\r\x1b[2;3r\x1b[2;1H", (0, 1)),     // scroll top
+            ("abcdefghI\r\x1b[1;2r\x1b[3;1H", (0, 2)), // below scroll bottom
+        ] {
+            let mut live = Terminal::new(4, 3).unwrap();
+            live.feed(input);
+            live.feed("\x1b[?45h");
+            let mut restored = Terminal::new(4, 3).unwrap();
+            restored.feed(live.dump().as_str());
+            for term in [&mut live, &mut restored] {
+                term.feed("\x08");
+                assert_eq!(term.cursor().position(), Some(expected), "{input:?}");
+                term.feed("!");
+            }
+            assert_eq!(live.dump(), restored.dump(), "{input:?}");
+        }
     }
 
     #[test]
@@ -2874,7 +3078,7 @@ mod tests {
         term.execute(Ech(10));
 
         assert_eq!(text(&term), "abc|\nijkl");
-        assert_eq!(wrapped(&term), vec![false, false]);
+        assert_eq!(wrapped(&term), vec![true, false]);
 
         term.execute([Cuf(3), Ech(0)]);
 
@@ -3073,9 +3277,9 @@ mod tests {
             terminal.execute(Cup(3, 4));
             terminal.feed("界");
             terminal.engine.verify();
-            let expected = format!("{source}界");
+            let expected = "abc 界";
             assert_eq!(wrapped(&terminal), [false, true, false, false]);
-            assert_eq!(terminal.screen().text(), ["", &expected, ""]);
+            assert_eq!(terminal.screen().text(), ["", expected, ""]);
             assert_eq!(terminal.cursor().position(), Some((2, 2)));
             terminal.resize(8, 4);
             terminal.engine.verify();
@@ -3196,27 +3400,28 @@ mod tests {
     }
 
     #[test]
-    fn wide_char_wrap_preserves_occupied_last_column() {
+    fn early_wide_wrap_clears_the_previously_occupied_edge_like_xterm() {
         let mut term = Terminal::with_scrollback(4, 2, None).unwrap();
 
         term.feed("abcz");
         term.execute([Cup(1, 4), Print('界')]);
 
         assert_eq!(term.cursor().position().unwrap(), (2, 1));
-        assert_eq!(text(&term), "abcz\n界|");
+        assert_eq!(text(&term), "abc\n界|");
         assert_eq!(wrapped(&term), vec![true, false]);
 
         let row0 = term.screen().line(0).unwrap();
         let row1 = term.screen().line(1).unwrap();
 
-        assert_eq!(row0.text(), "abcz");
+        assert_eq!(row0.text(), "abc ");
+        assert!(row0.cells()[3].is_empty());
 
         assert_eq!(
             row0.cells()
                 .iter()
                 .map(|cell| (cell.char(), cell.width()))
                 .collect::<Vec<_>>(),
-            vec![('a', 1), ('b', 1), ('c', 1), ('z', 1),]
+            vec![('a', 1), ('b', 1), ('c', 1), (' ', 1),]
         );
 
         assert_eq!(row1.text(), "界  ");

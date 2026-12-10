@@ -1328,7 +1328,7 @@ impl<S: OutputSink> Pump<S> {
     }
 
     fn can_buffer_desktop(&self) -> bool {
-        self.has_devices() && lock(&self.control.screen).can_recover()
+        self.has_devices() && lock(&self.control.screen).can_buffer_desktop()
     }
 
     fn has_devices(&self) -> bool {
@@ -1556,9 +1556,9 @@ impl<S: OutputSink> Pump<S> {
             return Step::Stop;
         }
         if let Some(size) = grid {
-            // Send the last representable state before crossing the budget. Its
-            // following grid and bytes then arrive on the same desktop channel.
-            if !lock(&self.control.screen).can_resize(size) {
+            // Deliver the last two-buffer checkpoint before growth can make
+            // a future alternate screen unrepresentable on this desktop.
+            if !lock(&self.control.screen).fits_both_buffers(size) {
                 if self.desktop_gapped {
                     let _ = self.recover_desktop();
                 }

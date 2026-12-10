@@ -5852,6 +5852,7 @@ name = "tauminus-runtime"
 version = "0.0.0"
 dependencies = [
  "avt",
+ "serde_json",
  "tauminus-app",
  "tauminus-cli",
  "tauminus-domain",

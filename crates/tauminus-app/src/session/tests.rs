@@ -492,7 +492,7 @@ async fn grid_only_backlog_resumes_in_order_or_reports_one_gap_at_capacity() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reverse_wrap_refuses_both_recovery_paths_and_preserves_the_live_view() {
+async fn reverse_wrap_restores_the_desktop_and_the_returning_view_on_the_same_session() {
     let h = Harness::new(SessionConfig {
         flush_bytes: 1,
         ..config()
@@ -503,19 +503,24 @@ async fn reverse_wrap_refuses_both_recovery_paths_and_preserves_the_live_view() 
     output(&remote, &[b'X'; 80]).await;
     output(&remote, b"Y\r").await;
     settle().await;
-    assert!(matches!(
-        h.sessions.recover_local_screen(id).await,
-        Err(SessionError::ScreenCheckpointUnavailable)
-    ));
-    assert!(matches!(
-        h.sessions.subscribe_screen(id),
-        Err(SessionError::ScreenCheckpointUnavailable)
-    ));
-    assert!(lock(&h.sink.screens).is_empty());
+    h.sessions.recover_local_screen(id).await.unwrap();
+    let (before, _) = h.sessions.subscribe_screen(id).unwrap();
+    assert_eq!(lock(&h.sink.screens)[0].contents, before.contents);
     output(&remote, b"\x08!").await;
     settle().await;
     assert!(h.sink.output().ends_with(b"XY\r\x08!"));
     while !matches!(live.try_recv().unwrap(), ScreenFrame::Bytes(data) if &*data == b"\x08!") {}
+    let (after, mut returning) = h.sessions.subscribe_screen(id).unwrap();
+    let mut replay = avt::Terminal::new(80, 24).unwrap();
+    replay.feed(after.contents.as_str());
+    assert!(replay.screen().line(0).unwrap().text().ends_with('!'));
+    assert_eq!(replay.cursor().position(), Some((80, 0)));
+    output(&remote, b"next").await;
+    assert!(
+        matches!(returning.recv().await.unwrap(), ScreenFrame::Bytes(data) if &*data == b"next")
+    );
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(remote.terminations(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -606,6 +611,41 @@ async fn gapped_desktop_receives_its_previous_screen_before_an_oversized_grid() 
     output(&remote, b"NEXT").await;
     settle().await;
     assert!(h.sink.output().ends_with(b"NEXT"));
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(remote.terminations(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_only_grid_preserves_desktop_delivery_if_an_alternate_screen_follows() {
+    let h = Harness::new(SessionConfig {
+        flush_bytes: 4,
+        watermarks: Watermarks::new(8, 4).unwrap(),
+        ..config()
+    });
+    let (id, remote) = h.open_ok();
+    let (_, _phone) = h.sessions.subscribe_screen(id).unwrap();
+    output(&remote, b"before resize\r").await;
+    output(&remote, &b"\x1b[H.".repeat(5000)).await;
+    settle().await;
+    assert_eq!(h.sink.gaps.load(Ordering::Relaxed), 1);
+    let grid = TerminalSize::new(400, 300).unwrap();
+    remote
+        .events
+        .send(TerminalEvent::Resized(grid))
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(lock(&h.sink.screens).len(), 1);
+    assert_eq!(lock(&h.sink.grids).last().unwrap().1, grid);
+    assert_eq!(h.sessions.subscribe_screen(id).unwrap().0.size, grid);
+    h.sessions.acknowledge(id, h.sink.output().len()).unwrap();
+    output(&remote, b"\x1b[?1049halt").await;
+    settle().await;
+    assert!(h.sink.output().ends_with(b"\x1b[?1049halt"));
+    assert!(matches!(
+        h.sessions.subscribe_screen(id),
+        Err(SessionError::ScreenCheckpointUnavailable)
+    ));
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
     assert_eq!(remote.terminations(), 0);
 }

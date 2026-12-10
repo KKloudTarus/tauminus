@@ -13,9 +13,9 @@ use tokio::sync::broadcast;
 // A resize may expand columns before discarding rows.
 const MODEL_BUDGET: usize = 8 * 1024 * 1024;
 
-fn fits_model(cols: u16, rows: u16) -> bool {
+fn fits_model(cols: u16, rows: u16, buffers: usize) -> bool {
     let row = usize::from(cols) * size_of::<avt::Cell>() + size_of::<avt::Line>();
-    2 * usize::from(rows) * row <= MODEL_BUDGET
+    buffers * usize::from(rows) * row <= MODEL_BUDGET
 }
 
 /// Ordered host screen state at one boundary in the live stream.
@@ -70,7 +70,7 @@ impl ScreenHistory {
             journal: Vec::new(),
             bytes: 0,
             emulator: None,
-            available: fits_model(size.cols(), size.rows()),
+            available: fits_model(size.cols(), size.rows(), 1),
             prefix: Vec::new(),
             last_glyph: String::new(),
             live: None,
@@ -81,10 +81,13 @@ impl ScreenHistory {
         if !self.available || self.emulator.is_some() {
             return;
         }
-        let mut emulator = avt::Terminal::new(
-            usize::from(self.initial.cols()),
-            usize::from(self.initial.rows()),
-        )
+        let cols = self.initial.cols();
+        let rows = self.initial.rows();
+        let mut emulator = if fits_model(cols, rows, 2) {
+            avt::Terminal::new(usize::from(cols), usize::from(rows))
+        } else {
+            avt::Terminal::primary_screen_model(usize::from(cols), usize::from(rows))
+        }
         .expect("TerminalSize guarantees nonzero dimensions");
         for frame in std::mem::take(&mut self.journal) {
             match frame {
@@ -127,6 +130,7 @@ impl ScreenHistory {
     }
 
     pub(super) fn resize(&mut self, size: TerminalSize) {
+        let both_buffers_fit = self.fits_both_buffers(size);
         if !self.can_resize(size) {
             // Even a later shrink cannot reconstruct the discarded terminal state.
             self.available = false;
@@ -144,7 +148,13 @@ impl ScreenHistory {
         if let Some(emulator) = &mut self.emulator {
             emulator.feed(self.last_glyph.as_str());
             self.last_glyph.clear();
+            if !both_buffers_fit {
+                emulator.set_primary_only(true);
+            }
             emulator.resize(usize::from(size.cols()), usize::from(size.rows()));
+            if fits_model(size.cols(), size.rows(), 2) {
+                emulator.set_primary_only(false);
+            }
         } else if self.available {
             self.journal.push(frame.clone());
         }
@@ -153,11 +163,29 @@ impl ScreenHistory {
         }
     }
 
-    pub(super) fn can_resize(&self, size: TerminalSize) -> bool {
+    fn can_resize(&mut self, size: TerminalSize) -> bool {
+        let cols = self.size.cols().max(size.cols());
+        let rows = self.size.rows().max(size.rows());
+        if !self.available || !fits_model(cols, rows, 1) {
+            return false;
+        }
+        if fits_model(cols, rows, 2) {
+            return true;
+        }
+        // Materialize all preceding bytes and grids before deciding which
+        // buffer is active. An inactive alternate is cleared on its next entry.
+        self.materialize();
+        self.emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.active_screen_kind() == avt::ScreenKind::Primary)
+    }
+
+    pub(super) fn fits_both_buffers(&self, size: TerminalSize) -> bool {
         self.available
             && fits_model(
                 self.size.cols().max(size.cols()),
                 self.size.rows().max(size.rows()),
+                2,
             )
     }
 
@@ -172,6 +200,12 @@ impl ScreenHistory {
     pub(super) fn can_recover(&mut self) -> bool {
         self.materialize();
         self.available()
+    }
+
+    pub(super) fn can_buffer_desktop(&mut self) -> bool {
+        // A primary-only checkpoint could become unavailable on the next
+        // alternate-screen switch. Keep the original desktop stream lossless.
+        self.fits_both_buffers(self.size) && self.can_recover()
     }
 
     pub(super) fn has_listeners(&self) -> bool {
@@ -335,36 +369,70 @@ mod tests {
     }
 
     #[test]
-    fn reverse_wrap_refuses_a_checkpoint_before_or_after_the_divergent_write() {
-        let mut history = ScreenHistory::default();
+    fn split_reverse_wrap_mode_restores_the_edit_and_respects_other_checkpoint_limits() {
+        let mut history = ScreenHistory::new(TerminalSize::new(6, 4).unwrap());
+        for byte in b"\x1b[?45habcdefG\r" {
+            history.output(&[*byte]);
+        }
+        assert!(history.can_recover());
         let (_, mut live) = history.subscribe().unwrap();
-        history.output(b"\x1b[?4");
-        history.output(b"5h");
+        history.output(b"\x08!");
+        assert!(matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == b"\x08!"));
+        let screen = history.snapshot().unwrap();
+        let mut restored = avt::Terminal::new(6, 4).unwrap();
+        restored.feed(screen.contents.as_str());
+        assert_eq!(restored.screen().line(0).unwrap().text(), "abcde!");
+        assert_eq!(restored.cursor().position(), Some((6, 0)));
+        history
+            .output("z\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}".as_bytes());
+        assert!(
+            !history.can_recover(),
+            "the bounded glyph cannot represent this cluster"
+        );
+        history.output(b"\x1bc");
+        assert!(history.can_recover());
+    }
+
+    #[test]
+    fn large_initial_attach_preserves_the_screen_and_refuses_an_unbudgeted_second_buffer() {
+        let large = TerminalSize::new(400, 300).unwrap();
+        assert!(fits_model(400, 300, 1));
+        assert!(!fits_model(400, 300, 2));
+        let mut history = ScreenHistory::new(large);
+        history.output(b"\x1b[300;390Hbottom\r");
+        let (screen, mut live) = history.subscribe().unwrap();
+        assert_eq!(screen.size, large);
+        assert!(screen.contents.contains("bottom"));
+        history.output(b"\x1b[?1049hprivate");
+        assert!(
+            matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == b"\x1b[?1049hprivate")
+        );
+        assert!(matches!(
+            history.snapshot(),
+            Err(SessionError::ScreenCheckpointUnavailable)
+        ));
+        history.output(b"\x1b[?1049l");
         assert!(!history.can_recover());
-        history.output(&[b'X'; 80]);
-        history.output(b"Y\r");
+        history.output(b"\x1bcfresh\r");
+        assert!(history.snapshot().unwrap().contents.contains("fresh"));
+        history.resize(TerminalSize::default());
+        history.output(b"\x1b[?1049h\x1b[Halt");
+        let screen = history.snapshot().unwrap();
+        let mut restored = avt::Terminal::new(80, 24).unwrap();
+        restored.feed(screen.contents.as_str());
+        assert_eq!(restored.active_screen_kind(), avt::ScreenKind::Alternate);
+        assert!(restored.screen().line(0).unwrap().text().starts_with("alt"));
+    }
+
+    #[test]
+    fn growth_needing_two_live_buffers_refuses_before_discarding_either_screen() {
+        let mut history = ScreenHistory::default();
+        history.output(b"primary\x1b[?1049halt");
+        history.resize(TerminalSize::new(400, 300).unwrap());
         assert!(matches!(
             history.subscribe(),
             Err(SessionError::ScreenCheckpointUnavailable)
         ));
-        history.output(b"\x08!");
-        let mut received = Vec::new();
-        while let Ok(ScreenFrame::Bytes(bytes)) = live.try_recv() {
-            received.extend_from_slice(&bytes);
-        }
-        assert!(received.ends_with(b"XY\r\x08!"));
-        history.output(b"\x1b[?45l");
-        assert!(
-            !history.can_recover(),
-            "resetting the mode cannot repair the old edit"
-        );
-        history.output(b"\x1bc");
-        assert!(history.can_recover(), "RIS creates a known empty screen");
-        history.output(b"\x1b[?45h\x1b[?45l");
-        assert!(
-            history.can_recover(),
-            "an unused mode left no divergent edit"
-        );
     }
 
     #[test]

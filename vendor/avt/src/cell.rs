@@ -33,6 +33,10 @@ impl Cell {
         self.0 == '\0' && self.3[0] == '\0' && self.1 == Occupancy::Single && self.2.is_default()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == '\0' && self.3[0] == '\0'
+    }
+
     pub fn char(&self) -> char {
         if self.0 == '\0' { ' ' } else { self.0 }
     }

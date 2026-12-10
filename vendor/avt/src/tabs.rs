@@ -24,10 +24,10 @@ impl Tabs {
         }
     }
 
-    pub fn expand(&mut self, mut start: usize, end: usize) {
-        start += 8 - start % 8;
-
-        for t in (start..end).step_by(8) {
+    pub fn expand(&mut self, start: usize, end: usize) {
+        // start is the first newly visible column. It is itself a tab
+        // stop when a grid grows from a width divisible by eight.
+        for t in (start.next_multiple_of(8)..end).step_by(8) {
             self.0.push(t);
         }
     }
@@ -79,6 +79,15 @@ impl PartialEq<Vec<usize>> for Tabs {
 #[cfg(test)]
 mod tests {
     use super::Tabs;
+
+    #[test]
+    fn growing_at_a_tab_boundary_installs_the_first_new_stop() {
+        for width in [79, 80, 81] {
+            let mut tabs = Tabs::new(width);
+            tabs.expand(width, 400);
+            assert_eq!(tabs, Tabs::new(400));
+        }
+    }
 
     #[test]
     fn new() {

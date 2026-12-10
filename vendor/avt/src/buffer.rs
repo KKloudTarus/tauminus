@@ -140,13 +140,8 @@ impl Buffer {
             NextChars(mut n) => {
                 n = n.min(self.cols - col);
                 let end = col + n;
-                let clear_wrap = end == self.cols;
-                let line = &mut self[row];
-                line.clear(col..end, pen);
-
-                if clear_wrap {
-                    line.wrapped = false;
-                }
+                // ECH replaces cells without changing xterm's soft line break.
+                self[row].clear(col..end, pen);
             }
 
             FromCursorToEndOfView => {
@@ -984,7 +979,8 @@ mod tests {
         }
 
         for (row, (line, wrapped)) in content.iter().enumerate() {
-            for (col, ch) in line.chars().enumerate() {
+            // Right padding in these buffer layouts denotes untouched cells.
+            for (col, ch) in line.trim_end_matches(' ').chars().enumerate() {
                 buffer.print((col, row), ch, Pen::default());
             }
 

@@ -321,6 +321,24 @@ impl Terminal {
     pub fn checkpoint_available(&self) -> bool {
         self.engine.checkpoint_available()
     }
+
+    /// A zero-scrollback checkpoint model with space for only the primary buffer.
+    /// Entering the alternate screen invalidates the checkpoint until a full reset.
+    pub fn primary_screen_model(cols: usize, rows: usize) -> Result<Self, InvalidSize> {
+        if cols == 0 || rows == 0 {
+            return Err(InvalidSize { cols, rows });
+        }
+        Ok(Self {
+            parser: Parser::new(),
+            engine: engine::Engine::with_buffer_limit((cols, rows), Some(0), true),
+        })
+    }
+
+    /// Releases the unused alternate buffer before growth. The active buffer
+    /// must be primary when applying the restriction.
+    pub fn set_primary_only(&mut self, primary_only: bool) {
+        self.engine.set_primary_only(primary_only);
+    }
 }
 
 #[cfg(test)]

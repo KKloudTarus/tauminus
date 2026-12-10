@@ -417,12 +417,15 @@ impl Line {
     }
 
     pub(crate) fn dump_chunks(&self) -> impl Iterator<Item = Vec<Cell>> + '_ {
-        let end = if self.wrapped {
+        self.chunks_to(self.dump_len(), |a, b| a.pen() != b.pen())
+    }
+
+    pub(crate) fn dump_len(&self) -> usize {
+        if self.wrapped {
             self.len()
         } else {
             self.len() - self.trailers()
-        };
-        self.chunks_to(end, |a, b| a.pen() != b.pen())
+        }
     }
 
     fn chunks_to<'a>(
