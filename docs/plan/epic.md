@@ -209,7 +209,7 @@ Each row gives the conflict or gap, the resolution, and the issue that carries i
 | D22 | UI: phone layout applies under 760 px wide, or under 500 px high on a coarse pointer. `docs/design.md` says 640 px. | The reference rule is adopted. Dialogs still go full screen under 640 px container width or 560 px height. | `M10-01`, `M10-02` |
 | D23 | Review 33, UI: Share session dialog needs a relay. | Deferred. The tab menu row and the phone row show disabled with the reason "Sharing needs a relay, which this build does not have". | `M2-09`, `M10-08` |
 | D24 | UI: Start row reads "Resume session". | The label is Restore session (3-R10). | `M2-15` |
-| D25 | UI: the language setting has no translations behind it. | Deferred. English only. No setting ships. | section 6 |
+| D25 | UI: selecting an interface language needs translated screens. | Appearance offers English and Vietnamese for the settings catalog and main navigation. Other screens use English. | section 6 |
 | D26 | UI: "Reveal in File Explorer" is always disabled. | It works on This computer through the backend. On a remote host it stays visible with its reason. | `M7-03` |
 | D27 | UI: the mock host record has no port, jump host, keepalive or auth fields, and a second host list exists for Host tools. | One host list from `hosts.json`. The Hosts page edits the real fields. | `M3-09` |
 | D28 | Review 22, UI: Agents group colours. Spec names attention, accent, aqua, grey; the desktop mock colours only amber and red; the phone uses separate tones. | Four status tokens (`--status-attention`, `--status-progress`, `--status-completed`, `--status-idle`) colour the headings on both layouts. Rows also carry an icon and a name. | `M1-07`, `M5-08` |
@@ -709,7 +709,7 @@ Issue [#233](https://github.com/KKloudTarus/tauminus/issues/233) tracks the 73 d
 | 18.1-R2 (private key part), 18.2-R7, 18.2-R1 (lock by policy) | Not in the UI reference and without a roadmap version. | Hub, teams and automations |
 | 19-R1 to 19-R12 | All need the Hub or the relay. Share session shows disabled with its reason. | Hub, teams and automations |
 | 20-R2 (field mapping for file imports), 20-R4 | SSH config import has a preview (`M3-08`). Other imports keep their report. Export is unscheduled before the Hub. | Hub, teams and automations |
-| 22.1-R3 (language) | The interface is English only. The language setting in Appearance waits for translations (D25). | Daemon, relay and phone apps |
+| 22.1-R3 (language) | Appearance switches the settings catalog and main navigation between English and Vietnamese. Additional screens still use English (D25). | Daemon, relay and phone apps |
 | 22.2-R2 | Needs a process on the host. Default runtime and rule overrides are host-scope settings on the device here. | Daemon, relay and phone apps |
 | 23-R7 (voice, device file picker), 23-R8, 23-R9, 23-R10 | Need the native apps. | Daemon, relay and phone apps |
 | 27-R9 | Tauminus stores and copies no agent token in this EPIC, so the rule holds by absence. | Worktrees and the task loop |

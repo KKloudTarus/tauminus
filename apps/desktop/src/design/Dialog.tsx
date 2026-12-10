@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useUiText } from "@/app/language.ts";
 import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -121,6 +122,7 @@ export function Dialog({
     };
   });
   const backReason = backBlocked ?? dismissBlocked;
+  const t = useUiText();
   const tryClose = () => {
     if (dirty || !dismissBlocked) leave(onClose);
   };
@@ -239,7 +241,7 @@ export function Dialog({
               </div>
               <IconButton
                 className="tm-dialog-close"
-                label="Close"
+                label={t("Close")}
                 icon={<Close />}
                 disabled={!dirty && Boolean(dismissBlocked)}
                 {...(dismissBlocked && { reason: dismissBlocked })}

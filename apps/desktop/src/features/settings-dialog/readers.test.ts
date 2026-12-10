@@ -140,7 +140,10 @@ describe("catalog", () => {
     const ids = new Set(BUILTIN_DEFINITIONS.map((d) => d.id));
     for (const entry of CATALOG) expect(ids).toContain(entry.id);
     expect(new Set(CATALOG.map((e) => e.id)).size).toBe(CATALOG.length);
-    expect(CATALOG.some((e) => e.id.includes("language"))).toBe(false);
+    expect(CATALOG.find((e) => e.id === "appearance.language")?.optionLabels).toEqual({
+      en: "English",
+      vi: "Tiếng Việt",
+    });
   });
 
   it("offers an unavailable choice only with a reason", () => {
@@ -171,7 +174,7 @@ describe("searchEntries", () => {
       "terminal.font",
     ]);
     expect(searchEntries(CATALOG, "interface zzz")).toEqual([]);
-    expect(searchEntries(CATALOG, "appearance")).toHaveLength(6);
+    expect(searchEntries(CATALOG, "appearance")).toHaveLength(7);
     expect(searchEntries(CATALOG, "github").map((e) => e.id)).toEqual(["appearance.avatars"]);
   });
 });

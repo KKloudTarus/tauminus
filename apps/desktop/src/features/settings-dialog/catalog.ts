@@ -180,6 +180,15 @@ export const CATALOG: readonly Entry[] = [
     optionLabels: { system: "System", dark: "Dark", light: "Light" },
   },
   {
+    id: "appearance.language",
+    group: "appearance",
+    label: "Interface language",
+    description:
+      "Settings, navigation and common actions are available in Vietnamese. Other screens use English.",
+    keywords: "locale language English Vietnamese Tiếng Việt ngôn ngữ",
+    optionLabels: { en: "English", vi: "Tiếng Việt" },
+  },
+  {
     id: "appearance.uiFont",
     group: "appearance",
     label: "Interface font",
