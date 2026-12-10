@@ -488,9 +488,16 @@ async fn screen_server(
     let addr = listener.local_addr().unwrap();
     let server = host.clone();
     let serving = tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
         for _ in 0..connections {
             let (socket, _) = listener.accept().await.unwrap();
-            let _ = server.serve(socket).await;
+            let peer = server.clone();
+            peers.spawn(async move {
+                let _ = peer.serve(socket).await;
+            });
+        }
+        while let Some(peer) = peers.join_next().await {
+            peer.unwrap();
         }
     });
     (host, grant, addr, serving)
@@ -500,12 +507,21 @@ async fn connect_phone_screen(
     addr: std::net::SocketAddr,
     grant: WatchTarget,
 ) -> io::Result<(tauminus_app::ScreenSnapshot, WatchScreen)> {
+    connect_screen_as(addr, grant, PHONE, PHONE_KEY).await
+}
+
+async fn connect_screen_as(
+    addr: std::net::SocketAddr,
+    grant: WatchTarget,
+    certificate: &str,
+    private_key: &str,
+) -> io::Result<(tauminus_app::ScreenSnapshot, WatchScreen)> {
     WatchScreen::connect(
         TcpStream::connect(addr).await?,
         ServerName::try_from("localhost").unwrap(),
         roots(),
-        vec![cert(PHONE)],
-        key(PHONE_KEY),
+        vec![cert(certificate)],
+        key(private_key),
         grant,
     )
     .await
@@ -728,6 +744,76 @@ async fn screen_subscription_rechecks_the_grant_before_releasing_history_and_fra
 }
 
 #[tokio::test]
+async fn lagged_and_new_screen_viewers_recover_distinct_wide_glyphs() {
+    timeout(Duration::from_secs(60), exercise_wide_reconnect())
+        .await
+        .unwrap();
+}
+
+async fn exercise_wide_reconnect() {
+    use tauminus_domain::TerminalSize;
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let mut target = session(&sessions);
+    let (host, grant, addr, serving) = screen_server(sessions, target.id, 3).await;
+    let (_, mut original) = connect_phone_screen(addr, grant).await.unwrap();
+    target.desktop.close();
+    let grid = TerminalSize::new(2000, 2000).unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(grid))
+        .await
+        .unwrap();
+    assert!(
+        matches!(original.next_frame().await.unwrap(), WatchScreenFrame::Grid(size) if size == grid)
+    );
+
+    let count = RECENT_OUTPUT * 35;
+    let glyphs: String = (0x4e00..0x5000)
+        .filter_map(char::from_u32)
+        .cycle()
+        .take(count)
+        .collect();
+    target
+        .events
+        .send(TerminalEvent::Output(glyphs.into_bytes()))
+        .await
+        .unwrap();
+    // The pump publishes this output in one turn. A lagging reader and a new
+    // peer must receive the same paint before either starts following bytes.
+    let WatchScreenFrame::Snapshot(lagged) = original.next_frame().await.unwrap() else {
+        panic!("expected the replacement screen");
+    };
+    let (fresh, mut returning) = connect_phone_screen(addr, grant).await.unwrap();
+    assert_eq!(fresh.size, grid);
+    assert_eq!(lagged.size, grid);
+    assert_eq!(lagged.contents, fresh.contents);
+    let mut replay = avt::Terminal::packed_screen_model(2000, 2000, 8 * 1024 * 1024).unwrap();
+    replay.feed(fresh.contents.as_str());
+    let col = count % 1000 * 2;
+    let row = count / 1000;
+    assert_eq!(replay.cursor().position(), Some((col, row)));
+    let next = "\u{301}Z";
+    target
+        .events
+        .send(TerminalEvent::Output(next.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    for reader in [&mut original, &mut returning] {
+        assert!(
+            matches!(reader.next_frame().await.unwrap(), WatchScreenFrame::Bytes(bytes) if bytes == next.as_bytes())
+        );
+    }
+    replay.feed(next);
+    assert_eq!(replay.cursor().position(), Some((col + 1, row)));
+    assert_eq!(replay.screen().line(row).unwrap().cell_at(col).char(), 'Z');
+    host.revoke(&cert(PHONE)).await;
+    assert!(original.next_frame().await.is_err());
+    assert!(returning.next_frame().await.is_err());
+    assert!(connect_phone_screen(addr, grant).await.is_err());
+    serving.await.unwrap();
+}
+
+#[tokio::test]
 async fn tls_unavailable_checkpoint_reports_status_only_to_the_granted_screen() {
     timeout(Duration::from_secs(30), exercise_unavailable_screen())
         .await
@@ -770,16 +856,13 @@ async fn exercise_unavailable_screen() {
         ))
         .await
         .unwrap();
+    // This input exceeds the documented combining-mark limit. The following
+    // frames make the connected reader request a replacement checkpoint.
+    let mut output = format!("x{}!", "\u{301}".repeat(9)).into_bytes();
+    output.resize(RECENT_OUTPUT * 66, b'\r');
     target
         .events
-        .send(TerminalEvent::Output(
-            (0x4e00..0x5000)
-                .filter_map(char::from_u32)
-                .cycle()
-                .take(RECENT_OUTPUT * 35)
-                .collect::<String>()
-                .into_bytes(),
-        ))
+        .send(TerminalEvent::Output(output))
         .await
         .unwrap();
     // Grid and following chunks were published in one pump turn. The screen

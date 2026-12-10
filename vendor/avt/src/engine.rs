@@ -850,7 +850,7 @@ impl Engine {
         if combining && self.preceding_print && self.cursor.col > 0 {
             let row = self.cursor.row;
             let mut col = self.cursor.col - 1;
-            if self.active_buffer()[(col, row)].occupancy() == Occupancy::WideTail {
+            if self.active_buffer()[row].cell_at(col).occupancy() == Occupancy::WideTail {
                 col -= 1;
             }
             if !self.active_buffer_mut()[row].cells[col].combine(ch) {
@@ -1258,11 +1258,13 @@ impl Engine {
             let row = self.cursor.row;
             let mut col = self.cursor.col - 1;
 
-            while col > 0 && self.active_buffer()[(col, row)].occupancy() == Occupancy::WideTail {
+            while col > 0
+                && self.active_buffer()[row].cell_at(col).occupancy() == Occupancy::WideTail
+            {
                 col -= 1;
             }
 
-            let cell = self.active_buffer()[(col, row)];
+            let cell = self.active_buffer()[row].cell_at(col);
 
             for _n in 0..n {
                 for ch in cell.chars() {
@@ -1522,7 +1524,7 @@ impl Engine {
         // Switching into a fresh alternate buffer can leave its cursor just
         // past a genuinely empty last cell. Reprinting a space there would
         // change that cell; the switch itself restores the pending wrap.
-        let initial_alt_pen = self.active_buffer()[(0, 0)].pen();
+        let initial_alt_pen = *self.active_buffer()[0].cell_at(0).pen();
         let inherited_wrap = self.active == ScreenKind::Alternate
             && self.cursor.col == self.cols
             && self.primary_cursor == (self.cursor.col, self.cursor.row)
@@ -1536,7 +1538,7 @@ impl Engine {
                         .expanded()
                         .cells()
                         .iter()
-                        .all(|cell| cell.is_empty() && cell.pen() == initial_alt_pen)
+                        .all(|cell| cell.is_empty() && cell.pen() == &initial_alt_pen)
             });
 
         // 1. dump primary screen buffer
@@ -1574,7 +1576,7 @@ impl Engine {
 
         // Reset the pen before switching: the alternate buffer is created with it.
         let fill = if inherited_wrap {
-            *initial_alt_pen
+            initial_alt_pen
         } else {
             Pen::default()
         };
@@ -1817,14 +1819,14 @@ fn dump_pending_wrap(
     }
 
     // Restore pending wrap by reprinting the character at the right edge.
-    let last_cell = buffer[(cols - 1, row)];
+    let last_cell = buffer[row].cell_at(cols - 1);
     let occupancy = last_cell.occupancy();
 
     if occupancy == Occupancy::Single {
         funs.push(to_sgr(last_cell.pen()));
         funs.extend(last_cell.chars().map(Function::Print));
     } else if occupancy == Occupancy::WideTail {
-        let prev_cell = buffer[(cols - 2, row)];
+        let prev_cell = buffer[row].cell_at(cols - 2);
 
         funs.push(Function::Cub(1));
         funs.push(to_sgr(prev_cell.pen()));

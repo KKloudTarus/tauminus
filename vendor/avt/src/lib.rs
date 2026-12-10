@@ -341,6 +341,8 @@ impl Terminal {
     }
 
     /// A zero-scrollback model whose two screens share a packed cell budget.
+    /// Read individual cells with [`Line::cell_at`]. Borrowing a slice or indexing
+    /// a glyph-packed row by reference can cache its full dense copy.
     pub fn packed_screen_model(
         cols: usize,
         rows: usize,

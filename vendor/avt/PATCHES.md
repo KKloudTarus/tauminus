@@ -18,7 +18,10 @@ Large checkpoint grids share one cell budget across both buffers. A row
 being edited stays dense. Other rows store the exact span between repeated
 edge cells, including pen, occupancy and combining scalars. Spans of 16 or
 more cells use byte indices into a row-local palette when they contain at
-most 256 distinct cells and the palette saves space. Resize reflows
+most 256 distinct cells and the palette saves space. Higher-diversity rows
+can store each cell's base Unicode scalar separately from its pen, width
+and combining marks. Only the bits needed for each style's range of scalars
+are retained. The host decodes one row at a time when painting. Resize reflows
 one row at a time. An unwrapped buffer is painted by positioning the cursor
 at occupied runs. Exhausting the budget invalidates recovery until RIS.
 

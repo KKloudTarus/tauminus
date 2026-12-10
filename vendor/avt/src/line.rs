@@ -8,6 +8,9 @@ use std::ops::{Index, Range, RangeFull};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod glyphs;
+use glyphs::GlyphSpan;
+
 // Shared by both zero-scrollback checkpoint buffers. Cells outside the stored
 // span have exactly the same glyph, occupancy and pen as the fill cell.
 #[derive(Debug)]
@@ -48,6 +51,7 @@ enum PackedSpan {
         palette: Box<[Cell]>,
         indices: Box<[u8]>,
     },
+    Glyphs(Box<GlyphSpan>),
 }
 
 impl PackedSpan {
@@ -65,7 +69,10 @@ impl PackedSpan {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let Ok(index) = u8::try_from(palette.len()) else {
-                        return Self::Direct(cells.into());
+                        return GlyphSpan::pack(cells).map_or_else(
+                            || Self::Direct(cells.into()),
+                            |span| Self::Glyphs(Box::new(span)),
+                        );
                     };
                     palette.push(*cell);
                     *entry.insert(index)
@@ -86,15 +93,7 @@ impl PackedSpan {
         match self {
             Self::Direct(cells) => size_of_val(&**cells),
             Self::Indexed { palette, indices } => size_of_val(&**palette) + indices.len(),
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<&Cell> {
-        match self {
-            Self::Direct(cells) => cells.get(index),
-            Self::Indexed { palette, indices } => {
-                indices.get(index).map(|&i| &palette[usize::from(i)])
-            }
+            Self::Glyphs(span) => span.bytes(),
         }
     }
 
@@ -106,6 +105,7 @@ impl PackedSpan {
                     *cell = palette[usize::from(i)];
                 }
             }
+            Self::Glyphs(span) => span.restore(target),
         }
     }
 
@@ -113,6 +113,8 @@ impl PackedSpan {
         match self {
             Self::Direct(cells) => cells.iter().all(Cell::is_default),
             Self::Indexed { palette, .. } => palette.iter().all(Cell::is_default),
+            // This representation is considered only after 256 distinct cells.
+            Self::Glyphs(_) => false,
         }
     }
 }
@@ -124,8 +126,8 @@ struct PackedCells {
     span: PackedSpan,
     budget: Arc<CellBudget>,
     charged: usize,
-    // Only the public dense slice accessor needs a permanent expansion.
-    // Checkpoint serialization borrows one expanded row at a time.
+    // Borrowing a dense slice or indexing a glyph-packed cell by reference
+    // caches the expanded row. Host cell reads and repaint avoid this cache.
     inspection: OnceLock<Vec<Cell>>,
 }
 
@@ -138,9 +140,19 @@ impl PackedCells {
 
     fn cell(&self, col: usize) -> &Cell {
         assert!(col < self.width);
-        col.checked_sub(self.start)
-            .and_then(|i| self.span.get(i))
-            .unwrap_or(&self.fill)
+        let Some(i) = col.checked_sub(self.start) else {
+            return &self.fill;
+        };
+        match &self.span {
+            PackedSpan::Direct(cells) => cells.get(i).unwrap_or(&self.fill),
+            PackedSpan::Indexed { palette, indices } => indices
+                .get(i)
+                .map_or(&self.fill, |&n| &palette[usize::from(n)]),
+            PackedSpan::Glyphs(span) if i < span.len() => {
+                &self.inspection.get_or_init(|| self.expand())[col]
+            }
+            PackedSpan::Glyphs(_) => &self.fill,
+        }
     }
 }
 
@@ -614,6 +626,20 @@ impl Line {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Read one cell by value without materializing a packed row's dense slice.
+    pub fn cell_at(&self, col: usize) -> Cell {
+        if let Some(packed) = &self.packed
+            && let PackedSpan::Glyphs(span) = &packed.span
+        {
+            assert!(col < packed.width);
+            return col
+                .checked_sub(packed.start)
+                .and_then(|i| span.get(i))
+                .unwrap_or(packed.fill);
+        }
+        self[col]
     }
 
     pub fn cells(&self) -> &[Cell] {

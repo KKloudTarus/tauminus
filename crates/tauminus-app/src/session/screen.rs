@@ -497,13 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_byte_palette_recovers_and_the_next_distinct_cell_uses_direct_storage() {
+    fn rows_at_and_above_the_byte_palette_limit_restore_every_color() {
         use std::fmt::Write as _;
 
         const COLS: usize = 2000;
         for (distinct, budget, recoverable) in [
             (256, 32 * 1024, true),
-            (257, 32 * 1024, false),
+            (257, 2 * 1024, false),
+            (257, 32 * 1024, true),
             (257, 256 * 1024, true),
         ] {
             // Equal edge sentinels leave precisely the colored cells in the span.
@@ -572,27 +573,91 @@ mod tests {
     }
 
     #[test]
-    fn high_diversity_cells_still_exhaust_the_shared_budget_without_losing_live_output() {
-        let max = TerminalSize::new(2000, 2000).unwrap();
-        let mut history = ScreenHistory::new(max);
-        let (_, mut live) = history.subscribe().unwrap();
-        // More than 256 distinct wide glyphs per physical row require full cells.
-        let dense = (0x4e00..0x5000)
+    fn packed_rows_keep_distinct_unicode_scalars_with_their_pens_and_combining_marks() {
+        let mut text = String::new();
+        for index in 0_u32..512 {
+            text.push_str(if index.is_multiple_of(2) {
+                "\x1b[31m"
+            } else {
+                "\x1b[34m"
+            });
+            let base = if index.is_multiple_of(3) {
+                0x20000
+            } else {
+                0x4e00
+            };
+            text.push(char::from_u32(base + index).unwrap());
+            if index.is_multiple_of(5) {
+                text.push_str("\u{301}\u{327}");
+            }
+        }
+        text.push_str("\r\n!");
+        let mut dense = avt::Terminal::new(1050, 2).unwrap();
+        let mut model = avt::Terminal::packed_screen_model(1050, 2, 16 * 1024).unwrap();
+        dense.feed(text.as_str());
+        model.feed(text.as_str());
+        assert!(model.checkpoint_available());
+        let mut replay = avt::Terminal::new(1050, 2).unwrap();
+        replay.feed(model.dump());
+        let original = dense.screen();
+        for screen in [model.screen(), replay.screen()] {
+            for (actual, expected) in screen.visible_lines().zip(original.visible_lines()) {
+                for col in 0..1050 {
+                    assert_eq!(actual.cell_at(col), expected[col], "at column {col}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_wide_glyphs_restore_the_original_cells_and_next_wrapped_write() {
+        let grid = TerminalSize::new(2000, 2000).unwrap();
+        let mut history = ScreenHistory::new(grid);
+        let glyphs = (0x4e00..0x5000)
             .filter_map(char::from_u32)
             .cycle()
             .take(125_000)
-            .collect::<String>()
-            .into_bytes();
-        history.output(&dense);
-        assert!(
-            matches!(live.try_recv(), Ok(ScreenFrame::Bytes(data)) if &*data == dense.as_slice())
+            .collect::<String>();
+        history.output(glyphs.as_bytes());
+        let (snapshot, mut first) = history.subscribe().unwrap();
+        let (second, mut updates) = history.subscribe().unwrap();
+        assert_eq!(snapshot.size, grid);
+        assert_eq!(snapshot.contents, second.contents);
+        let mut replay = avt::Terminal::packed_screen_model(2000, 2000, PACKED_BYTES).unwrap();
+        replay.feed(snapshot.contents.as_str());
+        assert_eq!(replay.cursor().position(), Some((2000, 124)));
+        let blank = avt::Cell::default();
+        let mut expected = glyphs.chars();
+        for (row, line) in replay.screen().visible_lines().enumerate() {
+            assert_eq!(line.is_wrapped(), row < 124);
+            for col in (0..2000).step_by(2) {
+                let head = line.cell_at(col);
+                let tail = line.cell_at(col + 1);
+                if let Some(ch) = expected.next() {
+                    assert_eq!((head.char(), head.width(), tail.width()), (ch, 2, 0));
+                    assert_eq!(head.pen(), blank.pen());
+                    assert_eq!(tail.pen(), blank.pen());
+                } else {
+                    assert_eq!((head, tail), (blank, blank));
+                }
+            }
+        }
+        let following = "\u{301}Z";
+        history.output(following.as_bytes());
+        for receiver in [&mut first, &mut updates] {
+            assert!(
+                matches!(receiver.try_recv(), Ok(ScreenFrame::Bytes(bytes)) if &*bytes == following.as_bytes())
+            );
+        }
+        replay.feed(following);
+        assert_eq!(replay.cursor().position(), Some((1, 125)));
+        assert!(replay.screen().line(124).unwrap().is_wrapped());
+        let previous = replay.screen().line(124).unwrap().cell_at(1998);
+        assert_eq!(
+            previous.chars().collect::<String>(),
+            format!("{}\u{301}", glyphs.chars().next_back().unwrap())
         );
-        assert!(matches!(
-            history.snapshot(),
-            Err(SessionError::ScreenCheckpointUnavailable)
-        ));
-        history.output(b"\x1bcfresh\r");
-        assert!(history.snapshot().unwrap().contents.contains("fresh"));
+        assert_eq!(replay.screen().line(125).unwrap().cell_at(0).char(), 'Z');
     }
 
     #[test]

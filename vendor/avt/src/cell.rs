@@ -37,6 +37,15 @@ impl Cell {
         self.0 == '\0' && self.3[0] == '\0'
     }
 
+    pub(crate) fn glyph(&self) -> char {
+        self.0
+    }
+
+    pub(crate) fn with_glyph(mut self, glyph: char) -> Self {
+        self.0 = glyph;
+        self
+    }
+
     pub fn char(&self) -> char {
         if self.0 == '\0' { ' ' } else { self.0 }
     }
