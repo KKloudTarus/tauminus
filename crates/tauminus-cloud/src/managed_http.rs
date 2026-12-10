@@ -39,12 +39,16 @@ impl Endpoint {
     }
 
     /// Canonical base URL for restoring this exact credential route after restart.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the URL lacks the protocol suffix. `parse` always appends it,
+    /// so a panic means an `Endpoint` was built some other way.
     #[must_use]
     pub fn base(&self) -> &str {
-        // `parse` always appends ENDPOINT, so the suffix is present.
         self.as_str()
             .strip_suffix(ENDPOINT)
-            .unwrap_or(self.as_str())
+            .expect("endpoint has protocol suffix")
     }
 
     /// Exact, canonical URL for the operator credential and local trust records.
