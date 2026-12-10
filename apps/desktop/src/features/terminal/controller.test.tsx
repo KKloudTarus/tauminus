@@ -355,6 +355,100 @@ describe("TerminalController with TerminalView", () => {
     await expect.poll(() => sessions.session.write.mock.calls).toEqual([["restored"]]);
   });
 
+  it.each([
+    { prefix: [0xe5, 0x80], frames: [[0x8d, 0x5a]], glyph: "倍" },
+    { prefix: [0xf0, 0xa0], frames: [[0x80], [0x80, 0x5a]], glyph: "𠀀" },
+  ])(
+    "renders a split checkpoint scalar $glyph before the following byte",
+    async ({ prefix, frames, glyph }) => {
+      const { sessions, controller } = setup();
+      await mount(controller);
+      const events = sessions.events;
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      events.onScreenSnapshot?.({ cols: 24, rows: 3 }, "P", prefix);
+      for (const frame of frames) events.onOutput(Uint8Array.from(frame));
+      const line = () => controller.terminal.buffer.active.getLine(0)?.translateToString(true);
+      await expect.poll(line).toBe("P" + glyph + "Z");
+      expect(controller.terminal.buffer.active.cursorX).toBe(4);
+      events.onOutput(Uint8Array.of(0x21));
+      await expect.poll(line).toBe("P" + glyph + "Z!");
+      expect(controller.terminal.buffer.active.cursorX).toBe(5);
+    },
+  );
+
+  it("discards a checkpoint scalar when a replacement screen or session starts", async () => {
+    const { sessions, controller } = setup({ spec: { kind: "telnet", hostId: "a", label: "a" } });
+    await mount(controller);
+    const old = sessions.events;
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const grid = { cols: 24, rows: 3 };
+    const line = () => controller.terminal.buffer.active.getLine(0)?.translateToString(true);
+    old.onScreenSnapshot?.(grid, "P", [0xe5, 0x81]);
+    await expect.poll(line).toBe("P");
+    old.onScreenSnapshot?.(grid, "Q", []);
+    old.onOutput(Uint8Array.of(0x8d, 0x5a));
+    await expect.poll(line).toBe("QZ");
+    expect(controller.terminal.buffer.active.cursorX).toBe(2);
+    old.onScreenSnapshot?.(grid, "R", [0xe5, 0x81]);
+    await expect.poll(line).toBe("R");
+    old.onExit(null, true);
+    controller.retry({ focus: false });
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
+    const current = sessions.events;
+    sessions.resolveOpen({ ...sessions.session, id: 2 });
+    await vi.waitFor(() => expect(controller.sessionId).toBe(2));
+    old.onOutput(Uint8Array.of(0x8d));
+    current.onOutput(Uint8Array.of(0x8d, 0x21));
+    const buffer = controller.terminal.buffer.active;
+    await expect
+      .poll(() => buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true))
+      .toBe("!");
+    expect(buffer.cursorX).toBe(1);
+  });
+
+  it("keeps malformed continuations and old decoder state out of the recovered screen", async () => {
+    const { sessions, controller } = setup();
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const events = sessions.events;
+    const grid = { cols: 24, rows: 3 };
+    const line = () => controller.terminal.buffer.active.getLine(0)?.translateToString(true);
+    events.onOutput(Uint8Array.of(0xe5, 0x81));
+    events.onScreenSnapshot?.(grid, "S", []);
+    events.onOutput(Uint8Array.of(0x8d, 0x21));
+    await expect.poll(line).toBe("S!");
+    events.onScreenSnapshot?.(grid, "T", [0xf0, 0xa0]);
+    events.onOutput(Uint8Array.of(0x80, 0x41, 0x21));
+    await expect.poll(line).toBe("TA!");
+    expect(controller.terminal.buffer.active.cursorX).toBe(3);
+  });
+
+  it("restores a replacement checkpoint before its first live bytes", async () => {
+    const { sessions, controller } = setup({ spec: { kind: "telnet", hostId: "a", label: "a" } });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const line = () => controller.terminal.buffer.active.getLine(0)?.translateToString(true);
+    const old = sessions.events;
+    old.onOutput(Uint8Array.of(0x50));
+    await expect.poll(line).toBe("P");
+    old.onExit(null, true);
+    controller.retry({ focus: false });
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
+    const next = sessions.events;
+    sessions.resolveOpen({ ...sessions.session, id: 2 });
+    await vi.waitFor(() => expect(controller.sessionId).toBe(2));
+    next.onScreenSnapshot?.({ cols: 24, rows: 3 }, "S\x1b[31", []);
+    next.onOutput(Uint8Array.of(0x6d, 0x21));
+    await expect.poll(line).toBe("S!");
+    const screen = controller.terminal.buffer.active;
+    expect(screen.getLine(0)?.getCell(1)?.getFgColor()).toBe(1);
+    expect(screen.cursorX).toBe(2);
+  });
+
   it("uses the restored paste and mouse modes when input reopens", async () => {
     const { sessions, controller } = setup();
     await mount(controller);

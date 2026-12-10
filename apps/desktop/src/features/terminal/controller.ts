@@ -609,6 +609,7 @@ export class TerminalController {
   #checkpointUnavailable = false;
   #lastPhysicalGrid: GridSize | undefined;
   #checkpointWriting = false;
+  #checkpointPrefix: Uint8Array | undefined;
   #screenReplay:
     | {
         size: GridSize;
@@ -945,18 +946,19 @@ export class TerminalController {
           // Terminate any unfinished escape sequence from an older session
           // before xterm parses the first bytes belonging to its replacement.
           if (this.#lastSubmittedEpoch !== undefined && this.#lastSubmittedEpoch !== source.epoch)
-            this.terminal.write("\x18");
+            this.terminal.write(Uint8Array.of(0x18));
           this.#lastSubmittedEpoch = source.epoch;
           source.bytes -= chunk.byteLength;
           if (!source.bytes) this.#submissionEpochs.shift();
         }
+        const data = this.#finishCheckpointPrefix(chunk);
         if (import.meta.env.VITE_TAUMINUS_BENCH === "1" && this.benchmarkOutput) {
           const trace = this.benchmarkOutput;
-          this.terminal.write(chunk, () => {
+          this.terminal.write(data, () => {
             if (this.benchmarkOutput === trace) trace.parsed(chunk);
             parsed();
           });
-        } else this.terminal.write(chunk, parsed);
+        } else this.terminal.write(data, parsed);
       },
       (bytes) => {
         const first = this.#outputEpochs[0];
@@ -3340,6 +3342,7 @@ export class TerminalController {
 
   #loseScreen(request = true): void {
     if (this.#disposed) return;
+    this.#checkpointPrefix = undefined;
     if (this.#screenGap) {
       if (this.#screenReplay) {
         this.#ackDiscarded(this.#screenReplay.bytes);
@@ -3416,8 +3419,11 @@ export class TerminalController {
     this.terminal.resize(replay.size.cols, replay.size.rows);
     this.#watchSize = replay.size;
     this.#orderedGrid = true;
-    this.terminal.write(replay.contents);
-    this.terminal.write(replay.prefix, () => {
+    // Clear both parsers before the paint. The next live byte may complete
+    // an escape sequence restored by this checkpoint.
+    this.#lastSubmittedEpoch = this.#openEpoch;
+    this.terminal.write(Uint8Array.of(0x18));
+    this.terminal.write(replay.contents, () => {
       this.#checkpointWriting = false;
       if (this.#disposed) return;
       if (this.#screenReplay !== replay) {
@@ -3425,6 +3431,7 @@ export class TerminalController {
         return;
       }
       this.#screenReplay = undefined;
+      this.#checkpointPrefix = replay.prefix.length ? replay.prefix : undefined;
       this.#screenGap = false;
       for (const frame of replay.following) {
         if (!(frame instanceof Uint8Array)) this.#pendingGrids++;
@@ -3433,6 +3440,32 @@ export class TerminalController {
       this.terminal.options.disableStdin = this.#screenLocked;
       this.#notify();
     });
+  }
+
+  // xterm 6 drops some scalars when a saved continuation byte is 0x80.
+  // Complete the checkpoint's single partial scalar before handing it to xterm.
+  #finishCheckpointPrefix(chunk: Uint8Array): Uint8Array {
+    const prefix = this.#checkpointPrefix;
+    if (!prefix) return chunk;
+    const lead = prefix[0]!;
+    const width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    const tail = chunk.subarray(0, width - prefix.length);
+    const invalid = tail.findIndex((byte) => (byte & 0xc0) !== 0x80);
+    if (invalid !== -1) {
+      // Match xterm: discard the incomplete scalar and parse the new starter.
+      this.#checkpointPrefix = undefined;
+      return chunk.subarray(invalid);
+    }
+    const joined = new Uint8Array(prefix.length + tail.length);
+    joined.set(prefix);
+    joined.set(tail, prefix.length);
+    if (joined.length === width) {
+      this.#checkpointPrefix = undefined;
+      this.terminal.write(joined);
+    } else {
+      this.#checkpointPrefix = joined;
+    }
+    return chunk.subarray(tail.length);
   }
 
   async takeControl(): Promise<void> {
@@ -3918,6 +3951,7 @@ export class TerminalController {
     this.#orderedGrid = false;
     this.#pendingGrids = 0;
     this.#screenGap = false;
+    this.#checkpointPrefix = undefined;
     this.#screenReplay = undefined;
     this.#gridPending = [];
     this.#gridHead = 0;
