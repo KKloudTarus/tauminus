@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { ManagedServiceSettings } from "./ManagedServiceSettings.tsx";
 import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
 import {
   HighlightSettings,
@@ -902,6 +903,7 @@ export function SettingsDialog({
         {group === "connections" && hostId === undefined && historyShell && (
           <HostInventoryExport hosts={historyShell.hosts} />
         )}
+        {group === "connections" && !hostScope && <ManagedServiceSettings />}
         {group === "connections" ? (
           hostScope ? (
             <ConnectionActions
