@@ -4,7 +4,7 @@
 use super::{Projects, TaskWorktree, TaskWorktreeError};
 use crate::ports::BoundHostExec;
 use crate::ports::{ExecRequest, PathPin};
-use std::{sync::Arc, time::Duration};
+use std::{fmt::Write as _, sync::Arc, time::Duration};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 
 const CONFIG: &str = "tauminus.worktreeSetup";
@@ -148,15 +148,26 @@ impl Projects {
             self.remote_task_source(id, expected_path, host).await?;
         let repo = super::worktree_repository(bound.as_ref(), &root, &pins, None).await?;
         let mut identity = source;
-        for path in [
-            super::git_path(&repo.common_dir, "config")?,
-            super::git_path(&repo.git_dir, "HEAD")?,
-        ] {
-            let file = super::inspect_git_file(bound.as_ref(), &path).await?;
-            identity.push(':');
-            identity.push_str(&crate::ports::sha256_hex(&file.bytes));
-            pins.push(super::file_pin(&path, &file));
-        }
+        let config = super::git_path(&repo.common_dir, "config")?;
+        let config_pin = bound
+            .git_config_pin(config.as_str())
+            .await
+            .map_err(TaskWorktreeError::Execution)?;
+        let PathPin::RemoteGitConfig {
+            id: file_id,
+            sha256,
+            ..
+        } = &config_pin
+        else {
+            return Err(TaskWorktreeError::ProjectChanged);
+        };
+        let _ = write!(identity, ":{}:{}:{sha256}", file_id.device, file_id.inode);
+        pins.push(config_pin);
+        let head = super::git_path(&repo.git_dir, "HEAD")?;
+        let file = super::inspect_git_file(bound.as_ref(), &head).await?;
+        identity.push(':');
+        identity.push_str(&crate::ports::sha256_hex(&file.bytes));
+        pins.push(super::file_pin(&head, &file));
         let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
             Ok(commands) => (commands, false),
             Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),

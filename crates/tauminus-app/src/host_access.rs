@@ -2137,6 +2137,32 @@ impl BoundHostExec for SshBoundExec {
         })
     }
 
+    fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
+        Box::pin(async move {
+            let script = format!(
+                r#"p=$1; {REMOTE_CONFIG_FINGERPRINT} && printf '%s:%s' "$id" "$sum""#
+            );
+            let output = self.run(path_probe(script, path)).await?;
+            if output.code != Some(0) || output.truncated || !output.stderr.is_empty() {
+                return Err(pin_changed());
+            }
+            let fields = std::str::from_utf8(&output.stdout).map_err(|_| pin_changed())?;
+            let (device, rest) = fields.split_once(':').ok_or_else(pin_changed)?;
+            let (inode, sha256) = rest.split_once(':').ok_or_else(pin_changed)?;
+            if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(pin_changed());
+            }
+            Ok(PathPin::RemoteGitConfig {
+                path: path.to_owned(),
+                id: DirIdentity {
+                    device: device.parse().map_err(|_| pin_changed())?,
+                    inode: inode.parse().map_err(|_| pin_changed())?,
+                },
+                sha256: sha256.to_owned(),
+            })
+        })
+    }
+
     fn inspect_file<'a>(
         &'a self,
         path: &'a str,
@@ -2257,6 +2283,16 @@ impl SshBoundExec {
 const REMOTE_DIRECTORY_ID: &str = r#"test -d "$p" && { stat -L -c "%d:%i" -- "$p" 2>/dev/null || stat -L -f "%d:%i" -- "$p" 2>/dev/null; }"#;
 const REMOTE_PATH_ABSENT: &str = r#"! test -e "$p" && ! test -L "$p""#;
 const REMOTE_FILE_ID: &str = r#"test -f "$p" && ! test -L "$p" && { stat -c "%d:%i" -- "$p" 2>/dev/null || stat -f "%d:%i" -- "$p" 2>/dev/null; }"#;
+
+// Keep the file open while hashing and verify its identity against the pathname on
+// both sides of the read. Only metadata crosses the connection, under the request deadline.
+const REMOTE_CONFIG_FINGERPRINT: &str = concat!(
+    r#"fileid() { test -f "$p" && ! test -L "$p" && { stat -c '%d:%i' -- "$p" 2>/dev/null || stat -f '%d:%i' "$p"; }; }; "#,
+    r#"id=$(fileid) && exec 3<"$p" && "#,
+    r#"opened=$({ stat -Lc '%d:%i' /dev/stdin 2>/dev/null || stat -f '%d:%i'; } <&3) && test "$opened" = "$id" && "#,
+    r#"digest=$(if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else sha256 -q; fi <&3) && "#,
+    r#"exec 3<&- && sum=${digest%% *} && test "$(fileid)" = "$id""#,
+);
 
 fn pin_changed() -> ExecError {
     ExecError::ScopeChanged(
@@ -2751,6 +2787,18 @@ fn append_remote_pins<'a>(
                 ),
             ),
             PathPin::Absent { path } => (path, REMOTE_PATH_ABSENT.to_owned()),
+            PathPin::RemoteGitConfig { path, id, sha256 } => {
+                if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(pin_changed());
+                }
+                (
+                    path,
+                    format!(
+                        r#"( {REMOTE_CONFIG_FINGERPRINT} && test "$id" = "{}:{}" && test "$sum" = "{sha256}" )"#,
+                        id.device, id.inode
+                    ),
+                )
+            }
             PathPin::FileSnapshot { path, id, sha256 } => {
                 if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(pin_changed());

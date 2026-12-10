@@ -399,6 +399,19 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         .connect(host, prompter(&ScriptedPrompter::trust()))
         .await
         .unwrap();
+    // Both creation paths below review the complete config on the host.
+    let config = Path::new(root).join(".git/config");
+    {
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&config)
+            .unwrap();
+        for _ in 0..2048 {
+            writeln!(output, "# synthetic repository configuration padding").unwrap();
+        }
+    }
+    assert!(std::fs::metadata(&config).unwrap().len() > 64 * 1024);
     let origin = projects
         .remote_worktree_source(&id, root, host)
         .await
@@ -518,6 +531,31 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         .await
         .unwrap();
     let commands = commands.unwrap();
+    // A change after byte 65536 invalidates the original review even when the
+    // selected setup arguments did not change.
+    assert!(std::fs::metadata(&config).unwrap().len() > 64 * 1024);
+    {
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&config)
+            .unwrap();
+        writeln!(output, "# configuration changed after review").unwrap();
+    }
+    assert!(
+        projects
+            .create_remote_with_setup(&id, root, host, "prepared", &confirmed, Some(&commands))
+            .await
+            .is_err()
+    );
+    assert!(!destination.exists() && !diagnostic.exists());
+    assert!(
+        repo.git(&["branch", "--list", "task/prepared"])
+            .await
+            .is_empty()
+    );
+    let (confirmed, current) = projects.remote_worktree_setup(&id, root, host).await.unwrap();
+    assert_eq!(current.as_deref(), Some(commands.as_slice()));
     let skipped = projects
         .create_remote_task_worktree(&id, root, host, "skip-setup", &confirmed)
         .await

@@ -568,6 +568,7 @@ fn fingerprint_file(path: &str) -> Result<PathPin, ExecError> {
 fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
     for pin in pins {
         let matched = match pin {
+            PathPin::RemoteGitConfig { .. } => false,
             PathPin::Dir { path, id } => {
                 dir_identity_sync(Path::new(path)).is_ok_and(|actual| actual == *id)
             }

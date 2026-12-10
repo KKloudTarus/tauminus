@@ -350,7 +350,7 @@ pub fn hold_task_agent_directory(
                 }
                 guards.push(file);
             }
-            PathPin::Absent { .. } => return Err(changed()),
+            PathPin::Absent { .. } | PathPin::RemoteGitConfig { .. } => return Err(changed()),
         }
     }
     let path = std::ffi::OsString::from_wide(&wide[..wide.len() - 1]);

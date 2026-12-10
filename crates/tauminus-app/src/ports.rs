@@ -2865,6 +2865,12 @@ pub enum PathPin {
         id: DirIdentity,
         sha256: String,
     },
+    /// Full config digest computed on the selected SSH connection.
+    RemoteGitConfig {
+        path: String,
+        id: DirIdentity,
+        sha256: String,
+    },
 }
 
 /// Identity and contents obtained from a bounded regular-file read.
@@ -4219,7 +4225,7 @@ impl TaskAgentPin {
                 PathPin::FileSnapshot { path, id, sha256 } => {
                     ["f".into(), path.clone(), identity(id), sha256.clone()]
                 }
-                PathPin::Absent { .. } => {
+                PathPin::Absent { .. } | PathPin::RemoteGitConfig { .. } => {
                     return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
                 }
             };
