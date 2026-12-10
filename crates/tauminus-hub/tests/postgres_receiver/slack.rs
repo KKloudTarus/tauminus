@@ -92,6 +92,45 @@ fn start(team: &str) -> (CapturedHub, SocketAddr) {
     (hub, addr)
 }
 
+fn check_saved_target_refusal(team: &str) {
+    use tokio::io::AsyncReadExt as _;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut child = tokio::process::Command::from(command(team, "saved-guarded-host"))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let deadline = Duration::from_secs(5);
+        let Ok(status) = tokio::time::timeout(deadline, child.wait()).await else {
+            child.kill().await.unwrap();
+            panic!("saved target failed to exit");
+        };
+        assert_eq!(status.unwrap().code(), Some(1));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .await
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .await
+            .unwrap();
+        assert_eq!(stdout.len(), 0);
+        check_private_output(&stderr);
+    });
+}
+
 fn event(team: &str, event_id: &str, actor: &str) -> String {
     json!({"type":"event_callback","team_id":team,"api_app_id":"A1","event_id":event_id,
            "event":{"type":"app_mention","user":actor,"text":PAYLOAD_MARKER}})
@@ -153,6 +192,16 @@ fn rows(db: &mut postgres::Client, team: &str) -> Vec<(String, String)> {
     .collect()
 }
 
+fn assert_admitted_rows(db: &mut postgres::Client, team: &str, events: &[&str]) {
+    let actual = rows(db, team);
+    let expected = events.iter().map(|id| (*id, PROJECT));
+    let matches = actual
+        .iter()
+        .map(|(id, project)| (id.as_str(), project.as_str()))
+        .eq(expected);
+    assert!(matches, "unexpected admitted events or project");
+}
+
 #[test]
 #[ignore = "requires an isolated local PostgreSQL database named tauminus_hub_test"]
 fn signed_slack_delivery_queues_one_supervised_request_across_restart() {
@@ -163,10 +212,7 @@ fn signed_slack_delivery_queues_one_supervised_request_across_restart() {
     let team = format!("T{}", instant.as_nanos());
     let foreign_team = format!("F{}", instant.as_nanos());
     ok(&invoke(&["init-db"], &[]));
-    let refused = command(&team, "saved-guarded-host").output().unwrap();
-    assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty());
-    check_private_output(&refused.stderr);
+    check_saved_target_refusal(&team);
     let (hub, addr) = start(&team);
     let first = event(&team, "Ev1", "U1");
     assert_eq!(post(addr, &first, now, b"wrong-disposable-secret"), 401);
@@ -176,22 +222,15 @@ fn signed_slack_delivery_queues_one_supervised_request_across_restart() {
         post(addr, &event(&foreign_team, "Ev1", "U1"), now, SECRET),
         403
     );
-    assert!(rows(&mut db, &team).is_empty());
-    assert!(rows(&mut db, &foreign_team).is_empty());
+    assert_eq!(rows(&mut db, &team).len(), 0);
+    assert_eq!(rows(&mut db, &foreign_team).len(), 0);
     post_twice_concurrently(addr, &first, now);
-    let one = vec![("Ev1".to_owned(), PROJECT.to_owned())];
-    assert_eq!(rows(&mut db, &team), one);
+    assert_admitted_rows(&mut db, &team, &["Ev1"]);
     hub.stop();
     let (reopened, addr) = start(&team);
     post_twice_concurrently(addr, &first, now);
-    assert_eq!(rows(&mut db, &team), one);
+    assert_admitted_rows(&mut db, &team, &["Ev1"]);
     assert_eq!(post(addr, &event(&team, "Ev2", "U1"), now, SECRET), 200);
-    assert_eq!(
-        rows(&mut db, &team),
-        [
-            ("Ev1".to_owned(), PROJECT.to_owned()),
-            ("Ev2".to_owned(), PROJECT.to_owned())
-        ]
-    );
+    assert_admitted_rows(&mut db, &team, &["Ev1", "Ev2"]);
     reopened.stop();
 }
