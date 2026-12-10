@@ -175,6 +175,7 @@ impl Handoff<'_> {
             } else {
                 write_keys("\\");
                 match self.scenario {
+                    "escaped-enter-ctrl-e" => write_keys("\x05"),
                     "escaped-enter-backspace"
                     | "escaped-enter-utf8-backspace"
                     | "escaped-enter-cap-below"
@@ -260,6 +261,57 @@ impl Handoff<'_> {
                     .collect::<Result<_, _>>()
                     .unwrap();
             assert_eq!(stopped, [prompt]);
+        } else if self.scenario == "idle-empty-enter" {
+            let stops = self.folder.join("stopped-prompts");
+            let before = fs::read_to_string(&stops).unwrap();
+            call(
+                &self.app,
+                "session_write",
+                json!({"id":session,"data":"\r"}),
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !self.folder.join("empty-enter-seen").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the PTY did not read empty Enter"
+                );
+                std::thread::yield_now();
+            }
+            self.report_prompt(&raw, 1, HookReport::Idle);
+            self.save_note(None, 1, "note after empty Enter");
+            let fresh = self.prepare_notes();
+            assert!(
+                self.raw_receipt(&raw, &fresh)
+                    .expect("empty Enter leaves the note eligible")
+                    .is_null()
+            );
+            self.verify_guarded_paste(&raw, &fresh, &mut wire, &Value::Null);
+            assert_eq!(self.consume_notes(&fresh["notes"]), 1);
+            assert!(self.prepare_notes().is_null());
+            assert_eq!(fs::read_to_string(&stops).unwrap(), before);
+            let prompt = fresh["payload"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches(['\r', '\n']);
+            call(
+                &self.app,
+                "session_write",
+                json!({"id":session,"data":"\r"}),
+            )
+            .unwrap();
+            self.wait_for_ack(prompt);
+            let after = fs::read_to_string(&stops).unwrap();
+            let submitted: Vec<String> =
+                serde_json::Deserializer::from_str(after.strip_prefix(&before).unwrap())
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(submitted, [prompt]);
+            eprintln!(
+                "Raw Stop witness {}",
+                json!({"case":self.scenario,"stops":after.strip_prefix(&before),"wire":wire,"consumed":fresh["notes"]})
+            );
         } else {
             self.acknowledge(session, multiline);
         }

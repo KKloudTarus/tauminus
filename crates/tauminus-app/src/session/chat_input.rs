@@ -398,6 +398,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_enter_preserves_the_idle_lease_and_cannot_clear_an_in_flight_turn() {
+        let input = ChatInput::default();
+        let record = |text: &str| input.record(&TerminalInput::Text(text.into()));
+        record("verified\r");
+        input.acknowledge();
+        let idle = input.raw_turn().unwrap();
+        record("\r");
+        assert_eq!(input.with_raw_turn(idle, || ()), Some(()));
+        record("ordinary\r");
+        record("\r");
+        assert_eq!(input.with_raw_turn(idle, || ()), None);
+        assert!(input.raw_turn().is_none());
+        input.acknowledge();
+        assert!(input.raw_turn().is_some_and(|epoch| epoch != idle));
+    }
+
+    #[test]
     fn a_continuation_keeps_the_verified_turn_until_submission() {
         let input = ChatInput::default();
         assert!(input.record(&TerminalInput::Text("prior\r".into())));

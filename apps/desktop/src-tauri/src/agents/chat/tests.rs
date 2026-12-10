@@ -99,11 +99,20 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if(!in_paste && byte=='\r'){
+                    if(!n){
+                        FILE *idle=fopen("empty-enter-seen","wb");
+                        if(!idle || fclose(idle))return 97;
+                        continue;
+                    }
                     if(!cursor || input[cursor-1]!='\\')break;
                     input[cursor-1]='\n';
                     FILE *draft=fopen("continued-draft","wb");
                     if(!draft || fprintf(draft,"%zu\n",cursor)<0 ||
                        fwrite(input,1,n,draft)!=n || fclose(draft))return 97;
+                    continue;
+                }
+                if(!in_paste && byte==5){
+                    while(cursor<n && input[cursor]!='\n')cursor++;
                     continue;
                 }
                 if(n+1>=sizeof input)return 96;
@@ -367,7 +376,7 @@ if os.environ.get("TAUMINUS_CHAT_SENTINEL_CHILD")!="unproven" and not pathlib.Pa
     else:
         notify(event)
         case=os.environ.get("TAUMINUS_CHAT_SENTINEL_CHILD")
-        if case and case.startswith("escaped-enter"):
+        if case and (case.startswith("escaped-enter") or case=="idle-empty-enter"):
             with open("stopped-prompts","a") as f: print(json.dumps(body),file=f)
         if body=="ready" and case in ("replay-stop","conflicting-replay"):
             if case=="conflicting-replay": event["last_assistant_message"]="different reply"
@@ -491,6 +500,8 @@ fn actual_foreground_and_sdk_processes_handoff_the_same_project_and_conversation
         "escaped-enter-left",
         "escaped-enter-utf8-backspace",
         "escaped-enter-grapheme-left",
+        "escaped-enter-ctrl-e",
+        "idle-empty-enter",
         "escaped-enter-cap-below",
         "escaped-enter-cap-above",
         "replay-stop",

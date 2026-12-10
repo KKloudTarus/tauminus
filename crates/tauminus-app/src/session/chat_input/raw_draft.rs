@@ -14,7 +14,8 @@ fn edit_symbol(ch: char) -> char {
     use GraphemeClusterBreak as G;
     use IndicConjunctBreak as I;
     match ch {
-        '\\' | '\n' => return ch,
+        '\\' | '\n' | ' ' => return ch,
+        _ if ch.is_whitespace() => return ' ',
         _ if ch.is_ascii() => return 'x',
         _ => {}
     }
@@ -43,7 +44,8 @@ fn edit_symbol(ch: char) -> char {
 pub(super) struct RawDraft {
     symbols: String,
     cursor: usize,
-    unknown_edges: bool,
+    unknown_left: bool,
+    unknown_right: bool,
     size: TerminalSize,
     submissions: u64,
     application_cursor: bool,
@@ -64,7 +66,8 @@ impl RawDraft {
     pub(super) fn forget_prefix(&mut self) {
         self.symbols.clear();
         self.cursor = 0;
-        self.unknown_edges = true;
+        self.unknown_left = true;
+        self.unknown_right = true;
         self.application_cursor = false;
     }
 
@@ -87,10 +90,11 @@ impl RawDraft {
                 .last()
                 .unwrap_or(0);
             let end = self.cursor + retained;
+            self.unknown_left |= start != 0;
+            self.unknown_right |= end < self.symbols.len();
             self.symbols.truncate(end);
             self.symbols.drain(..start);
             self.cursor -= start;
-            self.unknown_edges = true;
         }
         self.symbols.insert(self.cursor, symbol);
         self.cursor += symbol.len_utf8();
@@ -105,7 +109,7 @@ impl RawDraft {
                 self.symbols.drain(at..self.cursor);
             }
             self.cursor = at;
-        } else if self.unknown_edges {
+        } else if self.unknown_left {
             self.forget_prefix();
         }
     }
@@ -113,7 +117,7 @@ impl RawDraft {
     fn right(&mut self) {
         if let Some(next) = self.symbols[self.cursor..].graphemes(true).next() {
             self.cursor += next.len();
-        } else if self.unknown_edges {
+        } else if self.unknown_right {
             self.forget_prefix();
         }
     }
@@ -178,11 +182,26 @@ impl vte::Perform for RawDraft {
                     .replace_range(self.cursor - 1..self.cursor, "\n");
             }
             b'\r' => {
-                self.submissions += 1;
-                self.forget_prefix();
-                self.unknown_edges = false;
+                // The CLI leaves an empty or whitespace-only draft in its editor.
+                // A gap in our bounded window may still contain submitted text.
+                if self.unknown_left || self.unknown_right || !self.symbols.trim().is_empty() {
+                    self.submissions += 1;
+                    self.symbols.clear();
+                    self.cursor = 0;
+                    self.unknown_left = false;
+                    self.unknown_right = false;
+                }
             }
             b'\n' => self.insert('\n'),
+            0x05 => {
+                if let Some(offset) = self.symbols[self.cursor..].find('\n') {
+                    self.cursor += offset;
+                } else if self.unknown_right {
+                    self.forget_prefix();
+                } else {
+                    self.cursor = self.symbols.len();
+                }
+            }
             0x08 => self.left(true),
             _ => self.forget_prefix(),
         }
@@ -255,6 +274,15 @@ mod tests {
     #[test]
     fn cursor_and_grapheme_edits_classify_enter_across_packet_boundaries() {
         for (keys, submissions) in [
+            ("\r\r", 0),
+            (" \n \r", 0),
+            ("x\x7f\r", 0),
+            ("x\x1b[D\r", 1),
+            ("\x1b[A\r", 1),
+            ("first\\\x05\r", 0),
+            ("first\\\x1b[D\x05\r", 0),
+            ("first\\\nq\x1b[D\x1b[D\x1b[D\x05\r", 0),
+            ("first\\q\x1b[D\x05\r", 1),
             ("first\\q\x1b[D\r", 0),
             ("first\\q\x1b[D\x1b[C\r", 1),
             ("first\\q\x1bOD\r", 0),
