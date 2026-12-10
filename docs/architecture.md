@@ -789,6 +789,41 @@ Bench warns on these two known misses and records them under `expected_misses`
 in `session-load.json`. If either budget passes, Bench fails so its #223
 exemption can be removed. Fixture, sampling and latency failures remain fatal.
 
+#### Results from the Linux PTY reader and screen changes
+
+The two matched runs on `669bad46` used 188.07 and 189.14 MiB of backend
+RSS, 60.07 and 61.14 MiB over the 128 MiB budget. Combined idle CPU was
+2.050% and 2.066% of one core over 60 seconds, 1.050 and 1.066 percentage
+points above the 1% budget. WebKit used 639.19 and 636.36 MiB separately.
+All 64 original PTYs survived both cap refusals. The 40 status probes in
+each run reached the rendered list at 18.19 and 21.79 ms p95.
+[Full-load measurements](https://github.com/KKloudTarus/tauminus/issues/223#issuecomment-7561671077)
+
+Seven designs had native Linux comparisons against controls. Each line below
+describes a different change. CPU differences use percentage points of one
+core. The hosts and release configurations differed across comparisons.
+
+| Design | Measured result and decision |
+| --- | --- |
+| Fault in a 64 KiB Linux PTY read buffer on demand | Kept. Full-load backend RSS fell 11.04, 2.59 and 3.16 MiB against the adjacent heap controls. The reader still delivered all 8,196 final bytes under queue pressure. |
+| Allocate native screen rows on first write | Kept. Backend RSS fell 2.38 and 0.97 MiB. At the fixture's 86×34 geometry the quiet screen's heap fell from 24,566 to 1,862 B per pane. |
+| Subscribe only timestamp labels to the Agents clock | CPU rose from 0.633% to 0.833% and from 0.733% to 0.867%. [Paired runs](https://github.com/pho-veteran/tauminus/actions/runs/48269678346) |
+| Drive the focused block cursor with a timer | CPU fell 0.383 and 0.183 points. Terminal output replaced the cursor cell, and the timer continued after detach and disposal. [Cursor comparison](https://github.com/pho-veteran/tauminus/actions/runs/48284161325) |
+| Apply CSS containment to offscreen Agents rows | CPU rose 0.533 and 0.083 points. Backend RSS fell 788 and 152 KiB. [Row containment comparison](https://github.com/pho-veteran/tauminus/actions/runs/48325541988) |
+| Compile the desktop crate with size optimization | The size-optimized build saved 21.11 and 1.98 MiB of backend RSS on adjacent runs. Their peaks were 176.61 and 189.42 MiB, and both still exceeded the idle CPU budget. [Release comparison](https://github.com/KKloudTarus/tauminus/issues/223#issuecomment-7554236897) |
+| Limit glibc to two allocator arenas | Backend RSS fell 15.50 and 3.24 MiB. The setting applies to the entire process tree. [Allocator comparison](https://github.com/KKloudTarus/tauminus/issues/223#issuecomment-7557617799) |
+
+The two budget misses need a follow-up after merge. On the measured Linux
+release, file-backed pages in the backend already occupied 135.96–136.55 MiB
+at one PTY. In a separate trace, 71% of the WebKit content process's
+anonymous-memory growth occurred by the time all 64 tabs opened, before SSH
+links and agent records were added. With the steady cursor selected, a
+full-load window with zero observed outside CPU ticks still used 1.433% of
+one core. These measurements give the follow-up separate starting points
+for backend memory and web-content CPU. The functional gates and both budget
+exemptions stay in Bench.
+[Process, thread and window measurements](https://github.com/KKloudTarus/tauminus/issues/223#issuecomment-7561671077)
+
 ### Ending a session
 
 `close` signals the pump, which calls the stream's `Terminator` directly
