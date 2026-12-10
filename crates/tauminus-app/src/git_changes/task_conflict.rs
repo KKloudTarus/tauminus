@@ -171,9 +171,11 @@ impl GitHost<'_> {
                 GitWriteDispatch {
                     pins: dispatch,
                     index_transaction: Some(transaction),
+                    contained_file: Some((repo.toplevel.to_string(), path.to_owned())),
                 },
             )
-            .await?;
+            .await
+            .map_err(not_staged)?;
         if out.post_pin_error.is_some() {
             return Err(changed());
         }
@@ -195,5 +197,17 @@ impl GitHost<'_> {
             ));
         }
         Ok(preview)
+    }
+}
+
+/// An SSH host checks, in the shell that stages the entry, that no parent of the file
+/// is a link and that the file stays in the checkout. A failed check stages nothing.
+fn not_staged(error: crate::ports::ExecError) -> GitError {
+    match error {
+        crate::ports::ExecError::ScopeChanged(_) => GitError::ScopeChanged(
+            "The checkout, index or saved file changed, or the file is reached through a symbolic link or outside the checkout. Nothing was staged. Review the resolution again."
+                .into(),
+        ),
+        error => error.into(),
     }
 }

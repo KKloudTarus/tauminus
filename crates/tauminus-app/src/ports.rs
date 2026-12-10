@@ -3053,6 +3053,11 @@ pub struct ExecRequest {
     /// The adapter owns the live index lock while checking the dispatch pins
     /// and publishes the temporary index only if the pins still hold.
     pub git_index_transaction: Option<GitIndexTransaction>,
+    /// A worktree file, as (checkout root, path relative to it), that the SSH adapter
+    /// checks inside the index transaction's shell each time it checks the pins: every
+    /// parent below the root is a real directory, and the file stays inside the root.
+    /// The local adapter opens files relative to a directory handle instead.
+    pub contained_file: Option<(String, String)>,
     /// The call is stopped and reported [`ExecError::TimedOut`] after this.
     pub timeout: std::time::Duration,
     /// Variables set for the command.
@@ -3102,6 +3107,7 @@ impl ExecRequest {
             atomic_stdin: false,
             git_snapshot: None,
             git_index_transaction: None,
+            contained_file: None,
             timeout: EXEC_TIMEOUT,
             env: Vec::new(),
             env_remove: Vec::new(),

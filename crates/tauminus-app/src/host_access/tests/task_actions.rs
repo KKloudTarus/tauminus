@@ -966,3 +966,62 @@ async fn ssh_index_transaction_refuses_an_index_changed_after_its_review() {
     );
     assert!(git(checkout, &["ls-files", "--", "other.txt"]).contains("other.txt"));
 }
+
+#[tokio::test]
+async fn ssh_task_conflict_refuses_a_parent_swapped_for_a_link_and_stages_a_nested_file() {
+    let t = SshTask::new("conflict-nested").await;
+    let checkout = &t.checkout;
+    let nested = checkout.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("inner.txt"), b"saved nested resolution\n").unwrap();
+    let ours = git(checkout, &["hash-object", "-w", "nested/inner.txt"]);
+    let theirs = git(&t.root, &["hash-object", "-w", "tracked.txt"]);
+    write_index(
+        checkout,
+        &format!("100644 {ours} 2\tnested/inner.txt\n100644 {theirs} 3\tnested/inner.txt\n"),
+    );
+    let unmerged = || git(checkout, &["ls-files", "-u", "--", "nested/inner.txt"]);
+    let staged = || git(checkout, &["ls-files", "--stage"]);
+    let fs: Arc<dyn ProjectFs> = Arc::new(DiskFs);
+    let selected = &t;
+    let review = |approved: Option<String>| {
+        let fs = Arc::clone(&fs);
+        async move {
+            selected
+                .open(&selected.identity)
+                .await
+                .unwrap()
+                .review_conflict("nested/inner.txt", approved.as_deref(), fs)
+                .await
+        }
+    };
+    let preview = review(None).await.unwrap();
+    assert!(preview.contains("saved nested resolution"), "{preview}");
+    let before = staged();
+
+    // After the review the parent becomes a link to the same folder outside the
+    // checkout. The file, its bytes and the index are unchanged, so only the
+    // containment check in the staging shell can see it.
+    let outside = t.base.join("outside");
+    std::fs::rename(&nested, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    let refused = review(Some(preview.clone())).await.unwrap_err();
+    assert!(refused.to_string().contains("symbolic link"), "{refused}");
+    assert_eq!(staged(), before, "nothing was staged");
+    assert_ne!(unmerged(), "");
+
+    std::fs::remove_file(&nested).unwrap();
+    std::fs::rename(&outside, &nested).unwrap();
+    let fresh = review(None).await.unwrap();
+    assert_eq!(fresh, preview);
+    review(Some(fresh)).await.unwrap();
+    assert_eq!(unmerged(), "");
+    let raw = git(
+        checkout,
+        &["hash-object", "--no-filters", "nested/inner.txt"],
+    );
+    assert_eq!(
+        git(checkout, &["ls-files", "--stage", "--", "nested/inner.txt"]),
+        format!("100644 {raw} 0\tnested/inner.txt")
+    );
+}

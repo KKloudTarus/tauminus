@@ -2301,10 +2301,11 @@ impl SshBoundExec {
                 },
             )
             .await?;
-            let reviewed_index = request
-                .git_index_transaction
-                .as_ref()
-                .is_some_and(|transaction| transaction.reviewed_index.is_some());
+            let reviewed_index = request.contained_file.is_some()
+                || request
+                    .git_index_transaction
+                    .as_ref()
+                    .is_some_and(|transaction| transaction.reviewed_index.is_some());
             if (!request.pins.is_empty() || !request.dispatch_pins.is_empty() || reviewed_index)
                 && output.code == Some(124)
                 && output.stdout == PIN_FAILURE.as_bytes()
@@ -2352,6 +2353,43 @@ const REMOTE_CONFIG_FINGERPRINT: &str = concat!(
     r#"opened=$({ stat -Lc '%d:%i' /dev/stdin 2>/dev/null || stat -f '%d:%i'; } <&3) && test "$opened" = "$id" && "#,
     r#"digest=$(if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else sha256 -q; fi <&3) && "#,
     r#"exec 3<&- && sum=${digest%% *} && test "$(fileid)" = "$id""#,
+);
+
+/// Name the transaction's leading words and open `check_pins`, which first checks
+/// the contained worktree file when there is one.
+fn append_index_transaction_head(
+    script: &mut String,
+    contained: Option<&(String, String)>,
+) -> Result<(), ExecError> {
+    let Some((_, relative)) = contained else {
+        script.push_str("gd=$1; cdpath=$2; ref=$3; shift 3; gi=$gd/index; check_pins() { ");
+        return Ok(());
+    };
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.chars().any(char::is_control)
+        || relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(pin_changed());
+    }
+    script.push_str("gd=$1; cdpath=$2; ref=$3; cr=$4; cp=$5; shift 5; gi=$gd/index; ");
+    script.push_str(REMOTE_CONTAINED_FILE);
+    script.push_str(r#"check_pins() { contained "$cr" "$cp" || scope_changed; "#);
+    Ok(())
+}
+
+/// `contained ROOT PATH`: each parent of PATH below ROOT is a real directory whose
+/// physical path is the logical one, and PATH names a regular file that is not a link.
+/// A symbolic link anywhere below ROOT, or a path that leaves it, fails.
+const REMOTE_CONTAINED_FILE: &str = concat!(
+    r#"contained() { cur=$(cd -P -- "$1" && pwd -P) || return 1; rest=$2; "#,
+    r#"while case $rest in */*) true ;; *) false ;; esac; do part=${rest%%/*}; rest=${rest#*/}; "#,
+    r#"case $part in ''|.|..) return 1 ;; esac; "#,
+    r#"test -d "$cur/$part" && ! test -L "$cur/$part" || return 1; "#,
+    r#"next=$(cd -P -- "$cur/$part" && pwd -P) || return 1; test "$next" = "$cur/$part" || return 1; cur=$next; done; "#,
+    r#"case $rest in ''|.|..) return 1 ;; esac; test -f "$cur/$rest" && ! test -L "$cur/$rest"; }; "#,
 );
 
 fn pin_changed() -> ExecError {
@@ -2550,6 +2588,10 @@ fn remote_words(
         return Err(ExecError::ScopeChanged(
             "GitHub issue selection requires a local checkout.".into(),
         ));
+    }
+    // The containment check runs only inside an index transaction's shell.
+    if request.contained_file.is_some() && request.git_index_transaction.is_none() {
+        return Err(pin_changed());
     }
     // Only the install path (the facts read, the steps and the stop check) asks for the absolute
     // launchers. Every other command keeps the names, as it always had.
@@ -2765,7 +2807,8 @@ fn append_remote_index_transaction(
     {
         return Err(pin_changed());
     }
-    script.push_str("gd=$1; cdpath=$2; ref=$3; shift 3; gi=$gd/index; check_pins() { ");
+    let contained = request.contained_file.as_ref();
+    append_index_transaction_head(script, contained)?;
     let env_words = words.len() - request.argv.len();
     // Check the reviewed index each time the pins are checked, including under its lock.
     let reviewed = transaction
@@ -2786,14 +2829,15 @@ fn append_remote_index_transaction(
             .chain(&request.dispatch_pins)
             .chain(reviewed.as_ref()),
     )?;
-    words.splice(
-        0..0,
-        [
-            transaction.git_dir.clone(),
-            transaction.common_dir.clone(),
-            reference.to_owned(),
-        ],
-    );
+    let mut leading = vec![
+        transaction.git_dir.clone(),
+        transaction.common_dir.clone(),
+        reference.to_owned(),
+    ];
+    if let Some((root, relative)) = contained {
+        leading.extend([root.clone(), relative.clone()]);
+    }
+    words.splice(0..0, leading);
     // Keep lock cleanup in the shell that acquired the lock. Git only takes
     // the temporary index lock, even when it is killed mid-update.
     script.push_str(concat!(
