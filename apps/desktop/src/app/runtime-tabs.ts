@@ -70,6 +70,10 @@ type EndOutcome =
 
 /** What the tabs ask of the app around them. */
 interface RuntimeTabsHost {
+  refreshAgentCheckout(
+    hostId: string,
+    original: TaskCheckoutSelection,
+  ): Promise<TaskCheckoutSelection | undefined>;
   readonly workspace: Workspace_;
   readonly client: RuntimeClient | undefined;
   notify(message: string): void;
@@ -87,6 +91,7 @@ interface Record {
   /** The agent of this witnessed session, retained while only another window is shown. */
   conversation?: ConversationSpec | undefined;
   taskCheckout?: TaskCheckoutSelection | undefined;
+  verifiedCheckout?: TaskCheckoutSelection | undefined;
   /** The pane that opened the session. */
   primary: PaneId;
   control: number | undefined;
@@ -465,14 +470,21 @@ export class RuntimeTabs {
     selection: TaskCheckoutSelection,
   ): void {
     const record = this.#byKey.get(keyText(hostId, key));
-    if (record && !record.ended && !record.detached && record.witness === witness)
+    if (record && !record.ended && !record.detached && record.witness === witness) {
       record.taskCheckout = selection;
+      record.verifiedCheckout = selection;
+    }
   }
 
   taskCheckoutFor(paneId: PaneId, key: AgentKeyView): TaskCheckoutSelection | undefined {
     if (!key.hostId) return undefined;
     const record = this.#byKey.get(keyText(key.hostId, key));
-    if (!record?.taskCheckout || record.ended || record.detached || record.control === undefined)
+    if (
+      !record?.verifiedCheckout ||
+      record.ended ||
+      record.detached ||
+      record.control === undefined
+    )
       return undefined;
     const terminal = this.#host.workspace.terminal(paneId);
     if (!terminal) return undefined;
@@ -492,7 +504,7 @@ export class RuntimeTabs {
       )
     )
       return undefined;
-    return record.taskCheckout;
+    return record.verifiedCheckout;
   }
 
   /** A pane moved from another session keeps its own agent identity in the Agents list. */
@@ -621,6 +633,7 @@ export class RuntimeTabs {
     }
     record.key = info.key;
     record.witness = info.witness;
+    record.verifiedCheckout = undefined;
     record.primary = paneId;
     record.ended = false;
     record.endedByUs = false;
@@ -647,6 +660,9 @@ export class RuntimeTabs {
       const kept = info.windows.find((w) => w.window === record.active);
       record.active = (kept ?? first)?.window;
       this.#reconcile(record);
+      if (record.taskCheckout) {
+        void this.#refreshCheckout(record, record.taskCheckout, info.control, info.witness);
+      }
     }
     this.#publish();
     const landing = this.#landing;
@@ -655,6 +671,29 @@ export class RuntimeTabs {
       void this.#land(record, landing.pane);
     }
     return record;
+  }
+
+  async #refreshCheckout(
+    record: Record,
+    original: TaskCheckoutSelection,
+    control: number,
+    witness: number,
+  ): Promise<void> {
+    try {
+      const current = await this.#host.refreshAgentCheckout(record.hostId, original);
+      if (
+        this.#byKey.get(keyText(record.hostId, record.key)) === record &&
+        record.taskCheckout === original &&
+        record.witness === witness &&
+        record.control === control &&
+        !record.ended &&
+        !record.detached
+      ) {
+        record.verifiedCheckout = current;
+      }
+    } catch {
+      // A disconnected host or an unreadable checkout has no verified recipient.
+    }
   }
 
   #topology(record: Record, hostId: string, event: TopologyView): void {
