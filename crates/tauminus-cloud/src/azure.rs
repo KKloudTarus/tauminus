@@ -56,7 +56,7 @@ pub struct AzureMachine {
     pub scope: AzureScope,
     pub name: String,
     pub identity: String,
-    pub token: String,
+    pub launch_token: String,
     pub checkout: String,
     pub expiry: u32,
 }
@@ -176,7 +176,7 @@ fn parse(scope: &AzureScope, row: &Value) -> Result<AzureMachine, String> {
         scope: scope.clone(),
         name: name.into(),
         identity: identity.into(),
-        token: launch.into(),
+        launch_token: launch.into(),
         checkout: checkout.into(),
         expiry,
     })
@@ -492,7 +492,10 @@ impl Clis {
         }
         let row = self.lab_row(s, &name).await.map_err(|_| Unconfirmed("Azure accepted the request. The VM receipt is not available yet. Refresh the lab inventory.".into()))?;
         let m = parse(s, &row).map_err(Unconfirmed)?;
-        if m.token != launch.token || m.checkout != launch.checkout || m.expiry != launch.expiry {
+        if m.launch_token != launch.token
+            || m.checkout != launch.checkout
+            || m.expiry != launch.expiry
+        {
             return Err(Unconfirmed("Azure acknowledged a different launch".into()));
         }
         Ok(m)

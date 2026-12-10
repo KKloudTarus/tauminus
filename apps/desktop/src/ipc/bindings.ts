@@ -1461,7 +1461,7 @@ export type AzureMachine = {
 	scope: AzureScope,
 	name: string,
 	identity: string,
-	token: string,
+	launchToken: string,
 	checkout: string,
 	expiry: number,
 };

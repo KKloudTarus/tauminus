@@ -10,7 +10,7 @@ it("startup preserves verified VMs when a second Azure lab is incomplete", async
     scope: first,
     name: "one",
     identity: "immutable",
-    token: "token",
+    launchToken: "token",
     checkout: "wt",
     expiry: 100,
   };
@@ -56,7 +56,7 @@ it("passes the selected scope and VM receipt through the generated commands", as
     name: "vm",
     identity: "fixture-identity",
     checkout: "checkout",
-    token: "token",
+    launchToken: "token",
     expiry: 100,
   };
   const ssh = { address: "192.0.2.1", configPath: "/pins/config", hostKey: "fixture-host-key" };
@@ -106,7 +106,7 @@ it("reports a verified VM while the next lab is pending and preserves it after a
     scope,
     name: "vm",
     identity: "id",
-    token: "token",
+    launchToken: "token",
     checkout: "wt",
     expiry: 100,
   };

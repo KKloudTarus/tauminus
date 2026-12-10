@@ -42,7 +42,7 @@ pub(crate) struct AzureMachine {
     scope: AzureScope,
     name: String,
     identity: String,
-    token: String,
+    launch_token: String,
     checkout: String,
     expiry: u32,
 }
@@ -53,7 +53,7 @@ impl From<provider::AzureMachine> for AzureMachine {
             scope: value.scope.into(),
             name: value.name,
             identity: value.identity,
-            token: value.token,
+            launch_token: value.launch_token,
             checkout: value.checkout,
             expiry: value.expiry,
         }
@@ -66,7 +66,7 @@ impl From<AzureMachine> for provider::AzureMachine {
             scope: value.scope.into(),
             name: value.name,
             identity: value.identity,
-            token: value.token,
+            launch_token: value.launch_token,
             checkout: value.checkout,
             expiry: value.expiry,
         }

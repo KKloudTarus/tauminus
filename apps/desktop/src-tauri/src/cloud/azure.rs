@@ -135,7 +135,9 @@ impl Book {
                 continue;
             }
             let visible = if let Some((_, list)) = same_scope {
-                list.machines.iter().any(|m| m.token == r.request.token)
+                list.machines
+                    .iter()
+                    .any(|m| m.launch_token == r.request.token)
             } else {
                 let previous = clis
                     .azure_machines(&r.request.scope)
@@ -146,7 +148,10 @@ impl Book {
                         "The previous Azure lab inventory is incomplete; its reservation is retained.",
                     ));
                 }
-                previous.machines.iter().any(|m| m.token == r.request.token)
+                previous
+                    .machines
+                    .iter()
+                    .any(|m| m.launch_token == r.request.token)
             };
             if !visible
                 && !clis
@@ -352,7 +357,7 @@ where
             .machines
             .into_iter()
             .find(|m| {
-                m.token == r.request.token
+                m.launch_token == r.request.token
                     && m.checkout == r.request.checkout
                     && m.expiry == r.request.expiry
                     && r.identity.as_ref().is_none_or(|id| id == &m.identity)
@@ -374,7 +379,10 @@ where
         .iter()
         .filter(|r| {
             r.request.scope == request.scope
-                && !list.machines.iter().any(|m| m.token == r.request.token)
+                && !list
+                    .machines
+                    .iter()
+                    .any(|m| m.launch_token == r.request.token)
         })
         .count();
     if list.machines.len().saturating_add(pending) >= 4 {

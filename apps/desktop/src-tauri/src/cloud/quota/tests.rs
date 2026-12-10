@@ -332,7 +332,7 @@ fn azure_retry_recovers_only_the_original_receipt_after_move_and_registration() 
         let retry = launch(original_id.to_owned()).await.unwrap();
         assert_eq!(f.writes("azure-writes"), [first.name.clone()]);
         assert_eq!(retry.identity, first.identity);
-        assert_eq!(retry.token, first.token);
+        assert_eq!(retry.launch_token, first.launch_token);
         project_remove(app.state(), app.state(), original_id.into())
             .await
             .unwrap();
@@ -345,7 +345,10 @@ fn azure_retry_recovers_only_the_original_receipt_after_move_and_registration() 
         let added = serde_json::to_value(added).unwrap();
         let new_id = added["added"]["id"].as_str().unwrap();
         assert_ne!(new_id, original_id);
-        assert_eq!(launch(new_id.into()).await.unwrap().token, first.token);
+        assert_eq!(
+            launch(new_id.into()).await.unwrap().launch_token,
+            first.launch_token
+        );
         assert_eq!(
             &f.writes("azure-inventories")[inventories_before_retry..],
             ["lab", "lab"]
