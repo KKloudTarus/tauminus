@@ -55,8 +55,9 @@ export function ManagedServiceSettings() {
     <form aria-label="Managed VM service" onSubmit={(event) => void save(event)}>
       <label htmlFor="managed-vm-endpoint">Managed VM service endpoint</label>
       <p id="managed-vm-endpoint-help" className="tm-set-note">
-        Enter the base URL of your hosted or self-hosted operator. Leave it empty to disable managed
-        VMs on this device.
+        Enter the base URL of your hosted or self-hosted operator. Clear this field and save to
+        prevent new managed VM launches. At startup, Tauminus can still contact previously used
+        operators to check for outstanding leases.
       </p>
       <TextInput
         id="managed-vm-endpoint"

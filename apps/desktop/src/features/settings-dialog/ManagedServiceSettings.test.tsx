@@ -53,6 +53,12 @@ it("repairs an invalid selection, switches operators, and clears the saved endpo
   const persisted = reopened.getByRole("textbox", { name: "Managed VM service endpoint" });
   await expect.element(persisted).toHaveValue(second);
   await persisted.fill("");
+  const help =
+    "Enter the base URL of your hosted or self-hosted operator. Clear this field and save to " +
+    "prevent new managed VM launches. At startup, Tauminus can still contact previously used " +
+    "operators to check for outstanding leases.";
+  await expect.element(reopened.getByText(help, { exact: true })).toBeVisible();
+  await expect.element(persisted).toHaveAccessibleDescription(help);
   await reopened.getByRole("button", { name: "Save endpoint" }).click();
   await expect.element(reopened.getByText("Managed VM endpoint cleared.")).toBeVisible();
   expect(writes).toEqual([first, second, null]);
