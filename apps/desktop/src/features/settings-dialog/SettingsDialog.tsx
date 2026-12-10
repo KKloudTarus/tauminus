@@ -4,6 +4,7 @@
 import { LanguageContext, uiText } from "@/app/language.ts";
 import { translatedCatalog } from "./catalog-language.ts";
 import { useContext } from "react";
+import { ManagedServiceSettings } from "./ManagedServiceSettings.tsx";
 import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
 import {
   HighlightSettings,
@@ -883,6 +884,7 @@ export function SettingsDialog({
         ) : (
           <div className="tm-set-rows">{listed.map(row)}</div>
         )}
+        {group === "connections" && !hostScope && <ManagedServiceSettings />}
         {group === "connections" ? (
           hostScope ? (
             <ConnectionActions
