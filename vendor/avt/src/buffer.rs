@@ -178,6 +178,15 @@ impl Buffer {
         line.wrapped = false;
     }
 
+    fn disconnect_incoming_wrap(&mut self, row: usize) {
+        let index = self.view_offset() + row;
+        if index == 0 {
+            self.front_wrapped = false;
+        } else {
+            self.lines[index - 1].wrapped = false;
+        }
+    }
+
     pub fn erase(&mut self, (col, row): VisualPosition, mode: EraseMode, pen: &Pen) {
         use EraseMode::*;
 
@@ -208,10 +217,11 @@ impl Buffer {
             }
 
             FromCursorToEndOfLine => {
-                let range = col..self.cols;
-                let line = &mut self[row];
-                line.clear(range, pen);
-                line.wrapped = false;
+                if col == 0 {
+                    self.disconnect_incoming_wrap(row);
+                }
+                let end = self.cols;
+                self[row].clear(col..end, pen);
             }
 
             FromStartOfLineToCursor => {
@@ -220,10 +230,9 @@ impl Buffer {
             }
 
             WholeLine => {
-                let range = 0..self.cols;
-                let line = &mut self[row];
-                line.clear(range, pen);
-                line.wrapped = false;
+                self.disconnect_incoming_wrap(row);
+                let end = self.cols;
+                self[row].clear(0..end, pen);
             }
         }
     }

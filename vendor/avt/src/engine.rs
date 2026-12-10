@@ -1154,25 +1154,23 @@ impl Engine {
     }
 
     fn el(&mut self, scope: &ElScope, observer: &mut impl Effects) {
-        match scope {
-            ElScope::ToRight => {
-                self.erase_at_cursor(EraseMode::FromCursorToEndOfLine);
+        let row = self.cursor.row;
+        let previous = row.saturating_sub(1);
+        let was_wrapped = self.active_buffer()[previous].is_wrapped();
+        let mode = match scope {
+            ElScope::ToRight => EraseMode::FromCursorToEndOfLine,
+            ElScope::ToLeft => EraseMode::FromStartOfLineToCursor,
+            ElScope::All => EraseMode::WholeLine,
+        };
+        self.erase_at_cursor(mode);
 
-                observer.dirty(self.cursor.row..self.cursor.row + 1);
-            }
-
-            ElScope::ToLeft => {
-                self.erase_at_cursor(EraseMode::FromStartOfLineToCursor);
-
-                observer.dirty(self.cursor.row..self.cursor.row + 1);
-            }
-
-            ElScope::All => {
-                self.erase_at_cursor(EraseMode::WholeLine);
-
-                observer.dirty(self.cursor.row..self.cursor.row + 1);
-            }
-        }
+        // The preceding line owns the soft break entering the erased row.
+        let first = if was_wrapped != self.active_buffer()[previous].is_wrapped() {
+            previous
+        } else {
+            row
+        };
+        observer.dirty(first..row + 1);
     }
 
     fn il(&mut self, n: u16, observer: &mut impl Effects) {
@@ -3066,7 +3064,7 @@ mod tests {
         term.execute([Cuu(1), El(ElScope::ToRight)]);
 
         assert_eq!(text(&term), "abcd\nef|\nij");
-        assert_eq!(wrapped(&term), vec![true, false, false]);
+        assert_eq!(wrapped(&term), vec![true, true, false]);
 
         let mut term = Terminal::with_scrollback(4, 3, None).unwrap();
 
@@ -3082,7 +3080,7 @@ mod tests {
         term.execute([Cuu(1), El(ElScope::All)]);
 
         assert_eq!(text(&term), "abcd\n  |\nij");
-        assert_eq!(wrapped(&term), vec![true, false, false]);
+        assert_eq!(wrapped(&term), vec![false, true, false]);
     }
 
     #[test]

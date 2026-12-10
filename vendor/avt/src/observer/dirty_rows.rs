@@ -76,6 +76,44 @@ mod tests {
         assert_eq!(changed, [1]);
     }
 
+    fn check_erase_repaint(input: &str, erase: &str, expected_rows: &[usize]) {
+        let mut terminal = Terminal::new(4, 3).unwrap();
+        let mut dirty = DirtyRows::new();
+        let view = |term: &Terminal| {
+            term.screen()
+                .visible_lines()
+                .map(|line| (line.cells().to_vec(), line.is_wrapped()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(terminal.feed_with(input, &mut dirty), [0, 1, 2]);
+        let mut cached = view(&terminal);
+        let rows = terminal.feed_with(erase, &mut dirty);
+        let actual = view(&terminal);
+        for &row in &rows {
+            cached[row] = actual[row].clone();
+        }
+        assert_eq!(cached, actual, "cache after {erase:?}, dirty rows {rows:?}");
+        assert_eq!(rows, expected_rows);
+    }
+
+    #[test]
+    fn middle_el2_repaints_disconnected_predecessor() {
+        check_erase_repaint("ABCDEFGHI", "\x1b[2;1H\x1b[2K", &[0, 1]);
+    }
+
+    #[test]
+    fn middle_el0_repaints_disconnected_predecessor() {
+        check_erase_repaint("ABCDEFGHI", "\x1b[2;1H\x1b[K", &[0, 1]);
+    }
+
+    #[test]
+    fn el_repaints_only_visible_changes() {
+        check_erase_repaint("AB\r\nEFGHI", "\x1b[2;1H\x1b[2K", &[1]);
+        check_erase_repaint("ABCDEFGHI", "\x1b[2;2H\x1b[K", &[1]);
+        check_erase_repaint("ABCDEFGHI", "\x1b[2;2H\x1b[1K", &[1]);
+        check_erase_repaint("ABCDEFGHIJKLM", "\x1b[1;1H\x1b[2K", &[0]);
+    }
+
     #[test]
     fn reports_rows_in_order_without_duplicates() {
         let mut terminal = Terminal::new(8, 4).unwrap();

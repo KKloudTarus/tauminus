@@ -3909,3 +3909,124 @@ async fn closing_an_agent_session_that_waits_for_its_tap_ends_it_at_once() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(h.sink.exits(), [None]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn el_recovery_first_visible_row() {
+    check_el_recovery(
+        "first",
+        2,
+        b"ABCDEFGHI\x1b[H\x1b[2K",
+        b"\x1b[?45h\x1b[2;1H\x08?",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_recovery_partial_line() {
+    check_el_recovery(
+        "partial",
+        2,
+        b"ABCDE\x1b[1;2H\x1b[K",
+        b"\x1b[?45h\x1b[2;1H\x08?",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_recovery_middle_line() {
+    check_el_recovery(
+        "middle",
+        3,
+        b"ABCDEFGHI\x1b[2;1H\x1b[2K",
+        b"\x1b[?45h\x1b[3;1H\x08?",
+    )
+    .await;
+}
+
+async fn check_el_recovery(case: &str, rows: u16, initial: &[u8], marker: &[u8]) {
+    let size = TerminalSize::new(4, rows).unwrap();
+    let h = Harness::new(config());
+    let id = h
+        .shells
+        .open(&LocalShell::default(), size, h.sink.clone())
+        .unwrap();
+    let remote = h.launcher.take_remote();
+    let (_, mut original) = h.sessions.subscribe_screen(id).unwrap();
+    output(&remote, initial).await;
+    let ScreenFrame::Bytes(input) = original.recv().await.unwrap() else {
+        panic!("missing original input")
+    };
+    assert_eq!(input.as_ref(), initial);
+
+    let (snapshot, mut returning) = h.sessions.subscribe_screen(id).unwrap();
+    assert_eq!(snapshot.size, size);
+    assert!(snapshot.utf8_prefix.is_empty());
+    let mut frames = Vec::new();
+    for expected in [&b"!"[..], marker] {
+        output(&remote, expected).await;
+        let ScreenFrame::Bytes(bytes) = returning.recv().await.unwrap() else {
+            panic!("missing continuation")
+        };
+        assert_eq!(bytes.as_ref(), expected);
+        assert!(
+            matches!(original.recv().await.unwrap(), ScreenFrame::Bytes(data) if data == bytes)
+        );
+        frames.push(bytes.to_vec());
+    }
+    assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(remote.terminations(), 0);
+    if std::env::var_os("TAUMINUS_EL_TEST_PAINT").is_some() {
+        println!(
+            "EL_TRACE {case} {}",
+            serde_json::json!({
+                "size": [snapshot.size.cols(), snapshot.size.rows()], "initial": input.as_ref(),
+                "paint": snapshot.contents, "bytes": frames
+            })
+        );
+    }
+
+    #[derive(serde::Deserialize)]
+    struct View {
+        cursor: [usize; 2],
+        rows: Vec<(bool, Vec<String>)>,
+    }
+    let cases: std::collections::HashMap<String, Vec<View>> = serde_json::from_str(include_str!(
+        "../../../../ci/fixtures/terminal/erase-line-recovery.json"
+    ))
+    .unwrap();
+    let mut glyphs = avt::Terminal::new(95, 1).unwrap();
+    glyphs.feed((b' '..=b'~').map(char::from).collect::<String>());
+    let glyphs = glyphs.screen().line(0).unwrap();
+    let mut viewer = avt::Terminal::new(4, rows.into()).unwrap();
+    viewer.feed(snapshot.contents.as_str());
+    let states = &cases[case];
+    assert_eq!(states.len(), frames.len() + 1);
+    for (stage, state) in states.iter().enumerate() {
+        if stage > 0 {
+            viewer.feed(std::str::from_utf8(&frames[stage - 1]).unwrap());
+        }
+        assert_eq!(viewer.active_screen_kind(), avt::ScreenKind::Primary);
+        assert_eq!(
+            viewer.cursor().position(),
+            Some((state.cursor[0], state.cursor[1]))
+        );
+        assert_eq!(state.rows.len(), usize::from(rows));
+        for (y, (_, cells)) in state.rows.iter().enumerate() {
+            let line = viewer.primary_screen().line(y).unwrap();
+            assert_eq!(
+                line.is_wrapped(),
+                state.rows.get(y + 1).is_some_and(|row| row.0),
+                "{case} stage {stage}, outgoing wrap {y}"
+            );
+            assert_eq!(cells.len(), 4);
+            for (x, chars) in cells.iter().enumerate() {
+                let expected = match chars.as_bytes() {
+                    [] => avt::Cell::default(),
+                    [ch @ b' '..=b'~'] => glyphs[usize::from(*ch - b' ')],
+                    _ => panic!("invalid fixture cell"),
+                };
+                assert_eq!(line[x], expected, "{case} stage {stage}, cell ({x},{y})");
+            }
+        }
+    }
+}
