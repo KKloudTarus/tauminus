@@ -540,19 +540,53 @@ fn exercise_setup_origin() {
         let checkout = f.scratch.0.join(format!("notes-task-{name}"));
         let message = error["message"].as_str().unwrap();
         assert!(
-            message.contains("GitHub repository") && message.contains(checkout.to_str().unwrap()),
+            message.contains("GitHub repository") && message.contains("removed the branch"),
             "{error}"
         );
-        assert_eq!(
-            run_test_git(&checkout, &["branch", "--show-current"]),
-            format!("task/{name}\n").as_bytes()
+        // The refusal leaves nothing from the attempt: no folder, branch or registration.
+        assert!(!checkout.exists(), "{}", checkout.display());
+        assert!(!branch_exists(root, &format!("task/{name}")));
+        assert!(
+            !String::from_utf8(run_test_git(root, &["worktree", "list", "--porcelain"]))
+                .unwrap()
+                .contains(checkout.to_str().unwrap())
         );
-        assert_eq!(
-            run_test_git(&checkout, &["remote", "get-url", "origin"]),
-            format!("{other}\n").as_bytes()
-        );
-        assert!(!checkout.join("setup-ran").exists());
     }
+    // A branch and folder that existed before the attempt are never touched by its refusal.
+    let start = run_test_git(root, &["rev-parse", "HEAD"]);
+    run_test_git(root, &["commit", "--allow-empty", "-m", "independent work"]);
+    run_test_git(root, &["branch", "task/other-existing"]);
+    let existing = run_test_git(root, &["rev-parse", "refs/heads/task/other-existing"]);
+    assert_ne!(existing, start);
+    let error = create_from_review(&f, "other-existing", &review(), false).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("branch already exists"),
+        "{error}"
+    );
+    assert_eq!(
+        run_test_git(root, &["rev-parse", "refs/heads/task/other-existing"]),
+        existing
+    );
+    let folder = f.scratch.0.join("notes-task-other-folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("keep.txt"), "independent\n").unwrap();
+    let error = create_from_review(&f, "other-folder", &review(), false).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("folder already exists"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("keep.txt")).unwrap(),
+        b"independent\n"
+    );
+    assert!(!branch_exists(root, "task/other-folder"));
+    discard_preserves_concurrent_work(&f, &review());
     assert_eq!(
         run_test_git(root, &["remote", "get-url", "origin"]),
         format!("{source}\n").as_bytes()
@@ -569,6 +603,89 @@ fn exercise_setup_origin() {
     let reviewed = review();
     assert_eq!(reviewed[1], json!([command]));
     check_setup_origin_outcome(&f, &reviewed, other);
+}
+
+fn branch_exists(root: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Work written by another process between creation and the undo is kept: an untracked file
+/// keeps the folder and branch, and a moved branch keeps the branch.
+fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
+    use super::{Gate, LocalHost, Notify, PauseAt, PausedGit, ProjectId, window};
+    use std::{sync::Arc, time::Duration};
+
+    let root = f.root.clone();
+    let cases: [(&str, PauseAt, &dyn Fn(&Path)); 2] = [
+        (
+            "other-untracked",
+            PauseAt::CheckoutDiscard,
+            &|checkout: &Path| {
+                std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+            },
+        ),
+        ("other-moved", PauseAt::BranchDiscard, &|_: &Path| {
+            run_test_git(&root, &["branch", "-f", "task/other-moved", "HEAD~1"]);
+        }),
+    ];
+    for (name, at, change) in cases {
+        let gate = Arc::new(Gate {
+            at,
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let local = Arc::new(LocalHost::new());
+        let projects = tauri::async_runtime::block_on(window(
+            &f.scratch.0.join("config"),
+            local.clone(),
+            Arc::new(PausedGit {
+                local,
+                gate: gate.clone(),
+            }),
+        ));
+        let id = ProjectId::parse(f.project["id"].as_str().unwrap()).unwrap();
+        let expected = f.project["path"].as_str().unwrap();
+        let source = reviewed[0].as_str().unwrap();
+        let create = projects.create_reviewed_without_setup(&id, expected, name, None, source);
+        tokio::pin!(create);
+        tauri::async_runtime::block_on(async {
+            tokio::select! {
+                result = &mut create => panic!("creation ended before its undo: {result:?}"),
+                reached = tokio::time::timeout(Duration::from_secs(30), gate.entered.notified()) => reached.unwrap(),
+            }
+        });
+        let checkout = f.scratch.0.join(format!("notes-task-{name}"));
+        change(&checkout);
+        let changed = run_test_git(&root, &["rev-parse", &format!("refs/heads/task/{name}")]);
+        gate.release.notify_one();
+        let error = tauri::async_runtime::block_on(create)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Inspect the"), "{error}");
+        assert_eq!(
+            run_test_git(&root, &["rev-parse", &format!("refs/heads/task/{name}")]),
+            changed
+        );
+        if at == PauseAt::CheckoutDiscard {
+            assert_eq!(
+                std::fs::read(checkout.join("notes.txt")).unwrap(),
+                b"independent\n"
+            );
+        } else {
+            assert!(!checkout.exists());
+        }
+    }
 }
 
 fn configure_branch_origins(root: &Path, source: &str, other: &str) -> std::path::PathBuf {

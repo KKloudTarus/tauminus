@@ -133,10 +133,7 @@ impl TaskCheckout {
         Ok(text)
     }
 
-    pub async fn committed_diff(
-        &self,
-        base: &str,
-    ) -> Result<crate::CommittedComparison, GitError> {
+    pub async fn committed_diff(&self, base: &str) -> Result<crate::CommittedComparison, GitError> {
         let patch = self
             .git
             .task_committed_diff(&self.project, &self.scope, base, &self.pins)
@@ -229,6 +226,14 @@ pub enum TaskWorktreeError {
         "Git created branch {branch} at {path}, but could not confirm its GitHub repository. Inspect the checkout before retrying."
     )]
     CreatedGithubSource { branch: String, path: HostPath },
+    #[error(
+        "The new task branch did not resolve to the selected issue's GitHub repository. Git removed the branch and folder this attempt created."
+    )]
+    GithubSourceDiscarded,
+    #[error(
+        "Git created branch {branch}, but it did not resolve to the selected issue's GitHub repository. Its folder was removed. Inspect the branch before retrying."
+    )]
+    CreatedGithubBranch { branch: String },
     #[error(
         "Set tauminus.linearProject to the Linear project UUID in this repository?s local Git config."
     )]
@@ -526,6 +531,12 @@ impl Projects {
         {
             return Err(TaskWorktreeError::Occupied);
         }
+        // Configuration can depend on the new branch or checkout, so an issue checkout is only
+        // confirmed after Git creates it. Record the start commit to undo exactly that creation.
+        let start = match github {
+            Some(_) => Some(start_commit(bound, root, origin).await?),
+            None => None,
+        };
         let mut request = crate::project_git::request(
             root,
             &[
@@ -535,7 +546,7 @@ impl Projects {
                 &branch,
                 "--",
                 path.as_str(),
-                "HEAD",
+                start.as_deref().unwrap_or("HEAD"),
             ],
             16_384,
             Duration::from_secs(120),
@@ -568,7 +579,17 @@ impl Projects {
                 path: path.as_str().to_owned(),
                 source,
             })?;
+        // Record the folder Git just made, so the undo can recognise it later.
+        let created = match (&start, output.code) {
+            (Some(start), Some(0)) => {
+                Some((start.as_str(), directory_identity(bound, &path).await.ok()))
+            }
+            _ => None,
+        };
         if let Some(source) = output.post_pin_error {
+            if let Some(created) = created {
+                return Err(discard_issue_checkout(bound, root, &path, &branch, created).await);
+            }
             return Err(TaskWorktreeError::Interrupted {
                 branch,
                 path: path.to_string(),
@@ -593,11 +614,11 @@ impl Projects {
                 TaskWorktreeError::Create
             });
         }
-        let identity = if let Some(expected_repo) = github {
+        let identity = if let (Some(expected_repo), Some(created)) = (github, created) {
             let Some(identity) =
                 created_issue_checkout(bound, root, &path, &branch, origin, expected_repo).await
             else {
-                return Err(TaskWorktreeError::CreatedGithubSource { branch, path });
+                return Err(discard_issue_checkout(bound, root, &path, &branch, created).await);
             };
             Some(identity)
         } else {
@@ -1584,6 +1605,105 @@ async fn created_issue_checkout(
         .ok()?
         == repo)
         .then(|| selection_identity(directory, &file))
+}
+
+/// The commit an issue checkout starts from, read with the reviewed configuration pinned.
+async fn start_commit(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    pins: &[PathPin],
+) -> Result<String, TaskWorktreeError> {
+    let output = pinned_read(
+        bound,
+        root,
+        &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+        1024,
+        pins,
+    )
+    .await
+    .map_err(|_| TaskWorktreeError::Create)?;
+    let oid = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(TaskWorktreeError::Create)?;
+    Ok(oid.to_owned())
+}
+
+/// Undo a refused issue checkout. Git removes the folder only while it is the registered,
+/// clean checkout recorded after creation, with no untracked or ignored files, then deletes
+/// the branch only while it still names the start commit. Anything another writer created or
+/// changed since stays in place.
+async fn discard_issue_checkout(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    path: &HostPath,
+    branch: &str,
+    (start, directory): (&str, Option<DirIdentity>),
+) -> TaskWorktreeError {
+    let kept = || TaskWorktreeError::CreatedGithubSource {
+        branch: branch.to_owned(),
+        path: path.clone(),
+    };
+    let Some(directory) = directory else {
+        return kept();
+    };
+    let pins = [PathPin::Dir {
+        path: path.to_string(),
+        id: directory,
+    }];
+    // `git worktree remove` keeps untracked files but deletes ignored ones.
+    let extra = pinned_read(
+        bound,
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        1024,
+        &pins,
+    )
+    .await;
+    if !extra.is_ok_and(|output| output.stdout.is_empty()) {
+        return kept();
+    }
+    let mut remove = crate::project_git::request(
+        root,
+        &["worktree", "remove", "--", path.as_str()],
+        16_384,
+        Duration::from_secs(60),
+    );
+    // The command deletes the folder, so its identity is checked at dispatch only.
+    remove.dispatch_pins.extend(pins);
+    if !bound
+        .run(remove)
+        .await
+        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
+    {
+        return kept();
+    }
+    let reference = format!("refs/heads/{branch}");
+    let delete = crate::project_git::request(
+        root,
+        &["update-ref", "-d", &reference, start],
+        1024,
+        Duration::from_secs(10),
+    );
+    if bound
+        .run(delete)
+        .await
+        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
+    {
+        TaskWorktreeError::GithubSourceDiscarded
+    } else {
+        TaskWorktreeError::CreatedGithubBranch {
+            branch: branch.to_owned(),
+        }
+    }
 }
 
 async fn directory_identity(

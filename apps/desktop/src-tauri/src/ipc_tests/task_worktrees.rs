@@ -1742,6 +1742,8 @@ enum PauseAt {
     CheckoutAdd,
     RemovalDispatch,
     MergeDispatch,
+    CheckoutDiscard,
+    BranchDiscard,
 }
 
 struct Gate {
@@ -1864,6 +1866,20 @@ impl BoundHostExec for PausedCheckout {
                 && !request.argv.iter().any(|arg| arg == "--patch")
             {
                 self.gate.pause(PauseAt::ComparisonRead).await;
+            }
+            if request
+                .argv
+                .windows(2)
+                .any(|args| args == ["worktree", "remove"])
+            {
+                self.gate.pause(PauseAt::CheckoutDiscard).await;
+            }
+            if request
+                .argv
+                .windows(2)
+                .any(|args| args == ["update-ref", "-d"])
+            {
+                self.gate.pause(PauseAt::BranchDiscard).await;
             }
             self.gate.pause(PauseAt::GitDispatch).await;
             self.inner.run_cancellable(request, cancel).await
