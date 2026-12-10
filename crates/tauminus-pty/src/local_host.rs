@@ -293,6 +293,30 @@ fn dir_identity_sync(path: &Path) -> std::io::Result<DirIdentity> {
     process_job::directory_identity(path)
 }
 
+/// Open the selected directory and obtain its identity from the same handle.
+pub fn open_pinned_directory(path: &Path) -> std::io::Result<(std::fs::File, DirIdentity)> {
+    #[cfg(windows)]
+    {
+        process_job::open_directory(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("expected a directory"));
+        }
+        Ok((
+            file,
+            DirIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+        ))
+    }
+}
+
 /// Open one regular file without following its final component, and identify the opened file.
 #[cfg(unix)]
 pub fn open_pinned_file(path: &Path) -> std::io::Result<(std::fs::File, DirIdentity)> {

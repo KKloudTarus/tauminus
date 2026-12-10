@@ -50,7 +50,9 @@ export function plainAgentSpec(
     ...(conversation ? { conversation } : {}),
     takeRequest() {
       const first = pending;
-      pending = undefined;
+      // A failed polled start can retry in this pane. The receiver decides
+      // whether the ticket still names an unconsumed delivery.
+      if (!first?.pollTicket) pending = undefined;
       return first;
     },
   };

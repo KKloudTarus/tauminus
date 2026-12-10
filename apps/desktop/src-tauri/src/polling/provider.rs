@@ -11,7 +11,9 @@ use tauminus_domain::{HostRef, forge::GithubOwner};
 use super::{PollProvider, invalid};
 use crate::ipc::{CommandError, ErrorCode};
 
-// GitHub orders oldest first. Linear returns oldest first with last/before.
+// GitHub explicitly sorts ascending. On Linear take the single nearest edge
+// before the saved cursor. An array returned in reverse order cannot skip
+// an intermediate issue, even when several issues share a creation time.
 const GITHUB: &str = "query TauminusLocalIssues($owner: String!, $repo: String!, $first: Int, $last: Int, $cursor: String) {
   viewer { id }
   source: repository(owner: $owner, name: $repo) {
@@ -149,7 +151,7 @@ impl PollProvider {
             }
             Self::Linear => {
                 let vars = json!({"project":source,"cursor":cursor,
-                    "first":baseline.then_some(1), "last":(!baseline).then_some(PAGE)});
+                    "first":baseline.then_some(1), "last":(!baseline).then_some(1)});
                 let mut req = ExecRequest::new(vec![
                     "linear".into(),
                     "api".into(),
@@ -207,7 +209,12 @@ impl PollProvider {
             || !token(&viewer.id, 128)
             || !token(&result.id, 128)
             || (self == Self::Linear && !result.id.eq_ignore_ascii_case(source))
-            || result.issues.edges.len() > if baseline { 1 } else { PAGE }
+            || result.issues.edges.len()
+                > if baseline || self == Self::Linear {
+                    1
+                } else {
+                    PAGE
+                }
         {
             return Err(unavailable());
         }

@@ -64,7 +64,7 @@ pub use local_fs::{
     publish_recorded_local_replacement, transfer_recovery,
 };
 pub use local_host::{
-    LocalHost, open_pinned_file, open_regular_transfer_file, open_single_link_file_for_update,
+    LocalHost, open_pinned_directory, open_pinned_file, open_regular_transfer_file, open_single_link_file_for_update,
 };
 pub use shells::NativeShellFinder;
 

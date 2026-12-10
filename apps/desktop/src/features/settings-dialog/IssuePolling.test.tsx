@@ -102,3 +102,38 @@ it("opens both providers' foreground sessions once when their polls complete tog
   await vi.advanceTimersByTimeAsync(60_000);
   expect(read).toHaveBeenCalledTimes(4);
 });
+
+it("retries an unclaimed issue in the same pane after its launcher is repaired", async () => {
+  const { shell, id, sessions } = await localProject();
+  const receiver = vi
+    .spyOn(sessions, "open")
+    .mockRejectedValueOnce(new Error("Host Tools inventory unavailable"))
+    .mockRejectedValueOnce(new Error("Host Tools inventory unavailable"));
+  vi.spyOn(polling, "next").mockImplementation(async (provider) =>
+    provider === "linear"
+      ? null
+      : {
+          projectId: id,
+          folder: "/work",
+          label: "org/work#2",
+          ticket: { provider, id: "same" },
+        },
+  );
+  const openTab = vi.spyOn(shell.tabs, "openPlainAgent");
+  vi.useFakeTimers();
+  const stop = watchIssues(shell);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(openTab).toHaveBeenCalledTimes(1);
+    expect(receiver).toHaveBeenCalledTimes(3);
+    await receiver.mock.results[2]!.value;
+    await expect
+      .poll(() => shell.workspace.terminal(shell.workspace.activeTab!.focused)?.getStatus().kind)
+      .toBe("running");
+  } finally {
+    stop();
+  }
+});

@@ -48,6 +48,8 @@ pub(crate) struct PollTarget {
 struct Rule {
     target: PollTarget,
     folder: String,
+    #[serde(default)]
+    directory: Option<[u64; 2]>,
     source_id: String,
     viewer: String,
     cursor: Option<String>,
@@ -69,10 +71,24 @@ pub(crate) struct PollDelivery {
     ticket: PollTicket,
 }
 
+#[derive(Clone)]
 struct Pending {
     offer: PollDelivery,
     previous: String,
+    from_cursor: Option<String>,
     next: Rule,
+}
+
+impl Pending {
+    fn matches(&self, page: &provider::Page) -> bool {
+        page.viewer == self.next.viewer
+            && page.source_id == self.next.source_id
+            && page.issues.iter().any(|issue| {
+                Some(&issue.cursor) == self.next.cursor.as_ref()
+                    && issue.actor.as_deref() == Some(self.next.viewer.as_str())
+                    && issue.label == self.offer.label
+            })
+    }
 }
 
 pub(crate) struct Polling {
@@ -127,13 +143,26 @@ async fn replace(
     json: String,
 ) -> Result<(), CommandError> {
     if !store
-        .swap_setting(provider.key(), previous, json)
+        .swap_setting(provider.key(), previous.clone(), json.clone())
         .await
         .map_err(store_error)?
     {
         return Err(stale());
     }
-    store.make_durable().await.map_err(store_error)
+    if let Err(error) = store.make_durable().await {
+        // The CAS is already visible. No process was admitted, so restore the
+        // old cursor unless another writer has since replaced this value.
+        let prior = previous.unwrap_or_else(|| "null".to_owned());
+        if !store
+            .swap_setting(provider.key(), Some(json), prior)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(stale());
+        }
+        return Err(store_error(error));
+    }
+    Ok(())
 }
 
 async fn folder(projects: &Projects, target: &PollTarget) -> Result<String, CommandError> {
@@ -142,6 +171,12 @@ async fn folder(projects: &Projects, target: &PollTarget) -> Result<String, Comm
         return Err(invalid("Choose a saved project on This computer."));
     }
     Ok(projects.shell_folder(&id).await?.as_str().to_owned())
+}
+
+fn directory(path: &str) -> Result<(std::fs::File, [u64; 2]), CommandError> {
+    let (handle, id) =
+        tauminus_pty::open_pinned_directory(std::path::Path::new(path)).map_err(|_| stale())?;
+    Ok((handle, [id.device, id.inode]))
 }
 
 impl Polling {
@@ -175,15 +210,17 @@ impl Polling {
         let rule = if let Some(target) = target {
             let projects = projects.projects()?;
             let path = folder(projects, &target).await?;
+            let (_selected, id) = directory(&path)?;
             let page = provider
                 .read(self.exec.as_ref(), &target.source, None, true)
                 .await?;
-            if folder(projects, &target).await? != path {
+            if folder(projects, &target).await? != path || directory(&path)?.1 != id {
                 return Err(stale());
             }
             Some(Rule {
                 target,
                 folder: path,
+                directory: Some(id),
                 source_id: page.source_id,
                 viewer: page.viewer,
                 cursor: page.issues.into_iter().next().map(|issue| issue.cursor),
@@ -206,11 +243,10 @@ impl Polling {
         let (Some(previous), Some(mut rule)) = (raw, rule) else {
             return Ok(None);
         };
-        if folder(projects.projects()?, &rule.target).await? != rule.folder {
+        if folder(projects.projects()?, &rule.target).await? != rule.folder
+            || Some(directory(&rule.folder)?.1) != rule.directory
+        {
             return Err(stale());
-        }
-        if let Some(pending) = slot.as_ref().filter(|pending| pending.previous == previous) {
-            return Ok(Some(pending.offer.clone()));
         }
         let page = provider
             .read(
@@ -226,6 +262,14 @@ impl Polling {
                 "The provider account or project changed. Review the subscription before enabling it again.",
             ));
         }
+        if let Some(pending) = slot
+            .as_ref()
+            .filter(|p| p.previous == previous && p.matches(&page))
+        {
+            return Ok(Some(pending.offer.clone()));
+        }
+        *slot = None;
+        let from_cursor = rule.cursor.clone();
         if page.issues.is_empty() {
             return Ok(None);
         }
@@ -244,6 +288,7 @@ impl Polling {
                 *slot = Some(Pending {
                     offer: offer.clone(),
                     previous,
+                    from_cursor,
                     next: rule,
                 });
                 return Ok(Some(offer));
@@ -259,7 +304,7 @@ impl Polling {
         ticket: &PollTicket,
         request: &mut StartRequest,
     ) -> Result<Admitted<'a>, CommandError> {
-        let mut slot = self.slot(ticket.provider).lock().await;
+        let slot = self.slot(ticket.provider).lock().await;
         let pending = slot
             .as_ref()
             .filter(|pending| pending.offer.ticket == *ticket)
@@ -285,11 +330,12 @@ impl Polling {
             "Review {provider} issue {} with the user.",
             pending.offer.label
         )];
-        let pending = slot.take().ok_or_else(stale)?;
+        let pending = pending.clone();
         Ok(Admitted {
             _slot: slot,
             pending,
             store,
+            exec: self.exec.as_ref(),
         })
     }
 }
@@ -298,6 +344,7 @@ impl Polling {
 // definite order. A crash after the durable claim cannot launch a duplicate.
 pub(crate) struct Admitted<'a> {
     _slot: MutexGuard<'a, Option<Pending>>,
+    exec: &'a dyn HostExec,
     pending: Pending,
     store: &'a dyn StateStore,
 }
@@ -313,9 +360,25 @@ impl Admitted<'_> {
         .await
     }
 
-    pub(crate) async fn claim(&self, projects: &Projects) -> Result<(), CommandError> {
+    pub(crate) async fn claim(&self, projects: &Projects) -> Result<std::fs::File, CommandError> {
         let next = &self.pending.next;
-        if folder(projects, &next.target).await? != next.folder {
+        let fresh = self
+            .pending
+            .offer
+            .ticket
+            .provider
+            .read(
+                self.exec,
+                &next.target.source,
+                self.pending.from_cursor.as_deref(),
+                false,
+            )
+            .await?;
+        if !self.pending.matches(&fresh) {
+            return Err(stale());
+        }
+        let (held, id) = directory(&next.folder)?;
+        if Some(id) != next.directory || folder(projects, &next.target).await? != next.folder {
             return Err(stale());
         }
         save(
@@ -324,7 +387,8 @@ impl Admitted<'_> {
             Some(self.pending.previous.clone()),
             Some(next),
         )
-        .await
+        .await?;
+        Ok(held)
     }
 }
 

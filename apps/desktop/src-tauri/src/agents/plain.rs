@@ -75,6 +75,7 @@ fn start_of(
     host: &HostRef,
     family: OsFamily,
     folder: Option<&str>,
+    polling: bool,
 ) -> Result<Start, CommandError> {
     let HostRef::Local = host else {
         return Ok(if family == OsFamily::Windows {
@@ -93,7 +94,12 @@ fn start_of(
     env.push(("SSH_AUTH_SOCK".into(), String::new()));
     env.push(("SSH_AGENT_PID".into(), String::new()));
     let mut stop = None;
-    let mut argv = if family == OsFamily::Windows {
+    // For a triggered native executable the PTY must spawn the selected
+    // program itself: successfully spawning a wrapper cannot prove acceptance.
+    let direct = polling
+        && family == OsFamily::Windows
+        && windows::polling_native_executable(&plan, folder)?;
+    let mut argv = if family == OsFamily::Windows && !direct {
         // The words travel in the environment, so the command line holds
         // only the fixed script whatever their size.
         env.extend(windows::local_env(&plan, folder)?);
@@ -291,13 +297,23 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
-    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
+    let launch = start_of(
+        plan,
+        &host,
+        family,
+        request.folder.as_deref(),
+        polled.is_some(),
+    )?;
     let session_slot = sessions.reserve()?;
-    if let Some(permit) = &polled {
-        permit
-            .claim(app.state::<crate::projects::ProjectsState>().projects()?)
-            .await?;
-    }
+    let directory = if let Some(permit) = &polled {
+        Some(
+            permit
+                .claim(app.state::<crate::projects::ProjectsState>().projects()?)
+                .await?,
+        )
+    } else {
+        None
+    };
     let (stream, mut meta) = launch
         .open(
             &shells,
@@ -308,6 +324,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
             polled.as_ref(),
         )
         .await?;
+    drop(directory);
     drop(polled);
     meta.agent = true;
     let (sink, handle) = agents.sessions.sink(ChannelSink {
@@ -465,7 +482,7 @@ mod tests {
         let plan =
             tauminus_agents::launch::plan_supervised_codex(&found, &request, "/bin/echo").unwrap();
         let Start::Remote(command, None) =
-            start_of(plan, &host, OsFamily::Posix, Some("/")).unwrap()
+            start_of(plan, &host, OsFamily::Posix, Some("/"), false).unwrap()
         else {
             panic!("expected a POSIX SSH exec request")
         };
@@ -509,7 +526,7 @@ mod tests {
         .unwrap();
         let remote = posix_command(&plan, Some("/"));
         let Start::Local(shell, _) =
-            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/")).unwrap()
+            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/"), false).unwrap()
         else {
             panic!("expected a local process")
         };

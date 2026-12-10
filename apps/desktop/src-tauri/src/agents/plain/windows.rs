@@ -607,6 +607,25 @@ fn sweep() -> String {
     )
 }
 
+/// A missing polled launcher cannot consume the durable cursor. Keep the
+/// existing Windows adapters for scripts and batch launchers.
+pub(super) fn polling_native_executable(
+    plan: &LaunchPlan,
+    folder: Option<&str>,
+) -> Result<bool, CommandError> {
+    let target = target(plan, folder)?;
+    let path = std::path::Path::new(&plan.argv[0]);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(launch_error(
+            "The configured polling executable is unavailable.",
+        ));
+    }
+    Ok(matches!(target, Target::Process { .. })
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+}
+
 /// The environment variables that carry a local launch's fields. The
 /// plan's own variables go to the process as they are. The folder is the
 /// process's working directory.

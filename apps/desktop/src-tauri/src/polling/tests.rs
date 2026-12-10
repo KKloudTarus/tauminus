@@ -30,6 +30,7 @@ enum Reply {
     Failed,
     Truncated,
     AccountChanged,
+    SourceChanged,
 }
 
 impl Fixture {
@@ -105,8 +106,15 @@ impl HostExec for Fixture {
                 assert!(vars["cursor"].is_null());
                 (count > 0).then_some(count).into_iter().collect()
             } else {
-                assert_eq!(vars[if gh { "first" } else { "last" }], 25);
-                (at + 1..=count).take(25).collect()
+                if gh {
+                    assert_eq!(vars["first"], 25);
+                    (at + 1..=count).take(25).collect()
+                } else {
+                    assert_eq!(vars["last"], 1);
+                    // The provider's connection is newest first; last:1 takes
+                    // the oldest edge strictly before the supplied cursor.
+                    (at + 1..=count).rev().next_back().into_iter().collect()
+                }
             };
             let edges: Vec<_> = nums
                 .into_iter()
@@ -124,6 +132,9 @@ impl HostExec for Fixture {
             let reply = *self.reply.lock().unwrap();
             if reply == Reply::AccountChanged {
                 body["data"]["viewer"]["id"] = json!("someone-else");
+            }
+            if reply == Reply::SourceChanged {
+                body["data"]["source"]["id"] = json!("replacement");
             }
             if reply == Reply::Partial {
                 body["errors"] = json!([{"message":"private failure detail"}]);
@@ -148,7 +159,6 @@ fn provider_sources_accept_only_a_repository_or_project_id() {
     assert!(provider::check_source(PollProvider::Linear, "https://example.invalid").is_err());
 }
 
-#[cfg(unix)]
 fn seed_agent(app: &tauri::App<tauri::test::MockRuntime>, executable: &std::path::Path) {
     use tauminus_app::preflight::InventoryStore;
     use tauminus_domain::{
@@ -195,7 +205,6 @@ fn seed_agent(app: &tauri::App<tauri::test::MockRuntime>, executable: &std::path
     });
 }
 
-#[cfg(unix)]
 fn open(app: &tauri::App<tauri::test::MockRuntime>, request: &Value) -> Result<Value, Value> {
     call(
         app,
@@ -204,7 +213,6 @@ fn open(app: &tauri::App<tauri::test::MockRuntime>, request: &Value) -> Result<V
     )
 }
 
-#[cfg(unix)]
 fn qualifying_issue(
     app: &tauri::App<tauri::test::MockRuntime>,
     fixture: &Fixture,
@@ -225,6 +233,9 @@ fn qualifying_issue(
         assert_eq!(next().unwrap_err()["code"], code);
     }
     *fixture.reply.lock().unwrap() = Reply::Complete;
+    if fixture.provider == PollProvider::Linear {
+        assert!(next().unwrap().is_null(), "advance past the unlisted issue");
+    }
     let first = next().unwrap();
     let other = tempfile::tempdir().unwrap();
     let move_project = |path: &std::path::Path| {
@@ -248,9 +259,98 @@ fn qualifying_issue(
     offer
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn install_windows_fixture(executable: &std::path::Path) {
+    let compiler = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+    let src = executable.with_extension("cs");
+    std::fs::write(
+        &src,
+        r#"using System;
+using System.Diagnostics;
+using System.IO;
+class Receiver {
+    static void Main(string[] args) {
+        using (var file = new StreamWriter("process-receipt.txt", true)) {
+            file.WriteLine(Process.GetCurrentProcess().Id);
+            file.WriteLine(Environment.CurrentDirectory);
+            foreach (var arg in args) file.WriteLine(arg);
+        }
+        Console.WriteLine(String.Join(" ", args));
+    }
+}"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(compiler)
+            .arg("/nologo")
+            .arg(format!("/out:{}", executable.display()))
+            .arg(src)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(windows)]
+fn verify_windows_receipt(project: &std::path::Path, label: &str) {
+    let receipt = std::fs::read_to_string(project.join("process-receipt.txt")).unwrap();
+    let lines: Vec<_> = receipt.lines().collect();
+    let pid = lines[0].parse::<u32>().unwrap();
+    assert!(pid > 0);
+    assert_eq!(
+        std::fs::canonicalize(lines[1]).unwrap(),
+        project.canonicalize().unwrap()
+    );
+    assert!(
+        lines[2..]
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "default"])
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some(
+            format!(
+                "Review {} issue {label} with the user.",
+                if label.contains('#') {
+                    "GitHub"
+                } else {
+                    "Linear"
+                }
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(lines.len(), 7, "unexpected number of process arguments");
+    assert_eq!(
+        &lines[2..5],
+        &["--permission-mode", "default", "--session-id"]
+    );
+    let uuid = lines[5];
+    assert_eq!(uuid.len(), 36);
+    assert!(
+        uuid.bytes()
+            .enumerate()
+            .all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            })
+    );
+    assert!(!lines.contains(&"bypassPermissions"));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.parse::<u32>().is_ok())
+            .count(),
+        1
+    );
+    eprintln!("synthetic supervised process pid={pid}, project and argv verified");
+}
+
 fn launch_fixture(
     app: &tauri::App<tauri::test::MockRuntime>,
+    fixture: &Fixture,
     project_id: &Value,
     offer: &Value,
     label: &str,
@@ -278,11 +378,29 @@ fn launch_fixture(
     // A failed exec has no process to duplicate. Fix the installation and
     // admit the same issue again, this time through a real PTY.
     assert!(open(app, &request).is_err());
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/bin/echo", executable).unwrap();
+    #[cfg(windows)]
+    install_windows_fixture(executable);
     let mut request = request;
     let retry = next().unwrap();
     assert_eq!(retry["label"], label);
     request["pollTicket"] = retry["ticket"].clone();
+    let project = std::path::Path::new(offer["folder"].as_str().unwrap());
+    for reply in [Reply::AccountChanged, Reply::SourceChanged] {
+        *fixture.reply.lock().unwrap() = reply;
+        open(app, &request).unwrap_err();
+        assert!(!project.join("process-receipt.txt").exists());
+    }
+    *fixture.reply.lock().unwrap() = Reply::Complete;
+    let original = project.with_extension("original");
+    std::fs::rename(project, &original).unwrap();
+    std::fs::create_dir(project).unwrap();
+    assert_eq!(open(app, &request).unwrap_err()["code"], "stale");
+    assert!(!project.join("process-receipt.txt").exists());
+    assert!(!original.join("process-receipt.txt").exists());
+    std::fs::remove_dir(project).unwrap();
+    std::fs::rename(&original, project).unwrap();
     open(app, &request).unwrap();
     let mut bytes = vec![];
     while !bytes.contains(&b'\n') {
@@ -299,10 +417,11 @@ fn launch_fixture(
         "{argv}"
     );
     assert!(!argv.contains("bypassPermissions"));
+    #[cfg(windows)]
+    verify_windows_receipt(project, label);
     assert_eq!(open(app, &request).unwrap_err()["code"], "stale");
 }
 
-#[cfg(unix)]
 fn offline_run(provider: PollProvider, name: &str) {
     use tauri::ipc::{CallbackFn, InvokeResponseBody};
 
@@ -319,8 +438,14 @@ fn offline_run(provider: PollProvider, name: &str) {
     let mut config = std::path::PathBuf::new();
     let (app, _scratch) = app_with_builder(name, |p| config = p.to_owned(), builder);
     let work = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let path = work.path().canonicalize().unwrap();
-    let executable = path.join("fixture-agent");
+    #[cfg(windows)]
+    let path = work.path().to_owned();
+    let tools = tempfile::tempdir().unwrap();
+    let executable = tools
+        .path()
+        .join(format!("fixture-agent{}", std::env::consts::EXE_SUFFIX));
     let project_id = call(
         &app,
         "project_add",
@@ -355,7 +480,16 @@ fn offline_run(provider: PollProvider, name: &str) {
         "APP-4"
     };
     assert_eq!(offer["label"], label);
-    launch_fixture(&app, &project_id, &offer, label, &executable, &output, next);
+    launch_fixture(
+        &app,
+        &fixture,
+        &project_id,
+        &offer,
+        label,
+        &executable,
+        &output,
+        next,
+    );
     assert!(next().unwrap().is_null());
     // Restart from just the durable files. The first desktop still holds its
     // exclusive database lock, so the second gets its own profile directory.
@@ -392,14 +526,75 @@ fn offline_run(provider: PollProvider, name: &str) {
     assert!(open(&app, &stale_request).is_err());
 }
 
-#[cfg(unix)]
 #[test]
 fn github_offline_delivery_reaches_the_supervised_pty_once() {
     offline_run(PollProvider::Github, "poll-github");
 }
 
-#[cfg(unix)]
 #[test]
 fn linear_offline_delivery_reaches_the_supervised_pty_once() {
     offline_run(PollProvider::Linear, "poll-linear");
+}
+
+#[tokio::test]
+async fn failed_barrier_preserves_the_retry_cursor() {
+    use tauminus_app::state::MemoryStateStore;
+    let db = MemoryStateStore::new();
+    let provider = PollProvider::Github;
+    replace(&db, provider, None, "prior".into()).await.unwrap();
+    db.fail_make_durable(true);
+    assert!(
+        replace(&db, provider, Some("prior".into()), "next".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.setting(provider.key()).await.unwrap().as_deref(),
+        Some("prior")
+    );
+    assert_eq!(
+        db.settings_at_barrier()
+            .unwrap()
+            .get(&provider.key())
+            .unwrap(),
+        "prior"
+    );
+    db.fail_make_durable(false);
+    replace(&db, provider, Some("prior".into()), "next".into())
+        .await
+        .unwrap();
+    assert!(
+        replace(&db, provider, Some("prior".into()), "next".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn linear_cursor_visits_each_issue_across_a_page_boundary() {
+    let fixture = Fixture::new(PollProvider::Linear);
+    let provider = PollProvider::Linear;
+    let baseline = provider
+        .read(&fixture, LINEAR_PROJECT, None, true)
+        .await
+        .unwrap();
+    let mut cursor = baseline.issues[0].cursor.clone();
+    fixture.actors.lock().unwrap().extend(["owner"; 29]);
+    for number in 2..=30 {
+        let page = provider
+            .read(&fixture, LINEAR_PROJECT, Some(&cursor), false)
+            .await
+            .unwrap();
+        assert_eq!(page.issues.len(), 1);
+        assert_eq!(page.issues[0].label, format!("APP-{number}"));
+        cursor.clone_from(&page.issues[0].cursor);
+    }
+    assert!(
+        provider
+            .read(&fixture, LINEAR_PROJECT, Some(&cursor), false)
+            .await
+            .unwrap()
+            .issues
+            .is_empty()
+    );
 }

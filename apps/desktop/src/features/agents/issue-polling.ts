@@ -10,6 +10,7 @@ export const providerNames = { github: "GitHub", linear: "Linear" } as const;
 /** Each provider waits a minute after its previous read, including failed reads. */
 export function watchIssues(shell: Workbench): () => void {
   let live = true;
+  const retries = new Map<PollProvider, () => void>();
   const timers = new Map<PollProvider, ReturnType<typeof setTimeout>>();
   async function watch(provider: PollProvider, lastTicket?: string, lastError?: string) {
     try {
@@ -29,9 +30,19 @@ export function watchIssues(shell: Workbench): () => void {
           `${providerNames[provider]} · ${issue.label}`,
           "This computer",
         );
-        if (opened.ok) lastTicket = issue.ticket.id;
+        if (opened.ok) {
+          lastTicket = issue.ticket.id;
+          const pane = shell.workspace.activeTab?.focused;
+          if (pane !== undefined) {
+            retries.set(provider, () => shell.workspace.terminal(pane)?.retry({ focus: false }));
+          }
+        }
+      } else if (issue) {
+        retries.get(provider)?.();
+      } else {
+        retries.delete(provider);
+        lastTicket = undefined;
       }
-      if (!issue) lastTicket = undefined;
       lastError = undefined;
     } catch (error) {
       const message = messageOf(error);

@@ -274,6 +274,22 @@ pub(super) fn create_junction(source: &Path, destination: &Path) -> io::Result<(
     Ok(())
 }
 
+pub(super) fn open_directory(path: &Path) -> io::Result<(std::fs::File, DirIdentity)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Traverse access and no delete sharing keep the checked directory in
+    // place while the caller starts the child with this working directory.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80 | 0x20)
+        .share_mode(1 | 2)
+        .custom_flags(0x0200_0000)
+        .open(path)?;
+    let (info, id) = file_identity(file.as_raw_handle())?;
+    if info.attributes & 0x10 == 0 {
+        return Err(io::Error::other("expected a directory"));
+    }
+    Ok((file, id))
+}
+
 pub(super) fn directory_identity(path: &Path) -> io::Result<DirIdentity> {
     let name = terminated(path.as_os_str())?;
     // SAFETY: The path is NUL-terminated. Backup semantics opens a directory and follows junctions.
