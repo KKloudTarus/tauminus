@@ -3041,7 +3041,10 @@ impl GitBlobComparison {
 
 /// A command to run on a host: an argv, never a shell line, so nothing in an
 /// argument is interpreted. The adapter quotes per the host's OS family.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the names of the variables and the size of stdin, never
+/// their values: either may carry a token for the command.
+#[derive(Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "atomic input, live connection, trusted launch and PATH forwarding are independent request options"
@@ -3089,6 +3092,33 @@ pub struct ExecRequest {
     /// The account's own `PATH` is handed to the command as the plain data word
     /// [`FORWARD_PATH_WORD`] stands for, never as the command's `PATH`.
     pub forward_path: bool,
+}
+
+impl fmt::Debug for ExecRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecRequest")
+            .field("argv", &self.argv)
+            .field("pins", &self.pins)
+            .field("github_origin", &self.github_origin)
+            .field("dispatch_pins", &self.dispatch_pins)
+            .field("max_output", &self.max_output)
+            .field("stdout_limit", &self.stdout_limit)
+            .field("max_stderr", &self.max_stderr)
+            .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field("atomic_stdin", &self.atomic_stdin)
+            .field("git_snapshot", &self.git_snapshot)
+            .field("git_index_transaction", &self.git_index_transaction)
+            .field("timeout", &self.timeout)
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("env_remove", &self.env_remove)
+            .field("live_only", &self.live_only)
+            .field("trusted_launch", &self.trusted_launch)
+            .field("forward_path", &self.forward_path)
+            .finish()
+    }
 }
 
 /// The argv word of a request with `forward_path`: the adapter replaces it with
@@ -4669,4 +4699,20 @@ pub trait AgentTmux: Send + Sync + 'static {
         session: &'a tauminus_domain::SessionKey,
         launch: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, AgentRuntimeError>>;
+}
+
+#[cfg(test)]
+mod exec_request_tests {
+    use super::ExecRequest;
+
+    #[test]
+    fn debug_names_the_variables_and_never_prints_their_values_or_stdin() {
+        const SECRET: &str = "fixture-exec-secret-1";
+        let mut request = ExecRequest::new(vec!["gh".into()]).with_stdin(SECRET.into());
+        request.env.push(("GH_TOKEN".into(), SECRET.into()));
+        let printed = format!("{request:?}");
+        assert!(printed.contains("GH_TOKEN"), "{printed}");
+        assert!(printed.contains("stdin_bytes: Some(21)"), "{printed}");
+        assert!(!printed.contains(SECRET));
+    }
 }
