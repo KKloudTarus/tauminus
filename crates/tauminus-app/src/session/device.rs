@@ -93,8 +93,7 @@ impl SessionManager {
         connection: u64,
         id: SessionId,
     ) -> Result<(Vec<u8>, DeviceSession), DeviceSessionError> {
-        self.device_access(connection, id)?;
-        let (tail, output) = self.subscribe_output(id)?;
+        let (tail, output) = self.subscribe_device_output(connection, id)?;
         Ok((
             tail,
             DeviceSession {
@@ -112,6 +111,18 @@ impl SessionManager {
     /// and then read the ordered receiver. This does not grant input control.
     pub fn reattach_local_output(&self, id: SessionId) -> Result<OutputSubscription, SessionError> {
         self.subscribe_output(id)
+    }
+
+    fn subscribe_device_output(
+        &self,
+        connection: u64,
+        id: SessionId,
+    ) -> Result<OutputSubscription, DeviceSessionError> {
+        self.device_access(connection, id)?;
+        let subscription = self.subscribe_output(id)?;
+        // The connection may close or lose its grant while the history is locked.
+        self.device_access(connection, id)?;
+        Ok(subscription)
     }
 
     fn subscribe_output(&self, id: SessionId) -> Result<OutputSubscription, SessionError> {
@@ -133,9 +144,9 @@ impl DeviceSession {
     /// Keep the same authenticated handle so recovery neither gives a watcher
     /// control nor discards the current holder's grant.
     pub fn recover_output(&mut self) -> Result<Vec<u8>, DeviceSessionError> {
-        self.sessions.device_access(self.connection, self.id)?;
-        let (tail, output) = self.sessions.subscribe_output(self.id)?;
-        self.sessions.device_access(self.connection, self.id)?;
+        let (tail, output) = self
+            .sessions
+            .subscribe_device_output(self.connection, self.id)?;
         self.output = output;
         Ok(tail)
     }

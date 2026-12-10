@@ -538,6 +538,56 @@ impl DeviceAuthorizer for Paired {
 }
 
 #[tokio::test(start_paused = true)]
+async fn disconnect_during_attachment_withholds_the_snapshot_and_subscription() {
+    #[derive(Debug)]
+    struct Connection {
+        connected: Mutex<bool>,
+        checked: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl DeviceAuthorizer for Connection {
+        fn with_access(&self, _: u64, _: SessionId, visit: &mut dyn FnMut(DeviceAccess)) {
+            if *lock(&self.connected) {
+                visit(DeviceAccess::Watch);
+            }
+            let _ = self.checked.try_send(());
+        }
+    }
+
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    output(&remote, b"session before attachment").await;
+    settle().await;
+
+    let (checked, first_check) = std::sync::mpsc::sync_channel(1);
+    let connection = Arc::new(Connection {
+        connected: Mutex::new(true),
+        checked,
+    });
+    h.sessions
+        .set_device_authorizer(connection.clone())
+        .unwrap();
+    let control = h.sessions.control(id).unwrap();
+    let result = std::thread::scope(|scope| {
+        // Hold the history while the connection passes its admission check.
+        let history = lock(&control.recent);
+        let attach = scope.spawn(|| h.sessions.attach_authorized_device(11, id));
+        first_check.recv_timeout(Duration::from_secs(5)).unwrap();
+        *lock(&connection.connected) = false;
+        drop(history);
+        attach.join().unwrap()
+    });
+    assert!(matches!(result, Err(DeviceSessionError::NotAuthorized)));
+    assert_eq!(control.device_output.get().unwrap().receiver_count(), 0);
+
+    *lock(&connection.connected) = true;
+    let (tail, mut view) = h.sessions.attach_authorized_device(12, id).unwrap();
+    assert_eq!(tail, b"session before attachment");
+    output(&remote, b"live").await;
+    assert_eq!(&*view.next_output().await.unwrap(), b"live");
+}
+
+#[tokio::test(start_paused = true)]
 async fn active_device_receives_output_after_primary_stalls_or_disconnects() {
     for disconnected in [false, true] {
         let h = Harness::new(SessionConfig {
