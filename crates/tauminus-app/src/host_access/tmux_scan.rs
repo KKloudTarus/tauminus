@@ -5988,9 +5988,10 @@ mod tests {
         let id = identity.key.runtime_id.as_str().to_owned();
 
         let dump = real.dir.join("dump.sh");
+        // A reader that sees the final name must see the complete environment receipt.
         std::fs::write(
             &dump,
-            "#!/bin/sh\nprintf 'AUTH=[%s] PID=[%s] GPG=[%s]' \"$SSH_AUTH_SOCK\" \"$SSH_AGENT_PID\" \"$GPG_AGENT_INFO\" > \"$1\"\n",
+            "#!/bin/sh\nprintf 'AUTH=[%s] PID=[%s] GPG=[%s]' \"$SSH_AUTH_SOCK\" \"$SSH_AGENT_PID\" \"$GPG_AGENT_INFO\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();

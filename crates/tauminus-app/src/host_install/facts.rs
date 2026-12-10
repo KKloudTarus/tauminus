@@ -1758,13 +1758,49 @@ mod tests {
         }
     }
 
+    fn write_in_probe(script: &str) -> Option<&str> {
+        for line in script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+        {
+            // An installed status and a read-only list-updates query are data the probe reads.
+            let mut words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if let Some(word) = words.find(|word| {
+                matches!(*word, "add" | "tee")
+                    || ["install", "update", "upgrade"]
+                        .iter()
+                        .any(|verb| word.ends_with(verb))
+            }) {
+                return Some(word);
+            }
+            if let Some(write) = ["rm -f", "> /", ">>"]
+                .into_iter()
+                .find(|s| line.contains(s))
+            {
+                return Some(write);
+            }
+        }
+        None
+    }
+
     #[test]
     fn the_script_holds_no_host_text_and_changes_nothing() {
         let text = script();
-        for banned in [
-            "install", "update", "upgrade", " add ", "rm -f", "> /", ">>", "tee",
+        assert_eq!(write_in_probe(&text), None);
+        assert_eq!(
+            write_in_probe(
+                "# update the cache\ninstalled=$(query --installed)\nmanager list-updates"
+            ),
+            None
+        );
+        for (command, word) in [
+            ("apt-get install tmux", "install"),
+            ("/usr/bin/install file /usr/bin/file", "install"),
+            ("apt-get dist-upgrade", "upgrade"),
+            ("port selfupdate", "selfupdate"),
+            ("/usr/bin/tee log", "tee"),
         ] {
-            assert!(!text.contains(banned), "{banned}");
+            assert_eq!(write_in_probe(command), Some(word), "{command}");
         }
         // The one command that asks the host to act is the sudo check, in the form the steps run,
         // `sudo -n <env> -i PATH=<fixed> <true>`, which runs nothing.
@@ -4080,15 +4116,33 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
     /// builtin, a keyword, a function the script defines, an assignment, an absolute path or a
     /// variable. Single quotes and comments are skipped; a command substitution inside double quotes
     /// is read as the commands it holds. Coarse by design: it reads the shapes these scripts use.
-    fn bare_commands(script: &str, functions: &[&str]) -> Vec<String> {
-        let chars: Vec<char> = script.chars().collect();
-        let mut found = Vec::new();
-        scan_commands(&chars, 0, false, functions, &mut found);
-        found
+    fn bare_commands(script: &str) -> Vec<String> {
+        let mut names = ShellNames::default();
+        scan_commands(
+            &script.chars().collect::<Vec<_>>(),
+            0,
+            None,
+            false,
+            &mut names,
+        );
+        // A function body can call a helper declared later, before the caller runs.
+        names.bare.extend(
+            names
+                .in_functions
+                .into_iter()
+                .filter(|word| !names.declared.contains(word)),
+        );
+        names.bare
     }
 
-    /// Reads commands from `i` to the end, or (`in_subst`) to the `)` that closes a substitution.
-    /// Answers where it stopped.
+    #[derive(Default)]
+    struct ShellNames {
+        declared: Vec<String>,
+        bare: Vec<String>,
+        in_functions: Vec<String>,
+    }
+
+    /// Reads to the end of a script, command substitution or brace group and returns its end.
     #[expect(
         clippy::too_many_lines,
         reason = "one match over the shapes of shell text"
@@ -4096,9 +4150,9 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
     fn scan_commands(
         chars: &[char],
         mut i: usize,
-        in_subst: bool,
-        functions: &[&str],
-        found: &mut Vec<String>,
+        end: Option<char>,
+        in_function: bool,
+        names: &mut ShellNames,
     ) -> usize {
         const ALLOWED: [&str; 41] = [
             "export", "unset", "set", "eval", "shift", "printf", "read", "exit", "if", "then",
@@ -4135,7 +4189,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                             i += 2;
                             continue;
                         } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-                            i = scan_commands(chars, i + 2, true, functions, found);
+                            i = scan_commands(chars, i + 2, Some(')'), in_function, names);
                             continue;
                         }
                         i += 1;
@@ -4148,7 +4202,12 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                         i += 1;
                     }
                 }
-                ')' if in_subst => return i + 1,
+                ')' if end == Some(')') => return i + 1,
+                '}' if end == Some('}') && command => return i + 1,
+                '{' if end == Some('}') => {
+                    i = scan_commands(chars, i + 1, end, in_function, names);
+                    command = false;
+                }
                 '\n' | ';' | '|' | '&' | '(' | '{' => {
                     command = true;
                     i += 1;
@@ -4162,7 +4221,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     command = false;
                 }
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    i = scan_commands(chars, i + 2, true, functions, found);
+                    i = scan_commands(chars, i + 2, Some(')'), in_function, names);
                     command = false;
                 }
                 c if c.is_whitespace() => i += 1,
@@ -4180,6 +4239,20 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     }
                     let word: String = chars[start..i].iter().collect();
                     if command {
+                        if chars[i..].starts_with(&['(', ')']) {
+                            let body = i
+                                + 2
+                                + chars[i + 2..]
+                                    .iter()
+                                    .take_while(|c| c.is_whitespace())
+                                    .count();
+                            if chars.get(body) == Some(&'{') {
+                                names.declared.push(word);
+                                i = scan_commands(chars, body + 1, Some('}'), true, names);
+                                command = false;
+                                continue;
+                            }
+                        }
                         let assignment = word.split_once('=').is_some_and(|(n, _)| {
                             !n.is_empty()
                                 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -4189,18 +4262,22 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                         let fine = assignment
                             || pattern
                             || ALLOWED.contains(&word.as_str())
-                            || functions.contains(&word.as_str())
+                            || names.declared.contains(&word)
                             || word.starts_with(['/', '$', '}', ')', '-', '2', '>', '<'])
                             || word.ends_with(')')
                             || word.chars().all(|c| !c.is_ascii_alphabetic());
                         if !fine {
-                            found.push(word.clone());
+                            if in_function {
+                                names.in_functions.push(word.clone());
+                            } else {
+                                names.bare.push(word.clone());
+                            }
                         }
                     }
                     command = keywords_before_command.contains(&word.as_str());
                 }
             }
-            if i < chars.len() && chars[i] == ')' && !in_subst {
+            if i < chars.len() && chars[i] == ')' && end != Some(')') {
                 // A case arm: what follows is a command or an operator.
                 command = true;
                 i += 1;
@@ -4279,33 +4356,6 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
 
     #[test]
     fn no_script_of_the_read_the_guard_the_check_the_loader_or_the_step_names_a_bare_program() {
-        // Every function the scripts define, and the names the scanner may meet that are not
-        // programs. A shell builtin is allowed by the scanner; nothing else is.
-        let functions = [
-            "say",
-            "rec",
-            "canon",
-            "chain",
-            "closed",
-            "lschain",
-            "lsclosed",
-            "bt",
-            "tl",
-            "bootstrap_ok",
-            "classify",
-            "first_spelling",
-            "verdict",
-            "tool",
-            "tm_ps",
-            "tm_awk",
-            "tm_id",
-            "tm_stop",
-            "pathdirs_ok",
-            "approved_ok",
-            "resolve",
-            "pathalias_ok",
-            "consider",
-        ];
         let guard = guarded_step_script();
         for (name, text) in [
             ("the facts read", script()),
@@ -4319,7 +4369,7 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                 super::super::commands::STEP_SCRIPT.to_owned(),
             ),
         ] {
-            let bare = bare_commands(&text, &functions);
+            let bare = bare_commands(&text);
             assert!(bare.is_empty(), "{name}: {bare:?}");
         }
         // The scanner finds a bare name where there is one, in a command substitution too.
@@ -4327,10 +4377,23 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
             "{}\nawk 'x' /dev/null\nps -A\nx=\"$(readlink -f y)\"\n",
             idle_script(true)
         );
-        let seen = bare_commands(&planted, &functions);
+        let seen = bare_commands(&planted);
         for name in ["awk", "ps", "readlink"] {
             assert!(seen.contains(&name.to_owned()), "{name}: {seen:?}");
         }
+        assert_eq!(
+            bare_commands("read_version() { query_version; }\nread_version\n# query_version() {"),
+            ["query_version"]
+        );
+        assert_eq!(bare_commands("read_version"), ["read_version"]);
+        assert_eq!(
+            bare_commands("query() { read_version; }\nread_version() { :; }\nquery"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            bare_commands("read_version\nread_version() { :; }"),
+            ["read_version"]
+        );
     }
 
     #[cfg(unix)]
@@ -5993,6 +6056,22 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         }
     }
 
+    fn awk_uses_variable_pattern(line: &str) -> bool {
+        line.match_indices('~').any(|(at, _)| {
+            let after = &line[at + 1..];
+            // A literal character in a shell version glob such as *[!0-9:~_-]*.
+            let in_glob = line[..at]
+                .rsplit_once("*[!")
+                .zip(after.split_once("]*"))
+                .is_some_and(|((_, left), (right, _))| {
+                    left.chars()
+                        .chain(right.chars())
+                        .all(|c| c.is_ascii_alphanumeric() || ".+:~_-".contains(c))
+                });
+            !in_glob && !after.trim_start().starts_with('/')
+        })
+    }
+
     /// No value that was recorded or came from the host is used as a pattern: no `grep` with a
     /// pattern from a variable, no `=~`, no `sed` over a variable, and no awk `~` against anything
     /// but a literal pattern.
@@ -6023,16 +6102,19 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
                     "sed over a variable: {line}"
                 );
                 // awk `~` or `!~` must be followed by a literal /pattern/.
-                let mut rest = line;
-                while let Some(at) = rest.find('~') {
-                    let after = rest[at + 1..].trim_start();
-                    assert!(
-                        after.starts_with('/'),
-                        "awk matches against a variable: {line}"
-                    );
-                    rest = &rest[at + 1..];
-                }
+                assert!(
+                    !awk_uses_variable_pattern(line),
+                    "awk matches against a variable: {line}"
+                );
             }
         }
+        assert!(!awk_uses_variable_pattern(
+            r#"case "$v" in *[!0-9:~_-]*) return;; esac"#
+        ));
+        assert!(!awk_uses_variable_pattern("tl awk '$1 !~ /^[0-9]+$/'"));
+        assert!(awk_uses_variable_pattern("tl awk '$1 ~ name'"));
+        assert!(awk_uses_variable_pattern(
+            "case v in *[!0-9~]*) tl awk '$1!~name';; esac"
+        ));
     }
 }
