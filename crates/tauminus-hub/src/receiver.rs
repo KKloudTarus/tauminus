@@ -14,7 +14,7 @@ use super::{AuditRow, MAX_ENTRY, audit_row, read_entries};
 
 type Error = Box<dyn std::error::Error>;
 
-fn database() -> Result<Client, Error> {
+pub(super) fn database() -> Result<Client, Error> {
     // This operator transport connects to a local database. The later network
     // service authenticates its own clients independently of this account.
     let host = std::env::var("TAUMINUS_HUB_PGHOST").map_err(

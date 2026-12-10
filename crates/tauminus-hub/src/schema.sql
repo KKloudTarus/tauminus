@@ -38,4 +38,14 @@ CREATE TABLE IF NOT EXISTS tauminus_hub.item_versions (
     envelope bytea NOT NULL CHECK (octet_length(envelope) BETWEEN 1 AND 4194304),
     PRIMARY KEY (vault, digest)
 );
+-- A verified Slack event is the supervised request. Retries reuse its row even
+-- after a restart. The signed identity is independent of the target configuration.
+CREATE TABLE IF NOT EXISTS tauminus_hub.slack_supervised_requests (
+    team_id text NOT NULL,
+    app_id text NOT NULL,
+    event_id text NOT NULL,
+    project_id text NOT NULL,
+    accepted_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (team_id, app_id, event_id)
+);
 COMMIT;

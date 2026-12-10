@@ -578,3 +578,6 @@ fn grant_then_revoke_changes_the_receivers_actual_write_authority() {
     );
     assert_eq!(stored(&mut db, vault), accepted);
 }
+
+#[path = "postgres_receiver/slack.rs"]
+mod slack;

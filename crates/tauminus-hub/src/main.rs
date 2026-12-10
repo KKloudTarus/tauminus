@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use tauminus_team::{DeviceId, Entry, Hash, Invite, Log, Op, VaultId};
 
 mod receiver;
+mod slack;
 
 const HELP: &str = "Usage: tauminus-hub audit-membership FIRST_HASH CHECKPOINT_SEQUENCE CHECKPOINT_HASH [--event EVENT]
 
@@ -24,6 +25,13 @@ Events: create, add-member, add-device, set-access, remove-member, remove-device
 The following operator commands use a local PostgreSQL database. Set
 TAUMINUS_HUB_PGHOST, TAUMINUS_HUB_PGUSER and TAUMINUS_HUB_PGDATABASE.
 TAUMINUS_HUB_PGPORT and TAUMINUS_HUB_PGPASSWORD are optional.
+  serve-slack LOOPBACK_ADDR local PROJECT
+                                  Enable Slack POST /hooks/slack behind a TLS proxy.
+                                  Set TAUMINUS_HUB_SLACK_SIGNING_SECRET, TAUMINUS_HUB_SLACK_TEAM,
+                                  TAUMINUS_HUB_SLACK_APP and TAUMINUS_HUB_SLACK_ACTOR.
+                                  The Hub reads event payloads and retains only app, workspace,
+                                  delivery ID, configured local project and admission time.
+                                  Queues supervised requests for this one project.
   init-db                         Create the Hub tables.
   accept-membership FIRST_HASH CHECKPOINT_SEQUENCE CHECKPOINT_HASH
                                   Read a bounded full history or signed suffix;
@@ -142,6 +150,11 @@ fn run(args: &[String], mut out: impl Write) -> Result<(), Box<dyn std::error::E
     if matches!(args, [help] if help == "--help" || help == "-h") {
         writeln!(out, "{HELP}")?;
         return Ok(());
+    }
+    if let [cmd, address, target, project] = args
+        && cmd == "serve-slack"
+    {
+        return slack::serve(address, target, project);
     }
     if matches!(args, [cmd] if cmd == "init-db") {
         return receiver::init();
