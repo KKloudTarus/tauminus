@@ -392,6 +392,7 @@ struct Desktop {
     app: tauri::App<tauri::test::MockRuntime>,
     config: std::path::PathBuf,
     output: std::sync::mpsc::Receiver<Vec<u8>>,
+    exit: std::sync::mpsc::Receiver<Value>,
     _scratch: Scratch,
 }
 
@@ -400,12 +401,16 @@ impl Desktop {
         use tauri::ipc::{CallbackFn, InvokeResponseBody};
 
         let (send, output) = std::sync::mpsc::channel();
+        let (exited, exit) = std::sync::mpsc::channel();
         let builder = tauri::test::mock_builder()
             .manage(Polling::new(fixture))
             .manage(AfterClaim::default())
             .channel_interceptor(move |_, CallbackFn(id), _, body| {
                 if let (1, InvokeResponseBody::Raw(bytes)) = (id, body) {
-                    send.send(bytes.clone()).unwrap();
+                    let _ = send.send(bytes.clone());
+                }
+                if let (2, InvokeResponseBody::Json(data)) = (id, body) {
+                    let _ = exited.send(serde_json::from_str(data).unwrap());
                 }
                 true
             });
@@ -432,6 +437,7 @@ impl Desktop {
             app,
             config,
             output,
+            exit,
             _scratch: scratch,
         }
     }
@@ -560,10 +566,12 @@ fn launch_recovered(desktop: &Desktop, fixture: &Fixture, offer: &Value, label: 
         .windows(expected.len())
         .any(|w| w == expected.as_bytes())
     {
-        let chunk = desktop
+        let Ok(chunk) = desktop
             .output
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .expect("the synthetic process must deliver its supervised argv over the PTY");
+        else {
+            break;
+        };
         let start = bytes.len().saturating_sub(3);
         bytes.extend(chunk);
         for _ in bytes[start..].windows(4).filter(|w| *w == b"\x1b[6n") {
@@ -575,16 +583,30 @@ fn launch_recovered(desktop: &Desktop, fixture: &Fixture, offer: &Value, label: 
             .unwrap();
         }
     }
-    let argv = String::from_utf8(bytes).unwrap();
-    assert!(
-        argv.contains("--permission-mode default")
-            && argv.contains(&format!("issue {label} with the user.")),
-        "{argv}"
+    let exit = desktop
+        .exit
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .ok();
+    let selected_receipt = selected.join("process-receipt.txt").is_file();
+    let replacement_receipt = replaced.join("process-receipt.txt").is_file();
+    eprintln!(
+        "synthetic terminal {label} output_bytes={}, exit={exit:?}, selected_receipt={selected_receipt}, replacement_receipt={replacement_receipt}",
+        bytes.len()
     );
-    assert!(!argv.contains("bypassPermissions"));
+    assert!(!replacement_receipt);
     #[cfg(windows)]
     verify_windows_receipt(&selected, label);
-    assert!(!replaced.join("process-receipt.txt").exists());
+    let argv = String::from_utf8(bytes).unwrap();
+    assert!(
+        argv.contains("--permission-mode default") && argv.contains(&expected),
+        "missing supervised terminal output: {argv:?}"
+    );
+    assert!(!argv.contains("bypassPermissions"));
+    assert_eq!(
+        exit.as_ref().and_then(|v| v["exitCode"].as_u64()),
+        Some(0),
+        "child exit was not acknowledged"
+    );
     unlink_directory_alias(&link);
     point_to(&link, selected.parent().unwrap());
     assert_eq!(open(app, &request).unwrap_err()["code"], "stale");

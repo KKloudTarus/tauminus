@@ -2679,12 +2679,21 @@ mod local_project_tests {
         };
         let denied = denied.canonicalize().unwrap();
         let reject = |path: &Path| normal_path(path).starts_with(normal_path(&denied));
+        let denied_handle = lock_directory(&denied, true).unwrap();
+        let denied_guid = handle_path(&denied_handle, true).unwrap();
         let accesses = std::cell::Cell::new(0);
+        let denied_opens = std::cell::Cell::new(0);
         let open = |parent: Option<&File>, path: &Path, list: bool| {
-            assert!(!reject(path), "opened denied synthetic target");
+            if reject(path) || path.starts_with(&denied_guid) {
+                denied_opens.set(denied_opens.get() + 1);
+            }
             accesses.set(accesses.get() + 1);
             open_local_part(parent, path, list)
         };
+        // Both targets are disposable local directories. Permitting the normally
+        // refused one proves the observer sees physical GUID-named opens.
+        Root::open_local(&denied, &|_| false, &bind_volume, &open).unwrap();
+        assert!(denied_opens.replace(0) > 0);
         associate(&allowed);
         let requested = link.join("project");
         let first = Root::open_local(&requested, &reject, &bind_volume, &open).unwrap();
@@ -2697,6 +2706,7 @@ mod local_project_tests {
         associate(&denied);
         assert!(Root::open_local(&requested, &reject, &bind_volume, &open).is_err());
         assert!(accesses.get() > first_accesses);
+        assert_eq!(denied_opens.get(), 0);
         assert_eq!(
             first.transfer_io_path().unwrap().canonicalize().unwrap(),
             allowed.join("project").canonicalize().unwrap()
