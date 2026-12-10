@@ -20,6 +20,8 @@ import { fakeDiffNotes } from "@/ipc/fake-diff-notes.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { fakeRuntimeClient, fakeRuntimeControls } from "@/ipc/fake-runtime.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { fakeHostLinks, setFakeLink } from "@/ipc/fake-host-links.ts";
+import { FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import { fakeProjects, type FakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -72,6 +74,7 @@ function createHarness(options?: {
   files?: FilesClient;
   clipboard?: TextClipboard;
   bracketedTmuxPane?: number;
+  inventory?: FakeSessionInventory;
   awaitUserAdmission?: () => Promise<void>;
 }): AgentHarness {
   const agents = new FakeAgents();
@@ -168,6 +171,7 @@ function createHarness(options?: {
   const shell = new Workbench({
     sessions,
     runtime: fakeRuntimeClient,
+    ...(options?.inventory ? { inventory: options.inventory, hostLinks: fakeHostLinks } : {}),
     agents: () => Promise.resolve(agents),
     agentSessions: agents,
     gateInput: () => agents.gateInput(),
@@ -1272,45 +1276,48 @@ describe("GitDiffTab diff line notes", () => {
     }
   });
 
-  it("sends a fresh task note after tmux reattachment and cancels the old send", async () => {
-    let release!: () => void;
-    const admission = vi
-      .fn<() => Promise<void>>()
-      .mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            release = resolve;
-          }),
-      )
-      .mockResolvedValue(undefined);
-    const pane = 71;
-    const { shell, hosts, projects, agents, writesBySession } = createHarness({
-      bracketedTmuxPane: pane,
-      awaitUserAdmission: admission,
-    });
-    const host = (await hosts.saveHost({ label: "Task host", address: "task.test" })).hosts[0]!;
-    await shell.hosts.load();
-    const folder = { host: host.id, path: "/srv/task-project" };
-    projects.setFolder(folder);
-    const { added } = await projects.add({ ...folder, name: "Task project", origin: "manual" });
-    await shell.projects.load();
-    const selection = {
-      projectId: added.id,
-      projectPath: added.path,
-      branch: "task/review",
-      path: added.path + "-task-review",
-      identity: "3:checkout",
-    };
-    const agent = {
-      hostId: host.id,
-      instance: fakeRuntimeControls.instance(host.id),
-      runtimeId: "$5",
-    };
-    agents.restore(agent, "codex", pane);
-    agents.report(agent, { projectId: added.id, activity: "idle", source: "hook" });
-    const witness = 11;
-    fakeRuntimeControls.setSessions(host.id, [
-      {
+  it.each(["reattach in tab", "reopen from Agents", "reopen a replacement"] as const)(
+    "checks the task-note receiver after tmux detach and %s",
+    async (action) => {
+      let release!: () => void;
+      const admission = vi
+        .fn<() => Promise<void>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        )
+        .mockResolvedValue(undefined);
+      const pane = 71;
+      const { shell, hosts, projects, agents, writesBySession } = createHarness({
+        bracketedTmuxPane: pane,
+        inventory: new FakeSessionInventory(),
+        awaitUserAdmission: admission,
+      });
+      const host = (await hosts.saveHost({ label: "Task host", address: "task.test" })).hosts[0]!;
+      setFakeLink(host.id, { kind: "connected" });
+      await shell.hosts.load();
+      const folder = { host: host.id, path: "/srv/task-project" };
+      projects.setFolder(folder);
+      const { added } = await projects.add({ ...folder, name: "Task project", origin: "manual" });
+      await shell.projects.load();
+      const selection = {
+        projectId: added.id,
+        projectPath: added.path,
+        branch: "task/review",
+        path: added.path + "-task-review",
+        identity: "3:checkout",
+      };
+      const agent = {
+        hostId: host.id,
+        instance: fakeRuntimeControls.instance(host.id),
+        runtimeId: "$5",
+      };
+      agents.restore(agent, "codex", pane);
+      agents.report(agent, { projectId: added.id, activity: "idle", source: "hook" });
+      const witness = 11;
+      const runningSession = {
         id: agent.runtimeId,
         name: "review",
         witness,
@@ -1318,60 +1325,92 @@ describe("GitDiffTab diff line notes", () => {
           { index: 0, name: "agent", panes: 1, pane },
           { index: 1, name: "shell", panes: 1, pane: 81 },
         ],
-      },
-    ]);
-    const view = await render(<Root shell={shell} />);
-    expect(
-      shell.tabs.attachRuntimeSession(host.id, agent, witness, {
-        host: host.id,
-        project: added.id,
-        kind: "agent",
-      }).ok,
-    ).toBe(true);
-    shell.runtimeTabs.rememberTaskCheckout(host.id, agent, witness, selection);
-    const targets = () => shell.diffNotes.targets(added.id, undefined, selection);
-    await expect.poll(() => targets().length).toBe(1);
-    const initial = targets()[0]!;
-    const initialController = shell.workspace.terminal(initial.paneId)!;
-    await expect.poll(() => initialController.agentPasteProblem(false)).toBeUndefined();
-    agents.bindSession(initial.sessionId!, agent);
-    const source = {
-      checkout: selection,
-      sourceProblem: () => undefined,
-      verifySource: vi.fn(async () => undefined),
-    };
-    const pending = shell.agentContext.sendAgentContext(
-      added.id,
-      initial,
-      "Old note",
-      undefined,
-      source,
-    );
-    await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
-    shell.commands.run("tmux.detach");
-    await expect.poll(() => shell.tabs.focusedDetached()).toBe(true);
-    await expect.poll(() => shell.runtimeTabs.focused()?.kind).not.toBe("control");
-    expect(targets()).toEqual([]);
-    shell.commands.run("tmux.attachAgain");
-    await expect.poll(() => targets().length).toBe(1);
-    const current = targets()[0]!;
-    expect(current.sessionId).not.toBe(initial.sessionId);
-    expect(current.paneId).not.toBe(initial.paneId);
-    const receiver = shell.workspace.terminal(current.paneId)!;
-    await expect.poll(() => receiver.agentPasteProblem(false)).toBeUndefined();
-    expect(receiver.tmuxPane).toBe(pane);
-    agents.bindSession(current.sessionId!, agent);
-    release();
-    expect((await pending).ok).toBe(false);
-    expect(
-      (await shell.agentContext.sendAgentContext(added.id, current, "New note", undefined, source))
-        .ok,
-    ).toBe(true);
-    expect(writesBySession.get(current.sessionId!)).toEqual(["\u001b[200~New note\u001b[201~"]);
-    for (const [id, writes] of writesBySession)
-      if (id !== current.sessionId) expect(writes).toEqual([]);
-    await view.unmount();
-  });
+      };
+      fakeRuntimeControls.setSessions(host.id, [runningSession]);
+      const view = await render(<Root shell={shell} />);
+      expect(
+        shell.tabs.attachRuntimeSession(host.id, agent, witness, {
+          host: host.id,
+          project: added.id,
+          kind: "agent",
+        }).ok,
+      ).toBe(true);
+      shell.runtimeTabs.rememberTaskCheckout(host.id, agent, witness, selection);
+      const targets = () => shell.diffNotes.targets(added.id, undefined, selection);
+      await expect.poll(() => targets().length).toBe(1);
+      const initial = targets()[0]!;
+      const initialController = shell.workspace.terminal(initial.paneId)!;
+      await expect.poll(() => initialController.agentPasteProblem(false)).toBeUndefined();
+      agents.bindSession(initial.sessionId!, agent);
+      const source = {
+        checkout: selection,
+        sourceProblem: () => undefined,
+        verifySource: vi.fn(async () => undefined),
+      };
+      const pending = shell.agentContext.sendAgentContext(
+        added.id,
+        initial,
+        "Old note",
+        undefined,
+        source,
+      );
+      await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+      if (action === "reattach in tab") {
+        shell.commands.run("tmux.detach");
+        await expect.poll(() => shell.tabs.focusedDetached()).toBe(true);
+        await expect.poll(() => shell.runtimeTabs.focused()?.kind).not.toBe("control");
+        expect(targets()).toEqual([]);
+        shell.commands.run("tmux.attachAgain");
+      } else {
+        const tab = shell.workspace.activeTab!;
+        shell.tabs.requestCloseTab(tab.id);
+        await page.getByRole("dialog").getByRole("button", { name: "Detach", exact: true }).click();
+        expect(shell.workspace.getSnapshot().tabs.some((open) => open.id === tab.id)).toBe(false);
+        expect(targets()).toEqual([]);
+        if (action === "reopen a replacement")
+          fakeRuntimeControls.setSessions(host.id, [{ ...runningSession, witness: witness + 1 }]);
+        await shell.inventory!.scan(host.id);
+        await page
+          .getByRole("region", { name: "Agents" })
+          .getByRole("button", { name: /^review/ })
+          .click();
+        await expect.poll(() => shell.runtimeTabs.focused()?.kind).toBe("control");
+        if (action === "reopen a replacement") {
+          expect(targets()).toEqual([]);
+          release();
+          expect((await pending).ok).toBe(false);
+          for (const writes of writesBySession.values()) expect(writes).toEqual([]);
+          await view.unmount();
+          return;
+        }
+      }
+      await expect.poll(() => targets().length).toBe(1);
+      const current = targets()[0]!;
+      expect(current.sessionId).not.toBe(initial.sessionId);
+      expect(current.paneId).not.toBe(initial.paneId);
+      const receiver = shell.workspace.terminal(current.paneId)!;
+      await expect.poll(() => receiver.agentPasteProblem(false)).toBeUndefined();
+      expect(receiver.tmuxPane).toBe(pane);
+      agents.bindSession(current.sessionId!, agent);
+      release();
+      expect((await pending).ok).toBe(false);
+      expect(
+        (
+          await shell.agentContext.sendAgentContext(
+            added.id,
+            current,
+            "New note",
+            undefined,
+            source,
+          )
+        ).ok,
+      ).toBe(true);
+      expect(writesBySession.get(current.sessionId!)).toEqual(["\u001b[200~New note\u001b[201~"]);
+      for (const [id, writes] of writesBySession)
+        if (id !== current.sessionId) expect(writes).toEqual([]);
+      await view.unmount();
+    },
+  );
 
   it.each([
     { change: "its pane moves to another session", sessionId: "$6" },

@@ -196,6 +196,11 @@ function settled(terminal: TerminalController): Promise<void> {
 export class RuntimeTabs {
   readonly #host: RuntimeTabsHost;
   readonly #byKey = new Map<string, Record>();
+  /** A task session can keep running on its host after its last tab closes. */
+  readonly #detachedTaskCheckouts = new Map<
+    string,
+    { witness: number; checkout: TaskCheckoutSelection }
+  >();
   readonly #ending = new Map<string, Promise<EndOutcome>>();
   readonly #listeners = new Set<() => void>();
   #bars: RuntimeBars = new Map();
@@ -608,6 +613,11 @@ export class RuntimeTabs {
     if (record.witness !== info.witness) {
       record.conversation = undefined;
       record.taskCheckout = undefined;
+    }
+    const detached = this.#detachedTaskCheckouts.get(text);
+    if (detached) {
+      this.#detachedTaskCheckouts.delete(text);
+      if (detached.witness === info.witness) record.taskCheckout ??= detached.checkout;
     }
     record.key = info.key;
     record.witness = info.witness;
@@ -1456,6 +1466,12 @@ export class RuntimeTabs {
     for (const [text, record] of this.#byKey) {
       const panes = [record.primary, ...record.shown.values()];
       if (panes.some((pane) => workspace.terminal(pane))) continue;
+      if (record.taskCheckout && !record.endedByUs && (!record.ended || record.detached)) {
+        this.#detachedTaskCheckouts.set(text, {
+          witness: record.witness,
+          checkout: record.taskCheckout,
+        });
+      }
       this.#byKey.delete(text);
       const { control } = record;
       if (control !== undefined && !record.ended) {
