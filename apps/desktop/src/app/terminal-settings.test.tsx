@@ -284,7 +284,7 @@ describe("Terminal settings in the dialog", () => {
     await fakePreflight().run(null);
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);
     app.settings.open({ group: "terminal" });
-    await page.getByRole("button", { name: /Default shell|bash/ }).click();
+    await page.getByRole("button", { name: "Default shell", exact: true }).click();
     await page.getByRole("option", { name: /fish/ }).click();
     await expect
       .element(

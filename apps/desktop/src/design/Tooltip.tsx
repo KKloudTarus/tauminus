@@ -96,10 +96,12 @@ export function TooltipLayer() {
     let visible = false;
     // Only explicit help buttons keep their explanation open after activation.
     let pinned: HTMLElement | null = null;
+    let focusedHelp: { anchor: HTMLElement; update: () => void } | undefined;
     let changes: MutationObserver | undefined;
     const hide = () => {
       if (!armed) return;
       changes?.disconnect();
+      focusedHelp = undefined;
       pinned = null;
       armed = false;
       visible = false;
@@ -130,12 +132,14 @@ export function TooltipLayer() {
       };
       const open = () => {
         changes?.disconnect();
+        focusedHelp = undefined;
         if (!el.isConnected) {
           hide();
           return;
         }
         update();
         if (!el.hasAttribute("data-tip-toggle")) return;
+        if (el.matches(":focus-visible")) focusedHelp = { anchor: el, update };
         changes = new MutationObserver((records) => {
           if (!el.isConnected || !el.dataset["tip"]) hide();
           else if (records.some((record) => record.type === "attributes")) update();
@@ -151,7 +155,9 @@ export function TooltipLayer() {
       else timer = setTimeout(open, delay);
     };
     const over = (e: PointerEvent) => {
-      if (pinned || e.pointerType === "touch") return;
+      // Scrolling can retarget a stationary pointer. A pointermove below
+      // lets real movement take over from keyboard focus.
+      if (focusedHelp || pinned || e.pointerType === "touch") return;
       if (e.target instanceof Element && e.target.closest(".tm-tooltip")) {
         clearTimeout(leave);
         return;
@@ -163,6 +169,13 @@ export function TooltipLayer() {
         clearTimeout(leave);
         leave = setTimeout(hide, TOOLTIP_LEAVE_MS);
       }
+    };
+    const move = (e: PointerEvent) => {
+      if (!focusedHelp || pinned || e.pointerType === "touch" || !(e.target instanceof Node))
+        return;
+      if (focusedHelp.anchor.contains(e.target) || box.current?.contains(e.target)) return;
+      focusedHelp = undefined;
+      over(e);
     };
     const focus = (e: FocusEvent) => {
       const el = target(e.target);
@@ -193,23 +206,48 @@ export function TooltipLayer() {
       hide();
     };
     document.addEventListener("pointerover", over);
+    document.addEventListener("pointermove", move);
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
     document.addEventListener("pointerdown", press);
     document.addEventListener("click", activate);
     window.addEventListener("keydown", key, true);
-    window.addEventListener("scroll", hide, true);
+    const scroll = (event: Event) => {
+      if (!focusedHelp) {
+        hide();
+        return;
+      }
+      const { anchor, update } = focusedHelp;
+      const pane = event.target instanceof Element ? event.target : null;
+      if (pane && !pane.contains(anchor)) return;
+      // Tab can focus the button before its pane scrolls it into view.
+      const rect = anchor.getBoundingClientRect();
+      const clip = pane?.getBoundingClientRect();
+      if (
+        !anchor.isConnected ||
+        rect.bottom <= Math.max(0, clip?.top ?? 0) ||
+        rect.top >= Math.min(window.innerHeight, clip?.bottom ?? window.innerHeight) ||
+        rect.right <= Math.max(0, clip?.left ?? 0) ||
+        rect.left >= Math.min(window.innerWidth, clip?.right ?? window.innerWidth)
+      ) {
+        hide();
+      } else {
+        update();
+      }
+    };
+    window.addEventListener("scroll", scroll, true);
     return () => {
       changes?.disconnect();
       clearTimeout(timer);
       clearTimeout(leave);
       document.removeEventListener("pointerover", over);
+      document.removeEventListener("pointermove", move);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);
       document.removeEventListener("pointerdown", press);
       document.removeEventListener("click", activate);
       window.removeEventListener("keydown", key, true);
-      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("scroll", scroll, true);
     };
   }, []);
 
