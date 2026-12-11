@@ -16,6 +16,7 @@ declare global {
     m7Stage: Repository["stage"];
     m7Unstage: Repository["unstage"];
     m7SelectCommitTree: Repository["selectCommitTree"];
+    m7CommitTreeChanges: Repository["commitTreeChanges"];
     m7Commit: Repository["commit"];
     m7Push: Repository["push"];
     m7Rollback: Repository["rollback"];
@@ -194,6 +195,28 @@ export async function demoRepository(page: Page, root: string, original: string)
         await rm(scratch, { recursive: true, force: true });
       }
     },
+    commitTreeChanges: async (project, tree, parent) => {
+      verify(project);
+      if (parent === null) throw Error("The demo repository has a parent commit.");
+      const verifyParent = async () => {
+        if (parent !== (await branch()).oid)
+          throw Error("The branch moved. Refresh and draft again.");
+      };
+      await verifyParent();
+      if (
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(tree) ||
+        (await git("cat-file", "-t", tree)).trim() !== "tree"
+      )
+        throw Error("Expected a reviewed Git tree");
+      // README is the fixture's only file. Inspect the two immutable trees,
+      // including whether the file exists, without reading or writing the index.
+      const before = await git("ls-tree", parent, "--", path);
+      const after = await git("ls-tree", tree, "--", path);
+      await verifyParent();
+      if (before === after) return [];
+      const state = !before ? "added" : !after ? "deleted" : "modified";
+      return [{ path, origPath: null, staged: true, exactPath: true, state }];
+    },
     commit: async (project, message, amend, review, expectedTree) => {
       await verifyReview(review);
       verify(project);
@@ -235,6 +258,7 @@ export async function demoRepository(page: Page, root: string, original: string)
     page.exposeFunction("m7Stage", repo.stage),
     page.exposeFunction("m7Unstage", repo.unstage),
     page.exposeFunction("m7SelectCommitTree", repo.selectCommitTree),
+    page.exposeFunction("m7CommitTreeChanges", repo.commitTreeChanges),
     page.exposeFunction("m7Commit", repo.commit),
     page.exposeFunction("m7Push", repo.push),
     page.exposeFunction("m7Rollback", repo.rollback),
@@ -250,6 +274,7 @@ export async function demoRepository(page: Page, root: string, original: string)
       stage: (...args) => window.m7Stage(...args),
       unstage: (...args) => window.m7Unstage(...args),
       selectCommitTree: (...args) => window.m7SelectCommitTree(...args),
+      commitTreeChanges: (...args) => window.m7CommitTreeChanges(...args),
       commit: (...args) => window.m7Commit(...args),
       push: (...args) => window.m7Push(...args),
       rollback: (...args) => window.m7Rollback(...args),

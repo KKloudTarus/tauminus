@@ -236,11 +236,6 @@ fn prepare_export_fixture(
             })
             .manage(Destination::default()),
     );
-    // The parent inspects this profile after the child exits. Finish the
-    // startup SQLite work here because this fixture does not own a Scratch.
-    if let Some(history) = app.try_state::<std::sync::Arc<tauminus_app::history::History>>() {
-        tauri::async_runtime::block_on(history.settle());
-    }
     app.manage(canaries);
     call(&app, "vault_create", json!({"password": MASTER})).unwrap();
     let id = call(
@@ -417,6 +412,10 @@ fn private_key_export_requires_the_current_password_and_a_new_destination() {
         chooser.questions.lock().unwrap().as_slice(),
         vec![format!("Fixture SSH ({})", id.as_str().unwrap()); 6]
     );
+    // The parent scans this directory after the child exits. An unlock can
+    // start another SQLite open or prune, so settle after the final relock.
+    let history = app.state::<std::sync::Arc<tauminus_app::history::History>>();
+    tauri::async_runtime::block_on(history.settle());
     for reply in replies.into_inner() {
         assert_no_key_body(&reply, &bytes);
     }
