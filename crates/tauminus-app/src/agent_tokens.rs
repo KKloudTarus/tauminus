@@ -484,17 +484,6 @@ impl AgentTokens {
             return Err(AgentTokenError::Changed);
         }
         self.usable_record(&taken.record).await?;
-        // Kept on this device for good before the token leaves the vault: the mark and the
-        // sharing check are one vault operation.
-        if self
-            .vault
-            .keep_on_device(&taken.record)
-            .await
-            .map_err(record_error)?
-            .sync
-        {
-            return Err(AgentTokenError::Synced);
-        }
         let secret = self
             .vault
             .credentials(&taken.record)
@@ -506,6 +495,18 @@ impl AgentTokens {
             .ok_or(AgentTokenError::Missing)?;
         if !is_token_text(&secret) {
             return Err(AgentTokenError::NotToken);
+        }
+        // Kept on this device for good before the token leaves the vault, and only once it is
+        // a token: the mark and the sharing check are one vault operation. A record another
+        // device's sync put under this id since the read is shared, and refused here.
+        if self
+            .vault
+            .keep_on_device(&taken.record)
+            .await
+            .map_err(record_error)?
+            .sync
+        {
+            return Err(AgentTokenError::Synced);
         }
         let (head, tail) = taken.destination.frame();
         let contents = Zeroizing::new(format!("{head}{}{tail}", secret.as_str()));

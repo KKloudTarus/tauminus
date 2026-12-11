@@ -644,6 +644,8 @@ async fn unsupported_clis_and_bad_records_are_refused_before_the_host() {
         .unwrap_err();
     assert_eq!(error, AgentTokenError::NotToken);
     assert!(!error.to_string().contains("two words"));
+    // No token left the vault: the record may still be shared later.
+    assert!(!r.vault.peek(&quoted).await.unwrap().unwrap().device_only);
     assert_eq!(r.host.writes(), Vec::<ExecRequest>::new());
     assert!(
         r.host.requests.lock().unwrap().len() <= 3,
