@@ -344,6 +344,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "avt"
+version = "0.19.0"
+dependencies = [
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5630,6 +5637,7 @@ dependencies = [
 name = "tauminus-app"
 version = "0.0.0"
 dependencies = [
+ "avt",
  "base64 0.23.1",
  "rand",
  "serde",
@@ -5732,6 +5740,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tauri-plugin-picked-document",
  "tauri-plugin-updater",
  "tauri-specta",
  "tempfile",
@@ -5883,10 +5892,13 @@ dependencies = [
 name = "tauminus-runtime"
 version = "0.0.0"
 dependencies = [
+ "avt",
+ "serde_json",
  "tauminus-app",
  "tauminus-cli",
  "tauminus-domain",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -5904,6 +5916,7 @@ dependencies = [
 name = "tauminus-serial"
 version = "0.0.0"
 dependencies = [
+ "nix 0.28.0",
  "serialport",
  "tauminus-app",
  "tauminus-charset",
@@ -6216,6 +6229,16 @@ dependencies = [
  "time",
  "url",
  "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-picked-document"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
+ "tempfile",
 ]
 
 [[package]]

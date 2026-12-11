@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useUiText } from "@/app/language.ts";
 import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { PhoneFrame, type PhoneTab } from "@/app/PhoneFrame.tsx";
@@ -63,6 +64,7 @@ function Rows({
   rows: typeof projectRows | typeof appRows;
   open: (row: Row) => void;
 }) {
+  const t = useUiText();
   return (
     <section className="phone-more-group" aria-label={name}>
       <h2>{name}</h2>
@@ -74,12 +76,13 @@ function Rows({
               id={label === "Start" ? "phone-more-start" : undefined}
               aria-disabled={label === "Session sharing" || undefined}
               aria-describedby={label === "Session sharing" ? "phone-sharing-reason" : undefined}
+              data-screen={label}
               onClick={() => open(label)}
             >
               <span className="phone-more-icon">
                 <Icon />
               </span>
-              <span>{label}</span>
+              <span>{t(label)}</span>
               {label !== "Session sharing" && <ChevronRight />}
             </button>
             {label === "Session sharing" && <p id="phone-sharing-reason">{NO_RELAY}</p>}
@@ -129,7 +132,7 @@ export function PhoneMore({
     if (screen && !editing) heading.current?.querySelector<HTMLElement>("h1")?.focus();
     else if (!screen && previous.current) {
       const button = Array.from(list.current?.querySelectorAll("button") ?? []).find(
-        (item) => item.textContent === previous.current,
+        (item) => item.dataset["screen"] === previous.current,
       );
       button?.focus();
     }

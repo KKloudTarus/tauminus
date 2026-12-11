@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useUiText } from "@/app/language.ts";
 import {
   type KeyboardEvent,
   useCallback,
@@ -60,6 +61,7 @@ interface RailProps {
  * projects or tabs.
  */
 export function Rail({ shell, toggleChord, searchChord }: RailProps) {
+  const t = useUiText();
   const { mode } = useFrame();
   const keymap = useKeymap(shell);
   const hostsState = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -314,7 +316,7 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
           onClick={() => shell.hostActions.openHostTools(currentKey || null)}
         />
         <IconButton
-          label="Settings"
+          label={t("Settings")}
           icon={<Settings />}
           className="tm-rail-btn"
           {...(settingsReason ? { disabled: true, reason: settingsReason } : {})}

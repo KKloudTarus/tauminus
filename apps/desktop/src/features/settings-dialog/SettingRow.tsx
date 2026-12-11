@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useUiText } from "@/app/language.ts";
 import { useId, useState } from "react";
 
 import { Button, Select, Switch, TextInput } from "@/design/index.ts";
@@ -55,6 +56,7 @@ export function SettingRow({
   onOverride,
   onUseApp,
 }: RowProps) {
+  const t = useUiText();
   const controlId = useId();
   const noteId = useId();
   if (!view) {
@@ -147,9 +149,13 @@ export function SettingRow({
         </label>
         <p className="tm-set-desc">{entry.description}</p>
         <p id={noteId} className="tm-set-meta">
-          <span>{sourceNote(view, host?.name)}</span>
-          <span>{view.device || view.localOnly ? "This device only" : "Syncs"}</span>
-          <span>{EFFECT[view.apply]}</span>
+          <span>
+            {host?.name && view.source === "host"
+              ? sourceNote(view, host.name)
+              : t(sourceNote(view, host?.name))}
+          </span>
+          <span>{t(view.device || view.localOnly ? "This device only" : "Syncs")}</span>
+          <span>{t(EFFECT[view.apply])}</span>
           {pending !== undefined ? <span className="tm-set-pending">Not applied yet</span> : null}
           {missing ? (
             <span className="tm-set-warn">

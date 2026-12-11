@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default
 	 *  first: the known shells found on `PATH` until the inventory lists them
@@ -99,20 +99,20 @@ export const commands = {
 	 *  error says why a changed session cannot attach (`session_changed`,
 	 *  `session_gone`) and that a failed check could not tell (`check_failed`).
 	 */
-	runtimeAttach: (id: string, attempt: number, key: SessionKeyView, witness: number | null, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, CommandError>(__TAURI_INVOKE("runtime_attach", { id, attempt, key, witness, size, onTopology, onOutput, onExit, onPrompt })),
+	runtimeAttach: (id: string, attempt: number, key: SessionKeyView, witness: number | null, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, CommandError>(__TAURI_INVOKE("runtime_attach", { id, attempt, key, witness, size, onTopology, onOutput, onExit, onPrompt })),
 	/**
 	 *  Makes a detached session on saved host `id` and attaches it. `name` is
 	 *  1 to 64 of `[A-Za-z0-9_.-]` and may not start with `-`; without one the
 	 *  session is named after its token. A name that exists is refused
 	 *  (`already_exists`), never joined.
 	 */
-	runtimeCreate: (id: string, attempt: number, request: RuntimeCreateRequest, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, RuntimeCreateError>(__TAURI_INVOKE("runtime_create", { id, attempt, request, size, onTopology, onOutput, onExit, onPrompt })),
+	runtimeCreate: (id: string, attempt: number, request: RuntimeCreateRequest, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, RuntimeCreateError>(__TAURI_INVOKE("runtime_create", { id, attempt, request, size, onTopology, onOutput, onExit, onPrompt })),
 	/**
 	 *  Shows `pane` of `window` of control client `control` in a session of its
 	 *  own. The window must hold the pane: otherwise `window_changed`, and nothing
 	 *  is shown.
 	 */
-	runtimePaneAttach: (control: number, window: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("runtime_pane_attach", { control, window, pane, size, onOutput, onExit })),
+	runtimePaneAttach: (control: number, window: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("runtime_pane_attach", { control, window, pane, size, onOutput, onExit })),
 	/**  A new window in the attached session; it comes back as a topology event. */
 	runtimeWindowNew: (control: number) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_window_new", { control })),
 	/**
@@ -188,6 +188,12 @@ export const commands = {
 	/**  Sends bytes that are not valid UTF-8, such as legacy mouse reports. */
 	sessionWriteBytes: (id: SessionHandle, data: number[]) => typedError<null, CommandError>(__TAURI_INVOKE("session_write_bytes", { id, data })),
 	sessionResize: (id: SessionHandle, size: GridSize) => typedError<null, CommandError>(__TAURI_INVOKE("session_resize", { id, size })),
+	/**  Returns current local control and its revision, then sends changes on the channel. */
+	sessionWatchControl: (id: SessionHandle, onChange: Channel<[boolean, number, GridSize]>) => typedError<[boolean, number, GridSize], CommandError>(__TAURI_INVOKE("session_watch_control", { id, onChange })),
+	/**  Recover the screen on the original ordered output channel. */
+	sessionRecoverScreen: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_recover_screen", { id })),
+	/**  Takes local control of the session if the displayed grant is still current. */
+	sessionTakeControl: (id: SessionHandle, revision: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_take_control", { id, revision })),
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
@@ -367,7 +373,7 @@ export const commands = {
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
-	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
+	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
 	/**
 	 *  Streams the Agents list of every host: every row, then each change.
 	 *  A lost link marks rows stale and never removes one.
@@ -561,13 +567,13 @@ export const commands = {
 	 *  is asked: Telnet has no host key, and a login, if any, is the
 	 *  remote shell's own prompt.
 	 */
-	telnetConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit })),
+	telnetConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit })),
 	/**
 	 *  Signs in to a saved Mosh host, starts `mosh-server` there, and streams
 	 *  the local `mosh-client` to the view. Questions the sign-in raises
 	 *  arrive on `on_prompt`, as for an SSH connect.
 	 */
-	moshConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt })),
+	moshConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts recording a pane's session from now on. Works with the vault
 	 *  locked once the recordings key exists; the very first recording needs
@@ -642,7 +648,7 @@ export const commands = {
 	 *  Opens a serial port in a pane. Output arrives on `on_output`, and
 	 *  `on_exit` fires when the port closes or is unplugged.
 	 */
-	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
+	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
 	/**
 	 *  Reads `~/.ssh/config` and shows what importing each alias would do.
 	 *  Nothing is saved.
@@ -760,7 +766,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, size: GridSize, utf8Prefix: number[] }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useUiText } from "@/app/language.ts";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { AgentMark, More, Server, TerminalMark } from "@/design/icons.tsx";
 
@@ -34,6 +35,7 @@ function PhoneContent({
   header: ReactNode;
   children: ReactNode;
 }) {
+  const t = useUiText();
   const bar = useRef<HTMLElement>(null);
   const [reserve, setReserve] = useState<number | null>(null);
   const list = screen === "Hosts" || screen === "Agents" || screen === "More";
@@ -44,7 +46,7 @@ function PhoneContent({
       </header>
       <main
         className={screen === "Terminal" ? "tm-phone-main tm-phone-terminal" : "tm-phone-main"}
-        aria-label={screen}
+        aria-label={t(screen)}
         style={reserve ? { paddingTop: reserve } : undefined}
         onScroll={
           list
@@ -76,6 +78,7 @@ export function PhoneFrame({
   needsInput,
   onNavigate,
 }: PhoneFrameProps) {
+  const t = useUiText();
   const frame = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const viewport = window.visualViewport;
@@ -117,14 +120,14 @@ export function PhoneFrame({
       <footer ref={footer} className="tm-phone-status" aria-label="Status bar">
         {status}
       </footer>
-      <nav aria-label="Workspace views" className="tm-phone-nav">
+      <nav aria-label={t("Workspace views")} className="tm-phone-nav">
         {destinations.map(({ name, icon: Icon }) => {
           const count = name === "Agents" ? needsInput : undefined;
           return (
             <button
               key={name}
               type="button"
-              aria-label={count ? `Agents, ${count} need input` : name}
+              aria-label={count ? `${t("Agents")}, ${count} ${t("need input")}` : t(name)}
               aria-current={active === name ? "page" : undefined}
               onClick={() => onNavigate(name)}
             >
@@ -134,7 +137,7 @@ export function PhoneFrame({
                   <span className="tm-phone-count">{count}</span>
                 )}
               </span>
-              {name}
+              {t(name)}
             </button>
           );
         })}

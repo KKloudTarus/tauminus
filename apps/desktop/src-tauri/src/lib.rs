@@ -125,6 +125,9 @@ macro_rules! registered_commands {
             zmodem::zmodem_reveal,
             commands::session_write_bytes,
             commands::session_resize,
+            commands::session_watch_control,
+            commands::session_recover_screen,
+            commands::session_take_control,
             commands::session_acknowledge,
             commands::session_close,
             ssh::ssh_prompt_reply,
@@ -1568,6 +1571,8 @@ pub fn run() -> anyhow::Result<()> {
     init_logging();
 
     let app = ipc_bounds::configure(tauri::Builder::default());
+    #[cfg(target_os = "android")]
+    let app = app.plugin(tauri_plugin_picked_document::init());
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]

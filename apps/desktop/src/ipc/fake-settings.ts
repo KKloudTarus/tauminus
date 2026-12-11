@@ -93,6 +93,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: false,
   },
   {
+    id: "appearance.language",
+    group: "appearance",
+    kind: { type: "choice", options: ["en", "vi"] },
+    default: "en",
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
     id: "appearance.uiFont",
     group: "appearance",
     kind: {

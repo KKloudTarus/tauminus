@@ -361,6 +361,8 @@ enum Pending {
     Conditional(Arc<crate::ports::WriteDecision>, Box<Pending>),
     Ignore,
     Reply(oneshot::Sender<Reply>),
+    /// A managed resize keeps its session busy until tmux answers refresh-client.
+    Resize(crate::ports::InputDelivery),
     /// The windows, again: after one was added (`targeted` false), or after a
     /// shown pane went from its layout or was refused (`targeted`). Either way
     /// every window whose pane changed is followed.
@@ -398,7 +400,7 @@ enum Pending {
 }
 
 enum Outgoing {
-    Keys(TmuxCommand, crate::ports::InputDelivery),
+    Input(TmuxCommand, crate::ports::InputDelivery),
     Command(TmuxCommand, Option<oneshot::Sender<Reply>>),
     /// A command on a pane, carrying the generation of the pane it was decided
     /// for. The reader writes it only while that is still the pane's: one
@@ -982,7 +984,7 @@ impl TmuxSessions {
         let (input, inputs) = mpsc::channel(64);
         tokio::spawn(forward(
             Arc::clone(&shared),
-            events_tx,
+            events_tx.clone(),
             Arc::downgrade(&control),
             pane,
             window,
@@ -990,6 +992,7 @@ impl TmuxSessions {
         ));
         tokio::spawn(keys(
             inputs,
+            events_tx,
             Arc::downgrade(&control),
             Arc::clone(&shared),
             Binding {
@@ -1000,7 +1003,7 @@ impl TmuxSessions {
             },
         ));
         let session = self.sessions.attach(
-            slot,
+            slot.with_size(size),
             TerminalStream {
                 input,
                 events,
@@ -1925,7 +1928,7 @@ impl Reader {
                     }
                     Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed) | None => break (None, false),
                     // A control channel draws no screen of its own.
-                    Some(TerminalEvent::Drawn) => {}
+                    Some(TerminalEvent::Drawn | TerminalEvent::Resized(_)) => {}
                     Some(TerminalEvent::Lost) => break (None, true),
                 },
                 request = requests.recv() => match request {
@@ -1976,11 +1979,13 @@ impl Reader {
             return;
         }
         self.pending_for(pending, delivery);
-        let _ = self.input.send(line);
+        if self.input.send(line).is_err() {
+            self.broken = Some("tmux control writer closed");
+        }
     }
 
-    /// Writes `command`'s lines. Keys under `delivery` exist in `fifo` only
-    /// if the transport sends their guarded line.
+    /// Managed input keeps its delivery through the native write. A resize also
+    /// holds it until tmux replies, even when no completion callback was requested.
     fn write_command(
         &mut self,
         mut command: TmuxCommand,
@@ -2026,18 +2031,21 @@ impl Reader {
             // One reply per line; the waiter takes the last one's.
             let pending = match (lines.peek(), reply.take()) {
                 (None, Some(reply)) => Pending::Reply(reply),
+                (None, None) if matches!(command, TmuxCommand::Size { .. }) => {
+                    delivery.map_or(Pending::Ignore, |d| Pending::Resize(d.clone()))
+                }
                 (_, taken) => {
                     reply = taken;
                     Pending::Ignore
                 }
             };
-            self.line(line, pending);
+            self.line_for(line, pending, delivery);
         }
     }
 
     fn write(&mut self, request: Outgoing) {
         match request {
-            Outgoing::Keys(mut command, delivery) => {
+            Outgoing::Input(mut command, delivery) => {
                 // The client's writer is shared by every pane and control
                 // command: an interrupt behind any line not yet answered
                 // would be queued, so it is skipped. Every line written
@@ -2215,6 +2223,13 @@ impl Reader {
     fn handle_reply(&mut self, control: &Control, ok: bool, lines: Vec<String>) {
         let (popped, relist) = self.next_reply();
         match popped {
+            Some(Pending::Resize(delivery)) => {
+                if ok {
+                    delivery.finished();
+                } else {
+                    delivery.failed_tail();
+                }
+            }
             Some(Pending::Reply(tx)) => {
                 let _ = tx.send(Reply { ok, lines });
             }
@@ -2361,6 +2376,7 @@ impl Reader {
             Pending::Ignore
             | Pending::Conditional(..)
             | Pending::Reply(_)
+            | Pending::Resize(_)
             | Pending::Windows { .. }
             | Pending::Panes { .. }
             | Pending::Ack(..) => {}
@@ -2661,6 +2677,7 @@ async fn confirmed(shared: &Pane, epoch: u64) -> bool {
 /// with panes the bar did not account for would take the keys in another one.
 async fn keys(
     mut inputs: mpsc::Receiver<TerminalInput>,
+    display: mpsc::Sender<TerminalEvent>,
     control: Weak<Control>,
     shared: Arc<Pane>,
     bound: Binding,
@@ -2681,16 +2698,27 @@ async fn keys(
                 let Some(control) = control.upgrade() else {
                     return;
                 };
-                let _ = control
+                let command = TmuxCommand::Size {
+                    cols: size.cols(),
+                    rows: size.rows(),
+                };
+                let (answer, reply) = oneshot::channel();
+                if control
                     .outgoing
-                    .send(Outgoing::Command(
-                        TmuxCommand::Size {
-                            cols: size.cols(),
-                            rows: size.rows(),
-                        },
-                        None,
-                    ))
-                    .await;
+                    .send(Outgoing::Command(command, Some(answer)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                drop(control);
+                if reply.await.is_ok_and(|result| result.ok)
+                    && display.send(TerminalEvent::Resized(size)).await.is_err()
+                {
+                    return;
+                }
+                // Retain the admitted grant until tmux answers refresh-client.
+                drop(delivery);
                 continue;
             }
         };
@@ -2739,10 +2767,10 @@ async fn keys(
             Some(delivery) if delivery.is_nonblocking() => {
                 if let Err(full) = control
                     .outgoing
-                    .try_send(Outgoing::Keys(command, delivery.clone()))
+                    .try_send(Outgoing::Input(command, delivery.clone()))
                 {
-                    let (mpsc::error::TrySendError::Full(Outgoing::Keys(mut command, _))
-                    | mpsc::error::TrySendError::Closed(Outgoing::Keys(mut command, _))) = full
+                    let (mpsc::error::TrySendError::Full(Outgoing::Input(mut command, _))
+                    | mpsc::error::TrySendError::Closed(Outgoing::Input(mut command, _))) = full
                     else {
                         unreachable!("sent keys come back as keys");
                     };
@@ -2753,7 +2781,7 @@ async fn keys(
             Some(delivery) => {
                 let _ = control
                     .outgoing
-                    .send(Outgoing::Keys(command, delivery))
+                    .send(Outgoing::Input(command, delivery))
                     .await;
             }
             None => {

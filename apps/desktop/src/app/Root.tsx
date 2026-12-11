@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { LanguageContext, useUiText } from "@/app/language.ts";
 import { HeldCallNotice } from "@/features/agents/HeldCallNotice.tsx";
 import {
   lazy,
@@ -94,15 +95,25 @@ const SerialPortDialog = lazy(async () => ({
  * live outside React, so mounting this twice, as StrictMode does, opens and
  * closes no session.
  */
-export function Root({
-  shell,
-  inspector,
-  editor,
-}: {
+interface RootProps {
   shell: Workbench;
   inspector?: InspectorStore;
   editor?: EditorStore;
-}) {
+}
+
+export function Root(props: RootProps) {
+  const settings = props.shell.settings;
+  const subscribe = useCallback((changed: () => void) => settings.onAppChange(changed), [settings]);
+  const language = useSyncExternalStore(subscribe, () => settings.language);
+  return (
+    <LanguageContext value={language}>
+      <WorkbenchView {...props} />
+    </LanguageContext>
+  );
+}
+
+function WorkbenchView({ shell, inspector, editor }: RootProps) {
+  const t = useUiText();
   const { workspace } = shell;
   const serialOpen = useSyncExternalStore(
     shell.serialPicker.subscribe,
@@ -315,10 +326,10 @@ export function Root({
 
   // Built each render: an entry's availability is read when it is built.
   const menu: MenuEntry[] = [
-    appEntry(shell, "app.startScreen", <StartScreen />),
-    appEntry(shell, "app.settings", <Settings />),
+    appEntry(shell, "app.startScreen", <StartScreen />, t),
+    appEntry(shell, "app.settings", <Settings />, t),
     "sep",
-    appEntry(shell, "app.quit", <Power />),
+    appEntry(shell, "app.quit", <Power />, t),
   ];
 
   return (
@@ -783,6 +794,7 @@ function HostSidebar({
   inspector: InspectorStore | undefined;
   editor: EditorStore | undefined;
 }) {
+  const t = useUiText();
   const { dismiss, phone } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const reason = shell.commands.unavailableReason("app.settings");
@@ -885,7 +897,7 @@ function HostSidebar({
               dismiss();
             }}
           >
-            Settings
+            {t("Settings")}
           </Button>
         </>
       }
@@ -902,13 +914,18 @@ function HostSidebar({
 }
 
 /** An app menu entry for a registered command: it runs it, or shows why it cannot. */
-function appEntry(shell: Workbench, id: string, icon: React.ReactNode): MenuEntry {
+function appEntry(
+  shell: Workbench,
+  id: string,
+  icon: React.ReactNode,
+  t: (label: string) => string,
+): MenuEntry {
   const command = shell.commands.get(id);
   if (!command) throw new Error(`command ${id} is not registered`);
   // Read when the menu opens: the menu is built per render, availability is not cached.
   const reason = shell.commands.unavailableReason(id);
   return {
-    label: command.label,
+    label: t(command.label),
     icon,
     ...(reason === undefined ? { run: () => shell.commands.run(id) } : { reason }),
   };

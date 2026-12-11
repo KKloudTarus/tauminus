@@ -19,7 +19,7 @@ use super::{
     AgentKeyView, AgentStartView, AgentsState, HostGuards, PreflightInventory, guarded_start,
 };
 use crate::ipc::{
-    ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
+    ChannelSink, CommandError, ErrorCode, GridSize, SessionExit, SessionHandle, TerminalFrame,
 };
 
 mod windows;
@@ -211,7 +211,7 @@ pub(crate) async fn agent_open_plain(
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
     request: AgentStartView,
     size: GridSize,
-    on_output: Channel<OutputChunk>,
+    on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
     let mut request: StartRequest = request.try_into()?;
@@ -266,7 +266,7 @@ pub(crate) async fn agent_open_plain(
         output: on_output,
         exit: on_exit,
     });
-    let session = sessions.attach(session_slot, stream, sink, meta);
+    let session = sessions.attach(session_slot.with_size(size), stream, sink, meta);
     handle.set(session).expect("new stream handle");
     let conversation = conversation.reference();
     let opened = PlainAgentOpened {
