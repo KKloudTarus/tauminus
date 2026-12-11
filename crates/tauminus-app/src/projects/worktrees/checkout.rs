@@ -305,7 +305,19 @@ async fn checked_task_checkout(
         .bytes
         .strip_suffix(b"\r\n")
         .or_else(|| file.bytes.strip_suffix(b"\n"));
-    if actual != Some(head.as_bytes()) {
+    if actual == Some(head.as_bytes()) {
+        // A branch can advance while its worktree's symbolic HEAD stays the same.
+        let refs = git_path(&git_path(common, "refs")?, "heads")?;
+        let ref_path = tree
+            .branch
+            .split('/')
+            .try_fold(refs, |dir, name| git_path(&dir, name))?;
+        let loose = optional_file_pin(bound, &ref_path).await?;
+        if matches!(loose, PathPin::Absent { .. }) {
+            pins.push(optional_file_pin(bound, &git_path(common, "packed-refs")?).await?);
+        }
+        pins.push(loose);
+    } else {
         if actual != Some(b"ref: refs/heads/.invalid") {
             return Err(TaskWorktreeError::Selection);
         }
@@ -326,18 +338,6 @@ async fn checked_task_checkout(
             let list = git_path(&stack, "tables.list")?;
             pins.push(file_pin(&list, &inspect_git_file(bound, &list).await?));
         }
-    } else {
-        // A branch can advance while its worktree's symbolic HEAD stays the same.
-        let refs = git_path(&git_path(common, "refs")?, "heads")?;
-        let ref_path = tree
-            .branch
-            .split('/')
-            .try_fold(refs, |dir, name| git_path(&dir, name))?;
-        let loose = optional_file_pin(bound, &ref_path).await?;
-        if matches!(loose, PathPin::Absent { .. }) {
-            pins.push(optional_file_pin(bound, &git_path(common, "packed-refs")?).await?);
-        }
-        pins.push(loose);
     }
     let listed = pinned_read(
         bound,

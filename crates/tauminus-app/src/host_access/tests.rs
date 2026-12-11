@@ -4049,10 +4049,47 @@ async fn register_worktree_test_parent(
 }
 
 #[cfg(unix)]
+fn install_checkout_race_fixture(home: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("git");
+    // A harmless EOL change lasts for Git's whole checkout, between both live pin checks.
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+PATH=${PATH#*:}
+export PATH
+case " $* " in
+    *" worktree add "*"task/collision "*)
+        git "$@"
+        printf 'independent file\n' > "$HOME/../checkout-task-collision/tracked.txt"
+        ;;
+    *" read-tree -m -u "*)
+        config=$HOME/../checkout/.git/config
+        cp "$config" "$HOME/config-before"
+        sed 's/eol = lf/eol = crlf/' "$HOME/config-before" > "$config"
+        grep -q 'eol = crlf' "$config"
+        result=0
+        git "$@" || result=$?
+        cat "$HOME/config-before" > "$config"
+        : > "$HOME/observed-population"
+        exit "$result"
+        ;;
+    *) exec git "$@" ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrated_worktree_uses_frozen_config_and_preserves_a_late_file() {
     use crate::agents::{run_requests::RunOperation, test_sessions};
-    use std::os::unix::fs::PermissionsExt as _;
 
     let repo = SavedGitFixture::new("frozen-worktree").await;
     repo.git(&["config", "--local", "branch.autoSetupMerge", "always"])
@@ -4093,38 +4130,7 @@ async fn orchestrated_worktree_uses_frozen_config_and_preserves_a_late_file() {
         let sessions = &sessions;
         async move { projects.create_received_worktree(sessions, &request).await }
     };
-    let bin = repo.home.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let wrapper = bin.join("git");
-    // A harmless EOL change lasts for Git's whole checkout, between both live pin checks.
-    std::fs::write(
-        &wrapper,
-        r#"#!/bin/sh
-set -eu
-PATH=${PATH#*:}
-export PATH
-case " $* " in
-    *" worktree add "*"task/collision "*)
-        git "$@"
-        printf 'independent file\n' > "$HOME/../checkout-task-collision/tracked.txt"
-        ;;
-    *" read-tree -m -u "*)
-        config=$HOME/../checkout/.git/config
-        cp "$config" "$HOME/config-before"
-        sed 's/eol = lf/eol = crlf/' "$HOME/config-before" > "$config"
-        grep -q 'eol = crlf' "$config"
-        result=0
-        git "$@" || result=$?
-        cat "$HOME/config-before" > "$config"
-        : > "$HOME/observed-population"
-        exit "$result"
-        ;;
-    *) exec git "$@" ;;
-esac
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_checkout_race_fixture(&repo.home);
 
     let created = create("frozen").await.unwrap();
     let folder = std::path::Path::new(created.worktree.path.as_str());
