@@ -53,6 +53,19 @@ CREATE TABLE IF NOT EXISTS tauminus_hub.team_log_access (
     may_export boolean NOT NULL,
     PRIMARY KEY (vault, device)
 );
+-- Keep event rows even when a grant or its target device is removed. The
+-- per-vault ordinal is allocated under the same lock as the ACL change.
+CREATE TABLE IF NOT EXISTS tauminus_hub.recording_access_events (
+    vault bytea NOT NULL REFERENCES tauminus_hub.vaults(id),
+    ordinal bigint NOT NULL CHECK (ordinal > 0),
+    membership_sequence bigint NOT NULL CHECK (membership_sequence >= 0),
+    actor_device bytea NOT NULL CHECK (octet_length(actor_device) = 16),
+    target_device bytea NOT NULL CHECK (octet_length(target_device) = 16),
+    resulting_grant text NOT NULL CHECK (resulting_grant IN ('none', 'view', 'view_and_export')),
+    PRIMARY KEY (vault, ordinal)
+);
+CREATE INDEX IF NOT EXISTS recording_access_by_target
+    ON tauminus_hub.recording_access_events (vault, target_device, ordinal);
 -- Only a verified membership writer populates this index. A stale checkpoint
 -- cannot authorize a request, including during an upgrade from an older Hub.
 ALTER TABLE tauminus_hub.vaults ADD COLUMN IF NOT EXISTS member_devices_head bytea

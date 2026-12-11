@@ -61,8 +61,9 @@ and `TAUMINUS_HUB_CLIENT_SECRET`. The issuer uses platform trust by default.
 | `POST /v1/team-logs/view` | `tauminus.logs.view` | View or view-and-export |
 | `POST /v1/team-logs/export` | `tauminus.logs.export` | View-and-export |
 | `POST /v1/team-logs/access` | `tauminus.logs.manage` | Current team administrator |
+| `POST /v1/team-logs/access-audit` | `tauminus.logs.manage` | Current team administrator |
 
-All three routes take a bearer token and JSON fields `vault`, `device` and
+All four routes take a bearer token and JSON fields `vault`, `device` and
 `binding` identifying the caller. View and export also take `version`.
 The IDs, signature and version hash are hexadecimal.
 `DeviceKeys::bind_hub_certificate(audience, vault, sha256_der_leaf)` signs the
@@ -75,6 +76,18 @@ recipient's enrolled device ID in `target_device` and set `grant` to
 `view`, `view_and_export`, or `none`. This replaces that device's grant for
 the vault's team logs. Use `view` to remove export rights or `none` to
 revoke both rights. A committed change returns an empty HTTP 204 response.
+
+Each effective permission change writes an audit event in the same vault
+transaction. Retrying the current grant adds no event. A current administrator
+can search the history through `/v1/team-logs/access-audit`, including after
+revoking the grant or removing the target device. Optional `target_device`
+selects one device. Optional `after` is an exclusive ordinal, initially zero.
+Each page returns up to 100 JSON objects in ascending vault-local order.
+Each object contains `ordinal`, `membership_sequence`, `actor_device`,
+`target_device` and `resulting_grant`. The actor is the authenticated device
+at that signed membership sequence. The audit stores opaque device IDs and
+the permission value. Recording bytes, keys, account labels and tokens are
+excluded. Upgraded vaults begin recording events with their next change.
 
 Member-facing handlers enter through `member_auth::with_verified_member`.
 Each request introspects the token, checks its route scope and binds its

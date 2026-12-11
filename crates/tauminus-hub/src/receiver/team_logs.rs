@@ -9,6 +9,8 @@ use tauminus_team::{DeviceId, Hash, Log, Role, SealedTeamLog, UserId, VaultId};
 
 use super::{Error, LOCK, checkpoint, current, database, read_envelope};
 
+pub(crate) mod audit;
+
 /// Identity supplied by the trusted transport, separately from request data.
 /// Constructing this value does not authenticate a network caller.
 #[derive(Debug)]
@@ -88,7 +90,14 @@ pub fn set_access(admin: &Member<'_>, target: DeviceId, grant: Grant) -> Result<
     let mut db = database()?;
     let log = current(&mut db, admin.vault, None, |_| {})?;
     let mut tx = locked(&mut db, &log)?;
-    write_access(&mut tx, &log, role(&log, admin)?, target, grant)?;
+    write_access(
+        &mut tx,
+        &log,
+        role(&log, admin)?,
+        admin.device,
+        target,
+        grant,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -98,6 +107,7 @@ pub(crate) fn write_access(
     tx: &mut Transaction<'_>,
     log: &Log,
     actor_role: Role,
+    actor_device: DeviceId,
     target: DeviceId,
     grant: Grant,
 ) -> Result<(), Error> {
@@ -106,13 +116,11 @@ pub(crate) fn write_access(
     }
     let key = &log.vault().0[..];
     let device = &target.0[..];
-    match grant {
-        Grant::None => {
-            tx.execute(
-                "DELETE FROM tauminus_hub.team_log_access WHERE vault=$1 AND device=$2",
-                &[&key, &device],
-            )?;
-        }
+    let changed = match grant {
+        Grant::None => tx.execute(
+            "DELETE FROM tauminus_hub.team_log_access WHERE vault=$1 AND device=$2",
+            &[&key, &device],
+        )?,
         Grant::View | Grant::ViewAndExport => {
             let seq = log.head().0;
             if log
@@ -123,9 +131,13 @@ pub(crate) fn write_access(
                 return Err("log grants require a current member device".into());
             }
             tx.execute("INSERT INTO tauminus_hub.team_log_access(vault,device,may_export) VALUES ($1,$2,$3)
-                        ON CONFLICT (vault,device) DO UPDATE SET may_export=EXCLUDED.may_export",
-                       &[&key,&device,&matches!(grant, Grant::ViewAndExport)])?;
+                        ON CONFLICT (vault,device) DO UPDATE SET may_export=EXCLUDED.may_export
+                        WHERE team_log_access.may_export IS DISTINCT FROM EXCLUDED.may_export",
+                       &[&key,&device,&matches!(grant, Grant::ViewAndExport)])?
         }
+    };
+    if changed != 0 {
+        audit::record(tx, log, actor_device, target, grant)?;
     }
     Ok(())
 }

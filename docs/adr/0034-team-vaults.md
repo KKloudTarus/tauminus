@@ -147,8 +147,12 @@ that the device currently belongs to an admin of this vault. It rechecks that
 checkpoint under the vault lock before releasing any rows. Each row contains
 the sequence, operation name and signing device ID. Account labels, keys and
 credential details stay out of the output. The optional event filter uses the
-same operation names as the offline stream audit. Remote device authentication,
-delegated audit readers and session-share events require service support.
+same operation names as the offline stream audit. To search recording rights,
+pass `--event recording-access`, optionally followed by `--after ORDINAL`.
+This returns up to 100 rows with the vault-local ordinal, event name, actor
+device, target device, resulting grant and signed membership sequence.
+Network clients can search the same recording events through the
+[authenticated member API](0002-hub-server.md#member-facing-api).
 
 ### What a revoke covers
 

@@ -122,7 +122,7 @@ fn signed_in_members_use_enrolled_devices_for_each_log_request() {
             .unwrap();
     ok(&invoke(&["put-team-log"], &sealed.to_bytes()));
     let inputs = json!({"owner":proof(dir.path(),"owner",vault,&owner),"reader":proof(dir.path(),"reader",vault,&reader),
-        "version":hex(&sealed.digest()),"envelope":STANDARD.encode(sealed.to_bytes())});
+        "membership_sequence":log.head().0,"version":hex(&sealed.digest()),"envelope":STANDARD.encode(sealed.to_bytes())});
     let mut child = client(dir.path(), "exercise")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

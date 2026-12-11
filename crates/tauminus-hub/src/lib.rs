@@ -44,7 +44,9 @@ TAUMINUS_HUB_PGPORT and TAUMINUS_HUB_PGPASSWORD are optional.
                                   Read the persisted signed membership history
                                   for a current admin of that vault. The trusted
                                   local operator identifies the reader device.
-                                  Output fields and events match audit-membership.";
+                                  Membership rows match audit-membership. Use
+                                  --event recording-access [--after ORDINAL] for
+                                  a page of recording grant changes in this vault.";
 
 const EVENTS: [&str; 6] = [
     "create",
@@ -179,9 +181,18 @@ pub fn run_operator(
         let vault = VaultId(parse_hex(vault).ok_or("expected a 32-digit hexadecimal vault ID")?);
         let reader =
             DeviceId(parse_hex(device).ok_or("expected a 32-digit hexadecimal device ID")?);
-        let filter = event_filter(rest)?;
-        write_audit(receiver::audit_vault(vault, reader)?, filter, out)?;
-        return Ok(());
+        let (filter, after) = match rest {
+            [flag, event, page @ ..] if flag == "--event" && event == "recording-access" => {
+                let after = match page {
+                    [] => 0,
+                    [flag, value] if flag == "--after" => i64::try_from(value.parse::<u64>()?)?,
+                    _ => return Err(HELP.into()),
+                };
+                (Some(event.as_str()), after)
+            }
+            _ => (event_filter(rest)?, 0),
+        };
+        return receiver::audit_vault(vault, reader, filter, after, out);
     }
     let [command, first, sequence, head, rest @ ..] = args else {
         return Err(HELP.into());

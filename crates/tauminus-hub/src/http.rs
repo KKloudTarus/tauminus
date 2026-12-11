@@ -50,10 +50,22 @@ struct AccessRequest {
     grant: team_logs::Grant,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditRequest {
+    vault: String,
+    device: String,
+    binding: String,
+    target_device: Option<String>,
+    #[serde(default)]
+    after: u64,
+}
+
 #[derive(Clone, Copy)]
 enum Route {
     Release(team_logs::Action),
     SetAccess,
+    AuditAccess,
 }
 
 fn device_proof(vault: &str, device: &str, binding: &str) -> Result<DeviceProof, Error> {
@@ -90,10 +102,43 @@ fn execute(route: Route, caller: &member_auth::SignedIn, bytes: &[u8]) -> Result
                 &proof,
                 |_, _, _| Ok(()),
                 |tx, log, member| {
-                    team_logs::write_access(tx, log, member.role(), target, request.grant)
+                    team_logs::write_access(
+                        tx,
+                        log,
+                        member.role(),
+                        member.device(),
+                        target,
+                        request.grant,
+                    )
                 },
             )?;
             Ok(reply(StatusCode::NO_CONTENT, Vec::new()))
+        }
+        Route::AuditAccess => {
+            let request: AuditRequest =
+                serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+            let proof = device_proof(&request.vault, &request.device, &request.binding)?;
+            let after = i64::try_from(request.after).map_err(|_| Error::Invalid)?;
+            let target = request
+                .target_device
+                .as_deref()
+                .map(|s| crate::parse_hex(s).map(DeviceId).ok_or(Error::Invalid))
+                .transpose()?;
+            let events = member_auth::with_verified_member(
+                caller,
+                &proof,
+                |_, _, _| Ok(()),
+                |tx, log, member| team_logs::audit::page(tx, log, member.role(), after, target),
+            )?;
+            let mut response = reply(
+                StatusCode::OK,
+                serde_json::to_vec(&events).map_err(|_| Error::Unavailable)?,
+            );
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            Ok(response)
         }
     }
 }
@@ -126,6 +171,9 @@ async fn receive(
             Route::Release(team_logs::Action::Export),
         ),
         (&Method::POST, Some("/v1/team-logs/access")) => ("tauminus.logs.manage", Route::SetAccess),
+        (&Method::POST, Some("/v1/team-logs/access-audit")) => {
+            ("tauminus.logs.manage", Route::AuditAccess)
+        }
         _ => return Ok(reply(StatusCode::NOT_FOUND, Vec::new())),
     };
     let mut headers = req.headers().get_all(AUTHORIZATION).iter();

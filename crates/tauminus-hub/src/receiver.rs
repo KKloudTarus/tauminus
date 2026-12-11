@@ -274,11 +274,20 @@ pub(super) fn use_item(vault: VaultId, member: DeviceId, digest: Hash) -> Result
 
 /// Verify the entire history before evaluating the current role or returning
 /// any rows. Membership changes serialize with the final release decision.
-pub(super) fn audit_vault(vault: VaultId, reader: DeviceId) -> Result<Vec<AuditRow>, Error> {
+pub(super) fn audit_vault(
+    vault: VaultId,
+    reader: DeviceId,
+    filter: Option<&str>,
+    after: i64,
+    mut out: impl io::Write,
+) -> Result<(), Error> {
     let mut db = database()?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<AuditRow> = Vec::new();
+    let recording = filter == Some("recording-access");
     let log = current(&mut db, vault, None, |entries| {
-        rows.extend(entries.iter().map(audit_row));
+        if !recording {
+            rows.extend(entries.iter().map(audit_row));
+        }
     })?;
     let (seq, _) = log.head();
     let access = log
@@ -291,6 +300,23 @@ pub(super) fn audit_vault(vault: VaultId, reader: DeviceId) -> Result<Vec<AuditR
     if checkpoint(&tx.query_one(LOCK, &[&&vault.0[..]])?)? != log.invite() {
         return Err("membership changed before this audit could be released".into());
     }
-    tx.commit()?;
-    Ok(rows)
+    if recording {
+        let events = team_logs::audit::page(&mut tx, &log, Role::Admin, after, None)?;
+        tx.commit()?;
+        for e in events {
+            writeln!(
+                out,
+                "{}\trecording-access\t{}\t{}\t{}\t{}",
+                e.ordinal,
+                e.actor_device,
+                e.target_device,
+                e.resulting_grant,
+                e.membership_sequence
+            )?;
+        }
+    } else {
+        tx.commit()?;
+        super::write_audit(rows, filter, out)?;
+    }
+    Ok(())
 }

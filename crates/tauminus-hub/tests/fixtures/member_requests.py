@@ -73,6 +73,39 @@ class Authority(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def check_recording_audit(data, env, access, request):
+    actor = data["owner"]["device"]
+    target = data["reader"]["device"]
+    seq = data["membership_sequence"]
+
+    def audit(**filters):
+        return request("access-audit", 200, who="owner", token="owner-admin", **filters)
+
+    assert audit() == []
+    access("view_and_export")
+    access("view_and_export")
+    request("export", 200)
+    access("none")
+    access("none")
+    request("view", 403)
+    request("export", 403)
+    expected = [dict(ordinal=index, membership_sequence=seq, actor_device=actor,
+                     target_device=target, resulting_grant=grant)
+                for index, grant in enumerate(("view_and_export", "none"), 1)]
+    assert audit(target_device=target) == expected
+    assert audit(after=1) == expected[1:]
+    assert audit(target_device=actor) == []
+    request("access-audit", 403, token="reader-admin")
+    request("access-audit", 401, who="owner")
+    request("access-audit", 403, who="owner", token="owner-admin", leaf="other")
+    args = [hub, "audit-vault", data["owner"]["vault"], actor, "--event", "recording-access"]
+    local = subprocess.run(args, env=env, check=True, capture_output=True, timeout=12)
+    rows = "".join(f"{e['ordinal']}\trecording-access\t{actor}\t{target}\t{e['resulting_grant']}\t{seq}\n"
+                   for e in expected)
+    assert local.stdout.decode().splitlines() == rows.splitlines() and not local.stderr
+    print("The admin found both grant and revoke after revocation; audit row shapes and identifiers matched.", file=sys.stderr)
+
+
 def exercise():
     data = json.loads(input())
     provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Authority)
@@ -110,7 +143,7 @@ def exercise():
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
             ctx.load_cert_chain(profile/(leaf + ".pem"), profile/(leaf + ".key"))
             body = dict(data[who])
-            if action != "access":
+            if action in ("view", "export"):
                 body["version"] = data["version"]
             body.update(overrides)
             conn = http.client.HTTPSConnection("localhost", port, context=ctx, timeout=12)
@@ -120,6 +153,9 @@ def exercise():
                 reply = conn.getresponse()
                 assert reply.status == expected, (action, reply.status, expected)
                 assert reply.getheader("Cache-Control") == "no-store"
+                if action == "access-audit" and expected == 200:
+                    assert reply.getheader("Content-Type") == "application/json"
+                    return json.loads(reply.read())
                 if expected == 200:
                     assert reply.getheader("Content-Type") == "application/octet-stream"
                     assert reply.read() == envelope
@@ -141,6 +177,7 @@ def exercise():
         access("view_and_export", leaf="other", expected=403)
         request("view", 403)
         request("export", 403)
+        check_recording_audit(data, env, access, request)
         access("view")
         access("view_and_export", target="owner")
         request("view", 200)
