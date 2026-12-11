@@ -201,11 +201,6 @@ impl FakeFs {
         self.state().insert(path, node);
     }
 
-    /// The inode of the file at `path`.
-    pub(super) fn inode(&self, path: &str) -> Option<u64> {
-        self.state().inode(path)
-    }
-
     pub(super) fn node(&self, path: &str) -> Option<Node> {
         self.0
             .lock()
@@ -1254,16 +1249,6 @@ pub(super) struct Locator {
     pub(super) fs: std::sync::OnceLock<FakeFs>,
 }
 
-impl Locator {
-    /// Whether a verdict is kept: no forget since the last look that kept one.
-    pub(super) fn keeps_a_verdict(&self) -> bool {
-        matches!(
-            *self.kept.lock().unwrap_or_else(PoisonError::into_inner),
-            Kept::Verdict(_)
-        )
-    }
-}
-
 /// The verdict the fake locator keeps.
 #[derive(Clone, Default)]
 enum Kept {
@@ -1440,22 +1425,6 @@ pub(super) fn rig_for_version(version: &str) -> Rig {
 }
 
 impl Rig {
-    /// Another desktop's installer of the same host: the same host, records
-    /// and guard, and its own installs.
-    pub(super) fn another_installer(&self) -> Arc<HelperInstaller> {
-        Arc::new(HelperInstaller::new(InstallerDeps {
-            new_nonce: rand::random,
-            version: VERSION.to_owned(),
-            links: Arc::clone(&self.links) as _,
-            source: Arc::clone(&self.source) as _,
-            locator: Arc::clone(&self.locator) as _,
-            records: Arc::clone(&self.records) as _,
-            guard: Arc::clone(&self.guard) as _,
-            clock: Arc::new(FixedClock),
-            bindings: Arc::clone(&self.bindings) as _,
-        }))
-    }
-
     /// The saved address now resolves to `server`: the next look at the host
     /// reaches it, and the host resolves to its login.
     pub(super) fn retarget(&self, server: Server) {

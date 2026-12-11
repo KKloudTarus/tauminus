@@ -377,7 +377,7 @@ export const commands = {
 	agentHostMode: (hostId: string | null) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_host_mode", { hostId })),
 	/**
 	 *  Sets the device-local default agent launch mode for a host. Enabling
-	 *  `fullAccess` is refused on guarded or unknown hosts and requires an explicit
+	 *  `fullAccess` is refused on saved or unknown hosts and requires an explicit
 	 *  native confirmation dialog naming the host.
 	 */
 	agentSetHostMode: (hostId: string | null, mode: LaunchModeView) => typedError<LaunchModeView, CommandError>(__TAURI_INVOKE("agent_set_host_mode", { hostId, mode })),
@@ -445,8 +445,8 @@ export const commands = {
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
-	 *  What the host has of the guard helper and of its broker. Reads the host and
-	 *  changes nothing on it.
+	 *  What the host has of the guard helper. Reads the host and changes nothing
+	 *  on it.
 	 */
 	guardHelperStatus: (hostId: string) => typedError<GuardHelperStatusView, CommandError>(__TAURI_INVOKE("guard_helper_status", { hostId })),
 	/**
@@ -465,17 +465,6 @@ export const commands = {
 	 *  install runs only if they are what the user saw.
 	 */
 	guardHelperInstall: (request: InstallRequestView) => typedError<GuardInstallResultView, CommandError>(__TAURI_INVOKE("guard_helper_install", { request })),
-	/**
-	 *  Answers a call that waits for the user. The reply is written only if the
-	 *  request names a call of the live run under the revision it was held under.
-	 */
-	guardReply: (reply: GuardReplyView) => typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
-	/**
-	 *  Streams the calls that wait for the user: those waiting now, then each new
-	 *  one once, and the end of each. A subscription that falls behind, or is
-	 *  replaced by a newer one, gets a `closed` event and the view subscribes again.
-	 */
-	guardApprovals: (onEvent: Channel<GuardApprovalEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView_Serialize, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**  Named snapshots, including previously imported workspaces, in saved order. */
@@ -1227,7 +1216,6 @@ export type AgentCapabilitiesView = {
 	id: string,
 	name: string,
 	launch: SupportView,
-	guardedLaunch: SupportView,
 	status: StatusSourceView,
 	/**  What limits the status source. */
 	statusNote: string | null,
@@ -1309,11 +1297,7 @@ export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
 /**  One agent session of the Agents list. */
 export type AgentRowView_Deserialize = {
 	agent?: string | null,
-	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
-	guardedFullAccess?: boolean,
-	/**  The helper acknowledged this exact launch on its original broker run. */
-	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1366,11 +1350,7 @@ export type AgentRowView_Deserialize = {
 /**  One agent session of the Agents list. */
 export type AgentRowView_Serialize = {
 	agent?: string | null,
-	guardHeld?: boolean | null,
 	launchMode?: LaunchModeView | null,
-	guardedFullAccess?: boolean,
-	/**  The helper acknowledged this exact launch on its original broker run. */
-	guardRegistrationConfirmed?: boolean | null,
 	key: AgentKeyView,
 	/**  The agent CLI's id; `null` for a session found without a launch. */
 	cli: string | null,
@@ -1453,26 +1433,6 @@ export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "
 
 export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
 
-/**  A call that waits for the user, once. */
-export type ApprovalView = {
-	hostId: string,
-	/**
-	 *  The channel run and the broker's request id: a call is named by the two,
-	 *  and a run number is never used twice.
-	 */
-	run: string,
-	id: string,
-	/**  The policy revision the call was held under. */
-	revision: string,
-	/**  An Allow needs the typed host name; the name is not here. */
-	confirmRequired: boolean,
-	agent: string,
-	session: string | null,
-	cwd: string,
-	command: string,
-	findings: FindingView[],
-};
-
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
 
 export type AzureAsk = {
@@ -1538,16 +1498,6 @@ export type BranchSnapshot = {
 	maxPathBytes: number,
 	maxPathsBytes: number,
 };
-
-export type BrokerStateView = 
-/**  No broker runs for the host. */
-{ state: "none" } | { state: "starting" } | { state: "live" } | 
-/**  The channel ended; the next try is after a wait. */
-{ state: "waiting"; reason: string } | 
-/**  A retry cannot cure it. */
-{ state: "needsAttention"; reason: string } | 
-/**  The host cannot run a broker until the user acts. */
-{ state: "blocked"; reason: string };
 
 /**  One opened folder of the folder browser. */
 export type BrowseView = {
@@ -2192,11 +2142,6 @@ export type FillOfferView = {
 	login: string,
 };
 
-export type FindingView = {
-	rule: string,
-	command: string,
-};
-
 /**
  *  A trigger that fired: rule `rule` matched line `line` first from
  *  `start` to `end`. `text` is the line with secrets of a known shape
@@ -2551,31 +2496,13 @@ export type GroupView = {
 	settings: SettingsSpec,
 };
 
-export type GuardActionView = "install" | "update" | "retry";
-
-export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView } | 
-/**  A call the view showed is over, with the sentence for the dialog. */
-{ kind: "withdrawn"; hostId: string; run: string; id: string; reason: string } | 
-/**
- *  The subscription ended: the backend dropped it because the view fell
- *  behind, or a newer subscription took its place. Subscribing again gives
- *  the calls that wait, once more.
- */
-{ kind: "closed" } | 
-/**
- *  Nothing happened: sent now and then so a channel whose window is gone is
- *  noticed and its subscription released.
- */
-{ kind: "alive" };
-
-export type GuardDecisionView = "allow" | "deny";
+export type GuardActionView = "install" | "update";
 
 export type GuardHelperStatusView = {
 	hostId: string,
 	/**  `null` when the host could not be reached: no advice is given then. */
 	login: CheckedLoginView | null,
 	helper: HelperStateView,
-	broker: BrokerStateView,
 };
 
 export type GuardInstallResultView = {
@@ -2588,23 +2515,6 @@ export type GuardInstallResultView = {
 	 */
 	kind: string,
 	message: string,
-};
-
-/**  The reply of the user to one call that waits. */
-export type GuardReplyView = {
-	hostId: string,
-	/**  The run and request id the approval named, as it gave them. */
-	run: string,
-	id: string,
-	/**  The policy revision the approval named. */
-	revision: string,
-	decision: GuardDecisionView,
-	/**
-	 *  The host name the user typed. An Allow on a host that asks for it
-	 *  (`ApprovalView::confirm_required`) is refused without the right one; a
-	 *  Deny never needs it.
-	 */
-	confirmName: string | null,
 };
 
 /**  The prod guard's settings on a host or group. */
@@ -2622,8 +2532,8 @@ export type GuardSpec = {
 
 export type HelperStateView = { state: "installed"; path: string; version: string } | 
 /**
- *  Agents are unavailable on the host: `reason` says why in words and `code`
- *  is a fixed id. `action` is what the user can do, and `offer` is the
+ *  The helper is not usable on the host: `reason` says why in words and
+ *  `code` is a fixed id. `action` is what the user can do, and `offer` is the
  *  install that action confirms. `remove` is the step the user takes by
  *  hand when a file that fails its check is at the helper's path: the app
  *  never replaces it.
@@ -2836,7 +2746,10 @@ export type HostView = {
 	 */
 	target: SshTargetSpec | null,
 	problem: string | null,
-	/**  Commands typed into this host are checked by the prod guard. */
+	/**
+	 *  The host's guard setting is on: set on it or a group, or a `prod` tag
+	 *  with no setting.
+	 */
 	guarded: boolean,
 	/**  The agent is forwarded, by the host's setting or a group's. */
 	forwardsAgent: boolean,

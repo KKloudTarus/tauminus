@@ -670,7 +670,7 @@ describe("GuardHelperSection", () => {
     await part.getByRole("button", { name: "Install helper" }).click();
     const dialog = view.getByRole("dialog", { name: "Install guard helper on web" });
     await expect.element(dialog.getByRole("button", { name: "Install helper" })).toBeVisible();
-    guard.changePolicy(HOST);
+    guard.changeOffer(HOST);
     await dialog.getByRole("button", { name: "Install helper" }).click();
     await expect.element(dialog.getByRole("alert")).toMatchTextContent("no longer matches");
     expect(guard.written).toEqual([]);
@@ -738,7 +738,7 @@ describe("helperAction", () => {
   };
   const unavailable = (
     code: string,
-    action: "install" | "update" | "retry" | null,
+    action: "install" | "update" | null,
     withOffer = true,
   ): GuardHelperStatusView["helper"] => ({
     state: "unavailable",
@@ -769,7 +769,6 @@ describe("helperAction", () => {
     expect(label(unavailable("windows-host", null, false))).toBeNull();
     expect(label(unavailable("unsafe-folder", null, false))).toBeNull();
     expect(label(unavailable("unchecked", null, false))).toBe("Check again");
-    expect(label(unavailable("needs-attention", "retry", false))).toBe("Check again");
     // An install with nothing to confirm is no install.
     expect(label(unavailable("not-installed", "install", false))).toBeNull();
     expect(label({ state: "installed", path: PATH, version: VERSION })).toBeNull();

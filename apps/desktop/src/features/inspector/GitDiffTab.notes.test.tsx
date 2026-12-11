@@ -429,45 +429,6 @@ describe("GitDiffTab diff line notes", () => {
     },
   );
 
-  it("keeps a broker permission out of the selected path confirmation flow", async () => {
-    const harness = createHarness();
-    const { agents, projects, shell, writesBySession } = harness;
-    const { added } = await projects.add({
-      host: null,
-      path: "/home/me/app",
-      name: "app",
-      origin: "manual",
-    });
-    await shell.projects.load();
-    const agent = harness.openAgent({
-      hostId: null,
-      hostLabel: "This computer",
-      projectId: added.id,
-      label: "Claude Code",
-      activity: "needsInput",
-    });
-    const view = await render(<Root shell={shell} />);
-    const controller = shell.workspace.terminal(agent.paneId)!;
-    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
-    shell.agentContext.showAgentPath(added.id, "docs/build.md");
-    const dialog = view.getByRole("dialog", { name: "Send path to agent" });
-    const send = dialog.getByRole("button", { name: "Send to agent" });
-    const confirm = dialog.getByRole("button", { name: /Confirm paste into Claude Code/ });
-    await send.click();
-    await expect.element(confirm).toBeVisible();
-    agents.publishHeldPermission(agent.getKey());
-    await confirm.click();
-    await expect
-      .element(dialog.getByRole("alert"))
-      .toHaveTextContent("status changed since confirmation");
-    await send.click();
-    await expect
-      .element(dialog.getByRole("alert"))
-      .toHaveTextContent("the agent is waiting for your input");
-    expect(confirm.elements()).toHaveLength(0);
-    expect(writesBySession.get(controller.sessionId!)).toEqual([]);
-  });
-
   it("pastes the relative path and the reported upload destination into only the selected agent", async () => {
     const files = fakeFiles();
     const remote = "/tmp/tauminus-agent-fixture/flight_plan.txt";

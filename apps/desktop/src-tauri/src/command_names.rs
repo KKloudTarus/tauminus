@@ -118,8 +118,6 @@ const COMMANDS: &[&str] = &[
     "guard_helper_status",
     "guard_helper_login",
     "guard_helper_install",
-    "guard_reply",
-    "guard_approvals",
     "workspace_load",
     "workspace_named_list",
     "workspace_named_save",

@@ -105,8 +105,6 @@
     "allow-guard-helper-status",
     "allow-guard-helper-login",
     "allow-guard-helper-install",
-    "allow-guard-reply",
-    "allow-guard-approvals",
     "allow-workspace-load",
     "allow-workspace-named-list",
     "allow-workspace-named-save",

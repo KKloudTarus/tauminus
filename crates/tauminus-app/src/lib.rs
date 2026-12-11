@@ -77,9 +77,7 @@ pub use git_changes::{
     CachedGitStatus, CommitResult, GitChanges, GitError, ProjectScopeFence, PushResult,
     ScopeFenceGuard,
 };
-pub use host_access::{
-    BookLogins, HostLoginError, LoginSource, PlainStaging, Routed, SshBroker, SshHosts,
-};
+pub use host_access::{BookLogins, HostLoginError, LoginSource, PlainStaging, Routed, SshHosts};
 pub use hosts::{
     ConfigState, Duplicated, FileImportRow, ForwardEdit, HostBook, HostBookError, IMPORT_GROUP,
     ImportReport, PolicyMarks, Reading, config_states_in,

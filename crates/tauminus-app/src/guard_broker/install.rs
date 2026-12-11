@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Reporting what a guarded host has of the guard helper, and installing it
+//! Reporting what a host has of the guard helper, and installing it
 //! on the user's yes (ADR 0045, "Installing and checking the version", ADR 0043).
 //!
 //! Two parts:
@@ -9,7 +9,7 @@
 //! - [`Install`] is the install as a sequence of decisions with no I/O. The
 //!   executor in [`HelperInstaller::install`] carries out each [`Step`] and
 //!   reports what happened as an [`Event`], so every ordering of results is a
-//!   function call, and the model in `tests/model.rs` runs all of them.
+//!   function call, and the model in `tests/model_install.rs` runs all of them.
 //! - [`HelperInstaller`] reads a host (`status`, read-only, safe in the
 //!   background) and writes to it (`install`, only for a click).
 //!
@@ -75,13 +75,13 @@ use tauminus_domain::{HostId, HostRef, OsFamily};
 
 use super::Unavailable;
 use super::ports::{
-    Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource, InstallLink, InstallLinks,
-    RunOutcome, Target, Unsupported, expected, hex,
+    Bundled, ConsentRecord, GuardRecords, HelperSource, InstallLink, InstallLinks, RunOutcome,
+    Target, Unsupported, hex,
 };
 use crate::host_install::InstallGuard;
 use crate::ports::{
-    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator,
-    HostAction, ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
+    Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, HostAction,
+    ProjectFs, ProjectStage, QueueFence, Transport, Withheld,
 };
 
 /// The mode of the helper file.
@@ -875,7 +875,6 @@ struct Confirmed {
 /// A host seen over its live link: what the steps work on, and the one
 /// connection they go over.
 struct Seen {
-    target: Target,
     bundled: Bundled,
     link: Arc<dyn InstallLink>,
     fs: Arc<dyn ProjectFs>,
@@ -1066,7 +1065,6 @@ impl HelperInstaller {
         let partial = format!("{version}/{}", new_partial_name((self.new_nonce)()));
         let size = bundled.bytes().len() as u64;
         Ok(Seen {
-            target,
             plan: Plan {
                 host: host.clone(),
                 account,
@@ -1166,9 +1164,9 @@ impl HelperInstaller {
         }
     }
 
-    /// The one diagnosis of a seen host, shared by `status` and the launch gate
-    /// so both say the same: the verified helper's path, or why there is none
-    /// and what the user can do about it. Read-only.
+    /// The diagnosis of a seen host that `status` reports: the verified
+    /// helper's path, or why there is none and what the user can do about it.
+    /// Read-only.
     ///
     /// Every read and run below goes over the lease `seen` holds, the one
     /// connection [`Self::see`] took: a host retargeted meanwhile is never
@@ -1998,24 +1996,4 @@ fn file_fact(stat: &FsStat, account: &str) -> Fact {
 /// A file of the account. O(1).
 fn file_owned(stat: &FsStat, account: &str) -> bool {
     stat.entry.uid.is_some_and(|uid| uid.to_string() == account)
-}
-
-impl ExpectedHelper for HelperInstaller {
-    fn expected<'a>(
-        &'a self,
-        host: &'a HostId,
-    ) -> BoxFuture<'a, Result<super::core::Expected, Unavailable>> {
-        Box::pin(async move {
-            // The launch gate says what `status` says: one diagnosis.
-            let seen = self.see(host).await?;
-            let found = self.diagnose(&seen).await;
-            if !self.on_target(host, &seen.plan.binding).await {
-                return Err(Unavailable::Unchecked);
-            }
-            match found {
-                Ok(_) => Ok(expected(seen.target, &seen.bundled)),
-                Err((why, _)) => Err(why),
-            }
-        })
-    }
 }

@@ -1818,12 +1818,12 @@ async fn a_merge_that_fails_after_its_rename_leaves_the_list_equal_to_the_file()
     assert_eq!(a.snapshot().await, file.saved());
 }
 
-/// The saved hosts' side of the fence, with the real book: a guard turned on
+/// The saved hosts' side of the fence, with the real book: an edit of a host
 /// is published under the lock a start holds from its check to the end of the
 /// poll that queues its command. Run in each order, and with the change
 /// arriving on another thread while the command is being queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
+async fn a_host_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     use std::sync::atomic::AtomicUsize;
 
     let (_store, book) = book().await;
@@ -1831,7 +1831,7 @@ async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     let host = sample(&book, "Alpha");
     let id = host.id.clone();
     book.edit(|i| i.put_host(host)).await.unwrap();
-    let guard_on = |book: Arc<HostBook>, id: HostId| async move {
+    let tag_prod = |book: Arc<HostBook>, id: HostId| async move {
         book.edit(|inventory| {
             let mut host = inventory.host(&id).unwrap().clone();
             host.set_tags(vec![tauminus_domain::Tag::parse("prod").unwrap()])?;
@@ -1844,15 +1844,21 @@ async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     // The edit is published before the queueing: nothing is queued.
     let fence = book.admit_agent(&id).await.unwrap();
     let queued = AtomicUsize::new(0);
-    guard_on(Arc::clone(&book), id.clone()).await;
+    tag_prod(Arc::clone(&book), id.clone()).await;
     let result = fence.enqueue(async {
         queued.fetch_add(1, Ordering::SeqCst);
     });
     assert_eq!(result, Err(crate::ports::Withheld::Stale));
     assert_eq!(queued.load(Ordering::SeqCst), 0);
 
-    // A decision taken now is refused outright: the guard is on.
-    assert!(book.admit_agent(&id).await.is_err());
+    // A decision taken now admits the `prod` host like any other, and a host
+    // the list does not hold is refused.
+    assert!(book.admit_agent(&id).await.is_ok());
+    assert!(
+        book.admit_agent(&HostId::parse("nowhere").unwrap())
+            .await
+            .is_err()
+    );
 
     // The edit comes while the command is being queued: it waits for the
     // queueing, so it is published after it, and the start was admitted. The
@@ -1868,7 +1874,7 @@ async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     let (inside, entered) = tokio::sync::oneshot::channel::<()>();
     let edit = {
         let (book, id, log) = (Arc::clone(&book), id.clone(), Arc::clone(&log));
-        let edit = guard_on(book, id);
+        let edit = tag_prod(book, id);
         tokio::spawn(async move {
             entered.await.unwrap();
             edit.await;

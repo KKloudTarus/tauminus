@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { HeldCallNotice } from "@/features/agents/HeldCallNotice.tsx";
 import {
   lazy,
   Suspense,
@@ -485,7 +484,6 @@ export function Root({
             )}
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
-            <HeldCallNotice shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
             <NeedsInputButton shell={shell} phone={phone} />
             {clipboardSkipped && (

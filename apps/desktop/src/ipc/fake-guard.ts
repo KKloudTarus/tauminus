@@ -11,30 +11,16 @@
 // helper's path is never replaced (status shows the command that removes it by
 // hand and offers no install, and an install is refused before it writes), a
 // host whose SFTP server lacks hardlink@openssh.com is unsupported with no
-// install, a call is delivered once to each listener, a
-// reply is refused for a call that ended, for another revision or for another
-// run, a policy change withdraws every held call, and a closed channel does
-// too and replays nothing.
+// install.
 
-import type { ErrorCode } from "./bindings.ts";
-import {
-  type ApprovalView,
-  type CheckedLoginView,
-  type GuardApprovalEventView,
-  type GuardClient,
-  type GuardHelperStatusView,
-  type GuardInstallResultView,
-  type GuardReplyView,
-  type InstallOfferView,
-  type InstallRequestView,
-  approvalId,
+import type {
+  CheckedLoginView,
+  GuardClient,
+  GuardHelperStatusView,
+  GuardInstallResultView,
+  InstallOfferView,
+  InstallRequestView,
 } from "./guard.ts";
-import { SessionCommandError } from "./sessions.ts";
-
-/** Subscriptions at once, as the backend caps them. */
-export const MAX_STREAMS = 8;
-/** Calls held at once on one host, as the broker caps them. */
-export const MAX_HELD = 16;
 
 export const VERSION = "0.0.4";
 export const SHA256 = "ab".repeat(32);
@@ -48,18 +34,17 @@ const exec = (action: string, when: string | null = null) =>
 /** The system lookup the SFTP adapter runs before its first new file. */
 export const OS_LOOKUP = `sh -c 'printf "%s\\n" "__TAUMINUS_OS_BEGIN__"; PATH=/usr/bin:/bin uname -s; rc=$?; printf "%s\\n" "__TAUMINUS_OS_END__"; exit "$rc"'`;
 
-/** What a Windows host says: agents are unavailable on a guarded host, and why. */
-export const WINDOWS_REASON =
-  "Agents are unavailable on a guarded Windows host: the guard helper has no Windows build.";
+/** What a Windows host says, as the backend says it. */
+export const WINDOWS_REASON = "The guard helper has no Windows build.";
 /** What a host whose home folder runs nothing says, as the backend says it. */
 export const NOEXEC_REASON =
-  "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.";
+  "The guard helper cannot run on this host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.";
 /** What a file that fails its check at the helper's path says. */
 export const CHECK_FAILED_REASON =
   "The guard helper on this host fails its check: the file at its path is not the helper this app expects. Tauminus never replaces it. Remove it by hand, then check again.";
 /** What a host whose SFTP server cannot publish by a link says. */
 export const PUBLISH_UNSUPPORTED_REASON =
-  "Agents are unavailable on this guarded host: its SFTP server does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it.";
+  "The guard helper cannot be installed on this host: its SFTP server does not support hardlink@openssh.com, which puts the helper in place without replacing a file. OpenSSH 5.7 and later support it.";
 /** The helper's path on every fake host. */
 export const HELPER_PATH = `${HOME}/.local/share/tauminus/guard/${VERSION}/tauminus`;
 /** The login a manual step names when the host sets no login. */
@@ -68,8 +53,7 @@ export const ENDPOINT = "dev@web.lan:22";
 /** The backend's reason when it has no link to the host. */
 const NO_LINK_STATUS = "The host is not connected.";
 /** What a host whose system has no helper build says. */
-export const UNSUPPORTED_TARGET_REASON =
-  "Agents are unavailable on this guarded host: the guard helper is not built for its system.";
+export const UNSUPPORTED_TARGET_REASON = "The guard helper is not built for this host's system.";
 /** What a host says when this app holds no helper for its system. */
 export const NO_BUNDLED_HELPER_REASON =
   "This build of Tauminus does not include the guard helper for this host's system.";
@@ -83,8 +67,7 @@ export function loginAt(endpoint: string, via: readonly string[] = []): CheckedL
   return { binding: [...via, endpoint].join(" > "), endpoint, via: [...via] };
 }
 /** What a host whose files could not be read says: nothing is known. */
-export const UNCHECKED_REASON =
-  "The guard helper on this host could not be checked. Tauminus tries again.";
+export const UNCHECKED_REASON = "The guard helper on this host could not be checked. Check again.";
 
 function outcome(
   kind: string,
@@ -92,10 +75,6 @@ function outcome(
   installed = false,
 ): Promise<GuardInstallResultView> {
   return Promise.resolve({ installed, kind, message });
-}
-
-function failure(code: ErrorCode, message: string): SessionCommandError {
-  return new SessionCommandError({ code, message });
 }
 
 /** The yes the backend records before the first byte reaches a host. */
@@ -137,22 +116,14 @@ interface HostState {
   /** An older version is on the host. */
   older: string | null;
   installed: boolean;
-  /** The host name to type, when the guard is on for the host. */
+  /** The host name to type, when the install asks for it. */
   confirmName: string | null;
-  policyRevision: number;
-  /** The broker's channel is live. */
-  live: boolean;
-  /** The channel run: a new number for each channel. */
-  run: number;
-  nextId: number;
-  held: Map<string, ApprovalView>;
+  /** Moves the offer's digest: what would be installed changed. */
+  offerRevision: number;
 }
 
 export class FakeGuard implements GuardClient {
   readonly #hosts = new Map<string, HostState>();
-  readonly #pending = new Map<string, ApprovalView>();
-  readonly #listeners = new Set<(event: GuardApprovalEventView) => void>();
-  #runs = 0;
   #corrupt = false;
   #held: Promise<void> | undefined;
   #loginHeld: Promise<void> | undefined;
@@ -160,8 +131,6 @@ export class FakeGuard implements GuardClient {
   readonly consents: FakeConsent[] = [];
   /** The helper files written on hosts: the host id of each, in order. */
   readonly written: string[] = [];
-  /** Every reply the backend accepted. */
-  readonly answers: GuardReplyView[] = [];
   /** Whether `consents` had the install's record when its file was written. */
   readonly consentedBeforeWrite: boolean[] = [];
   /** How many times a host's current login was read. */
@@ -171,13 +140,9 @@ export class FakeGuard implements GuardClient {
 
   reset(): void {
     this.#hosts.clear();
-    this.#pending.clear();
-    this.#listeners.clear();
-    this.#runs = 0;
     this.#corrupt = false;
     this.consents.length = 0;
     this.written.length = 0;
-    this.answers.length = 0;
     this.consentedBeforeWrite.length = 0;
     this.loginReads = 0;
     this.loginAnswers = 0;
@@ -200,11 +165,7 @@ export class FakeGuard implements GuardClient {
         older: null,
         installed: false,
         confirmName: null,
-        policyRevision: 1,
-        live: false,
-        run: 0,
-        nextId: 0,
-        held: new Map(),
+        offerRevision: 1,
       };
       this.#hosts.set(hostId, state);
     }
@@ -277,83 +238,9 @@ export class FakeGuard implements GuardClient {
     this.#corrupt = true;
   }
 
-  /** A broker starts a new channel on `hostId`, with the helper installed. */
-  startBroker(hostId: string): void {
-    const state = this.#host(hostId);
-    if (!state.installed) throw new Error("no helper on this host");
-    state.live = true;
-    state.run = ++this.#runs;
-    state.nextId = 0;
-  }
-
-  /** A call needs the user. Throws unless the broker is live: nothing is held without one. */
-  hold(
-    hostId: string,
-    call: { agent: string; cwd: string; command: string; session?: string | null },
-  ): ApprovalView {
-    const state = this.#host(hostId);
-    if (!state.live) throw new Error("the broker is not live: the call is denied");
-    if (state.held.size >= MAX_HELD) throw new Error("16 calls already wait for the user");
-    state.nextId += 1;
-    const approval: ApprovalView = {
-      hostId,
-      run: String(state.run),
-      id: String(state.nextId),
-      revision: String(state.policyRevision),
-      confirmRequired: state.confirmName !== null,
-      agent: call.agent,
-      session: call.session ?? null,
-      cwd: call.cwd,
-      command: call.command,
-      findings: [{ rule: "recursive-delete", command: call.command }],
-    };
-    state.held.set(approval.id, approval);
-    this.#emit({ kind: "request", approval });
-    return approval;
-  }
-
-  /** The host's policy changed: every held call is denied, and the agent asks again. */
-  changePolicy(hostId: string): void {
-    const state = this.#host(hostId);
-    state.policyRevision += 1;
-    this.#withdrawAll(hostId, state, "policy changed, ask again");
-  }
-
-  /** The channel closed: every held call is denied, and nothing replays. */
-  loseLink(hostId: string): void {
-    const state = this.#host(hostId);
-    state.live = false;
-    this.#withdrawAll(hostId, state, "guard link lost");
-    state.run = 0;
-  }
-
-  /** The backend dropped every subscription because the view fell behind. */
-  dropListeners(): void {
-    const listeners = [...this.#listeners];
-    this.#listeners.clear();
-    for (const listener of listeners) listener({ kind: "closed" });
-  }
-
-  /** A view subscribed again and the backend made room: the oldest is told. */
-  evictOldest(): void {
-    const [oldest] = this.#listeners;
-    if (oldest) {
-      this.#listeners.delete(oldest);
-      oldest({ kind: "closed" });
-    }
-  }
-
-  #withdrawAll(hostId: string, state: HostState, reason: string): void {
-    for (const approval of state.held.values()) {
-      this.#emit({ kind: "withdrawn", hostId, run: approval.run, id: approval.id, reason });
-    }
-    state.held.clear();
-  }
-
-  #emit(event: GuardApprovalEventView): void {
-    if (event.kind === "request") this.#pending.set(approvalId(event.approval), event.approval);
-    if (event.kind === "withdrawn") this.#pending.delete(approvalId(event));
-    for (const listener of this.#listeners) listener(event);
+  /** What would be installed on `hostId` changed: the offer's digest moves. */
+  changeOffer(hostId: string): void {
+    this.#host(hostId).offerRevision += 1;
   }
 
   // -- the client --
@@ -402,7 +289,7 @@ export class FakeGuard implements GuardClient {
         sftp(`lstat ${HOME} and each folder down to ${folder}, and ${path}`),
       ],
       confirmRequired: state.confirmName !== null,
-      digest: `offer:${state.policyRevision}:${state.older ?? "-"}:${SHA256}`,
+      digest: `offer:${state.offerRevision}:${state.older ?? "-"}:${SHA256}`,
       update: state.older !== null,
     };
   }
@@ -428,7 +315,6 @@ export class FakeGuard implements GuardClient {
       const [code, reason] = unseen;
       return {
         hostId,
-        broker: state.live ? { state: "live" } : { state: "none" },
         helper: { state: "unavailable", code, reason, action: null, offer: null, remove: null },
         login: null,
       };
@@ -448,11 +334,9 @@ export class FakeGuard implements GuardClient {
     login: CheckedLoginView | null,
   ): Promise<Omit<GuardHelperStatusView, "login">> {
     const state = this.#host(hostId);
-    const broker = state.live ? ({ state: "live" } as const) : ({ state: "none" } as const);
     if (state.windows) {
       return Promise.resolve({
         hostId,
-        broker,
         helper: {
           state: "unavailable",
           code: "windows-host",
@@ -466,14 +350,12 @@ export class FakeGuard implements GuardClient {
     const without = (code: string, reason: string): Promise<Omit<GuardHelperStatusView, "login">> =>
       Promise.resolve({
         hostId,
-        broker,
         helper: { state: "unavailable", code, reason, action: null, offer: null, remove: null },
       });
     // The backend keeps the offer of a noexec home and names no action for it.
     if (state.noExecMarked) {
       return Promise.resolve({
         hostId,
-        broker,
         helper: {
           state: "unavailable",
           code: "no-exec",
@@ -488,7 +370,6 @@ export class FakeGuard implements GuardClient {
     if (state.installed) {
       return Promise.resolve({
         hostId,
-        broker,
         helper: {
           state: "installed",
           version: VERSION,
@@ -499,7 +380,6 @@ export class FakeGuard implements GuardClient {
     if (state.checkFailed) {
       return Promise.resolve({
         hostId,
-        broker,
         helper: {
           state: "unavailable",
           code: "check-failed",
@@ -519,14 +399,13 @@ export class FakeGuard implements GuardClient {
     const older = state.older;
     return Promise.resolve({
       hostId,
-      broker,
       helper: {
         state: "unavailable",
         code: older === null ? "not-installed" : "too-old",
         reason:
           older === null
-            ? "The guard helper is not installed on this host. Install it to use agents here."
-            : `This app needs guard helper ${VERSION}; the host has ${older}. Update the helper to use agents here.`,
+            ? "The guard helper is not installed on this host."
+            : `This app needs guard helper ${VERSION}; the host has ${older}. Update the helper.`,
         action: older === null ? "install" : "update",
         offer: this.#offer(state),
         remove: null,
@@ -585,58 +464,6 @@ export class FakeGuard implements GuardClient {
     state.older = null;
     return outcome("installed", `Guard helper ${VERSION} is installed.`, true);
   }
-
-  reply(reply: GuardReplyView): Promise<void> {
-    const state = this.#host(reply.hostId);
-    const approval = state.held.get(reply.id);
-    if (!state.live || String(state.run) !== reply.run || !approval) {
-      return Promise.reject(
-        failure("not_found", "That call has ended. The agent has to ask again."),
-      );
-    }
-    if (approval.revision !== reply.revision) {
-      return Promise.reject(
-        failure("not_allowed", "The policy changed. The agent has to ask again."),
-      );
-    }
-    // An Allow where the host asks for its name carries the name; a Deny never.
-    if (
-      reply.decision === "allow" &&
-      state.confirmName !== null &&
-      reply.confirmName !== state.confirmName
-    ) {
-      return Promise.reject(
-        failure("needs_confirmation", "Type the host name to allow this call."),
-      );
-    }
-    state.held.delete(reply.id);
-    this.answers.push(reply);
-    // The other windows' dialogs close.
-    this.#emit({
-      kind: "withdrawn",
-      hostId: reply.hostId,
-      run: reply.run,
-      id: reply.id,
-      reason: "answered",
-    });
-    return Promise.resolve();
-  }
-
-  approvals(onEvent: (event: GuardApprovalEventView) => void): Promise<() => void> {
-    // At the limit the oldest makes room: a reload replaces its old viewer.
-    while (this.#listeners.size >= MAX_STREAMS) this.evictOldest();
-    for (const approval of this.#pending.values()) onEvent({ kind: "request", approval });
-    this.#listeners.add(onEvent);
-    return Promise.resolve(() => {
-      this.#listeners.delete(onEvent);
-    });
-  }
 }
 
 export const fakeGuard = new FakeGuard();
-
-declare global {
-  var tauminusFakeGuard:
-    | Pick<FakeGuard, "setHost" | "startBroker" | "hold" | "changePolicy" | "answers">
-    | undefined;
-}

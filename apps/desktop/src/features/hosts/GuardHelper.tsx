@@ -56,8 +56,8 @@ type HelperAction =
  * The action a helper status offers. No helper gives Install helper, an older
  * one gives Update helper, each with the offer it confirms. A file that fails
  * its check at the helper's path gives Check again, for after the user removed
- * it by hand: no action replaces it. A host whose files could not be read, or
- * a guard that asks for a retry, gives Check again too. A noexec home, a
+ * it by hand: no action replaces it. A host whose files could not be read
+ * gives Check again too. A noexec home, a
  * Windows host, a server without the link extension and the other refusals
  * give nothing: their reason is all the user can act on. An installed helper
  * gives nothing. The backend's `action` decides, never the offer alone: a
@@ -68,7 +68,7 @@ export function helperAction(helper: HelperState): HelperAction {
   const { action, offer, code, remove } = helper;
   if (action === "update" && offer) return { kind: "offer", label: "Update helper", offer };
   if (action === "install" && offer) return { kind: "offer", label: "Install helper", offer };
-  if (remove || action === "retry" || code === "unchecked") {
+  if (remove || code === "unchecked") {
     return { kind: "check", label: "Check again" };
   }
   return null;
@@ -82,7 +82,7 @@ const RETARGETED: HelperState = {
   state: "unavailable",
   code: "unchecked",
   reason: RETARGETED_REASON,
-  action: "retry",
+  action: null,
   offer: null,
   remove: null,
 };

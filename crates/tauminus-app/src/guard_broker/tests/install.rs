@@ -12,18 +12,23 @@ use tokio::sync::Notify;
 use super::fake_host::{
     FakeFs, Fault, HOME, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
 };
-use super::fakes::{Channels, Policy};
+use crate::guard_broker::Unavailable;
 use crate::guard_broker::install::{
     FailedAt, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
     classify_versions, exec_verdict, parse_version,
 };
-use crate::guard_broker::launch::{LaunchGuard, LinkIncarnations};
 use crate::guard_broker::ports::{BundleError, Bundled, MAX_HELPER_BYTES, RunOutcome, Target, hex};
-use crate::guard_broker::{ExpectedHelper, Unavailable};
-use crate::guard_broker::{GuardBroker, GuardDeps, OpenError};
 use std::sync::atomic::Ordering;
 
 use crate::ports::{ExecError, FsError};
+
+/// Why the rig's host has no usable helper, as its status says.
+async fn reason(rig: &Rig) -> Unavailable {
+    match rig.installer.status(&host()).await {
+        HelperStatus::Unavailable { why, .. } => why,
+        HelperStatus::Installed { .. } => panic!("installed"),
+    }
+}
 
 async fn offer(rig: &Rig) -> InstallOffer {
     match rig.installer.status(&host()).await {
@@ -281,7 +286,7 @@ async fn upgrading_the_protocol_one_helper_keeps_old_hooks_and_installs_the_requ
 }
 
 #[tokio::test]
-async fn the_supervised_helper_is_upgraded_for_guarded_codex_without_replacing_its_binary() {
+async fn the_supervised_codex_helper_is_upgraded_without_replacing_its_binary() {
     check_side_by_side_upgrade("0.0.2").await;
 }
 
@@ -306,8 +311,7 @@ async fn check_side_by_side_upgrade(previous: &str) {
             uid: UID,
         },
     );
-    // Everything a background caller does: status, again and again, and the
-    // helper the broker would expect.
+    // Everything a background caller does: status, again and again.
     for _ in 0..3 {
         let status = rig.installer.status(&host()).await;
         let HelperStatus::Unavailable { why, offer, .. } = status else {
@@ -321,15 +325,6 @@ async fn check_side_by_side_upgrade(previous: &str) {
             }
         );
         assert!(offer.unwrap().update);
-        // The launch gate reads the same diagnosis: the broker is refused for
-        // the same reason, before any channel opens.
-        assert_eq!(
-            rig.installer.expected(&host()).await.unwrap_err(),
-            Unavailable::TooOld {
-                have: previous.into(),
-                need: HELPER_VERSION.into()
-            }
-        );
     }
     assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
     assert!(
@@ -353,13 +348,10 @@ async fn check_side_by_side_upgrade(previous: &str) {
     assert_eq!(bytes, b"old helper");
     let new_path = dir(&format!("{HELPER_FOLDER}/{HELPER_VERSION}/{HELPER_FILE}"));
     assert!(matches!(rig.fs.node(&new_path), Some(Node::File { bytes, .. }) if bytes == rig.bytes));
-    let verified = rig.installer.expected(&host()).await.unwrap();
-    assert_eq!(verified.version, HELPER_VERSION);
-    assert_eq!(verified.sha256, hex(&Sha256::digest(&rig.bytes)));
-    assert_eq!(
-        verified.protocol,
-        tauminus_domain::agent_journal::HELPER_PROTOCOL
-    );
+    let HelperStatus::Installed { version, .. } = rig.installer.status(&host()).await else {
+        panic!("the new version is not installed");
+    };
+    assert_eq!(version, HELPER_VERSION);
     assert!(
         !rig.fs.writes().iter().any(|w| w.contains(&old_dir)),
         "a write touched the older version's folder"
@@ -511,7 +503,7 @@ async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
 }
 
 #[tokio::test]
-async fn on_a_windows_host_the_launcher_says_agents_are_unavailable_and_why() {
+async fn on_a_windows_host_the_status_says_the_helper_has_no_build() {
     let rig = rig();
     *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
     let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
@@ -520,15 +512,9 @@ async fn on_a_windows_host_the_launcher_says_agents_are_unavailable_and_why() {
     assert_eq!(why, Unavailable::WindowsHost);
     assert!(offer.is_none(), "no install is offered on Windows");
     let message = why.message();
-    assert!(message.contains("unavailable"), "{message}");
-    assert!(message.contains("guarded Windows host"), "{message}");
     assert!(message.contains("no Windows build"), "{message}");
     assert_eq!(why.action(), None);
-    // The broker is refused the same way, and an install writes nothing.
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::WindowsHost
-    );
+    // An install writes nothing.
     let asked = InstallRequest {
         host: host(),
         digest: "0".repeat(64),
@@ -763,9 +749,6 @@ fn targets_come_from_uname_and_a_bundle_is_capped_at_3_mib() {
     );
     assert_eq!(Target::from_uname("FreeBSD", "amd64"), None);
     assert_eq!(Target::from_uname("Linux", "riscv64"), None);
-    assert_eq!(Target::LinuxX86_64.os(), "linux");
-    assert_eq!(Target::MacAarch64.os(), "macos");
-    assert_eq!(Target::MacAarch64.arch(), "aarch64");
     assert_eq!(Target::MacX86_64.triple(), "x86_64-apple-darwin");
     assert_eq!(MAX_HELPER_BYTES, 3 << 20);
     assert!(Bundled::new("1.0.0", vec![0; MAX_HELPER_BYTES]).is_ok());
@@ -1521,10 +1504,7 @@ async fn a_folder_made_unsafe_after_a_noexec_install_is_said_and_offers_nothing(
             remove: None,
         }
     );
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::UnsafeFolder
-    );
+    assert_eq!(reason(&rig).await, Unavailable::UnsafeFolder);
 }
 
 #[tokio::test]
@@ -1549,10 +1529,7 @@ async fn a_noexec_mark_of_another_login_is_not_applied_to_a_retargeted_host() {
     };
     assert_eq!(why, Unavailable::NotInstalled);
     assert!(offer.is_some());
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::NotInstalled
-    );
+    assert_eq!(reason(&rig).await, Unavailable::NotInstalled);
 }
 
 #[tokio::test]
@@ -1566,98 +1543,6 @@ async fn a_removed_host_drops_its_noexec_mark() {
         rig.records.unsupported.lock().unwrap().is_empty(),
         "the mark outlived its host"
     );
-}
-
-struct OneLink;
-
-impl LinkIncarnations for OneLink {
-    fn incarnation(&self, _host: &tauminus_domain::HostId) -> Option<u64> {
-        Some(1)
-    }
-}
-
-/// A guarded launch of the rig's host through the launch gate, with the rig's
-/// installer as the broker's helper: the reason it is refused with, and how
-/// many channels the broker opened.
-async fn launch_gate(rig: &Rig) -> (Result<(), String>, usize) {
-    let channels = Channels::new();
-    // A channel that opens says the gate let the launch through to it.
-    channels.add_error(OpenError::NoLink);
-    let broker = GuardBroker::new(
-        GuardDeps {
-            audit: Arc::new(super::super::audit::MemoryAudit),
-            transport: Arc::clone(&channels) as _,
-            policy: Policy::at(1) as _,
-            helper: Arc::clone(&rig.installer) as _,
-            jitter: Arc::new(|| 0.5),
-            stable: std::time::Duration::from_secs(10),
-        },
-        0,
-    );
-    let guard = LaunchGuard::new(Arc::clone(&broker), Arc::new(OneLink), |_| true);
-    let admitted = guard
-        .admit(&host(), tauminus_domain::agent_launch::AgentCli::ClaudeCode)
-        .await
-        .map(drop);
-    assert_eq!(
-        broker.state(&host()),
-        None,
-        "a refused launch kept a broker"
-    );
-    (admitted, channels.opens.load(Ordering::SeqCst))
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_launch_gate_says_what_the_status_says() {
-    // Not installed.
-    let rig = rig();
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(Unavailable::NotInstalled.message()));
-    assert_eq!(opens, 0);
-
-    // Only an older version.
-    let rig = self::rig();
-    trusted_dirs(&rig);
-    rig.fs.set(
-        &dir(".local/share/tauminus/guard/1.2.2"),
-        Node::Dir {
-            mode: 0o700,
-            uid: UID,
-        },
-    );
-    let older = Unavailable::TooOld {
-        have: "1.2.2".into(),
-        need: VERSION.into(),
-    };
-    assert!(matches!(
-        rig.installer.status(&host()).await,
-        HelperStatus::Unavailable { why, .. } if why == older
-    ));
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(older.message()));
-    assert_eq!(opens, 0);
-
-    // A home an install found noexec.
-    let rig = self::rig();
-    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
-    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
-    assert_eq!(opens, 0);
-
-    // A Windows host.
-    let rig = self::rig();
-    *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(Unavailable::WindowsHost.message()));
-    assert_eq!(opens, 0);
-
-    // A verified helper: the gate lets the launch through to the channel.
-    let rig = self::rig();
-    assert!(install(&rig).await.installed());
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert!(admitted.is_err(), "the fake channel never opens");
-    assert_eq!(opens, 1);
 }
 
 #[tokio::test]
@@ -1695,17 +1580,7 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
             "{at}"
         );
         rig.fs.drop_looks(&at, 1);
-        assert_eq!(
-            rig.installer.expected(&host()).await.unwrap_err(),
-            Unavailable::Unchecked,
-            "{at}"
-        );
-        rig.fs.drop_looks(&at, 1);
-        let (admitted, opens) = launch_gate(&rig).await;
-        // The gate refuses the launch and says the helper could not be checked.
-        let refused = admitted.expect_err("a launch went through");
-        assert!(refused.contains("could not be checked"), "{at}: {refused}");
-        assert_eq!(opens, 0);
+        assert_eq!(reason(&rig).await, Unavailable::Unchecked, "{at}");
         // The next look answers: the server says what is there.
         let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await
         else {
@@ -1717,7 +1592,7 @@ async fn a_look_at_the_host_that_failed_is_unchecked_and_offers_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_launch() {
+async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status() {
     let rig = rig();
     assert!(install(&rig).await.installed());
     // The home is remounted noexec: the file no longer verifies. A file at the
@@ -1738,13 +1613,7 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
     };
     assert_eq!(why, Unavailable::NoExec);
     assert!(offer.is_some(), "the retry stays offered");
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::NoExec
-    );
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
-    assert_eq!(opens, 0);
+    assert_eq!(reason(&rig).await, Unavailable::NoExec);
     // The account's own private file at the path, on that home: the mount is
     // the cause, so status says noexec and offers neither step.
     let private = |mode| Node::File {
@@ -1764,18 +1633,15 @@ async fn a_noexec_retry_over_a_trusted_helper_file_says_noexec_in_status_and_lau
     // A file the account does not keep private is said first: the mark does
     // not hide it.
     rig.fs.set(&helper_path(), private(0o722));
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::CheckFailed
-    );
+    assert_eq!(reason(&rig).await, Unavailable::CheckFailed);
 }
 
 /// The first install succeeds and the locator keeps its verdict; the home is
 /// then remounted noexec, the user removes the file, and the retry finds it.
 /// The verdict kept from before does not outrank what the install recorded:
-/// status and the launch both say noexec.
+/// status says noexec.
 #[tokio::test]
-async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_launch() {
+async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status() {
     let rig = rig();
     rig.locator.keeps.store(true, Ordering::SeqCst);
     assert!(install(&rig).await.installed());
@@ -1794,18 +1660,12 @@ async fn a_noexec_found_after_a_kept_verified_helper_says_noexec_in_status_and_l
     };
     assert_eq!(why, Unavailable::NoExec);
     assert!(offer.is_some(), "the retry stays offered");
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::NoExec
-    );
-    let (admitted, opens) = launch_gate(&rig).await;
-    assert_eq!(admitted, Err(Unavailable::NoExec.message()));
-    assert_eq!(opens, 0);
+    assert_eq!(reason(&rig).await, Unavailable::NoExec);
 }
 
 /// The status's run of a trusted helper file did not finish (an exec timeout,
-/// a refused channel): nothing is known, so status and the expected helper say
-/// it could not be checked and nothing parks. The next run that finishes
+/// a refused channel): nothing is known, so status says it could not be
+/// checked and nothing parks. The next run that finishes
 /// decides.
 #[tokio::test]
 async fn a_failed_run_of_a_trusted_file_is_unchecked_and_never_check_failed() {
@@ -1822,13 +1682,13 @@ async fn a_failed_run_of_a_trusted_file_is_unchecked_and_never_check_failed() {
         "an install is offered over a run that failed"
     );
     assert_eq!(remove, None);
-    assert_eq!(
-        rig.installer.expected(&host()).await.unwrap_err(),
-        Unavailable::Unchecked
-    );
+    assert_eq!(reason(&rig).await, Unavailable::Unchecked);
     // The run finishes: the file is the helper.
     *rig.commands.unreachable.lock().unwrap() = None;
-    assert!(rig.installer.expected(&host()).await.is_ok());
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Installed { .. }
+    ));
     // It says another version: that is a verdict.
     *rig.commands.says.lock().unwrap() = Some("tauminus-guard 0.0.1 protocol 1\n".to_owned());
     let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
