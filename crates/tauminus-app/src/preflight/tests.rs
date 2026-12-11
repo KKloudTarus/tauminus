@@ -138,6 +138,41 @@ async fn os_probe_reads_only_the_literal_linux_id_and_keeps_uname_facts() {
     }
 }
 
+#[test]
+fn windows_agent_probe_accepts_both_drive_root_separators() {
+    for path in [
+        r"D:/tools/2.1.345\claude.exe",
+        "D:/tools/2.1.345/claude.exe",
+        r"D:\tools\2.1.345\claude.exe",
+    ] {
+        let record = format!(
+            "found\tclaude\t{path}\t2.1.345 (Claude Code)\u{1e} \u{1f}0\u{1f}\tunknown\tno\r\n"
+        );
+        let (status, _, facts) = parse("claude", record.as_bytes()).unwrap();
+        assert_eq!(status, CheckStatus::Found);
+        assert_eq!(facts[0].path, path);
+        assert_eq!(facts[0].version.as_deref(), Some("2.1.345"));
+    }
+}
+
+#[test]
+fn windows_tool_paths_require_a_root_and_at_most_512_visible_characters() {
+    let longest = format!("D:/{}", "é".repeat(509));
+    assert_eq!(outcome::tool_path(&longest), Some(longest));
+    for path in [
+        "D:claude.exe",
+        "D:tools/claude.exe",
+        "tools/claude.exe",
+        "1:/tools/claude.exe",
+        "D:/tools/\u{7}claude.exe",
+        "D:/tools/\u{202e}claude.exe",
+        "D:/tools/\u{200b}claude.exe",
+        &format!("D:/{}", "a".repeat(510)),
+    ] {
+        assert!(outcome::tool_path(path).is_none(), "{path:?}");
+    }
+}
+
 #[tokio::test]
 async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readiness() {
     // Real banners of each platform, with the version a person reads off each one.
