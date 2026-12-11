@@ -3,8 +3,10 @@
 
 //! The M7 editor and Git boundary on a saved host, using a throwaway repository on sshd.
 use super::*;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
+use tauminus_app::ports::AgentTmux as _;
 use tauminus_app::ports::{Admission, FsError};
 use tauminus_app::project_files::contract::project_files_for_test;
 use tauminus_app::project_files::{
@@ -123,6 +125,10 @@ impl Repository {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one comparison of two checkouts on one host, read while another window saves"
+)]
 async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout() {
     use tauminus_app::ports::ProjectStore;
     use tauminus_app::{HostBook, Projects};
@@ -237,7 +243,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
         .unwrap();
     let (patch, status) = tokio::join!(left_read, right_read);
     assert_eq!(patch.unwrap().merge_base, merge_base.trim());
-    assert!(status.unwrap().entries.is_empty());
+    assert_eq!(status.unwrap().entries, []);
     for (n, task) in tasks.iter().enumerate() {
         let read = projects
             .task_read_checkout(
@@ -250,7 +256,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
             .await
             .unwrap();
         let status = read.status().await.unwrap();
-        assert!(status.entries.is_empty());
+        assert_eq!(status.entries, []);
         // The listing names the file; its patch is read on its own.
         let listing = read.committed_diff("main").await.unwrap();
         assert_eq!(listing.total_files, 1);
@@ -350,7 +356,30 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
     ));
 }
 
+/// Admits every agent start under one fixed decision.
+struct Permit(tokio::sync::watch::Sender<u64>);
+impl tauminus_app::ports::AgentAdmission for Permit {
+    fn admit<'a>(
+        &'a self,
+        _: &'a HostId,
+    ) -> BoxFuture<
+        'a,
+        Result<tauminus_app::ports::AdmissionFence, tauminus_app::ports::AgentRuntimeError>,
+    > {
+        Box::pin(async {
+            Ok(tauminus_app::ports::AdmissionFence::new(
+                self.0.subscribe(),
+                Arc::new(Mutex::new(())),
+            ))
+        })
+    }
+}
+
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one reviewed task checkout on one host, refused at each change and then launched"
+)]
 async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repository() {
     use tauminus_app::ports::ProjectStore;
     use tauminus_app::{HostBook, Projects};
@@ -448,11 +477,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .is_err()
     );
     assert!(!repo.client.scratch.path("demo-task-wrong").exists());
-    assert!(
-        repo.git(&["branch", "--list", "task/wrong"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(repo.git(&["branch", "--list", "task/wrong"]).await, "");
 
     // Discovery and cancellation only read the selected source. Confirmed setup uses
     // the same authenticated channel and a working directory owned by the new checkout.
@@ -480,11 +505,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     let commands = commands.unwrap();
     assert_eq!(commands, vec![command.clone()]);
     assert!(!destination.exists() && !diagnostic.exists());
-    assert!(
-        repo.git(&["branch", "--list", "task/prepared"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(repo.git(&["branch", "--list", "task/prepared"]).await, "");
     assert!(
         new_projects
             .create_remote_with_setup(&id, root, host, "prepared", &confirmed, Some(&commands))
@@ -524,11 +545,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .is_err()
     );
     assert!(!destination.exists() && !diagnostic.exists());
-    assert!(
-        repo.git(&["branch", "--list", "task/prepared"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(repo.git(&["branch", "--list", "task/prepared"]).await, "");
     repo.git(&[
         "config",
         "--local",
@@ -559,11 +576,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .is_err()
     );
     assert!(!destination.exists() && !diagnostic.exists());
-    assert!(
-        repo.git(&["branch", "--list", "task/prepared"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(repo.git(&["branch", "--list", "task/prepared"]).await, "");
     let (confirmed, current) = projects
         .remote_worktree_setup(&id, root, host)
         .await
@@ -702,23 +715,6 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .await
             .is_err()
     );
-    struct Permit(tokio::sync::watch::Sender<u64>);
-    impl tauminus_app::ports::AgentAdmission for Permit {
-        fn admit<'a>(
-            &'a self,
-            _: &'a HostId,
-        ) -> BoxFuture<
-            'a,
-            Result<tauminus_app::ports::AdmissionFence, tauminus_app::ports::AgentRuntimeError>,
-        > {
-            Box::pin(async {
-                Ok(tauminus_app::ports::AdmissionFence::new(
-                    self.0.subscribe(),
-                    Arc::new(Mutex::new(())),
-                ))
-            })
-        }
-    }
     let permit = Arc::new(Permit(tokio::sync::watch::channel(1).0));
     access.set_agent_admission(permit.clone());
     new_access.set_agent_admission(permit);
@@ -785,7 +781,6 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             hold.display().to_string(),
         ],
     };
-    use tauminus_app::ports::AgentTmux as _;
     let tmux_available = which("tmux").is_some();
     assert!(
         tmux_available || std::env::var_os("CI").is_none(),
@@ -805,7 +800,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             access.pane_of(&created.key, &start.agent).await.unwrap(),
             Some(pane)
         );
-        expected.push_str(&format!("{}\nrefs/heads/task/chosen\n", added.path));
+        let _ = writeln!(expected, "{}\nrefs/heads/task/chosen", added.path);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
         std::fs::remove_file(&gate).unwrap();
     }
@@ -853,10 +848,10 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
         repo.git(&["rev-parse", "other-selected-branch"]).await,
         before
     );
-    assert!(
+    assert_eq!(
         repo.git(&["-C", added.path.as_str(), "status", "--porcelain"])
-            .await
-            .is_empty()
+            .await,
+        ""
     );
     repo.git(&["-C", added.path.as_str(), "switch", "task/chosen"])
         .await;
@@ -917,11 +912,7 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             .await
             .is_err()
     );
-    assert!(
-        repo.git(&["branch", "--list", "task/replaced"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(repo.git(&["branch", "--list", "task/replaced"]).await, "");
     assert!(!repo.client.scratch.path("demo-task-replaced").exists());
 }
 
@@ -1017,10 +1008,10 @@ async fn demo_m7_conflicting_hash_and_missing_rename_over_preserve_the_original(
         "{result:?}"
     );
     assert_eq!(std::fs::read_to_string(repo.file()).unwrap(), ORIGINAL);
-    assert!(
+    assert_eq!(
         repo.git(&["status", "--porcelain", "--untracked-files=all"])
-            .await
-            .is_empty()
+            .await,
+        ""
     );
 }
 
@@ -1147,10 +1138,10 @@ async fn save_after_staged_policy_change(guard_at: GuardAt) {
     );
     assert_eq!(*gate.checks.lock().unwrap(), 2);
     assert_eq!(std::fs::read(repo.file()).unwrap(), ORIGINAL.as_bytes());
-    assert!(
+    assert_eq!(
         repo.git(&["status", "--porcelain", "--untracked-files=all"])
-            .await
-            .is_empty()
+            .await,
+        ""
     );
 }
 
@@ -1208,9 +1199,9 @@ async fn demo_m7_enabling_the_guard_while_an_edit_is_pending_keeps_it_unsaved() 
         matches!(save.await.unwrap(), Err(ProjectFilesError::NotEligible(ref reason)) if reason == "Host is guarded")
     );
     assert_eq!(std::fs::read_to_string(repo.file()).unwrap(), ORIGINAL);
-    assert!(
+    assert_eq!(
         repo.git(&["status", "--porcelain", "--untracked-files=all"])
-            .await
-            .is_empty()
+            .await,
+        ""
     );
 }
