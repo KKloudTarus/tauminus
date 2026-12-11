@@ -561,6 +561,7 @@ export function registerCommands(shell: Workbench): void {
   for (const [id, label] of [
     ["hosts.importCsv", "Import hosts from a CSV file"],
     ["hosts.importMobaXterm", "Import hosts from MobaXterm"],
+    ["hosts.importPutty", "Import hosts from PuTTY on this computer"],
     ["hosts.importPuttyExport", "Import hosts from a PuTTY .reg export"],
     ["hosts.importSecureCrt", "Import hosts from SecureCRT"],
   ] as const) {
@@ -569,19 +570,6 @@ export function registerCommands(shell: Workbench): void {
       shell.hostActions.addHost("fileOrCloud");
     });
   }
-  add(
-    "hosts.importPutty",
-    "Import hosts from PuTTY on this computer",
-    "Host tools",
-    ["import", "migrate"],
-    () => {
-      shell.windowLayout.showTree();
-      return shell.hosts.importFrom("putty").then(
-        () => undefined,
-        (error: unknown) => shell.hosts.notify(`Import failed: ${messageOf(error)}`),
-      );
-    },
-  );
 
   add(
     "hosts.add",

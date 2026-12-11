@@ -24,7 +24,7 @@ import { Select } from "@/design/Select.tsx";
 import type { CloudAsk, CloudPreview, ImportKind } from "@/ipc/index.ts";
 
 import { FileImportForm, type FileImportHandle } from "./FileImportForm.tsx";
-import { IMPORT_SOURCES, importNotice, messageOf } from "./hosts-store.ts";
+import { messageOf } from "./hosts-store.ts";
 import type { ModeView } from "./SshConfigImport.tsx";
 import "./add-host.css";
 
@@ -89,10 +89,6 @@ function About({ topic, text }: { topic: string; text: string }) {
   );
 }
 
-type FileOutcome =
-  | { kind: "report"; text: string; partial: boolean }
-  | { kind: "failed"; text: string };
-
 /** The mode's state and view. Nothing runs until the user picks a source. */
 export function useFileOrCloudImport({
   shell,
@@ -116,9 +112,7 @@ export function useFileOrCloudImport({
   const busy = pending ? backgroundImport.text : localBusy;
   const [cloudError, setCloudError] = useState<string>();
   const [preview, setPreview] = useState<CloudPreview>();
-  const [localFile, setFile] = useState<FileOutcome>();
-  const file =
-    backgroundImport && backgroundImport.kind !== "pending" ? backgroundImport : localFile;
+  const file = backgroundImport?.kind === "pending" ? undefined : backgroundImport;
   // The listing asked last: an answer to an earlier one is dropped.
   const asked = useRef(0);
   // Whether the dialog is still open: an answer that comes after it closed
@@ -140,27 +134,6 @@ export function useFileOrCloudImport({
   };
 
   const fileForm = useRef<FileImportHandle>(null);
-  const fromPutty = async () => {
-    if (busy !== undefined) return;
-    setBusy(`Importing from ${IMPORT_SOURCES.putty}…`);
-    setFile(undefined);
-    try {
-      // Detached: Done, Close and Escape work while it runs (#130).
-      const result = await store.importFrom("putty", true);
-      // Picking nothing changes nothing.
-      if (result && alive.current) {
-        setFile({
-          kind: "report",
-          text: importNotice(result, IMPORT_SOURCES.putty),
-          partial: result.skippedCount > 0,
-        });
-      }
-    } catch (error) {
-      if (alive.current) setFile({ kind: "failed", text: `Import failed: ${messageOf(error)}` });
-    } finally {
-      if (alive.current) setBusy(undefined);
-    }
-  };
 
   const list = (event: FormEvent) => {
     event.preventDefault();
@@ -227,7 +200,7 @@ export function useFileOrCloudImport({
           From another client
           <About
             topic="importing from another client"
-            text="Hosts come from the file or folder you pick, or from PuTTY's own sessions. Anything that is not an SSH host is skipped and listed."
+            text="Choose a file or folder, or review the PuTTY and KiTTY sessions saved on this computer. The report lists skipped sessions."
           />
         </legend>
         <div className="tm-ah-sources">
@@ -240,8 +213,7 @@ export function useFileOrCloudImport({
               aria-disabled={busy !== undefined || undefined}
               onClick={() => {
                 if (busy !== undefined) return;
-                if (source.kind === "putty") void fromPutty();
-                else fileForm.current?.open(source.kind);
+                fileForm.current?.open(source.kind);
               }}
             >
               {SOURCE_ICON[source.icon]}

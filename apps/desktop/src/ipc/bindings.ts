@@ -307,6 +307,8 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	/**  Only the authenticated run receiver may request a grant-backed checkout. */
+	projectOrchestratedCreateWorktree: (parentSession: AgentKeyView, id: string, expectedPath: string, name: string, runSetupCommands: boolean) => typedError<OrchestratedTaskWorktreeView, CommandError>(__TAURI_INVOKE("project_orchestrated_create_worktree", { parentSession, id, expectedPath, name, runSetupCommands })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	/**
 	 *  The forge of the project's `origin` remote, and the owner for GitHub.
@@ -351,7 +353,23 @@ export const commands = {
 	 *  session opens without agent forwarding and gets no password fill or
 	 *  vault secret (27-R8).
 	 */
-	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	agentStart: (request: AgentStartView) => typedError<AgentStartResultView_Serialize, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	/**  Whether this session can still start workers and create task worktrees. */
+	agentOrchestrationActive: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_active", { parentSession })),
+	/**  Returns the active orchestration grant for `parent_session`, if any. */
+	agentOrchestrationGrant: (parentSession: AgentKeyView) => typedError<{
+	parentSession: AgentKeyView,
+	projectId: string,
+	hostId: string | null,
+	parentMode: LaunchModeView,
+	setupCommands: string[],
+} | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
+	/**  Explicitly revokes an active orchestration grant (spec 26-R5). */
+	agentOrchestrationRevoke: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_revoke", { parentSession })),
+	/**  Ends a run's orchestration grant. Only the runtime can confirm a worker's exit. */
+	agentOrchestrationEndRun: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_orchestration_end_run", { key })),
+	/**  Webview commands carry no authenticated calling run. */
+	agentOrchestrationSpawnWorker: (request: WorkerSpawnView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_orchestration_spawn_worker", { request })),
 	/**
 	 *  Reads the local launch default, reporting unreadable settings. Saved hosts
 	 *  always use supervised mode.
@@ -662,7 +680,7 @@ export const commands = {
 	preview: SshConfigPreview,
 	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
-	/**  Imports the local PuTTY store. Picked files require an explicit preview token. */
+	/**  Older clients used this command to save without a reviewed selection. */
 	hostsImportFrom: (kind: ImportKind) => typedError<{
 	added: number,
 	/**
@@ -707,6 +725,7 @@ export const commands = {
 	omittedColumns: number,
 	depthWarning?: string | null,
 } | null, CommandError>(__TAURI_INVOKE("sessions_preview", { kind })),
+	puttyPreview: () => typedError<CsvPreview_Serialize, CommandError>(__TAURI_INVOKE("putty_preview")),
 	csvRemap: (token: number, fields: (CsvField | null)[]) => typedError<CsvPreview_Serialize, CommandError>(__TAURI_INVOKE("csv_remap", { token, fields })),
 	csvImportChosen: (token: number, chosen: number[]) => typedError<CsvImported_Serialize, CommandError>(__TAURI_INVOKE("csv_import_chosen", { token, chosen })),
 	csvDiscard: (token: number) => typedError<null, CommandError>(__TAURI_INVOKE("csv_discard", { token })),
@@ -1436,6 +1455,19 @@ export type AgentRowView_Serialize = {
 	startOrder: string,
 };
 
+/**  The session the caller can attach and its current access when orchestration was requested. */
+export type AgentStartResultView = AgentStartResultView_Serialize | AgentStartResultView_Deserialize;
+
+/**  The session the caller can attach and its current access when orchestration was requested. */
+export type AgentStartResultView_Deserialize = {
+	orchestrationActive?: boolean | null,
+} & AgentKeyView;
+
+/**  The session the caller can attach and its current access when orchestration was requested. */
+export type AgentStartResultView_Serialize = {
+	orchestrationActive?: boolean | null,
+} & AgentKeyView;
+
 /**  What to start. */
 export type AgentStartView = {
 	/**  The saved host; `null` for this computer. */
@@ -1447,6 +1479,8 @@ export type AgentStartView = {
 	folder: string | null,
 	/**  The executable of a custom command. */
 	executable: string | null,
+	/**  Optional orchestration authorization for this run (spec 26-R5). */
+	orchestration?: OrchestrationStartView | null,
 };
 
 /**  The user's reply to a prompt. */
@@ -1887,12 +1921,15 @@ export type CsvRow_Deserialize = {
 	user: string | null,
 	identity: string | null,
 	port: number,
+	jumps: string[],
+	transport: string | null,
 	group: string[],
 	folderAvailable: boolean,
 	folderShortened: boolean,
 	keyOmitted: boolean,
 	jumpRoute: string | null,
 	keyReference: number | null,
+	proxyPasswordOmitted: boolean,
 	problem: string | null,
 };
 
@@ -1903,12 +1940,15 @@ export type CsvRow_Serialize = {
 	user: string | null,
 	identity: string | null,
 	port: number,
+	jumps: string[],
+	transport: string | null,
 	group: string[],
 	folderAvailable: boolean,
 	folderShortened: boolean,
 	keyOmitted: boolean,
 	jumpRoute?: string | null,
 	keyReference?: number | null,
+	proxyPasswordOmitted: boolean,
 	problem: string | null,
 };
 
@@ -3457,6 +3497,23 @@ export type OpenBranchesSpec = {
 	flipped: TreeNodeSpec[],
 };
 
+export type OrchestratedTaskWorktreeView = {
+	worktree: TaskWorktreeView,
+	authorizedSetupCommands: string[],
+};
+
+/**  Active orchestration grant for a parent agent session. */
+export type OrchestrationGrantView = {
+	parentSession: AgentKeyView,
+	projectId: string,
+	hostId: string | null,
+	parentMode: LaunchModeView,
+	setupCommands: string[],
+};
+
+/**  Opt in to the project's backend-owned orchestration policy for this run. */
+export type OrchestrationStartView = Record<string, never>;
+
 /**  Result of an OSC 52 read query from a session. */
 export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind: "denied"; hostId: string | null };
 
@@ -4801,6 +4858,18 @@ export type WindowView = {
 	panes: number,
 	startDir: string | null,
 	currentDir: string | null,
+};
+
+/**  Request from an authorized parent session to start a worker agent. */
+export type WorkerSpawnView = {
+	parentSession: AgentKeyView,
+	hostId: string | null,
+	projectId: string,
+	cli: string,
+	mode?: LaunchModeView | null,
+	args?: string[],
+	folder?: string | null,
+	executable?: string | null,
 };
 
 /**

@@ -87,6 +87,7 @@ pub(super) enum Source {
     MobaXterm,
     PuttyExport,
     SecureCrt { unvisited_folders: usize },
+    Putty,
 }
 
 impl Source {
@@ -94,7 +95,7 @@ impl Source {
         match self {
             Self::Csv(_) => GROUP,
             Self::MobaXterm => "MobaXterm",
-            Self::PuttyExport => "PuTTY",
+            Self::Putty | Self::PuttyExport => "PuTTY",
             Self::SecureCrt { .. } => "SecureCRT",
         }
     }
@@ -136,6 +137,8 @@ pub(crate) struct CsvRow {
     user: Option<String>,
     identity: Option<String>,
     port: u16,
+    jumps: Vec<String>,
+    transport: Option<String>,
     group: Vec<String>,
     folder_available: bool,
     folder_shortened: bool,
@@ -144,6 +147,7 @@ pub(crate) struct CsvRow {
     jump_route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_reference: Option<u32>,
+    proxy_password_omitted: bool,
     problem: Option<String>,
 }
 
@@ -382,20 +386,39 @@ pub(crate) async fn sessions_preview<R: tauri::Runtime>(
         return Ok(None);
     };
     let home = home.0.clone().unwrap_or_default();
+    fixed_preview(&import, hosts.book()?, Some(&vault), move || {
+        session_rows(kind, &path, &home)
+    })
+    .await
+    .map(Some)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn putty_preview(
+    hosts: State<'_, Hosts>,
+    home: State<'_, Home>,
+    vault: State<'_, Arc<Vault>>,
+    import: State<'_, CsvImport>,
+) -> Result<CsvPreview, CommandError> {
+    let home = home.0.clone().unwrap_or_default();
+    fixed_preview(&import, hosts.book()?, Some(&vault), move || {
+        super::putty_here(&home).map(|sessions| (Source::Putty, mapped_sessions(sessions)))
+    })
+    .await
+}
+
+async fn fixed_preview(
+    import: &CsvImport,
+    book: &HostBook,
+    vault: Option<&Vault>,
+    read: impl FnOnce() -> Result<(Source, csv::Mapped), CommandError> + Send + 'static,
+) -> Result<CsvPreview, CommandError> {
     timeout_at(Instant::now() + IMPORT_LIMIT, async {
         let mut session = import.0.lock().await;
         session.pending = None;
-        let (source, parsed) = blocking(move || session_rows(kind, &path, &home)).await??;
-        preview_rows(
-            &mut session,
-            hosts.book()?,
-            source,
-            vec![],
-            parsed,
-            Some(&vault),
-        )
-        .await
-        .map(Some)
+        let (source, parsed) = blocking(read).await??;
+        preview_rows(&mut session, book, source, vec![], parsed, vault).await
     })
     .await
     .map_err(|_| timed_out())?
@@ -426,27 +449,23 @@ pub(super) fn session_rows(
         }
         _ => return Err(invalid("choose a supported session file or folder")),
     };
-    Ok((
-        source,
-        csv::Mapped {
-            source_items: (1..=hosts.len()).collect(),
-            hosts,
-            omitted_rows,
-            omitted_columns: 0,
-        },
-    ))
+    Ok((source, mapped_sessions((hosts, omitted_rows))))
 }
 
 fn moba_rows(path: &Path, home: &Path) -> Result<csv::Mapped, CommandError> {
     let bytes = read_capped(path, MAX_FILE)?;
-    let (hosts, omitted_rows) =
-        tauminus_import::mobaxterm::bookmarks_with_omissions(&decode(&bytes), home);
-    Ok(csv::Mapped {
+    Ok(mapped_sessions(
+        tauminus_import::mobaxterm::bookmarks_with_omissions(&decode(&bytes), home),
+    ))
+}
+
+fn mapped_sessions((hosts, omitted_rows): (Vec<ConfigHost>, usize)) -> csv::Mapped {
+    csv::Mapped {
         source_items: (1..=hosts.len()).collect(),
         hosts,
         omitted_rows,
         omitted_columns: 0,
-    })
+    }
 }
 
 fn display_user(row: &FileImportRow, local_user: Option<&str>) -> Option<String> {
@@ -468,9 +487,12 @@ async fn preview_rows(
     let omitted_columns = parsed.omitted_columns;
     let omitted_rows = parsed.omitted_rows;
     let mut states = book.file_import_rows(source.group(), &parsed.hosts).await?;
-    if let Some(vault) = vault {
-        for row in &mut states {
+    for row in &mut states {
+        if let Some(vault) = vault {
             row.watch_identity(vault);
+        }
+        if matches!(source, Source::Putty) {
+            row.require_reviewed_path();
         }
     }
     let local_user = crate::ssh::local_user().ok();
@@ -492,6 +514,8 @@ async fn preview_rows(
                 display_user(state, local_user.as_deref())
             },
             port: state.port,
+            jumps: state.jumps().iter().map(ToString::to_string).collect(),
+            transport: state.transport_label(),
             identity: state.identity.as_ref().map(|id| id.as_str().to_owned()),
             folder_available: state.folder_available,
             folder_shortened: entry.folder_truncated,
@@ -504,6 +528,7 @@ async fn preview_rows(
                 let next = size(keys.len() + 1);
                 *keys.entry(path).or_insert(next)
             }),
+            proxy_password_omitted: entry.proxy_password_omitted,
             group: entry.folder.iter().map(|s| shown(s.trim())).collect(),
             problem: match &state.state {
                 ConfigState::New => None,
@@ -628,6 +653,11 @@ async fn apply(
         .await
         .map_err(|_| timed_out())??;
         for ((entry, expected), current) in picked.iter_mut().zip(live) {
+            if expected.reviewed_path_changed(&current) {
+                return Err(invalid(
+                    "the SSH jump route changed since preview; review the selected hosts again",
+                ));
+            }
             if current.state != ConfigState::New {
                 continue;
             }
@@ -658,6 +688,7 @@ async fn apply(
     let mut folder_change_count = 0;
     let mut ignored_fields = pending.ignored.clone();
     let mut unlisted_keys = 0;
+    let mut unlisted_proxy_passwords = 0;
     let remaining_details = crate::hosts::MAX_SKIPPED.saturating_sub(report.skipped.len());
     for id in &report.added {
         let Some(host) = inventory.host(id) else {
@@ -666,14 +697,24 @@ async fn apply(
         let Some(row) = selected_rows.get(host.label.as_str()) else {
             continue;
         };
-        if row.key_omitted {
+        for (omitted, field, unlisted) in [
+            (row.key_omitted, "private key", &mut unlisted_keys),
+            (
+                row.proxy_password_omitted,
+                "ProxyPassword",
+                &mut unlisted_proxy_passwords,
+            ),
+        ] {
+            if !omitted {
+                continue;
+            }
             if ignored_fields.len() < crate::hosts::MAX_SKIPPED {
                 ignored_fields.push(format!(
-                    "private key for item {} ({})",
+                    "{field} for item {} ({})",
                     row.source_item, row.name
                 ));
             } else {
-                unlisted_keys += 1;
+                *unlisted += 1;
             }
         }
         let mut saved = Vec::new();
@@ -712,6 +753,11 @@ async fn apply(
     if unlisted_keys > 0 {
         ignored_fields.push(format!("private keys for {unlisted_keys} more items"));
     }
+    if unlisted_proxy_passwords > 0 {
+        ignored_fields.push(format!(
+            "ProxyPassword for {unlisted_proxy_passwords} more items"
+        ));
+    }
     let result = CsvImported {
         folder_change_count,
         folder_changes,
@@ -728,6 +774,7 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     mod identity;
+    mod putty;
 
     use super::*;
     use crate::import::tests::{book_in, scratch};

@@ -131,10 +131,10 @@ export interface HostsClient {
   csvPreview(): Promise<CsvPreview | null>;
   sessionsPreview(kind: "puttyExport" | "secureCrt"): Promise<CsvPreview | null>;
   mobaPreview(): Promise<CsvPreview | null>;
+  puttyPreview(): Promise<CsvPreview>;
   csvRemap(token: number, fields: (CsvField | null)[]): Promise<CsvPreview>;
   csvDiscard(token: number): Promise<void>;
   csvImport(token: number, chosen: number[]): Promise<CsvImported>;
-  importFrom(kind: "putty"): Promise<ImportResult | null>;
   /**
    * Lists a cloud account through its provider's CLI and shows what an
    * import would do; nothing is saved.
@@ -195,10 +195,10 @@ export const tauriHosts: HostsClient = {
     if (outcome.kind === "failed") throw new Error(outcome.error.message);
     return outcome.done;
   },
-  importFrom: (kind) => unwrap(commands.hostsImportFrom(kind)),
   csvPreview: () => unwrap(commands.csvPreview()),
   mobaPreview: () => unwrap(commands.mobaPreview()),
   sessionsPreview: (kind) => unwrap(commands.sessionsPreview(kind)),
+  puttyPreview: () => unwrap(commands.puttyPreview()),
   csvRemap: (token, fields) => unwrap(commands.csvRemap(token, fields)),
   csvDiscard: async (token) => {
     await unwrap(commands.csvDiscard(token));

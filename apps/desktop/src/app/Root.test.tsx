@@ -300,19 +300,20 @@ describe("Root", () => {
   });
 
   it.each([
+    ["hosts.importPutty", /PuTTY on this computer/, "PuTTY"],
     ["hosts.importPuttyExport", /A PuTTY .reg export/, "PuTTY"],
     ["hosts.importSecureCrt", /SecureCRT.s session folder/, "SecureCRT"],
   ] as const)("opens selection from %s without saving hosts", async (command, source, format) => {
     const hosts = fakeHosts();
     const app = shell(fakeSessions, hosts, fakeLayout());
-    const direct = vi.spyOn(hosts, "importFrom");
+    const save = vi.spyOn(hosts, "csvImport");
     await render(<Root shell={app} />);
     app.commands.run(command);
     const dialog = page.getByRole("dialog", { name: "Add host" });
     await dialog.getByRole("button", { name: source }).click();
     const preview = dialog.getByRole("region", { name: format + " import preview" });
     await preview.getByRole("button", { name: "Cancel preview" }).click();
-    expect(direct).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
     expect((await hosts.list()).hosts).toHaveLength(0);
   });
 

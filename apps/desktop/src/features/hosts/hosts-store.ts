@@ -77,6 +77,11 @@ export const IMPORT_SOURCES: Record<ImportKind, string> = {
   secureCrt: "SecureCRT",
 };
 
+/** A local reader stops as soon as it sees an entry beyond the scan limit. */
+export function puttyScanLimit(count: number): string {
+  return `At least ${count} more source ${count === 1 ? "entry" : "entries"} omitted at the local session scan limit`;
+}
+
 /** What an import did, in a sentence: what it added, and each skip and why. */
 export function importNotice(result: ImportResult, from: string): string {
   const skipped = result.skippedCount;
@@ -429,32 +434,14 @@ export class HostsStore {
       this.#set({ ...this.#state, sshImport: undefined });
   }
 
-  /**
-   * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing and gives `null`. A `detached`
-   * import keeps its progress and result here, as `backgroundImport`, so
-   * Add host can close while it runs: a file on a stalled mount must not
-   * keep the dialog open, and the backend ends the import by its deadline.
-   */
-  async importFrom(kind: "putty", detached = false): Promise<ImportResult | null> {
-    const from = IMPORT_SOURCES[kind] ?? kind;
-    return this.#importOther(
-      from,
-      async () => {
-        const result = await this.#client.importFrom(kind);
-        return result && { result, notice: importNotice(result, from) };
-      },
-      detached,
-    );
-  }
-
-  async filePreview(kind: Exclude<ImportKind, "putty">): Promise<CsvPreview | null> {
+  async filePreview(kind: ImportKind): Promise<CsvPreview | null> {
     let preview: CsvPreview | null = null;
     await this.#importOther(
       IMPORT_SOURCES[kind],
       async () => {
         if (kind === "csv") preview = await this.#client.csvPreview();
         else if (kind === "mobaXterm") preview = await this.#client.mobaPreview();
+        else if (kind === "putty") preview = await this.#client.puttyPreview();
         else preview = await this.#client.sessionsPreview(kind);
         return null;
       },
@@ -471,11 +458,7 @@ export class HostsStore {
     return this.#client.csvDiscard(token);
   }
 
-  async importSelectedFile(
-    kind: Exclude<ImportKind, "putty">,
-    token: number,
-    chosen: number[],
-  ): Promise<void> {
+  async importSelectedFile(kind: ImportKind, token: number, chosen: number[]): Promise<void> {
     await this.#importOther(
       IMPORT_SOURCES[kind],
       async () => {
@@ -492,7 +475,13 @@ export class HostsStore {
               ]
             : []),
           ...(done.omittedColumns ? [`${done.omittedColumns} further columns omitted`] : []),
-          ...(done.omittedRows ? [`${done.omittedRows} further rows omitted`] : []),
+          ...(done.omittedRows
+            ? [
+                kind === "putty"
+                  ? puttyScanLimit(done.omittedRows)
+                  : `${done.omittedRows} further rows omitted`,
+              ]
+            : []),
           ...(done.depthWarning ? [done.depthWarning] : []),
         ];
         return {

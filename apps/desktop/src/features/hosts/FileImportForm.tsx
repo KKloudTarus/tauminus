@@ -7,7 +7,7 @@ import { Button } from "@/design/Button.tsx";
 import type { VaultStore } from "@/features/vault/vault-store.ts";
 import type { CsvField, CsvPreview, IdentityView, ImportKind } from "@/ipc/index.ts";
 
-import { type HostsStore, messageOf } from "./hosts-store.ts";
+import { type HostsStore, IMPORT_SOURCES, messageOf, puttyScanLimit } from "./hosts-store.ts";
 
 const DESTINATIONS: Record<CsvField, string> = {
   name: "Name",
@@ -25,18 +25,18 @@ function isField(value: string): value is CsvField {
 }
 
 const PAGE = 50;
-type FileSource = Exclude<ImportKind, "putty">;
-const SOURCE_NAMES: Record<FileSource, string> = {
+const SOURCE_NAMES: Record<ImportKind, string> = {
   csv: "CSV",
   mobaXterm: "MobaXterm",
+  putty: IMPORT_SOURCES.putty,
   puttyExport: "PuTTY",
   secureCrt: "SecureCRT",
 };
 
 type ReviewedPreview = CsvPreview & { identities: Map<string, IdentityView> };
 
-/** Opens the selected file import preview from a picker the caller draws. */
-export type FileImportHandle = { open: (kind: FileSource) => void };
+/** Opens the host review for a source chosen by the caller. */
+export type FileImportHandle = { open: (kind: ImportKind) => void };
 
 export function FileImportForm({
   store,
@@ -50,7 +50,7 @@ export function FileImportForm({
   /** Given, the caller draws the source picker and opens a preview with `open`. */
   ref?: Ref<FileImportHandle>;
 }) {
-  const [kind, setKind] = useState<FileSource>("csv");
+  const [kind, setKind] = useState<ImportKind>("csv");
   const [preview, setPreview] = useState<ReviewedPreview>();
   const [chosen, setChosen] = useState(new Map<string, number>());
   const [page, setPage] = useState(0);
@@ -101,6 +101,13 @@ export function FileImportForm({
           old.user !== row.user ||
           old.port !== row.port ||
           old.identity !== row.identity ||
+          (kind === "putty" &&
+            (old.transport !== row.transport ||
+              // The label hides the command, so matching labels cannot confirm the same route.
+              row.transport === "Proxy command" ||
+              old.jumps?.join("\0") !== row.jumps?.join("\0") ||
+              old.keyOmitted !== row.keyOmitted ||
+              old.proxyPasswordOmitted !== row.proxyPasswordOmitted)) ||
           (row.identity !== null &&
             (changed.has(row.identity) ||
               previous?.identities.get(row.identity)?.user !== identities.get(row.identity)?.user))
@@ -129,15 +136,16 @@ export function FileImportForm({
   const discard = async () => {
     if (owner.current.token !== undefined) await store.csvDiscard(owner.current.token);
     delete owner.current.token;
-    selectionStarted.current = false;
     if (owner.current.alive) setPreview(undefined);
   };
-  const choose = async (source: FileSource) => {
+  const choose = async (source: ImportKind) => {
+    const previous = source === "putty" && kind === source ? preview : undefined;
+    if (!previous) selectionStarted.current = false;
     await discard();
     if (!owner.current.alive) return;
     setKind(source);
     const next = await store.filePreview(source);
-    if (next) await receive(next);
+    if (next) await receive(next, previous);
   };
   const remap = async (at: number, field: CsvField | null) => {
     if (!preview) return;
@@ -148,8 +156,17 @@ export function FileImportForm({
   };
   const apply = async () => {
     if (!preview) return;
-    await store.importSelectedFile(kind, preview.previewId, [...chosen.values()]);
+    const token = preview.previewId;
+    // A confirmed save may finish after the dialog closes. It owns the token
+    // until it settles, so unmounting must not discard its selection.
     delete owner.current.token;
+    try {
+      await store.importSelectedFile(kind, token, [...chosen.values()]);
+    } catch (failure) {
+      if (owner.current.alive) owner.current.token = token;
+      else await store.csvDiscard(token).catch(() => {});
+      throw failure;
+    }
     if (owner.current.alive) setPreview(undefined);
   };
   useImperativeHandle(ref, () => ({ open: (source) => void run(() => choose(source)) }));
@@ -167,6 +184,9 @@ export function FileImportForm({
           </Button>
           <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("secureCrt"))}>
             SecureCRT's session folder…
+          </Button>
+          <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("putty"))}>
+            PuTTY on this computer
           </Button>
           <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("mobaXterm"))}>
             MobaXterm (.ini, .mxtsessions)…
@@ -226,11 +246,24 @@ export function FileImportForm({
           {preview.omittedColumns > 0 && (
             <p>{preview.omittedColumns} additional columns omitted.</p>
           )}
-          {preview.omittedRows > 0 && <p>{preview.omittedRows} additional rows omitted.</p>}
+          {preview.omittedRows > 0 && (
+            <p>
+              {kind === "putty"
+                ? puttyScanLimit(preview.omittedRows)
+                : `${preview.omittedRows} additional rows omitted`}
+              .
+            </p>
+          )}
           {preview.depthWarning && <p>{preview.depthWarning}</p>}
           <fieldset>
             <legend>Choose hosts ({chosen.size} selected)</legend>
-            {preview.rows.length === 0 && <p>No host rows in this file.</p>}
+            {preview.rows.length === 0 && (
+              <p>
+                {kind === "putty"
+                  ? "No PuTTY or KiTTY sessions in the reviewed entries."
+                  : "No host rows in this file."}
+              </p>
+            )}
             {preview.rows.slice(page * PAGE, (page + 1) * PAGE).map((row, offset) => {
               const i = page * PAGE + offset;
               const selected = chosen.get(row.name);
@@ -263,11 +296,17 @@ export function FileImportForm({
                     {row.identity &&
                       !identity &&
                       ` (uses the account from vault identity ${row.identity} when set${row.user ? `, fallback ${row.user}` : ""})`}
+                    {kind === "putty" &&
+                      row.address &&
+                      !row.problem &&
+                      row.jumps &&
+                      `, SSH route: ${[row.transport, ...row.jumps].filter(Boolean).join(" → ") || "direct"}`}
                     {row.group.length > 0 && `, folder ${row.group.join("/")}`}
                     {row.folderShortened && " (source folder shortened)"}
-                    {row.jumpRoute && ", via " + row.jumpRoute}
-                    {row.keyReference && ", key reference " + row.keyReference}
+                    {kind !== "putty" && row.jumpRoute && ", via " + row.jumpRoute}
+                    {kind !== "putty" && row.keyReference && ", key reference " + row.keyReference}
                     {row.keyOmitted && " (private key omitted: unsupported format)"}
+                    {row.proxyPasswordOmitted && " (ProxyPassword omitted)"}
                     {!row.folderAvailable && " (requested folder cannot be created)"}
                     {row.problem && ` (${row.problem})`}
                     {selected !== undefined &&

@@ -293,8 +293,8 @@ describe("HostsStore", () => {
     // The import's snapshot is taken when it saves; its reply is held.
     const store = new HostsStore({
       ...client,
-      async importFrom(kind) {
-        const stale = await client.importFrom(kind);
+      async csvImport(token, chosen) {
+        const stale = await client.csvImport(token, chosen);
         committed();
         await held;
         return stale;
@@ -309,7 +309,9 @@ describe("HostsStore", () => {
     await store.load();
     const importing =
       source === "file"
-        ? store.importFrom("putty", true)
+        ? store
+            .filePreview("puttyExport")
+            .then((preview) => store.importSelectedFile("puttyExport", preview!.previewId, [0]))
         : store
             .cloudPreview({ provider: "digitalOcean", scope: null, address: "public" })
             .then((preview) => store.cloudImport(preview.previewId, "DigitalOcean", true));
@@ -324,7 +326,7 @@ describe("HostsStore", () => {
     expect(mutation === "save" ? labels.includes("later") : !labels.includes("existing")).toBe(
       true,
     );
-    expect(labels).toContain(source === "file" ? "moba-web" : "web-1");
+    expect(labels).toContain(source === "file" ? "web" : "web-1");
     expect(store.getSnapshot().backgroundImport?.kind).toBe("report");
     expect(store.getSnapshot().notice).toContain("Imported");
   });
@@ -370,7 +372,10 @@ describe("HostsStore", () => {
           ? store.saveHost({ label: "earlier", address: "earlier.test" })
           : store.deleteHost(existing.id);
       await written;
-      if (source === "file") await store.importFrom("putty", true);
+      if (source === "file")
+        await store
+          .filePreview("puttyExport")
+          .then((preview) => store.importSelectedFile("puttyExport", preview!.previewId, [0]));
       else {
         const preview = await store.cloudPreview({
           provider: "digitalOcean",
@@ -389,7 +394,7 @@ describe("HostsStore", () => {
       expect(mutation === "save" ? labels.includes("earlier") : !labels.includes("existing")).toBe(
         true,
       );
-      expect(labels).toContain(source === "file" ? "moba-web" : "web-1");
+      expect(labels).toContain(source === "file" ? "web" : "web-1");
       expect(store.getSnapshot().backgroundImport?.kind).toBe("report");
     },
   );
@@ -561,19 +566,17 @@ describe("HostsStore", () => {
     const client = fakeHosts();
     const store = new HostsStore(client);
     await store.load();
-    expect(await store.importFrom("putty")).toMatchObject({ added: 1, skippedCount: 1 });
+    const preview = await store.filePreview("puttyExport");
+    await store.importSelectedFile("puttyExport", preview!.previewId, [0]);
     const state = store.getSnapshot();
-    expect(state.notice).toBe(
-      "Imported 1 host from PuTTY; skipped 1: desk (a RDP session, not SSH)",
-    );
+    expect(state.notice).toContain("Imported 1 host from a PuTTY .reg export");
     const group = state.view.groups.find((g) => g.name === "PuTTY");
-    expect(state.view.hosts.find((h) => h.label === "moba-web")?.group).toBe(group?.id);
+    expect(state.view.hosts.find((h) => h.label === "web")?.group).toBe(group?.id);
 
-    store.dismissNotice();
-    const picked: HostsClient = { ...client, importFrom: async () => null };
+    const picked: HostsClient = { ...client, sessionsPreview: async () => null };
     const cancelled = new HostsStore(picked);
     await cancelled.load();
-    expect(await cancelled.importFrom("putty")).toBeNull();
+    expect(await cancelled.filePreview("puttyExport")).toBeNull();
     expect(cancelled.getSnapshot().notice).toBeUndefined();
   });
 
@@ -582,16 +585,20 @@ describe("HostsStore", () => {
     const listed = Array.from({ length: 50 }, (_, i) => ({ alias: `h${i}`, reason: "x" }));
     const store = new HostsStore({
       ...client,
-      importFrom: async () => ({
-        added: 0,
-        skipped: listed,
-        skippedCount: 60,
-        view: await client.list(),
-        durabilityWarning: null,
+      csvImport: async (token, chosen) => ({
+        ...(await client.csvImport(token, chosen)),
+        result: {
+          added: 0,
+          skipped: listed,
+          skippedCount: 60,
+          view: await client.list(),
+          durabilityWarning: null,
+        },
       }),
     });
     await store.load();
-    await store.importFrom("putty");
+    const preview = await store.filePreview("putty");
+    await store.importSelectedFile("putty", preview!.previewId, [0]);
     const notice = store.getSnapshot().notice ?? "";
     expect(notice).toMatch(/^Imported 0 hosts from PuTTY; skipped 60: h0 \(x\)/);
     expect(notice).toMatch(/h49 \(x\), and 10 more$/);
