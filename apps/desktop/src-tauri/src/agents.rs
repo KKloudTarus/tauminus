@@ -1829,6 +1829,13 @@ impl TryFrom<AgentStartView> for StartRequest {
                             .map_err(|_| invalid("invalid max_workers".to_owned()))
                     })
                     .transpose()?;
+                if max_workers.is_some_and(|limit| {
+                    limit > tauminus_domain::agent_orchestration::DEFAULT_MAX_WORKERS
+                }) {
+                    return Err(invalid(
+                        "The launch request cannot raise the project's worker limit.".to_owned(),
+                    ));
+                }
                 Ok::<_, CommandError>(OrchestrationStart {
                     max_workers,
                     setup_commands: orch.setup_commands.unwrap_or_default(),

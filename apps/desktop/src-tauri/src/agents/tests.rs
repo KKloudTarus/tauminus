@@ -6389,6 +6389,22 @@ pub(super) mod runtime {
     }
 
     #[test]
+    fn a_launch_request_cannot_raise_the_default_worker_limit() {
+        let (app, _scratch, tmux, _events, _consent) = app_with_consent("agent-worker-limit");
+        let error = call(
+            &app,
+            "agent_start",
+            json!({"request": {
+                "hostId": null, "cli": "codex", "args": [], "projectId": "web-app",
+                "folder": null, "executable": null, "orchestration": {"maxWorkers": 5}
+            }}),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "invalid_argument");
+        assert!(tmux.starts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn orchestration_ipc_commands_enforce_scope_rights_cap_and_revoke() {
         let (app, _scratch, _tmux, _events, _consent) =
             app_with_consent("agent-orchestration-ipc-scope");
