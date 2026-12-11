@@ -331,6 +331,10 @@ class Receiver {
 fn verify_process_receipt(project: &std::path::Path, label: &str) {
     let receipt = std::fs::read_to_string(project.join("process-receipt.txt")).unwrap();
     let lines: Vec<_> = receipt.lines().collect();
+    verify_process_lines(project, label, &lines);
+}
+
+fn verify_process_lines(project: &std::path::Path, label: &str, lines: &[&str]) {
     let pid = lines[0].parse::<u32>().unwrap();
     assert!(pid > 0);
     assert_eq!(
@@ -881,7 +885,8 @@ fn interrupted_poll_delivery() {
             true
         });
     let app = crate::ipc_tests::app_with_builder_in(&root.join("profile"), |_| {}, builder);
-    if phase != "restart" {
+    let recovery = matches!(phase.as_str(), "unresolved" | "skip" | "following");
+    if phase != "restart" && !recovery {
         std::fs::create_dir(&project).unwrap();
         #[cfg(windows)]
         install_windows_fixture(&executable);
@@ -898,11 +903,47 @@ fn interrupted_poll_delivery() {
     }
     fixture.actors.lock().unwrap().push("owner");
     let poll = || call(&app, "polling_next", json!({"provider":provider})).unwrap();
+    if recovery {
+        fixture.actors.lock().unwrap().push("owner");
+        if phase == "following" {
+            assert!(poll().is_null());
+            println!("FOLLOWING_POLL null");
+            return;
+        }
+        let status = || call(&app, "polling_target", json!({"provider":provider})).unwrap();
+        let skip = |id: &Value| {
+            call(
+                &app,
+                "polling_skip_uncertain",
+                json!({"provider":provider,"attemptId":id}),
+            )
+        };
+        let saved = status();
+        let id = &saved["recovery"]["attemptId"];
+        assert!(id.is_string(), "{saved}");
+        assert!(skip(&json!("stale-decision")).is_err());
+        let reads = fixture.calls.load(Ordering::SeqCst);
+        assert!(call(&app, "polling_next", json!({"provider":provider})).is_err());
+        assert_eq!(reads, fixture.calls.load(Ordering::SeqCst));
+        assert_eq!(saved, status());
+        println!("RECOVERY_PENDING {}", saved["recovery"]);
+        if phase == "unresolved" {
+            return;
+        }
+        skip(id).unwrap();
+        assert!(skip(id).is_err());
+        let after = status();
+        assert!(after["recovery"].is_null());
+        assert_eq!(after["projectId"], saved["projectId"]);
+        assert_eq!(after["source"], saved["source"]);
+    }
     let offer = poll();
-    let label = if source == "github" {
-        "org/work#2"
-    } else {
-        "APP-2"
+    let label = match (source.as_str(), recovery) {
+        ("github", false) => "org/work#2",
+        ("github", true) => "org/work#3",
+        ("linear", false) => "APP-2",
+        ("linear", true) => "APP-3",
+        _ => unreachable!(),
     };
     let pause = || {
         println!("READY_TO_TERMINATE {}", std::process::id());
@@ -917,6 +958,8 @@ fn interrupted_poll_delivery() {
     println!("POLL_RESULT phase={phase} issue={label} offer={offer}");
     if !offer.is_null() {
         assert_eq!(offer["label"], label);
+        let file = project.join("process-receipt.txt");
+        let prior = std::fs::read_to_string(&file).unwrap_or_default();
         let opened = open(&app, &request_for(&offer)).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut bytes = Vec::new();
@@ -937,7 +980,14 @@ fn interrupted_poll_delivery() {
                 .unwrap();
             }
         }
-        verify_process_receipt(&project, label);
+        let receipt = std::fs::read_to_string(file).unwrap();
+        let added = receipt.strip_prefix(&prior).unwrap();
+        verify_process_lines(&project, label, &added.lines().collect::<Vec<_>>());
+        if recovery {
+            assert!(poll().is_null());
+            println!("RECOVERY_DELIVERED {label}");
+            println!("FOLLOWING_POLL null");
+        }
         if phase == "after" {
             pause();
         }

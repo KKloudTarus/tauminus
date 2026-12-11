@@ -98,6 +98,7 @@ const COMMANDS: &[&str] = &[
     "agent_open_plain",
     "polling_target",
     "polling_configure",
+    "polling_skip_uncertain",
     "polling_next",
     "agent_list",
     "agent_cancel",

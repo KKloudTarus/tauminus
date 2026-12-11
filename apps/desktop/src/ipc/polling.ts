@@ -17,5 +17,7 @@ export const polling = {
   target: (provider: PollProvider) => read(commands.pollingTarget(provider)),
   configure: (provider: PollProvider, target: PollTarget | null) =>
     read(commands.pollingConfigure(provider, target)),
+  skipUncertain: (provider: PollProvider, attemptId: string) =>
+    read(commands.pollingSkipUncertain(provider, attemptId)),
   next: (provider: PollProvider) => read(commands.pollingNext(provider)),
 };

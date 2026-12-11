@@ -65,6 +65,30 @@ it.each([
   },
 );
 
+it("keeps an uncertain issue pending until the user explicitly skips that attempt", async () => {
+  const { shell, id } = await localProject();
+  const target = { projectId: id, source: "org/work" };
+  const read = vi
+    .spyOn(polling, "target")
+    .mockImplementation(async (provider) =>
+      provider === "github"
+        ? { ...target, recovery: { attemptId: "original", label: "org/work#2" } }
+        : null,
+    );
+  const skip = vi.spyOn(polling, "skipUncertain").mockResolvedValue(null);
+  const configure = vi.spyOn(polling, "configure");
+  const screen = await render(<IssuePolling shell={shell} />);
+  const group = screen.getByRole("group", { name: "GitHub", exact: true });
+  await expect.element(group.getByText(/agent started for org\/work#2/)).toBeVisible();
+  expect(skip).not.toHaveBeenCalled();
+  read.mockResolvedValue(target);
+  await group.getByRole("button", { name: "Skip interrupted issue and continue" }).click();
+  expect(skip).toHaveBeenCalledExactlyOnceWith("github", "original");
+  expect(configure).not.toHaveBeenCalled();
+  await expect.element(group.getByRole("status")).not.toBeInTheDocument();
+  await expect.element(group.getByRole("button", { name: "Stop GitHub polling" })).toBeEnabled();
+});
+
 it("opens both providers' foreground sessions once when their polls complete together", async () => {
   const { shell, id, sessions } = await localProject();
   const receiver = vi.spyOn(sessions, "open");

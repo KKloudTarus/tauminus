@@ -65,6 +65,23 @@ struct Rule {
 struct Attempt {
     id: String,
     prior_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PollRecovery {
+    attempt_id: String,
+    label: Option<String>,
+}
+
+#[derive(Serialize, Type)]
+pub(crate) struct PollSubscription {
+    #[serde(flatten)]
+    target: PollTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<PollRecovery>,
 }
 
 pub(crate) struct Claimed {
@@ -298,9 +315,19 @@ impl Polling {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 outcome = witness::outcome(&receipt).map_err(store_error)?;
             }
-            let started = outcome.ok_or_else(|| {
-                store_error("the previous polling launch is awaiting confirmation")
-            })?;
+            let started = match outcome {
+                Some(started) => started,
+                None if witness::abandoned(&receipt).map_err(store_error)? => {
+                    return Err(store_error(
+                        "A launch was interrupted. Open Local issue polling in Settings to review it.",
+                    ));
+                }
+                None => {
+                    return Err(store_error(
+                        "the previous polling launch is awaiting confirmation",
+                    ));
+                }
+            };
             if !started {
                 rule.cursor = attempt.prior_cursor;
             }
@@ -423,6 +450,7 @@ impl Admitted<'_> {
         rule.attempt = Some(Attempt {
             id: id.to_owned(),
             prior_cursor: self.pending.from_cursor.clone(),
+            label: Some(self.pending.offer.label.clone()),
         });
         rule
     }
@@ -506,10 +534,63 @@ impl Admitted<'_> {
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn polling_target(
+    paths: State<'_, crate::Paths>,
+    polling: State<'_, Polling>,
     db: State<'_, StateDb>,
     provider: PollProvider,
-) -> Result<Option<PollTarget>, CommandError> {
-    Ok(read_rule(store(&db)?, provider).await?.1.map(|r| r.target))
+) -> Result<Option<PollSubscription>, CommandError> {
+    let _slot = polling.slot(provider).lock().await;
+    let Some(rule) = read_rule(store(&db)?, provider).await?.1 else {
+        return Ok(None);
+    };
+    let recovery = match rule.attempt {
+        Some(attempt) => {
+            let path = witness::path(&paths.config_dir, &attempt.id).map_err(store_error)?;
+            witness::abandoned(&path)
+                .map_err(store_error)?
+                .then_some(PollRecovery {
+                    attempt_id: attempt.id,
+                    label: attempt.label,
+                })
+        }
+        None => None,
+    };
+    Ok(Some(PollSubscription {
+        target: rule.target,
+        recovery,
+    }))
+}
+
+/// The user elected to continue past one ambiguous launch. Its cursor already
+/// points at that issue. Neither the interrupted issue nor its ticket is reissued.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn polling_skip_uncertain(
+    paths: State<'_, crate::Paths>,
+    polling: State<'_, Polling>,
+    db: State<'_, StateDb>,
+    provider: PollProvider,
+    attempt_id: String,
+) -> Result<(), CommandError> {
+    let mut slot = polling.slot(provider).lock().await;
+    let store = store(&db)?;
+    let (raw, rule) = read_rule(store, provider).await?;
+    let (Some(previous), Some(mut rule)) = (raw, rule) else {
+        return Err(stale());
+    };
+    let attempt = rule
+        .attempt
+        .take()
+        .filter(|a| a.id == attempt_id)
+        .ok_or_else(stale)?;
+    let path = witness::path(&paths.config_dir, &attempt.id).map_err(store_error)?;
+    if !witness::abandoned(&path).map_err(store_error)? {
+        return Err(stale());
+    }
+    save(store, provider, Some(previous), Some(&rule)).await?;
+    *slot = None;
+    let _ = std::fs::remove_file(path);
+    Ok(())
 }
 
 #[tauri::command]

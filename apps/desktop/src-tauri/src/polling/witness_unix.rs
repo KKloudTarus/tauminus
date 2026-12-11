@@ -55,6 +55,14 @@ pub(super) fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
 }
 
 pub(super) fn outcome(path: &Path) -> io::Result<Option<bool>> {
+    Ok(read_receipt(path)?.0)
+}
+
+pub(super) fn abandoned(path: &Path) -> io::Result<bool> {
+    Ok(matches!(read_receipt(path)?, (None, true)))
+}
+
+fn read_receipt(path: &Path) -> io::Result<(Option<bool>, bool)> {
     let file = File::open(path)?;
     // A second open has an independent lock. An unlocked initial marker means
     // neither the old desktop nor any forked supervisor can still dispatch.
@@ -65,13 +73,30 @@ pub(super) fn outcome(path: &Path) -> io::Result<Option<bool>> {
     };
     let mut state = Vec::new();
     file.take(4).read_to_end(&mut state)?;
-    match state.as_slice() {
-        b"UB1" => Ok(Some(true)),
-        b"UB0" => Ok(Some(false)),
-        b"U" if idle => Ok(Some(false)),
-        b"U" | b"UB" => Ok(None),
-        _ => Err(io::Error::other("invalid Unix polling launch receipt")),
+    let started = match state.as_slice() {
+        b"UB1" => Some(true),
+        b"UB0" => Some(false),
+        b"U" if idle => Some(false),
+        b"U" | b"UB" => None,
+        _ => return Err(io::Error::other("invalid Unix polling launch receipt")),
+    };
+    Ok((started, idle))
+}
+
+#[cfg(test)]
+fn pause_interrupted_supervisor(phase: &str) -> io::Result<()> {
+    if std::env::var("TAUMINUS_TEST_POLL_PHASE").as_deref() == Ok(phase) {
+        let dir = std::env::var_os("TAUMINUS_TEST_POLL_INTERRUPTION_ROOT")
+            .ok_or_else(|| io::Error::other("missing disposable profile"))?;
+        std::fs::write(
+            Path::new(&dir).join("supervisor-ready"),
+            std::process::id().to_string(),
+        )?;
+        loop {
+            std::thread::park();
+        }
     }
+    Ok(())
 }
 
 pub(crate) struct Witness {
@@ -161,6 +186,8 @@ fn supervise() -> io::Result<i32> {
     let invocation: Invocation = serde_json::from_str(&raw).map_err(io::Error::other)?;
     receipt.write_all(b"B")?;
     receipt.sync_all()?;
+    #[cfg(test)]
+    pause_interrupted_supervisor("unknown-before")?;
     let spawn = Command::new(invocation.program)
         .args(["--permission-mode", "default", "--session-id"])
         .arg(invocation.session)
@@ -170,6 +197,10 @@ fn supervise() -> io::Result<i32> {
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave))
         .spawn();
+    #[cfg(test)]
+    if spawn.is_ok() {
+        pause_interrupted_supervisor("unknown-pending")?;
+    }
     // The inherited master prevents desktop exit from hanging up the terminal
     // between exec and the durable result. The agent receives the slave on all three standard streams.
     receipt.write_all(if spawn.is_ok() { b"1" } else { b"0" })?;

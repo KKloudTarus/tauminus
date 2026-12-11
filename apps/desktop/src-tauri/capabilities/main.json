@@ -89,6 +89,7 @@
     "allow-agent-open-plain",
     "allow-polling-target",
     "allow-polling-configure",
+    "allow-polling-skip-uncertain",
     "allow-polling-next",
     "allow-agent-list",
     "allow-agent-cancel",

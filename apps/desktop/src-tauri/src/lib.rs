@@ -187,6 +187,7 @@ macro_rules! registered_commands {
             agents::plain::agent_open_plain::<tauri::Wry>,
             polling::polling_target,
             polling::polling_configure,
+            polling::polling_skip_uncertain,
             polling::polling_next,
             agents::agent_list,
             agents::agent_cancel,

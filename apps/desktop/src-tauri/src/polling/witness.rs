@@ -48,6 +48,20 @@ pub(crate) struct Witness {
     observer: Child,
 }
 
+/// Denying shared write access succeeds only after the observer and every
+/// duplicate of its writable receipt handle have closed.
+pub(super) fn abandoned(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = match OpenOptions::new().read(true).share_mode(1).open(path) {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(32) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(3).read_to_end(&mut bytes)?;
+    Ok(matches!(bytes.as_slice(), b"A" | b""))
+}
+
 impl Witness {
     pub(crate) fn arm(root: &Path) -> io::Result<Self> {
         let id = format!("{:032x}", rand::random::<u128>());

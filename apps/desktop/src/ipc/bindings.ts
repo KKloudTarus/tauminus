@@ -368,14 +368,18 @@ export const commands = {
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
 	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
-	pollingTarget: (provider: PollProvider) => typedError<{
-	projectId: string,
-	source: string,
-} | null, CommandError>(__TAURI_INVOKE("polling_target", { provider })),
+	pollingTarget: (provider: PollProvider) => typedError<({
+	recovery?: PollRecovery | null,
+}) & (PollTarget) | null, CommandError>(__TAURI_INVOKE("polling_target", { provider })),
 	pollingConfigure: (provider: PollProvider, target: {
 	projectId: string,
 	source: string,
 } | null) => typedError<null, CommandError>(__TAURI_INVOKE("polling_configure", { provider, target })),
+	/**
+	 *  The user elected to continue past one ambiguous launch. Its cursor already
+	 *  points at that issue. Neither the interrupted issue nor its ticket is reissued.
+	 */
+	pollingSkipUncertain: (provider: PollProvider, attemptId: string) => typedError<null, CommandError>(__TAURI_INVOKE("polling_skip_uncertain", { provider, attemptId })),
 	pollingNext: (provider: PollProvider) => typedError<{
 	projectId: string,
 	folder: string,
@@ -3537,6 +3541,21 @@ export type PollDelivery = {
 };
 
 export type PollProvider = "github" | "linear";
+
+export type PollRecovery = {
+	attemptId: string,
+	label: string | null,
+};
+
+export type PollSubscription = PollSubscription_Serialize | PollSubscription_Deserialize;
+
+export type PollSubscription_Deserialize = {
+	recovery: PollRecovery | null,
+} & PollTarget;
+
+export type PollSubscription_Serialize = {
+	recovery?: PollRecovery | null,
+} & PollTarget;
 
 export type PollTarget = {
 	projectId: string,
