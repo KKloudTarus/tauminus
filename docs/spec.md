@@ -840,6 +840,9 @@ runtime reports):
   the connection or session was lost and why, and offers a new session or
   **Resume conversation** when a reference exists. The process is shown as
   Unverifiable until its host confirms what happened.
+- The exception is a plain local terminal restored after a quit. The table
+  says its process always ends there, so the tab opens a new shell in the
+  same folder and shows no notice.
 - A tab whose folder no longer exists when restored stays in place with an
   error; it never moves to the home folder by itself.
 - **Agent sleep** (optional, off by default): stops an agent session that
