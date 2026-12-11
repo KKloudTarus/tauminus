@@ -33,6 +33,7 @@ pub use pull_request::{
     CommittedComparison, CommittedEntry, CommittedFile, CommittedPreview, MAX_COMMITTED_FILES,
 };
 mod task_conflict;
+pub(crate) use task_conflict::ProjectAtDispatch;
 
 const SMALL_OUTPUT: usize = 16 * 1024;
 const MAX_BATCH_BYTES: usize = 6 * 1024;
@@ -1029,6 +1030,8 @@ struct GitWriteDispatch {
     index_transaction: Option<GitIndexTransaction>,
     /// A worktree file the transaction stages, as (checkout root, relative path).
     contained_file: Option<(String, String)>,
+    /// Takes the selected project when the write is queued, for a caller that does not hold it.
+    project: Option<crate::ports::LocalSetupDispatch>,
 }
 
 #[derive(Clone)]
@@ -2468,6 +2471,7 @@ impl<'a> GitHost<'a> {
             pins,
             index_transaction,
             contained_file: None,
+            project: None,
         })
     }
 
@@ -4631,7 +4635,14 @@ impl GitRunner<'_> {
                 .argv
                 .splice(1..1, ["-c".to_owned(), "core.splitIndex=false".to_owned()]);
         }
-        self.exec.run_cancellable(request, Some(cancel)).await
+        match dispatch.project {
+            Some(project) => {
+                self.exec
+                    .run_cancellable_guarded(request, Some(cancel), project)
+                    .await
+            }
+            None => self.exec.run_cancellable(request, Some(cancel)).await,
+        }
     }
 
     fn request(

@@ -3351,6 +3351,22 @@ pub trait BoundHostExec: Send + Sync + 'static {
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
 
+    /// As [`Self::run_cancellable`], for a caller that does not hold the project: `dispatch`
+    /// takes it after the channel opens and keeps it until the command is queued, so a project
+    /// removed or moved since the caller's review runs nothing.
+    fn run_cancellable_guarded(
+        &self,
+        _request: ExecRequest,
+        _cancel: Option<watch::Receiver<bool>>,
+        _dispatch: LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "A guarded write is unavailable on this host.".into(),
+            ))
+        })
+    }
+
     /// Reserve the integration branch with Git while applying its approved compare-and-swap.
     fn run_git_branch_merge(
         &self,

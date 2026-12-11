@@ -16,6 +16,11 @@ struct SavedProjects {
     list: StdMutex<ProjectList>,
     commands: Arc<StdMutex<Vec<String>>>,
     spans: Arc<StdMutex<Vec<usize>>>,
+    /// Holds taken so far.
+    holds: std::sync::atomic::AtomicUsize,
+    /// From this hold on, the held list no longer has the project, as when another window
+    /// removed it after the reads that do not hold the list.
+    gone_from_hold: StdMutex<Option<usize>>,
 }
 
 struct HeldProject {
@@ -36,7 +41,17 @@ impl ProjectStore for SavedProjects {
         &'a self,
         id: &'a ProjectId,
     ) -> BoxFuture<'a, Result<(crate::ports::StoreLock, Option<Project>), StoreError>> {
-        let project = self.list.lock().unwrap().get(id).cloned();
+        let hold = self.holds.fetch_add(1, Ordering::SeqCst);
+        let gone = self
+            .gone_from_hold
+            .lock()
+            .unwrap()
+            .is_some_and(|from| hold >= from);
+        let project = if gone {
+            None
+        } else {
+            self.list.lock().unwrap().get(id).cloned()
+        };
         let guard = HeldProject {
             from: self.commands.lock().unwrap().len(),
             commands: Arc::clone(&self.commands),
@@ -72,6 +87,7 @@ struct SshTask {
     id: ProjectId,
     identity: String,
     spans: Arc<StdMutex<Vec<usize>>>,
+    store: Arc<SavedProjects>,
 }
 
 #[expect(
@@ -146,6 +162,8 @@ impl SshTask {
             list: StdMutex::default(),
             commands: Arc::clone(&rig.conn.commands),
             spans: Arc::clone(&spans),
+            holds: std::sync::atomic::AtomicUsize::default(),
+            gone_from_hold: StdMutex::default(),
         });
         let mut list = ProjectList::default();
         list.add(
@@ -164,7 +182,7 @@ impl SshTask {
         ));
         ssh.connect(&rig.web, Arc::new(NoPrompts)).await.unwrap();
         let projects = Projects::open(
-            store,
+            Arc::clone(&store) as Arc<dyn ProjectStore>,
             Arc::clone(&ssh) as Arc<dyn HostFolders>,
             Arc::clone(&ssh) as Arc<dyn HostExec>,
             book,
@@ -183,6 +201,7 @@ impl SshTask {
             id,
             identity: String::new(),
             spans,
+            store,
         };
         task.identity = task.list_identity().await;
         task
@@ -1023,5 +1042,78 @@ async fn ssh_task_conflict_refuses_a_parent_swapped_for_a_link_and_stages_a_nest
     assert_eq!(
         git(checkout, &["ls-files", "--stage", "--", "nested/inner.txt"]),
         format!("100644 {raw} 0\tnested/inner.txt")
+    );
+}
+
+#[tokio::test]
+async fn ssh_task_conflict_writes_nothing_when_the_project_is_gone_at_dispatch() {
+    let t = SshTask::new("conflict-project").await;
+    let checkout = &t.checkout;
+    std::fs::write(checkout.join("tracked.txt"), b"ours\n").unwrap();
+    let ours = git(checkout, &["hash-object", "-w", "tracked.txt"]);
+    let theirs = git(&t.root, &["hash-object", "-w", "tracked.txt"]);
+    write_index(
+        checkout,
+        &format!(
+            "0 {}\ttracked.txt\n100644 {ours} 2\ttracked.txt\n100644 {theirs} 3\ttracked.txt\n",
+            "0".repeat(ours.len())
+        ),
+    );
+    // The saved resolution is in no Git object yet: staging it would write one.
+    std::fs::write(checkout.join("tracked.txt"), b"resolved by hand\n").unwrap();
+    let resolved = git(checkout, &["hash-object", "tracked.txt"]);
+    let written = || {
+        std::process::Command::new("git")
+            .current_dir(checkout)
+            .args(["cat-file", "-e", &resolved])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let staged = || git(checkout, &["ls-files", "--stage"]);
+    let before = staged();
+    let fs: Arc<dyn ProjectFs> = Arc::new(DiskFs);
+    let preview = t
+        .open(&t.identity)
+        .await
+        .unwrap()
+        .review_conflict("tracked.txt", None, Arc::clone(&fs))
+        .await
+        .unwrap();
+    assert!(preview.contains("resolved by hand"), "{preview}");
+
+    // The project goes after the checkout was opened and confirmed: only the writes' own
+    // dispatch, which takes the project list, can see it.
+    let task = t.open(&t.identity).await.unwrap();
+    *t.store.gone_from_hold.lock().unwrap() = Some(t.store.holds.load(Ordering::SeqCst));
+    t.holds();
+    let refused = task
+        .review_conflict("tracked.txt", Some(&preview), Arc::clone(&fs))
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(&TaskWorktreeError::ProjectChanged.to_string()),
+        "{refused}"
+    );
+    assert_eq!(
+        t.holds(),
+        [0],
+        "the first write took the project and sent nothing"
+    );
+    assert!(!written(), "no object was written");
+    assert_eq!(staged(), before, "nothing was staged");
+
+    // With the project back, the same approval stages the file, taking the project for each write.
+    *t.store.gone_from_hold.lock().unwrap() = None;
+    task.review_conflict("tracked.txt", Some(&preview), fs)
+        .await
+        .unwrap();
+    assert_eq!(t.holds(), [1, 1]);
+    assert!(written());
+    assert_eq!(
+        git(checkout, &["ls-files", "--stage", "--", "tracked.txt"]),
+        format!("100644 {resolved} 0\ttracked.txt")
     );
 }

@@ -2250,6 +2250,15 @@ impl BoundHostExec for SshBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         self.run_bound(request, cancel, None, None)
     }
+
+    fn run_cancellable_guarded(
+        &self,
+        request: ExecRequest,
+        cancel: Option<watch::Receiver<bool>>,
+        dispatch: crate::ports::LocalSetupDispatch,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_bound(request, cancel, None, Some(dispatch))
+    }
 }
 
 impl SshBoundExec {

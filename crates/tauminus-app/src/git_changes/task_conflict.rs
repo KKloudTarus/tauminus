@@ -6,10 +6,20 @@ use crate::git_changes::{
     GitChanges, GitError, GitHost, GitWriteDispatch, SMALL_OUTPUT, check, check_write,
     file_snapshot, operand, protected_git_filename, repo_file,
 };
-use crate::ports::{GitIndexTransaction, PathPin, sha256_hex};
+use crate::ports::{GitIndexTransaction, LocalSetupDispatch, PathPin, sha256_hex};
 use tauminus_domain::ProjectId;
 
+/// Makes the check that takes the selected project as a write is queued, for a caller that
+/// does not hold the project.
+pub(crate) type ProjectAtDispatch<'a> = &'a (dyn Fn() -> LocalSetupDispatch + Send + Sync);
+
 impl GitChanges {
+    /// Preview or apply a reviewed conflict resolution. With `project`, each write takes the
+    /// selected project again when it is queued and runs nothing if it changed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the reviewed checkout, the file, the approval and the project check"
+    )]
     pub(crate) async fn task_conflict(
         &self,
         id: &ProjectId,
@@ -18,12 +28,14 @@ impl GitChanges {
         pins: &[PathPin],
         path: &str,
         approved: Option<&str>,
+        project: Option<ProjectAtDispatch<'_>>,
     ) -> Result<String, GitError> {
         let path = operand(scope.root.family(), path)?;
         let state = self.project(id, scope)?;
         let _lock = state.operation.lock().await;
         let host = GitHost::inspect_pinned(self.exec.as_ref(), &state, false, pins).await?;
-        host.review_conflict(&path, approved, filesystem).await
+        host.review_conflict(&path, approved, filesystem, project)
+            .await
     }
 }
 
@@ -33,6 +45,7 @@ impl GitHost<'_> {
         path: &str,
         approved: Option<&str>,
         filesystem: std::sync::Arc<dyn crate::ports::ProjectFs>,
+        project: Option<ProjectAtDispatch<'_>>,
     ) -> Result<String, GitError> {
         let protected = || GitError::Unavailable("This file cannot be previewed.".into());
         if protected_git_filename(path) {
@@ -147,11 +160,15 @@ impl GitHost<'_> {
         // Hash the reviewed bytes without clean filters. The native adapter checks
         // the original index, worktree file and HEAD before publishing its private index.
         let hash = self
-            .write(
+            .write_pinned(
                 &["hash-object", "-w", "--no-filters", "--stdin"],
                 Some(file.bytes.clone()),
                 false,
                 self.project.retired.subscribe(),
+                GitWriteDispatch {
+                    project: project.map(|take| take()),
+                    ..GitWriteDispatch::default()
+                },
             )
             .await?;
         let oid = self.parse_oid(hash)?;
@@ -172,6 +189,7 @@ impl GitHost<'_> {
                     pins: dispatch,
                     index_transaction: Some(transaction),
                     contained_file: Some((repo.toplevel.to_string(), path.to_owned())),
+                    project: project.map(|take| take()),
                 },
             )
             .await

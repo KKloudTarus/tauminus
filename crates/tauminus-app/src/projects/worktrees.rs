@@ -19,7 +19,7 @@ use thiserror::Error;
 use super::{Projects, ProjectsError};
 use crate::ProjectScope;
 use crate::forge_credentials::{ForgeService, ForgeToken};
-use crate::git_changes::{GitChanges, GitError};
+use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
     BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, PinnedFile, ProjectFs, sha256_hex,
 };
@@ -133,9 +133,13 @@ impl TaskCheckout {
         approved: Option<&str>,
         filesystem: Arc<dyn ProjectFs>,
     ) -> Result<String, GitError> {
-        if approved.is_some() && !self.holds_project() {
-            // A saved host's checkout is resolved without the project list lock.
-            // Confirm the project and the checkout again just before the write.
+        let at_dispatch = || self.project_dispatch();
+        let guarded = approved.is_some() && !self.holds_project();
+        if guarded {
+            // A saved host's checkout is resolved without the project list lock. Confirm the
+            // checkout again before the writes, and let each write take the project as it is
+            // queued, as a merge and a push do: a project removed or moved meanwhile writes
+            // nothing.
             self.confirm_identity().await?;
         }
         self.git
@@ -146,6 +150,7 @@ impl TaskCheckout {
                 &self.pins,
                 path,
                 approved,
+                guarded.then_some(&at_dispatch as ProjectAtDispatch<'_>),
             )
             .await
     }
