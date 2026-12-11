@@ -301,3 +301,40 @@ it("lists every committed file and loads one preview at a time", async () => {
   await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
   await expect.element(pane.getByText("small-128.txt · New line 1")).toBeVisible();
 });
+
+it("asks for a refresh when a file was read from a branch that moved after the comparison", async () => {
+  const reads = receiver();
+  reads.taskStatus.mockImplementation(async (s) => ({ ...status(s), entries: [] }));
+  // The first checkout's branch moved between the listing and the file read.
+  reads.taskCommittedFile.mockImplementation(async (s, _base, path) => ({
+    mergeBase: "ancestor",
+    head: s.identity === first.identity ? "moved-head" : s.identity,
+    preview: { kind: "unavailable", reason: `${path} is not shown` },
+  }));
+  await render(
+    <CompareTaskWorktrees
+      entries={[first, second]}
+      project={project}
+      shell={reads.shell}
+      onClose={() => {}}
+    />,
+  );
+  await page.getByRole("textbox", { name: "Base branch for committed changes" }).fill("main");
+  await page.getByRole("button", { name: "Refresh comparison" }).click();
+  await expect
+    .element(
+      page
+        .getByRole("region", { name: first.branch })
+        .getByText("The branch changed. Refresh the comparison."),
+    )
+    .toBeVisible();
+  await expect
+    .element(page.getByRole("region", { name: second.branch }).getByText("notes.txt is not shown"))
+    .toBeVisible();
+  expect(
+    page
+      .getByRole("region", { name: second.branch })
+      .getByText("The branch changed. Refresh the comparison.")
+      .query(),
+  ).toBeNull();
+});

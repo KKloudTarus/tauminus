@@ -401,3 +401,44 @@ fn committed_entries(
     })?;
     Ok((files, total))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauminus_domain::OsFamily;
+
+    #[test]
+    fn a_listing_cut_at_its_byte_cap_keeps_only_complete_records() {
+        let listing = b"1\t1\ta.txt\x002\t0\tb.txt\x003\t1\tc.t";
+        let (files, total) = committed_entries(listing, true, OsFamily::Posix).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["a.txt", "b.txt"]
+        );
+        assert!(files.iter().all(|f| f.unavailable.is_none()));
+        // A listing cut before its first NUL lists nothing.
+        assert_eq!(
+            committed_entries(b"1\t1\ta.t", true, OsFamily::Posix).unwrap(),
+            (Vec::new(), 0)
+        );
+        // The same bytes from a listing that was not cut are malformed.
+        assert!(committed_entries(listing, false, OsFamily::Posix).is_err());
+    }
+
+    #[test]
+    fn a_name_the_host_cannot_take_is_listed_without_a_preview() {
+        let listing = b"1\t0\tdir\\..\\notes.txt\x001\t0\tok.txt\x00";
+        let (files, total) = committed_entries(listing, false, OsFamily::Windows).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(files[0].path, "dir\\..\\notes.txt");
+        assert_eq!(
+            files[0].unavailable.as_deref(),
+            Some("The filename is not valid on this host.")
+        );
+        assert_eq!(files[1].unavailable, None);
+        // On a POSIX host a backslash is part of the name.
+        let (files, _) = committed_entries(listing, false, OsFamily::Posix).unwrap();
+        assert_eq!(files[0].unavailable, None);
+    }
+}
