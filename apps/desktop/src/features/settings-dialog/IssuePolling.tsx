@@ -73,6 +73,7 @@ function Subscription({
     setError("");
     try {
       await polling.skipUncertain(provider, attemptId);
+      setSaved(undefined);
       setSaved(await polling.target(provider));
     } catch (reason) {
       setError(messageOf(reason));
@@ -82,7 +83,7 @@ function Subscription({
   }
 
   return (
-    <fieldset disabled={busy || saved === undefined}>
+    <fieldset disabled={busy || (saved === undefined && !error)}>
       <legend>{name}</legend>
       {saved ? (
         <>
@@ -102,14 +103,11 @@ function Subscription({
               </Button>
             </>
           )}
-          <Button size="sm" onClick={() => void refresh()}>
-            Refresh {name} subscription
-          </Button>
           <Button size="sm" onClick={() => void change(null)}>
             Stop {name} polling
           </Button>
         </>
-      ) : (
+      ) : saved === null ? (
         <>
           <label>
             {provider === "github" ? "GitHub owner/repository" : "Linear project UUID"}
@@ -139,6 +137,11 @@ function Subscription({
             Enable {name} polling
           </Button>
         </>
+      ) : null}
+      {saved !== null && (
+        <Button size="sm" onClick={() => void refresh()}>
+          Refresh {name} subscription
+        </Button>
       )}
       {error && <p role="alert">{error}</p>}
     </fieldset>

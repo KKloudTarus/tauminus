@@ -89,6 +89,48 @@ it("keeps an uncertain issue pending until the user explicitly skips that attemp
   await expect.element(group.getByRole("button", { name: "Stop GitHub polling" })).toBeEnabled();
 });
 
+it("lets the user refresh after the initial subscription read fails", async () => {
+  const { shell, id } = await localProject();
+  const read = vi.spyOn(polling, "target").mockRejectedValue(new Error("Read failed"));
+  const configure = vi.spyOn(polling, "configure");
+  const screen = await render(<IssuePolling shell={shell} />);
+  const group = screen.getByRole("group", { name: "GitHub", exact: true });
+  await expect.element(group.getByRole("alert")).toHaveTextContent("Read failed");
+  read.mockResolvedValue({ source: "org/work", projectId: id });
+  await group.getByRole("button", { name: "Refresh GitHub subscription" }).click();
+  await expect.element(group.getByRole("button", { name: "Stop GitHub polling" })).toBeEnabled();
+  await expect.element(group.getByRole("alert")).not.toBeInTheDocument();
+  expect(configure).not.toHaveBeenCalled();
+});
+
+it("removes an acknowledged skip even when the subscription read fails", async () => {
+  const { shell, id } = await localProject();
+  const target = { source: "org/work", projectId: id };
+  const read = vi.spyOn(polling, "target").mockResolvedValue({
+    ...target,
+    recovery: { attemptId: "original", label: "org/work#2" },
+  });
+  const skip = vi.spyOn(polling, "skipUncertain").mockResolvedValue(null);
+  const screen = await render(<IssuePolling shell={shell} />);
+  const group = screen.getByRole("group", { name: "GitHub", exact: true });
+  const action = group.getByRole("button", { name: "Skip interrupted issue and continue" });
+  await expect.element(action).toBeEnabled();
+  let rejectRead!: (reason: Error) => void;
+  const pendingRead = new Promise<never>((_, reject) => {
+    rejectRead = reject;
+  });
+  read.mockReturnValueOnce(pendingRead).mockResolvedValue(target);
+  await action.click();
+  await expect.element(action).not.toBeInTheDocument();
+  rejectRead(new Error("Read failed"));
+  await expect.element(group.getByRole("alert")).toHaveTextContent("Read failed");
+  await expect.element(action).not.toBeInTheDocument();
+  await group.getByRole("button", { name: "Refresh GitHub subscription" }).click();
+  await expect.element(group.getByRole("button", { name: "Stop GitHub polling" })).toBeEnabled();
+  await expect.element(group.getByRole("alert")).not.toBeInTheDocument();
+  expect(skip).toHaveBeenCalledExactlyOnceWith("github", "original");
+});
+
 it("opens both providers' foreground sessions once when their polls complete together", async () => {
   const { shell, id, sessions } = await localProject();
   const receiver = vi.spyOn(sessions, "open");
