@@ -517,14 +517,28 @@ function TreePane({
           : `${row.count} ${row.count === 1 ? "change" : "changes"} inside`;
     return `${row.entry.name}, ${state.git === "ready" ? word : `${word} (last known)`}`;
   };
+  const pendingLink = useRef<{
+    path: string;
+    action: "preview" | "keep" | undefined;
+    valid: (path?: string) => boolean;
+  }>(undefined);
   const open = (row: Row, action?: "preview" | "keep") => {
     setSelected(row.path);
+    const previous = pendingLink.current;
+    if (row.entry.kind === "link" && previous?.path === row.path && previous.valid(row.path)) {
+      if (action === "keep") previous.action = action;
+      return;
+    }
+    pendingLink.current = undefined;
     if (row.entry.kind === "noAccess") {
       shell.toast("Permission denied. Refresh or Retry the containing folder.");
       return;
     }
     if (row.entry.kind === "link") {
-      const current = tree.captureIntent();
+      const link = { path: row.path, action, valid: tree.captureIntent() };
+      pendingLink.current = link;
+      const current = (path?: string) =>
+        pendingLink.current === link && link.valid(row.path) && link.valid(path);
       void tree.client
         .linkTarget(tree.project.id, row.path)
         .then(async (target) => {
@@ -537,13 +551,17 @@ function TreePane({
               return;
             }
             if (await tree.openDirectory(target.path, current)) showRevealed(target.path);
-          } else openFile(row.path, action);
+          } else openFile(row.path, link.action);
         })
-        .catch((error: unknown) =>
-          shell.toast(
-            error instanceof Error ? error.message : "The link target could not be opened.",
-          ),
-        );
+        .catch((error: unknown) => {
+          if (current())
+            shell.toast(
+              error instanceof Error ? error.message : "The link target could not be opened.",
+            );
+        })
+        .finally(() => {
+          if (pendingLink.current === link) pendingLink.current = undefined;
+        });
     } else if (row.entry.kind === "dir") {
       if (canToggle(row)) void tree.toggle(row.path);
     } else openFile(row.path, action);
