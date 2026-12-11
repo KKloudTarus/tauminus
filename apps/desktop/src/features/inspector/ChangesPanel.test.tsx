@@ -78,6 +78,7 @@ it("includes files with tri-state boxes and stages only what the boxes show on c
   const git = await resolved();
   const stage = vi.spyOn(git, "stage");
   const unstage = vi.spyOn(git, "unstage");
+  const select = vi.spyOn(git, "selectCommitTree");
   const { view, toast } = await setup(git);
   // With an empty index every tracked change starts included; unversioned files do not.
   await expect.element(box("README.md")).toBeChecked();
@@ -101,11 +102,20 @@ it("includes files with tri-state boxes and stages only what the boxes show on c
   // Nothing touched Git's index yet.
   expect(stage).not.toHaveBeenCalled();
   expect(unstage).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
   await userEvent.keyboard("{Control>}{Enter}{/Control}");
   await vi.waitFor(() =>
     expect(toast).toHaveBeenCalledWith("Committed 1 file to main: First line"),
   );
-  expect(stage).toHaveBeenCalledWith("p", ["README.md"], expect.objectContaining({ name: "main" }));
+  expect(select).toHaveBeenLastCalledWith(
+    "p",
+    ["README.md"],
+    [],
+    expect.any(String),
+    expect.objectContaining({ name: "main" }),
+    expect.objectContaining({ before: expect.any(String), after: expect.any(String) }),
+  );
+  expect(stage).not.toHaveBeenCalled();
   expect(unstage).not.toHaveBeenCalled();
   await expect.element(item("README.md")).not.toBeInTheDocument();
 });
@@ -312,6 +322,117 @@ it("amends an unpushed commit, then commits and pushes after a review", async ()
     .element(amend)
     .toHaveAccessibleDescription(/already pushed; amending it needs a force push/u);
 });
+
+/** A two-file repository that keeps the index bytes separate from HEAD and the working tree. */
+async function twoFileRepository() {
+  const git = new FakeGitClient();
+  const initial = await git.status("p", "manual");
+  const branch = { ...initial.branch, ahead: 1 };
+  const a = { path: "a.txt", head: "original a", index: "original a", worktree: "selected a" };
+  const b = { path: "b.txt", head: "original b", index: "original b", worktree: "external b" };
+  const files = [a, b];
+  const indexTree = () => JSON.stringify(files.map((file) => file.index));
+  git.status = async () => ({
+    ...initial,
+    branch: { ...branch },
+    reviewId: JSON.stringify(files),
+    entries: files.flatMap(({ path, head, index, worktree }) => {
+      const entry = { path, origPath: null, exactPath: true, state: "modified" as const };
+      return [
+        ...(index !== head ? [{ ...entry, staged: true }] : []),
+        ...(worktree !== index ? [{ ...entry, staged: false }] : []),
+      ];
+    }),
+  });
+  const stage = (paths: readonly string[]) => {
+    for (const file of files) if (paths.includes(file.path)) file.index = file.worktree;
+  };
+  git.stage = async (_project, paths) => stage(paths);
+  git.unstage = async (_project, paths) => {
+    for (const file of files) if (paths.includes(file.path)) file.index = file.head;
+  };
+  git.selectCommitTree = async (project, add, remove, statusId, review, expected) => {
+    expect(statusId).toBe(JSON.stringify(files));
+    const trees = {
+      before: indexTree(),
+      after: JSON.stringify(
+        files.map((file) => {
+          if (add.includes(file.path)) return file.worktree;
+          if (remove.includes(file.path)) return file.head;
+          return file.index;
+        }),
+      ),
+    };
+    if (expected) {
+      expect(expected).toEqual(trees);
+      await git.unstage(project, remove, review);
+      stage(add);
+    }
+    return trees;
+  };
+  git.commit = async (_project, message, amend, _review, expectedTree) => {
+    if (expectedTree !== undefined && expectedTree !== indexTree())
+      throw new Error(
+        "The Git index or selected contents changed. Refresh Changes and review again.",
+      );
+    const fileCount = files.filter((file) => file.head !== file.index).length;
+    for (const file of files) file.head = file.index;
+    branch.oid = "2222222";
+    if (!amend) branch.ahead++;
+    return { branch: branch.name, oid: branch.oid, summary: message, fileCount };
+  };
+  return { git, a, b, otherClient: { stage } };
+}
+
+it.each(["Commit", "Amend"])(
+  "%s refuses a file staged by another client after applying the selection and succeeds on a fresh action",
+  async (action) => {
+    const { git, a, b, otherClient } = await twoFileRepository();
+    const original = (await git.status("p", "manual")).branch;
+    const { view, toast } = await setup(git);
+    const button = view.getByRole("button", { name: "Commit", exact: true });
+    await expect.element(box("a.txt")).toBeChecked();
+    await expect.element(box("b.txt")).toBeChecked();
+    await box("b.txt").click();
+    if (action === "Amend") await view.getByRole("checkbox", { name: "Amend" }).click();
+    await view.getByRole("textbox").fill("Keep only a");
+    const commit = git.commit.bind(git);
+    let indexBeforeRace: string[] = [];
+    const attempt = vi.spyOn(git, "commit").mockImplementationOnce((...args) => {
+      indexBeforeRace = [a.index, b.index];
+      otherClient.stage(["b.txt"]);
+      b.worktree = "later unstaged b";
+      return commit(...args);
+    });
+    await button.click();
+    await expect
+      .poll(() => attempt.mock.settledResults[0]?.type)
+      .toMatch(/^(fulfilled|rejected)$/u);
+    expect(indexBeforeRace).toEqual(["selected a", "original b"]);
+    expect(attempt.mock.calls[0]?.[2]).toBe(action === "Amend");
+    const refused = await git.status("p", "manual");
+    expect({ oid: refused.branch.oid, committedB: b.head }).toEqual({
+      oid: original.oid,
+      committedB: "original b",
+    });
+    expect(b.index).toBe("external b");
+    expect(refused.entries).toContainEqual(
+      expect.objectContaining({ path: "b.txt", staged: true }),
+    );
+    await expect.element(view.getByText(/index or selected contents changed/u)).toBeVisible();
+
+    await expect.element(box("a.txt")).toBeChecked();
+    await expect.element(box("b.txt")).not.toBeChecked();
+    await button.click();
+    const receipt =
+      action === "Amend" ? "Amended the last commit on main" : "Committed 1 file to main";
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(receipt + ": Keep only a"));
+    const fresh = await git.status("p", "manual");
+    expect(fresh.branch.oid).not.toBe(original.oid);
+    expect(fresh.branch.ahead).toBe(action === "Amend" ? original.ahead : original.ahead + 1);
+    expect([a.head, b.head, b.worktree]).toEqual(["selected a", "original b", "later unstaged b"]);
+  },
+);
 
 it("refuses Commit and Push when another client stages an unchecked file after review opens", async () => {
   const git = await resolved();

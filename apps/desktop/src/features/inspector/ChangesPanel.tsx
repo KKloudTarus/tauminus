@@ -263,32 +263,28 @@ export function ChangesPanel({
       mutation.current = false;
     }
   };
-  const commitPlan = (): CommitPlan => ({
-    ...indexPlan(changes, picked, index),
-    message,
-    amend: amending,
-  });
-  const commitNow = async (plan: CommitPlan | ReviewedCommit, branch: GitBranchView) => {
-    if ("trees" in plan) {
-      await git.selectCommitTree(
-        project,
-        plan.stage,
-        plan.unstage,
-        plan.statusId,
-        branch,
-        plan.trees,
-      );
-    } else {
-      if (plan.unstage.length) await git.unstage(project, plan.unstage, branch);
-      if (plan.stage.length) await git.stage(project, plan.stage, branch);
-    }
-    const result = await git.commit(
+  const reviewCommit = async (statusId: string, branch: GitBranchView): Promise<ReviewedCommit> => {
+    const plan = { ...indexPlan(changes, picked, index), message, amend: amending };
+    const trees = await git.selectCommitTree(
       project,
-      plan.message,
-      plan.amend,
+      plan.stage,
+      plan.unstage,
+      statusId,
       branch,
-      "trees" in plan ? plan.trees.after : undefined,
+      null,
     );
+    return { ...plan, statusId, trees };
+  };
+  const commitNow = async (plan: ReviewedCommit, branch: GitBranchView) => {
+    await git.selectCommitTree(
+      project,
+      plan.stage,
+      plan.unstage,
+      plan.statusId,
+      branch,
+      plan.trees,
+    );
+    const result = await git.commit(project, plan.message, plan.amend, branch, plan.trees.after);
     if (mounted.current) {
       setMessage("");
       setAmend(false);
@@ -310,7 +306,8 @@ export function ChangesPanel({
   const commit = () => {
     if (status && !commitReason)
       void run(async () => {
-        await commitNow(commitPlan(), status.branch);
+        const plan = await reviewCommit(status.reviewId, status.branch);
+        await commitNow(plan, status.branch);
       });
   };
   // Amend starts from the last commit's message when nothing is typed yet,
@@ -342,19 +339,9 @@ export function ChangesPanel({
       setConfirm({ kind: "push", project, branch, commit: null });
       return;
     }
-    const plan = commitPlan();
-    const statusId = status.reviewId;
     void run(async () => {
-      const trees = await git.selectCommitTree(
-        project,
-        plan.stage,
-        plan.unstage,
-        statusId,
-        branch,
-        null,
-      );
-      if (mounted.current)
-        setConfirm({ kind: "push", project, branch, commit: { ...plan, statusId, trees } });
+      const reviewed = await reviewCommit(status.reviewId, branch);
+      if (mounted.current) setConfirm({ kind: "push", project, branch, commit: reviewed });
     }, false);
   };
   const requestRollback = (items: readonly FileChange[]) => {

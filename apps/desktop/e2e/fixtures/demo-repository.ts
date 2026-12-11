@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Page } from "@playwright/test";
@@ -25,12 +25,23 @@ declare global {
   }
 }
 
+function changedIndex() {
+  return Error("The Git index or selected contents changed. Refresh Changes and review again.");
+}
+
 /** The Inspector and the Git panel share one scratch worktree with one tracked text file. */
 export async function demoRepository(page: Page, root: string, original: string) {
   const path = "README.md";
   await mkdir(root, { recursive: true });
-  const git = async (...args: string[]) =>
-    (await promisify(execFile)("git", args, { cwd: root })).stdout;
+  const gitWithIndex = async (index: string | undefined, ...args: string[]) =>
+    (
+      await promisify(execFile)("git", args, {
+        cwd: root,
+        env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env,
+      })
+    ).stdout;
+  const git = (...args: string[]) => gitWithIndex(undefined, ...args);
+  const fileStatus = () => git("status", "--porcelain=v1", "--", path);
   const contents = () => readFile(join(root, path), "utf8");
   await git("init", "--quiet", "--initial-branch=main");
   await git("config", "user.name", "Tauminus demo");
@@ -88,7 +99,7 @@ export async function demoRepository(page: Page, root: string, original: string)
     },
     status: async (project) => {
       verify(project);
-      const state = await git("status", "--porcelain=v1", "--", path);
+      const state = await fileStatus();
       if (saving && !state) observe();
       const entries: GitStatusEntryView[] = [];
       for (const [column, staged] of [
@@ -154,9 +165,34 @@ export async function demoRepository(page: Page, root: string, original: string)
       verify(project, paths);
       await git("restore", "--staged", "--", ...paths);
     },
-    commit: async (project, message, amend, review) => {
+    selectCommitTree: async (project, stage, unstage, statusId, review, expected) => {
+      verify(project, [...stage, ...unstage]);
+      await verifyReview(review);
+      const before = (await git("write-tree")).trim();
+      if ((await fileStatus()) !== statusId || (expected && expected.before !== before))
+        throw changedIndex();
+      const select = async (index?: string) => {
+        if (unstage.length) await gitWithIndex(index, "restore", "--staged", "--", ...unstage);
+        if (stage.length) await gitWithIndex(index, "add", "--", ...stage);
+        return (await gitWithIndex(index, "write-tree")).trim();
+      };
+      const scratch = await mkdtemp(join(root, ".git", "selection-"));
+      try {
+        const index = join(scratch, "index");
+        await gitWithIndex(index, "read-tree", before);
+        const after = await select(index);
+        if (expected && (expected.after !== after || (await select()) !== after))
+          throw changedIndex();
+        return { before, after };
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
+    },
+    commit: async (project, message, amend, review, expectedTree) => {
       await verifyReview(review);
       verify(project);
+      if (expectedTree !== undefined && (await git("write-tree")).trim() !== expectedTree)
+        throw changedIndex();
       await git("commit", "--quiet", ...(amend ? ["--amend"] : []), "-m", message);
       return {
         oid: (await git("rev-parse", "HEAD")).trim(),
@@ -165,8 +201,6 @@ export async function demoRepository(page: Page, root: string, original: string)
         summary: (await git("log", "-1", "--format=%s")).trimEnd(),
       };
     },
-    // Commit and Push is unavailable in this scratch repository.
-    selectCommitTree: noUpstream,
     push: noUpstream,
     headMessage: async (project) => {
       verify(project);
