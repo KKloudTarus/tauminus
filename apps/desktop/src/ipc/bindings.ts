@@ -340,6 +340,14 @@ export const commands = {
 	 */
 	projectBrowse: (host: string | null, path: string | null) => typedError<BrowseView, CommandError>(__TAURI_INVOKE("project_browse", { host, path })),
 	/**
+	 *  Opens the system's own folder dialog on This computer (Explorer on Windows,
+	 *  Finder on macOS, the desktop portal on Linux), at `start` when that folder
+	 *  exists. `None` when it is closed without a choice. A saved host's folders
+	 *  are not on this computer, so they are browsed with `project_browse`.
+	 *  The dialog belongs to the window that asked, so that window waits for it.
+	 */
+	projectChooseLocalFolder: (start: string | null) => typedError<string | null, CommandError>(__TAURI_INVOKE("project_choose_local_folder", { start })),
+	/**
 	 *  Checks a typed folder without saving anything: valid for the host, not
 	 *  another project's, and a folder the host lists.
 	 */

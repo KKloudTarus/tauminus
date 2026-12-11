@@ -1209,6 +1209,41 @@ pub(crate) async fn project_browse(
     Ok(browse_view(&browse))
 }
 
+/// Opens the system's own folder dialog on This computer (Explorer on Windows,
+/// Finder on macOS, the desktop portal on Linux), at `start` when that folder
+/// exists. `None` when it is closed without a choice. A saved host's folders
+/// are not on this computer, so they are browsed with `project_browse`.
+/// The dialog belongs to the window that asked, so that window waits for it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_choose_local_folder<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    start: Option<String>,
+) -> Result<Option<String>, CommandError> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let dialog = app
+            .dialog()
+            .file()
+            .set_title("Project folder")
+            .set_parent(&window);
+        match start
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+        {
+            Some(directory) => dialog.set_directory(directory),
+            None => dialog,
+        }
+        .blocking_pick_folder()
+    })
+    .await
+    .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned()))
+}
+
 /// Logs in to a saved host for browsing, with any question on `on_prompt`,
 /// and keeps the connection for the browse and checks that follow. The
 /// webview names the host by id; the login comes from the host book.

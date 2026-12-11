@@ -187,6 +187,7 @@ macro_rules! registered_commands {
             projects::project_forge,
             projects::forge_avatar,
             projects::project_browse,
+            projects::project_choose_local_folder::<tauri::Wry>,
             projects::project_check_path,
             projects::project_connect,
             agents::agent_capabilities,
