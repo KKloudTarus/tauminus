@@ -56,16 +56,25 @@ audience and client credentials with `TAUMINUS_HUB_INTROSPECTION_URL`,
 and `TAUMINUS_HUB_CLIENT_SECRET`. The issuer uses platform trust by default.
 `TAUMINUS_HUB_ISSUER_CA` selects a private issuer CA.
 
-| Method and route | OAuth scope | Team-log device grant |
+| Method and route | OAuth scope | Required team permission |
 | --- | --- | --- |
 | `POST /v1/team-logs/view` | `tauminus.logs.view` | View or view-and-export |
 | `POST /v1/team-logs/export` | `tauminus.logs.export` | View-and-export |
+| `POST /v1/team-logs/access` | `tauminus.logs.manage` | Current team administrator |
 
-Both routes take a bearer token and JSON fields `vault`, `device`, `binding`
-and `version`. The IDs, signature and version hash are hexadecimal.
+All three routes take a bearer token and JSON fields `vault`, `device` and
+`binding` identifying the caller. View and export also take `version`.
+The IDs, signature and version hash are hexadecimal.
 `DeviceKeys::bind_hub_certificate(audience, vault, sha256_der_leaf)` signs the
 device's TLS enrollment. A successful response contains the signed ciphertext
-version as `application/octet-stream`. A denial has an empty body.
+version as `application/octet-stream` on view or export. A denial has an empty body.
+
+Log access starts with zero grants. An enrolled team administrator can use
+`/v1/team-logs/access` before anyone can read a recording. Include the
+recipient's enrolled device ID in `target_device` and set `grant` to
+`view`, `view_and_export`, or `none`. This replaces that device's grant for
+the vault's team logs. Use `view` to remove export rights or `none` to
+revoke both rights. A committed change returns an empty HTTP 204 response.
 
 Member-facing handlers enter through `member_auth::with_verified_member`.
 Each request introspects the token, checks its route scope and binds its

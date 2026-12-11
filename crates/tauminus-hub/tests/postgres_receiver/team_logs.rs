@@ -102,18 +102,6 @@ impl Team {
     }
 }
 
-fn gate_vault(db: &mut Client, vault: VaultId) -> (postgres::Transaction<'_>, i32) {
-    let mut tx = db.transaction().unwrap();
-    let pid = tx
-        .query_one(
-            "SELECT pg_backend_pid() FROM tauminus_hub.vaults WHERE id=$1 FOR UPDATE",
-            &[&&vault.0[..]],
-        )
-        .unwrap()
-        .get(0);
-    (tx, pid)
-}
-
 fn histories(db: &mut Client, vault: VaultId) -> Vec<Vec<u8>> {
     db.query(
         "SELECT history FROM (SELECT 0 AS seq, initial_history AS history

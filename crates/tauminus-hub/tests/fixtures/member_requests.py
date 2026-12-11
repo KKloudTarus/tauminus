@@ -4,6 +4,7 @@
 """Exercise the member-facing Hub API with real TLS identities and token introspection."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import http.server
@@ -77,7 +78,9 @@ def exercise():
     provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Authority)
     read = "tauminus.logs.view"
     both = read + " tauminus.logs.export"
+    manage = "tauminus.logs.manage"
     provider.tokens = {"owner": ("owner", both), "reader": ("reader", both),
+                       "owner-admin": ("owner", manage), "reader-admin": ("reader", manage),
                        "owner-read": ("owner", read), "bound": ("reader", read),
                        "other-leaf": ("reader", read), "short": ("reader", read)}
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -106,7 +109,10 @@ def exercise():
             ctx = ssl.create_default_context(cafile=str(profile/"ca.pem"))
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
             ctx.load_cert_chain(profile/(leaf + ".pem"), profile/(leaf + ".key"))
-            body = {**data[who], "version": data["version"], **overrides}
+            body = dict(data[who])
+            if action != "access":
+                body["version"] = data["version"]
+            body.update(overrides)
             conn = http.client.HTTPSConnection("localhost", port, context=ctx, timeout=12)
             try:
                 conn.request("POST", "/v1/team-logs/" + action, json.dumps(body),
@@ -122,6 +128,21 @@ def exercise():
             finally:
                 conn.close()
 
+        def access(grant, target="reader", who="owner", expected=204, **kwargs):
+            token = kwargs.pop("token", who + "-admin")
+            request("access", expected, who=who, token=token, grant=grant,
+                    target_device=data[target]["device"], **kwargs)
+
+        request("view", 403)
+        request("export", 403)
+        request("export", 403, who="owner")
+        access("view_and_export", who="reader", expected=403)
+        access("view_and_export", token="owner", expected=401)
+        access("view_and_export", leaf="other", expected=403)
+        request("view", 403)
+        request("export", 403)
+        access("view")
+        access("view_and_export", target="owner")
         request("view", 200)
         request("view", 200, scheme="bearer")
         request("export", 403)
@@ -141,21 +162,41 @@ def exercise():
         print("queue request", flush=True)
         assert input() == "queue request"
         request("view", 401, token="short")
-        print("grant export", flush=True)
-        assert input() == "grant export"
+        access("view_and_export")
+        request("view", 200)
         request("export", 200)
         print("queue export downgrade", flush=True)
-        assert input() == "queue export downgrade"
-        request("export", 403)
+        assert input() == "start downgrade"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            downgrade = pool.submit(access, "view")
+            assert input() == "queue export"
+            request("export", 403)
+            downgrade.result(timeout=12)
         request("view", 200)
         print("Queued HTTP export denied; next view returned the sealed version.", file=sys.stderr)
-        print("restore export", flush=True)
-        assert input() == "restore export"
+        access("none")
+        request("view", 403)
+        request("export", 403)
+        print("promote", flush=True)
+        assert input() == "promoted"
+        access("view", who="reader")
+        request("view", 200)
+        request("export", 403)
+        print("demote", flush=True)
+        assert input() == "queue grant"
+        access("view_and_export", who="reader", expected=403)
+        request("view", 200)
+        request("export", 403)
+        print("Queued HTTPS grant denied after admin demotion; view-only access preserved.", file=sys.stderr)
+        access("view_and_export")
+        request("view", 200)
         request("export", 200)
+        print("Admin HTTPS grants, queued downgrade and explicit revocation passed from zero grants.", file=sys.stderr)
         print("remove member", flush=True)
         assert input() == "remove member"
         request("view", 403)
         request("export", 403)
+        access("view", expected=403)
         request("export", 200, who="owner")
         print("Signed-in log view, export, queued token expiry and membership removal passed.", file=sys.stderr)
     finally:

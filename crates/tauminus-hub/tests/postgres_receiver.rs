@@ -97,6 +97,18 @@ fn stored(db: &mut Client, vault: VaultId) -> Vec<Vec<u8>> {
     .collect()
 }
 
+fn gate_vault(db: &mut Client, vault: VaultId) -> (postgres::Transaction<'_>, i32) {
+    let mut tx = db.transaction().unwrap();
+    let pid = tx
+        .query_one(
+            "SELECT pg_backend_pid() FROM tauminus_hub.vaults WHERE id=$1 FOR UPDATE",
+            &[&&vault.0[..]],
+        )
+        .unwrap()
+        .get(0);
+    (tx, pid)
+}
+
 fn blocked_receiver(db: &mut Client, blocker: i32) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {

@@ -24,7 +24,8 @@ pub enum Action {
     Export,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Grant {
     None,
     View,
@@ -87,10 +88,23 @@ pub fn set_access(admin: &Member<'_>, target: DeviceId, grant: Grant) -> Result<
     let mut db = database()?;
     let log = current(&mut db, admin.vault, None, |_| {})?;
     let mut tx = locked(&mut db, &log)?;
-    if role(&log, admin)? != Role::Admin {
+    write_access(&mut tx, &log, role(&log, admin)?, target, grant)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Apply the ACL change in the transaction that verified the administrator.
+pub(crate) fn write_access(
+    tx: &mut Transaction<'_>,
+    log: &Log,
+    actor_role: Role,
+    target: DeviceId,
+    grant: Grant,
+) -> Result<(), Error> {
+    if actor_role != Role::Admin {
         return Err("only a current team admin may change log permissions".into());
     }
-    let key = &admin.vault.0[..];
+    let key = &log.vault().0[..];
     let device = &target.0[..];
     match grant {
         Grant::None => {
@@ -113,7 +127,6 @@ pub fn set_access(admin: &Member<'_>, target: DeviceId, grant: Grant) -> Result<
                        &[&key,&device,&matches!(grant, Grant::ViewAndExport)])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

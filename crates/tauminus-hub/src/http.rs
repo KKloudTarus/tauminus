@@ -40,6 +40,64 @@ struct LogRequest {
     version: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRequest {
+    vault: String,
+    device: String,
+    binding: String,
+    target_device: String,
+    grant: team_logs::Grant,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Release(team_logs::Action),
+    SetAccess,
+}
+
+fn device_proof(vault: &str, device: &str, binding: &str) -> Result<DeviceProof, Error> {
+    Ok(DeviceProof {
+        vault: VaultId(crate::parse_hex(vault).ok_or(Error::Invalid)?),
+        device: DeviceId(crate::parse_hex(device).ok_or(Error::Invalid)?),
+        binding: crate::parse_hex(binding).ok_or(Error::Invalid)?,
+    })
+}
+
+fn execute(route: Route, caller: &member_auth::SignedIn, bytes: &[u8]) -> Result<Reply, Error> {
+    match route {
+        Route::Release(action) => {
+            let request: LogRequest = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+            let proof = device_proof(&request.vault, &request.device, &request.binding)?;
+            let version = crate::parse_hash(&request.version).map_err(|_| Error::Invalid)?;
+            let sealed = member_auth::with_verified_member(
+                caller,
+                &proof,
+                |db, vault, device| team_logs::check_available(db, vault, device, version, action),
+                |tx, log, member| {
+                    team_logs::release_version(tx, log, member.device(), version, action)
+                },
+            )?;
+            Ok(reply(StatusCode::OK, sealed))
+        }
+        Route::SetAccess => {
+            let request: AccessRequest =
+                serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+            let proof = device_proof(&request.vault, &request.device, &request.binding)?;
+            let target = DeviceId(crate::parse_hex(&request.target_device).ok_or(Error::Invalid)?);
+            member_auth::with_verified_member(
+                caller,
+                &proof,
+                |_, _, _| Ok(()),
+                |tx, log, member| {
+                    team_logs::write_access(tx, log, member.role(), target, request.grant)
+                },
+            )?;
+            Ok(reply(StatusCode::NO_CONTENT, Vec::new()))
+        }
+    }
+}
+
 fn reply(code: StatusCode, data: Vec<u8>) -> Reply {
     Response::builder()
         .status(code)
@@ -55,16 +113,19 @@ async fn receive(
     auth: Arc<identity::Authority>,
     transfer: &Transfer,
 ) -> Result<Reply, Error> {
-    let (scope, action) = match (
+    let (scope, route) = match (
         req.method(),
         req.uri().path_and_query().map(PathAndQuery::as_str),
     ) {
-        (&Method::POST, Some("/v1/team-logs/view")) => {
-            ("tauminus.logs.view", team_logs::Action::View)
-        }
-        (&Method::POST, Some("/v1/team-logs/export")) => {
-            ("tauminus.logs.export", team_logs::Action::Export)
-        }
+        (&Method::POST, Some("/v1/team-logs/view")) => (
+            "tauminus.logs.view",
+            Route::Release(team_logs::Action::View),
+        ),
+        (&Method::POST, Some("/v1/team-logs/export")) => (
+            "tauminus.logs.export",
+            Route::Release(team_logs::Action::Export),
+        ),
+        (&Method::POST, Some("/v1/team-logs/access")) => ("tauminus.logs.manage", Route::SetAccess),
         _ => return Ok(reply(StatusCode::NOT_FOUND, Vec::new())),
     };
     let mut headers = req.headers().get_all(AUTHORIZATION).iter();
@@ -92,22 +153,9 @@ async fn receive(
         .map_err(|_| Error::Invalid)?
         .map_err(|_| Error::Invalid)?
         .to_bytes();
-    let request: LogRequest = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-    let proof = DeviceProof {
-        vault: VaultId(crate::parse_hex(&request.vault).ok_or(Error::Invalid)?),
-        device: DeviceId(crate::parse_hex(&request.device).ok_or(Error::Invalid)?),
-        binding: crate::parse_hex(&request.binding).ok_or(Error::Invalid)?,
-    };
-    let version = crate::parse_hash(&request.version).map_err(|_| Error::Invalid)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        member_auth::with_verified_member(
-            &caller,
-            &proof,
-            |db, vault, device| team_logs::check_available(db, vault, device, version, action),
-            |tx, log, member| team_logs::release_version(tx, log, member.device(), version, action),
-        )
-        .map(|bytes| reply(StatusCode::OK, bytes))
+        execute(route, &caller, &bytes)
     })
     .await
     .map_err(|_| Error::Unavailable)?
