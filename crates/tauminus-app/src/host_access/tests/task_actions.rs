@@ -108,15 +108,43 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixture setup runs before and between the awaited calls under test"
+)]
+/// `git init` in `dir`, with `ref_format` when given. False when this Git refuses it.
+fn git_init(dir: &Path, ref_format: Option<&str>) -> bool {
+    let format = ref_format.map(|format| format!("--ref-format={format}"));
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["init", "-q", "-b", "main"])
+        .args(format)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 impl SshTask {
     async fn new(tag: &str) -> Self {
+        Self::with_ref_format(tag, None)
+            .await
+            .expect("Git creates a files repository")
+    }
+
+    /// A task fixture whose repository uses `ref_format`; `None` when this Git cannot
+    /// create one.
+    async fn with_ref_format(tag: &str, ref_format: Option<&str>) -> Option<Self> {
         let base = std::env::temp_dir().join(format!("tm-ssh-task-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("demo");
         let home = base.join("home");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(home.join("tmp")).unwrap();
-        git(&root, &["init", "-q", "-b", "main"]);
+        if !git_init(&root, ref_format) {
+            let _ = std::fs::remove_dir_all(&base);
+            return None;
+        }
         for (key, value) in [
             ("user.name", "Test"),
             ("user.email", "test@example.test"),
@@ -204,7 +232,7 @@ impl SshTask {
             store,
         };
         task.identity = task.list_identity().await;
-        task
+        Some(task)
     }
 
     async fn list_identity(&self) -> String {
@@ -349,6 +377,42 @@ async fn ssh_task_merge_writes_only_the_reviewed_destination_on_its_host() {
     );
     assert!(t.leftovers().is_empty(), "{:?}", t.leftovers());
     assert_eq!(git(&t.root, &["rev-parse", "HEAD"]), original);
+}
+
+/// A reftable repository writes `ref: refs/heads/.invalid` in a linked worktree's `HEAD`
+/// file. The SSH reservation asks Git which branch it holds, so an approved merge goes
+/// through, leaves no registration, lock or private folder, and a second merge goes too
+/// (12-R7).
+#[tokio::test]
+#[expect(clippy::print_stderr, reason = "says why the test checked nothing")]
+async fn ssh_task_merge_in_a_reftable_repository_releases_its_reservation() {
+    let Some(t) = SshTask::with_ref_format("merge-reftable", Some("reftable")).await else {
+        eprintln!("skipped: this Git cannot create a reftable repository");
+        return;
+    };
+    assert_eq!(
+        git(&t.root, &["rev-parse", "--show-ref-format"]),
+        "reftable"
+    );
+    for round in ["one", "two"] {
+        let head = t.commit(round);
+        let registrations = t.registrations();
+        let preview = t.merge("integration", None).await.unwrap();
+        t.merge("integration", Some(&preview)).await.unwrap();
+        assert_eq!(t.tip("integration"), head, "{round}");
+        assert_eq!(t.registrations(), registrations, "{round}");
+        assert!(
+            !git(&t.root, &["worktree", "list", "--porcelain"]).contains("locked"),
+            "{round}"
+        );
+        assert!(t.leftovers().is_empty(), "{round}: {:?}", t.leftovers());
+        let admin = t.root.join(".git/worktrees");
+        let kept: Vec<_> = std::fs::read_dir(&admin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, ["demo-task-review"], "{round}");
+    }
 }
 
 #[tokio::test]

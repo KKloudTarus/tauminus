@@ -34,6 +34,9 @@ const PRELUDE: &str = concat!(
 /// HEAD lock through the reviewed update, then release the registration.
 /// Git refuses to check out a reserved branch elsewhere, and the HEAD lock keeps the
 /// reservation on the branch. The steps mirror the local adapter's reservation.
+/// A reftable repository writes `ref: refs/heads/.invalid` in the reservation's `HEAD`
+/// file and keeps the real `HEAD` in the worktree's reftable stack: there Git is asked
+/// which branch the reservation holds, each time the reservation is verified.
 /// The request's pins are checked before anything is registered. From the registration
 /// to its release, hangup and termination signals are ignored, so a timeout cannot
 /// leave a locked reservation behind.
@@ -42,6 +45,11 @@ const MERGE: &str = concat!(
     r#"wt() { git --no-replace-objects --no-lazy-fetch -c core.fsmonitor=false -c core.hooksPath=/dev/null "#,
     r#"-c worktree.useRelativePaths=false --no-optional-locks -C . worktree "$@" </dev/null >/dev/null 2>&1; }; "#,
     r#"fid() { stat -L -c '%d:%i' -- "$1" 2>/dev/null || stat -L -f '%d:%i' -- "$1" 2>/dev/null; }; "#,
+    r#"gr() { git --no-replace-objects --no-lazy-fetch -c core.fsmonitor=false -c core.hooksPath=/dev/null "#,
+    r#"--no-optional-locks -C "$res" "$@" </dev/null 2>/dev/null; }; "#,
+    r#"held() { h=$(cat -- "$admin/HEAD" </dev/null) || return 1; test "$h" = "ref: refs/heads/$dest" && return 0; "#,
+    r#"test "$h" = "ref: refs/heads/.invalid" && test "$(gr rev-parse --show-ref-format)" = reftable && "#,
+    r#"test "$(gr symbolic-ref HEAD)" = "refs/heads/$dest"; }; "#,
     r#"lock=; cleanup() { if test -n "$lock"; then rm -f -- "$lock"; fi; }; "#,
     r#"trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#,
     r#"made=$(mktemp -d "${TMPDIR:-/tmp}/tm-branch.XXXXXX" </dev/null) || exit 125; "#,
@@ -57,7 +65,7 @@ const MERGE: &str = concat!(
     r#"rid=$(fid "$res") && aid=$(fid "$admin") || retained; "#,
     r#"verify() { test "$(fid "$res")" = "$rid" && test "$(fid "$admin")" = "$aid" && "#,
     r#"test "$(cat -- "$res/.git" </dev/null)" = "$link" && "#,
-    r#"test "$(cat -- "$admin/HEAD" </dev/null)" = "ref: refs/heads/$dest" && "#,
+    r#"held && "#,
     r#"back=$(cat -- "$admin/gitdir" </dev/null) && test "$back" = "$res/.git" && "#,
     r#"! test -L "$common/worktrees" && "#,
     r#"test "$(cd -P -- "$admin/.." && pwd -P)" = "$(cd -P -- "$common/worktrees" && pwd -P)"; }; "#,
