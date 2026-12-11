@@ -2161,6 +2161,56 @@ async fn status_discards_successful_output_when_its_post_pin_fails() {
 }
 
 #[tokio::test]
+async fn reviewed_commit_reconciles_a_lost_host_acknowledgement_after_reconnecting() {
+    let branch = |head: &str| {
+        format!("# branch.oid {head}\0# branch.head main\0# branch.upstream origin/main\0")
+    };
+    let mut replies = Vec::from(commit_preflight(b"reviewed\n"));
+    let mut shown = branch(OLD_HEAD);
+    shown.push_str("1 MM N... 100644 100644 100644 a b both.txt\0");
+    replies[1] = ("status", ok(shown.as_bytes()));
+    replies.insert(4, ("write-tree", oid(NEW_TREE)));
+    let (exec, git, id, scope) = setup(replies);
+    let git = git
+        .reviewed(parse_status(shown.as_bytes(), false).unwrap().branch)
+        .with_commit_tree(Some(NEW_TREE.into()));
+    exec.replies.lock().unwrap().extend([
+        (
+            "update-ref",
+            Err(ExecError::Unreachable("lost after publication".into())),
+        ),
+        ("status", Ok(ok(branch(NEW_HEAD).as_bytes()))),
+        ("rev-parse", Ok(oid(NEW_HEAD))),
+        ("merge-base", Ok(ok(b""))),
+        ("status", Ok(ok(branch(NEW_HEAD).as_bytes()))),
+    ]);
+    assert!(matches!(
+        git.commit(&id, &scope, "reviewed").await,
+        Err(GitError::CommitUnconfirmed(_))
+    ));
+    exec.online.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        git.commit(&id, &scope, "reviewed").await,
+        Err(GitError::CommitUnconfirmed(_))
+    ));
+    exec.online.store(true, Ordering::SeqCst);
+    git.status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    let receipt = git.commit(&id, &scope, "reviewed").await.unwrap();
+    assert_eq!(receipt.oid, NEW_HEAD);
+    assert_eq!(
+        exec.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| command(r).1 == "update-ref")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn disconnected_commit_survives_status_refresh_and_confirms_once_by_oid() {
     let (exec, git, id, scope) = setup(commit_preflight(b"change\n"));
     exec.replies.lock().unwrap().extend([
@@ -2657,8 +2707,8 @@ async fn amend_replaces_head_with_a_commit_on_its_parents() {
         ("cat-file", ok(MISSING_OPS)),
         ("status", ok(b"On branch main\n")),
         ("rev-parse", oid(OLD_HEAD)),
-        ("log", ok(b"Ada\0ada@example.test\x001700000000 +0700\n")),
         ("write-tree", oid(NEW_TREE)),
+        ("log", ok(b"Ada\0ada@example.test\x001700000000 +0700\n")),
         ("commit-tree", oid(NEW_HEAD)),
         ("cat-file", ok(MISSING_OPS)),
         ("status", ok(b"On branch main\n")),

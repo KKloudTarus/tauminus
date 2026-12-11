@@ -86,6 +86,8 @@ pub enum GitError {
     FileNotFound,
     #[error("select between 1 and 20,000 file paths")]
     InvalidSelection,
+    #[error("{0}")]
+    CommitUnconfirmed(Box<Self>),
     #[error("Git did not finish in time")]
     TimedOut,
     #[error("{0}")]
@@ -154,6 +156,8 @@ type StatusResult = Result<CachedGitStatus, GitError>;
 struct Cache {
     repo: Option<RepoIdentity>,
     pending_commit: Option<UncertainCommit>,
+    // A reviewed commit can succeed even if the renderer never receives its reply.
+    last_reviewed_commit: Option<UncertainCommit>,
     last_status: Option<StatusSnapshot>,
     refresh: RefreshSchedule,
     pending: Option<watch::Sender<Option<StatusResult>>>,
@@ -161,6 +165,16 @@ struct Cache {
     counts_pending: bool,
     offline_epoch: u64,
     retired: bool,
+}
+
+impl Cache {
+    fn finish_commit(&mut self, published: bool) {
+        if let Some(attempt) = self.pending_commit.take()
+            && published
+        {
+            self.last_reviewed_commit = attempt.tree.is_some().then_some(attempt);
+        }
+    }
 }
 
 struct StatusSnapshot {
@@ -237,6 +251,7 @@ impl ProjectGitState {
 
     fn observe_error(&self, error: &GitError) {
         match error {
+            GitError::CommitUnconfirmed(cause) => self.observe_error(cause),
             GitError::Unreachable(_) | GitError::TimedOut => self.mark_stale(),
             GitError::NotARepository | GitError::ScopeChanged(_) => self.invalidate_repository(),
             _ => (),
@@ -250,6 +265,7 @@ impl ProjectGitState {
         cache.refresh.clear_pending();
         cache.last_status = None;
         cache.pending_commit = None;
+        cache.last_reviewed_commit = None;
         if let Some(pending) = cache.pending.take() {
             pending.send_replace(Some(Err(GitError::Unavailable(
                 "project scope changed".into(),
@@ -373,7 +389,10 @@ impl ProjectRegistry {
                 return true;
             }
             let cache = state.cache();
-            cache.last_status.is_some() || cache.pending_commit.is_some() || cache.worker_active
+            cache.last_status.is_some()
+                || cache.pending_commit.is_some()
+                || cache.last_reviewed_commit.is_some()
+                || cache.worker_active
         });
         self.operations
             .retain(|_, operation| operation.strong_count() > 0);
@@ -832,10 +851,19 @@ impl GitChanges {
         let exec = Arc::clone(&self.exec);
         let review = self.review.clone();
         mutate(state, move |state, cancel| async move {
-            GitHost::inspect(&*exec, &state, false)
+            let pushed = GitHost::inspect(&*exec, &state, false)
                 .await?
                 .push(review.as_ref(), cancel)
-                .await
+                .await?;
+            if state
+                .cache()
+                .last_reviewed_commit
+                .as_ref()
+                .is_some_and(|last| last.result.branch.as_deref() == Some(&pushed.branch))
+            {
+                state.cache().last_reviewed_commit = None;
+            }
+            Ok(pushed)
         })
         .await
     }
@@ -893,10 +921,28 @@ impl GitChanges {
         let message = message.to_owned();
         let tree = self.commit_tree.clone();
         mutate(state, move |state, cancel| async move {
-            GitHost::inspect(&*exec, &state, false)
-                .await?
-                .commit(&message, amend, review.as_ref(), tree.as_deref(), cancel)
-                .await
+            let review = review.as_ref();
+            let tree = tree.as_deref();
+            let outcome = async {
+                GitHost::inspect(&*exec, &state, false)
+                    .await?
+                    .commit(&message, amend, review, tree, cancel)
+                    .await
+            }
+            .await;
+            outcome.map_err(|error| {
+                let cache = state.cache();
+                if tree.is_some()
+                    && [&cache.pending_commit, &cache.last_reviewed_commit]
+                        .into_iter()
+                        .flatten()
+                        .any(|attempt| attempt.matches(&message, amend, review, tree))
+                {
+                    GitError::CommitUnconfirmed(Box::new(error))
+                } else {
+                    error
+                }
+            })
         })
         .await
     }
@@ -1245,6 +1291,25 @@ struct UncertainCommit {
     result: CommitResult,
 }
 
+impl UncertainCommit {
+    fn matches(
+        &self,
+        message: &str,
+        amend: bool,
+        review: Option<&GitBranch>,
+        tree: Option<&str>,
+    ) -> bool {
+        self.message == message
+            && self.amend == amend
+            && self.tree.as_deref() == tree
+            && match (review, self.review.as_ref()) {
+                (Some(current), Some(previous)) => check_review(Some(current), previous).is_ok(),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 struct GitHost<'a> {
     runner: GitRunner<'a>,
     project: &'a ProjectGitState,
@@ -1410,6 +1475,13 @@ impl<'a> GitHost<'a> {
                 .is_some_and(|pending| pending.repo != repo.identity)
             {
                 cache.pending_commit = None;
+            }
+            if cache
+                .last_reviewed_commit
+                .as_ref()
+                .is_some_and(|last| last.repo != repo.identity)
+            {
+                cache.last_reviewed_commit = None;
             }
         }
         let mut git = Self { runner, project };
@@ -2931,27 +3003,30 @@ impl<'a> GitHost<'a> {
     ) -> Result<CommitResult, GitError> {
         self.check_repo_write()?;
         let pending = self.project.cache().pending_commit.clone();
-        if let Some(pending) = pending.filter(|pending| pending.repo == self.repo().identity) {
+        if let Some(pending) = pending.filter(|p| p.repo == self.repo().identity) {
             let published = self.reconcile_commit(&pending).await?;
             self.check_active()?;
-            self.project.cache().pending_commit = None;
-            let same_review = match (review, pending.review.as_ref()) {
-                (Some(current), Some(previous)) => check_review(Some(current), previous).is_ok(),
-                (None, None) => true,
-                _ => false,
-            };
+            self.project.cache().finish_commit(published);
             if published
-                && same_review
-                && pending.tree.as_deref() == expected_tree
-                && pending.message == message
-                && pending.amend == amend
+                && pending.tree.is_none()
+                && pending.matches(message, amend, review, expected_tree)
             {
-                if let Some(mut after) = pending.review {
-                    after.oid = Some(pending.expected_oid);
-                    check_review(Some(&after), &self.status_for(&[], false).await?.branch)?;
-                }
-                return Ok(pending.result);
+                return self.confirm_receipt(pending).await;
             }
+        }
+        // For a reviewed submission the caller can lose even a successful IPC reply.
+        // Its original HEAD and selected tree distinguish a retry from a fresh commit.
+        let receipt = self
+            .project
+            .cache()
+            .last_reviewed_commit
+            .as_ref()
+            .filter(|p| {
+                p.repo == self.repo().identity && p.matches(message, amend, review, expected_tree)
+            })
+            .cloned();
+        if let Some(receipt) = receipt {
+            return self.confirm_receipt(receipt).await;
         }
         let (target, before_head) = self.head_state().await?;
         let status = if review.is_some() {
@@ -3945,7 +4020,7 @@ impl<'a> GitHost<'a> {
                 }
             }
         };
-        self.project.cache().pending_commit = None;
+        self.project.cache().finish_commit(result.is_ok());
         if result.is_ok() {
             let _ = self
                 .write(
@@ -4139,6 +4214,18 @@ impl<'a> GitHost<'a> {
             return Err(GitError::Parse("invalid Git object identifier".into()));
         }
         Ok(oid.to_owned())
+    }
+
+    async fn confirm_receipt(&self, attempt: UncertainCommit) -> Result<CommitResult, GitError> {
+        if let Some(mut after) = attempt.review {
+            after.oid = Some(attempt.expected_oid);
+            let status = self.status_for(&[], false).await?;
+            if let Err(error) = check_review(Some(&after), &status.branch) {
+                self.project.cache().last_reviewed_commit = None;
+                return Err(error);
+            }
+        }
+        Ok(attempt.result)
     }
 
     async fn reconcile_commit(&self, attempt: &UncertainCommit) -> Result<bool, GitError> {

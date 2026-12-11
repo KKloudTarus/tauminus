@@ -4,6 +4,7 @@ import "./inspector.css";
 import { expect, it, vi } from "vitest";
 import { render, type RenderOptions } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
+import { SessionCommandError } from "@/ipc/sessions.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
@@ -526,3 +527,132 @@ it.each([true, false])(
       .toBeVisible();
   },
 );
+
+it.each([false, true])(
+  "recovers a lost commit reply after reopening Changes (clean = %s)",
+  async (clean) => {
+    const git = await resolved();
+    const initial = await git.status("p", "manual");
+    const entry = { path: "both.txt", state: "modified" as const, origPath: null, exactPath: true };
+    const reviewed = {
+      ...initial,
+      entries: [
+        { ...entry, staged: true },
+        { ...entry, staged: false },
+      ],
+    };
+    const after = {
+      ...reviewed,
+      branch: { ...initial.branch, ahead: 1, oid: "published" },
+      entries: clean ? [] : [{ ...entry, staged: false }],
+      reviewId: "changed",
+    };
+    let published = false;
+    vi.spyOn(git, "status").mockImplementation(async () => (published ? after : reviewed));
+    const trees = { before: "staged-hunk", after: "staged-hunk" };
+    const select = vi.spyOn(git, "selectCommitTree").mockResolvedValue(trees);
+    const stage = vi.spyOn(git, "stage");
+    const commit = vi
+      .spyOn(git, "commit")
+      .mockImplementationOnce(async () => {
+        published = true;
+        throw new Error("Commit reply lost");
+      })
+      .mockRejectedValueOnce(
+        new SessionCommandError({ code: "unconfirmed", message: "Reconnecting" }),
+      )
+      .mockResolvedValueOnce({
+        branch: "main",
+        oid: "published",
+        fileCount: 1,
+        summary: "Reviewed hunk",
+      });
+    const push = vi
+      .spyOn(git, "push")
+      .mockResolvedValue({ branch: "main", upstream: "origin/main", commits: 1 });
+    const { view } = await setup(git);
+    await expect.element(box("both.txt")).toBeVisible();
+    expect(box("both.txt").element()).toHaveProperty("indeterminate", true);
+    await view.getByRole("textbox").fill("Reviewed hunk");
+    await view.getByRole("button", { name: "Commit and Push…", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const confirm = dialog.getByRole("button", { name: "Commit and Push", exact: true });
+    await confirm.click();
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Commit reply lost");
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenLastCalledWith("p", [], [], reviewed.reviewId, reviewed.branch, trees);
+    await view.unmount();
+
+    const reopened = await setup(git);
+    const retry = reopened.view.getByRole("button", { name: "Retry Commit and Push…" });
+    await retry.click();
+    await expect.element(dialog.getByText(/Check whether “Reviewed hunk”/u)).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    expect(commit).toHaveBeenCalledTimes(1);
+    await retry.click();
+    await confirm.click();
+    await expect.element(reopened.view.getByRole("alert")).toHaveTextContent("Reconnecting");
+    expect(push).not.toHaveBeenCalled();
+    await retry.click();
+    await confirm.click();
+    await vi.waitFor(() =>
+      expect(reopened.toast).toHaveBeenCalledWith("Pushed 1 commit to origin/main"),
+    );
+    const submitted = ["p", "Reviewed hunk", false, reviewed.branch, trees.after];
+    expect(commit.mock.calls).toEqual([submitted, submitted, submitted]);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(stage).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledExactlyOnceWith("p", { ...reviewed.branch, oid: "published" });
+    await expect.element(retry).not.toBeInTheDocument();
+  },
+);
+
+async function reviewDuringRefresh() {
+  const git = await resolved();
+  const { view } = await setup(git);
+  const commit = vi.spyOn(git, "commit");
+  const push = vi.spyOn(git, "push");
+  const select = vi.spyOn(git, "selectCommitTree");
+  await view.getByRole("textbox").fill("Review during refresh");
+  await view.getByRole("button", { name: "Commit and Push…" }).click();
+  const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByRole("button", { name: "Commit and Push", exact: true });
+  await expect.element(confirm).toBeEnabled();
+  const status = await git.status("p", "manual");
+  let finish!: (value: typeof status) => void;
+  vi.spyOn(git, "status").mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  notifyGitRefresh("p", "editorSaved");
+  await expect.element(confirm).toBeDisabled();
+  await expect.element(confirm).toHaveAccessibleDescription("Refreshing Git status");
+  confirm.element().dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await expect.element(dialog).toBeVisible();
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(commit).not.toHaveBeenCalled();
+  return { view, dialog, confirm, commit, push, select, finish: () => finish(status) };
+}
+
+it("keeps the review open during a delayed refresh and admits confirmation when it finishes", async () => {
+  const { confirm, commit, push, select, finish } = await reviewDuringRefresh();
+  finish();
+  await expect.element(confirm).toBeEnabled();
+  await confirm.click();
+  await vi.waitFor(() => expect(push).toHaveBeenCalledOnce());
+  expect(commit).toHaveBeenCalledOnce();
+  expect(select).toHaveBeenCalledTimes(2);
+});
+
+it("can cancel the review during a delayed refresh", async () => {
+  const { view, dialog, commit, push, select, finish } = await reviewDuringRefresh();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  finish();
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(view.getByRole("button", { name: "Refresh", exact: true })).toBeEnabled();
+  expect(commit).not.toHaveBeenCalled();
+  expect(push).not.toHaveBeenCalled();
+  expect(select).toHaveBeenCalledTimes(1);
+  await expect.element(view.getByRole("textbox")).toHaveValue("Review during refresh");
+});

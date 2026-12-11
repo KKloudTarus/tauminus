@@ -4402,6 +4402,83 @@ fn git_ipc_reports_non_repository() {
 }
 
 #[test]
+fn reviewed_commit_retry_pushes_one_tree_and_leaves_the_other_hunk_unstaged() {
+    let (app, scratch) = app("git-reviewed-retry");
+    let root = scratch.0.join("repo");
+    let remote = scratch.0.join("upstream.git");
+    init_test_git(&root);
+    std::fs::create_dir(&remote).unwrap();
+    run_test_git(&remote, &["init", "--bare", "-q"]);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    run_test_git(&root, &["branch", "-M", "main"]);
+    let file = root.join("both.txt");
+    let base = "first\n2\n3\n4\n5\n6\n7\n8\n9\nlast\n";
+    let reviewed = base.replace("first", "reviewed");
+    let work = reviewed.replace("last", "still unstaged");
+    std::fs::write(&file, base).unwrap();
+    run_test_git(&root, &["add", "--", "both.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    run_test_git(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run_test_git(&root, &["push", "-qu", "origin", "main"]);
+    let original = run_test_git(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(&file, &reviewed).unwrap();
+    run_test_git(&root, &["add", "--", "both.txt"]);
+    std::fs::write(&file, &work).unwrap();
+    let project = git_test_project(&app, &root);
+    let status = || {
+        call(
+            &app,
+            "git_status",
+            json!({"projectId": project, "trigger": "manual"}),
+        )
+        .unwrap()
+    };
+    let shown = status();
+    let mut selection = json!({"projectId": project, "review": shown["branch"],
+        "selection": {"stage": [], "unstage": [], "statusId": shown["reviewId"], "expected": null}});
+    let trees = call(&app, "git_select_commit_tree", selection.clone()).unwrap();
+    selection["selection"]["expected"] = trees.clone();
+    assert_eq!(
+        call(&app, "git_select_commit_tree", selection).unwrap(),
+        trees
+    );
+    let submitted = json!({"projectId": project, "message": "reviewed", "review": shown["branch"],
+        "amend": false, "expectedTree": trees["after"]});
+    // The native command succeeds, but the renderer loses this reply.
+    call(&app, "git_commit", submitted.clone()).unwrap();
+    let refreshed = status();
+    assert_eq!(refreshed["branch"]["ahead"], 1);
+    assert_eq!(refreshed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(refreshed["entries"][0]["staged"], false);
+    assert_eq!(run_test_git(&remote, &["rev-parse", "main"]), original);
+    let receipt = call(&app, "git_commit", submitted).unwrap();
+    assert_eq!(receipt["oid"], refreshed["branch"]["oid"]);
+    let mut published = shown["branch"].clone();
+    published["oid"] = receipt["oid"].clone();
+    let pushed = call(
+        &app,
+        "git_push",
+        json!({"projectId": project, "review": published}),
+    )
+    .unwrap();
+    assert_eq!(pushed["commits"], 1);
+    assert_eq!(run_test_git(&remote, &["rev-parse", "main^"]), original);
+    assert_eq!(
+        run_test_git(&remote, &["show", "main:both.txt"]),
+        reviewed.as_bytes()
+    );
+    assert_eq!(
+        run_test_git(&root, &["show", ":both.txt"]),
+        reviewed.as_bytes()
+    );
+    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(std::fs::read(file).unwrap(), work.as_bytes());
+}
+
+#[test]
 fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree() {
     let (app, scratch) = app("git-selected-tree");
     let root = scratch.0.join("repo");

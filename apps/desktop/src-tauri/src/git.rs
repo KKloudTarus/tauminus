@@ -569,6 +569,7 @@ impl From<GitError> for CommandError {
             GitError::Unreachable(_) => ErrorCode::ConnectFailed,
             GitError::Unavailable(_) | GitError::ScopeChanged(_) => ErrorCode::Unavailable,
             GitError::TimedOut => ErrorCode::TimedOut,
+            GitError::CommitUnconfirmed(_) => ErrorCode::Unconfirmed,
             GitError::Parse(_) => ErrorCode::ProtocolError,
             GitError::CommandFailed { .. } => ErrorCode::Internal,
         };
