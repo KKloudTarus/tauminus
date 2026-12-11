@@ -213,7 +213,8 @@ fn a_linked_worktree_reports_permission_at_both_repository_notice_sizes() {
     let (rules, _) = RuleBook::built_in()
         .rules_for(&HostRef::Local, "claude-code")
         .unwrap();
-    for (cols, rows) in [(80, 24), (32, 24), (20, 24)] {
+    for cols in [80, 32, 20, 18, 16, 14] {
+        let rows = 24;
         let path = dir("claude-code").join(format!("scope-{cols}x{rows}.bin"));
         let mut screen = Screen::new(TerminalSize::new(cols, rows).unwrap());
         screen.feed(&std::fs::read(path).unwrap());
@@ -300,7 +301,7 @@ fn repository_trust_requires_the_notice_one_selection_and_a_live_footer() {
     let (rules, _) = RuleBook::built_in()
         .rules_for(&HostRef::Local, "claude-code")
         .unwrap();
-    let notice = " Trust the whole repository:\r\n example";
+    let notice = " Security guide\r\n Trust the whole repository:\r\n example";
     let no = "No, continue without these permissions";
     let yes = "Yes, I trust this folder and its repository";
     let footer = " enter to confirm · esc to cancel";
@@ -308,6 +309,7 @@ fn repository_trust_requires_the_notice_one_selection_and_a_live_footer() {
         format!("{notice}\r\n   {no}\r\n   {yes}\r\n{footer}"),
         format!("{notice}\r\n > {no}\r\n > {yes}\r\n{footer}"),
         format!(" > {no}\r\n   {yes}\r\n{footer}"),
+        format!(" Security guide\r\n Example\r\n > {no}\r\n   {yes}\r\n{footer}"),
         format!("{notice}\r\n > {no}\r\n   {yes}\r\n{footer}\r\nEnd of example"),
         format!("{notice}\r\n > {no}\r\n   {yes}\r\n{footer}\r\n? for shortcuts"),
     ] {

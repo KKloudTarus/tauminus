@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Screen rules recorded on Claude Code 2.1.334 in tmux at 200 x 50 and
-# the 2.1.345 trust dialogs on Windows ConPTY at 20 to 100 columns. See
+# the 2.1.345 trust dialogs on Windows ConPTY at 14 to 100 columns. See
 # tests/fixtures/claude-code for the captures. Patterns run in multi-line mode.
 
 format = 1
@@ -35,16 +35,16 @@ activity = "needs-input"
 kind = "permission"
 
 # Linked worktrees show the main repository's scope between the guide and
-# the choices. Compact screens shorten the notice and affirmative label.
-# Reject both unselected choices and two selected choices.
+# the choices. Compact screens truncate the notice and wrap the controls
+# midword. Check the guide and scope heading, then exactly one selection.
 [[rule]]
 name = "repository-trust"
 region = "rows"
 rows = 24
-pattern = '^ *(Saying yes trusts|Trust the whole) .*(\n.*){0,8}\n *[>❯ ] No,\s+(exit|continue\s+without\s+these\s+permissions)\n *[>❯ ] Yes,\s+I\s+trust\s+this\s+folder(\s+and\s+its\s+repository)?\n *(?i:enter\s+to\s+confirm\s+·\s+esc\s+to\s+cancel)\z'
+pattern = '^ *Security\s+guide\n +(This folder|Trust) .*(\n.*)+\n *[>❯ ] No,\s+(exit|continue\s+without\s+these\s+per\s*m\s*issi\s*ons)\n *[>❯ ] Yes,\s+I\s+trust\s+this\s+folder(\s+and\s+its\s+repository)?\n *(?i:enter\s+to\s+confirm\s+·\s+esc\s+to\s+cancel)\z'
 unless = [
-  '^ *No,(.*\n){1,5} +Yes,',
-  '^ *[>❯] +No,(.*\n){1,5} +[>❯] +Yes,',
+  '^ *No,[^>❯]*\n +Yes,',
+  '^ *[>❯] +No,[^>❯]*\n +[>❯] +Yes,',
   '^─{20,}\n[❯>]',
   '\? for shortcuts',
 ]
