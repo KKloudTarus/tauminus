@@ -1420,7 +1420,6 @@ fn manage_sync<R: tauri::Runtime>(
     };
     let state = sync::SyncState::new(service);
     sync::schedule(&state);
-    app.manage(lifecycle::LifecycleState::default());
     app.manage(state);
     saved
 }
@@ -1486,9 +1485,7 @@ pub fn run() -> anyhow::Result<()> {
 
     // First, as the plugin asks: a second launch hands over to this process and
     // exits before it opens state.db, which only one process may hold.
-    let app = ipc_bounds::configure(tauri::Builder::default().plugin(
-        tauri_plugin_single_instance::init(lifecycle::on_second_launch),
-    ));
+    let app = ipc_bounds::configure(lifecycle::single_instance(tauri::Builder::default()));
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
@@ -1504,6 +1501,21 @@ pub fn run() -> anyhow::Result<()> {
         .setup(|app| {
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
+            // Before anything in the data folder is opened: another desktop
+            // session of this account can run a Tauminus the single-instance
+            // plugin cannot reach.
+            match lifecycle::claim_data_folder(&paths.config_dir) {
+                lifecycle::DataFolder::Held(lock) => {
+                    app.manage(lock);
+                }
+                lifecycle::DataFolder::Taken => {
+                    tracing::info!("another Tauminus holds the data folder; this launch exits");
+                    std::process::exit(0);
+                }
+                lifecycle::DataFolder::Unlockable(error) => {
+                    tracing::warn!(%error, "the data folder cannot be locked; a second Tauminus is not detected");
+                }
+            }
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());

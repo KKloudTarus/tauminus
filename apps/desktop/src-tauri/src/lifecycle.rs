@@ -1286,6 +1286,60 @@ pub(crate) fn restore_main_window<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// The file whose lock says a Tauminus holds its data folder.
+const INSTANCE_LOCK: &str = "instance.lock";
+
+/// Whether this process may open the data folder.
+#[derive(Debug)]
+pub(crate) enum DataFolder {
+    /// This process holds it until it exits.
+    Held(DataFolderLock),
+    /// Another Tauminus holds it: this launch must not open any state.
+    Taken,
+    /// The lock could not be asked for (a file system without locks), so a
+    /// second Tauminus is not detected here.
+    Unlockable(std::io::Error),
+}
+
+/// The lock on the data folder, released when the process ends.
+#[derive(Debug)]
+pub(crate) struct DataFolderLock {
+    _file: std::fs::File,
+}
+
+/// Claims `dir` for this process. The single-instance plugin finds a running
+/// Tauminus only within its own desktop session (its D-Bus session on
+/// Linux), and two sessions of one account share this folder, so the folder
+/// itself is locked before anything in it is opened.
+pub(crate) fn claim_data_folder(dir: &std::path::Path) -> DataFolder {
+    let file = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK))
+    });
+    let file = match file {
+        Ok(file) => file,
+        Err(error) => return DataFolder::Unlockable(error),
+    };
+    match file.try_lock() {
+        Ok(()) => DataFolder::Held(DataFolderLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => DataFolder::Taken,
+        Err(std::fs::TryLockError::Error(error)) => DataFolder::Unlockable(error),
+    }
+}
+
+/// The plugin that keeps one Tauminus running, with the state its callback
+/// reads, both on the builder. The plugin can hand a second launch over as
+/// soon as it starts (on macOS it listens during plugin setup), before the
+/// app's own setup runs, so the state cannot wait for that setup.
+pub(crate) fn single_instance<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
+        .manage(LifecycleState::default())
+        .plugin(tauri_plugin_single_instance::init(on_second_launch))
+}
+
 /// Another launch of the app while this one runs: it exits, and this window comes
 /// forward, out of the tray or the taskbar. Its arguments and folder are unused.
 pub(crate) fn on_second_launch<R: Runtime>(app: &AppHandle<R>, _args: Vec<String>, _cwd: String) {
@@ -1996,6 +2050,32 @@ plugin=org.kde.plasma.digitalclock
                 opened
             ]
         );
+    }
+
+    #[test]
+    fn a_data_folder_is_held_by_one_process_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("tauminus-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = claim_data_folder(&dir);
+        assert!(matches!(first, DataFolder::Held(_)), "{first:?}");
+        // A second claim, as from another desktop session, finds it taken.
+        assert!(matches!(claim_data_folder(&dir), DataFolder::Taken));
+        drop(first);
+        assert!(matches!(claim_data_folder(&dir), DataFolder::Held(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_launch_during_startup_finds_its_state() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        // Built as the app is, with no setup run and no window yet: the
+        // plugin may call back this early.
+        let app = single_instance(mock_builder())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        on_second_launch(app.handle(), vec!["tauminus".into()], String::new());
+        assert!(!app.state::<LifecycleState>().in_tray());
     }
 
     #[test]
