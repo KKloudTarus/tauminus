@@ -143,6 +143,14 @@ def exercise():
         print("grant export", flush=True)
         assert input() == "grant export"
         request("export", 200)
+        print("queue export downgrade", flush=True)
+        assert input() == "queue export downgrade"
+        request("export", 403)
+        request("view", 200)
+        print("Queued HTTP export denied; next view returned the sealed version.", file=sys.stderr)
+        print("restore export", flush=True)
+        assert input() == "restore export"
+        request("export", 200)
         print("remove member", flush=True)
         assert input() == "remove member"
         request("view", 403)

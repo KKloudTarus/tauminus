@@ -113,6 +113,32 @@ fn signed_in_members_use_enrolled_devices_for_each_log_request() {
     writeln!(input, "grant export").unwrap();
     line.clear();
     output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "queue export downgrade");
+    let mut observer = database_config().connect(NoTls).unwrap();
+    let mut gate = db.transaction().unwrap();
+    let pid = gate
+        .query_one(
+            "SELECT pg_backend_pid() FROM tauminus_hub.vaults WHERE id=$1 FOR UPDATE",
+            &[&&vault.0[..]],
+        )
+        .unwrap()
+        .get(0);
+    std::thread::scope(|scope| {
+        let downgrade =
+            scope.spawn(|| set_access(&admin, reader.id(), Grant::View).map_err(|e| e.to_string()));
+        let setter = blocked_receiver(&mut observer, pid);
+        writeln!(input, "queue export downgrade").unwrap();
+        blocked_receiver(&mut observer, setter);
+        gate.commit().unwrap();
+        downgrade.join().unwrap().unwrap();
+    });
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "restore export");
+    set_access(&admin, reader.id(), Grant::ViewAndExport).unwrap();
+    writeln!(input, "restore export").unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
     assert_eq!(line.trim_end(), "remove member");
     let removal = log
         .remove_member(&owner, &keys, &reader.card().user, &[])
