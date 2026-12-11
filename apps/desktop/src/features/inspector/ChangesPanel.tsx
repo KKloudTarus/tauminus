@@ -113,13 +113,16 @@ type Confirm = { project: string; branch: GitBranchView } & (
 );
 
 type PushReview = Extract<Confirm, { kind: "push" }>;
-// Keep the original submission across status refreshes and reopening the Inspector.
-type Submission = PushReview | "submitting";
-const pendingPushes = new WeakMap<GitClient, Map<string, Submission>>();
-const pushUpdates = new EventTarget();
-function subscribePush(listener: () => void) {
-  pushUpdates.addEventListener("change", listener);
-  return () => pushUpdates.removeEventListener("change", listener);
+type SubmittedReview =
+  | PushReview
+  | { kind: "commit"; project: string; branch: GitBranchView; commit: ReviewedCommit; retry: true };
+// A lost commit reply must be reconciled against the original HEAD and tree, even after remount.
+type Submission = SubmittedReview | "submitting";
+const pendingCommits = new WeakMap<GitClient, Map<string, Submission>>();
+const submissionUpdates = new EventTarget();
+function subscribeSubmission(listener: () => void) {
+  submissionUpdates.addEventListener("change", listener);
+  return () => submissionUpdates.removeEventListener("change", listener);
 }
 
 /**
@@ -163,17 +166,17 @@ export function ChangesPanel({
   const [amend, setAmend] = useState(false);
   const [confirm, setConfirm] = useState<Confirm>();
   const submissions = useMemo(() => {
-    const saved = pendingPushes.get(git) ?? new Map<string, Submission>();
-    pendingPushes.set(git, saved);
+    const saved = pendingCommits.get(git) ?? new Map<string, Submission>();
+    pendingCommits.set(git, saved);
     return saved;
   }, [git]);
   const projectKey = JSON.stringify([project, projectRoot]);
-  const submission = useSyncExternalStore(subscribePush, () => submissions.get(projectKey));
+  const submission = useSyncExternalStore(subscribeSubmission, () => submissions.get(projectKey));
   const retry = submission === "submitting" ? undefined : submission;
   const setSubmission = (next?: Submission) => {
     if (next) submissions.set(projectKey, next);
     else submissions.delete(projectKey);
-    pushUpdates.dispatchEvent(new Event("change"));
+    submissionUpdates.dispatchEvent(new Event("change"));
   };
   const [pushing, setPushing] = useState("");
   /** The boxes the person changed, by path; the rest follow the index. */
@@ -260,7 +263,7 @@ export function ChangesPanel({
   const noAmend = stagedNameReason || (status ? amendReason(status.branch) : "");
   const amending = amend && !noAmend;
   const commitReason =
-    (submission && "Resolve the previous Commit and Push first") ||
+    (submission && "Resolve the previous commit first") ||
     stagedNameReason ||
     (!included && !amending
       ? "Select at least one file to commit"
@@ -311,8 +314,39 @@ export function ChangesPanel({
   };
   const applySelection = (plan: ReviewedCommit, branch: GitBranchView) =>
     git.selectCommitTree(project, plan.stage, plan.unstage, plan.statusId, branch, plan.trees);
-  const commitNow = async (plan: ReviewedCommit, branch: GitBranchView) => {
-    const result = await git.commit(project, plan.message, plan.amend, branch, plan.trees.after);
+  const submit = (action: () => Promise<void>, original?: SubmittedReview) => {
+    if (submissions.get(projectKey) !== original) return;
+    void run(
+      async () => {
+        setSubmission("submitting");
+        try {
+          await action();
+        } finally {
+          if (submissions.get(projectKey) === "submitting") setSubmission();
+        }
+      },
+      true,
+      !!original,
+    );
+  };
+  const commitNow = async (
+    plan: ReviewedCommit,
+    branch: GitBranchView,
+    kind: "commit" | "push",
+  ) => {
+    let result: Awaited<ReturnType<GitClient["commit"]>>;
+    try {
+      result = await git.commit(project, plan.message, plan.amend, branch, plan.trees.after);
+    } catch (cause) {
+      if (
+        !(cause instanceof SessionCommandError) ||
+        !cause.code ||
+        ["unconfirmed", "connect_failed", "timed_out"].includes(cause.code)
+      ) {
+        setSubmission({ kind, project, branch, commit: plan, retry: true });
+      }
+      throw cause;
+    }
     if (mounted.current) {
       setMessage("");
       setAmend(false);
@@ -332,12 +366,17 @@ export function ChangesPanel({
     return result;
   };
   const commit = () => {
-    if (status && !commitReason && !submissions.has(projectKey))
-      void run(async () => {
+    if (retry?.kind === "commit") {
+      submit(async () => {
+        await commitNow(retry.commit, retry.branch, "commit");
+      }, retry);
+    } else if (status && !commitReason) {
+      submit(async () => {
         const plan = await reviewCommit(status.reviewId, status.branch);
         await applySelection(plan, status.branch);
-        await commitNow(plan, status.branch);
+        await commitNow(plan, status.branch, "commit");
       });
+    }
   };
   // Amend starts from the last commit's message when nothing is typed yet,
   // and unticking it takes back a message it filled in and nobody changed.
@@ -362,7 +401,7 @@ export function ChangesPanel({
   const noPush = status ? pushReason(status.branch) : "";
   const noCommitPush = commitReason || (status ? pushReason(status.branch, amending ? 0 : 1) : "");
   const requestPush = (withCommit: boolean) => {
-    if (!status) return;
+    if (!status || submissions.has(projectKey)) return;
     const branch = { ...status.branch };
     if (!withCommit) {
       setConfirm({ kind: "push", project, branch, commit: null });
@@ -383,44 +422,25 @@ export function ChangesPanel({
       });
   };
   const push = (snapshot: PushReview) => {
-    void run(
+    submit(
       async () => {
-        const previous = submissions.get(projectKey);
-        if (snapshot.retry ? previous !== snapshot : !!previous) return;
         setConfirm(undefined);
         let branch = snapshot.branch;
         if (snapshot.commit) {
           const plan = snapshot.commit;
-          setSubmission("submitting");
-          try {
-            if (!snapshot.retry) await applySelection(plan, branch);
-          } catch (e) {
-            setSubmission();
-            throw e;
-          }
-          try {
-            const result = await commitNow(plan, branch);
-            branch = { ...branch, oid: result.oid };
-          } catch (e) {
-            const uncertain =
-              !(e instanceof SessionCommandError) ||
-              !e.code ||
-              ["unconfirmed", "connect_failed", "timed_out"].includes(e.code);
-            setSubmission(uncertain ? { ...snapshot, retry: true } : undefined);
-            throw e;
-          }
+          if (!snapshot.retry) await applySelection(plan, branch);
+          const result = await commitNow(plan, branch, "push");
+          branch = { ...branch, oid: result.oid };
         }
         if (mounted.current) setPushing(branch.upstream ?? "");
         try {
           const result = await git.push(project, branch);
           toast(`Pushed ${plural(result.commits, "commit")} to ${result.upstream}`);
         } finally {
-          if (snapshot.commit) setSubmission();
           if (mounted.current) setPushing("");
         }
       },
-      true,
-      snapshot.retry,
+      snapshot.retry ? snapshot : undefined,
     );
   };
   const rollback = ({ paths, branch }: Extract<Confirm, { kind: "rollback" }>) => {
@@ -603,10 +623,21 @@ export function ChangesPanel({
         )}
         {retry && !busy && (
           <div className="changes-note">
-            <p>Check the previous commit before pushing to {retry.branch.upstream}.</p>
-            <Button size="sm" disabled={loading} onClick={() => setConfirm(retry)}>
-              Retry Commit and Push…
-            </Button>
+            {retry.kind === "push" ? (
+              <>
+                <p>Check the previous commit before pushing to {retry.branch.upstream}.</p>
+                <Button size="sm" disabled={loading} onClick={() => setConfirm(retry)}>
+                  Retry Commit and Push…
+                </Button>
+              </>
+            ) : (
+              <>
+                <p>Git has not confirmed “{retry.commit.message}”.</p>
+                <Button size="sm" disabled={loading} onClick={commit}>
+                  {retry.commit.amend ? "Retry Amend" : "Retry Commit"}
+                </Button>
+              </>
+            )}
           </div>
         )}
         {pushing ? (
@@ -763,7 +794,7 @@ export function ChangesPanel({
                 type="checkbox"
                 className="tm-checkbox"
                 checked={amending}
-                disabled={busy || !!noAmend}
+                disabled={busy || !!submission || !!noAmend}
                 aria-describedby={noAmend ? amendNoteId : undefined}
                 onChange={(e) => toggleAmend(e.target.checked)}
               />
@@ -790,6 +821,7 @@ export function ChangesPanel({
             spellCheck
             value={message}
             disabled={busy}
+            readOnly={!!submission}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {

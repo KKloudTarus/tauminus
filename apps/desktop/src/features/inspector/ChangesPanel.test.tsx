@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { render, type RenderOptions } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
 import { SessionCommandError } from "@/ipc/sessions.ts";
+import type { GitCommitView } from "@/ipc/git.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
@@ -332,10 +333,13 @@ async function twoFileRepository() {
   const a = { path: "a.txt", head: "original a", index: "original a", worktree: "selected a" };
   const b = { path: "b.txt", head: "original b", index: "original b", worktree: "external b" };
   const files = [a, b];
+  const publications: GitCommitView[] = [];
+  let lastRequest: string | undefined;
   const indexTree = () => JSON.stringify(files.map((file) => file.index));
-  const changedIndex = new Error(
-    "The Git index or selected contents changed. Refresh Changes and review again.",
-  );
+  const changedIndex = new SessionCommandError({
+    code: "unavailable",
+    message: "The Git index or selected contents changed. Refresh Changes and review again.",
+  });
   git.status = async () => ({
     ...initial,
     branch: { ...branch },
@@ -374,15 +378,21 @@ async function twoFileRepository() {
     }
     return trees;
   };
-  git.commit = async (_project, message, amend, _review, expectedTree) => {
+  git.commit = async (project, message, amend, review, expectedTree) => {
+    const request = JSON.stringify([project, message, amend, review, expectedTree]);
+    const receipt = publications.at(-1);
+    if (expectedTree !== undefined && receipt && request === lastRequest) return receipt;
     if (expectedTree !== undefined && expectedTree !== indexTree()) throw changedIndex;
     const fileCount = files.filter((file) => file.head !== file.index).length;
     for (const file of files) file.head = file.index;
-    branch.oid = "2222222";
+    branch.oid = (publications.length + 1).toString(16).padStart(40, "0");
     if (!amend) branch.ahead++;
-    return { branch: branch.name, oid: branch.oid, summary: message, fileCount };
+    const result = { branch: branch.name, oid: branch.oid, summary: message, fileCount };
+    publications.push(result);
+    lastRequest = request;
+    return result;
   };
-  return { git, a, b, otherClient: { stage } };
+  return { git, a, b, otherClient: { stage }, publications };
 }
 
 it.each(["Commit", "Amend"])(
@@ -423,6 +433,9 @@ it.each(["Commit", "Amend"])(
       "b.txt",
     ]);
     await expect.element(view.getByText(/index or selected contents changed/u)).toBeVisible();
+    await expect
+      .element(view.getByRole("button", { name: `Retry ${action}`, exact: true }))
+      .not.toBeInTheDocument();
 
     await expect.element(box("a.txt")).toBeChecked();
     await expect.element(box("b.txt")).not.toBeChecked();
@@ -435,6 +448,146 @@ it.each(["Commit", "Amend"])(
     expect(fresh.branch.oid).not.toBe(original.oid);
     expect(fresh.branch.ahead).toBe(action === "Amend" ? original.ahead : original.ahead + 1);
     expect([a.head, b.head, b.worktree]).toEqual(["selected a", "original b", "later unstaged b"]);
+  },
+);
+
+it.each(["Commit", "Amend"])(
+  "%s recovers the original receipt after two lost replies without publishing the other hunk",
+  async (action) => {
+    const { git, a, b, publications } = await twoFileRepository();
+    const context = "\n1\n2\n3\n4\n5\n6\n7\n8\n";
+    a.head = "old first" + context + "old last\n";
+    const firstHunk = (a.index = "new first" + context + "old last\n");
+    const bothHunks = (a.worktree = "new first" + context + "new last\n");
+    b.worktree = b.head;
+    const reviewed = await git.status("p", "manual");
+    const tree = JSON.stringify([firstHunk, b.head]);
+    const amend = action === "Amend";
+    const message = "Record the first hunk";
+    const request = ["p", message, amend, reviewed.branch, tree];
+    const select = vi.spyOn(git, "selectCommitTree");
+    const stage = vi.spyOn(git, "stage");
+    const unstage = vi.spyOn(git, "unstage");
+    const push = vi.spyOn(git, "push");
+    const hostCommit = git.commit.bind(git);
+    const commit = vi
+      .spyOn(git, "commit")
+      .mockImplementationOnce(async (...args) => {
+        await hostCommit(...args);
+        throw new Error("Commit reply lost");
+      })
+      .mockImplementationOnce(async (...args) => {
+        await hostCommit(...args);
+        throw new SessionCommandError({
+          code: "unconfirmed",
+          message: "Receipt still unconfirmed",
+        });
+      });
+    const { view } = await setup(git);
+    await expect.element(box("a.txt")).toBeVisible();
+    expect(box("a.txt").element()).toHaveProperty("indeterminate", true);
+    if (amend) await view.getByRole("checkbox", { name: "Amend" }).click();
+    await view.getByRole("textbox").fill(message);
+    await view.getByRole("button", { name: "Commit", exact: true }).click();
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Commit reply lost");
+    expect(publications).toHaveLength(1);
+    const receipt = publications[0]!;
+    expect(receipt.oid).not.toBe(reviewed.branch.oid);
+    expect(commit.mock.calls).toEqual([request]);
+    expect(select.mock.calls).toEqual([
+      ["p", [], [], reviewed.reviewId, reviewed.branch, null],
+      ["p", [], [], reviewed.reviewId, reviewed.branch, { before: tree, after: tree }],
+    ]);
+    expect([a.head, a.index, a.worktree]).toEqual([firstHunk, firstHunk, bothHunks]);
+    select.mockClear();
+    stage.mockClear();
+    unstage.mockClear();
+    const status = vi.spyOn(git, "status");
+    notifyGitRefresh("p", "editorSaved");
+    await vi.waitFor(() => expect(status).toHaveBeenCalledWith("p", "editorSaved", true));
+    // Follow the available action after refresh, including the ordinary Commit that caused the regression.
+    await view
+      .getByRole("button", {
+        name: new RegExp(`^(?:Commit|Retry ${action})$`, "u"),
+        disabled: false,
+      })
+      .click();
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Receipt still unconfirmed");
+    expect({ publications: publications.length, head: a.head }).toEqual({
+      publications: 1,
+      head: firstHunk,
+    });
+    await view.unmount();
+
+    // The repository still has the second hunk even if the reopened panel cannot show the form.
+    status.mockRejectedValueOnce(new Error("Status temporarily unavailable"));
+    const reopened = await setup(git);
+    await expect
+      .element(reopened.view.getByRole("alert"))
+      .toHaveTextContent("Status temporarily unavailable");
+    await expect.element(reopened.view.getByRole("textbox")).not.toBeInTheDocument();
+    const retry = reopened.view.getByRole("button", { name: `Retry ${action}`, exact: true });
+    await retry.click();
+    const feedback = amend ? "Amended the last commit on main" : "Committed 1 file to main";
+    await vi.waitFor(() => expect(reopened.toast).toHaveBeenCalledWith(feedback + ": " + message));
+    expect(commit.mock.calls).toEqual([request, request, request]);
+    expect(commit.mock.settledResults.at(-1)).toEqual({ type: "fulfilled", value: receipt });
+    expect(publications).toEqual([receipt]);
+    const current = await git.status("p", "manual");
+    expect(current.branch.oid).toBe(receipt.oid);
+    expect(current.entries).toEqual([expect.objectContaining({ path: "a.txt", staged: false })]);
+    expect([a.head, a.index, a.worktree]).toEqual([firstHunk, firstHunk, bothHunks]);
+    expect(select).not.toHaveBeenCalled();
+    expect(stage).not.toHaveBeenCalled();
+    expect(unstage).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    await expect.element(retry).not.toBeInTheDocument();
+  },
+);
+
+it.each(["Commit", "Amend"])(
+  "%s releases an uncertain submission after a definite refusal and accepts a new selection",
+  async (action) => {
+    const { git, a, b, publications } = await twoFileRepository();
+    const commit = vi
+      .spyOn(git, "commit")
+      .mockRejectedValueOnce(
+        new SessionCommandError({ code: "timed_out", message: "Commit timed out" }),
+      )
+      .mockRejectedValueOnce(
+        new SessionCommandError({ code: "not_allowed", message: "Commit definitely refused" }),
+      );
+    const select = vi.spyOn(git, "selectCommitTree");
+    const push = vi.spyOn(git, "push");
+    const { view, toast } = await setup(git);
+    const button = view.getByRole("button", { name: "Commit", exact: true });
+    const retry = view.getByRole("button", { name: `Retry ${action}`, exact: true });
+    const amend = action === "Amend";
+    if (amend) await view.getByRole("checkbox", { name: "Amend" }).click();
+    await view.getByRole("textbox").fill("First attempt");
+    await button.click();
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Commit timed out");
+    await retry.click();
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Commit definitely refused");
+    await expect.element(retry).not.toBeInTheDocument();
+    expect(publications).toHaveLength(0);
+    expect(commit.mock.calls[1]).toEqual(commit.mock.calls[0]);
+    expect(select).toHaveBeenCalledTimes(2);
+    await box("b.txt").click();
+    await view.getByRole("textbox").fill("Only a this time");
+    await button.click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect(select).toHaveBeenCalledTimes(4);
+    expect(commit.mock.calls[2]).toEqual([
+      "p",
+      "Only a this time",
+      amend,
+      commit.mock.calls[0]?.[3],
+      JSON.stringify([a.worktree, b.head]),
+    ]);
+    expect(publications).toHaveLength(1);
+    expect([a.head, b.head]).toEqual(["selected a", "original b"]);
+    expect(push).not.toHaveBeenCalled();
   },
 );
 
