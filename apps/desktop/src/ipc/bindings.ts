@@ -2346,8 +2346,13 @@ export type GitCommittedComparisonView = {
 	mergeBase: string,
 	head: string,
 	files: GitCommittedEntryView[],
-	/**  Changed files Git listed, including those omitted from `files`. */
+	/**
+	 *  Changed files Git listed, including those omitted from `files`. A lower bound when
+	 *  `total_known` is false.
+	 */
 	totalFiles: number,
+	/**  False when the listing reached its byte limit: more changed files exist than counted. */
+	totalKnown: boolean,
 	/**  `files` omits changed files past the listing limit. */
 	truncated: boolean,
 };

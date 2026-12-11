@@ -168,12 +168,17 @@ function CheckoutResult({
           ) : (
             <>
               {!committed.files.length && <p>No committed changes relative to the base.</p>}
-              {committed.truncated && (
-                <output>
-                  Showing the first {committed.files.length} of {committed.totalFiles} changed
-                  files.
-                </output>
-              )}
+              {committed.truncated &&
+                (committed.totalKnown ? (
+                  <output>
+                    Showing the first {committed.files.length} of {committed.totalFiles} changed
+                    files.
+                  </output>
+                ) : (
+                  <output>
+                    Showing the first {committed.files.length} files. More changed files exist.
+                  </output>
+                ))}
               <ul aria-label="Committed files">
                 {committed.files.map((entry, index) => (
                   <li key={String(index) + entry.path}>

@@ -322,8 +322,11 @@ pub(crate) struct GitCommittedComparisonView {
     merge_base: String,
     head: String,
     files: Vec<GitCommittedEntryView>,
-    /// Changed files Git listed, including those omitted from `files`.
+    /// Changed files Git listed, including those omitted from `files`. A lower bound when
+    /// `total_known` is false.
     total_files: u32,
+    /// False when the listing reached its byte limit: more changed files exist than counted.
+    total_known: bool,
     /// `files` omits changed files past the listing limit.
     truncated: bool,
 }
@@ -343,6 +346,7 @@ impl From<tauminus_app::CommittedComparison> for GitCommittedComparisonView {
                 })
                 .collect(),
             total_files: u32::try_from(comparison.total_files).unwrap_or(u32::MAX),
+            total_known: comparison.total_known,
             truncated: comparison.truncated,
         }
     }

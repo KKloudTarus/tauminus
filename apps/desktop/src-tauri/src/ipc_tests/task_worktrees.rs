@@ -1212,6 +1212,7 @@ fn committed_task_comparison_lists_every_file_and_previews_one_at_a_time() {
     let files = result["files"].as_array().unwrap();
     assert_eq!(files.len(), 134);
     assert_eq!(result["totalFiles"], 134);
+    assert_eq!(result["totalKnown"], true);
     assert_eq!(result["truncated"], false);
     let by_path = |name: &str| files.iter().find(|f| f["path"] == name).unwrap();
     assert_eq!(
@@ -1295,6 +1296,7 @@ fn committed_task_listing_is_one_git_diff_and_reports_files_past_the_limit() {
         let listed = checked.committed_diff("comparison-base").await.unwrap();
         assert_eq!(listed.files.len(), tauminus_app::MAX_COMMITTED_FILES);
         assert_eq!(listed.total_files, total);
+        assert!(listed.total_known);
         assert!(listed.truncated);
         assert_eq!(listed.files[0].path, "f00000.txt");
         // 1002 files cost one `git diff`, whatever the file count.

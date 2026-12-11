@@ -32,10 +32,34 @@ pub struct CommittedComparison {
     pub head: String,
     /// Changed files in Git order, at most `MAX_COMMITTED_FILES`.
     pub files: Vec<CommittedEntry>,
-    /// Changed files Git listed. Past the listing byte limit this counts complete records only.
+    /// Changed files Git listed. Past the listing byte limit this counts complete records only,
+    /// a lower bound, and `total_known` is false.
     pub total_files: usize,
+    /// Whether `total_files` is every changed file: false when the listing reached its byte limit.
+    pub total_known: bool,
     /// Set when `files` omits changed files.
     pub truncated: bool,
+}
+
+impl CommittedComparison {
+    /// A listing of `total_files` complete records, `files` the first of them. A `capped`
+    /// listing stopped at its byte limit, so more files exist than it counted.
+    fn listed(
+        merge_base: String,
+        head: String,
+        files: Vec<CommittedEntry>,
+        total_files: usize,
+        capped: bool,
+    ) -> Self {
+        Self {
+            merge_base,
+            head,
+            truncated: capped || total_files > files.len(),
+            files,
+            total_files,
+            total_known: !capped,
+        }
+    }
 }
 
 /// The preview of one committed file.
@@ -106,13 +130,13 @@ impl GitChanges {
         let (files, total_files, capped) =
             host.committed_listing(&range.ancestor, &range.head).await?;
         host.confirm_range(&range).await?;
-        Ok(CommittedComparison {
-            merge_base: range.ancestor,
-            head: range.head,
-            truncated: capped || total_files > files.len(),
+        Ok(CommittedComparison::listed(
+            range.ancestor,
+            range.head,
             files,
             total_files,
-        })
+            capped,
+        ))
     }
 
     /// Read one committed file against `base`, with the 2 MiB per-file limit.
@@ -424,6 +448,23 @@ mod tests {
         );
         // The same bytes from a listing that was not cut are malformed.
         assert!(committed_entries(listing, false, OsFamily::Posix).is_err());
+    }
+
+    #[test]
+    fn a_listing_cut_at_its_byte_cap_reports_its_total_as_unknown() {
+        let listing = b"1\t1\ta.txt\x002\t0\tb.txt\x003\t1\tc.t";
+        let (files, total) = committed_entries(listing, true, OsFamily::Posix).unwrap();
+        let cut = CommittedComparison::listed("base".into(), "head".into(), files, total, true);
+        assert_eq!(cut.total_files, 2);
+        assert!(!cut.total_known, "two complete records are a lower bound");
+        assert!(cut.truncated);
+        // A complete listing knows its total, whether or not every file is returned.
+        let whole = b"1\t1\ta.txt\x002\t0\tb.txt\x00";
+        let (files, total) = committed_entries(whole, false, OsFamily::Posix).unwrap();
+        let listed = CommittedComparison::listed("base".into(), "head".into(), files, total, false);
+        assert!(listed.total_known);
+        assert!(!listed.truncated);
+        assert_eq!(listed.total_files, 2);
     }
 
     #[test]

@@ -752,6 +752,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       head: "head",
       files: [],
       totalFiles: 0,
+      totalKnown: true,
       truncated: false,
     }),
     taskCommittedFile: async () => fail("invalid_argument", "This file has no committed change."),

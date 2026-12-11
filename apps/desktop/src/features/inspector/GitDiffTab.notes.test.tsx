@@ -833,6 +833,7 @@ describe("GitDiffTab diff line notes", () => {
         mergeBase: ancestor,
         head: s.branch.slice("task/".length),
         totalFiles: 3,
+        totalKnown: true,
         truncated: false,
         files: ["same.txt", "next.txt", "unnoted.txt"].map((path) => ({
           path,

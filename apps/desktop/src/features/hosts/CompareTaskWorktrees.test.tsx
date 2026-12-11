@@ -70,6 +70,7 @@ function receiver() {
       mergeBase: "ancestor",
       head: s.identity,
       totalFiles: 1,
+      totalKnown: true,
       truncated: false,
       files: [
         {
@@ -221,6 +222,7 @@ it("lists every committed file and loads one preview at a time", async () => {
     mergeBase: "ancestor",
     head: s.identity,
     totalFiles: 1002,
+    totalKnown: true,
     truncated: true,
     files: [
       { path: "huge.txt", stats: { ...stats, additions: 16000 }, unavailable: null },
@@ -300,6 +302,36 @@ it("lists every committed file and loads one preview at a time", async () => {
   await list.getByRole("button", { name: "small-128.txt", exact: true }).click();
   await pane.getByRole("button", { name: "Add note on line 1", exact: true }).click();
   await expect.element(pane.getByText("small-128.txt · New line 1")).toBeVisible();
+});
+
+it("says more files exist when the listing stopped at its byte limit", async () => {
+  const reads = receiver();
+  reads.taskStatus.mockImplementation(async (s) => ({ ...status(s), entries: [] }));
+  const stats = { additions: 1, deletions: 0, binary: false };
+  // The listing was cut: 2 complete records are a lower bound, not the total.
+  reads.taskCommittedDiff.mockImplementation(async (s) => ({
+    mergeBase: "ancestor",
+    head: s.identity,
+    totalFiles: 2,
+    totalKnown: false,
+    truncated: true,
+    files: ["a.txt", "b.txt"].map((path) => ({ path, stats, unavailable: null })),
+  }));
+  await render(
+    <CompareTaskWorktrees
+      entries={[first, second]}
+      project={project}
+      shell={reads.shell}
+      onClose={() => {}}
+    />,
+  );
+  await page.getByRole("textbox", { name: "Base branch for committed changes" }).fill("main");
+  await page.getByRole("button", { name: "Refresh comparison" }).click();
+  const pane = page.getByRole("region", { name: first.branch });
+  await expect
+    .element(pane.getByText("Showing the first 2 files. More changed files exist."))
+    .toBeVisible();
+  await expect.element(pane.getByText(/of 2 changed files/)).not.toBeInTheDocument();
 });
 
 it("asks for a refresh when a file was read from a branch that moved after the comparison", async () => {
