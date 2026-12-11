@@ -7,6 +7,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,6 +15,7 @@ import {
 } from "react";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
+import { projectFileActions } from "@/features/editor/project-file-actions.ts";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import { WebPreview } from "@/features/preview/WebPreview.tsx";
 import { CapturesPanel } from "@/features/triggers/CapturesPanel.tsx";
@@ -191,15 +193,38 @@ export function Root({
   );
   const filesBehind = useSyncExternalStore(shell.subscribe, () => shell.getState().filesBehind);
   const keptFiles = useSyncExternalStore(shell.subscribe, () => shell.getState().fileTabs);
-  /** How the Inspector opens a file of the shown project, with all its actions. */
-  const fileOpener = useRef<((path: string) => void) | undefined>(undefined);
-  const openFromTab = useCallback((path: string) => fileOpener.current?.(path), []);
   const viewKey =
     active?.diff || active?.kind === "preview"
       ? JSON.stringify([active.id, active.diff?.revision ?? active.previewRevision])
       : undefined;
   const [fileOverView, setFileOverView] = useState<string>();
   if (fileOverView && fileOverView !== viewKey) setFileOverView(undefined);
+  const openFromTab = useCallback(
+    (path: string) => {
+      if (!project || !editor || !inspector) return;
+      const current = () => {
+        const shown = shell.tabs.selectedProject();
+        return (
+          shown?.id === project.id &&
+          shown.host === project.host &&
+          shown.path === project.path &&
+          shell.workspace.activeTab?.id === activeTabId &&
+          shell.tabs.openFiles(project.id).includes(path)
+        );
+      };
+      void editor
+        .openTab(project.id, path, async () => {
+          const context = await inspector.client.context(project.id);
+          if (!current()) return undefined;
+          const files = projectFileActions(shell, { project, client: inspector.client, context });
+          return files.editorRequest(editor, path);
+        })
+        .catch((error: unknown) => {
+          if (current()) shell.toast(messageOf(error));
+        });
+    },
+    [project, editor, inspector, shell, activeTabId],
+  );
   // On phones the project editor lives in More > Files. A diff can still open its file here.
   // On the desktop a picked terminal tab sends the file behind it, until its file tab is picked.
   const behind =
@@ -228,10 +253,13 @@ export function Root({
       tabs: strip,
       onShow: (path) => {
         showFile();
-        if (path !== open) openFromTab(path);
-        else shell.focusActivePane();
+        openFromTab(path);
+        if (path === open) shell.focusActivePane();
       },
-      onHide: () => shell.tabs.setFileBehind(projectId, true),
+      onHide: () => {
+        store.cancelTabOpen(projectId);
+        shell.tabs.setFileBehind(projectId, true);
+      },
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
@@ -245,6 +273,10 @@ export function Root({
     };
   };
   const projectId = project?.id;
+  useLayoutEffect(() => {
+    if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
+    return undefined;
+  }, [projectId, editor, phone]);
   const openPath = fileDoc?.path;
   // A file opened is the preview tab, unless it is kept already; edited or
   // saved, it is kept.
@@ -533,7 +565,6 @@ export function Root({
               shell={shell}
               visible={!startOpen}
               onOpenFile={showFile}
-              fileOpenerRef={fileOpener}
               {...(editor ? { editor } : {})}
             />
           ) : undefined

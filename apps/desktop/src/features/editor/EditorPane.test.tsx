@@ -56,6 +56,26 @@ it("opens a file over the work area with its language and facts in the status ba
   expect(position?.isConnected).toBe(true);
 });
 
+it("keeps the last file tab when an earlier connection lookup finishes late", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  let release!: () => void;
+  const pending = f.store.openTab(
+    "p",
+    "notes.txt",
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve(f.request("notes.txt"));
+      }),
+  );
+  await f.store.openTab("p", "src/app.ts", async () => f.request("src/app.ts"));
+  await expect.element(textbox("src/app.ts")).toBeVisible();
+  release();
+  await pending;
+  expect(f.client.read).not.toHaveBeenCalledWith("p", "notes.txt", expect.anything());
+  expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(SOURCE);
+});
+
 it("updates the cursor position without recomputing document actions on each input", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

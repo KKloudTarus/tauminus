@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import type { Seed } from "../src/ipc/fake-seed.ts";
 import { frame, palette, settings } from "./pages/index.ts";
@@ -105,22 +105,52 @@ test("keeps project file tabs reachable before its first terminal", async ({ pag
   await beta.dblclick();
   await row(page, "alpha.txt").click();
   await expect(work.tabs).toHaveText(["beta.txt", "alpha.txt"]);
+  await text(page, "alpha.txt").fill("site alpha");
+  await expect(editor(page, "alpha.txt").getByText(/^Saved /u)).toBeVisible();
+  await expect(alpha).toHaveAccessibleName("alpha.txt, file");
   await beta.click();
   await expect(text(page, "beta.txt")).toBeFocused();
+  await text(page, "beta.txt").fill("site beta");
+  await expect(editor(page, "beta.txt").getByText(/^Saved /u)).toBeVisible();
   await work.project("Home").click();
   await expect(work.fileTab()).toHaveCount(0);
   await expect(work.terminalInput).toBeFocused();
+  await expect(inspector(page).getByRole("tree", { name: "Files in Home" })).toBeVisible();
+  await page.getByRole("button", { name: "Hide Inspector" }).click();
   await work.project("site").click();
   await expect(beta).toHaveAttribute("aria-selected", "true");
-  await expect(text(page, "beta.txt")).toBeFocused();
-  await work.tabList.getByRole("button", { name: "Close beta.txt" }).click();
+  await expect(text(page, "beta.txt")).toHaveText("site beta");
+  // Make both choices in one browser turn while alpha's connection lookup is pending.
+  const pickAfterAlpha = async (next: Locator) => {
+    await alpha.evaluate(
+      (first, second) => {
+        first.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        second.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      },
+      await next.elementHandle(),
+    );
+  };
+  await pickAfterAlpha(beta);
+  await expect(beta).toHaveAttribute("aria-selected", "true");
+  await expect(text(page, "beta.txt")).toHaveText("site beta");
+  await pickAfterAlpha(work.project("Home"));
+  await expect(work.terminalInput).toBeFocused();
+  await expect(work.fileTab()).toHaveCount(0);
+  await work.project("site").click();
+  await expect(beta).toHaveAttribute("aria-selected", "true");
+  await expect(text(page, "beta.txt")).toHaveText("site beta");
+  await alpha.click();
   await expect(alpha).toHaveAttribute("aria-selected", "true");
-  await expect(text(page, "alpha.txt")).toBeFocused();
+  await expect(text(page, "alpha.txt")).toHaveText("site alpha");
   await work.tabList.getByRole("button", { name: "Close alpha.txt" }).click();
+  await expect(beta).toHaveAttribute("aria-selected", "true");
+  await expect(text(page, "beta.txt")).toHaveText("site beta");
+  await work.tabList.getByRole("button", { name: "Close beta.txt" }).click();
   await expect(work.tabs).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Open terminal", exact: true })).toBeVisible();
 
   // Starting this project's first terminal selects it and keeps the open file available.
+  await page.getByRole("button", { name: "Show Inspector" }).click();
   await row(page, "alpha.txt").click();
   await page.getByRole("button", { name: "New tab", exact: true }).click();
   await work.launcher

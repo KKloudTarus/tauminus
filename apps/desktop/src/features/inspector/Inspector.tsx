@@ -11,10 +11,9 @@ import {
   useState,
   useSyncExternalStore,
   type KeyboardEvent,
-  type RefObject,
 } from "react";
 import { useFrame } from "@/app/Frame.tsx";
-import { sharedQueue } from "@/features/files/shared-queue.ts";
+import { projectFileActions } from "@/features/editor/project-file-actions.ts";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Menu, type MenuEntry } from "@/design/Menu.tsx";
 import {
@@ -112,15 +111,12 @@ export function Inspector({
   visible,
   editor,
   onOpenFile,
-  fileOpenerRef,
   phone,
   screenTab,
 }: {
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
-  /** Filled with the way this Inspector opens a file of its project in the editor. */
-  fileOpenerRef?: RefObject<((path: string) => void) | undefined>;
   store: InspectorStore;
   project: ProjectView | undefined;
   shell: Workbench;
@@ -206,7 +202,6 @@ export function Inspector({
           visible={active}
           refreshContext={() => setContextTick((t) => t + 1)}
           {...(onOpenFile ? { onOpenFile } : {})}
-          {...(fileOpenerRef ? { fileOpenerRef } : {})}
           {...(editor ? { editor } : {})}
         />
       )}
@@ -232,14 +227,12 @@ function TreePane({
   refreshContext,
   editor,
   onOpenFile,
-  fileOpenerRef,
   phone,
   screenTab,
 }: {
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
-  fileOpenerRef?: RefObject<((path: string) => void) | undefined>;
   gitClient: GitClient | undefined;
   portsSelected: boolean;
   portScan: ReturnType<typeof usePortScan>;
@@ -442,10 +435,7 @@ function TreePane({
   );
   const tabbableTab = tab;
   const root = state.folders.get("");
-  const host = tree.project.host
-    ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
-      "Saved host")
-    : "This computer";
+  const { host, download, viewInTerminal, editorRequest } = projectFileActions(shell, tree);
   useEffect(() => {
     if (visible && tab === "files") void tree.load();
     else if (visible) tree.suspend();
@@ -457,33 +447,6 @@ function TreePane({
   if (fileActions.editAnchor === "" && !rootOpen) setRootOpen(true);
   // A file opens over the work area in the editor; a narrow window's sheet
   // goes away so it shows. Without an editor it opens in the preview.
-  /** Queues a file of the project to the download folder, as the transfer queue shows. */
-  const download = tree.client.download
-    ? async (file: string) => {
-        const id = await tree.client.download!(tree.project.id, file, {
-          host: tree.project.host,
-          root: tree.project.path,
-          context: tree.context,
-        });
-        if (id != null) {
-          shell.toast("Download queued.");
-          if (shell.files)
-            void sharedQueue(shell.files, (retry) =>
-              shell.hostActions.unlockVaultThen(retry),
-            ).refreshQueue();
-        }
-      }
-    : undefined;
-  /** Shows a project file in a new terminal of its host, through the pager. */
-  const viewInTerminal = async (file: string) => {
-    const { project } = tree;
-    const reader = await tree.client.preparePager?.(project.id, {
-      host: project.host,
-      root: project.path,
-      context: tree.context,
-    });
-    shell.terminalTools.openFileInTerminal(project, file, reader ?? null);
-  };
   const openFile = (file: string, edit = false) => {
     if (!editor || (!phone && preferences.preview && !edit)) {
       setPreview({ path: file, diff: false });
@@ -491,47 +454,9 @@ function TreePane({
     }
     setPreview(undefined);
     onOpenFile?.();
-    editor.open({
-      projectId: tree.project.id,
-      projectName: tree.project.name,
-      host,
-      hostId: tree.project.host,
-      scope: { host: tree.project.host, root: tree.project.path, context: tree.context },
-      files: tree.client,
-      path: file,
-      openInTerminal: async () => {
-        const { project } = tree;
-        const generation = editor.getSnapshot().docs.get(project.id)?.generation;
-        const pane = shell.workspace.activeTab;
-        const reader = await tree.client.preparePager?.(project.id, {
-          host: project.host,
-          root: project.path,
-          context: tree.context,
-        });
-        const current = editor.getSnapshot().docs.get(project.id);
-        if (
-          !current ||
-          current.generation !== generation ||
-          shell.workspace.activeTab?.id !== pane?.id ||
-          shell.workspace.activeTab?.focused !== pane?.focused
-        )
-          return;
-        const opened = shell.terminalTools.openFileInTerminal(project, file, reader ?? null);
-        if (opened.ok) await editor.close(project.id);
-      },
-      ...(download ? { download: () => download(file) } : {}),
-    });
+    editor.open(editorRequest(editor, file));
     if (!phone) frame.dismiss();
   };
-  // A file tab opens its file the same way, with its terminal and download
-  // actions. After every render, so it always opens with the current tree.
-  useEffect(() => {
-    if (!fileOpenerRef) return undefined;
-    fileOpenerRef.current = (file) => openFile(file, true);
-    return () => {
-      fileOpenerRef.current = undefined;
-    };
-  });
   // Filtering/collapse may remove the focused row. Keep roving focus on a visible ancestor.
   const focusPath =
     !selected || rows.some((r) => r.path === selected)

@@ -393,7 +393,7 @@ export class EditorStore {
   /** The write in flight for a project, until it settles. */
   readonly #writing = new Map<string, Promise<boolean>>();
   /** Only the most recent navigation may resume after a project write. */
-  readonly #waiting = new Map<string, symbol>();
+  readonly #waiting = new Map<string, { kind: "write" | "connection" }>();
   /** What a save compares the file with: the last confirmed save, or the open. */
   readonly #baselines = new Map<string, InspectorExpected>();
   /** A pending automatic save, 900 ms after the last change. */
@@ -554,15 +554,45 @@ export class EditorStore {
     return this.#editor;
   }
 
-  /** Claim the pending navigation after a write, unless a later request replaced it. */
-  #deferNavigation(projectId: string): () => boolean {
-    const intent = Symbol();
+  /** Claim a pending navigation unless a later open or close replaced it. */
+  #deferNavigation(projectId: string, kind: "write" | "connection" = "write"): () => boolean {
+    const intent = { kind };
     this.#waiting.set(projectId, intent);
     return () => {
       if (this.#waiting.get(projectId) !== intent) return false;
       this.#waiting.delete(projectId);
       return true;
     };
+  }
+
+  /**
+   * A kept tab may need to verify its connection before opening. A newer
+   * navigation wins even if the older connection lookup finishes last.
+   */
+  async openTab(
+    projectId: string,
+    path: string,
+    resolve: () => Promise<OpenRequest | undefined>,
+  ): Promise<void> {
+    const current = this.#sources.get(projectId);
+    if (current?.path === path) {
+      this.open(current);
+      return;
+    }
+    const latest = this.#deferNavigation(projectId, "connection");
+    let request: OpenRequest | undefined;
+    try {
+      request = await resolve();
+    } catch (error) {
+      if (latest()) throw error;
+      return;
+    }
+    if (latest() && request) this.open(request);
+  }
+
+  /** Leaving the tab's work area invalidates an outstanding connection lookup. */
+  cancelTabOpen(projectId: string): void {
+    if (this.#waiting.get(projectId)?.kind === "connection") this.#waiting.delete(projectId);
   }
 
   /**
