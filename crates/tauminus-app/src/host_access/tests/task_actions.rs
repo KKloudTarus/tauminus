@@ -17,7 +17,7 @@ struct SavedProjects {
     commands: Arc<StdMutex<Vec<String>>>,
     spans: Arc<StdMutex<Vec<usize>>>,
     /// Holds taken so far.
-    holds: std::sync::atomic::AtomicUsize,
+    holds: AtomicUsize,
     /// From this hold on, the held list no longer has the project, as when another window
     /// removed it after the reads that do not hold the list.
     gone_from_hold: StdMutex<Option<usize>>,
@@ -162,7 +162,7 @@ impl SshTask {
             list: StdMutex::default(),
             commands: Arc::clone(&rig.conn.commands),
             spans: Arc::clone(&spans),
-            holds: std::sync::atomic::AtomicUsize::default(),
+            holds: AtomicUsize::default(),
             gone_from_hold: StdMutex::default(),
         });
         let mut list = ProjectList::default();

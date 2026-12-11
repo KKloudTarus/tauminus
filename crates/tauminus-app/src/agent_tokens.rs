@@ -649,13 +649,13 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
         match tag {
             "me" => me = Some(rest),
             "from" => from = Some(rest),
-            "os" => return OtherUsers::Unknown,
             "nss-read" => nss_read = true,
             "nss" => nss_local &= local_sources(rest),
             "uidmin" => uid_min = rest.trim().parse::<u64>().ok().or(uid_min),
             "who" => sessions.push(rest),
             "user" => accounts.push(rest),
             "" => {}
+            // `os darwin`, or a line Tauminus does not understand.
             _ => return OtherUsers::Unknown,
         }
     }

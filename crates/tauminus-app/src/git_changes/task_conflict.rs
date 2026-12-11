@@ -40,6 +40,10 @@ impl GitChanges {
 }
 
 impl GitHost<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one review: each check feeds the preview the approval must match, then two guarded writes"
+    )]
     async fn review_conflict(
         &self,
         path: &str,

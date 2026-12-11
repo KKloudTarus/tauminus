@@ -962,7 +962,7 @@ fn the_write_script_refuses_a_folder_others_can_change() {
             stderr.contains("can be written by other accounts"),
             "{stderr}"
         );
-        assert!(left_in(home.path()).is_empty(), "{open:o}");
+        assert_eq!(left_in(home.path()), Vec::<String>::new(), "{open:o}");
     }
 
     // Owned by another account: this account's `id -u` says another number.
@@ -976,7 +976,7 @@ fn the_write_script_refuses_a_folder_others_can_change() {
     let (code, stderr) = write_script(home.path(), Some(bin.path()), &contents);
     assert_eq!(code, Some(71));
     assert!(stderr.contains("owned by another account"), "{stderr}");
-    assert!(left_in(home.path()).is_empty());
+    assert_eq!(left_in(home.path()), Vec::<String>::new());
 
     // A folder that is a link is refused too.
     let home = tempfile::tempdir().unwrap();
