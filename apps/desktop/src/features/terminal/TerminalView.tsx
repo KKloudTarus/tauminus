@@ -39,8 +39,12 @@ interface TerminalViewProps {
   onZoom?: ((direction: -1 | 1) => void) | undefined;
 }
 
-/** The host's padding above and beside the cells; the completion layer copies it. */
-const HOST_PAD = "px-3 pt-2";
+/**
+ * The host's padding above and beside the cells; the completion layer copies it.
+ * None at the right: xterm keeps its scrollbar's width there (14 px) beside
+ * the last column, so the text sits as far from the right edge as from the left.
+ */
+const HOST_PAD = "pl-3 pr-0 pt-2";
 
 /** Shows a terminal. Mounting attaches it; unmounting detaches it and keeps the session. */
 export function TerminalView({
