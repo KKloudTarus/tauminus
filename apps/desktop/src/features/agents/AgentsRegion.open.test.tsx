@@ -749,10 +749,11 @@ describe("opening an Agents row", () => {
     expect(app.runtimeTabs.openTab(host.id, second)).toBeUndefined();
     held.release();
     await waitFor(() => {
-      expect(app.runtimeTabs.openTab(host.id, first)).toBeDefined();
-      const secondTab = app.runtimeTabs.openTab(host.id, second);
-      expect(secondTab).toBeDefined();
-      expect(app.workspace.activeTab?.id).toBe(secondTab?.id);
+      for (const key of [first, second]) {
+        const tab = app.runtimeTabs.openTab(host.id, key);
+        expect(tab && app.workspace.terminal(tab.focused)?.getStatus().kind).toBe("running");
+      }
+      expect(app.workspace.activeTab?.id).toBe(app.runtimeTabs.openTab(host.id, second)?.id);
     });
     expect(app.getState().notificationTarget).toBeUndefined();
     expect(scan).toHaveBeenCalledOnce();
