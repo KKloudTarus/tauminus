@@ -1222,7 +1222,10 @@ fn orchestrated_worktree_creation_verifies_grant_scope_and_revocation() {
     )
     .unwrap_err();
     assert_eq!(cross_project["code"], "not_allowed");
-    assert!(run_test_git(&other_root, &["branch", "--list", "task/worker-other"]).is_empty());
+    assert_eq!(
+        run_test_git(&other_root, &["branch", "--list", "task/worker-other"]).as_slice(),
+        b""
+    );
 
     // Revoking the grant blocks subsequent orchestrated worktree creation.
     assert_eq!(

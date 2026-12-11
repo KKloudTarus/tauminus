@@ -1391,6 +1391,16 @@ pub(crate) struct AgentKeyView {
     pub(crate) runtime_id: String,
 }
 
+/// The session the caller can attach and its current access when orchestration was requested.
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentStartResultView {
+    #[serde(flatten)]
+    key: AgentKeyView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orchestration_active: Option<bool>,
+}
+
 impl From<&SessionKey> for AgentKeyView {
     fn from(key: &SessionKey) -> Self {
         Self {
@@ -1963,13 +1973,14 @@ pub(crate) async fn agent_start<R: tauri::Runtime>(
     state_db: State<'_, crate::settings::StateDb>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
     request: AgentStartView,
-) -> Result<AgentKeyView, CommandError> {
+) -> Result<AgentStartResultView, CommandError> {
     let mut request: StartRequest = request.try_into()?;
     let host = request.host.clone();
     let link = launch_link(&hosts, &links, &host).await?;
     let store = state_db.store.as_ref().ok();
     request.mode = resolved_host_mode(store, &host).await;
-    let checked = if request.orchestration.is_some() {
+    let requested_access = request.orchestration.is_some();
+    let checked = if requested_access {
         Some(
             consent::approve_parent(&app, &agents, projects.projects()?, &mut request, store)
                 .await?,
@@ -1999,7 +2010,11 @@ pub(crate) async fn agent_start<R: tauri::Runtime>(
     .await
     .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
-    Ok((&started?).into())
+    let key = started?;
+    Ok(AgentStartResultView {
+        key: (&key).into(),
+        orchestration_active: requested_access.then(|| agents.sessions.orchestration_active(&key)),
+    })
 }
 
 async fn serve_run_requests<R: tauri::Runtime>(

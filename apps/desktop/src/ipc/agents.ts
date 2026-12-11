@@ -12,6 +12,7 @@ import {
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
+  type AgentStartResultView,
   type AgentStartView,
   type CommandError,
   commands,
@@ -30,6 +31,7 @@ export type {
   AgentKeyView,
   AgentListEventView,
   AgentRowView,
+  AgentStartResultView,
   AgentStartView,
   LaunchModeView,
 };
@@ -49,8 +51,8 @@ export interface AgentsClient {
    * depends on the OS is `limited` with the condition.
    */
   capabilities(family?: HostFamilyView): Promise<AgentCapabilitiesView[]>;
-  /** Starts an agent in a new runtime session and answers with its key. */
-  start(request: AgentStartView): Promise<AgentKeyView>;
+  /** Returns the started or recovered session, including access when requested. */
+  start(request: AgentStartView): Promise<AgentStartResultView>;
   orchestrationActive(key: AgentKeyView): Promise<boolean>;
   revokeOrchestration(key: AgentKeyView): Promise<boolean>;
   /**

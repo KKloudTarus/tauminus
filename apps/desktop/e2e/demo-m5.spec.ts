@@ -83,7 +83,9 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
   );
   const waiting = region.getByRole("button", { name: /Codex.*Needs input/u });
   await expect(waiting).toHaveCount(1);
-  await expect(region.getByRole("heading", { name: /^Agents 2 needs? input$/u })).toBeVisible();
+  await expect(
+    region.getByRole("button", { name: "Agents", exact: true }),
+  ).toHaveAccessibleDescription(/2 needs? input/u);
   await expect(
     page
       .getByRole("contentinfo", { name: "Status bar" })
@@ -141,7 +143,9 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
       disagreement: null,
     },
   });
-  await expect(region.getByRole("heading", { name: /^Agents 1 needs? input$/u })).toBeVisible();
+  await expect(
+    region.getByRole("button", { name: "Agents", exact: true }),
+  ).toHaveAccessibleDescription(/1 needs? input/u);
   const completed = region.getByRole("button", { name: /Codex.*Completed/u });
   await expect(completed).toHaveAccessibleName(/Not opened yet/u);
   await completed.click();
@@ -150,7 +154,7 @@ test("M5 keeps the agent across detach, answers its question and opens its compl
   await expect(ui.tabs).toHaveAttribute("aria-selected", "true");
   await expect(completed).not.toHaveAccessibleName(/Not opened yet/u);
   await ui.tabList.getByRole("button", { name: /^More actions/u }).click();
-  await page.getByRole("menuitem", { name: "Session info", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Session Info", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const status = dialog.getByRole("region", { name: "Agent status", exact: true });
   await expect(status.getByRole("heading", { name: "Explain status", exact: true })).toBeVisible();
@@ -196,6 +200,33 @@ async function openWorkerProject(page: Page) {
   return ui;
 }
 
+test("the phone launcher keeps worktree and worker access selected until an agent starts", async ({
+  page,
+}) => {
+  await openWorkerProject(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("navigation", { name: "Workspace views" })
+    .getByRole("button", { name: "Terminal", exact: true })
+    .click();
+  await page.getByRole("button", { name: "New tab", exact: true }).click();
+  const launcher = page.getByRole("main", { name: "New tab" });
+  const consent = launcher.getByRole("checkbox", { name: /Allow worktrees and workers/u });
+  await expect(consent).not.toBeChecked();
+  await consent.click();
+  await expect(consent).toBeChecked();
+  await launcher.getByRole("button", { name: /^Codex\b/u }).click();
+  await expect(launcher).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(async (path) => {
+        const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+        return fakeAgents.starts.map(({ cli, orchestration }) => ({ cli, orchestration }));
+      }, "/src/ipc/fake-agents.ts"),
+    )
+    .toEqual([{ cli: "codex", orchestration: {} }]);
+});
+
 test("the project launcher opts in to worktrees and workers for one tmux run", async ({ page }) => {
   test.slow();
   const ui = await openWorkerProject(page);
@@ -238,12 +269,7 @@ test("the project launcher opts in to worktrees and workers for one tmux run", a
       return Promise.reject(new Error("Request interrupted"));
     };
   }, "/src/ipc/fake-agents.ts");
-  await ui.tabList
-    .getByRole("button", { name: /^More actions/u })
-    .last()
-    .click();
-  await page.getByRole("menuitem", { name: "Session info", exact: true }).click();
-  const dialog = page.getByRole("dialog");
+  const { dialog } = await openSessionAccess(page);
   await expect(dialog.getByRole("alert")).toContainText("Status unavailable");
   await page.evaluate(() => sessionStorage.removeItem("fixture.readGrantError"));
   await dialog.getByRole("button", { name: "Retry checking access" }).click();
@@ -276,7 +302,7 @@ async function openSessionAccess(page: Page) {
     .tabList.getByRole("button", { name: /^More actions/u })
     .last()
     .click();
-  await page.getByRole("menuitem", { name: "Session info", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Session Info", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const close = dialog
     .getByRole("button", { name: "Close", exact: true })
@@ -407,6 +433,21 @@ test("retry attaching a granted parent reuses its original tmux session", async 
   const retry = page.getByRole("menuitem", { name: "Retry attaching Codex", exact: true });
   await expect(retry).toHaveAccessibleDescription(/Worktrees and workers enabled/u);
   await expect(codex).toHaveAttribute("aria-disabled", "true");
+  await page.evaluate(async (path) => {
+    const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+    const read = fakeAgents.orchestrationActive.bind(fakeAgents);
+    fakeAgents.orchestrationActive = () => {
+      fakeAgents.orchestrationActive = read;
+      return Promise.reject(new Error("Status unavailable"));
+    };
+  }, "/src/ipc/fake-agents.ts");
+  await retry.click();
+  await expect(page.getByText(/Worktree and worker access could not be verified/u)).toBeVisible();
+  await newTab.click();
+  await expect(retry).toHaveAccessibleDescription(
+    original.runtimeId +
+      " · Worktree and worker access could not be verified. Check Session Info for this session.",
+  );
   await page.evaluate(() => {
     globalThis.tauminusInventory = undefined;
   });
@@ -419,4 +460,85 @@ test("retry attaching a granted parent reuses its original tmux session", async 
   await newTab.click();
   await expect(retry).toHaveCount(0);
   await expect(codex).toBeEnabled();
+});
+
+test("recovering an interrupted parent attaches its original session with access inactive", async ({
+  page,
+}) => {
+  test.slow();
+  const ui = await openWorkerProject(page);
+  const agentsPath = "/src/ipc/fake-agents.ts";
+  await page.evaluate(async (path) => {
+    const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+    const start = fakeAgents.start.bind(fakeAgents);
+    fakeAgents.start = async (request) => {
+      const original = await start(request);
+      await fakeAgents.revokeOrchestration(original);
+      // The remote session survived. The next exact start returns its key.
+      fakeAgents.start = async (retry) => {
+        if (JSON.stringify(retry) !== JSON.stringify(request))
+          throw new Error("Expected the original start request.");
+        fakeAgents.start = start;
+        return { ...original, orchestrationActive: false };
+      };
+      throw new Error("SSH disconnected before worktree and worker access was registered.");
+    };
+  }, agentsPath);
+  const newTab = page.getByLabel("New tab", { exact: true });
+  const choice = page.getByRole("menuitemcheckbox", { name: "Allow worktrees and workers" });
+  const codex = page.getByRole("menuitem", { name: "Codex", exact: true });
+  const sessions = () =>
+    page.evaluate(async (path) => {
+      const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+      return Promise.all(
+        fakeAgents.rows().map(async ({ key }) => ({
+          session: key.runtimeId,
+          active: await fakeAgents.orchestrationActive(key),
+        })),
+      );
+    }, agentsPath);
+  await newTab.click();
+  await choice.click();
+  await codex.click();
+  await expect(page.getByText(/SSH disconnected before worktree and worker access/u)).toBeVisible();
+  const [original] = await sessions();
+  if (!original) throw new Error("Missing the original remote tmux session.");
+  expect(original.active).toBe(false);
+  await newTab.click();
+  await expect(choice).not.toBeChecked();
+  await choice.click();
+  await page.evaluate(() => {
+    globalThis.tauminusInventory = { fail: Array<string>(32).fill("Inventory unavailable") };
+  });
+  await codex.click();
+  await expect(page.getByText(/To retry attaching this session/u)).toBeVisible();
+  await newTab.click();
+  const retry = page.getByRole("menuitem", { name: "Retry attaching Codex", exact: true });
+  const inactive =
+    "Worktree and worker access is inactive. Start a new run and approve access to enable it.";
+  await expect(retry).toHaveAccessibleDescription(original.session + " · " + inactive);
+  await expect(codex).toHaveAttribute("aria-disabled", "true");
+  await page.evaluate(() => {
+    globalThis.tauminusInventory = undefined;
+  });
+  await retry.click();
+  await expect(ui.tabs).toHaveAttribute("data-lifecycle", "persistent");
+  await expect
+    .poll(() => page.evaluate(() => window.tauminusFakeRuntime?.commands() ?? []))
+    .toContain("attach " + original.session);
+  await expect(
+    page.getByText(`Opened Codex session ${original.session}. ${inactive}`, { exact: true }),
+  ).toBeVisible();
+  await expect.poll(sessions).toEqual([original]);
+  await newTab.click();
+  await expect(retry).toHaveCount(0);
+  await expect(choice).not.toBeChecked();
+  await choice.click();
+  await codex.click();
+  await expect
+    .poll(sessions)
+    .toEqual(expect.arrayContaining([original, { session: expect.any(String), active: true }]));
+  const runs = await sessions();
+  expect(runs).toHaveLength(2);
+  expect(new Set(runs.map((run) => run.session)).size).toBe(2);
 });

@@ -116,7 +116,7 @@ fn run_public_cli() {
             .wait_with_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{request}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout.as_slice(), b"");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.len() < 256 && stderr.contains(message), "{stderr:?}");
         assert_eq!(stderr.is_empty(), code == 0);

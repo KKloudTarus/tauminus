@@ -496,6 +496,7 @@ impl TmuxAgentRuntime {
                 Ok(Some(created)) if created.key.host == key.host => {
                     held.settle();
                     return Ok(Some(AgentStarted {
+                        recovered: true,
                         mode: attempt.applied_mode,
                         key: created.key,
                         session: Some(attempt.tokens.session),
@@ -586,8 +587,8 @@ impl TmuxAgentRuntime {
                         cli: attempt.key.cli,
                         folder: attempt.key.folder,
                         project: attempt.key.project,
-                        orchestration: attempt.key.orchestration,
                         started: AgentStarted {
+                            recovered: true,
                             mode: attempt.applied_mode,
                             key: created.key,
                             session: Some(attempt.tokens.session),
@@ -911,6 +912,7 @@ impl TmuxAgentRuntime {
             ));
         }
         Ok(AgentStarted {
+            recovered: false,
             mode: plan.mode,
             key: created.key,
             session: Some(session),

@@ -1400,7 +1400,7 @@ async fn a_parent_retry_preserves_its_root_and_setup() {
 }
 
 #[tokio::test]
-async fn a_checked_parent_retry_after_reconnect_adopts_the_original_process() {
+async fn a_checked_parent_retry_after_reconnect_adopts_the_original_process_without_access() {
     use tauminus_app::ports::{
         BoxFuture, CheckedAgentCheckout, ConnectError, ForwardHandle, SftpPort, SshConnection,
         TerminalStream, TunnelError,
@@ -1439,34 +1439,41 @@ async fn a_checked_parent_retry_after_reconnect_adopts_the_original_process() {
         }
     }
 
-    let world = world();
-    let mut parent = start(AgentCli::Codex, &[]);
-    parent.orchestration = Some(tauminus_app::ports::AgentOrchestration::Parent(
-        tauminus_app::agents::OrchestrationStart {
+    let (sessions, tmux) = use_case(world());
+    let sessions = Arc::new(sessions);
+    let parent = tauminus_app::agents::StartRequest {
+        orchestration: Some(tauminus_app::agents::OrchestrationStart {
             reviewed_launch: Some(reviewed_codex(&[])),
             host_binding: Some("original-login".into()),
             ..Default::default()
-        },
-    ));
-    let checkout = CheckedAgentCheckout::for_test_directory("/srv/web");
-    parent.checked_checkout = Some(
-        checkout
-            .clone()
-            .for_test_connection(Arc::new(Connection), "original-login"),
-    );
-    *world.tmux.lose_reply.lock().unwrap() = true;
-    *world.tmux.lookup_fails.lock().unwrap() = true;
+        }),
+        project: Some(ProjectId::parse("web").unwrap()),
+        ..request()
+    };
+    let checkout = || {
+        CheckedAgentCheckout::for_test_directory("/srv/web")
+            .for_test_connection(Arc::new(Connection), "original-login")
+    };
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
     assert!(matches!(
-        world.runtime.start(&parent).await,
-        Err(AgentRuntimeError::MayExist(_))
+        sessions
+            .start_with_run_receiver(parent.clone(), None, checkout(), [1; 16])
+            .await,
+        Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
     ));
-    let original = world.tmux.made.lock().unwrap()[0].1.key.clone();
-    *world.tmux.lose_reply.lock().unwrap() = false;
-    *world.tmux.lookup_fails.lock().unwrap() = false;
-    parent.checked_checkout =
-        Some(checkout.for_test_connection(Arc::new(Connection), "original-login"));
-    assert_eq!(world.runtime.start(&parent).await.unwrap().key, original);
-    assert_eq!(world.tmux.starts.lock().unwrap().len(), 1);
+    let original = tmux.made.lock().unwrap()[0].1.key.clone();
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    let (recovered, receiver) = sessions
+        .start_with_run_receiver(parent, None, checkout(), [2; 16])
+        .await
+        .unwrap();
+    assert_eq!(recovered, original);
+    assert!(receiver.is_none());
+    assert!(!sessions.orchestration_active(&recovered));
+    assert_eq!(sessions.orchestration_grant(&recovered), None);
+    assert_eq!(tmux.starts.lock().unwrap().len(), 1);
 }
 
 /// Fills the host with `MAX_PENDING` unconfirmed starts whose sessions exist.

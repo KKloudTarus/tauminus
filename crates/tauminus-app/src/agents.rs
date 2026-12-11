@@ -1641,13 +1641,17 @@ impl AgentSessions {
             checked_checkout,
         };
         let started = self.run_start(&mut start).await?;
-        let grant = build_grant(
-            &started.key,
-            &request.host,
-            request.project.as_ref(),
-            started.mode,
-            request.orchestration.as_ref(),
-        )?;
+        let grant = if started.recovered {
+            None
+        } else {
+            build_grant(
+                &started.key,
+                &request.host,
+                request.project.as_ref(),
+                started.mode,
+                request.orchestration.as_ref(),
+            )?
+        };
         self.insert_with_hook(
             started.key,
             Record {
@@ -1952,21 +1956,6 @@ impl AgentSessions {
                     .reconcile_one(&start.host, start.retry_binding.as_deref())
                     .await
                 {
-                    let grant = if let Some(crate::ports::AgentOrchestration::Parent(policy)) =
-                        &found.orchestration
-                    {
-                        build_grant(
-                            &found.started.key,
-                            &found.started.key.host,
-                            found.project.as_ref(),
-                            found.started.mode,
-                            Some(policy),
-                        )
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
                     // A row the session has already (the user attached it)
                     // is filled by the same rule as a retry's adoption.
                     let _ = self.insert_with_hook(
@@ -1997,7 +1986,7 @@ impl AgentSessions {
                         },
                         true,
                         false,
-                        move |book, key| book.orchestration.register_grant(key, grant),
+                        |book, key| book.orchestration.register_grant(key, None),
                     );
                 }
                 self.runtime.start(start).await

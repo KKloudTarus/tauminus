@@ -84,6 +84,7 @@ impl AgentRuntime for Fixed {
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
         Box::pin(async {
             Ok(AgentStarted {
+                recovered: false,
                 mode: None,
                 session: None,
                 key: key_b(),

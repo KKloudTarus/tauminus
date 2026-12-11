@@ -557,6 +557,8 @@ pub(super) mod runtime {
         keys: Mutex<Vec<(SessionKey, Option<LaunchPane>, CancelKey)>>,
         /// The session is made and the reply is lost.
         lose_replies: std::sync::atomic::AtomicBool,
+        /// A reconnected host can find the original process after losing the start reply.
+        recovered_process: Mutex<Option<AgentTmuxCreated>>,
         /// The reply of a start does not name the pane.
         no_pane: std::sync::atomic::AtomicBool,
         /// The pane that carries the launch tag, as the host reads it: `None`
@@ -667,17 +669,22 @@ pub(super) mod runtime {
             host_binding: Option<&'a str>,
             checked_exec: bool,
             session: &'a LaunchToken,
-            _agent: &'a LaunchToken,
+            agent: &'a LaunchToken,
         ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
             assert_eq!(host_binding, fixture_login(host));
-            if let Some((_, start)) = self
-                .starts
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(_, start)| &start.session == session)
+            if let Some((_, start)) =
+                self.starts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(started_host, start)| {
+                        started_host == host && &start.session == session && &start.agent == agent
+                    })
             {
                 assert_eq!(checked_exec, start.checked_checkout.is_some());
+                if let Some(process) = self.recovered_process.lock().unwrap().clone() {
+                    return Box::pin(async move { Ok(Some(process)) });
+                }
             }
             // The host cannot be asked: what a lost reply leaves in doubt.
             Box::pin(async { Err(AgentRuntimeError::Unavailable("not connected".into())) })
@@ -1137,25 +1144,30 @@ pub(super) mod runtime {
         assert!(broker.state(&hosts.id).is_none());
     }
 
+    struct FixedHostGuard(bool);
+
+    impl HostGuards for FixedHostGuard {
+        fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(self.0) })
+        }
+    }
+
     /// Through the production wrapper: 16 unconfirmed starts on a host fill
     /// that host's own share and no other's, and when the host is removed
     /// (the link watcher tells the use case, which tells the wrapper, which
     /// tells the runtime) its share is free again.
     #[tokio::test]
     async fn the_unconfirmed_starts_of_a_removed_host_are_forgotten_through_the_wrapper() {
-        struct Open;
-        impl HostGuards for Open {
-            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
-                Box::pin(async { Ok(false) })
-            }
-        }
         let tmux = Arc::new(Tmux::default());
         let runtime: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
             Arc::new(Inventory),
             Arc::clone(&tmux) as Arc<dyn AgentTmux>,
         ));
         let sessions = Arc::new(AgentSessions::new(
-            Arc::new(GuardedHostGate::new(runtime, Arc::new(Open))),
+            Arc::new(GuardedHostGate::new(
+                runtime,
+                Arc::new(FixedHostGuard(false)),
+            )),
             Arc::new(SessionManager::new(SessionConfig::default())),
             || HostTime(1_700_000_000_000),
         ));
@@ -1250,18 +1262,11 @@ pub(super) mod runtime {
                 Box::pin(async { Ok(Some(launch_pane(5))) })
             }
         }
-        struct Gate(bool);
-        impl HostGuards for Gate {
-            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
-                let guarded = self.0;
-                Box::pin(async move { Ok(guarded) })
-            }
-        }
         for guarded in [false, true] {
             let inner = Arc::new(Recorder::default());
             let wrapper = GuardedHostGate::new(
                 Arc::clone(&inner) as Arc<dyn AgentRuntime>,
-                Arc::new(Gate(guarded)),
+                Arc::new(FixedHostGuard(guarded)),
             );
             let host = HostRef::Saved(HostId::parse("web").unwrap());
             let key = SessionKey::new(
@@ -3722,6 +3727,7 @@ pub(super) mod runtime {
         let agent = LaunchToken::from_bytes([61; 16]);
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Fixed(AgentStarted {
+                recovered: false,
                 mode: None,
                 session: None,
                 key: key.clone(),
@@ -6110,6 +6116,7 @@ pub(super) mod runtime {
                             name: "claude".into(),
                             path: path.into(),
                             version: Some("1.0.30".into()),
+                            distro_id: None,
                             signed_in: SignIn::Unknown,
                             login: false,
                             args: Vec::new(),
@@ -6479,6 +6486,7 @@ pub(super) mod runtime {
             "folder": null, "executable": null,
         }});
         let ordinary = call(&app, "agent_start", request.clone()).unwrap();
+        assert!(ordinary.get("orchestrationActive").is_none());
         assert_eq!(
             call(
                 &app,
@@ -6957,6 +6965,58 @@ pub(super) mod runtime {
         );
         assert_eq!(active(), json!(false));
         assert_eq!(worker(&parent).unwrap_err()["code"], "not_allowed");
+    }
+
+    #[test]
+    fn orchestration_ipc_returns_the_original_key_without_access_after_interrupted_registration() {
+        let (app, scratch, tmux, _, consent) =
+            app_with_approved_orchestration("orchestration-interrupted-registration");
+        let project = crate::ipc_tests::orchestration_test_project(&app, &scratch);
+        let request = json!({"request":{
+            "hostId":null,"cli":"codex","args":[],"projectId":project["id"],
+            "folder":project["path"],"executable":null,"orchestration":{}
+        }});
+        tmux.lose_replies.store(true, Ordering::Relaxed);
+        assert_eq!(
+            call(&app, "agent_start", request.clone()).unwrap_err()["code"],
+            "unconfirmed"
+        );
+        let key = SessionKey::new(
+            HostRef::Local,
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$1").unwrap(),
+        );
+        tmux.lose_replies.store(false, Ordering::Relaxed);
+        *tmux.recovered_process.lock().unwrap() = Some(AgentTmuxCreated {
+            key: key.clone(),
+            witness: 1_700_000_100,
+            created_millis: 0,
+            pane: Some(launch_pane(10)),
+        });
+        let found = call(&app, "agent_start", request.clone()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AgentKeyView>(found.clone()).unwrap(),
+            AgentKeyView::from(&key)
+        );
+        assert_eq!(found["orchestrationActive"], false);
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+        let state = app.state::<AgentsState>();
+        let sessions = &state.sessions;
+        assert_eq!(sessions.rows().len(), 1);
+        assert_eq!(sessions.orchestration_grant(&key), None);
+        assert!(!sessions.orchestration_active(&key));
+
+        consent.allow_orchestration.store(false, Ordering::SeqCst);
+        assert_eq!(
+            call(&app, "agent_start", request.clone()).unwrap_err()["code"],
+            "cancelled"
+        );
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+        consent.allow_orchestration.store(true, Ordering::SeqCst);
+        let fresh = call(&app, "agent_start", request).unwrap();
+        assert_eq!(fresh["runtimeId"], "$2");
+        assert_eq!(tmux.starts.lock().unwrap().len(), 2);
+        assert!(!sessions.orchestration_active(&key));
     }
 
     #[test]

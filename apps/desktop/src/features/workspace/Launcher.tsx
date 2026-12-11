@@ -8,7 +8,7 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import type { AgentCapabilitiesView, AgentKeyView, AgentStartView } from "@/ipc/agents.ts";
+import type { AgentCapabilitiesView, AgentStartResultView, AgentStartView } from "@/ipc/agents.ts";
 import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
 import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
@@ -17,7 +17,16 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { type Workbench } from "@/app/workbench.ts";
 import { type LaunchPlace, type TabLauncher } from "@/app/window-state.ts";
 import { sessionHost } from "@/features/workspace/session-place.ts";
-import { AgentMark, Folder, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
+import {
+  AgentMark,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  Preferences,
+  TerminalMark,
+  WebPage,
+} from "@/design/icons.tsx";
+import { AgentIcon, ShellIcon } from "@/design/BrandMark.tsx";
 import { type HelperState, helperAction } from "@/features/hosts/GuardHelper.tsx";
 import { uniqueKeys } from "@/design/cx.ts";
 import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
@@ -59,7 +68,7 @@ function launcherEntries(
     place.hostId === null && shells.length > 0
       ? shells.map((shell) => ({
           label: shell.name,
-          icon: <TerminalMark />,
+          icon: <ShellIcon name={shell.path} />,
           ...(shell.default ? { hint: "default" } : {}),
           // The default starts as a tab with no pick would, with its login.
           ...runs(() => actions.openShell(shell.default ? undefined : shell.path)),
@@ -86,7 +95,7 @@ function launcherEntries(
     actions.worktree,
     { heading: "Preview & settings" },
     actions.preview,
-    { label: "Host settings", icon: <Settings />, hint: place.host, ...settings },
+    { label: "Host settings", icon: <Preferences />, hint: place.host, ...settings },
   ];
 }
 
@@ -121,6 +130,16 @@ function cliId(group: string): string {
   return group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group;
 }
 
+/** `codex` from `/usr/bin/codex` or `C:\\Tools\\codex.exe`. */
+export function commandName(path: string): string {
+  return (path.split(/[\\/]/u).pop() ?? path).replace(/\.(exe|cmd|bat|ps1)$/iu, "");
+}
+
+/** Whether an inventory has looked for any agent CLI yet. */
+function checkedAgents(inventory: InventoryView): boolean {
+  return agentTools.some(([group]) => inventory.probes.some((probe) => probe.group === group));
+}
+
 export function agentRows(
   inventory: InventoryView,
   expanded: boolean,
@@ -142,8 +161,9 @@ export function agentRows(
       const reason = unavailable?.(group);
       installed.push({
         label,
-        icon: <AgentMark />,
-        ...(probe?.data[0] ? { hint: probe.data[0].path } : {}),
+        icon: <AgentIcon agent={label} fallback={<AgentMark />} />,
+        // The command's name, as the reference shows it; the folder adds nothing here.
+        ...(probe?.data[0] ? { hint: commandName(probe.data[0].path) } : {}),
         ...(launch && !reason && probe?.status === "found" && probe.data.length
           ? { run: () => launch(group) }
           : {
@@ -158,7 +178,12 @@ export function agentRows(
     ...installed,
     ...(missing.length
       ? [
-          { label: missing.length / 2 + " more agents not installed", expanded, run: toggle },
+          {
+            label: missing.length / 2 + " more agents not installed",
+            icon: expanded ? <ChevronDown /> : <ChevronRight />,
+            expanded,
+            run: toggle,
+          },
           ...(expanded ? missing : []),
         ]
       : []),
@@ -169,8 +194,15 @@ export function agentRows(
 interface UnattachedAgent {
   request: AgentStartView;
   label: string;
-  start: Promise<AgentKeyView>;
-  key?: AgentKeyView;
+  start: Promise<AgentStartResultView>;
+  result?: AgentStartResultView;
+}
+
+function accessDescription(result: AgentStartResultView): string {
+  if (result.orchestrationActive === true) return "Worktrees and workers enabled";
+  if (result.orchestrationActive === false)
+    return "Worktree and worker access is inactive. Start a new run and approve access to enable it.";
+  return "Worktree and worker access could not be verified. Check Session Info for this session.";
 }
 
 const unclaimedStarts = new WeakMap<Workbench, Map<string, UnattachedAgent>>();
@@ -238,12 +270,18 @@ export function Launcher({
   const [inventory, setInventory] = useState<{ host: string | null; value: InventoryView }>();
   useEffect(() => {
     let active = true;
-    void shell.preflight?.get(hostId).then(
-      (value) => {
-        if (active) setInventory({ host: hostId, value });
-      },
-      () => {},
-    );
+    const preflight = shell.preflight;
+    void preflight
+      ?.get(hostId)
+      // This computer is checked on the first New tab, so its agents list at
+      // once; a saved host is checked only when the user asks (it signs in).
+      .then((value) => (hostId === null && !checkedAgents(value) ? preflight.run(null) : value))
+      .then(
+        (value) => {
+          if (active) setInventory({ host: hostId, value });
+        },
+        () => {},
+      );
     return () => {
       active = false;
     };
@@ -332,8 +370,10 @@ export function Launcher({
   );
   const attachStarted = async (identity: string, agent: UnattachedAgent) => {
     const pending = unclaimedStarts.get(shell);
-    const key = agent.key ?? (await agent.start);
-    agent.key = key;
+    const retry = agent.result !== undefined;
+    const result = agent.result ?? (await agent.start);
+    const { orchestrationActive, ...key } = result;
+    agent.result = result;
     const store = shell.inventory;
     const original = agent.request;
     if (!pending || pending.get(identity) !== agent) return;
@@ -349,7 +389,27 @@ export function Launcher({
       );
     };
     if (!samePlace()) throw new Error("The launch target changed before the agent could attach.");
-    const retryMessage = `To retry attaching this session, open New tab and choose “Retry attaching ${agent.label}”.`;
+    if (
+      original.orchestration &&
+      orchestrationActive !== false &&
+      (retry || orchestrationActive == null)
+    ) {
+      const active = await shell
+        .agents()
+        .then((client) => client.orchestrationActive(key))
+        .catch(() => undefined);
+      agent.result = active === undefined ? key : { ...key, orchestrationActive: active };
+    }
+    const notice =
+      original.orchestration && agent.result.orchestrationActive !== true
+        ? accessDescription(agent.result)
+        : undefined;
+    const retryMessage = [
+      `To retry attaching this session, open New tab and choose “Retry attaching ${agent.label}”.`,
+      notice,
+    ]
+      .filter(Boolean)
+      .join(" ");
     // A scan already underway may predate the successful start.
     const joined = store.state(startedHost).scanning;
     try {
@@ -390,6 +450,7 @@ export function Launcher({
     if (!confirmed || tmux?.state !== "running" || row?.witness == null) {
       throw new Error(retryMessage);
     }
+    if (pending.get(identity) !== agent) return;
     if (!samePlace()) throw new Error("The launch target changed before the agent could attach.");
     const attached = shell.tabs.attachRuntimeSession(
       startedHost,
@@ -398,7 +459,8 @@ export function Launcher({
       { host: startedHost, project: original.projectId ?? HOME_PROJECT, kind: "agent" },
     );
     if (!attached.ok) throw new Error(`${attached.reason}. ${retryMessage}`);
-    if (pending.get(identity) === agent) pending.delete(identity);
+    pending.delete(identity);
+    if (notice) shell.toast(`Opened ${agent.label} session ${key.runtimeId}. ${notice}`);
   };
 
   const launch = async (group: string) => {
@@ -541,8 +603,8 @@ export function Launcher({
         const item: MenuItem = {
           label: `Retry attaching ${agent.label}`,
           hint: [
-            agent.key?.runtimeId,
-            agent.request.orchestration && "Worktrees and workers enabled",
+            agent.result?.runtimeId,
+            agent.request.orchestration && agent.result && accessDescription(agent.result),
           ]
             .filter(Boolean)
             .join(" · "),
@@ -561,7 +623,7 @@ export function Launcher({
             {
               label: "Allow worktrees and workers",
               hint: "For this run",
-              checked: orchestration,
+              toggled: orchestration,
               icon: (
                 <span
                   aria-hidden="true"
@@ -629,12 +691,10 @@ export function Launcher({
               type="button"
               disabled={!item.run}
               aria-expanded={item.expanded}
-              {...(item.checked !== undefined && {
-                role: "checkbox",
-                "aria-checked": item.checked,
-              })}
+              role={item.toggled === undefined ? undefined : "checkbox"}
+              aria-checked={item.toggled}
               onClick={() => {
-                if (item.expanded === undefined && item.checked === undefined)
+                if (item.expanded === undefined && item.toggled === undefined)
                   shell.tabs.closeTabLauncher(false);
                 item.run?.();
               }}

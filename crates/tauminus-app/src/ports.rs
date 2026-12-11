@@ -511,6 +511,28 @@ pub enum TerminalEvent {
     Lost,
 }
 
+/// What the view needs to show an agent badge and decide whether to poll again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Foreground {
+    #[default]
+    Idle,
+    Running,
+    Agent(ForegroundAgent),
+}
+
+/// Agent programs recognized by the local PTY. Process names and arguments stay in the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundAgent {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    GeminiCli,
+    Hermes,
+    Omp,
+    Pi,
+    Cursor,
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -524,6 +546,12 @@ pub trait Terminator: Send + Sync + 'static {
     /// Ends the remote side forcibly, for when `terminate` was ignored.
     fn kill(&self) {
         self.terminate();
+    }
+
+    /// Reads the local foreground state off the async runtime's workers.
+    /// Streams without a foreground probe, including remote ones, report idle.
+    fn foreground(&self) -> Foreground {
+        Foreground::Idle
     }
 }
 
@@ -2936,6 +2964,29 @@ pub struct GitIndexTransaction {
     pub git_dir: String,
     pub common_dir: String,
     pub symbolic_ref: Option<String>,
+    pub selection: Option<GitIndexSelection>,
+}
+
+/// A reviewed index transaction runs its optional working-tree stage after index-info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitIndexSelection {
+    pub before: String,
+    /// Absent while preparing the review. A preview never publishes its private index.
+    pub after: Option<String>,
+    pub stage_paths: Vec<u8>,
+    pub stage_removals: bool,
+}
+
+impl GitIndexSelection {
+    /// All reviewed updates start with the same index-info operation on the private index.
+    pub const INDEX_INFO: [&'static str; 3] = ["update-index", "-z", "--index-info"];
+
+    /// Preserve the exact executable, Git options and repository arguments for every step.
+    #[must_use]
+    pub fn git_prefix_len(argv: &[String]) -> Option<usize> {
+        let end = argv.len().checked_sub(Self::INDEX_INFO.len())?;
+        (argv[end..] == Self::INDEX_INFO).then_some(end)
+    }
 }
 
 impl GitReadSnapshot {
@@ -4131,8 +4182,6 @@ pub struct Reconciled {
     pub folder: Option<String>,
     /// The project of the start that made the session, as that start gave it.
     pub project: Option<tauminus_domain::ProjectId>,
-    /// The authorization decision from the start whose process was recovered.
-    pub orchestration: Option<AgentOrchestration>,
     pub started: AgentStarted,
 }
 
@@ -4313,6 +4362,9 @@ pub struct AgentStart {
 /// A started agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStarted {
+    /// The runtime found this process after an earlier start lost its reply.
+    /// Recovery preserves its identity and cannot authorize a new receiver.
+    pub recovered: bool,
     /// The approval mode carried by the launched process's arguments.
     pub mode: Option<tauminus_domain::agent_launch::AgentMode>,
     /// The runtime launch token exported as `TAUMINUS_SESSION`.

@@ -73,6 +73,7 @@ impl AgentRuntime for FakeRuntime {
             self.starts.lock().unwrap().push(start.clone());
             let agent = self.same_agent.lock().unwrap().clone();
             Ok(crate::ports::AgentStarted {
+                recovered: false,
                 mode: Some(start.mode),
                 session: None,
                 key: key_on(&start.host, n),
@@ -423,10 +424,8 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
             cli: AgentCli::Codex,
             folder: Some("/srv/db".into()),
             project: Some(project()),
-            orchestration: Some(crate::ports::AgentOrchestration::Parent(
-                OrchestrationStart::default(),
-            )),
             started: crate::ports::AgentStarted {
+                recovered: true,
                 mode: None,
                 session: None,
                 key: found.clone(),
@@ -441,10 +440,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
     assert_eq!(world.agents.rows().len(), 2);
     assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
     assert_eq!(row(&world.agents, &found).project, Some(project()));
-    assert_eq!(
-        world.agents.orchestration_grant(&found).unwrap().project_id,
-        project()
-    );
+    assert_eq!(world.agents.orchestration_grant(&found), None);
     assert!(world.agents.rows().iter().any(|r| r.key == started));
     // The found session's hook line reaches it: its launch key is recorded.
     world.agents.journal(&web, hook(50, 1, HookReport::Working));
@@ -2440,18 +2436,18 @@ async fn cancel_publishes_the_first_new_confirmation_even_if_the_status_repeats(
 async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subscribe() {
     use tauminus_domain::agent_status::Outcome;
 
-    let world = world();
-    let web = host("web");
-    let key = idle_agent(&world, &web, 1).await;
-    let mut stream = world.agents.subscribe();
-    assert!(matches!(stream.next().await, Some(ListEvent::Rows(_))));
-
     async fn next_edge(stream: &mut AgentList) -> Option<Notice> {
         let Some(ListEvent::Change(AgentChange::Row(_, edge))) = stream.next().await else {
             panic!("expected a live row");
         };
         edge
     }
+
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 1).await;
+    let mut stream = world.agents.subscribe();
+    assert!(matches!(stream.next().await, Some(ListEvent::Rows(_))));
 
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
     assert_eq!(next_edge(&mut stream).await, None);
@@ -2837,6 +2833,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     // sessions were created in the same second.
     reply_younger
         .send(crate::ports::AgentStarted {
+            recovered: false,
             mode: None,
             session: None,
             key: key_on(&web, 2),
@@ -2850,6 +2847,7 @@ async fn two_starts_completed_in_reverse_order_sort_by_their_creation() {
     let younger = second_start.await.unwrap().unwrap();
     reply_older
         .send(crate::ports::AgentStarted {
+            recovered: false,
             mode: None,
             session: None,
             key: key_on(&web, 1),
@@ -3266,6 +3264,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         let key = self.key.clone().unwrap();
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                recovered: false,
                 mode: None,
                 session: None,
                 key,
@@ -6364,6 +6363,7 @@ async fn a_worker_that_exited_before_its_start_reply_stays_exited() {
     let start = tokio::spawn(async move { spawning.spawn_worker(request).await });
     let reply = asked.recv().await.unwrap();
     let worker = crate::ports::AgentStarted {
+        recovered: false,
         key: key_on(&host, 1),
         session: None,
         mode: Some(AgentMode::Supervised),

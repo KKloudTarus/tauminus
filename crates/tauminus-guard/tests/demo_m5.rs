@@ -26,8 +26,8 @@ use cut::CuttableProxy;
 use support::*;
 use tauminus_agents::journal::{JournalReader, Watched};
 use tauminus_app::ports::{
-    AdmissionFence, AgentAdmission, AgentRuntimeError, AgentTmux, AgentTmuxStart, Answer,
-    BoxFuture, Credentials, JournalItem, SshConnection,
+    AdmissionFence, AgentAdmission, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart,
+    Answer, BoxFuture, Credentials, JournalItem, SshConnection,
 };
 use tauminus_app::{Connections, Login, LoginSource, SavedLiveKey, SshHosts};
 use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_VERSION};
@@ -88,6 +88,28 @@ async fn connect(
         .unwrap();
     let connection = pool.live(&host.login).unwrap();
     (access, connection)
+}
+
+async fn assert_fixture_socket(connection: &dyn SshConnection) {
+    let mut control = connection
+        .open_stdout_control(r#"test "$SSH_AUTH_SOCK" = "$HOME/fixture-agent.sock""#)
+        .await
+        .unwrap();
+    assert_eq!(collect(&mut control).await.1, Some(0));
+}
+
+async fn start_fixture_agent(
+    access: &SshHosts,
+    host_id: &HostId,
+    start: &AgentTmuxStart,
+) -> (AgentTmuxCreated, String) {
+    let host = HostRef::Saved(host_id.clone());
+    let binding = access.login_binding(host_id).await.unwrap();
+    let created = access
+        .start(&host, None, Some(&binding), start)
+        .await
+        .unwrap();
+    (created, binding)
 }
 
 async fn read_until_caught_up(access: &SshHosts, reader: &mut JournalReader) -> Vec<JournalItem> {
@@ -239,16 +261,8 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     let (access, first) = connect(&source, &connector).await;
     // The login carries a socket marker. The new agent must lose it even when
     // the saved login requests forwarding. No live agent socket or keys are used.
-    let mut check = first
-        .open_stdout_control("test \"$SSH_AUTH_SOCK\" = \"$HOME/fixture-agent.sock\"")
-        .await
-        .unwrap();
-    assert_eq!(collect(&mut check).await.1, Some(0));
-    let binding = access.login_binding(&source.login.host).await.unwrap();
-    let created = access
-        .start(&host, None, Some(&binding), &start)
-        .await
-        .unwrap();
+    assert_fixture_socket(first.as_ref()).await;
+    let (created, binding) = start_fixture_agent(&access, &source.login.host, &start).await;
     wait_for(&home.path("working")).await;
     assert_eq!(fs::read(home.path("environment")).unwrap(), b"clean\n");
     let watched = Watched::default();

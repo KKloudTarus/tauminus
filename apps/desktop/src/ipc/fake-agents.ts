@@ -16,6 +16,7 @@ import {
   type AgentListEventView,
   type AgentRowView,
   type AgentsClient,
+  type AgentStartResultView,
   type AgentStartView,
   type LaunchModeView,
   agentKeyId,
@@ -287,11 +288,12 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve(this.capabilityRows ?? defaultCapabilities(family));
   }
 
-  async start(request: AgentStartView): Promise<AgentKeyView> {
+  async start(request: AgentStartView): Promise<AgentStartResultView> {
     this.starts.push(request);
     const key = this.#add(request, null);
-    if (request.orchestration) this.#orchestration.add(agentKeyId(key));
-    return key;
+    if (!request.orchestration) return key;
+    this.#orchestration.add(agentKeyId(key));
+    return { ...key, orchestrationActive: true };
   }
 
   orchestrationActive(key: AgentKeyView): Promise<boolean> {

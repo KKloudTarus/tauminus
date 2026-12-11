@@ -1845,6 +1845,7 @@ impl crate::ports::AgentRuntime for Sessions {
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
             Ok(crate::ports::AgentStarted {
+                recovered: false,
                 mode: None,
                 session: None,
                 key: SessionKey::new(
