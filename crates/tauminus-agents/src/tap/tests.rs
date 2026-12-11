@@ -28,14 +28,31 @@ priority = 10
 activity = "idle"
 "#;
 
-/// Claude Code 2.1.345 on Windows ConPTY, launched in an untrusted
-/// linked worktree. Each offset is the end of a captured redraw. The
-/// final input was No; Claude continued in its manual-mode composer.
 #[tokio::test(start_paused = true)]
-async fn refusing_after_a_live_pane_resize_clears_repository_permission() {
+async fn refusal_after_a_live_resize_clears_permission_on_claude_code_2_1_345() {
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree-2.1.345.bin");
+    assert_resized_worktree_refusal(stream, "v2.1.345").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_after_a_live_resize_clears_permission_on_claude_code_2_1_346() {
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree-2.1.346.bin");
+    assert_resized_worktree_refusal(stream, "v2.1.346").await;
+}
+
+/// Both independent Windows ConPTY captures have the same redraw boundaries.
+/// No declines the linked repository's permissions and returns to the composer.
+async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
+    use crate::screen::Screen;
     use tauminus_domain::agent_status::{Activity, AgentState, HostTime, InputKind};
 
-    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree.bin");
+    // The 14-column welcome banner prints its version across three rows.
+    let mut banner = Screen::new(TerminalSize::new(14, 3).unwrap());
+    banner.feed(&stream[8275..8345]);
+    assert_eq!(
+        banner.text().split_whitespace().collect::<String>(),
+        version
+    );
     let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
     let (signals, mut receiver) = mpsc::channel(64);
     let mut size = TerminalSize::new(100, 36).unwrap();
