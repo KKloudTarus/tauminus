@@ -2015,19 +2015,20 @@ async fn orchestration_project_can_change_while_ssh_is_waiting_and_is_rechecked_
     let connection = r.dyn_conn();
     let sent = AtomicBool::new(false);
     let receipt = || ExecReceipt {
-        pending: None,
         sent: Some(&sent),
         admission: Some(&fence),
         project: Some(&project),
+        ..ExecReceipt::default()
     };
-    let request = ExecRequest::new(Vec::new()).limited(128, Duration::from_secs(30));
+    let request = || ExecRequest::new(Vec::new()).limited(128, Duration::from_secs(30));
+    let (mut first_request, mut second_request) = (request(), request());
     r.reply("first start", Reply::Hang);
     let mut first = std::pin::pin!(run_admitted_exec(
         &channels.opens,
         channels.admit(OpenClass::Regular).unwrap(),
         &connection,
         "first start",
-        &request,
+        &mut first_request,
         None,
         receipt(),
     ));
@@ -2050,7 +2051,7 @@ async fn orchestration_project_can_change_while_ssh_is_waiting_and_is_rechecked_
         channels.admit(OpenClass::Regular).unwrap(),
         &connection,
         "second start",
-        &request,
+        &mut second_request,
         None,
         receipt(),
     ));

@@ -781,8 +781,15 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
             marker.display().to_string(),
             hold.display().to_string(),
         ],
+        checked_checkout: None,
+        worker_dispatch: None,
     };
     let tmux_available = which("tmux").is_some();
+    let HostRef::Saved(host_id) = host else {
+        panic!("the task fixture is a saved host");
+    };
+    let login = access.login_binding(host_id).await.unwrap();
+    let binding = Some(login.as_str());
     assert!(
         tmux_available || std::env::var_os("CI").is_none(),
         "CI needs tmux"
@@ -792,8 +799,16 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     if tmux_available {
         std::fs::write(&gate, b"hold").unwrap();
         let start = tmux_start("selected-agent", 7, &gate);
-        assert!(new_access.start(host, Some(&lease), &start).await.is_err());
-        let created = access.start(host, Some(&lease), &start).await.unwrap();
+        assert!(
+            new_access
+                .start(host, Some(&lease), binding, &start)
+                .await
+                .is_err()
+        );
+        let created = access
+            .start(host, Some(&lease), binding, &start)
+            .await
+            .unwrap();
         let pane = created
             .pane
             .expect("successful task launch has a checked pane receipt");
@@ -825,14 +840,24 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     .unwrap();
     if tmux_available {
         let start = tmux_start("wrong-branch-agent", 31, &gate);
-        let error = access.start(host, Some(&lease), &start).await.unwrap_err();
+        let error = access
+            .start(host, Some(&lease), binding, &start)
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, tauminus_app::ports::AgentRuntimeError::Failed(ref reason) if reason.contains("selected task checkout changed")),
             "{error:?}"
         );
         assert!(
             access
-                .find(host, Some(&lease), &start.session, &start.agent)
+                .find(
+                    host,
+                    Some(&lease),
+                    binding,
+                    false,
+                    &start.session,
+                    &start.agent
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -886,7 +911,12 @@ async fn saved_host_task_worktree_requires_the_reviewed_connection_and_repositor
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
     if tmux_available {
         let start = tmux_start("replaced-agent", 11, &gate);
-        assert!(access.start(host, Some(&lease), &start).await.is_err());
+        assert!(
+            access
+                .start(host, Some(&lease), binding, &start)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), expected);
     }
     drop(lifetime);
