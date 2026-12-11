@@ -276,6 +276,46 @@ async fn system_default_clears_only_the_local_preference() {
 }
 
 #[tokio::test]
+async fn a_rescan_keeps_the_observed_spelling_of_the_chosen_windows_shell() {
+    let back = r"D:\Git\bin\bash.exe";
+    let mixed = r"D:/Git/bin\bash.exe";
+    for (family, first, second, expected) in [
+        (OsFamily::Windows, back, mixed, Some(mixed)),
+        (OsFamily::Windows, mixed, back, Some(back)),
+        (OsFamily::Windows, back, r"D:\Other\bash.exe", None),
+        (
+            OsFamily::Posix,
+            r"/opt/git\bin/bash",
+            "/opt/git/bin/bash",
+            None,
+        ),
+    ] {
+        let shells = |path| {
+            format!(
+                "found\tbash\t{path}\tGNU bash, version 5.2.37(1)-release (x86_64)\tunknown\tno\n"
+            )
+        };
+        let mut responses = round(&shells(first));
+        responses.extend(round(&shells(second)));
+        let (preflight, _) = setup(responses);
+        let host = HostRef::Local;
+        preflight.preflight_run(&host, family, 1).await.unwrap();
+        preflight
+            .set_default_shell(&host, Some(first), 2)
+            .await
+            .unwrap();
+        preflight.preflight_run(&host, family, 3).await.unwrap();
+        let saved = preflight.inventory_get(&host).await.unwrap();
+        assert_eq!(
+            saved.default_shell.as_deref(),
+            expected,
+            "{first} → {second}"
+        );
+        assert_eq!(saved.probe("shells").unwrap().data[0].path, second);
+    }
+}
+
+#[tokio::test]
 async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice() {
     let fixture = "found\tfish\t/bin/fish\tfish 4\tunknown\tyes\n";
     let mut responses = round(fixture);
@@ -1337,14 +1377,54 @@ fn fixture_shells_match_the_raw_inputs_and_fail_when_the_probe_drops_data() {
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_probe_filters_aliases_and_marks_comspec_with_forward_slashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let aliases = dir.path().join("AppData/Local/Microsoft/WindowsApps");
+    let wsl = dir.path().join("System32");
+    for (folder, name) in [(&aliases, "cmd.exe"), (&wsl, "bash.exe")] {
+        std::fs::create_dir_all(folder).unwrap();
+        // Get-Command sees these entries, but the shell probe must never execute them.
+        std::fs::write(folder.join(name), []).unwrap();
+    }
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let path = std::env::join_paths([&aliases, &wsl, &system]).unwrap();
+    let argv = scripts::argv(OsFamily::Windows, "shells");
+    let output = tokio::process::Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+        .args(&argv[1..])
+        .env("PATH", path.to_string_lossy().replace('\\', "/"))
+        .env("ComSpec", system.join("cmd.exe"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, _, shells) = parse("shells", &output.stdout).unwrap();
+    let cmd = shells.iter().find(|s| s.name == "cmd.exe").unwrap();
+    assert_eq!(
+        cmd.path,
+        format!(
+            "{}\\cmd.exe",
+            system.display().to_string().replace('\\', "/")
+        )
+    );
+    assert!(cmd.login);
+    assert!(!shells.iter().any(|s| s.name == "bash.exe"));
+}
+
 /// Windows: the expected shells come from `where.exe` and each shell's own version
 /// command run here, with the exclusions of the probe (the `WindowsApps` stubs and the
-/// WSL launcher) written out again. Paths compare without case. Not run on this
+/// WSL launcher) written out again. Paths compare without case or separator spelling. Not run on this
 /// machine's CI lane unless it is a Windows one.
 #[cfg(windows)]
 #[tokio::test]
 async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_versions() {
     let mut expected = Shells::new();
+    let compare_path = |path: &str| path.replace('/', "\\").to_ascii_lowercase();
     for name in [
         "cmd.exe",
         "powershell.exe",
@@ -1360,7 +1440,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
             .unwrap();
         let listing = String::from_utf8_lossy(&listed.stdout).into_owned();
         let Some(path) = listing.lines().map(str::trim).find(|path| {
-            let lower = path.to_ascii_lowercase();
+            let lower = compare_path(path);
             let store_stub = lower.contains("\\appdata\\local\\microsoft\\windowsapps\\");
             let wsl_launcher = name == "bash.exe" && lower.ends_with("\\system32\\bash.exe");
             !path.is_empty() && !store_stub && !wsl_launcher
@@ -1387,10 +1467,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         let out = command.output().await.unwrap();
         let both = [out.stdout, out.stderr].concat();
         let version = String::from_utf8_lossy(&both).replace('\r', "");
-        expected.insert(
-            path.to_ascii_lowercase(),
-            independent_version(name, &version),
-        );
+        expected.insert(compare_path(path), independent_version(name, &version));
     }
     assert!(!expected.is_empty(), "this machine has no shell at all");
     let argv = scripts::argv(OsFamily::Windows, "shells");
@@ -1410,7 +1487,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         .into_iter()
         .map(|s| {
             (
-                s.path.to_ascii_lowercase(),
+                compare_path(&s.path),
                 s.version.map(|v| v.trim().to_owned()),
             )
         })
