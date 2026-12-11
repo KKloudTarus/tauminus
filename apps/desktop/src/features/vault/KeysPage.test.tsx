@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
+import { choose, expectPicked, optionValues, picker } from "@/design/select-testing.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -34,16 +35,12 @@ it("shows the system idle ceiling and lets the user choose a shorter timeout", a
     await expect
       .element(view.getByText("System policy limits vault inactivity to 7 minutes."))
       .toBeVisible();
-    const picker = view.getByRole("combobox", { name: "Lock after this long unused" });
-    await expect.element(picker).toHaveValue("7");
-    expect(
-      Array.from(picker.element().querySelectorAll("option"))
-        .map((option) => Number(option.value))
-        .every((minutes) => minutes <= 7),
-    ).toBe(true);
-    await picker.selectOptions("5");
+    const idle = picker(view, "Lock after this long unused");
+    await expectPicked(idle, "7");
+    expect(await optionValues(idle)).toEqual(["1", "5", "7"]);
+    await choose(idle, "5");
     await expect.poll(async () => (await status()).idleMinutes).toBe(5);
-    await expect.element(picker).toHaveValue("5");
+    await expectPicked(idle, "5");
   } finally {
     shell.dispose();
   }
