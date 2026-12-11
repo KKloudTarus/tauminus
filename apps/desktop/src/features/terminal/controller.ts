@@ -54,9 +54,8 @@ import {
   type GuardDelivery,
   type GuardRequest,
   type GuardSource,
-  atSecretPrompt,
-  isPasswordPrompt,
 } from "./command-guard.ts";
+import { atSecretPrompt, isPasswordPrompt } from "./screen-line.ts";
 import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";

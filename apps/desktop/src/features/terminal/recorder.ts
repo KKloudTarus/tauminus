@@ -8,7 +8,7 @@ import {
   SUBMIT,
   afterPrompts,
   readLine,
-} from "./command-guard.ts";
+} from "./screen-line.ts";
 
 /** One command as it ran, for the history. */
 export interface RecordedCommand {

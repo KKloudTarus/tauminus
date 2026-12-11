@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-
 import { describe, expect, it, vi } from "vitest";
 
 import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
@@ -11,18 +8,13 @@ import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
 import {
   classOf,
   errorKind,
-  isPasswordPrompt,
   CHECK_TIMEOUT_MS,
   CommandGuard,
   ECHO_WAIT_MS,
-  SECRET_PROMPT,
   type GuardRequest,
   type GuardSource,
-  type Marker,
-  type Screen,
-  afterPrompts,
-  readLine,
 } from "./command-guard.ts";
+import type { Marker, Screen } from "./screen-line.ts";
 
 /** A screen of fixed-width rows; `wrapped` marks rows that continue the one above. */
 class FakeScreen implements Screen {
@@ -92,7 +84,11 @@ class FakeMarker implements Marker {
 /** One keystroke per character; the test strings are ASCII. */
 const keys = (text: string) => text.split("");
 
-const DANGER: GuardFinding = { rule: "recursive-delete", reason: "deletes", command: "rm -rf /" };
+const DANGER: GuardFinding = {
+  rule: "recursive-delete",
+  reason: "deletes",
+  command: "rm -rf /",
+};
 
 /**
  * Flags any line containing `rm -rf` once line continuations are joined; a
@@ -140,7 +136,11 @@ function setup(answer = false, shellPrompt?: { marker: object; empty: boolean })
   const sent: string[] = [];
   const asked: GuardRequest[] = [];
   const markers: FakeMarker[] = [];
-  const link = { lagging: false, parses: 0, waiters: [] as ((parsed: boolean) => void)[] };
+  const link = {
+    lagging: false,
+    parses: 0,
+    waiters: [] as ((parsed: boolean) => void)[],
+  };
   /** Output reaches the screen and is parsed, as an echo does. */
   const arrive = (text: string) => {
     screen.echo(text);
@@ -238,77 +238,6 @@ it.each([true, false])(
   },
 );
 
-describe("SECRET_PROMPT", () => {
-  // The lines the domain's `secret_prompt` is tested on too, so the two
-  // rules cannot drift apart: `yes|<line>|` or `no|<line>|`.
-  const lines = readFileSync(
-    join(
-      import.meta.dirname,
-      "../../../../../crates/tauminus-domain/tests/secret_prompt/lines.txt",
-    ),
-    "utf8",
-  )
-    .split("\n")
-    .filter((entry) => entry && !entry.startsWith("#"))
-    .map((entry) => {
-      const [expected, ...rest] = entry.split("|");
-      return [rest.join("|").slice(0, -1), expected === "yes"] as const;
-    });
-
-  it("reads the shared lines", () => expect(lines.length).toBeGreaterThanOrEqual(30));
-
-  it.each(lines)("decides %j as the domain does (%s)", (line, secret) =>
-    expect(SECRET_PROMPT.test(line)).toBe(secret),
-  );
-});
-
-describe("readLine", () => {
-  it("reads from the anchor to the end of the wrapped line", () => {
-    const screen = new FakeScreen(10);
-    screen.echo("$ ");
-    const anchor = { line: 0, x: screen.cursorX };
-    screen.echo("echo 12345678");
-    expect(readLine(screen, anchor)).toEqual({
-      anchored: "echo 12345678",
-      whole: "$ echo 12345678",
-      below: "",
-    });
-  });
-
-  it("falls back to the whole line when the anchor is elsewhere or after the cursor", () => {
-    const screen = new FakeScreen(10);
-    screen.echo("out");
-    screen.newline();
-    screen.echo("$ ls");
-    expect(readLine(screen, { line: 0, x: 0 }).anchored).toBe("$ ls");
-    expect(readLine(screen, { line: 1, x: 8 }).anchored).toBe("$ ls");
-    expect(readLine(screen, undefined).anchored).toBe("$ ls");
-  });
-});
-
-describe("readLine below the cursor", () => {
-  it("reads the rows with text right after the cursor's line", () => {
-    const screen = new FakeScreen(10);
-    screen.echo("$ ");
-    const anchor = { line: 0, x: 2 };
-    screen.echo("echo a");
-    // zsh shows the rest of a recalled multi-line command below the cursor.
-    screen.rows.push({ text: "rm -rf /", wrapped: false }, { text: "", wrapped: false });
-    screen.rows.push({ text: "unrelated", wrapped: false });
-    expect(readLine(screen, anchor).below).toBe("echo a\nrm -rf /");
-  });
-});
-
-describe("afterPrompts", () => {
-  it("reads what follows each prompt ending", () => {
-    expect(afterPrompts("/ # rm -rf /srv")).toEqual(["rm -rf /srv"]);
-    expect(afterPrompts("prod> rm -rf /srv")).toEqual(["rm -rf /srv"]);
-    expect(afterPrompts("ls")).toEqual([]);
-    expect(afterPrompts("$ $ $ $ $ x")).toHaveLength(4);
-    expect(afterPrompts("a > b # $ % > rm -rf /srv")[0]).toBe("rm -rf /srv");
-  });
-});
-
 describe("CommandGuard", () => {
   it.each(["erase line", "interrupt"])(
     "keeps the unacknowledged manual line after a refused automatic %s",
@@ -389,7 +318,13 @@ describe("CommandGuard", () => {
     const declined = setup(false);
     await declined.type(...keys("rm -rf /"), "\r");
     expect(declined.asked).toEqual([
-      { kind: "command", text: "rm -rf /", findings: [DANGER], host: "db", typed: false },
+      {
+        kind: "command",
+        text: "rm -rf /",
+        findings: [DANGER],
+        host: "db",
+        typed: false,
+      },
     ]);
     expect(declined.sent.join("")).toBe("rm -rf /");
 
@@ -434,7 +369,13 @@ describe("CommandGuard", () => {
     const { sent, asked, type } = setup(false);
     await type("\u001b[200~echo a\rrm -rf /\r\u001b[201~");
     expect(asked).toEqual([
-      { kind: "paste", text: "echo a\nrm -rf /\n", findings: [DANGER], host: "db", typed: false },
+      {
+        kind: "paste",
+        text: "echo a\nrm -rf /\n",
+        findings: [DANGER],
+        host: "db",
+        typed: false,
+      },
     ]);
     expect(sent).toEqual([]);
 
@@ -457,7 +398,13 @@ describe("CommandGuard", () => {
     source.label = "db-prod";
     await type(...keys("rm -rf /"), "\r");
     expect(asked).toEqual([
-      { kind: "command", text: "rm -rf /", findings: [DANGER], host: "db-prod", typed: true },
+      {
+        kind: "command",
+        text: "rm -rf /",
+        findings: [DANGER],
+        host: "db-prod",
+        typed: true,
+      },
     ]);
     expect(sent.join("")).toBe("rm -rf /");
   });
@@ -483,7 +430,10 @@ describe("CommandGuard", () => {
   it("keeps the backend's high impact class when the pane knows no prod tag", async () => {
     const { source, asked, type } = setup(false);
     const check = source.check.bind(source);
-    source.check = async (lines) => ({ ...(await check(lines)), class: "highImpact" });
+    source.check = async (lines) => ({
+      ...(await check(lines)),
+      class: "highImpact",
+    });
     await type(...keys("rm -rf /"), "\r");
     expect(asked[0]?.typed).toBe(true);
   });
@@ -502,7 +452,11 @@ describe("CommandGuard", () => {
     const { source, sent, asked, type } = setup(false);
     source.tagged = true;
     await type("\u001b[200~echo a\rrm -rf /\r\u001b[201~");
-    expect(asked[0]).toMatchObject({ kind: "paste", text: "echo a\nrm -rf /\n", typed: true });
+    expect(asked[0]).toMatchObject({
+      kind: "paste",
+      text: "echo a\nrm -rf /\n",
+      typed: true,
+    });
     expect(sent).toEqual([]);
   });
 
@@ -510,7 +464,11 @@ describe("CommandGuard", () => {
     const { source, asked, type } = setup(false);
     source.tagged = true;
     await type("\u001b[200~echo a\recho b\r\u001b[201~");
-    expect(asked[0]).toMatchObject({ kind: "paste", findings: [], typed: false });
+    expect(asked[0]).toMatchObject({
+      kind: "paste",
+      findings: [],
+      typed: false,
+    });
   });
 
   it("never logs the checked line when a check fails", async () => {
@@ -518,7 +476,9 @@ describe("CommandGuard", () => {
     try {
       const first = setup(false);
       first.source.check = async (lines) => {
-        throw Object.assign(new Error(`cannot check ${lines.join(" ")}`), { code: "io" });
+        throw Object.assign(new Error(`cannot check ${lines.join(" ")}`), {
+          code: "io",
+        });
       };
       await first.type(...keys("export TOKEN=s3cr3t-7f3a"), "\r");
       const second = setup(false);
@@ -882,41 +842,17 @@ describe("CommandGuard", () => {
   });
 });
 
-describe("isPasswordPrompt", () => {
-  it("knows sudo's and OpenSSH's prompts, as the backend does", () => {
-    for (const line of [
-      "[sudo] password for ops: ",
-      "[sudo] Passwort für ops: ",
-      "ops@db.example's password: ",
-      "(ops@db.example) Password: ",
-      "ops@[2001:db8::5]'s password: ",
-      "ops@code-server's password: ",
-    ]) {
-      expect([line, isPasswordPrompt(line)]).toEqual([line, true]);
-    }
-  });
-
-  it("refuses prompts that do not say whose login, other secrets, and lines with typing", () => {
-    for (const line of [
-      "Password: ",
-      "Enter password: ",
-      "Password for 'ops@other':",
-      "ops@other.example\u2019s password: ",
-      "Enter passphrase for key '/home/ops/.ssh/id_ed25519': ",
-      "One-time password (OATH) for `ops': ",
-      "New password: ",
-      "Your password has expired. Change it now? [y/N]? ",
-      "Password for 'https://ops@github.com': ",
-      "[sudo] password for ops: hunter2",
-    ]) {
-      expect([line, isPasswordPrompt(line)]).toEqual([line, false]);
-    }
-  });
-});
-
 describe("classOf", () => {
-  const unread: GuardFinding = { rule: "unreadable", reason: "cannot be read", command: "" };
-  const unchecked: GuardFinding = { rule: "unchecked", reason: "x", command: "" };
+  const unread: GuardFinding = {
+    rule: "unreadable",
+    reason: "cannot be read",
+    command: "",
+  };
+  const unchecked: GuardFinding = {
+    rule: "unchecked",
+    reason: "x",
+    command: "",
+  };
 
   it("gives the domain's class for findings and the prod tag", () => {
     expect(classOf([], false)).toBe("clean");
