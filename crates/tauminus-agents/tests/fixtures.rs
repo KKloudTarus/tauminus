@@ -161,6 +161,67 @@ fn saved_screens_match_the_expected_rule_and_activity() {
     }
 }
 
+/// Claude Code 2.1.345 on Windows ConPTY at 64 x 24 (#838). The captured
+/// dialog wraps the question and leaves blank rows under the footer. Only
+/// the workspace path and hyperlink id were replaced with equal-length text.
+#[test]
+fn windows_workspace_trust_reports_permission_until_the_composer_returns() {
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, "claude-code")
+        .unwrap();
+    let mut pane = PaneScreen::new(
+        TerminalSize::new(64, 24).unwrap(),
+        "claude-code",
+        Arc::new(Sequence::new(1)),
+    );
+    let mut signals = Vec::new();
+    pane.feed(
+        include_bytes!("fixtures/claude-code/trust-windows.bin"),
+        HostTime(1),
+        &mut signals,
+    );
+    assert!(signals.is_empty(), "the OSC 7501 query reports no status");
+    assert_eq!(pane.screen().title(), "claude");
+    let now = tokio::time::Instant::now();
+    let Some(PaneSignal::Evidence {
+        evidence: Evidence::Screen(_, PERMISSION),
+        rule: Some(rule),
+    }) = pane.evaluate(now, HostTime(1), Some(&rules))
+    else {
+        panic!("the Windows trust prompt must report permission");
+    };
+    assert_eq!(rule.rule, "folder-trust");
+
+    // The same dialog in the transcript above a live composer.
+    pane.feed(b"\x1b[20;1H? for shortcuts", HostTime(2), &mut signals);
+    assert!(matches!(
+        pane.evaluate(now, HostTime(2), Some(&rules)),
+        Some(PaneSignal::Evidence {
+            evidence: Evidence::Screen(_, ScreenReport::Idle),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn quoting_the_trust_question_and_footer_does_not_report_permission() {
+    let (rules, _) = RuleBook::built_in()
+        .rules_for(&HostRef::Local, "claude-code")
+        .unwrap();
+    let mut screen = Screen::new(TerminalSize::new(100, 24).unwrap());
+    screen.feed(
+        "\x1b]0;claude\x07Is this a project you created or one you trust?\r\n\
+         The old footer said:\r\n Enter to confirm · Esc to cancel"
+            .as_bytes(),
+    );
+    let mut tail = Tail::default();
+    screen.tail(MAX_ROWS, &mut tail);
+    assert!(matches!(
+        rules.evaluate(screen.title(), &tail),
+        Verdict::NoMatch
+    ));
+}
+
 #[test]
 fn a_shell_screen_matches_no_built_in_rule() {
     let book = RuleBook::built_in();

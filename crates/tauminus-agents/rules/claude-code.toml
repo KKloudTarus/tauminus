@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Screen rules for Claude Code, written against Claude Code 2.1.334 at
-# 200 x 50. The screens they were checked on are in
-# tests/fixtures/claude-code. Patterns run in multi-line mode.
+# Screen rules recorded on Claude Code 2.1.334 in tmux at 200 x 50 and
+# the 2.1.345 trust dialog on Windows ConPTY at 64 x 24. See the captures
+# in tests/fixtures/claude-code. Patterns run in multi-line mode.
 
 format = 1
 agent = "claude-code"
-version = 1
+version = 2
 
 # The tool permission dialog: the question, the numbered choices, the footer.
 # A live dialog is the last thing on screen; the same text quoted in the
@@ -22,12 +22,13 @@ priority = 30
 activity = "needs-input"
 kind = "permission"
 
-# The folder trust dialog at start.
+# The question can wrap. Both choices and the final footer identify the
+# active dialog. Windows uses an ASCII pointer and lower-case key names.
 [[rule]]
 name = "folder-trust"
 region = "rows"
 rows = 16
-pattern = 'Is this a project you created or one you trust\?.*(?:\n.*){1,12}\n *Enter to confirm · Esc to cancel'
+pattern = 'Is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust\?.*(?:\n.*){1,12}\n *(?:[>❯] +No, exit\n +Yes, I trust this folder|No, exit\n +[>❯] +Yes, I trust this folder)\n *[Ee]nter to confirm · [Ee]sc to cancel\z'
 unless = ['^─{20,}\n❯', '\? for shortcuts']
 priority = 30
 activity = "needs-input"
