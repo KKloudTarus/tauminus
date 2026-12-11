@@ -8,7 +8,7 @@
 // Any other host cannot be resolved.
 
 import { type Page, expect, test } from "@playwright/test";
-import { frame, palette } from "./pages/index.ts";
+import { dialogs, frame, palette } from "./pages/index.ts";
 
 const dialog = (page: Page) => frame(page).addHostDialog;
 const field = (page: Page, name: string) =>
@@ -20,6 +20,13 @@ async function open(page: Page, quick: string) {
   await frame(page).addHostButton.click();
   await expect(field(page, "Quick connect")).toBeFocused();
   await page.keyboard.type(quick);
+}
+
+async function addFromPhoneLauncher(page: Page) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("banner").getByRole("button", { name: "New tab", exact: true }).click();
+  await expect(page.getByRole("main", { name: "New tab" })).toBeVisible();
+  await palette(page).runFromHeader("Add host");
 }
 
 test.beforeEach(async ({ page }) => {
@@ -111,6 +118,49 @@ for (const entry of ["Host tools", "phone Hosts", "phone More"] as const) {
     }
   });
 }
+
+test("Open from the phone New tab command search hands the keyboard to the first remote tab", async ({
+  page,
+}) => {
+  const ui = frame(page);
+  // This host uses an unlocked vault so the terminal can accept input immediately on Open.
+  await ui.sidebarAction("Vault");
+  const vault = dialogs(page).vault;
+  await vault.getByLabel("Master password").fill("phone test vault");
+  await vault.getByLabel("Repeat it").fill("phone test vault");
+  await vault.getByRole("button", { name: "Create vault" }).click();
+  await expect(vault.getByRole("heading", { name: "Identities" })).toBeVisible();
+  await vault.getByRole("button", { name: "Close", exact: true }).click();
+
+  await addFromPhoneLauncher(page);
+  await field(page, "Quick connect").fill("alice@vault.test");
+  await button(page, "Connect & check environment").click();
+  await dialog(page)
+    .getByRole("radio", { name: /Continue without persistence/ })
+    .click();
+  await button(page, "Continue").click();
+  await button(page, "Open vault").click();
+
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.getByRole("main", { name: "New tab" })).toHaveCount(0);
+  await expect(ui.focusedScreen).toContainText("Welcome to vault.test");
+  await ui.run("echo phone-open-ok");
+  await expect(ui.focusedScreen.getByText("phone-open-ok", { exact: true })).toBeVisible();
+  await expect(page.getByRole("banner").getByRole("button", { name: "Show 1 tab" })).toBeVisible();
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await expect(ui.project("Home on vault")).toHaveCount(1);
+});
+
+test("Save host from the phone New tab command search returns to Hosts", async ({ page }) => {
+  await addFromPhoneLauncher(page);
+  await field(page, "Quick connect").fill("alice@saved.test");
+  await button(page, "Save host").click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await expect(frame(page).host("saved")).toHaveCount(1);
+  await expect(frame(page).project("Home on saved")).toHaveCount(0);
+});
 
 test("an unreachable host keeps every entry on Connection", async ({ page }) => {
   await open(page, "alice@offline.test");

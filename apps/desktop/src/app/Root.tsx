@@ -122,6 +122,7 @@ export function Root({
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
   const showWorkspace = () => {
+    shell.tabs.closeTabLauncher(false);
     setPhoneTab("Terminal");
     shell.windowLayout.setNavSheet(false);
     shell.savedWorkspaces.closeStart(false);
