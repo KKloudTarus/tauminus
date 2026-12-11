@@ -7,7 +7,7 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauminus_domain::git_status::{DiffScope, FileDiff, GitStatus};
+use tauminus_domain::git_status::{DiffScope, FileDiff};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 use thiserror::Error;
 
@@ -147,7 +147,7 @@ impl TaskCheckout {
             .await
     }
 
-    pub async fn status(&self) -> Result<GitStatus, GitError> {
+    pub async fn status(&self) -> Result<crate::CachedGitStatus, GitError> {
         let status = self
             .git
             .task_status(&self.project, &self.scope, &self.pins)

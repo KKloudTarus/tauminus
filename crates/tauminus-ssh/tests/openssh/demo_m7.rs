@@ -243,7 +243,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
         .unwrap();
     let (patch, status) = tokio::join!(left_read, right_read);
     assert_eq!(patch.unwrap().merge_base, merge_base.trim());
-    assert_eq!(status.unwrap().entries, []);
+    assert_eq!(status.unwrap().status.entries, []);
     for (n, task) in tasks.iter().enumerate() {
         let read = projects
             .task_read_checkout(
@@ -256,7 +256,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
             .await
             .unwrap();
         let status = read.status().await.unwrap();
-        assert_eq!(status.entries, []);
+        assert_eq!(status.status.entries, []);
         // The listing names the file; its patch is read on its own.
         let listing = read.committed_diff("main").await.unwrap();
         assert_eq!(listing.total_files, 1);
@@ -300,6 +300,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
     for (n, task) in tasks.iter().enumerate() {
         let status = resolve(task).await.status().await.unwrap();
         let entry = status
+            .status
             .entries
             .iter()
             .find(|e| e.staged && e.path == FILE)

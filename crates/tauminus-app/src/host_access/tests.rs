@@ -4016,6 +4016,7 @@ fn remote_reviewed_index_previews_and_applies_the_same_tree() {
         request.atomic_stdin = true;
         request.env_remove.push("GIT_INDEX_FILE".into());
         request.git_index_transaction = Some(crate::ports::GitIndexTransaction {
+            reviewed_index: None,
             git_dir: ".git".into(),
             common_dir: ".git".into(),
             symbolic_ref: Some("refs/heads/main".into()),
@@ -4037,7 +4038,7 @@ fn remote_reviewed_index_previews_and_applies_the_same_tree() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut payload = remote_stdin(&request).unwrap();
+        let mut payload = remote_stdin(&mut request).unwrap();
         payload.push(b'1'); // the SSH sender's complete-input marker
         child.stdin.take().unwrap().write_all(&payload).unwrap();
         child.wait_with_output().unwrap()

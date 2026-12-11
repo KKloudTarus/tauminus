@@ -1030,6 +1030,7 @@ async fn ssh_index_transaction_refuses_an_index_changed_after_its_review() {
             git_dir: git_dir.to_str().unwrap().to_owned(),
             common_dir: t.root.join(".git").to_str().unwrap().to_owned(),
             symbolic_ref: Some("refs/heads/task/review".into()),
+            selection: None,
         });
         request
     };

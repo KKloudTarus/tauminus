@@ -182,6 +182,7 @@ impl GitHost<'_> {
             git_dir: repo.git_dir.to_string(),
             common_dir: repo.common_dir.to_string(),
             symbolic_ref: Some(branch.clone()),
+            selection: None,
         };
         let out = self
             .write_pinned(
@@ -194,6 +195,7 @@ impl GitHost<'_> {
                     index_transaction: Some(transaction),
                     contained_file: Some((repo.toplevel.to_string(), path.to_owned())),
                     project: project.map(|take| take()),
+                    ..GitWriteDispatch::default()
                 },
             )
             .await
