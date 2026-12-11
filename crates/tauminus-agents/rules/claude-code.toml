@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Screen rules recorded on Claude Code 2.1.334 in tmux at 200 x 50 and
-# the 2.1.345 trust dialog on Windows ConPTY at 64 x 24. See the captures
-# in tests/fixtures/claude-code. Patterns run in multi-line mode.
+# the 2.1.345 trust dialog on Windows ConPTY at 20 to 64 columns. See
+# tests/fixtures/claude-code for the captures. Patterns run in multi-line mode.
 
 format = 1
 agent = "claude-code"
@@ -22,13 +22,13 @@ priority = 30
 activity = "needs-input"
 kind = "permission"
 
-# The question can wrap. Both choices and the final footer identify the
-# active dialog. Windows uses an ASCII pointer and lower-case key names.
+# A narrow pane can scroll the question off the top. The security guide,
+# selected choice, other choice and final footer remain visible and wrap.
 [[rule]]
 name = "folder-trust"
 region = "rows"
 rows = 16
-pattern = 'Is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust\?.*(?:\n.*){1,12}\n *(?:[>❯] +No, exit\n +Yes, I trust this folder|No, exit\n +[>❯] +Yes, I trust this folder)\n *[Ee]nter to confirm · [Ee]sc to cancel\z'
+pattern = '^ *Security\s+guide\n *(?:[>❯] +No,\s+exit\n +Yes,|No,\s+exit\n +[>❯] +Yes,)\s+I\s+trust\s+this\s+folder\n *[Ee]nter\s+to\s+confirm\s+·\s+[Ee]sc\s+to\s+cancel\z'
 unless = ['^─{20,}\n❯', '\? for shortcuts']
 priority = 30
 activity = "needs-input"
