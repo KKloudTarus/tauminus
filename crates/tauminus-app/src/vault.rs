@@ -273,7 +273,8 @@ impl From<&Identity> for IdentitySummary {
             has_key: identity.private_key.is_some() || refs.private_key.is_some(),
             public_key: identity.public_key.clone(),
             certificate: identity.certificate.clone(),
-            sync: identity.sync,
+            // Never shown as shared: a sharing flag from older data does not export it.
+            sync: identity.sync && !identity.device_only,
             device_only: identity.device_only,
             references: refs.clone(),
         }

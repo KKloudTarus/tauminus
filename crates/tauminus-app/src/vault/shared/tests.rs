@@ -103,6 +103,9 @@ async fn a_sharing_flag_from_older_data_never_exports_a_device_only_identity() {
     }
     vault.lock().await;
     vault.unlock(secret("vault password")).await.unwrap();
+    // The view never shows it shared.
+    let shown = vault.peek(&id).await.unwrap().unwrap();
+    assert!(shown.device_only && !shown.sync);
     let synced = vault.synced_identities().await.unwrap();
     assert_eq!(synced.len(), 1);
     assert!(synced.iter().all(|identity| identity.id != id));
