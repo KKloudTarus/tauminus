@@ -690,6 +690,14 @@ it("reads the host agent inventory and rescans only when requested", async () =>
     .element(screen.getByText(/^Tauminus starts an agent only when you choose it in New tab\./u))
     .toBeVisible();
   await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
+  // A custom command has no check, so its status source shows before any.
+  const clis = screen.getByRole("region", { name: "Agent CLIs" });
+  await expect
+    .element(clis.getByText("Status from process presence: fixture status note."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText(/^Restore attaches only to the original session\./u))
+    .toBeVisible();
   await expect
     .element(screen.getByRole("region", { name: "Local agent launch default" }))
     .not.toBeInTheDocument();
@@ -700,7 +708,6 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   expect(preflight.run).not.toHaveBeenCalled();
   await screen.getByRole("button", { name: "Rescan" }).click();
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
-  const clis = screen.getByRole("region", { name: "Agent CLIs" });
   await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
 });
 

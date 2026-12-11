@@ -944,6 +944,10 @@ export function SettingsDialog({
               Tauminus starts an agent only when you choose it in New tab. It never launches or
               chains agents by itself.
             </p>
+            <p className="tm-set-desc">
+              Restore attaches only to the original session. When it is gone, start a new one from
+              New tab.
+            </p>
           </>
         )}
         {group === "notifications" && historyShell?.triggers && (

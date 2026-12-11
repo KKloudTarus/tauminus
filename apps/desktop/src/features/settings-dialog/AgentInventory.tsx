@@ -65,6 +65,9 @@ export function AgentInventory({
   }, [agents, family]);
   const probes = inventory?.probes.filter((p) => Object.hasOwn(agentNames, p.group)) ?? [];
   const sourceOf = (name: string) => capabilities.find((row) => row.name === name);
+  // An agent no check finds (a custom command): its status source and its
+  // limit are known without one, so it is listed whatever the inventory holds.
+  const unprobed = capabilities.filter((row) => !Object.values(agentNames).includes(row.name));
   // As the reference: every agent on its own line, found or not, with where it runs
   // from and where its status comes from.
   return (
@@ -94,7 +97,7 @@ export function AgentInventory({
           Could not read agent status sources.
         </p>
       )}
-      {probes.length > 0 && (
+      {(probes.length > 0 || unprobed.length > 0) && (
         <ul className="tm-set-agents">
           {probes.map((probe) => {
             const name = agentNames[probe.group] ?? probe.group;
@@ -137,6 +140,20 @@ export function AgentInventory({
               </li>
             );
           })}
+          {unprobed.map((row) => (
+            <li key={row.id}>
+              <div>
+                <span className="tm-set-agent-name">
+                  <AgentIcon agent={row.name} fallback={<AgentMark />} />
+                  <strong>{row.name}</strong>
+                </span>
+              </div>
+              <p className="tm-set-desc">
+                Status from {SOURCE_LABEL[row.status]}
+                {row.statusNote ? `: ${row.statusNote}` : ""}.
+              </p>
+            </li>
+          ))}
         </ul>
       )}
     </section>
