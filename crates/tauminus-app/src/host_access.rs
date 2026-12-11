@@ -266,7 +266,7 @@ impl PreflightLease {
     async fn run_lease(
         &self,
         host: &HostRef,
-        request: ExecRequest,
+        mut request: ExecRequest,
         sink: Option<crate::ports::ExecSink<'_>>,
         stop: Option<crate::ports::StopSignal>,
         dispatch: Option<crate::ports::Dispatch>,
@@ -290,7 +290,7 @@ impl PreflightLease {
                     OpenClass::Passive,
                     &self.connection,
                     &request.argv.join(" "),
-                    &request,
+                    &mut request,
                     None,
                     None,
                 )
@@ -302,7 +302,6 @@ impl PreflightLease {
             ));
         }
         // The fixed scripts hold newlines; the channel carries them as one plain word.
-        let mut request = request;
         request.argv = crate::preflight::wire_argv(&request.argv);
         let Some(sink) = sink else {
             return self
@@ -1424,7 +1423,7 @@ async fn login_env(
     channels: &ExecChannels,
     connection: &Arc<dyn SshConnection>,
 ) -> Result<SnapshotEnv, ExecError> {
-    let request = ExecRequest::new(vec![
+    let mut request = ExecRequest::new(vec![
         "sh".into(),
         "-c".into(),
         r#"printf '%s\000' "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; id -ru"#.into(),
@@ -1434,7 +1433,7 @@ async fn login_env(
         OpenClass::Regular,
         connection,
         &remote_command(&request)?,
-        &request,
+        &mut request,
         None,
         None,
     )
@@ -1477,7 +1476,7 @@ async fn run_command(
         class,
         connection,
         command,
-        &ExecRequest::new(Vec::new()).limited(cap, timeout),
+        &mut ExecRequest::new(Vec::new()).limited(cap, timeout),
         None,
         None,
     )
@@ -1772,7 +1771,7 @@ async fn run_exec_command(
     class: OpenClass,
     connection: &Arc<dyn SshConnection>,
     command: &str,
-    request: &ExecRequest,
+    request: &mut ExecRequest,
     cancel: Option<watch::Receiver<bool>>,
     pending: Option<&Mutex<Option<watch::Receiver<bool>>>>,
 ) -> Result<ExecOutput, ExecError> {
@@ -1821,7 +1820,7 @@ async fn run_command_noting(
         permits,
         connection,
         command,
-        &ExecRequest::new(Vec::new()).limited(cap, timeout),
+        &mut ExecRequest::new(Vec::new()).limited(cap, timeout),
         None,
         ExecReceipt {
             setup: None,
@@ -1882,7 +1881,7 @@ async fn run_admitted_exec(
     permits: Arc<ExecPermits>,
     connection: &Arc<dyn SshConnection>,
     command: &str,
-    request: &ExecRequest,
+    request: &mut ExecRequest,
     cancel: Option<watch::Receiver<bool>>,
     receipt: ExecReceipt<'_>,
 ) -> Result<ExecOutput, ExecError> {
@@ -1959,7 +1958,9 @@ async fn run_admitted_exec(
     if let Some(sent) = receipt.sent {
         sent.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let mut stream = unsent.start(request.stdin.clone(), request.atomic_stdin);
+    // The input moves to the channel, never copied: a token in it has one
+    // owner at a time.
+    let mut stream = unsent.start(request.stdin.take(), request.atomic_stdin);
     let read = read_exec(&mut stream.stream.events, &stream.stream.closed, request);
     let result = tokio::select! {
         biased;
@@ -2269,7 +2270,7 @@ impl SshBoundExec {
     /// Run an encoded command for `request` with its pins, input and dispatch guard.
     fn run_command(
         &self,
-        request: ExecRequest,
+        mut request: ExecRequest,
         command: String,
         cancel: Option<watch::Receiver<bool>>,
         setup: Option<crate::ports::LocalSetupDispatch>,
@@ -2291,7 +2292,7 @@ impl SshBoundExec {
                 Arc::clone(&permits),
                 &self.connection,
                 &command,
-                &request,
+                &mut request,
                 cancel,
                 ExecReceipt {
                     setup,
@@ -2316,14 +2317,14 @@ impl SshBoundExec {
                 let mut verify =
                     ExecRequest::new(vec!["true".into()]).limited(128, request.timeout);
                 verify.live_only = request.live_only;
-                verify.dispatch_pins = request.pins;
+                verify.dispatch_pins = std::mem::take(&mut request.pins);
                 let rechecked = async {
                     let checked = run_admitted_exec(
                         &self.channels.opens,
                         permits,
                         &self.connection,
                         &remote_command(&verify)?,
-                        &verify,
+                        &mut verify,
                         None,
                         ExecReceipt::default(),
                     )

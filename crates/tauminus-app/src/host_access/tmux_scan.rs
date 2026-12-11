@@ -858,7 +858,7 @@ async fn stage_plain(
         permits,
         connection,
         &staging.write,
-        &request,
+        &mut request,
         None,
         super::ExecReceipt {
             admission: Some(fence),
@@ -6625,8 +6625,9 @@ mod tests {
         let query = async || {
             let request = server_version_request();
             let mut cmd = Command::new(&request.argv[0]);
-            cmd.args(&request.argv[1..]).envs(request.env);
-            for name in request.env_remove {
+            cmd.args(&request.argv[1..])
+                .envs(request.env.iter().map(|(k, v)| (k, v)));
+            for name in &request.env_remove {
                 cmd.env_remove(name);
             }
             // A freshly upgraded client may be querying an older, still-running server.

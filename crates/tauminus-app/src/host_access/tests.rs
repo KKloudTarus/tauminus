@@ -6411,7 +6411,7 @@ async fn remote_exec_keeps_permits_until_a_delayed_peer_close() {
     let connection: Arc<dyn SshConnection> = r.conn.clone();
     let channels = ExecChannels::new(watch::channel(0).1);
     let pending = Mutex::default();
-    let request = ExecRequest::new(vec!["hold-write".into()])
+    let mut request = ExecRequest::new(vec!["hold-write".into()])
         .with_stderr(128)
         .drain_stdout()
         .limited(128, Duration::from_millis(50));
@@ -6420,7 +6420,7 @@ async fn remote_exec_keeps_permits_until_a_delayed_peer_close() {
         OpenClass::Regular,
         &connection,
         "hold-write",
-        &request,
+        &mut request,
         None,
         Some(&pending),
     )
@@ -6439,7 +6439,7 @@ async fn stalled_open_releases_permits_only_when_the_connection_ends() {
     r.conn.set_mode(OpenMode::Stall);
     let connection: Arc<dyn SshConnection> = r.conn.clone();
     let channels = ExecChannels::new(watch::channel(0).1);
-    let request =
+    let mut request =
         ExecRequest::new(vec!["hold-open".into()]).limited(128, Duration::from_millis(50));
     assert_eq!(
         run_exec_command(
@@ -6447,7 +6447,7 @@ async fn stalled_open_releases_permits_only_when_the_connection_ends() {
             OpenClass::Regular,
             &connection,
             "hold-open",
-            &request,
+            &mut request,
             None,
             None
         )
@@ -6547,7 +6547,7 @@ async fn remote_write_dispatch_timeout_retains_its_slot_until_transport_ends() {
     let connection: Arc<dyn SshConnection> = r.conn.clone();
     let channels = ExecChannels::new(watch::channel(0).1);
     let pending = Mutex::default();
-    let request = ExecRequest::new(vec!["write".into()])
+    let mut request = ExecRequest::new(vec!["write".into()])
         .drain_stdout()
         .limited(128, Duration::from_millis(50));
     let result = run_exec_command(
@@ -6555,7 +6555,7 @@ async fn remote_write_dispatch_timeout_retains_its_slot_until_transport_ends() {
         OpenClass::Regular,
         &connection,
         "write",
-        &request,
+        &mut request,
         None,
         Some(&pending),
     )

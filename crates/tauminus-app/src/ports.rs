@@ -3043,7 +3043,9 @@ impl GitBlobComparison {
 /// argument is interpreted. The adapter quotes per the host's OS family.
 ///
 /// `Debug` prints the names of the variables and the size of stdin, never
-/// their values: either may carry a token for the command.
+/// their values: either may carry a token for the command. Dropping a request
+/// wipes both, in every clone of it; an adapter that takes stdin out of a
+/// request owns the wiping of what it took.
 #[derive(Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -3097,6 +3099,26 @@ pub struct ExecRequest {
     /// The account's own `PATH` is handed to the command as the plain data word
     /// [`FORWARD_PATH_WORD`] stands for, never as the command's `PATH`.
     pub forward_path: bool,
+}
+
+impl ExecRequest {
+    /// Zeroes the variables' values and stdin in place, then empties them.
+    /// O(n) in their bytes.
+    fn wipe_secrets(&mut self) {
+        use zeroize::Zeroize as _;
+        for (_, value) in &mut self.env {
+            value.zeroize();
+        }
+        if let Some(stdin) = &mut self.stdin {
+            stdin.zeroize();
+        }
+    }
+}
+
+impl Drop for ExecRequest {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+    }
 }
 
 impl fmt::Debug for ExecRequest {
@@ -4749,5 +4771,17 @@ mod exec_request_tests {
         assert!(printed.contains("GH_TOKEN"), "{printed}");
         assert!(printed.contains("stdin_bytes: Some(21)"), "{printed}");
         assert!(!printed.contains(SECRET));
+    }
+
+    #[test]
+    fn a_dropped_request_wipes_its_variables_and_stdin() {
+        const SECRET: &str = "fixture-exec-secret-2";
+        let mut request = ExecRequest::new(vec!["gh".into()]).with_stdin(SECRET.into());
+        request.env.push(("GH_TOKEN".into(), SECRET.into()));
+        // The wipe Drop runs, on a request still in hand.
+        request.wipe_secrets();
+        assert_eq!(request.env, [("GH_TOKEN".to_owned(), String::new())]);
+        assert_eq!(request.stdin.as_deref(), Some(&[][..]));
+        assert_eq!(request.argv, ["gh"], "only the secrets are wiped");
     }
 }
