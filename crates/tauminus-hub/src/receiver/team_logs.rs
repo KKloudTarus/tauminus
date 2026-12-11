@@ -124,14 +124,51 @@ pub fn release(member: &Member<'_>, version: Hash, action: Action) -> Result<Vec
     let log = current(&mut db, member.vault, None, |_| {})?;
     let mut tx = locked(&mut db, &log)?;
     role(&log, member)?;
+    let bytes = release_version(&mut tx, &log, member.device, version, action)?;
+    tx.commit()?;
+    Ok(bytes)
+}
+
+/// Reject unknown versions and absent grants before replaying the vault history.
+/// The release query independently enforces both predicates inside the vault lock.
+pub(crate) fn check_available(
+    db: &mut Client,
+    vault: VaultId,
+    device: DeviceId,
+    version: Hash,
+    action: Action,
+) -> Result<(), Error> {
+    let row = db.query_opt(
+        "SELECT 1 FROM tauminus_hub.team_log_access a
+            JOIN tauminus_hub.team_log_versions v ON v.vault=a.vault
+            WHERE a.vault=$1 AND a.device=$2 AND v.digest=$3 AND (NOT $4 OR a.may_export)",
+        &[
+            &&vault.0[..],
+            &&device.0[..],
+            &&version[..],
+            &matches!(action, Action::Export),
+        ],
+    )?;
+    row.ok_or("team log unavailable for this operation")?;
+    Ok(())
+}
+
+/// Evaluate the device ACL and stored version under the caller's membership lock.
+pub(crate) fn release_version(
+    tx: &mut Transaction<'_>,
+    log: &Log,
+    device: DeviceId,
+    version: Hash,
+    action: Action,
+) -> Result<Vec<u8>, Error> {
     let row = tx
         .query_opt(
             "SELECT v.envelope FROM tauminus_hub.team_log_access a
           JOIN tauminus_hub.team_log_versions v ON v.vault=a.vault
           WHERE a.vault=$1 AND a.device=$2 AND v.digest=$3 AND (NOT $4 OR a.may_export)",
             &[
-                &&member.vault.0[..],
-                &&member.device.0[..],
+                &&log.vault().0[..],
+                &&device.0[..],
                 &&version[..],
                 &matches!(action, Action::Export),
             ],
@@ -139,10 +176,9 @@ pub fn release(member: &Member<'_>, version: Hash, action: Action) -> Result<Vec
         .ok_or("team log unavailable for this operation")?;
     let bytes: Vec<u8> = row.try_get(0)?;
     let record = SealedTeamLog::from_bytes(&bytes)?;
-    if record.header.vault != member.vault || record.digest() != version {
+    if record.header.vault != log.vault() || record.digest() != version {
         return Err("inconsistent stored team log".into());
     }
-    record.verify_stored_version(&log)?;
-    tx.commit()?;
+    record.verify_stored_version(log)?;
     Ok(bytes)
 }

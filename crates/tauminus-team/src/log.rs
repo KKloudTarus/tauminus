@@ -462,6 +462,11 @@ impl Log {
             .map(|d| &d.card)
     }
 
+    /// The device cards in the current signed membership.
+    pub fn active_devices(&self) -> impl Iterator<Item = &DeviceCard> {
+        self.present().map(|(card, _)| card)
+    }
+
     fn now(&self) -> u64 {
         self.hashes.len() as u64
     }

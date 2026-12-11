@@ -31,3 +31,5 @@ cargo test --locked -p tauminus-hub --test postgres_receiver -- --ignored --test
     -c "ALTER DATABASE tauminus_hub_test SET default_transaction_isolation TO 'repeatable read'"
 cargo test --locked -p tauminus-hub --test postgres_receiver \
     team_logs_receiver::queued_export_rechecks_action_after_downgrade -- --ignored --exact --test-threads=1
+cargo test --locked -p tauminus-hub --test postgres_receiver \
+    member_requests::signed_in_members_use_enrolled_devices_for_each_log_request -- --ignored --exact --test-threads=1

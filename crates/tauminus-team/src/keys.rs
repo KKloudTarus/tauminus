@@ -91,6 +91,20 @@ impl DeviceCard {
         out
     }
 
+    /// Verify enrollment of the TLS leaf in this Hub audience and team vault.
+    pub fn verify_hub_certificate(
+        &self,
+        audience: &str,
+        vault: VaultId,
+        certificate_hash: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<(), TeamError> {
+        self.verify(
+            &certificate_binding(audience, vault, certificate_hash),
+            signature,
+        )
+    }
+
     pub(crate) fn verify(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), TeamError> {
         let key = VerifyingKey::from_bytes(&self.sign).map_err(|_| TeamError::BadSignature)?;
         key.verify_strict(message, &Signature::from_bytes(signature))
@@ -141,11 +155,63 @@ impl DeviceKeys {
         self.card.id()
     }
 
+    /// Enroll a TLS leaf for authenticated member requests to this Hub and team vault.
+    pub fn bind_hub_certificate(
+        &self,
+        audience: &str,
+        vault: VaultId,
+        certificate_hash: &[u8; 32],
+    ) -> [u8; 64] {
+        self.sign(&certificate_binding(audience, vault, certificate_hash))
+    }
+
     pub(crate) fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.sign.sign(message).to_bytes()
     }
 
     pub(crate) fn seal_secret(&self) -> &Zeroizing<[u8; 32]> {
         &self.seal
+    }
+}
+
+const HUB_CERTIFICATE: &[u8] = b"tauminus-team/hub-member-certificate/1";
+
+fn certificate_binding(audience: &str, vault: VaultId, certificate_hash: &[u8; 32]) -> Vec<u8> {
+    let mut message = Encoder::new(HUB_CERTIFICATE);
+    message
+        .bytes(audience.as_bytes())
+        .fixed(&vault.0)
+        .fixed(certificate_hash);
+    message.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_certificate_is_bound_to_device_audience_vault_and_leaf() {
+        let signer = DeviceKeys::generate(UserId::new("member").unwrap()).unwrap();
+        let other = DeviceKeys::generate(UserId::new("member").unwrap()).unwrap();
+        let vault = VaultId([7; 16]);
+        let leaf = [8; 32];
+        let signature = signer.bind_hub_certificate("team-hub", vault, &leaf);
+        assert!(
+            signer
+                .card()
+                .verify_hub_certificate("team-hub", vault, &leaf, &signature)
+                .is_ok()
+        );
+        for (card, audience, vault, leaf) in [
+            (other.card(), "team-hub", vault, leaf),
+            (signer.card(), "another-hub", vault, leaf),
+            (signer.card(), "team-hub", VaultId([1; 16]), leaf),
+            (signer.card(), "team-hub", vault, [9; 32]),
+        ] {
+            assert!(
+                card.verify_hub_certificate(audience, vault, &leaf, &signature)
+                    .is_err()
+            );
+        }
     }
 }

@@ -11,6 +11,8 @@ use tauminus_team::{
     DeviceKeys, Entry, Invite, KeyKind, Keyring, Log, Role, UserId, VaultId, seal_item,
 };
 
+#[path = "postgres_receiver/member_requests.rs"]
+mod member_requests;
 #[path = "postgres_receiver/team_logs.rs"]
 mod team_logs_receiver;
 

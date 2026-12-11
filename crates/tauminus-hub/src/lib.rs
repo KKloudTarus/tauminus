@@ -7,6 +7,8 @@ use std::io::{self, BufRead, Write};
 
 use tauminus_team::{DeviceId, Entry, Hash, Invite, Log, Op, VaultId};
 
+mod http;
+pub mod member_auth;
 mod receiver;
 pub use receiver::team_logs;
 
@@ -25,6 +27,7 @@ The following operator commands use a local PostgreSQL database. Set
 TAUMINUS_HUB_PGHOST, TAUMINUS_HUB_PGUSER and TAUMINUS_HUB_PGDATABASE.
 TAUMINUS_HUB_PGPORT and TAUMINUS_HUB_PGPASSWORD are optional.
   init-db                         Create the Hub tables.
+  serve-members ADDRESS           Serve the signed-in team API over mutual TLS.
   accept-membership FIRST_HASH CHECKPOINT_SEQUENCE CHECKPOINT_HASH
                                   Read a bounded full history or signed suffix;
                                   commit only a verified extension.
@@ -149,6 +152,11 @@ pub fn run_operator(
     }
     if matches!(args, [cmd] if cmd == "init-db") {
         return receiver::init();
+    }
+    if let [cmd, address] = args
+        && cmd == "serve-members"
+    {
+        return http::serve(address);
     }
     if matches!(args, [cmd] if cmd == "put-item") {
         return receiver::put();

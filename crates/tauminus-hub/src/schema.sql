@@ -53,4 +53,16 @@ CREATE TABLE IF NOT EXISTS tauminus_hub.team_log_access (
     may_export boolean NOT NULL,
     PRIMARY KEY (vault, device)
 );
+-- Only a verified membership writer populates this index. A stale checkpoint
+-- cannot authorize a request, including during an upgrade from an older Hub.
+ALTER TABLE tauminus_hub.vaults ADD COLUMN IF NOT EXISTS member_devices_head bytea
+    CHECK (octet_length(member_devices_head) = 32);
+CREATE TABLE IF NOT EXISTS tauminus_hub.member_devices (
+    vault bytea NOT NULL REFERENCES tauminus_hub.vaults(id),
+    device bytea NOT NULL CHECK (octet_length(device) = 16),
+    subject text NOT NULL,
+    sign_key bytea NOT NULL CHECK (octet_length(sign_key) = 32),
+    seal_key bytea NOT NULL CHECK (octet_length(seal_key) = 32),
+    PRIMARY KEY (vault,device)
+);
 COMMIT;

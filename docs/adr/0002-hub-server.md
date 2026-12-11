@@ -44,6 +44,43 @@ version on 3 December 2026. The upstream repository was active on 5 December
 - Live sharing goes through the Hub relay end-to-end encrypted between peers.
 - The client speaks OIDC. SAML terminates on the Hub.
 
+## Member-facing API
+
+The operator runs `tauminus-hub init-db`, imports a trusted signed membership
+checkpoint with `accept-membership`, and starts `serve-members ADDRESS`.
+The service uses TLS 1.3 with mandatory client certificates. Configure
+`TAUMINUS_HUB_DEVICE_CA`, `TAUMINUS_HUB_SERVER_CERT` and `TAUMINUS_HUB_SERVER_KEY`
+with PEM file paths. Configure the OAuth introspection URL, expected issuer,
+audience and client credentials with `TAUMINUS_HUB_INTROSPECTION_URL`,
+`TAUMINUS_HUB_ISSUER`, `TAUMINUS_HUB_AUDIENCE`, `TAUMINUS_HUB_CLIENT_ID`
+and `TAUMINUS_HUB_CLIENT_SECRET`. The issuer uses platform trust by default.
+`TAUMINUS_HUB_ISSUER_CA` selects a private issuer CA.
+
+| Method and route | OAuth scope | Team-log device grant |
+| --- | --- | --- |
+| `POST /v1/team-logs/view` | `tauminus.logs.view` | View or view-and-export |
+| `POST /v1/team-logs/export` | `tauminus.logs.export` | View-and-export |
+
+Both routes take a bearer token and JSON fields `vault`, `device`, `binding`
+and `version`. The IDs, signature and version hash are hexadecimal.
+`DeviceKeys::bind_hub_certificate(audience, vault, sha256_der_leaf)` signs the
+device's TLS enrollment. A successful response contains the signed ciphertext
+version as `application/octet-stream`. A denial has an empty body.
+
+Member-facing handlers enter through `member_auth::with_verified_member`.
+Each request introspects the token, checks its route scope and binds its
+subject and TLS leaf to an enrolled device in that vault. The Hub indexes
+public device cards on signed membership writes. `init-db` rebuilds the index
+from verified history for existing vaults. The handler checks the current
+signed checkpoint, ACL and token expiry inside the vault transaction before
+returning data. The operator commands `audit-membership`, `init-db`,
+`accept-membership`, `put-item`, `put-team-log`, `use-item` and `audit-vault`
+retain their local operating-system trust boundary.
+
+The member listener reuses the workspace's Hyper HTTP/1.1 and Tokio Rustls
+stack for mTLS, Reqwest for HTTPS introspection, and ring for certificate
+thumbprints. These dependencies are already pinned in the workspace lockfile.
+
 ## Consequences
 
 - Teams need to operate a service. Small teams can use git or S3 sync with

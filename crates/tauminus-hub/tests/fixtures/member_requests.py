@@ -1,0 +1,165 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Exercise the member-facing Hub API with real TLS identities and token introspection."""
+
+import base64
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+mode, directory, hub = sys.argv[1:]
+profile = Path(directory)
+
+def openssl(*arguments):
+    subprocess.run(["openssl", *arguments], cwd=profile, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15)
+
+
+def prepare():
+    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=disposable Tauminus test CA", "-keyout", "ca.key", "-out", "ca.pem",
+            "-addext", "basicConstraints=critical,CA:TRUE")
+    for name in ("server", "owner", "reader", "other"):
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
+                "-keyout", name + ".key", "-out", name + ".csr")
+        usage = "serverAuth" if name == "server" else "clientAuth"
+        (profile / "extension.cnf").write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=" + usage + "\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        openssl("x509", "-req", "-days", "1", "-in", name + ".csr", "-CA", "ca.pem",
+                "-CAkey", "ca.key", "-CAcreateserial", "-out", name + ".pem",
+                "-extfile", "extension.cnf")
+        openssl("x509", "-in", name + ".pem", "-outform", "DER", "-out", name + ".der")
+
+class Authority(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        auth = "Basic " + base64.b64encode(b"test-client:test-secret").decode()
+        if self.path != "/introspect" or self.headers.get("Authorization") != auth:
+            self.send_error(403)
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        token = form.get("token", [""])[0]
+        claims = {"active": False}
+        if token in self.server.tokens:
+            subject, scope = self.server.tokens[token]
+            claims = dict(active=True, sub=subject, aud="tauminus-test", iss="https://issuer.invalid",
+                          exp=int(time.time()) + (3 if token == "short" else 180),
+                          token_type="Bearer", scope=scope)
+            if token in ("bound", "other-leaf"):
+                leaf = "reader" if token == "bound" else "other"
+                thumb = hashlib.sha256((profile / (leaf + ".der")).read_bytes()).digest()
+                claims["cnf"] = {"x5t#S256": base64.urlsafe_b64encode(thumb).rstrip(b"=").decode()}
+        body = json.dumps(claims).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def exercise():
+    data = json.loads(input())
+    provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Authority)
+    read = "tauminus.logs.view"
+    both = read + " tauminus.logs.export"
+    provider.tokens = {"owner": ("owner", both), "reader": ("reader", both),
+                       "owner-read": ("owner", read), "bound": ("reader", read),
+                       "other-leaf": ("reader", read), "short": ("reader", read)}
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(profile / "server.pem", profile / "server.key")
+    provider.socket = tls.wrap_socket(provider.socket, server_side=True)
+    server = threading.Thread(target=provider.serve_forever, daemon=True)
+    server.start()
+    settings = dict(DEVICE_CA=profile/"ca.pem", SERVER_CERT=profile/"server.pem",
+                    SERVER_KEY=profile/"server.key", ISSUER_CA=profile/"ca.pem",
+                    INTROSPECTION_URL=f"https://localhost:{provider.server_port}/introspect",
+                    ISSUER="https://issuer.invalid", AUDIENCE="tauminus-test",
+                    CLIENT_ID="test-client", CLIENT_SECRET="test-secret")
+    env = {**os.environ, **{"TAUMINUS_HUB_" + name: str(value) for name, value in settings.items()}}
+    process = subprocess.Popen([hub, "serve-members", "127.0.0.1:0"], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, text=True)
+    try:
+        ready = queue.Queue()
+        threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+        address = ready.get(timeout=12).strip()
+        assert address.startswith("127.0.0.1:")
+        port = int(address.split(":")[1])
+        envelope = base64.b64decode(data["envelope"])
+
+        def request(action, expected, who="reader", token=None, leaf=None, scheme="Bearer", **overrides):
+            leaf = leaf or who
+            ctx = ssl.create_default_context(cafile=str(profile/"ca.pem"))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.load_cert_chain(profile/(leaf + ".pem"), profile/(leaf + ".key"))
+            body = {**data[who], "version": data["version"], **overrides}
+            conn = http.client.HTTPSConnection("localhost", port, context=ctx, timeout=12)
+            try:
+                conn.request("POST", "/v1/team-logs/" + action, json.dumps(body),
+                             {"Authorization": scheme + " " + (token or who), "Content-Type":"application/json"})
+                reply = conn.getresponse()
+                assert reply.status == expected, (action, reply.status, expected)
+                assert reply.getheader("Cache-Control") == "no-store"
+                if expected == 200:
+                    assert reply.getheader("Content-Type") == "application/octet-stream"
+                    assert reply.read() == envelope
+                else:
+                    assert reply.read() == b""
+            finally:
+                conn.close()
+
+        request("view", 200)
+        request("view", 200, scheme="bearer")
+        request("export", 403)
+        request("export", 200, who="owner")
+        request("export", 401, who="owner", token="owner-read")
+        request("view", 200, token="bound")
+        request("view", 401, token="other-leaf")
+        request("view", 401, token="inactive")
+        request("view", 403, token="owner")
+        request("view", 403, leaf="other")
+        request("view", 403, vault="ff" * 16)
+        request("view", 403, binding=data["owner"]["binding"])
+        request("view", 403, version="ff" * 32)
+        request("view", 400, subject="owner")
+        del provider.tokens["bound"]
+        request("view", 401, token="bound")
+        print("queue request", flush=True)
+        assert input() == "queue request"
+        request("view", 401, token="short")
+        print("grant export", flush=True)
+        assert input() == "grant export"
+        request("export", 200)
+        print("remove member", flush=True)
+        assert input() == "remove member"
+        request("view", 403)
+        request("export", 403)
+        request("export", 200, who="owner")
+        print("Signed-in log view, export, queued token expiry and membership removal passed.", file=sys.stderr)
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+        provider.shutdown()
+        provider.server_close()
+        server.join(timeout=5)
+
+
+if mode == "prepare":
+    prepare()
+elif mode == "exercise":
+    exercise()
+else:
+    raise ValueError("unexpected fixture mode")
