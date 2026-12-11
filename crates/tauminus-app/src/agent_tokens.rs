@@ -24,7 +24,8 @@
 //! copy is stored.
 //!
 //! Complexity: a review is one account probe of the host (at most
-//! [`PROBE_OUTPUT`] bytes read, O(n log n) to sort the names it lists) and a copy
+//! [`PROBE_OUTPUT`] bytes read, each listing held to [`LISTING_LIMIT`] bytes on
+//! the host, O(n log n) to sort the names it lists) and a copy
 //! adds one write. At most [`MAX_REVIEWS`] reviews wait at once; finding one
 //! is O(1) and pruning the expired ones is O([`MAX_REVIEWS`]).
 
@@ -55,38 +56,70 @@ pub const MAX_REVIEWS: usize = 16;
 pub const REVIEW_LIFETIME: Duration = Duration::from_mins(5);
 /// Bytes of the account probe's output read; more is treated as unknown.
 pub const PROBE_OUTPUT: usize = 64 * 1024;
+/// Bytes of one listing (`who`, or the account database) the probe reads on
+/// the host, which bounds the host shell's memory; a longer listing is
+/// treated as unknown. [`PROBE`] spells it out. The probe's whole output is
+/// still read only up to [`PROBE_OUTPUT`], the limit that binds first.
+pub const LISTING_LIMIT: usize = 1024 * 1024;
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_END: &str = "tauminus-users-end";
 /// `$0` of both scripts, so a process listing names what runs.
 const SCRIPT_NAME: &str = "tauminus-agent-token";
 
 /// Reports what [`parse_users`] needs to name the host's other people,
-/// one tagged line each: this login (`me`), the address this command came
-/// from (`from`), the `passwd:` sources of `/etc/nsswitch.conf` (`nss`,
-/// after `nss-read` when the file could be read), the login sessions
-/// (`who`), and each account whose shell lets it log in (`user <uid> <name>`),
-/// whatever its UID. A shell named `nologin`, `false`, `sync`, `halt` or
-/// `shutdown` does not; an empty one is `/bin/sh` and does. macOS says
-/// `os darwin`: its directory services are not read. The completion marker
-/// follows only an account listing that succeeded: a failed `getent`, an
-/// unreadable `/etc/passwd`, an empty listing or a failed filter exits 74
-/// without it, and the host's other people are then unknown.
-const PROBE: &str = r#"me=$(id -un) || exit 70
+/// one tagged line each: this login (`me`), the terminal this command runs
+/// on when it has one (`tty`, from `$SSH_TTY` or `tty`, plain device names
+/// only), the `passwd:`
+/// sources of `/etc/nsswitch.conf` (`nss`, after `nss-read` when the file
+/// could be read), the login sessions (`who`), and each account whose shell
+/// lets it log in (`user <uid> <name>`), whatever its UID. A shell named
+/// `nologin`, `false`, `sync`, `halt` or `shutdown` does not; an empty one is
+/// `/bin/sh` and does. macOS says `os darwin`: its directory services are not
+/// read.
+///
+/// `bounded` streams a listing through `head -c` and `awk`, so the shell
+/// never holds more than [`LISTING_LIMIT`] bytes of it. Its producer's exit
+/// status comes back on file descriptor 3, which is all the command
+/// substitution captures; the listing itself goes to file descriptor 4, the
+/// script's output. `who` prints nothing and succeeds when the host keeps no
+/// session database, so a host without a readable one exits 74 as well. The
+/// completion marker follows only listings that succeeded: a missing session
+/// database, a failed `who`, `getent` or `/etc/passwd` read, a listing past
+/// the limit, an empty account listing or a failed filter exits 74 without
+/// it, and the host's other people are then unknown.
+const PROBE: &str = r#"exec 4>&1
+me=$(id -un) || exit 70
 printf 'me %s\n' "$me"
-case "${SSH_CONNECTION:-}" in ?*) printf 'from %s\n' "${SSH_CONNECTION%% *}" ;; esac
+own_tty=${SSH_TTY:-}
+if test -z "$own_tty"; then own_tty=$(tty 2>/dev/null) || own_tty=; fi
+case $own_tty in
+  /dev/*[!A-Za-z0-9/._-]*) ;;
+  /dev/?*) printf 'tty %s\n' "${own_tty#/dev/}" ;;
+esac
 if test "$(uname -s)" = Darwin; then printf 'os darwin\n'; fi
 if test -r /etc/nsswitch.conf; then
   printf 'nss-read\n'
   sed -n 's/^[[:space:]]*passwd[[:space:]]*:/nss /p' /etc/nsswitch.conf
 fi
-LC_ALL=C who 2>/dev/null | sed 's/^/who /'
-if command -v getent >/dev/null 2>&1; then accounts=$(getent passwd) || exit 74
-elif test -r /etc/passwd; then accounts=$(cat /etc/passwd) || exit 74
-else exit 74
-fi
-test -n "$accounts" || exit 74
-printf '%s\n' "$accounts" |
-  awk -F: '$7 !~ /(^|\/)(nologin|false|sync|halt|shutdown)$/ { print "user " $3 " " $1 }' || exit 74
+sessions() {
+  for db in /run/utmp /var/run/utmp /var/run/utx.active /var/adm/utmpx; do
+    if test -r "$db"; then LC_ALL=C who; return; fi
+  done
+  return 74
+}
+accounts() {
+  if command -v getent >/dev/null 2>&1; then getent passwd
+  elif test -r /etc/passwd; then cat /etc/passwd
+  else return 74
+  fi
+}
+bounded() {
+  rc=$({ { "$2" 2>/dev/null; printf '%s\n' "$?" >&3; } | head -c 1048577 |
+    LC_ALL=C awk -v max=1048576 "{ n += length(\$0) + 1 } n > max { exit 75 } $1" >&4; } 3>&1) &&
+    test "$rc" = 0
+}
+bounded '{ print "who " $0 }' sessions || exit 74
+bounded 'BEGIN { FS = ":" } $7 !~ /(^|\/)(nologin|false|sync|halt|shutdown)$/ { print "user " $3 " " $1 } END { if (NR == 0) exit 74 }' accounts || exit 74
 printf '%s\n' tauminus-users-end
 "#;
 
@@ -129,15 +162,17 @@ if test -L "$dest" || ! test -f "$dest"; then exit 73; fi
 pub enum OtherUsers {
     /// `names` holds at most [`MAX_LISTED_USERS`] of the `count` other
     /// accounts, those plain enough to show. `sessions` counts the logins of
-    /// the copy's own account that come from another address or terminal.
+    /// the copy's own account other than the one session the probe ran on,
+    /// when the probe could name its terminal; otherwise every one of them.
     Known {
         count: usize,
         names: Vec<String>,
         sessions: usize,
     },
-    /// The host did not say, said more than was read, or keeps accounts in
-    /// a directory that cannot be listed (`passwd:` names a source other than
-    /// files, compat or systemd, or macOS directory services).
+    /// The host did not say, said more than was read, could not list its
+    /// login sessions, or keeps accounts in a directory that cannot be listed
+    /// (`passwd:` names a source other than files, compat or systemd, or
+    /// macOS directory services).
     Unknown,
 }
 
@@ -373,7 +408,7 @@ impl AgentTokens {
             .bind(&host, false)
             .await
             .map_err(|_| AgentTokenError::Unreachable)?;
-        let others = probe(bound.as_ref()).await?;
+        let others = probe(bound.as_ref(), &host).await?;
         let id = (self.new_id)().iter().fold(String::new(), |mut hex, b| {
             let _ = write!(hex, "{b:02x}");
             hex
@@ -487,7 +522,7 @@ impl AgentTokens {
             .await
             .map_err(|_| AgentTokenError::Changed)?;
         if current.ssh_connection_generation() != taken.generation
-            || probe(taken.bound.as_ref()).await.ok() != Some(taken.others.clone())
+            || probe(taken.bound.as_ref(), &taken.host).await.ok() != Some(taken.others.clone())
         {
             return Err(AgentTokenError::Changed);
         }
@@ -604,14 +639,19 @@ fn prune(reviews: &mut HashMap<String, Pending>) {
 
 /// Asks the host for its other login accounts. A host that answers oddly
 /// gives [`OtherUsers::Unknown`]; one that cannot run `sh` is an error.
-async fn probe(bound: &dyn BoundHostExec) -> Result<OtherUsers, AgentTokenError> {
-    let request = ExecRequest::new(vec![
+/// On this computer `SSH_TTY` is whatever the app was started with, which
+/// may name a terminal another session uses now, so the probe runs without it.
+async fn probe(bound: &dyn BoundHostExec, host: &HostRef) -> Result<OtherUsers, AgentTokenError> {
+    let mut request = ExecRequest::new(vec![
         "sh".into(),
         "-c".into(),
         PROBE.into(),
         SCRIPT_NAME.into(),
     ])
     .limited(PROBE_OUTPUT, HOST_TIMEOUT);
+    if *host == HostRef::Local {
+        request.env_remove.push("SSH_TTY".into());
+    }
     match bound.run(request).await {
         Ok(out) => Ok(probed_users(&out)),
         Err(ExecError::TimedOut) => Ok(OtherUsers::Unknown),
@@ -628,13 +668,6 @@ fn probed_users(out: &ExecOutput) -> OtherUsers {
     } else {
         OtherUsers::Unknown
     }
-}
-
-/// Where `who` says a session came from, `None` for a local terminal.
-fn session_origin(line: &str) -> Option<&str> {
-    let host = line.split_once('(')?.1;
-    let host = host.strip_suffix(')').unwrap_or(host);
-    (!host.is_empty() && !host.starts_with(':')).then_some(host)
 }
 
 /// Whether the `passwd:` sources keep every account where `getent` lists
@@ -667,7 +700,7 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
         return OtherUsers::Unknown;
     };
     let mut me = None;
-    let mut from = None;
+    let mut own_tty = None;
     let mut nss_read = false;
     let mut nss_local = true;
     let mut sessions = Vec::new();
@@ -676,7 +709,7 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
         let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
         match tag {
             "me" => me = Some(rest),
-            "from" => from = Some(rest),
+            "tty" => own_tty = Some(rest),
             "nss-read" => nss_read = true,
             "nss" => nss_local &= local_sources(rest),
             "who" => sessions.push(rest),
@@ -703,14 +736,21 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
         }
         others.push(name);
     }
+    // Another person may share this login from the same address, so the
+    // address names no session. Only the terminal this probe ran on does,
+    // and it leaves out at most that one session.
     let mut own_sessions = 0;
+    let mut own_tty = own_tty.filter(|tty| !tty.is_empty());
     for session in sessions {
-        let Some(user) = session.split_whitespace().next() else {
+        let mut fields = session.split_whitespace();
+        let Some(user) = fields.next() else {
             continue;
         };
         if user != me {
             others.push(user);
-        } else if session_origin(session) != from {
+        } else if own_tty.is_some() && fields.next() == own_tty {
+            own_tty = None;
+        } else {
             own_sessions += 1;
         }
     }

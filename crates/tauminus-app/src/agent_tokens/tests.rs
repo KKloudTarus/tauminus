@@ -779,10 +779,12 @@ fn every_account_that_can_log_in_counts_whatever_its_uid() {
 #[tokio::test]
 async fn the_probe_lists_every_account_with_a_login_shell() {
     let program = PROBE
-        .split_once("awk -F: '")
-        .and_then(|(_, rest)| rest.split_once('\''))
-        .unwrap()
-        .0;
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("bounded '")?
+                .strip_suffix("' accounts || exit 74")
+        })
+        .unwrap();
     assert!(!PROBE.contains("UID_MIN"), "{PROBE}");
     let passwd = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
@@ -802,7 +804,7 @@ async fn the_probe_lists_every_account_with_a_login_shell() {
     )
     .unwrap();
     let out = tokio::process::Command::new("awk")
-        .args(["-F:", program])
+        .arg(program)
         .arg(passwd.path())
         .output()
         .await
@@ -852,38 +854,56 @@ async fn the_native_confirmation_warns_about_an_account_below_uid_min() {
 #[test]
 fn other_sessions_of_the_same_login_count_as_shared() {
     let who = |rest: &str| format!("nss-read\n{rest}");
-    // This command's own address, and no other session.
+    // The terminal the probe ran on is this session, and no other.
     assert_eq!(
         probe(&who(
-            "from 10.0.0.5\nwho tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n"
+            "tty pts/0\nwho tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n"
         )),
         known(0, 0)
     );
-    // The same login from another address, and at the host's console.
+    // The same login from the same address, from another, and at the console.
     let others = probe(&who(concat!(
-        "from 10.0.0.5\n",
+        "tty pts/0\n",
         "who tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n",
+        "who tester   pts/2        2026-12-11 10:00 (10.0.0.5)\n",
         "who tester   pts/1        2026-12-11 10:01 (192.0.2.7)\n",
         "who tester   tty1         2026-12-11 09:00\n",
     )));
-    assert_eq!(others, known(0, 2));
+    assert_eq!(others, known(0, 3));
     assert!(others.shared());
-    // Run from this computer: its own terminals are local, a remote login is not.
+    // A terminal listed twice leaves out one session, never both.
     assert_eq!(
         probe(&who(concat!(
-            "who tester   tty2         2026-12-11 09:00 (:0)\n",
-            "who tester   pts/3        2026-12-11 09:05\n",
-            "who tester   pts/4        2026-12-11 09:06 (tmux(812).%0)\n",
+            "tty pts/0\n",
+            "who tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n",
+            "who tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n",
         ))),
         known(0, 1)
     );
+    // Without a terminal of its own the probe names no session: every one counts.
+    assert_eq!(
+        probe(&who(concat!(
+            "who tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n",
+            "who tester   tty2         2026-12-11 09:00 (:0)\n",
+        ))),
+        known(0, 2)
+    );
+    // A terminal no session uses leaves them all counted.
+    assert_eq!(
+        probe(&who(
+            "tty pts/7\nwho tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n"
+        )),
+        known(0, 1)
+    );
+    // An address no longer names a session.
+    assert_eq!(probe(&who("from 10.0.0.5\n")), OtherUsers::Unknown);
     // Another account's session names that account.
     let OtherUsers::Known {
         count,
         names,
         sessions,
     } = probe(&who(
-        "from 10.0.0.5\nwho bob      pts/2        2026-12-11 10:02 (10.0.0.9)\n",
+        "tty pts/0\nwho bob      pts/0        2026-12-11 10:02 (10.0.0.9)\n",
     ))
     else {
         panic!("known");
@@ -1139,35 +1159,20 @@ async fn an_unsafe_folder_is_reported_without_the_token() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_account_listing_warns_that_other_users_are_unknown() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let bin = tempfile::tempdir().unwrap();
-    let getent = bin.path().join("getent");
-    std::fs::write(
-        &getent,
-        "#!/bin/sh\nprintf 'alice:x:1001:1001::/home/alice:/bin/bash\\n'\nexit 2\n",
+    let probed = run_probe(
+        &[(
+            "getent",
+            "printf 'alice:x:1001:1001::/home/alice:/bin/bash\\n'\nexit 2\n",
+        )],
+        &[],
     )
-    .unwrap();
-    std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(bin.path().to_owned())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let out = tokio::process::Command::new("/bin/sh")
-        .args(["-c", PROBE, SCRIPT_NAME])
-        .env("PATH", path)
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(out.status.code(), Some(74));
-    let stdout = String::from_utf8(out.stdout).unwrap();
+    .await;
+    assert_eq!(probed.code, Some(74));
+    let stdout = String::from_utf8(probed.stdout.clone()).unwrap();
+    // The listing streams out before its status is known; the missing
+    // marker is what makes it unknown.
+    assert!(stdout.contains("user 1001 alice"), "{stdout}");
     assert!(!stdout.contains(PROBE_END), "{stdout}");
-    assert!(!stdout.contains("alice"), "{stdout}");
-    let probed = ExecOutput {
-        code: out.status.code(),
-        stdout: stdout.into_bytes(),
-        ..ok(0, "")
-    };
     assert_eq!(probed_users(&probed), OtherUsers::Unknown);
 
     let r = rig().await;
@@ -1201,6 +1206,297 @@ async fn the_probe_script_runs_under_sh() {
         .output()
         .await
         .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(matches!(parse_users(&out.stdout), OtherUsers::Known { .. }));
+    // Without a session database this machine's sessions are unknown.
+    let sessions = SESSION_DATABASES
+        .split(' ')
+        .any(|db| std::fs::File::open(db).is_ok());
+    if sessions {
+        assert_eq!(out.status.code(), Some(0));
+        assert!(matches!(parse_users(&out.stdout), OtherUsers::Known { .. }));
+    } else {
+        assert_eq!(out.status.code(), Some(74));
+        assert_eq!(parse_users(&out.stdout), OtherUsers::Unknown);
+    }
+}
+
+/// Where the probe looks for a session database, as [`PROBE`] spells it.
+#[cfg(unix)]
+const SESSION_DATABASES: &str = "/run/utmp /var/run/utmp /var/run/utx.active /var/adm/utmpx";
+
+/// Runs the real probe under `sh` with `stubs` (name, script) ahead of
+/// `PATH`, `env` set and `SSH_TTY` unset unless `env` sets it, on a host whose
+/// session database exists (the stubbed `who` reads it). Standard input is
+/// not a terminal, as on an SSH exec channel.
+#[cfg(unix)]
+async fn run_probe(stubs: &[(&str, &str)], env: &[(&str, &str)]) -> ExecOutput {
+    let utmp = tempfile::NamedTempFile::new().unwrap();
+    run_probe_with(stubs, env, utmp.path()).await
+}
+
+/// [`run_probe`] with the session database looked for at `utmp` alone.
+#[cfg(unix)]
+async fn run_probe_with(
+    stubs: &[(&str, &str)],
+    env: &[(&str, &str)],
+    utmp: &std::path::Path,
+) -> ExecOutput {
+    use std::os::unix::fs::PermissionsExt as _;
+    assert!(PROBE.contains(SESSION_DATABASES), "{PROBE}");
+    let script = PROBE.replace(SESSION_DATABASES, utmp.to_str().unwrap());
+    let bin = tempfile::tempdir().unwrap();
+    for (name, script) in stubs {
+        let path = bin.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", &script, SCRIPT_NAME])
+        .env("PATH", path)
+        .env_remove("SSH_TTY")
+        .stdin(std::process::Stdio::null());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let out = command.output().await.unwrap();
+    ExecOutput {
+        code: out.status.code(),
+        stdout: out.stdout,
+        ..ok(0, "")
+    }
+}
+
+/// Reviews a copy whose probe printed `probed`, confirms it, and returns
+/// what the review found and the question the native dialog asked.
+async fn confirmed_question(probed: ExecOutput) -> (OtherUsers, String) {
+    let r = rig().await;
+    *r.host.probe.lock().unwrap() = Some(probed);
+    let review = r
+        .tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    r.tokens
+        .copy(&review.review, &r.web, AgentCli::Codex)
+        .await
+        .unwrap();
+    let asked = r.consent.asked.lock().unwrap().clone();
+    (review.others, asked[0].clone())
+}
+
+/// One login from the same address twice, as `who` lists it.
+#[cfg(unix)]
+const SHARED_LOGIN: &[(&str, &str)] = &[
+    (
+        "who",
+        "printf 'tester   pts/0        2026-12-11 10:00 (10.0.0.5)\\n'\nprintf 'tester   pts/1        2026-12-11 10:01 (10.0.0.5)\\n'\n",
+    ),
+    (
+        "id",
+        "case \"$1\" in -un) echo tester ;; *) echo 1000 ;; esac\n",
+    ),
+    (
+        "getent",
+        "printf 'tester:x:1000:1000::/home/tester:/bin/sh\\n'\n",
+    ),
+];
+
+/// A `who` that fails leaves the host's sessions unknown, and the native
+/// confirmation says the other users could not be determined (27-R9).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_session_listing_warns_that_other_users_are_unknown() {
+    let probed = run_probe(
+        &[("who", "printf 'tester pts/0 2026-12-11 10:00\\n'\nexit 1\n")],
+        &[],
+    )
+    .await;
+    assert_eq!(probed.code, Some(74));
+    let stdout = String::from_utf8(probed.stdout.clone()).unwrap();
+    assert!(!stdout.contains(PROBE_END), "{stdout}");
+    assert_eq!(probed_users(&probed), OtherUsers::Unknown);
+    // No `who` at all is the same.
+    let missing = run_probe(&[("who", "exit 127\n")], &[]).await;
+    assert_eq!(probed_users(&missing), OtherUsers::Unknown);
+
+    let (others, asked) = confirmed_question(probed).await;
+    assert_eq!(others, OtherUsers::Unknown);
+    assert!(
+        asked.contains("Warning: Tauminus could not tell whether other people use this host."),
+        "{asked}"
+    );
+    assert!(!asked.contains("found no other local accounts"), "{asked}");
+}
+
+/// Two sessions of one login from one address: the probe's own terminal
+/// is left out, and the other session is warned about.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_second_session_from_the_callers_address_is_warned_about() {
+    let probed = run_probe(SHARED_LOGIN, &[("SSH_TTY", "/dev/pts/0")]).await;
+    assert_eq!(
+        probed.code,
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&probed.stdout)
+    );
+    let (others, asked) = confirmed_question(probed).await;
+    assert_eq!(others, known(0, 1));
+    assert!(
+        asked.contains("Warning: your account has 1 other login session on this host. Anyone using it can read the token."),
+        "{asked}"
+    );
+    assert!(!asked.contains("could not tell"), "{asked}");
+}
+
+/// The same two sessions when the probe has no terminal to name its own:
+/// both count.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sessions_count_when_the_callers_own_cannot_be_named() {
+    let probed = run_probe(SHARED_LOGIN, &[]).await;
+    assert_eq!(
+        probed.code,
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&probed.stdout)
+    );
+    let (others, asked) = confirmed_question(probed).await;
+    assert_eq!(others, known(0, 2));
+    assert!(
+        asked.contains("Warning: your account has 2 other login sessions on this host. Anyone using them can read the token."),
+        "{asked}"
+    );
+}
+
+/// An account listing past the limit is cut on the host and reads as
+/// unknown: the shell never holds the whole listing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_oversized_account_listing_is_cut_on_the_host_and_unknown() {
+    // The bound is in the script, and no listing is captured whole.
+    assert!(
+        PROBE.contains(&format!("head -c {}", LISTING_LIMIT + 1)),
+        "{PROBE}"
+    );
+    assert!(PROBE.contains(&format!("max={LISTING_LIMIT}")), "{PROBE}");
+    assert!(!PROBE.contains("accounts=$("), "{PROBE}");
+    // About 3 MB of accounts.
+    let probed = run_probe(
+        &[(
+            "getent",
+            "yes 'person:x:1001:1001::/home/person:/bin/sh' | head -n 80000\n",
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(probed.code, Some(74));
+    assert!(
+        probed.stdout.len() <= LISTING_LIMIT,
+        "{}",
+        probed.stdout.len()
+    );
+    assert!(!String::from_utf8_lossy(&probed.stdout).contains(PROBE_END));
+    assert_eq!(probed_users(&probed), OtherUsers::Unknown);
+    // A session listing past the limit is unknown as well.
+    let sessions = run_probe(
+        &[(
+            "who",
+            "yes 'person   pts/0        2026-12-11 10:00 (10.0.0.5)' | head -n 80000\n",
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(sessions.code, Some(74));
+    assert_eq!(probed_users(&sessions), OtherUsers::Unknown);
+    // A producer that succeeds still overflows: the byte guard, not SIGPIPE,
+    // refuses one byte past the limit.
+    let listing = tempfile::NamedTempFile::new().unwrap();
+    let line = "person:x:1001:1001::/home/person:/bin/sh\n";
+    let mut text = line.repeat(LISTING_LIMIT / line.len() + 1);
+    text.truncate(LISTING_LIMIT);
+    text.replace_range(LISTING_LIMIT - 1.., "\n");
+    std::fs::write(listing.path(), &text).unwrap();
+    let cat = format!("cat '{}'\n", listing.path().display());
+    let exact = run_probe(&[("getent", &cat)], &[]).await;
+    assert_eq!(
+        exact.code,
+        Some(0),
+        "a listing of exactly the limit is read"
+    );
+    text.insert(0, 'x');
+    std::fs::write(listing.path(), &text).unwrap();
+    let over = run_probe(&[("getent", &cat)], &[]).await;
+    assert_eq!(over.code, Some(74));
+    assert_eq!(probed_users(&over), OtherUsers::Unknown);
+    // An empty account listing that claims success is unknown too.
+    let empty = run_probe(&[("getent", "exit 0\n")], &[]).await;
+    assert_eq!(empty.code, Some(74));
+    assert_eq!(probed_users(&empty), OtherUsers::Unknown);
+    // A listing just under the limit is read whole.
+    let fits = run_probe(
+        &[(
+            "getent",
+            "yes 'person:x:1001:1001::/home/person:/bin/sh' | head -n 1400\n",
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(fits.code, Some(0));
+}
+
+/// A host that keeps no session database: `who` prints nothing and
+/// succeeds, so the probe reports its sessions unknown.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_without_a_session_database_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let probed = run_probe_with(&[("who", "exit 0\n")], &[], &dir.path().join("no-utmp")).await;
+    assert_eq!(probed.code, Some(74));
+    let (others, asked) = confirmed_question(probed).await;
+    assert_eq!(others, OtherUsers::Unknown);
+    assert!(
+        asked.contains("could not tell whether other people use this host"),
+        "{asked}"
+    );
+}
+
+/// A terminal name with characters outside a device name is ignored, so it
+/// cannot add tagged lines or leave out a session.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_odd_terminal_name_leaves_out_no_session() {
+    let probed = run_probe(SHARED_LOGIN, &[("SSH_TTY", "/dev/pts/0\nuser 0 root")]).await;
+    let stdout = String::from_utf8_lossy(&probed.stdout).into_owned();
+    assert!(!stdout.contains("tty "), "{stdout}");
+    assert_eq!(probed_users(&probed), known(0, 2));
+}
+
+/// On this computer the probe runs without `SSH_TTY`, which the app may
+/// have inherited from a session that ended; over SSH it is left alone.
+#[tokio::test]
+async fn the_local_probe_drops_an_inherited_ssh_tty() {
+    let r = rig().await;
+    r.tokens
+        .review(HostRef::Local, AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    r.tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    let removed: Vec<bool> = r
+        .host
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.env_remove.iter().any(|name| name == "SSH_TTY"))
+        .collect();
+    assert_eq!(removed, [true, false]);
 }
