@@ -1631,17 +1631,19 @@ describe("ProjectDialog", () => {
     await expect.element(nameField()).toHaveValue("code");
   });
 
-  it("says why when the system dialog cannot open", async () => {
+  it("says why a chosen folder cannot be used and keeps the field", async () => {
     const { app, projects } = await setup();
     await open(app, { kind: "add", host: null });
-    const failing = Promise.reject(new Error("the folder dialog is unavailable"));
+    await pathField().fill("/home/me/code");
+    const why =
+      "the chosen folder's name is not valid text, so it cannot be used as a project folder";
+    const refused = Promise.reject(new Error(why));
     // Held until the click awaits it, so it is not reported as unhandled first.
-    failing.catch(() => undefined);
-    projects.setLocalChoice(failing);
+    refused.catch(() => undefined);
+    projects.setLocalChoice(refused);
     await page.getByRole("button", { name: "Browse…" }).click();
-    await expect
-      .element(page.getByRole("dialog").getByText("the folder dialog is unavailable"))
-      .toBeVisible();
+    await expect.element(page.getByRole("dialog").getByText(why)).toBeVisible();
+    await expect.element(pathField()).toHaveValue("/home/me/code");
   });
 
   it("drops the system dialog's folder when the field was typed in meanwhile", async () => {

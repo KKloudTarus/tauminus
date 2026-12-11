@@ -1210,17 +1210,27 @@ pub(crate) async fn project_browse(
 }
 
 /// Opens the system's own folder dialog on This computer (Explorer on Windows,
-/// Finder on macOS, the desktop portal on Linux), at `start` when that folder
-/// exists. `None` when it is closed without a choice. A saved host's folders
-/// are not on this computer, so they are browsed with `project_browse`.
-/// The dialog belongs to the window that asked, so that window waits for it.
+/// Finder on macOS, the desktop portal on Linux). It opens at `start` only
+/// when the guarded folder check reads it, so a typed share is never
+/// touched; otherwise the system chooses. `None` when it is closed without
+/// a choice. A saved host's folders are not on this computer, so they are
+/// browsed with `project_browse`. The dialog belongs to the window that
+/// asked, so that window waits for it.
+///
+/// The dialog library answers a dialog that could not open as it answers
+/// one closed without a choice, so both come back as `None`.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn project_choose_local_folder<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     window: tauri::WebviewWindow<R>,
+    state: State<'_, ProjectsState>,
     start: Option<String>,
 ) -> Result<Option<String>, CommandError> {
+    let start = match start {
+        Some(path) => state.projects()?.local_start(&path).await,
+        None => None,
+    };
     let picked = tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
         let dialog = app
@@ -1228,20 +1238,30 @@ pub(crate) async fn project_choose_local_folder<R: tauri::Runtime>(
             .file()
             .set_title("Project folder")
             .set_parent(&window);
-        match start
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_dir())
-        {
-            Some(directory) => dialog.set_directory(directory),
+        match start {
+            Some(directory) => dialog.set_directory(directory.as_str()),
             None => dialog,
         }
         .blocking_pick_folder()
     })
     .await
     .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
-    Ok(picked
+    picked
         .and_then(|path| path.into_path().ok())
-        .map(|path| path.to_string_lossy().into_owned()))
+        .map(chosen_folder_text)
+        .transpose()
+}
+
+/// The chosen folder as the text a project keeps. A name the system holds
+/// as something other than valid text is refused, as the folder browser
+/// refuses it: replacing its bad bytes could name another folder.
+fn chosen_folder_text(path: std::path::PathBuf) -> Result<String, CommandError> {
+    path.into_os_string().into_string().map_err(|_| {
+        CommandError::new(
+            ErrorCode::InvalidArgument,
+            "the chosen folder's name is not valid text, so it cannot be used as a project folder",
+        )
+    })
 }
 
 /// Logs in to a saved host for browsing, with any question on `on_prompt`,
