@@ -42,10 +42,20 @@ mod task_worktrees;
 mod transfer_recovery;
 mod workbench;
 
-pub(crate) struct Scratch(std::path::PathBuf);
+/// A scratch folder, removed when dropped. For a mock desktop it also holds the
+/// desktop's command history and waits for its background open and prune first: SQLCipher
+/// frees its state in an exit handler, and a test process that exits while a blocking
+/// thread is inside it dies with SIGSEGV after its assertions.
+pub(crate) struct Scratch(
+    std::path::PathBuf,
+    Option<Arc<tauminus_app::history::History>>,
+);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if let Some(history) = self.1.take() {
+            tauri::async_runtime::block_on(history.settle());
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -100,7 +110,10 @@ pub(crate) fn app_with_builder(
             downloads: Some(dir.join("downloads")),
         },
     );
-    (app, Scratch(dir))
+    let history = app
+        .try_state::<Arc<tauminus_app::history::History>>()
+        .map(|history| Arc::clone(history.inner()));
+    (app, Scratch(dir, history))
 }
 
 #[test]
@@ -1986,7 +1999,7 @@ fn an_unreadable_host_file_is_reported_and_left_alone() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::write(dir.join("config/hosts.json"), "{ not json").unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
@@ -2034,7 +2047,7 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
         ]}"#,
     )
     .unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
@@ -2345,7 +2358,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     let shared = std::env::temp_dir().join(format!("tauminus-ipc-shared-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     std::fs::create_dir_all(&shared).unwrap();
-    let _shared = Scratch(shared.clone());
+    let _shared = Scratch(shared.clone(), None);
     let target = json!({"kind": "folder", "address": shared.to_string_lossy()});
     for app in [&a, &b] {
         app.manage(canaries.clone());
@@ -2573,7 +2586,7 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
     let shared = std::env::temp_dir().join(format!("tauminus-ipc-ids-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     std::fs::create_dir_all(&shared).unwrap();
-    let _shared = Scratch(shared.clone());
+    let _shared = Scratch(shared.clone(), None);
     let target = json!({"kind": "folder", "address": shared.to_string_lossy()});
     for (device, password) in [(&a, SYNC_MASTER_A), (&b, SYNC_MASTER_B)] {
         assert!(device.manage(canaries.clone()));
@@ -3099,6 +3112,7 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
 
     let dir = Scratch(
         std::env::temp_dir().join(format!("tauminus-300-ssh-project-{}", std::process::id())),
+        None,
     );
     let config = dir.0.join("config");
     std::fs::create_dir_all(&config).unwrap();
@@ -3195,7 +3209,7 @@ fn home_opens_a_shell_when_the_projects_cannot_be_read() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::write(dir.join("config/projects.json"), "{ not json").unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = projects_with(&dir, Some(dir.join("home")));
     assert!(matches!(
         &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
@@ -3218,7 +3232,7 @@ fn home_opens_a_shell_when_the_projects_cannot_be_read() {
 fn home_opens_a_shell_when_no_home_folder_is_known() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-nohome-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = projects_with(&dir, None);
     assert!(matches!(
         &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
@@ -3421,7 +3435,7 @@ fn unreadable_settings_turn_avatars_off() {
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     std::fs::write(dir.join("config/settings.json"), "{ not json").unwrap();
-    let scratch = Scratch(dir.clone());
+    let scratch = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
