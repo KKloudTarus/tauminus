@@ -64,7 +64,12 @@ pub(crate) async fn session_open(
     apply_bench_pty_path(&mut base);
     let mut shell = shell;
     if cfg!(windows) {
-        let profiles = windows.profiles(&preflight).await;
+        let profiles = windows
+            .profiles(
+                &preflight,
+                crate::windows_shells::Request::Launch(shell.as_deref()),
+            )
+            .await?;
         let selected = match shell.as_deref() {
             Some(path) => profiles
                 .into_iter()
@@ -185,7 +190,9 @@ pub(crate) async fn local_shells(
     preflight: State<'_, crate::preflight::PreflightState>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
     let found = if cfg!(windows) {
-        windows.profiles(&preflight).await
+        windows
+            .profiles(&preflight, crate::windows_shells::Request::List)
+            .await?
     } else {
         if let Some(inventory) = preflight.local_for_launch().await {
             let views = inventory_shell_views(&inventory);

@@ -1925,25 +1925,56 @@ fn a_blocked_windows_path_scan_is_shared_and_leaves_the_validated_profile_usable
 #[cfg(windows)]
 #[test]
 fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() {
+    use tauminus_app::ports::{FoundShell, ShellFinder};
     use tauminus_app::state::InventoryCacheRecord;
-    let (app, dir) = app("windows-split-shell");
+    use tauminus_pty::NativeShellFinder;
+
+    struct DelayedOptional {
+        native_path: std::sync::OnceLock<String>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ShellFinder for DelayedOptional {
+        fn shells(&self) -> Vec<FoundShell> {
+            let mut result = Vec::new();
+            self.visit_shells(&mut |shell| result.push(shell));
+            result
+        }
+        fn visit_shells(&self, found: &mut dyn FnMut(FoundShell)) {
+            NativeShellFinder.visit_shells(&mut |shell| {
+                let first = shell.default;
+                if first {
+                    self.native_path.get_or_init(|| shell.path.clone());
+                }
+                found(shell);
+                if first {
+                    // The native default was verified. Keep optional PATH enumeration open.
+                    let _ = self
+                        .release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(45));
+                }
+            });
+        }
+    }
+    let (release, wait) = std::sync::mpsc::channel();
+    let finder = Arc::new(DelayedOptional {
+        native_path: std::sync::OnceLock::new(),
+        release: std::sync::Mutex::new(wait),
+    });
+    let builder = mock_builder().manage(crate::windows_shells::WindowsShells::new(finder.clone()));
+    let (app, dir) = app_with_builder("windows-split-shell", |_| {}, builder);
     let project = dir.0.join("local project");
     std::fs::create_dir(&project).unwrap();
     let added = call(&app, "project_add", json!({"input": {"path": project}})).unwrap();
     let project_id = &added["added"]["id"];
     let list = || call(&app, "local_shells", json!({})).unwrap();
-    let native = list()[0]["path"].as_str().unwrap().to_owned();
-    let name = std::path::Path::new(&native)
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let open = |shell: Option<&str>| {
+    let open = |shell: Option<&str>, folder: Option<&std::path::Path>| {
         let id = call(
             &app,
             "session_open",
             json!({
-                "project": project_id, "size": {"cols": 100, "rows": 30}, "shell": shell,
+                "project": project_id, "folder": folder, "size": {"cols": 100, "rows": 30}, "shell": shell,
                 "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
             }),
         )
@@ -1952,7 +1983,18 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
         call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
         id
     };
-    let original = open(None);
+    let original = open(None, None);
+    let native = finder
+        .native_path
+        .get()
+        .expect("the native default was published")
+        .clone();
+    let name = std::path::Path::new(&native)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+
     let cmd = std::env::var("ComSpec").unwrap();
     let stored = json!({"version":1,"default_shell":null,"probes":[{
         "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
@@ -1979,8 +2021,9 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
     );
     assert_eq!(offered[0]["default"], true);
 
-    let right = open(None);
-    let down = open(None);
+    let right = open(None, None);
+    let down = open(None, None);
+    let restored = open(None, Some(&project));
     let saved = call(
         &app,
         "host_default_shell_set",
@@ -1988,8 +2031,8 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
     )
     .unwrap();
     assert_eq!(saved["defaultShell"], cmd);
-    let configured = open(None);
-    let selected = open(Some(&native));
+    let configured = open(None, None);
+    let selected = open(Some(&native), None);
     let cleared = call(
         &app,
         "host_default_shell_set",
@@ -1997,11 +2040,12 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
     )
     .unwrap();
     assert!(cleared["defaultShell"].is_null());
-    let automatic = open(None);
+    let automatic = open(None, None);
     for (id, marker, expected) in [
         (&original, "original", name.as_str()),
         (&right, "right", name.as_str()),
         (&down, "down", name.as_str()),
+        (&restored, "restored", name.as_str()),
         (&selected, "selected", name.as_str()),
         (&configured, "configured", "cmd"),
         (&automatic, "automatic", name.as_str()),
@@ -2038,6 +2082,7 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
         }
         call(&app, "session_close", json!({"id": id})).unwrap();
     }
+    drop(release);
 }
 
 #[test]

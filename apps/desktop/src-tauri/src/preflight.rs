@@ -36,6 +36,8 @@ pub(crate) struct ShellChecks {
     changed: tokio::sync::Notify,
 }
 
+pub(crate) type PathCheck = dyn Fn(&str) -> Option<bool> + Send + Sync;
+
 /// One outstanding check: its permit, and its path in the in-flight set until it ends.
 struct Outstanding {
     checks: Arc<ShellChecks>,
@@ -90,16 +92,16 @@ impl ShellChecks {
         })
     }
 
-    /// Whether each path is runnable: `false` for a path that is not, did not answer by
-    /// `deadline`, or was not submitted. Each submitted check ends and frees its slot by itself.
+    /// A path is unknown if the filesystem cannot answer or its check misses the deadline.
+    /// Each submitted check frees its own slot when it ends.
     pub(crate) async fn run(
         self: &Arc<Self>,
         paths: Vec<String>,
-        check: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        check: &Arc<PathCheck>,
         deadline: tokio::time::Instant,
-    ) -> Vec<bool> {
+    ) -> Vec<Option<bool>> {
         let mut pending = tokio::task::JoinSet::new();
-        let mut runnable = vec![false; paths.len()];
+        let mut runnable = vec![None; paths.len()];
         let mut remaining: std::collections::VecDeque<_> = paths.into_iter().enumerate().collect();
         loop {
             // Register before checking capacity, including slots held by another request.
@@ -128,8 +130,8 @@ impl ShellChecks {
             }
             tokio::select! {
                 done = pending.join_next(), if !pending.is_empty() => {
-                    if let Some(Ok((index, true))) = done {
-                        runnable[index] = true;
+                    if let Some(Ok((index, answer))) = done {
+                        runnable[index] = answer;
                     }
                 }
                 () = &mut changed => {}
@@ -145,18 +147,25 @@ impl ShellChecks {
 /// The whole list of cached shells is checked within this budget at launch.
 pub(crate) const LAUNCH_CHECK_BUDGET: Duration = Duration::from_millis(500);
 
-/// Whether `path` is an existing, executable file on this computer.
-pub(crate) fn runnable_here(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| {
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
-        };
-        #[cfg(not(unix))]
-        let executable = true;
-        meta.is_file() && executable
-    })
+/// Whether the file can run, or `None` when filesystem access is inconclusive.
+pub(crate) fn runnable_here(path: &str) -> Option<bool> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Some(false),
+                _ => None,
+            };
+        }
+    };
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = true;
+    Some(meta.is_file() && executable)
 }
 
 impl PreflightState {
@@ -167,8 +176,7 @@ impl PreflightState {
     }
 }
 /// What a terminal launch takes from the inventory. Inventory problems never reach
-/// the launch: only the inventory commands report them, and a launch the inventory
-/// cannot answer for uses the discovery it had before the inventory existed.
+/// a Unix launch. Native discovery supplies its fallback when the inventory cannot answer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalChoice<'a> {
     /// Use native discovery to validate the requested path or start the platform default.
@@ -208,33 +216,73 @@ impl PreflightState {
     /// The inventory of This computer for a launch, or `None` when it is unavailable
     /// or unreadable (corrupt, or written by a newer version).
     pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
+        self.local_for_launch_until(tokio::time::Instant::now() + LAUNCH_CHECK_BUDGET)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) async fn local_for_launch_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<HostInventory>, CommandError> {
         static CHECKS: std::sync::LazyLock<Arc<ShellChecks>> =
             std::sync::LazyLock::new(|| Arc::new(ShellChecks::new(MAX_OUTSTANDING_CHECKS)));
-        self.local_for_launch_with(&CHECKS, Arc::new(runnable_here), LAUNCH_CHECK_BUDGET)
+        self.local_for_launch_with(&CHECKS, Arc::new(runnable_here), deadline)
             .await
     }
 
-    /// As [`Self::local_for_launch`], with the check pool, the filesystem check and the time
-    /// budget given. A cached shell is offered only while it is still an executable file here,
-    /// and only when its check answers within the one budget of the whole list.
+    /// A corrupt or newer inventory falls back to native discovery. A timed-out read
+    /// leaves the saved preference unknown, so a Windows launch can be retried.
     pub(crate) async fn local_for_launch_with(
         &self,
         checks: &Arc<ShellChecks>,
-        check: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-        budget: Duration,
-    ) -> Option<HostInventory> {
-        let deadline = tokio::time::Instant::now() + budget;
+        check: Arc<PathCheck>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<HostInventory>, CommandError> {
+        use tauminus_app::state::StateError;
+        let Some((state, _)) = &self.0 else {
+            return Err(CommandError::new(
+                ErrorCode::Unavailable,
+                "The local shell preference store is unavailable. Reopen the app to try again.",
+            ));
+        };
         let mut inventory =
-            tokio::time::timeout_at(deadline, self.0.as_ref()?.0.inventory_get(&HostRef::Local))
-                .await
-                .ok()?
-                .ok()?;
+            match tokio::time::timeout_at(deadline, state.inventory_get(&HostRef::Local)).await {
+                Ok(Ok(inventory)) => inventory,
+                Ok(Err(StateError::Corrupt(_) | StateError::NewerVersion { .. })) => {
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        ErrorCode::Unavailable,
+                        "The local shell preference could not be read. Try again.",
+                    ));
+                }
+            };
+        // Keep an unchecked saved path so Windows can cross-check native discovery
+        // or ask the user to retry. Only a confirmed absence permits a different default.
+        if inventory
+            .default_shell
+            .as_deref()
+            .is_some_and(|path| inventory.shell(path).is_none())
+        {
+            inventory.default_shell = None;
+        }
         for probe in inventory.probes.iter_mut().filter(|p| p.group == "shells") {
             let paths: Vec<String> = probe.data.iter().map(|s| s.path.clone()).collect();
-            let mut runnable = checks.run(paths, &check, deadline).await.into_iter();
-            probe.data.retain(|_| runnable.next().unwrap_or(false));
+            let mut checks = checks.run(paths, &check, deadline).await.into_iter();
+            probe.data.retain(|shell| {
+                let result = checks.next().flatten();
+                if result == Some(false)
+                    && inventory.default_shell.as_deref() == Some(shell.path.as_str())
+                {
+                    inventory.default_shell = None;
+                }
+                result == Some(true)
+            });
         }
-        Some(inventory)
+        Ok(Some(inventory))
     }
 
     /// The shell a saved host's next terminal starts, when its inventory names one
@@ -584,6 +632,116 @@ mod tests {
             .await
             .unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_preference_read_never_starts_a_different_local_shell() {
+        use crate::ipc_tests::{app_with_builder, call};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tauri::Manager as _;
+
+        struct SlowRead {
+            saved: HostInventory,
+            delayed: AtomicBool,
+        }
+        impl InventoryStore for SlowRead {
+            fn get<'a>(
+                &'a self,
+                _: &'a HostRef,
+            ) -> BoxFuture<'a, Result<HostInventory, tauminus_app::state::StateError>> {
+                Box::pin(async {
+                    if self.delayed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    Ok(self.saved.clone())
+                })
+            }
+            fn put<'a>(
+                &'a self,
+                _: &'a HostRef,
+                _: &'a HostInventory,
+                _: i64,
+            ) -> BoxFuture<'a, Result<(), tauminus_app::state::StateError>> {
+                unreachable!("launch reads the preference")
+            }
+        }
+        let cmd = std::env::var("ComSpec").unwrap();
+        let mut profile = shell(&cmd, true);
+        profile.name = "cmd.exe".into();
+        profile.args.clear();
+        let store = Arc::new(SlowRead {
+            saved: inventory(CheckStatus::Found, vec![profile], Some(&cmd)),
+            delayed: AtomicBool::new(true),
+        });
+        let preflight = Preflight::new(Arc::new(NoExec), store.clone(), Arc::new(Bound(None)));
+        let state = PreflightState(Some((Arc::new(preflight), Arc::new(NoFolders))), None);
+        let builder = tauri::test::mock_builder().manage(state);
+        let mut folder = std::path::PathBuf::new();
+        let (app, _scratch) = app_with_builder(
+            "slow-local-shell-preference",
+            |config| {
+                folder = config.with_file_name("saved project");
+                std::fs::create_dir_all(&folder).unwrap();
+            },
+            builder,
+        );
+        let added = call(&app, "project_add", json!({"input":{"path":folder}})).unwrap();
+        let open = |directory: Option<&std::path::Path>| {
+            call(
+                &app,
+                "session_open",
+                json!({
+                    "project":added["added"]["id"], "folder":directory, "shell":null, "size":{"cols":80,"rows":24},
+                    "onOutput":"__CHANNEL__:1","onExit":"__CHANNEL__:2"
+                }),
+            )
+        };
+        let sessions = app.state::<Arc<tauminus_app::SessionManager>>();
+        let mut opened = Vec::new();
+        for (marker, directory) in [
+            ("first", None),
+            ("sibling", None),
+            ("restore", Some(folder.as_path())),
+        ] {
+            store.delayed.store(true, Ordering::SeqCst);
+            let refused = open(directory).unwrap_err();
+            assert_eq!(refused["code"], "unavailable", "{refused}");
+            assert_eq!(sessions.open_count(), opened.len());
+            store.delayed.store(false, Ordering::SeqCst);
+            let id = open(directory).unwrap();
+            call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
+            call(
+                &app,
+                "session_write",
+                json!({"id":id,"data":format!("echo %COMSPEC%>{marker}\r")}),
+            )
+            .unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            let path = folder.join(marker);
+            loop {
+                if let Ok(actual) = std::fs::read_to_string(&path)
+                    && actual.trim().eq_ignore_ascii_case(&cmd)
+                {
+                    eprintln!(
+                        "{marker} after retry in {} reported {}",
+                        folder.display(),
+                        actual.trim()
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "CMD did not write {path:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            opened.push(id);
+        }
+        for id in opened {
+            call(&app, "session_close", json!({"id":id})).unwrap();
+        }
+    }
+
     const CORRUPT: &str = "{not json";
     const NEWER: &str = r#"{"version":2,"default_shell":"/bin/zsh","probes":[]}"#;
 
@@ -821,7 +979,7 @@ mod tests {
         let blocked = std::sync::Mutex::new(blocked);
         let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&submitted);
-        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |path: &str| {
+        let check: Arc<PathCheck> = Arc::new(move |path: &str| {
             if path.starts_with("/mnt/dead") {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = blocked
@@ -829,16 +987,26 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .recv_timeout(Duration::from_secs(5));
             }
-            true
+            Some(true)
         });
         // Twenty-five launches while the one path stays blocked: it is submitted once, and
         // every launch answers within the bound with /bin/sh.
         for launch_number in 0..25 {
             let started = std::time::Instant::now();
             let launch = state
-                .local_for_launch_with(&checks, Arc::clone(&check), Duration::from_millis(100))
+                .local_for_launch_with(
+                    &checks,
+                    Arc::clone(&check),
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                )
                 .await
+                .unwrap()
                 .unwrap();
+            assert_eq!(
+                launch.default_shell.as_deref(),
+                Some("/mnt/dead/zsh"),
+                "a timeout never clears the saved preference"
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(2),
                 "launch {launch_number} waited: {:?}",
@@ -849,6 +1017,13 @@ mod tests {
                 Some("/bin/sh")
             );
             assert_eq!(crate::commands::inventory_shell_views(&launch).len(), 1);
+            let error = crate::windows_shells::merge(
+                Some(&launch),
+                &[],
+                crate::windows_shells::Request::Launch(None),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
         }
         assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(checks.outstanding(), 1);
@@ -862,8 +1037,13 @@ mod tests {
         .await;
         assert!(freed.is_ok(), "the blocked check never freed its slot");
         let launch = state
-            .local_for_launch_with(&checks, Arc::clone(&check), Duration::from_millis(500))
+            .local_for_launch_with(
+                &checks,
+                Arc::clone(&check),
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            )
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(
@@ -887,10 +1067,15 @@ mod tests {
             .unwrap();
         let state = state_over(&memory, None);
         let checks = Arc::new(ShellChecks::new(4));
-        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
+        let check: Arc<PathCheck> = Arc::new(|_| Some(true));
         let launch = state
-            .local_for_launch_with(&checks, check, Duration::from_secs(2))
+            .local_for_launch_with(
+                &checks,
+                check,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(launch.launch_shells().len(), paths.len());
         assert_eq!(
@@ -909,7 +1094,7 @@ mod tests {
         let started = std::sync::Mutex::new(Some(started));
         let (release, blocked) = std::sync::mpsc::channel();
         let blocked = std::sync::Mutex::new(blocked);
-        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+        let check: Arc<PathCheck> = Arc::new(move |_| {
             assert_eq!(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
             if let Some(started) = started.lock().unwrap().take() {
                 started.send(()).unwrap();
@@ -920,7 +1105,7 @@ mod tests {
                     .unwrap();
             }
             counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            true
+            Some(true)
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let (first, second, ()) = tokio::join!(
@@ -933,8 +1118,8 @@ mod tests {
                 release.send(()).unwrap();
             },
         );
-        assert_eq!(first, vec![true]);
-        assert_eq!(second, vec![true]);
+        assert_eq!(first, vec![Some(true)]);
+        assert_eq!(second, vec![Some(true)]);
         assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -946,18 +1131,18 @@ mod tests {
         let blocked = std::sync::Mutex::new(blocked);
         let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&submitted);
-        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_: &str| {
+        let check: Arc<PathCheck> = Arc::new(move |_: &str| {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _ = blocked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .recv_timeout(Duration::from_secs(5));
-            true
+            Some(true)
         });
         let paths: Vec<String> = (0..8).map(|i| format!("/mnt/dead/s{i}")).collect();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let answers = checks.run(paths, &check, deadline).await;
-        assert!(answers.iter().all(|a| !a));
+        assert!(answers.iter().all(Option::is_none));
         assert_eq!(checks.outstanding(), 3);
         drop(release);
     }
