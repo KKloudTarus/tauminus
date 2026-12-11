@@ -447,14 +447,17 @@ function TreePane({
   if (fileActions.editAnchor === "" && !rootOpen) setRootOpen(true);
   // A file opens over the work area in the editor; a narrow window's sheet
   // goes away so it shows. Without an editor it opens in the preview.
-  const openFile = (file: string, action?: "keep" | "edit") => {
+  const openFile = (file: string, action?: "preview" | "keep" | "edit") => {
     if (!editor || (!phone && preferences.preview && action !== "edit")) {
       setPreview({ path: file, diff: false });
       return;
     }
     setPreview(undefined);
     onOpenFile?.();
-    editor.open({ ...editorRequest(editor, file), keepTab: !phone && action === "keep" });
+    editor.open({
+      ...editorRequest(editor, file),
+      ...(!phone && (action === "keep" || action === "preview") && { keepTab: action === "keep" }),
+    });
     if (!phone) frame.dismiss();
   };
   // Filtering/collapse may remove the focused row. Keep roving focus on a visible ancestor.
@@ -514,7 +517,7 @@ function TreePane({
           : `${row.count} ${row.count === 1 ? "change" : "changes"} inside`;
     return `${row.entry.name}, ${state.git === "ready" ? word : `${word} (last known)`}`;
   };
-  const open = (row: Row, action?: "keep") => {
+  const open = (row: Row, action?: "preview" | "keep") => {
     setSelected(row.path);
     if (row.entry.kind === "noAccess") {
       shell.toast("Permission denied. Refresh or Retry the containing folder.");
@@ -1138,7 +1141,7 @@ function TreePane({
                       if (event.detail === 2) open(row, "keep");
                       else if (preferences.doubleClick && row.entry.kind !== "dir")
                         setSelected(row.path);
-                      else open(row);
+                      else open(row, event.detail === 1 ? "preview" : undefined);
                     }}
                     onFocus={() => setSelected(row.path)}
                     onKeyDown={(e) => key(e, start + offset)}

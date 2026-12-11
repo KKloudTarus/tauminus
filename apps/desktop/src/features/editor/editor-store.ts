@@ -46,7 +46,7 @@ export interface OpenRequest {
   readonly download?: () => Promise<void>;
   readonly openInTerminal?: () => void | Promise<void>;
   readonly path: string;
-  /** Keep this file's tab once the editor accepts the open request. */
+  /** A tree gesture opened this tab. Its first click previews and its second click keeps. */
   readonly keepTab?: boolean;
 }
 
@@ -142,7 +142,9 @@ export interface EditorSnapshot {
    * Unsaved text is about to go: the document's project, and the path that
    * would open in its place, or none when the editor would close.
    */
-  readonly asking?: { readonly projectId: string; readonly next?: string } | undefined;
+  readonly asking?:
+    | { readonly projectId: string; readonly next?: string; readonly fromPreviewClick?: boolean }
+    | undefined;
   readonly navigators: ReadonlyMap<string, Navigator>;
   /** Whether long lines soft wrap: the setting, or Alt+Z since it last changed. */
   readonly wrap: boolean;
@@ -623,7 +625,13 @@ export class EditorStore {
     }
     if (current?.dirty) {
       this.#next.set(request.projectId, request);
-      this.#set({ asking: { projectId: request.projectId, next: request.path } });
+      this.#set({
+        asking: {
+          projectId: request.projectId,
+          next: request.path,
+          fromPreviewClick: request.keepTab === false,
+        },
+      });
       return;
     }
     this.#replace(request);
@@ -1596,6 +1604,11 @@ export class EditorStore {
     }
     this.#remove(projectId);
     return "closed";
+  }
+
+  keepPendingTab(projectId: string): void {
+    const next = this.#next.get(projectId);
+    if (next?.keepTab === false) this.#next.set(projectId, { ...next, keepTab: true });
   }
 
   #drop(projectId: string): void {
