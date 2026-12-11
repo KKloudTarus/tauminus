@@ -92,7 +92,7 @@ impl ShellChecks {
 
     /// Whether each path is runnable: `false` for a path that is not, did not answer by
     /// `deadline`, or was not submitted. Each submitted check ends and frees its slot by itself.
-    async fn run(
+    pub(crate) async fn run(
         self: &Arc<Self>,
         paths: Vec<String>,
         check: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
@@ -143,10 +143,10 @@ impl ShellChecks {
 }
 
 /// The whole list of cached shells is checked within this budget at launch.
-const LAUNCH_CHECK_BUDGET: Duration = Duration::from_millis(500);
+pub(crate) const LAUNCH_CHECK_BUDGET: Duration = Duration::from_millis(500);
 
 /// Whether `path` is an existing, executable file on this computer.
-fn runnable_here(path: &str) -> bool {
+pub(crate) fn runnable_here(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| {
         #[cfg(unix)]
         let executable = {
@@ -187,21 +187,17 @@ pub(crate) fn usable_shells(inventory: &HostInventory) -> Vec<&Discovery> {
 pub(crate) fn local_choice<'a>(
     inventory: &'a HostInventory,
     requested: Option<&str>,
-    family: tauminus_domain::OsFamily,
 ) -> LocalChoice<'a> {
     let shells = usable_shells(inventory);
-    if let Some(path) = requested.or(inventory.default_shell.as_deref())
-        && let Some(shell) = shells.iter().copied().find(|s| s.path == path)
-    {
-        return LocalChoice::Shell(shell);
-    }
-    // Windows preflight marks %ComSpec% as the login shell. An unconfigured
-    // local terminal uses the PTY's PowerShell preference, also before preflight.
-    if shells.is_empty() || family == tauminus_domain::OsFamily::Windows {
+    if shells.is_empty() {
         return LocalChoice::Native;
     }
-    if requested.is_some() {
-        return LocalChoice::Refused;
+    if let Some(path) = requested {
+        return shells
+            .iter()
+            .copied()
+            .find(|s| s.path == path)
+            .map_or(LocalChoice::Refused, LocalChoice::Shell);
     }
     inventory
         .default_launch()
@@ -227,14 +223,12 @@ impl PreflightState {
         check: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         budget: Duration,
     ) -> Option<HostInventory> {
-        let mut inventory = self
-            .0
-            .as_ref()?
-            .0
-            .inventory_get(&HostRef::Local)
-            .await
-            .ok()?;
         let deadline = tokio::time::Instant::now() + budget;
+        let mut inventory =
+            tokio::time::timeout_at(deadline, self.0.as_ref()?.0.inventory_get(&HostRef::Local))
+                .await
+                .ok()?
+                .ok()?;
         for probe in inventory.probes.iter_mut().filter(|p| p.group == "shells") {
             let paths: Vec<String> = probe.data.iter().map(|s| s.path.clone()).collect();
             let mut runnable = checks.run(paths, &check, deadline).await.into_iter();
@@ -464,12 +458,12 @@ pub(crate) async fn preflight_run(
 pub(crate) async fn host_default_shell_set(
     state: State<'_, PreflightState>,
     host_id: Option<String>,
-    path: String,
+    path: Option<String>,
 ) -> Result<InventoryView, CommandError> {
     state
         .ready()?
         .0
-        .set_default_shell(&host(host_id)?, &path, now())
+        .set_default_shell(&host(host_id)?, path.as_deref(), now())
         .await
         .map(Into::into)
         .map_err(error)
@@ -482,7 +476,6 @@ mod tests {
     use tauminus_app::preflight::HostBindings;
     use tauminus_app::preflight::InventoryStore;
     use tauminus_app::state::{InventoryCacheRecord, MemoryStateStore, StateStore};
-    use tauminus_domain::OsFamily;
     use tauminus_domain::preflight::ProbeResult;
 
     struct NoExec;
@@ -686,23 +679,14 @@ mod tests {
     #[test]
     fn a_failed_first_check_keeps_the_native_launcher_choices() {
         let failed = inventory(CheckStatus::Failed, vec![], None);
-        assert_eq!(
-            local_choice(&failed, None, OsFamily::Posix),
-            LocalChoice::Native
-        );
-        assert_eq!(
-            local_choice(&failed, Some("/bin/sh"), OsFamily::Posix),
-            LocalChoice::Native
-        );
-        assert!(crate::commands::inventory_shell_views(&failed, OsFamily::Posix).is_empty());
+        assert_eq!(local_choice(&failed, None), LocalChoice::Native);
+        assert_eq!(local_choice(&failed, Some("/bin/sh")), LocalChoice::Native);
+        assert!(crate::commands::inventory_shell_views(&failed).is_empty());
         let missing = inventory(CheckStatus::NotFound, vec![], None);
+        assert_eq!(local_choice(&missing, None), LocalChoice::Native);
+        assert!(crate::commands::inventory_shell_views(&missing).is_empty());
         assert_eq!(
-            local_choice(&missing, None, OsFamily::Posix),
-            LocalChoice::Native
-        );
-        assert!(crate::commands::inventory_shell_views(&missing, OsFamily::Posix).is_empty());
-        assert_eq!(
-            local_choice(&HostInventory::default(), None, OsFamily::Posix),
+            local_choice(&HostInventory::default(), None),
             LocalChoice::Native
         );
     }
@@ -715,64 +699,16 @@ mod tests {
             LocalChoice::Shell(s) => s.path.clone(),
             other => format!("{other:?}"),
         };
-        assert_eq!(
-            path(local_choice(&found, None, OsFamily::Posix)),
-            "/bin/zsh"
-        );
-        assert_eq!(
-            path(local_choice(&found, Some("/bin/bash"), OsFamily::Posix)),
-            "/bin/bash"
-        );
-        assert_eq!(
-            local_choice(&found, Some("/tmp/x"), OsFamily::Posix),
-            LocalChoice::Refused
-        );
+        assert_eq!(path(local_choice(&found, None)), "/bin/zsh");
+        assert_eq!(path(local_choice(&found, Some("/bin/bash"))), "/bin/bash");
+        assert_eq!(local_choice(&found, Some("/tmp/x")), LocalChoice::Refused);
         let stale = inventory(CheckStatus::Found, shells.clone(), Some("/bin/gone"));
-        assert_eq!(
-            path(local_choice(&stale, None, OsFamily::Posix)),
-            "/bin/bash"
-        );
-        let views = crate::commands::inventory_shell_views(&found, OsFamily::Posix);
+        assert_eq!(path(local_choice(&stale, None)), "/bin/bash");
+        let views = crate::commands::inventory_shell_views(&found);
         assert_eq!(views[0].path, "/bin/zsh");
         assert!(views[0].default && !views[1].default);
         let last_known = inventory(CheckStatus::Failed, shells, Some("/bin/zsh"));
-        assert_eq!(
-            path(local_choice(&last_known, None, OsFamily::Posix)),
-            "/bin/zsh"
-        );
-    }
-
-    #[test]
-    fn a_windows_inventory_keeps_the_native_default_until_a_shell_is_chosen() {
-        let cmd = r"C:\Windows\System32\cmd.exe";
-        let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-        let mut stored = inventory(
-            CheckStatus::Found,
-            vec![shell(cmd, true), shell(powershell, false)],
-            None,
-        );
-        assert_eq!(
-            local_choice(&stored, None, OsFamily::Windows),
-            LocalChoice::Native
-        );
-        assert_eq!(
-            local_choice(&stored, Some(cmd), OsFamily::Windows),
-            LocalChoice::Shell(stored.shell(cmd).unwrap()),
-        );
-        stored.default_shell = Some(cmd.into());
-        let store_pwsh = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe";
-        assert_eq!(
-            local_choice(&stored, Some(store_pwsh), OsFamily::Windows),
-            LocalChoice::Native,
-        );
-        assert_eq!(
-            local_choice(&stored, None, OsFamily::Windows),
-            LocalChoice::Shell(stored.shell(cmd).unwrap()),
-        );
-        assert_eq!(
-            local_choice(&stored, Some(powershell), OsFamily::Windows),
-            LocalChoice::Shell(stored.shell(powershell).unwrap()),
-        );
+        assert_eq!(path(local_choice(&last_known, None)), "/bin/zsh");
     }
 
     #[test]
@@ -788,15 +724,12 @@ mod tests {
             LocalChoice::Shell(s) => s.path.clone(),
             other => format!("{other:?}"),
         };
+        assert_eq!(path(local_choice(&stored, None)), "/bin/bash");
         assert_eq!(
-            path(local_choice(&stored, None, OsFamily::Posix)),
-            "/bin/bash"
-        );
-        assert_eq!(
-            local_choice(&stored, Some("/bin/false"), OsFamily::Posix),
+            local_choice(&stored, Some("/bin/false")),
             LocalChoice::Refused
         );
-        let views = crate::commands::inventory_shell_views(&stored, OsFamily::Posix);
+        let views = crate::commands::inventory_shell_views(&stored);
         assert_eq!(
             views.iter().map(|v| v.path.as_str()).collect::<Vec<_>>(),
             ["/bin/bash"]
@@ -853,7 +786,7 @@ mod tests {
             Some("/bin/sh"),
             "the removed login shell and the default that named it are skipped"
         );
-        let views = crate::commands::inventory_shell_views(&launch, OsFamily::Posix);
+        let views = crate::commands::inventory_shell_views(&launch);
         assert_eq!(views.len(), 1);
         // The stored inventory itself is not rewritten by a launch.
         let kept = state
@@ -915,10 +848,7 @@ mod tests {
                 launch.default_launch().map(|s| s.path.as_str()),
                 Some("/bin/sh")
             );
-            assert_eq!(
-                crate::commands::inventory_shell_views(&launch, OsFamily::Posix).len(),
-                1
-            );
+            assert_eq!(crate::commands::inventory_shell_views(&launch).len(), 1);
         }
         assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(checks.outstanding(), 1);

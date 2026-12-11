@@ -41,6 +41,7 @@ const LOCAL_FAMILY: OsFamily = if cfg!(windows) {
 )]
 pub(crate) async fn session_open(
     shells: State<'_, LocalShells>,
+    windows: State<'_, crate::windows_shells::WindowsShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
     projects: State<'_, ProjectsState>,
     project: String,
@@ -62,8 +63,26 @@ pub(crate) async fn session_open(
     #[cfg(feature = "bench-mixed-profile")]
     apply_bench_pty_path(&mut base);
     let mut shell = shell;
-    if let Some(inventory) = preflight.local_for_launch().await {
-        match crate::preflight::local_choice(&inventory, shell.as_deref(), LOCAL_FAMILY) {
+    if cfg!(windows) {
+        let profiles = windows.profiles(&preflight).await;
+        let selected = match shell.as_deref() {
+            Some(path) => profiles
+                .into_iter()
+                .find(|s| s.path.eq_ignore_ascii_case(path))
+                .ok_or_else(|| UnknownShell(path.to_owned()))?,
+            None => profiles.into_iter().find(|s| s.default).ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "No local shell could be verified. Check the environment and try again.",
+                )
+            })?,
+        };
+        // Supplying the resolved executable also keeps the PTY launcher off PATH.
+        base.program = Some(selected.path);
+        base.args = selected.args;
+        shell = None;
+    } else if let Some(inventory) = preflight.local_for_launch().await {
+        match crate::preflight::local_choice(&inventory, shell.as_deref()) {
             crate::preflight::LocalChoice::Shell(selected) => {
                 base.program = Some(selected.path.clone());
                 base.args = selected.args.clone();
@@ -139,9 +158,8 @@ pub(crate) struct LocalShellView {
 /// so the caller falls back to the native discovery.
 pub(crate) fn inventory_shell_views(
     inventory: &tauminus_domain::preflight::HostInventory,
-    family: OsFamily,
 ) -> Vec<LocalShellView> {
-    let default = match crate::preflight::local_choice(inventory, None, family) {
+    let default = match crate::preflight::local_choice(inventory, None) {
         crate::preflight::LocalChoice::Shell(shell) => Some(shell.path.as_str()),
         _ => None,
     };
@@ -163,40 +181,31 @@ pub(crate) fn inventory_shell_views(
 #[specta::specta]
 pub(crate) async fn local_shells(
     shells: State<'_, LocalShells>,
+    windows: State<'_, crate::windows_shells::WindowsShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
-    let mut views = preflight
-        .local_for_launch()
-        .await
-        .map(|inventory| inventory_shell_views(&inventory, LOCAL_FAMILY))
-        .unwrap_or_default();
-    if !cfg!(windows) && !views.is_empty() {
-        return Ok(views);
-    }
-    let shells = shells.inner().clone();
-    let found = tauri::async_runtime::spawn_blocking(move || shells.shells())
-        .await
-        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
-    // A Store-installed pwsh can be a native launch choice even when the
-    // inventory omitted its WindowsApps alias. Keep one row for each path.
-    let has_default = views.iter().any(|shell| shell.default);
-    for shell in found {
-        let default = !has_default && shell.default;
-        if let Some(existing) = views
-            .iter_mut()
-            .find(|entry| cfg!(windows) && entry.path.eq_ignore_ascii_case(&shell.path))
-        {
-            existing.default |= default;
-        } else {
-            views.push(LocalShellView {
-                path: shell.path,
-                name: shell.name,
-                default,
-            });
+    let found = if cfg!(windows) {
+        windows.profiles(&preflight).await
+    } else {
+        if let Some(inventory) = preflight.local_for_launch().await {
+            let views = inventory_shell_views(&inventory);
+            if !views.is_empty() {
+                return Ok(views);
+            }
         }
-    }
-    views.sort_by_key(|shell| !shell.default);
-    Ok(views)
+        let shells = shells.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || shells.shells())
+            .await
+            .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
+    };
+    Ok(found
+        .into_iter()
+        .map(|shell| LocalShellView {
+            path: shell.path,
+            name: shell.name,
+            default: shell.default,
+        })
+        .collect())
 }
 
 impl From<UnknownShell> for CommandError {

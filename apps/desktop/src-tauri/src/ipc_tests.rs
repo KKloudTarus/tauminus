@@ -1849,6 +1849,81 @@ fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
 
 #[cfg(windows)]
 #[test]
+fn a_blocked_windows_path_scan_is_shared_and_leaves_the_validated_profile_usable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tauminus_app::ports::{FoundShell, ShellFinder};
+    use tauminus_app::state::InventoryCacheRecord;
+
+    struct Blocked {
+        calls: AtomicUsize,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ShellFinder for Blocked {
+        fn shells(&self) -> Vec<FoundShell> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.release.lock().unwrap().recv();
+            Vec::new()
+        }
+    }
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let finder = Arc::new(Blocked {
+        calls: AtomicUsize::new(0),
+        release: std::sync::Mutex::new(wait),
+    });
+    let builder = mock_builder().manage(crate::windows_shells::WindowsShells::new(finder.clone()));
+    let (app, _dir) = app_with_builder("blocked-windows-shell-discovery", |_| {}, builder);
+    let cmd = std::env::var("ComSpec").unwrap();
+    let stored = json!({"version":1,"default_shell":null,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd.exe","path":cmd,"version":null,"signed_in":"unknown","login":true,"args":[]
+        }]
+    }]});
+    let state = app.state::<crate::settings::StateDb>();
+    tauri::async_runtime::block_on(state.store.as_ref().unwrap().put_inventory(
+        "local".into(),
+        InventoryCacheRecord {
+            payload: stored.to_string(),
+            fetched_ms: 1,
+        },
+    ))
+    .unwrap();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let offered = call(&app, "local_shells", json!({})).unwrap();
+        // Allow for the scheduler and mock IPC around the 500 ms discovery deadline.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "list took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(offered[0]["path"], cmd);
+        assert_eq!(offered[0]["default"], true);
+    }
+    let started = Instant::now();
+    let id = call(
+        &app,
+        "session_open",
+        json!({
+            "project":"home","shell":null,"size":{"cols":80,"rows":24},
+            "onOutput":"__CHANNEL__:11","onExit":"__CHANNEL__:12"
+        }),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "open took {:?}",
+        started.elapsed()
+    );
+    call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
+    call(&app, "session_close", json!({"id":id})).unwrap();
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    drop(release);
+}
+
+#[cfg(windows)]
+#[test]
 fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() {
     use tauminus_app::state::InventoryCacheRecord;
     let (app, dir) = app("windows-split-shell");
@@ -1915,12 +1990,21 @@ fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() 
     assert_eq!(saved["defaultShell"], cmd);
     let configured = open(None);
     let selected = open(Some(&native));
+    let cleared = call(
+        &app,
+        "host_default_shell_set",
+        json!({"hostId":null,"path":null}),
+    )
+    .unwrap();
+    assert!(cleared["defaultShell"].is_null());
+    let automatic = open(None);
     for (id, marker, expected) in [
         (&original, "original", name.as_str()),
         (&right, "right", name.as_str()),
         (&down, "down", name.as_str()),
         (&selected, "selected", name.as_str()),
         (&configured, "configured", "cmd"),
+        (&automatic, "automatic", name.as_str()),
     ] {
         let command = if expected == "cmd" {
             format!("echo %COMSPEC%>{marker}\r")
@@ -1974,7 +2058,14 @@ fn an_unreadable_inventory_never_blocks_a_local_terminal_launch() {
             },
         ))
         .unwrap();
-        // Only the inventory command reports the damaged document.
+        // Clearing a preference must not overwrite a document this build cannot read.
+        let clear = call(
+            &app,
+            "host_default_shell_set",
+            json!({"hostId":null,"path":null}),
+        )
+        .unwrap_err();
+        assert_eq!(clear["code"], "store_failed");
         let inventory = call(&app, "inventory_get", json!({"hostId": null})).unwrap_err();
         assert_eq!(inventory["code"], "store_failed", "{name}: {inventory}");
         // The launcher still lists shells, from the native discovery.

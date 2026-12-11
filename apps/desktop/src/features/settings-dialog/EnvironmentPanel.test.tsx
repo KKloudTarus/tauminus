@@ -171,6 +171,10 @@ describe("Terminal group environment", () => {
     await page.getByRole("option", { name: "cmd", exact: true }).click();
     await expect.poll(() => inventory.defaultShell).toBe(cmd);
     await expect.element(picker).toHaveTextContent("cmd");
+    await picker.click();
+    await page.getByRole("option", { name: "System default", exact: true }).click();
+    await expect.poll(() => inventory.defaultShell).toBeNull();
+    await expect.element(picker).toHaveTextContent("System default");
   });
 
   it("reads the stored inventory without checking, then shows what a check found", async () => {

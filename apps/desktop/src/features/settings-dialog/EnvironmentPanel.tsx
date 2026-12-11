@@ -285,8 +285,22 @@ export function EnvironmentPanel({
   const usable = shells?.status === "found";
   const login = choices.find((s) => s.login);
   const localWindows =
-    host === null && choices.some((shell) => familyOfText(shell.path) === "windows");
-  const current = inventory?.defaultShell ?? (localWindows ? undefined : login?.path);
+    host === null &&
+    ((inventory?.defaultShell && familyOfText(inventory.defaultShell) === "windows") ||
+      choices.some((shell) => familyOfText(shell.path) === "windows"));
+  const current = inventory?.defaultShell ?? (localWindows ? "" : login?.path);
+  const shellOptions = choices.map((shell) => {
+    const short =
+      `${shellLabel(shell.name)} ${shortVersion(shell.name, shell.version) ?? ""}`.trim();
+    // Two shells of one name (Git Bash and WSL bash) are told apart by their path.
+    const twin = choices.some((other) => other !== shell && other.name === shell.name);
+    return {
+      value: shell.path,
+      label: twin ? `${short} (${shell.path})` : short,
+      disabled: !usable,
+    };
+  });
+  if (localWindows) shellOptions.unshift({ value: "", label: "System default", disabled: false });
 
   const probes = inventory?.probes ?? [];
   // Agents a check read and did not find fold into one quiet line, as the launcher does.
@@ -324,22 +338,17 @@ export function EnvironmentPanel({
           </p>
         </div>
         <div className="tm-set-ctl">
-          {usable ? (
+          {usable || (localWindows && inventory?.defaultShell) ? (
             <Select
               aria-labelledby="tm-env-shell"
               value={current}
-              placeholder={localWindows ? "System default" : ""}
-              options={choices.map((s) => {
-                const short =
-                  `${shellLabel(s.name)} ${shortVersion(s.name, s.version) ?? ""}`.trim();
-                // Two shells of one name (Git Bash and WSL bash) are told apart by their path.
-                const twin = choices.some((o) => o !== s && o.name === s.name);
-                return { value: s.path, label: twin ? `${short} (${s.path})` : short };
-              })}
+              options={shellOptions}
               onChange={(path) => {
-                const chosen = shellName(choices.find((s) => s.path === path)?.name);
-                void take(client.setDefaultShell(host, path), "Not saved.", () =>
-                  notify?.(`New terminals on ${label} use ${chosen}. Existing tabs are unchanged.`),
+                const name = path
+                  ? shellName(choices.find((s) => s.path === path)?.name)
+                  : "the system default";
+                void take(client.setDefaultShell(host, path || null), "Not saved.", () =>
+                  notify?.(`New terminals on ${label} use ${name}. Existing tabs are unchanged.`),
                 );
               }}
             />
