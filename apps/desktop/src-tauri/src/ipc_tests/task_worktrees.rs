@@ -1925,9 +1925,13 @@ enum PauseAt {
     CheckoutAdd,
     RemovalDispatch,
     MergeDispatch,
-    /// The undo's status read, which must see ignored files `git worktree remove` would delete.
+    /// The undo's status read, before anything is removed.
     DiscardStatus,
+    /// After the status read, before Git removes the files it checked out.
     CheckoutDiscard,
+    /// After Git removed its files, before the host removes the link and the folder.
+    CheckoutRelease,
+    /// Before the branch is deleted.
     BranchDiscard,
 }
 
@@ -2024,6 +2028,16 @@ impl BoundHostExec for PausedCheckout {
         })
     }
 
+    fn release_emptied_checkout(
+        &self,
+        release: tauminus_app::ports::EmptiedCheckout,
+    ) -> BoxFuture<'_, Result<tauminus_app::ports::CheckoutRelease, ExecError>> {
+        Box::pin(async move {
+            self.gate.pause(PauseAt::CheckoutRelease).await;
+            self.inner.release_emptied_checkout(release).await
+        })
+    }
+
     fn run_worktree_move(
         &self,
         request: ExecRequest,
@@ -2064,8 +2078,8 @@ impl BoundHostExec for PausedCheckout {
             }
             if request
                 .argv
-                .windows(2)
-                .any(|args| args == ["worktree", "remove"])
+                .windows(3)
+                .any(|args| args == ["read-tree", "-m", "-u"])
             {
                 self.gate.pause(PauseAt::CheckoutDiscard).await;
             }

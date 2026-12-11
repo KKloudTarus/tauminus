@@ -299,6 +299,17 @@ impl BoundHostExec for LocalBoundExec {
         git_reservation::merge(Arc::clone(&self.slots), request, common, destination)
     }
 
+    fn release_emptied_checkout(
+        &self,
+        release: tauminus_app::ports::EmptiedCheckout,
+    ) -> BoxFuture<'_, Result<tauminus_app::ports::CheckoutRelease, ExecError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || checkout_release::release(&release))
+                .await
+                .map_err(|error| ExecError::Unresolved(error.to_string()))?
+        })
+    }
+
     fn run_git_transport(
         &self,
         mut request: ExecRequest,
@@ -1158,6 +1169,9 @@ pub use process_job::hold_task_agent_directory;
 
 #[cfg(windows)]
 use process_job::spawn as spawn_process_at;
+
+#[path = "local_host/checkout_release.rs"]
+mod checkout_release;
 
 #[path = "local_host/git_reservation.rs"]
 mod git_reservation;

@@ -3428,9 +3428,51 @@ pub trait BoundHostExec: Send + Sync + 'static {
         })
     }
 
+    /// Remove a checkout Git has emptied of its own files: its `.git` link, the folder,
+    /// then its administrative folder. Any other entry in the folder, one that arrives
+    /// before the folder is removed included, keeps the folder and its link. `Err` changed
+    /// nothing.
+    fn release_emptied_checkout(
+        &self,
+        _release: EmptiedCheckout,
+    ) -> BoxFuture<'_, Result<CheckoutRelease, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unreachable(
+                "Removing a checkout is unavailable on this host.".into(),
+            ))
+        })
+    }
+
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         self.run_cancellable(request, None)
     }
+}
+
+/// A checkout this app created and Git has emptied of the files it checked out, for
+/// [`BoundHostExec::release_emptied_checkout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptiedCheckout {
+    /// The checkout folder.
+    pub checkout: String,
+    /// The folder and its `.git` link as recorded when Git created them: a
+    /// [`PathPin::Dir`] and a [`PathPin::FileSnapshot`].
+    pub checkout_pins: Vec<PathPin>,
+    /// The administrative folder the link names, `<common dir>/worktrees/<name>`.
+    pub admin: String,
+    /// The administrative folder and its `gitdir` back-link to the checkout.
+    pub admin_pins: Vec<PathPin>,
+}
+
+/// What [`BoundHostExec::release_emptied_checkout`] removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutRelease {
+    /// The folder and its administrative folder are gone.
+    Released,
+    /// The folder held or gained another entry, or changed: it and its link stay.
+    FolderKept,
+    /// The folder is gone. Its administrative folder changed or could not be removed,
+    /// and stays until `git worktree prune`.
+    RegistrationKept,
 }
 
 /// Resolves on a cancellation signal or when its owner disappears.

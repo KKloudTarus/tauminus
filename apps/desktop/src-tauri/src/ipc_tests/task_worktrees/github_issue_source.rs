@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
-use super::{RemovalFixture, call, init_test_git, run_test_git};
+use super::{PauseAt, RemovalFixture, call, init_test_git, run_test_git};
 use serde_json::{Value, json};
 
 const ISSUE_REMOTE: &str = "https://fixture-user:fixture-token@github.com/Octo/notes.git";
@@ -711,92 +711,169 @@ fn branch_exists(root: &Path, branch: &str) -> bool {
         .success()
 }
 
-/// Work written by another process between creation and the undo is kept: an untracked file,
-/// or an ignored one written before the undo reads the checkout's status, keeps the folder and
-/// branch, and a moved branch keeps the branch.
-fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
-    use super::{Gate, LocalHost, Notify, PauseAt, PausedGit, ProjectId, window};
-    use std::{sync::Arc, time::Duration};
-    type Change<'a> = &'a dyn Fn(&Path);
+/// What one undo case changes while the undo is paused, and what the checkout must show after.
+struct DiscardCase<'a> {
+    name: &'a str,
+    at: PauseAt,
+    change: &'a dyn Fn(&Path),
+    /// `git status --porcelain --untracked-files=all` in the kept checkout, `None` when the
+    /// undo removes the folder.
+    kept_status: Option<&'a str>,
+}
 
+/// Work written by another process between creation and the undo is kept, at every step of
+/// the undo: a file written before or after the status read, or after Git removed the files
+/// it checked out, keeps the folder with that file and every file Git checked out. A changed
+/// tracked file is never removed. A moved branch keeps the branch.
+fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     let root = f.root.clone();
     let exclude = root.join(".git/info/exclude");
     let excluded = std::fs::read(&exclude).ok();
-    let cases: [(&str, PauseAt, Change<'_>); 3] = [
-        (
-            "other-untracked",
-            PauseAt::CheckoutDiscard,
-            &|checkout: &Path| {
-                std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+    let ignore = |checkout: &Path| {
+        std::fs::write(&exclude, "notes.txt\n").unwrap();
+        std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+    };
+    let untracked = |checkout: &Path| {
+        std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+    };
+    let cases = [
+        DiscardCase {
+            name: "other-untracked",
+            at: PauseAt::CheckoutDiscard,
+            change: &untracked,
+            kept_status: Some("?? notes.txt\n"),
+        },
+        DiscardCase {
+            name: "other-ignored",
+            at: PauseAt::DiscardStatus,
+            change: &ignore,
+            kept_status: Some(""),
+        },
+        // After the status read: only the removal itself can keep this file.
+        DiscardCase {
+            name: "other-ignored-late",
+            at: PauseAt::CheckoutDiscard,
+            change: &ignore,
+            kept_status: Some(""),
+        },
+        // After Git removed the files it checked out, before the folder is removed.
+        DiscardCase {
+            name: "other-ignored-release",
+            at: PauseAt::CheckoutRelease,
+            change: &ignore,
+            kept_status: Some(""),
+        },
+        DiscardCase {
+            name: "other-tracked",
+            at: PauseAt::CheckoutDiscard,
+            change: &|checkout: &Path| {
+                std::fs::write(checkout.join("tracked.txt"), "mine").unwrap();
             },
-        ),
-        // `git worktree remove` deletes ignored files without asking: only the status read
-        // before it sees this one.
-        (
-            "other-ignored",
-            PauseAt::DiscardStatus,
-            &|checkout: &Path| {
-                std::fs::write(&exclude, "notes.txt\n").unwrap();
-                std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+            kept_status: Some(" M tracked.txt\n"),
+        },
+        DiscardCase {
+            name: "other-moved",
+            at: PauseAt::BranchDiscard,
+            change: &|_: &Path| {
+                run_test_git(&root, &["branch", "-f", "task/other-moved", "HEAD~1"]);
             },
-        ),
-        ("other-moved", PauseAt::BranchDiscard, &|_: &Path| {
-            run_test_git(&root, &["branch", "-f", "task/other-moved", "HEAD~1"]);
-        }),
+            kept_status: None,
+        },
     ];
-    for (name, at, change) in cases {
-        let gate = Arc::new(Gate {
-            at,
-            entered: Notify::new(),
-            release: Notify::new(),
-            diffs: std::sync::atomic::AtomicUsize::default(),
-        });
-        let local = Arc::new(LocalHost::new());
-        let projects = tauri::async_runtime::block_on(window(
-            &f.scratch.0.join("config"),
-            local.clone(),
-            Arc::new(PausedGit {
-                local,
-                gate: gate.clone(),
-            }),
-        ));
-        let id = ProjectId::parse(f.project["id"].as_str().unwrap()).unwrap();
-        let expected = f.project["path"].as_str().unwrap();
-        let source = reviewed[0].as_str().unwrap();
-        let create = projects.create_reviewed_without_setup(&id, expected, name, None, source);
-        tokio::pin!(create);
-        tauri::async_runtime::block_on(async {
-            tokio::select! {
-                result = &mut create => panic!("creation ended before its undo: {result:?}"),
-                reached = tokio::time::timeout(Duration::from_secs(30), gate.entered.notified()) => reached.unwrap(),
-            }
-        });
+    for case in cases {
+        let error = paused_discard(f, reviewed, &case);
+        let name = case.name;
         let checkout = f.scratch.0.join(format!("notes-task-{name}"));
-        change(&checkout);
-        let changed = run_test_git(&root, &["rev-parse", &format!("refs/heads/task/{name}")]);
-        gate.release.notify_one();
-        let error = tauri::async_runtime::block_on(create)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Inspect the"), "{error}");
-        assert_eq!(
-            run_test_git(&root, &["rev-parse", &format!("refs/heads/task/{name}")]),
-            changed
-        );
-        if matches!(at, PauseAt::CheckoutDiscard | PauseAt::DiscardStatus) {
+        assert!(error.contains("Inspect the"), "{name}: {error}");
+        if let Some(status) = case.kept_status {
             assert!(checkout.is_dir(), "{name}: the folder is kept");
             assert_eq!(
-                std::fs::read(checkout.join("notes.txt")).unwrap(),
-                b"independent\n"
+                run_test_git(
+                    &checkout,
+                    &["status", "--porcelain", "--untracked-files=all"]
+                ),
+                status.as_bytes(),
+                "{name}"
+            );
+            if name == "other-tracked" {
+                assert_eq!(
+                    std::fs::read(checkout.join("tracked.txt")).unwrap(),
+                    b"mine"
+                );
+            } else {
+                assert_eq!(
+                    std::fs::read(checkout.join("notes.txt")).unwrap(),
+                    b"independent\n",
+                    "{name}"
+                );
+                assert_eq!(
+                    std::fs::read(checkout.join("tracked.txt")).unwrap(),
+                    b"base"
+                );
+                assert!(checkout.join(".gitignore").is_file(), "{name}");
+            }
+            assert_eq!(
+                run_test_git(&checkout, &["symbolic-ref", "HEAD"]),
+                format!("refs/heads/task/{name}\n").as_bytes()
             );
         } else {
-            assert!(!checkout.exists());
+            assert!(!checkout.exists(), "{name}");
         }
+        std::fs::write(&exclude, excluded.as_deref().unwrap_or_default()).unwrap();
     }
     match excluded {
         Some(bytes) => std::fs::write(&exclude, bytes).unwrap(),
         None => std::fs::remove_file(&exclude).unwrap(),
     }
+}
+
+/// Create the checkout for `case`, pause its undo at `case.at`, apply `case.change`, and
+/// return the creation's error. The branch must name what it named at the pause.
+fn paused_discard(f: &RemovalFixture, reviewed: &Value, case: &DiscardCase<'_>) -> String {
+    use super::{Gate, LocalHost, Notify, PausedGit, ProjectId, window};
+    use std::{sync::Arc, time::Duration};
+
+    let gate = Arc::new(Gate {
+        at: case.at,
+        entered: Notify::new(),
+        release: Notify::new(),
+        diffs: std::sync::atomic::AtomicUsize::default(),
+    });
+    let local = Arc::new(LocalHost::new());
+    let projects = tauri::async_runtime::block_on(window(
+        &f.scratch.0.join("config"),
+        local.clone(),
+        Arc::new(PausedGit {
+            local,
+            gate: gate.clone(),
+        }),
+    ));
+    let id = ProjectId::parse(f.project["id"].as_str().unwrap()).unwrap();
+    let expected = f.project["path"].as_str().unwrap();
+    let source = reviewed[0].as_str().unwrap();
+    let name = case.name;
+    let create = projects.create_reviewed_without_setup(&id, expected, name, None, source);
+    tokio::pin!(create);
+    tauri::async_runtime::block_on(async {
+        tokio::select! {
+            result = &mut create => panic!("{name}: creation ended before its undo: {result:?}"),
+            reached = tokio::time::timeout(Duration::from_secs(30), gate.entered.notified()) => reached.unwrap(),
+        }
+    });
+    let checkout = f.scratch.0.join(format!("notes-task-{name}"));
+    (case.change)(&checkout);
+    let reference = format!("refs/heads/task/{name}");
+    let changed = run_test_git(&f.root, &["rev-parse", &reference]);
+    gate.release.notify_one();
+    let error = tauri::async_runtime::block_on(create)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        run_test_git(&f.root, &["rev-parse", &reference]),
+        changed,
+        "{name}: the branch stays"
+    );
+    error
 }
 
 fn configure_branch_origins(root: &Path, source: &str, other: &str) -> std::path::PathBuf {

@@ -21,7 +21,8 @@ use crate::ProjectScope;
 use crate::forge_credentials::{ForgeService, ForgeToken};
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
-    BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, PinnedFile, ProjectFs, sha256_hex,
+    BoundHostExec, CheckoutRelease, DirIdentity, EmptiedCheckout, ExecError, ExecOutput, PathPin,
+    PinnedFile, ProjectFs, sha256_hex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1880,11 +1881,28 @@ async fn start_commit(
     Ok(oid.to_owned())
 }
 
-/// Undo a refused issue checkout. Git removes the folder only while it is the registered,
-/// clean checkout recorded after creation, whose `.git` file names this attempt's
-/// administrative folder, with no untracked or ignored files. Then the branch is deleted
-/// only while it still names the start commit. Anything another writer created or changed
-/// since stays in place.
+/// Git's empty tree, in each object format: the tree a checkout is emptied to.
+fn empty_tree(start: &str) -> &'static str {
+    if start.len() == 64 {
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    } else {
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    }
+}
+
+/// Undo a refused issue checkout, removing only what this attempt created and never a file
+/// another writer made, at any moment.
+///
+/// 1. The checkout must be the folder recorded after creation, whose `.git` file names this
+///    attempt's administrative folder. A status read refuses early when it holds anything
+///    beyond what Git checked out.
+/// 2. `git read-tree -m -u <start> <empty tree>` removes the files Git checked out, and the
+///    folders they leave empty. It refuses, removing nothing, when any of them differs from
+///    what was checked out, and it never touches an untracked or ignored file.
+/// 3. The host removes the `.git` link and the folder with `rmdir`, which fails while the
+///    folder holds anything: a file written after the status read keeps it. A kept folder
+///    gets back the link and the files Git checked out, never over a file that is there.
+/// 4. The branch is deleted only while it still names the start commit.
 async fn discard_issue_checkout(
     bound: &dyn BoundHostExec,
     root: &HostPath,
@@ -1898,54 +1916,45 @@ async fn discard_issue_checkout(
     };
     // A folder swapped for a link to another checkout before the record names that
     // checkout's administrative folder instead.
-    let (Some(directory), true, Some((link, file))) = (
+    let (Some(directory), true, Some((link, file)), Some(admin)) = (
         created.directory,
         created.names_own_admin_folder(path),
         &created.link,
+        &created.admin,
     ) else {
         return kept();
     };
-    let mut pins = vec![
+    let checkout_pins = vec![
         PathPin::Dir {
             path: path.to_string(),
             id: directory,
         },
         file_pin(link, file),
     ];
-    pins.extend(created.admin_pins());
-    // `git worktree remove` keeps untracked files but deletes ignored ones.
-    let extra = pinned_read(
-        bound,
-        path,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-        1024,
-        &pins,
-    )
-    .await;
-    if !extra.is_ok_and(|output| output.stdout.is_empty()) {
+    let admin_pins = created.admin_pins();
+    let pins: Vec<PathPin> = checkout_pins.iter().chain(&admin_pins).cloned().collect();
+    if !empty_checkout(bound, path, &created.start, &pins).await {
         return kept();
     }
-    let mut remove = crate::project_git::request(
-        root,
-        &["worktree", "remove", "--", path.as_str()],
-        16_384,
-        Duration::from_secs(60),
-    );
-    // The command deletes the folder, so its identity is checked at dispatch only.
-    remove.dispatch_pins.extend(pins);
-    if !bound
-        .run(remove)
-        .await
-        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
-    {
-        return kept();
+    let release = bound
+        .release_emptied_checkout(EmptiedCheckout {
+            checkout: path.to_string(),
+            checkout_pins,
+            admin: admin.path.to_string(),
+            admin_pins,
+        })
+        .await;
+    match release {
+        Ok(CheckoutRelease::Released) => {}
+        Ok(CheckoutRelease::RegistrationKept) => {
+            return TaskWorktreeError::CreatedGithubBranch {
+                branch: branch.to_owned(),
+            };
+        }
+        Ok(CheckoutRelease::FolderKept) | Err(_) => {
+            restore_checkout(bound, path, &created, &pins).await;
+            return kept();
+        }
     }
     let reference = format!("refs/heads/{branch}");
     let delete = crate::project_git::request(
@@ -1965,6 +1974,109 @@ async fn discard_issue_checkout(
             branch: branch.to_owned(),
         }
     }
+}
+
+/// Remove the files Git checked out at `start` from `path`, and the folders they leave empty,
+/// when the checkout holds nothing else and none of them changed. `false` removed nothing.
+async fn empty_checkout(
+    bound: &dyn BoundHostExec,
+    path: &HostPath,
+    start: &str,
+    pins: &[PathPin],
+) -> bool {
+    let extra = pinned_read(
+        bound,
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        1024,
+        pins,
+    )
+    .await;
+    // Git trusts an entry marked assume-unchanged or skip-worktree without reading the file.
+    if !extra.is_ok_and(|output| output.stdout.is_empty())
+        || verify_index_flags(bound, path, pins).await.is_err()
+    {
+        return false;
+    }
+    let mut empty = crate::project_git::request(
+        path,
+        &[
+            "read-tree",
+            "-m",
+            "-u",
+            "--no-recurse-submodules",
+            start,
+            empty_tree(start),
+        ],
+        16_384,
+        Duration::from_secs(60),
+    )
+    .with_stderr(4096);
+    empty.pins = pins.to_vec();
+    // Git checks every file before it removes one: a refusal removed nothing.
+    bound
+        .run(empty)
+        .await
+        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
+}
+
+/// Put back the files Git checked out in a kept checkout: the index from the start commit,
+/// then each file that is missing. `checkout-index` without `--force` never writes over a
+/// file that is there, ignored or not. Best effort: the caller keeps the checkout either way.
+///
+/// The host may have put the `.git` link back as a new file with the recorded bytes: the
+/// link is pinned as it is now, and only while it holds those bytes.
+async fn restore_checkout(
+    bound: &dyn BoundHostExec,
+    path: &HostPath,
+    created: &CreatedCheckout,
+    pins: &[PathPin],
+) {
+    let Some((link, recorded)) = &created.link else {
+        return;
+    };
+    let Ok(now) = inspect_git_file(bound, link).await else {
+        return;
+    };
+    if now.bytes != recorded.bytes {
+        return;
+    }
+    let pins: Vec<PathPin> = pins
+        .iter()
+        .map(|pin| match pin {
+            PathPin::FileSnapshot { path, .. } if path == link.as_str() => file_pin(link, &now),
+            other => other.clone(),
+        })
+        .collect();
+    let mut index = crate::project_git::request(
+        path,
+        &["read-tree", &created.start],
+        16_384,
+        Duration::from_secs(60),
+    );
+    index.pins.clone_from(&pins);
+    if !bound
+        .run(index)
+        .await
+        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
+    {
+        return;
+    }
+    let mut files = crate::project_git::request(
+        path,
+        &["checkout-index", "--all", "--quiet", "-u"],
+        16_384,
+        Duration::from_secs(60),
+    );
+    files.pins = pins;
+    let _ = bound.run(files).await;
 }
 
 async fn directory_identity(
