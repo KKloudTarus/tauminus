@@ -125,9 +125,11 @@ back.
   unavailable tools), the guard's check of a Send notes paste, and the sealed
   record of every tool call, approval and denial.
 - No host is guarded. An agent on a host tagged `prod` starts as on any other
-  host, and full access there needs the same native dialog. The tag is a
-  visual cue only.
-- The other rules stand: full access needs a native dialog that names the
-  host, the mode is stored per device and never synced, approval flags are
+  saved host. The tag is a visual cue only.
+- Agents on every saved host, tagged `prod` or not, run supervised: the
+  desktop refuses full access for a saved host before any dialog opens.
+  Full access applies to This computer only.
+- The other rules stand: full access on This computer needs a native dialog,
+  the mode is stored per device and never synced, approval flags are
   passed at every spawn, and the sections "What never syncs", "What agents
   never get" and "No input without the user's say" apply unchanged.
