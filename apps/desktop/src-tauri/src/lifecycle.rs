@@ -2232,9 +2232,12 @@ plugin=org.kde.plasma.digitalclock
 
         // Built as the app is, with no setup run and no window yet: the
         // plugin may call back this early.
-        let app = single_instance(mock_builder())
-            .build(mock_context(noop_assets()))
-            .unwrap();
+        let mut context = mock_context(noop_assets());
+        // The plugin names its D-Bus service after the identifier on Linux,
+        // and the mock's is empty, which D-Bus refuses.
+        context.config_mut().identifier =
+            format!("io.github.kkloudtarus.tauminus.test{}", std::process::id());
+        let app = single_instance(mock_builder()).build(context).unwrap();
         on_second_launch(app.handle(), vec!["tauminus".into()], String::new());
         assert!(!app.state::<LifecycleState>().in_tray());
     }
