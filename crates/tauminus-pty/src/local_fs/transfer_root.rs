@@ -20,25 +20,6 @@ impl TransferDirectory {
         Root::open(path.to_owned()).map(|root| Self(Arc::new(root)))
     }
 
-    /// Acquire a local working directory. Windows checks each link target
-    /// before opening it and retains its physical ancestors through launch.
-    pub fn open_local(path: &Path) -> Result<Self, FsError> {
-        #[cfg(unix)]
-        {
-            Self::open(path)
-        }
-        #[cfg(windows)]
-        {
-            Root::open_local(
-                path,
-                &crate::local_host::host_share,
-                &super::platform::bind_volume,
-                &super::platform::open_local_part,
-            )
-            .map(|root| Self(Arc::new(root)))
-        }
-    }
-
     /// Pin each child relative to this grant, refusing links and reparse points.
     pub fn descend(&self, relative: &Path) -> Result<Self, FsError> {
         if relative.as_os_str().is_empty() {

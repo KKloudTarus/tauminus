@@ -128,9 +128,6 @@ javascriptcore-rs = "2"
 arboard.workspace = true
 
 [dev-dependencies]
-# Hold a real WAL reader across the failed-start checkpoint in the polling fixture.
-# Already locked via tauminus-store. MIT, maintained at github.com/rusqlite/rusqlite.
-rusqlite = "=0.43.0"
 tauminus-managed = { path = "../../../crates/tauminus-managed" }
 # Compile the native Wry boundary checks against the same locked platform dependencies.
 wry = { version = "=0.58.2", default-features = false, features = ["protocol-tests"] }

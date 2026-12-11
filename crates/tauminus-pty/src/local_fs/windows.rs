@@ -449,90 +449,6 @@ impl Root {
         })
     }
 
-    /// Open one component at a time relative to an already-held parent.
-    /// Read a junction's target as data and restart the checked walk there.
-    /// Never give CreateFile the complete user-selected alias to follow.
-    pub(super) fn open_local(
-        original: &Path,
-        denied: &dyn Fn(&Path) -> bool,
-        bind: &dyn Fn(std::path::Prefix<'_>) -> Result<PathBuf, FsError>,
-        open: &dyn Fn(Option<&File>, &Path, bool) -> Result<File, FsError>,
-    ) -> Result<Self, FsError> {
-        let mut pending = original.to_owned();
-        'resolve: for _ in 0..=40 {
-            if denied(&pending) || !pending.is_absolute() {
-                return Err(FsError::EscapesRoot);
-            }
-            let mut parts = pending.components().peekable();
-            let Some(Component::Prefix(prefix)) = parts.next() else {
-                return Err(FsError::EscapesRoot);
-            };
-            if parts.next() != Some(Component::RootDir) {
-                return Err(FsError::EscapesRoot);
-            }
-            let root = bind(prefix.kind())?;
-            let mut directory = open(None, &root, parts.peek().is_none())?;
-            let mut path = handle_path(&directory, true).map_err(|e| map_io(e, &root))?;
-            if path != root {
-                return Err(FsError::EscapesRoot);
-            }
-            let mut ancestry = Vec::new();
-            while let Some(part) = parts.next() {
-                match part {
-                    Component::CurDir => continue,
-                    Component::ParentDir => {
-                        if let Some(parent) = ancestry.pop() {
-                            directory = parent;
-                            path.pop();
-                        }
-                        continue;
-                    }
-                    Component::Normal(name) => {
-                        let child_path = path.join(name);
-                        let child = open(Some(&directory), &child_path, parts.peek().is_none())?;
-                        let meta = child.metadata().map_err(|e| map_io(e, &child_path))?;
-                        if is_reparse(&meta) {
-                            // This read opens the final component without following it.
-                            // The child and every ancestor still deny delete sharing.
-                            let target =
-                                fs::read_link(&child_path).map_err(|e| map_io(e, &child_path))?;
-                            if denied(&target) {
-                                return Err(FsError::EscapesRoot);
-                            }
-                            let mut target = path.join(target);
-                            for rest in parts {
-                                target.push(rest.as_os_str());
-                            }
-                            pending = target;
-                            continue 'resolve;
-                        }
-                        if !meta.is_dir() {
-                            return Err(FsError::NotADirectory(child_path.display().to_string()));
-                        }
-                        // The directory-relative open establishes parentage. Retain the
-                        // actual child spelling returned by the already-held handle.
-                        let actual =
-                            handle_path(&child, true).map_err(|e| map_io(e, &child_path))?;
-                        if actual.parent() != Some(path.as_path()) {
-                            return Err(FsError::EscapesRoot);
-                        }
-                        ancestry.push(directory);
-                        directory = child;
-                        path = actual;
-                    }
-                    _ => return Err(FsError::EscapesRoot),
-                }
-            }
-            return Ok(Self {
-                original: original.to_owned(),
-                canonical: path,
-                directory,
-                _ancestry: ancestry,
-            });
-        }
-        Err(FsError::EscapesRoot)
-    }
-
     pub(super) fn descend(&self, relative: &Path) -> Result<Self, FsError> {
         let mut canonical = self.canonical.clone();
         let mut ancestry = self
@@ -605,8 +521,7 @@ impl Root {
     }
 
     fn verified_path(&self, file: &File, label: &Path) -> Result<PathBuf, FsError> {
-        let volume = matches!(self.canonical.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Verbatim(_)));
-        let path = handle_path(file, volume).map_err(|error| map_io(error, label))?;
+        let path = final_path(file).map_err(|error| map_io(error, label))?;
         if !path.starts_with(&self.canonical) {
             return Err(FsError::EscapesRoot);
         }
@@ -1165,118 +1080,6 @@ fn file_stat(file: &File, path: &Path) -> Result<FsStat, FsError> {
 
 pub(super) fn is_reparse(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-/// Query the DOS object namespace without opening the filesystem at the name.
-fn device_target(name: &OsStr) -> Result<Vec<u16>, FsError> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let name: Vec<_> = name.encode_wide().chain([0]).collect();
-    let mut buf = vec![0u16; 32768];
-    #[allow(
-        unsafe_code,
-        reason = "query the object namespace into the supplied UTF-16 buffer"
-    )]
-    // SAFETY: name is terminated and buf has the specified writable capacity.
-    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    if n == 0 {
-        return Err(FsError::EscapesRoot);
-    }
-    buf.truncate(
-        buf[..n as usize]
-            .iter()
-            .position(|&u| u == 0)
-            .ok_or(FsError::EscapesRoot)?,
-    );
-    Ok(buf)
-}
-
-/// Only an enumerated local volume can become a polling root. The letter
-/// is consumed once as data and never passed to an open operation.
-pub(super) fn bind_volume(prefix: std::path::Prefix<'_>) -> Result<PathBuf, FsError> {
-    use std::path::Prefix;
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
-    };
-    let target = match prefix {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-            device_target(OsStr::new(&format!("{}:", char::from(letter))))?
-        }
-        Prefix::Verbatim(name)
-            if name
-                .to_str()
-                .is_some_and(|s| s.len() == 44 && s.starts_with("Volume{") && s.ends_with('}')) =>
-        {
-            device_target(name)?
-        }
-        _ => return Err(FsError::EscapesRoot),
-    };
-    struct Search(HANDLE);
-    impl Drop for Search {
-        fn drop(&mut self) {
-            #[allow(unsafe_code, reason = "release the enumerator owned by this guard")]
-            // SAFETY: Search is created only for a successful FindFirstVolumeW call.
-            unsafe {
-                FindVolumeClose(self.0);
-            }
-        }
-    }
-    let mut buf = [0u16; 64];
-    #[allow(
-        unsafe_code,
-        reason = "enumerate the local volume names into a bounded buffer"
-    )]
-    // SAFETY: buf is writable for the indicated count of UTF-16 units.
-    let first = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
-    if first == INVALID_HANDLE_VALUE {
-        return Err(FsError::EscapesRoot);
-    }
-    let search = Search(first);
-    loop {
-        let end = buf
-            .iter()
-            .position(|&u| u == 0)
-            .ok_or(FsError::EscapesRoot)?;
-        let root = PathBuf::from(OsString::from_wide(&buf[..end]));
-        if let Some(Component::Prefix(p)) = root.components().next()
-            && let Prefix::Verbatim(name) = p.kind()
-            && device_target(name).is_ok_and(|current| current == target)
-        {
-            return Ok(root);
-        }
-        #[allow(unsafe_code, reason = "advance the owned local volume enumerator")]
-        // SAFETY: search retains a valid handle and buf has the stated capacity.
-        if unsafe { FindNextVolumeW(search.0, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
-            return Err(FsError::EscapesRoot);
-        }
-    }
-}
-
-pub(super) fn open_local_part(
-    parent: Option<&File>,
-    path: &Path,
-    list: bool,
-) -> Result<File, FsError> {
-    let Some(parent) = parent else {
-        let access =
-            FILE_READ_ATTRIBUTES | FILE_TRAVERSE | if list { FILE_LIST_DIRECTORY } else { 0 };
-        return OpenOptions::new()
-            .access_mode(access)
-            .share_mode(FILE_SHARE_READ_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|error| map_io(error, path));
-    };
-    let access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | if list { FILE_LIST_DIRECTORY } else { 0 };
-    relative_open(
-        parent,
-        path.file_name().ok_or(FsError::EscapesRoot)?,
-        access,
-        FILE_OPEN,
-        FILE_DIRECTORY_FILE,
-        FILE_SHARE_READ_WRITE,
-        path,
-    )
 }
 
 fn lock_directory(path: &Path, list: bool) -> Result<File, FsError> {
@@ -2040,10 +1843,6 @@ impl Iterator for DirectoryNames<'_> {
 }
 
 fn final_path(file: &File) -> io::Result<PathBuf> {
-    handle_path(file, false)
-}
-
-fn handle_path(file: &File, volume: bool) -> io::Result<PathBuf> {
     let mut buffer = vec![0; 512];
     loop {
         let bound = u32::try_from(buffer.len()).map_err(io::Error::other)?;
@@ -2053,12 +1852,7 @@ fn handle_path(file: &File, volume: bool) -> io::Result<PathBuf> {
         )]
         // SAFETY: the handle is live and the buffer has the stated capacity in UTF-16 units.
         let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                bound,
-                u32::from(volume),
-            )
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), bound, 0)
         };
         if len == 0 {
             return Err(io::Error::last_os_error());
@@ -2621,96 +2415,5 @@ pub(crate) mod tests {
         drop(staged);
         drop(root);
         let _ = fs::remove_dir_all(&base);
-    }
-}
-
-#[cfg(test)]
-mod local_project_tests {
-    use super::*;
-
-    #[test]
-    fn a_changed_drive_mapping_cannot_redirect_the_bound_project_volume() {
-        let scratch = tempfile::tempdir().unwrap();
-        let selected = scratch.path().join("caf\u{e9}");
-        fs::create_dir(&selected).unwrap();
-        let alias = scratch.path().join("CAF\u{c9}");
-        let Some(Component::Prefix(p)) = alias.components().next() else {
-            panic!("expected a drive");
-        };
-        let volume = bind_volume(p.kind()).unwrap();
-        let remapped = std::cell::Cell::new(false);
-        let bind = |_: std::path::Prefix<'_>| {
-            assert!(!remapped.replace(true));
-            Ok(volume.clone())
-        };
-        let open = |parent: Option<&File>, path: &Path, list: bool| {
-            assert!(remapped.get());
-            if parent.is_none() {
-                assert_eq!(path, volume, "opened mutable root");
-            }
-            open_local_part(parent, path, list)
-        };
-        let held = Root::open_local(&alias, &|_| false, &bind, &open).unwrap();
-        assert_eq!(
-            held.transfer_io_path().unwrap().canonicalize().unwrap(),
-            selected.canonicalize().unwrap()
-        );
-    }
-
-    #[test]
-    fn changing_a_project_alias_to_a_denied_target_never_opens_that_target() {
-        let scratch = tempfile::tempdir().unwrap();
-        let link = scratch.path().join("selected");
-        let allowed = scratch.path().join("allowed");
-        let denied = scratch.path().join("denied");
-        for dir in [&allowed, &denied] {
-            fs::create_dir_all(dir.join("project")).unwrap();
-        }
-        let associate = |target: &Path| {
-            assert!(
-                std::process::Command::new("cmd.exe")
-                    .args(["/d", "/c", "mklink", "/J"])
-                    .arg(&link)
-                    .arg(target)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        let denied = denied.canonicalize().unwrap();
-        let reject = |path: &Path| normal_path(path).starts_with(normal_path(&denied));
-        let denied_handle = lock_directory(&denied, true).unwrap();
-        let denied_guid = handle_path(&denied_handle, true).unwrap();
-        let accesses = std::cell::Cell::new(0);
-        let denied_opens = std::cell::Cell::new(0);
-        let open = |parent: Option<&File>, path: &Path, list: bool| {
-            if reject(path) || path.starts_with(&denied_guid) {
-                denied_opens.set(denied_opens.get() + 1);
-            }
-            accesses.set(accesses.get() + 1);
-            open_local_part(parent, path, list)
-        };
-        // Both targets are disposable local directories. Permitting the normally
-        // refused one proves the observer sees physical GUID-named opens.
-        Root::open_local(&denied, &|_| false, &bind_volume, &open).unwrap();
-        assert!(denied_opens.replace(0) > 0);
-        associate(&allowed);
-        let requested = link.join("project");
-        let first = Root::open_local(&requested, &reject, &bind_volume, &open).unwrap();
-        assert_eq!(
-            first.transfer_io_path().unwrap().canonicalize().unwrap(),
-            allowed.join("project").canonicalize().unwrap()
-        );
-        let first_accesses = accesses.get();
-        fs::remove_dir(&link).unwrap();
-        associate(&denied);
-        assert!(Root::open_local(&requested, &reject, &bind_volume, &open).is_err());
-        assert!(accesses.get() > first_accesses);
-        assert_eq!(denied_opens.get(), 0);
-        assert_eq!(
-            first.transfer_io_path().unwrap().canonicalize().unwrap(),
-            allowed.join("project").canonicalize().unwrap()
-        );
-        fs::remove_dir(&link).unwrap();
     }
 }

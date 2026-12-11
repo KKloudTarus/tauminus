@@ -36,7 +36,6 @@ mod links;
 mod migration_notice;
 mod mosh;
 mod notices;
-mod polling;
 mod preflight;
 mod preview;
 mod profile_backup;
@@ -184,11 +183,7 @@ macro_rules! registered_commands {
             agents::agent_host_mode,
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
-            agents::plain::agent_open_plain::<tauri::Wry>,
-            polling::polling_target,
-            polling::polling_configure,
-            polling::polling_skip_uncertain,
-            polling::polling_next,
+            agents::plain::agent_open_plain,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,
@@ -549,7 +544,6 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
     ));
     let registry = tauminus_domain::settings::Registry::builtin();
     let device = store.clone();
-    app.manage(polling::Polling::new(Arc::new(LocalHost::new())));
     app.manage(settings::StateDb { store, notice });
     let opened = tauri::async_runtime::block_on(async {
         match device {
@@ -1586,9 +1580,6 @@ fn init_logging() {
 }
 
 pub fn run() -> anyhow::Result<()> {
-    if polling::witness::requested()? {
-        return Ok(());
-    }
     init_logging();
 
     let recovery = profile_backup::requested_profile()?;

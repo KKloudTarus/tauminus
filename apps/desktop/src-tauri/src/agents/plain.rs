@@ -12,8 +12,8 @@ use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
+use tauri::State;
 use tauri::ipc::Channel;
-use tauri::{Manager, State};
 
 use super::{
     AgentKeyView, AgentStartView, AgentsState, HostGuards, PreflightInventory, guarded_start,
@@ -75,7 +75,6 @@ fn start_of(
     host: &HostRef,
     family: OsFamily,
     folder: Option<&str>,
-    polling: bool,
 ) -> Result<Start, CommandError> {
     let HostRef::Local = host else {
         return Ok(if family == OsFamily::Windows {
@@ -94,12 +93,7 @@ fn start_of(
     env.push(("SSH_AUTH_SOCK".into(), String::new()));
     env.push(("SSH_AGENT_PID".into(), String::new()));
     let mut stop = None;
-    // For a triggered native executable the PTY must spawn the selected
-    // program itself: successfully spawning a wrapper cannot prove acceptance.
-    let direct = polling
-        && family == OsFamily::Windows
-        && windows::polling_native_executable(&plan, folder)?;
-    let mut argv = if family == OsFamily::Windows && !direct {
+    let mut argv = if family == OsFamily::Windows {
         // The words travel in the environment, so the command line holds
         // only the fixed script whatever their size.
         env.extend(windows::local_env(&plan, folder)?);
@@ -168,7 +162,6 @@ impl Start {
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         size: TerminalSize,
-        polled: Option<(&crate::polling::Admitted<'_>, crate::polling::Claimed)>,
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
@@ -176,45 +169,11 @@ impl Start {
         Ok(match self {
             Self::Local(process, stop) => {
                 let local = shells.clone();
-                let (permit, claim) = polled.unzip();
-                let result = tauri::async_runtime::spawn_blocking(move || {
-                    if let Some(claim) = claim {
-                        let _directory = claim.directory;
-                        let witness = claim.witness;
-                        #[cfg(windows)]
-                        let launched = {
-                            use std::os::windows::io::AsHandle as _;
-                            tauminus_pty::NativePtyLauncher.launch_in_job(
-                                &process,
-                                size,
-                                witness.job.as_handle(),
-                            )
-                        };
-                        #[cfg(unix)]
-                        let launched = witness.launch(&process, size);
-                        let result = launched.map_err(tauminus_app::SessionError::Launch);
-                        #[cfg(test)]
-                        let result = crate::polling::before_poll_launch_ack(result);
-                        let id = witness.id.clone();
-                        let path = witness.path.clone();
-                        return (result, Some((id, path, witness.finish())));
-                    }
-                    (local.launch_agent(&process, size), None)
+                let mut stream = tauri::async_runtime::spawn_blocking(move || {
+                    local.launch_agent(&process, size)
                 })
                 .await
-                .map_err(launch_error)?;
-                let (result, receipt) = result;
-                if let (Some(permit), Some((id, path, outcome))) = (permit, receipt) {
-                    let started = outcome.map_err(launch_error)?;
-                    permit.resolved(&id, started).await?;
-                    let _ = std::fs::remove_file(path);
-                    if !started && result.is_ok() {
-                        return Err(launch_error(
-                            "the supervised polling executable could not start",
-                        ));
-                    }
-                }
-                let mut stream = result?;
+                .map_err(launch_error)??;
                 if let Some(pipe) = stop {
                     stream.terminator = Box::new(windows::StopFirst::new(pipe, stream.terminator));
                 }
@@ -235,26 +194,6 @@ impl Start {
     }
 }
 
-async fn foreground_request<'a>(
-    agents: &'a AgentsState,
-    polling: &'a crate::polling::Polling,
-    mut view: AgentStartView,
-) -> Result<(StartRequest, Option<crate::polling::Admitted<'a>>), CommandError> {
-    let ticket = view.poll_ticket.take();
-    let mut request: StartRequest = view.try_into()?;
-    let permit = if let Some(ticket) = ticket {
-        let store = agents
-            .state_store
-            .as_deref()
-            .ok_or_else(|| launch_error("Polling storage is unavailable."))?;
-        Some(polling.admit(store, &ticket, &mut request).await?)
-    } else {
-        request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &request.host).await;
-        None
-    };
-    Ok((request, permit))
-}
-
 /// Opens a foreground agent on its own PTY. Its process belongs to this
 /// stream; no detached terminal or persistent runtime identity is created.
 #[tauri::command]
@@ -263,25 +202,24 @@ async fn foreground_request<'a>(
     clippy::too_many_arguments,
     reason = "Tauri injects separate services and terminal channels"
 )]
-pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
+pub(crate) async fn agent_open_plain(
     agents: State<'_, AgentsState>,
     sessions: State<'_, Arc<SessionManager>>,
     shells: State<'_, LocalShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
     hosts: State<'_, crate::hosts::Hosts>,
-    app: tauri::AppHandle<R>,
+    links: State<'_, Arc<crate::host_links::SavedLinks>>,
     request: AgentStartView,
     size: GridSize,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
-    let polling = app.state::<crate::polling::Polling>();
-    let (request, polled) = foreground_request(&agents, &polling, request).await?;
-    let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+    let mut request: StartRequest = request.try_into()?;
     let size = TerminalSize::try_from(size)?;
     let host = request.host.clone();
     let link = super::launch_link(&hosts, &links, &host).await?;
     check_plain_host(&agents, &hosts, &host, request.cli).await?;
+    request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -318,37 +256,11 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .map_err(launch_error)?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
-    let mut launch = start_of(
-        plan,
-        &host,
-        family,
-        request.folder.as_deref(),
-        polled.is_some(),
-    )?;
+    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
-    let directory = if let Some(permit) = &polled {
-        let Start::Local(process, _) = &mut launch else {
-            return Err(launch_error("Polling requires a local process."));
-        };
-        let claim = permit
-            .claim(
-                app.state::<crate::projects::ProjectsState>().projects()?,
-                &app.state::<crate::Paths>().config_dir,
-            )
-            .await?;
-        process.cwd = Some(claim.cwd.clone());
-        #[cfg(test)]
-        if let Some(observer) = app.try_state::<crate::polling::AfterClaim>() {
-            observer.run();
-        }
-        Some((permit, claim))
-    } else {
-        None
-    };
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), size, directory)
+        .open(&shells, &preflight, &host, link.as_ref(), size)
         .await?;
-    drop(polled);
     meta.agent = true;
     let (sink, handle) = agents.sessions.sink(ChannelSink {
         output: on_output,
@@ -505,7 +417,7 @@ mod tests {
         let plan =
             tauminus_agents::launch::plan_supervised_codex(&found, &request, "/bin/echo").unwrap();
         let Start::Remote(command, None) =
-            start_of(plan, &host, OsFamily::Posix, Some("/"), false).unwrap()
+            start_of(plan, &host, OsFamily::Posix, Some("/")).unwrap()
         else {
             panic!("expected a POSIX SSH exec request")
         };
@@ -549,7 +461,7 @@ mod tests {
         .unwrap();
         let remote = posix_command(&plan, Some("/"));
         let Start::Local(shell, _) =
-            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/"), false).unwrap()
+            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/")).unwrap()
         else {
             panic!("expected a local process")
         };

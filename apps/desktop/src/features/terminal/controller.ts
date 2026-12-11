@@ -3544,12 +3544,7 @@ export class TerminalController {
     this.#resizeSession();
     this.#observer = new ResizeObserver(() => this.#scheduleFit());
     this.#observer.observe(host);
-    this.start();
-  }
-
-  /** A polled issue can open a PTY before another new tab takes the visible pane. */
-  start(): void {
-    if (!this.#disposed && !this.#started) {
+    if (!this.#started) {
       this.#started = true;
       this.#open();
     }

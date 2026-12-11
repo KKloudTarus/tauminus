@@ -117,17 +117,7 @@ impl MasterPty for ConPtyMasterPty {
 impl SlavePty for ConPtySlavePty {
     fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
         let inner = self.inner.lock().unwrap();
-        let child = inner.con.spawn_command(cmd, None)?;
-        Ok(Box::new(child))
-    }
-
-    fn spawn_command_in_job(
-        &self,
-        cmd: CommandBuilder,
-        job: std::os::windows::io::BorrowedHandle<'_>,
-    ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
-        let inner = self.inner.lock().unwrap();
-        let child = inner.con.spawn_command(cmd, Some(job))?;
+        let child = inner.con.spawn_command(cmd)?;
         Ok(Box::new(child))
     }
 }

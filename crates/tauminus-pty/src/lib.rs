@@ -26,15 +26,7 @@ mod local_fs;
 #[cfg(unix)]
 pub use bundled_helper::verified_bundled_helper;
 mod local_host;
-#[cfg(windows)]
-mod poll_job;
-#[cfg(windows)]
-pub use poll_job::PollLaunchJob;
-#[cfg(unix)]
-mod poll_unix;
 mod process;
-#[cfg(unix)]
-pub use poll_unix::release_polling_stdio;
 mod shells;
 
 use std::io::{self, Read, Write};
@@ -72,8 +64,7 @@ pub use local_fs::{
     publish_recorded_local_replacement, transfer_recovery,
 };
 pub use local_host::{
-    LocalHost, open_pinned_directory, open_pinned_file, open_regular_transfer_file,
-    open_single_link_file_for_update,
+    LocalHost, open_pinned_file, open_regular_transfer_file, open_single_link_file_for_update,
 };
 pub use shells::NativeShellFinder;
 
@@ -86,41 +77,6 @@ impl PtyLauncher for NativePtyLauncher {
         &self,
         shell: &LocalShell,
         size: TerminalSize,
-    ) -> Result<TerminalStream, LaunchError> {
-        self.launch_native(shell, size, None)
-    }
-}
-
-impl NativePtyLauncher {
-    /// Starts a polled agent already assigned to the job recording its launch.
-    #[cfg(windows)]
-    pub fn launch_in_job(
-        &self,
-        shell: &LocalShell,
-        size: TerminalSize,
-        job: std::os::windows::io::BorrowedHandle<'_>,
-    ) -> Result<TerminalStream, LaunchError> {
-        self.launch_native(shell, size, Some(job))
-    }
-
-    /// Opens a polling supervisor on the native PTY, keeping the receipt and
-    /// master reference alive through the supervised executable's creation.
-    #[cfg(unix)]
-    pub fn launch_poll_supervisor(
-        &self,
-        shell: &LocalShell,
-        size: TerminalSize,
-        receipt: &std::fs::File,
-    ) -> Result<TerminalStream, LaunchError> {
-        self.launch_native(shell, size, Some(receipt))
-    }
-
-    fn launch_native(
-        &self,
-        shell: &LocalShell,
-        size: TerminalSize,
-        #[cfg(windows)] job: Option<std::os::windows::io::BorrowedHandle<'_>>,
-        #[cfg(unix)] receipt: Option<&std::fs::File>,
     ) -> Result<TerminalStream, LaunchError> {
         let command = command_for(shell);
         #[cfg(windows)]
@@ -137,31 +93,7 @@ impl NativePtyLauncher {
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .map_err(|e| launch_error(io::Error::other(e)))?;
-        #[cfg(windows)]
-        let spawned = match job {
-            Some(job) => pair.slave.spawn_command_in_job(command, job),
-            None => pair.slave.spawn_command(command),
-        };
-        #[cfg(unix)]
-        let spawned = if let Some(receipt) = receipt {
-            use std::os::fd::{AsFd, BorrowedFd};
-            let fd = pair
-                .master
-                .as_raw_fd()
-                .ok_or_else(|| launch_error(io::Error::other("PTY master has no descriptor")))?;
-            // SAFETY: the pair retains ownership of the master through the
-            // synchronous call and its descriptor is never manually closed.
-            #[expect(
-                unsafe_code,
-                reason = "MasterPty exposes its live descriptor as a raw fd"
-            )]
-            let master = unsafe { BorrowedFd::borrow_raw(fd) };
-            pair.slave
-                .spawn_poll_supervisor(command, receipt.as_fd(), master)
-        } else {
-            pair.slave.spawn_command(command)
-        };
-        let child = spawned.map_err(|error| {
+        let child = pair.slave.spawn_command(command).map_err(|error| {
             // The OS rejects a vanished cwd at spawn. Distinguish it from
             // an unavailable executable so the pane can offer a new folder.
             if let Some(path) = &shell.cwd

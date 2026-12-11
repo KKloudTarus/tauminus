@@ -746,21 +746,6 @@ impl Projects {
     /// No such project, a project of a saved host, or a folder that is
     /// missing or cannot be listed.
     pub async fn shell_folder(&self, id: &ProjectId) -> Result<HostPath, ProjectsError> {
-        let path = self.local_shell_path(id).await?;
-        self.folders
-            .probe(&HostRef::Local, &path)
-            .await
-            .map_err(ProjectsError::Folder)?;
-        Ok(path)
-    }
-
-    /// Read the current local project selection without opening its pathname.
-    /// Callers that hold a native directory capability perform the access
-    /// check while acquiring it.
-    ///
-    /// # Errors
-    /// Returns a store error, an unknown project, or a remote host.
-    pub async fn local_shell_path(&self, id: &ProjectId) -> Result<HostPath, ProjectsError> {
         let project = if id.is_home() {
             self.find(id)?
         } else {
@@ -774,6 +759,10 @@ impl Projects {
         if project.host != HostRef::Local {
             return Err(ProjectsError::NotLocal(id.clone()));
         }
+        self.folders
+            .probe(&project.host, &project.path)
+            .await
+            .map_err(ProjectsError::Folder)?;
         Ok(project.path)
     }
 

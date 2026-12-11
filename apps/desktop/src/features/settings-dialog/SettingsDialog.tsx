@@ -44,7 +44,6 @@ import { ProfileBackup, UnmatchedHostSettings } from "./ProfileBackup.tsx";
 import { SavedItemExport } from "./SavedItemExport.tsx";
 import { AgentInventory } from "./AgentInventory.tsx";
 import { LocalAgentDefault } from "./LocalAgentDefault.tsx";
-import { IssuePolling } from "./IssuePolling.tsx";
 import { EnvironmentPanel } from "./EnvironmentPanel.tsx";
 import { CATALOG, catalogForTray, type Entry, GROUPS, type GroupId } from "./catalog.ts";
 import { readKeymap } from "./readers.ts";
@@ -812,10 +811,7 @@ export function SettingsDialog({
         )}
         {group === "agents" && (
           <>
-            <p className="tm-set-note">Start an agent from New tab.</p>
-            {historyShell && hostId === undefined && "__TAURI_INTERNALS__" in window && (
-              <IssuePolling shell={historyShell} />
-            )}
+            <p className="tm-set-note">Tauminus starts an agent only from New tab.</p>
             {agents && hostId === undefined && <LocalAgentDefault agents={agents} />}
             <HookEntries
               key={hostId ?? ""}
