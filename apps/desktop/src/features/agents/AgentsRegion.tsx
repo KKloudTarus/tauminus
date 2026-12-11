@@ -426,11 +426,20 @@ function AgentRow({
       (hostId === null ? undefined : shell.runtimeTabs.openTab(hostId, key)?.id) ??
       shell.agentActivity.plainAgentPane(row.key)?.tab.id,
   );
-  const tabName = useSyncExternalStore(
-    shell.tabNames.subscribe,
-    () => tabId && shell.tabNames.nameOf(tabId),
+  const pane = useSyncExternalStore(
+    subscribeTabs,
+    () => shell.agentActivity.plainAgentPane(row.key)?.pane,
   );
-  const session = listed?.name ?? (tabName || row.key.runtimeId);
+  const terminal = pane === undefined ? undefined : shell.workspace.terminal(pane);
+  const givenName = useSyncExternalStore(
+    shell.workspace.subscribe,
+    () => (pane && shell.workspace.paneName(pane)) ?? (tabId && shell.workspace.tab(tabId)?.name),
+  );
+  const paneTitle = useSyncExternalStore(
+    terminal?.subscribe ?? noSubscribe,
+    () => terminal?.title || terminal?.defaultTitle,
+  );
+  const session = listed?.name ?? givenName ?? (paneTitle || row.key.runtimeId);
   const activate = () => open({ row, session, place });
   const nameParts = [session, `${cli}, ${place}`, statusLabel(row)];
   if (row.unseen) nameParts.push("Not opened yet");
