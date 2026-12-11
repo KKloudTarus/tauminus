@@ -341,7 +341,7 @@ fn read_loop(
 
 fn read_into(
     reader: &mut dyn Read,
-    events: &mpsc::Sender<TerminalEvent>,
+    events: &Mutex<mpsc::Sender<TerminalEvent>>,
     readiness: &PtyReadiness,
     buffer: &mut [u8],
 ) {

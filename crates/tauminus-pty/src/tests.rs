@@ -64,7 +64,7 @@ fn queued_exit_follows_the_complete_final_read() {
         eof: false,
     };
     let (tx, mut rx) = mpsc::channel(EVENT_QUEUE);
-    let output = tx.clone();
+    let output = Mutex::new(tx.clone());
     let (drained, done) = std_mpsc::channel();
     let reader = thread::spawn(move || {
         read_loop(Box::new(source), &output, drained, &PtyReadiness::default())
