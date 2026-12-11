@@ -76,7 +76,7 @@ pub use forwards::{
 };
 pub use git_changes::{
     CachedGitStatus, CommitResult, CommittedComparison, CommittedEntry, CommittedFile,
-    CommittedPreview, GitChanges, GitError, MAX_COMMITTED_FILES, ProjectScopeFence,
+    CommittedPreview, GitChanges, GitError, MAX_COMMITTED_FILES, ProjectScopeFence, PushResult,
     ScopeFenceGuard,
 };
 pub use host_access::{

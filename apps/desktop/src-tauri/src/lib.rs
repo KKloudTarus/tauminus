@@ -128,6 +128,7 @@ macro_rules! registered_commands {
             commands::session_resize,
             commands::session_acknowledge,
             commands::session_close,
+            commands::session_foreground,
             ssh::ssh_prompt_reply,
             host_opens::host_open_begin,
             host_opens::host_open_cancel,
@@ -263,12 +264,25 @@ macro_rules! registered_commands {
             import::csv_preview::csv_discard,
             cloud::cloud_preview,
             cloud::cloud_import,
+            cloud::machines::cloud_machine_providers,
             cloud::machines::cloud_machine_scopes,
             cloud::machines::cloud_machine_list,
             cloud::machines::cloud_machine_forget,
             cloud::machines::cloud_machine_create::<tauri::Wry>,
             cloud::machines::cloud_machine_terminate::<tauri::Wry>,
-            cloud::machines::cloud_machine_ssh,
+            cloud::machines::cloud_machine_ssh::<tauri::Wry>,
+            cloud::managed::managed_machine_settings,
+            cloud::managed::managed_machine_set_endpoint,
+            cloud::managed::managed_machine_list,
+            cloud::managed::managed_machine_previous_leases,
+            cloud::managed::managed_machine_create::<tauri::Wry>,
+            cloud::managed::managed_machine_ssh,
+            cloud::managed::managed_machine_remove::<tauri::Wry>,
+            cloud::azure::azure_machine_scopes,
+            cloud::azure::azure_machine_list,
+            cloud::azure::azure_machine_create::<tauri::Wry>,
+            cloud::azure::azure_machine_ssh,
+            cloud::azure::azure_machine_cleanup_page,
             update::update_version::<tauri::Wry>,
             update::update_check::<tauri::Wry>,
             update::update_install,
@@ -404,7 +418,12 @@ macro_rules! registered_commands {
             diff_notes::git_diff_notes_consume,
             git::git_stage,
             git::git_unstage,
+            git::git_select_commit_tree,
             git::git_commit,
+            git::git_push,
+            git::git_rollback,
+            git::git_head_message,
+            git::git_ignored,
             git::git_pull_request_text,
             lifecycle::app_lifecycle_status::<tauri::Wry>,
             lifecycle::app_lifecycle_watch,
@@ -1287,10 +1306,16 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(transfers);
     app.manage(zmodem::Choosing::default());
     app.manage(cloud::Cloud::new(tauminus_cloud::Clis::new()));
-    app.manage(cloud::machines::Machines::new(
-        config_dir.join("worktree-machines"),
+    app.manage(cloud::managed::Managed::configured(
+        config_dir.join("managed-worktree-machines"),
+    ));
+    app.manage(cloud::azure::Azure::new(
+        &config_dir,
         tauminus_cloud::Clis::new(),
     ));
+    let machines = cloud::machines::Machines::new(&config_dir, tauminus_cloud::Clis::new());
+    machines.start_expiry();
+    app.manage(machines);
     app.manage(zmodem::ReceiveRoot(
         downloads
             .or_else(|| home.as_ref().map(|home| home.join("Downloads")))
@@ -1638,6 +1663,8 @@ pub fn run() -> anyhow::Result<()> {
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                lifecycle::install_resize_border(&window)?;
                 let focused = window.is_focused().unwrap_or(true);
                 app.state::<notices::Notices>().set_focused(focused);
                 app.state::<notices::agents::AgentNotices>().focus(focused);
