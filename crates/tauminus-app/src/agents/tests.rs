@@ -10,6 +10,8 @@ use tauminus_domain::{
 };
 use tokio::sync::mpsc;
 
+mod run_requests;
+
 use super::*;
 use crate::SessionConfig;
 use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalEvent, TerminalStream, Terminator};
@@ -59,9 +61,13 @@ impl AgentRuntime for FakeRuntime {
         Box::pin(async move {
             if self.full.load(Ordering::Relaxed) {
                 self.starts.lock().unwrap().push(start.clone());
-                return Err(AgentRuntimeError::Full(
-                    "web has 16 unconfirmed starts".into(),
-                ));
+                return Err(AgentRuntimeError::Full {
+                    reason: "web has 16 unconfirmed starts".into(),
+                    host_binding: match &start.host {
+                        HostRef::Local => None,
+                        HostRef::Saved(id) => Some(id.as_str().to_owned()),
+                    },
+                });
             }
             let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             self.starts.lock().unwrap().push(start.clone());
@@ -111,6 +117,7 @@ impl AgentRuntime for FakeRuntime {
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
         *self.reconciles.lock().unwrap() += 1;
         let found = {
@@ -167,6 +174,7 @@ impl AgentRuntime for HeldRuntime {
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
     }
@@ -235,6 +243,13 @@ fn world() -> World {
 
 pub(crate) fn test_sessions() -> Arc<AgentSessions> {
     world().agents
+}
+
+impl AgentSessions {
+    pub(crate) fn test_worker_permit(&self, parent: &SessionKey) -> OrchestrationPermit {
+        self.orchestration_permit(&self.book(), parent, Some(AgentMode::Supervised))
+            .unwrap()
+    }
 }
 
 fn world_with_clock(clock: impl Fn() -> HostTime + Send + Sync + 'static) -> World {
@@ -444,7 +459,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
     assert!(
         matches!(
             &refused,
-            Err(AgentError::Runtime(AgentRuntimeError::Full(_)))
+            Err(AgentError::Runtime(AgentRuntimeError::Full { .. }))
         ),
         "{refused:?}"
     );
@@ -3284,6 +3299,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
     }
@@ -6084,8 +6100,83 @@ async fn host_became_guarded_marks_known_full_access_launches_for_attention() {
 }
 
 #[tokio::test]
+async fn orchestration_refuses_a_worker_on_a_retargeted_saved_host() {
+    let world = world();
+    let host = host("web");
+    let policy = OrchestrationStart {
+        host_binding: Some("original-login".into()),
+        ..Default::default()
+    };
+    let checkout = |root: &str, binding: &str| {
+        crate::ports::CheckedAgentCheckout::for_test_directory(root).with_test_binding(binding)
+    };
+    let parent = world
+        .agents
+        .start_in_checkout(
+            StartRequest {
+                orchestration: Some(policy),
+                ..request(&host)
+            },
+            None,
+            Some(checkout("/srv/web", "original-login")),
+        )
+        .await
+        .unwrap();
+    let worker = WorkerStartRequest {
+        parent_session: parent,
+        host,
+        project: project(),
+        cli: AgentCli::Codex,
+        requested_mode: None,
+        args: Vec::new(),
+        folder: Some("/srv/web".into()),
+        executable: None,
+    };
+    let changed = checkout("/srv/web", "changed-login");
+    assert!(matches!(
+        world
+            .agents
+            .spawn_project_worker_on_link(worker.clone(), None, changed)
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossHostDenied
+        ))
+    ));
+    assert_eq!(world.runtime.starts.lock().unwrap().len(), 1);
+    let different_root = checkout("/srv/another-project", "original-login");
+    assert!(matches!(
+        world
+            .agents
+            .spawn_project_worker_on_link(worker.clone(), None, different_root)
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossProjectDenied
+        ))
+    ));
+    let mut replaced = checkout("/srv/web", "original-login");
+    replaced.root_directories[0].inode += 1;
+    assert!(matches!(
+        world
+            .agents
+            .spawn_project_worker_on_link(worker.clone(), None, replaced)
+            .await,
+        Err(AgentError::Orchestration(
+            OrchestrationError::CrossProjectDenied
+        ))
+    ));
+    assert_eq!(world.runtime.starts.lock().unwrap().len(), 1);
+    let original = checkout("/srv/web", "original-login");
+    world
+        .agents
+        .spawn_project_worker_on_link(worker, None, original)
+        .await
+        .unwrap();
+    assert_eq!(world.runtime.starts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn orchestration_grant_enforces_scope_and_rights() {
-    use tauminus_domain::{DEFAULT_MAX_WORKERS, OrchestrationError, WorktreeCreateRequest};
+    use tauminus_domain::{OrchestrationError, WorktreeCreateRequest};
 
     let world = world();
     let web = host("web");
@@ -6109,8 +6200,8 @@ async fn orchestration_grant_enforces_scope_and_rights() {
 
     let parent_req = StartRequest {
         orchestration: Some(OrchestrationStart {
-            max_workers: None,
             setup_commands: vec!["pnpm install".into()],
+            ..Default::default()
         }),
         ..request(&web)
     };
@@ -6119,7 +6210,6 @@ async fn orchestration_grant_enforces_scope_and_rights() {
         .agents
         .orchestration_grant(&parent)
         .expect("grant should be active");
-    assert_eq!(grant.max_workers, DEFAULT_MAX_WORKERS);
     assert_eq!(grant.parent_mode, AgentMode::Supervised);
     assert_eq!(grant.setup_commands, vec!["pnpm install"]);
 
@@ -6187,6 +6277,27 @@ async fn orchestration_grant_enforces_scope_and_rights() {
 }
 
 #[test]
+fn a_parent_without_an_effective_mode_receives_no_grant() {
+    let host = host("web");
+    let project = project();
+    let key = key_on(&host, 1);
+    assert!(
+        build_grant(
+            &key,
+            &host,
+            Some(&project),
+            None,
+            Some(&OrchestrationStart::default())
+        )
+        .is_err()
+    );
+    assert_eq!(
+        build_grant(&key, &host, Some(&project), None, None).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn replaying_a_start_keeps_the_original_denial_and_revocation() {
     let host = host("web");
     let project = project();
@@ -6195,7 +6306,7 @@ fn replaying_a_start_keeps_the_original_denial_and_revocation() {
         &key,
         &host,
         Some(&project),
-        AgentMode::Supervised,
+        Some(AgentMode::Supervised),
         Some(&OrchestrationStart::default()),
     )
     .unwrap()
@@ -6212,7 +6323,7 @@ fn replaying_a_start_keeps_the_original_denial_and_revocation() {
 }
 
 #[tokio::test]
-async fn a_worker_that_exited_before_its_start_reply_frees_its_slot() {
+async fn a_worker_that_exited_before_its_start_reply_stays_exited() {
     let (asks, mut asked) = mpsc::unbounded_channel();
     let agents = Arc::new(AgentSessions::new(
         Arc::new(HeldRuntime {
@@ -6226,10 +6337,7 @@ async fn a_worker_that_exited_before_its_start_reply_frees_its_slot() {
     let parent = agents
         .record_plain(
             StartRequest {
-                orchestration: Some(OrchestrationStart {
-                    max_workers: Some(1),
-                    ..Default::default()
-                }),
+                orchestration: Some(OrchestrationStart::default()),
                 ..request(&host)
             },
             SessionKey::new(
@@ -6242,34 +6350,29 @@ async fn a_worker_that_exited_before_its_start_reply_frees_its_slot() {
             Some(AgentMode::Supervised),
         )
         .unwrap();
-    let spawn = || {
-        let agents = Arc::clone(&agents);
-        let request = WorkerStartRequest {
-            parent_session: parent.clone(),
-            host: host.clone(),
-            project: project(),
-            cli: AgentCli::Codex,
-            requested_mode: None,
-            args: Vec::new(),
-            folder: None,
-            executable: None,
-        };
-        tokio::spawn(async move { agents.spawn_worker(request).await })
+    let request = WorkerStartRequest {
+        parent_session: parent,
+        host: host.clone(),
+        project: project(),
+        cli: AgentCli::Codex,
+        requested_mode: None,
+        args: Vec::new(),
+        folder: None,
+        executable: None,
     };
-    let started = |n| crate::ports::AgentStarted {
-        key: key_on(&host, n),
+    let spawning = Arc::clone(&agents);
+    let start = tokio::spawn(async move { spawning.spawn_worker(request).await });
+    let reply = asked.recv().await.unwrap();
+    let worker = crate::ports::AgentStarted {
+        key: key_on(&host, 1),
         session: None,
         mode: Some(AgentMode::Supervised),
-        agent: token(n),
+        agent: token(1),
         conversation: None,
-        pane: Some(launch_pane(u32::from(n))),
+        pane: Some(launch_pane(1)),
         witness: 0,
         created_millis: 0,
     };
-
-    let first = spawn();
-    let reply = asked.recv().await.unwrap();
-    let worker = started(1);
     agents
         .restored(
             worker.key.clone(),
@@ -6290,14 +6393,9 @@ async fn a_worker_that_exited_before_its_start_reply_frees_its_slot() {
         )
         .unwrap();
     reply.send(worker).unwrap();
-    let first_key = first.await.unwrap().unwrap();
-    assert!(row(&agents, &first_key).state.has_exited());
-    assert_eq!(agents.active_project_workers(&project()), 0);
-
-    let replacement = spawn();
-    asked.recv().await.unwrap().send(started(2)).unwrap();
-    assert_eq!(replacement.await.unwrap().unwrap(), key_on(&host, 2));
-    assert_eq!(agents.active_project_workers(&project()), 1);
+    let key = start.await.unwrap().unwrap();
+    assert!(row(&agents, &key).state.has_exited());
+    assert!(agents.orchestration_grant(&key).is_none());
 }
 
 #[tokio::test]
@@ -6344,75 +6442,56 @@ async fn adopting_an_inventory_row_preserves_an_early_revocation_or_exit() {
     }
 }
 
-#[tokio::test]
-async fn orchestration_grant_enforces_concurrency_cap_and_revoke() {
-    use tauminus_domain::{DEFAULT_MAX_WORKERS, OrchestrationError};
-
-    let world = world();
-    let web = host("web");
-    let web_project = project();
-
-    let parent_req = StartRequest {
-        orchestration: Some(OrchestrationStart::default()),
-        ..request(&web)
-    };
-    let parent = world.agents.start(parent_req).await.unwrap();
-    let worker_req = || WorkerStartRequest {
-        parent_session: parent.clone(),
-        host: web.clone(),
-        project: web_project.clone(),
-        cli: AgentCli::Codex,
-        requested_mode: None,
-        args: Vec::new(),
-        folder: Some("/srv/web-task-1".into()),
-        executable: None,
-    };
-
-    let mut workers = Vec::new();
-    for _ in 0..DEFAULT_MAX_WORKERS {
-        let w = world.agents.spawn_worker(worker_req()).await.unwrap();
+#[test]
+fn the_project_setup_policy_is_bounded_before_launch() {
+    for (commands, allowed) in [
+        (vec!["x".repeat(16 * 1024)], true),
+        (vec!["x".repeat(16 * 1024 + 1)], false),
+        (vec![String::new(); 9], false),
+    ] {
+        let policy = OrchestrationStart {
+            setup_commands: commands,
+            ..Default::default()
+        };
         assert_eq!(
-            row(&world.agents, &w).launch_mode,
-            Some(AgentMode::Supervised)
+            AgentSessions::validate_orchestration_start(Some(&project()), Some(&policy)).is_ok(),
+            allowed
         );
-        workers.push(w);
     }
-    assert_eq!(world.agents.active_project_workers(&web_project), 4);
-    world.agents.end_run(&workers[0]).unwrap();
-    assert_eq!(world.agents.active_project_workers(&web_project), 4);
-    assert!(matches!(
-        world.agents.spawn_worker(worker_req()).await,
-        Err(AgentError::Orchestration(
-            OrchestrationError::WorkerLimitReached { max: 4 }
-        ))
-    ));
+}
 
-    world
+#[tokio::test]
+async fn revocation_wins_before_a_waiting_dispatch() {
+    let world = world();
+    let host = host("web");
+    let parent = world
         .agents
-        .process(
-            &workers[0],
-            Stamp {
-                seq: 1,
-                at: HostTime(10),
-            },
-            ProcessReport::Exited(ExitCause::Exited { code: 0 }),
-        )
+        .start(StartRequest {
+            orchestration: Some(OrchestrationStart::default()),
+            ..request(&host)
+        })
+        .await
         .unwrap();
-    assert_eq!(world.agents.active_project_workers(&web_project), 3);
-    let replacement = world.agents.spawn_worker(worker_req()).await.unwrap();
-    assert_eq!(world.agents.active_project_workers(&web_project), 4);
-
-    world.agents.remove(&replacement).unwrap();
-    assert_eq!(world.agents.active_project_workers(&web_project), 3);
-
+    let (_, worktree) = world
+        .agents
+        .worktree_dispatch(&WorktreeCreateRequest {
+            parent_session: parent.clone(),
+            host_id: host.clone(),
+            project_id: project(),
+            run_setup_commands: false,
+        })
+        .unwrap();
+    let worker = world.agents.test_worker_permit(&parent);
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(worktree.dispatch(|| calls.set(calls.get() + 1)), Ok(()));
     assert!(world.agents.revoke_orchestration(&parent));
-    assert!(!world.agents.revoke_orchestration(&parent));
-    assert!(world.agents.orchestration_grant(&parent).is_none());
-    assert_eq!(world.agents.active_project_workers(&web_project), 3);
-    assert!(matches!(
-        world.agents.spawn_worker(worker_req()).await,
-        Err(AgentError::Orchestration(OrchestrationError::Revoked))
-    ));
+    for permit in [worktree, worker] {
+        assert_eq!(
+            permit.dispatch(|| calls.set(calls.get() + 1)),
+            Err(crate::ports::Withheld::Stale)
+        );
+    }
+    assert_eq!(calls.get(), 1);
 }
 
 #[tokio::test]
@@ -6426,10 +6505,7 @@ async fn orchestration_grant_ends_on_parent_exit_end_run_and_host_guard() {
     // FullAccess parent allows Supervised or FullAccess workers until host becomes guarded.
     let mut full_req = request(&web);
     full_req.mode = AgentMode::FullAccess;
-    full_req.orchestration = Some(OrchestrationStart {
-        max_workers: Some(2),
-        setup_commands: Vec::new(),
-    });
+    full_req.orchestration = Some(OrchestrationStart::default());
     let parent_a = world.agents.start(full_req.clone()).await.unwrap();
     let full_worker = world
         .agents

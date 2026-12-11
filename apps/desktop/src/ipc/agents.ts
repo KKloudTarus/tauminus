@@ -51,6 +51,8 @@ export interface AgentsClient {
   capabilities(family?: HostFamilyView): Promise<AgentCapabilitiesView[]>;
   /** Starts an agent in a new runtime session and answers with its key. */
   start(request: AgentStartView): Promise<AgentKeyView>;
+  orchestrationActive(key: AgentKeyView): Promise<boolean>;
+  revokeOrchestration(key: AgentKeyView): Promise<boolean>;
   /**
    * Streams the Agents list of every host to `onEvent`: every row first,
    * and again after the view fell behind, then one change per update. A
@@ -156,6 +158,8 @@ export const tauriAgents: AgentsClient = {
   },
   capabilities: (family) => commands.agentCapabilities(family ?? null),
   start: (request) => unwrap(commands.agentStart(request)),
+  orchestrationActive: (key) => unwrap(commands.agentOrchestrationActive(key)),
+  revokeOrchestration: (key) => unwrap(commands.agentOrchestrationRevoke(key)),
   async list(onEvent) {
     const stream = share();
     // A listener that joins late starts from the rows the page holds.

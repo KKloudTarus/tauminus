@@ -95,6 +95,8 @@
 //! created on its server in that second. A lost link is O(R) over the records. The list streams as changes: a
 //! subscriber gets every row once, then one change per update.
 
+pub mod run_requests;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -102,15 +104,14 @@ pub(crate) use tests::test_sessions;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_orchestration::{
-    AuthorizedWorktree, DEFAULT_MAX_WORKERS, OrchestrationError, OrchestrationGrant,
+    AuthorizedWorker, AuthorizedWorktree, OrchestrationError, OrchestrationGrant,
     WorkerSpawnRequest, WorktreeCreateRequest, authorize_worker_spawn, authorize_worktree_create,
-    validate_max_workers,
 };
 use tauminus_domain::agent_status::{
     AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
@@ -733,11 +734,23 @@ impl PendingInput {
 /// (spec 26-R5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OrchestrationStart {
-    /// Maximum active workers allowed for this project (`None` uses
-    /// [`DEFAULT_MAX_WORKERS`]).
-    pub max_workers: Option<usize>,
+    /// The inventory entry, preset arguments and mode approved for this run.
+    pub reviewed_launch: Option<ReviewedParentLaunch>,
+    /// Backend binding of the verified SSH route and account. Local launches have none.
+    pub host_binding: Option<String>,
+    /// Physical identity of the saved root and its Git directories at parent launch.
+    pub root_directories: Vec<tauminus_domain::agent_orchestration::OrchestrationDirectory>,
     /// Project's configured setup commands authorized for this grant.
     pub setup_commands: Vec<String>,
+}
+
+/// The program receiving the grant, as shown by native confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedParentLaunch {
+    pub cli: AgentCli,
+    pub mode: AgentMode,
+    pub agent: crate::ports::FoundAgent,
+    pub args: Vec<String>,
 }
 
 /// Request from an authorized parent session to start a worker agent (spec 26-R4).
@@ -751,6 +764,81 @@ pub struct WorkerStartRequest {
     pub args: Vec<String>,
     pub folder: Option<String>,
     pub executable: Option<String>,
+}
+
+/// A grant checked again while the receiving adapter dispatches the mutation.
+#[derive(Debug, Clone)]
+pub struct OrchestrationPermit {
+    book: Weak<Mutex<Book>>,
+    parent: SessionKey,
+    launch: LaunchToken,
+    mode: Option<AgentMode>,
+    caller: Option<run_requests::VerifiedRunCaller>,
+}
+
+impl PartialEq for OrchestrationPermit {
+    fn eq(&self, other: &Self) -> bool {
+        self.book.ptr_eq(&other.book)
+            && self.parent == other.parent
+            && self.launch == other.launch
+            && self.mode == other.mode
+            && match (&self.caller, &other.caller) {
+                (Some(a), Some(b)) => a.same_registration(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for OrchestrationPermit {}
+
+impl OrchestrationPermit {
+    pub(crate) fn bind_caller(
+        &mut self,
+        caller: &run_requests::VerifiedRunCaller,
+    ) -> Result<(), OrchestrationError> {
+        caller
+            .dispatch(&self.book, &self.parent, &self.launch, || ())
+            .map_err(|_| OrchestrationError::NotAuthorized)?;
+        self.caller = Some(caller.clone());
+        Ok(())
+    }
+
+    /// Orders one synchronous enqueue or process spawn against run termination and revocation.
+    pub fn dispatch<T>(&self, send: impl FnOnce() -> T) -> Result<T, crate::ports::Withheld> {
+        let book = self.book.upgrade().ok_or(crate::ports::Withheld::Stale)?;
+        let book = book.lock().unwrap_or_else(PoisonError::into_inner);
+        let record = book
+            .records
+            .get(&self.parent)
+            .ok_or(crate::ports::Withheld::Stale)?;
+        let grant = book
+            .orchestration
+            .grants
+            .get(&self.parent)
+            .and_then(Option::as_ref)
+            .ok_or(crate::ports::Withheld::Stale)?;
+        if record.agent.as_ref() != Some(&self.launch)
+            || record.state.has_exited()
+            || !grant.is_active()
+            || (self.mode == Some(AgentMode::FullAccess)
+                && (record.guarded_full_access || grant.parent_mode != AgentMode::FullAccess))
+        {
+            return Err(crate::ports::Withheld::Stale);
+        }
+        if let Some(caller) = &self.caller {
+            return caller.dispatch(&self.book, &self.parent, &self.launch, send);
+        }
+        Ok(send())
+    }
+}
+
+/// The backend's checkout evidence and grant for a worker's actual launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerDispatch {
+    pub permit: OrchestrationPermit,
+    /// Filled by the runtime for its receiving transport before the worker can be sent.
+    pub host_binding: Option<String>,
 }
 
 /// What to start: an agent CLI on a host, for a project.
@@ -969,7 +1057,7 @@ struct Book {
     /// made.
     pollers: HashMap<HostRef, u64>,
     poller_count: u64,
-    /// Active/revoked orchestration grants and per-project worker concurrency.
+    /// The original orchestration decision for each session.
     orchestration: OrchestrationBook,
 }
 
@@ -977,9 +1065,8 @@ struct Book {
 struct OrchestrationBook {
     /// A known decision of None prevents a later recovery from granting that run authority.
     grants: HashMap<SessionKey, Option<OrchestrationGrant>>,
-    active_workers: HashMap<ProjectId, HashSet<SessionKey>>,
-    worker_projects: HashMap<SessionKey, ProjectId>,
-    pending_workers: HashMap<ProjectId, usize>,
+    /// Only the original parent and its live receiver can use a stored approval.
+    receivers: HashMap<SessionKey, watch::Receiver<()>>,
 }
 
 impl OrchestrationBook {
@@ -996,45 +1083,9 @@ impl OrchestrationBook {
         was_active
     }
 
-    fn finish_worker(&mut self, key: &SessionKey) -> bool {
-        let Some(project_id) = self.worker_projects.remove(key) else {
-            return false;
-        };
-        if let Some(workers) = self.active_workers.get_mut(&project_id) {
-            workers.remove(key);
-            if workers.is_empty() {
-                self.active_workers.remove(&project_id);
-            }
-        }
-        true
-    }
-
     fn remove_session(&mut self, key: &SessionKey) {
         self.grants.remove(key);
-        self.finish_worker(key);
-    }
-
-    fn project_worker_count(&self, project_id: &ProjectId) -> usize {
-        self.active_workers.get(project_id).map_or(0, HashSet::len)
-            + self.pending_workers.get(project_id).copied().unwrap_or(0)
-    }
-
-    fn record_worker(&mut self, project_id: ProjectId, worker_key: SessionKey) {
-        self.active_workers
-            .entry(project_id.clone())
-            .or_default()
-            .insert(worker_key.clone());
-        self.worker_projects.insert(worker_key, project_id);
-    }
-
-    fn decrement_pending(&mut self, project_id: &ProjectId) {
-        if let Some(count) = self.pending_workers.get_mut(project_id) {
-            if *count <= 1 {
-                self.pending_workers.remove(project_id);
-            } else {
-                *count -= 1;
-            }
-        }
+        self.receivers.remove(key);
     }
 
     fn host_became_guarded(&mut self, host: &HostRef) {
@@ -1042,39 +1093,6 @@ impl OrchestrationBook {
             if &grant.host_id == host {
                 grant.downgrade_to_supervised();
             }
-        }
-    }
-}
-
-/// Reserves a concurrency slot while an async worker spawn is in flight.
-struct PendingWorkerSlot {
-    book: Arc<Mutex<Book>>,
-    project_id: ProjectId,
-    committed: bool,
-}
-
-impl PendingWorkerSlot {
-    fn commit_in(&mut self, book: &mut Book, worker_key: SessionKey) {
-        if !self.committed {
-            self.committed = true;
-            book.orchestration.decrement_pending(&self.project_id);
-            if book
-                .records
-                .get(&worker_key)
-                .is_some_and(|record| !record.state.has_exited())
-            {
-                book.orchestration
-                    .record_worker(self.project_id.clone(), worker_key);
-            }
-        }
-    }
-}
-
-impl Drop for PendingWorkerSlot {
-    fn drop(&mut self) {
-        if !self.committed {
-            let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-            book.orchestration.decrement_pending(&self.project_id);
         }
     }
 }
@@ -1099,28 +1117,57 @@ fn build_grant(
     parent_session: &SessionKey,
     host_id: &HostRef,
     project_id: Option<&ProjectId>,
-    parent_mode: AgentMode,
+    parent_mode: Option<AgentMode>,
     orchestration: Option<&OrchestrationStart>,
 ) -> Result<Option<OrchestrationGrant>, AgentError> {
     let Some(orchestration) = orchestration else {
         return Ok(None);
     };
+    let parent_mode = parent_mode
+        .filter(|mode| {
+            orchestration
+                .reviewed_launch
+                .as_ref()
+                .is_none_or(|launch| launch.mode == *mode)
+        })
+        .ok_or_else(|| {
+            AgentRuntimeError::Unavailable(
+                "The run did not enforce the approved orchestration mode.".into(),
+            )
+        })?;
     let project_id = project_id.cloned().ok_or(AgentError::Orchestration(
         OrchestrationError::MissingProject,
     ))?;
-    let max_workers = orchestration.max_workers.unwrap_or(DEFAULT_MAX_WORKERS);
-    let grant = OrchestrationGrant::new(
+    let mut grant = OrchestrationGrant::new(
         parent_session.clone(),
         project_id,
         host_id.clone(),
         parent_mode,
-        max_workers,
         orchestration.setup_commands.clone(),
     )?;
+    grant.host_binding.clone_from(&orchestration.host_binding);
+    grant
+        .root_directories
+        .clone_from(&orchestration.root_directories);
     Ok(Some(grant))
 }
 
 impl Book {
+    fn active_orchestration(&self, parent_session: &SessionKey) -> Option<&OrchestrationGrant> {
+        if self
+            .records
+            .get(parent_session)
+            .is_some_and(|record| record.state.has_exited())
+        {
+            return None;
+        }
+        self.orchestration
+            .grants
+            .get(parent_session)
+            .and_then(Option::as_ref)
+            .filter(|grant| grant.is_active())
+    }
+
     fn offer_prompt(
         &mut self,
         id: SessionId,
@@ -1517,8 +1564,17 @@ impl AgentSessions {
                 OrchestrationError::MissingProject,
             ));
         }
-        let max_workers = orchestration.max_workers.unwrap_or(DEFAULT_MAX_WORKERS);
-        validate_max_workers(max_workers)?;
+        if orchestration.setup_commands.len() > 8
+            || orchestration
+                .setup_commands
+                .iter()
+                .try_fold(0usize, |bytes, command| bytes.checked_add(command.len()))
+                .is_none_or(|bytes| bytes > 16 * 1024)
+        {
+            return Err(AgentError::Runtime(AgentRuntimeError::Unavailable(
+                "The project's orchestration setup exceeds eight commands or 16 KiB.".into(),
+            )));
+        }
         Ok(())
     }
 
@@ -1541,13 +1597,34 @@ impl AgentSessions {
         request: StartRequest,
         link: Option<crate::ports::AgentLink>,
     ) -> Result<SessionKey, AgentError> {
+        self.start_in_checkout(request, link, None).await
+    }
+
+    /// Starts a project parent with the checkout and login that supplied its policy.
+    pub async fn start_in_checkout(
+        &self,
+        mut request: StartRequest,
+        link: Option<crate::ports::AgentLink>,
+        checked_checkout: Option<crate::ports::CheckedAgentCheckout>,
+    ) -> Result<SessionKey, AgentError> {
         Self::validate_orchestration_start(
             request.project.as_ref(),
             request.orchestration.as_ref(),
         )?;
-        let start = AgentStart {
+        if let (Some(policy), Some(checked)) = (&mut request.orchestration, &checked_checkout) {
+            if policy.host_binding.as_deref() != checked.host_binding() {
+                return Err(AgentError::Orchestration(
+                    OrchestrationError::CrossHostDenied,
+                ));
+            }
+            policy
+                .root_directories
+                .clone_from(&checked.root_directories);
+        }
+        let mut start = AgentStart {
             guard: None,
             host: request.host.clone(),
+            retry_binding: None,
             link,
             cli: request.cli,
             mode: request.mode,
@@ -1560,13 +1637,15 @@ impl AgentSessions {
                 .orchestration
                 .clone()
                 .map(crate::ports::AgentOrchestration::Parent),
+            worker_dispatch: None,
+            checked_checkout,
         };
-        let started = self.run_start(&start).await?;
+        let started = self.run_start(&mut start).await?;
         let grant = build_grant(
             &started.key,
             &request.host,
             request.project.as_ref(),
-            started.mode.unwrap_or(AgentMode::Supervised),
+            started.mode,
             request.orchestration.as_ref(),
         )?;
         self.insert_with_hook(
@@ -1603,6 +1682,7 @@ impl AgentSessions {
 
     /// Spawns a worker agent authorized by an active parent orchestration grant
     /// (spec 26-R4, 26-R5).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn spawn_worker(
         &self,
         request: WorkerStartRequest,
@@ -1611,63 +1691,45 @@ impl AgentSessions {
     }
 
     /// Spawns a worker agent on the saved link captured by the caller before dispatch.
+    #[cfg(any(test, feature = "testing"))]
     pub async fn spawn_worker_on_link(
         &self,
         request: WorkerStartRequest,
         link: Option<crate::ports::AgentLink>,
     ) -> Result<SessionKey, AgentError> {
-        let (authorized, mut slot) = {
-            let mut book = self.book();
-            let parent_exited = book
-                .records
-                .get(&request.parent_session)
-                .is_some_and(|record| record.state.has_exited());
-            if parent_exited {
-                book.orchestration.revoke_grant(&request.parent_session);
-                return Err(AgentError::Orchestration(OrchestrationError::Revoked));
-            }
-            if book
-                .records
-                .get(&request.parent_session)
-                .is_some_and(|record| record.guarded_full_access)
-                && let Some(Some(grant)) =
-                    book.orchestration.grants.get_mut(&request.parent_session)
-            {
-                grant.downgrade_to_supervised();
-            }
-            let grant = book
-                .orchestration
-                .grants
-                .get(&request.parent_session)
-                .and_then(Option::as_ref)
-                .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
-            let active = book.orchestration.project_worker_count(&grant.project_id);
-            let authorized = authorize_worker_spawn(
-                grant,
-                &WorkerSpawnRequest {
-                    parent_session: request.parent_session.clone(),
-                    project_id: request.project.clone(),
-                    host_id: request.host.clone(),
-                    requested_mode: request.requested_mode,
-                },
-                active,
-            )?;
-            let project_id = authorized.project_id.clone();
-            *book
-                .orchestration
-                .pending_workers
-                .entry(project_id.clone())
-                .or_insert(0) += 1;
-            let slot = PendingWorkerSlot {
-                book: Arc::clone(&self.book),
-                project_id,
-                committed: false,
-            };
-            (authorized, slot)
-        };
-        let start = AgentStart {
+        self.spawn_worker_checked(request, link, None, None).await
+    }
+
+    /// Starts a worker in the project's verified checkout.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn spawn_project_worker_on_link(
+        &self,
+        request: WorkerStartRequest,
+        link: Option<crate::ports::AgentLink>,
+        checked: crate::ports::CheckedAgentCheckout,
+    ) -> Result<SessionKey, AgentError> {
+        if request.executable.is_some() || !request.args.is_empty() {
+            return Err(AgentError::Runtime(AgentRuntimeError::Unavailable(
+                "A worker uses its approved launcher's executable and arguments.".into(),
+            )));
+        }
+        self.spawn_worker_checked(request, link, Some(checked), None)
+            .await
+    }
+
+    async fn spawn_worker_checked(
+        &self,
+        request: WorkerStartRequest,
+        link: Option<crate::ports::AgentLink>,
+        checked_checkout: Option<crate::ports::CheckedAgentCheckout>,
+        caller: Option<&run_requests::VerifiedRunCaller>,
+    ) -> Result<SessionKey, AgentError> {
+        let (authorized, permit) =
+            self.worker_dispatch(&request, checked_checkout.as_ref(), caller)?;
+        let mut start = AgentStart {
             guard: None,
             host: authorized.host_id.clone(),
+            retry_binding: None,
             link,
             cli: request.cli,
             mode: authorized.mode,
@@ -1677,10 +1739,15 @@ impl AgentSessions {
             resume: None,
             project: Some(authorized.project_id.clone()),
             orchestration: Some(crate::ports::AgentOrchestration::Worker(
-                request.parent_session,
+                authorized.parent_session,
             )),
+            worker_dispatch: Some(WorkerDispatch {
+                permit,
+                host_binding: None,
+            }),
+            checked_checkout,
         };
-        let started = self.run_start(&start).await?;
+        let started = self.run_start(&mut start).await?;
         self.insert_with_hook(
             started.key,
             Record {
@@ -1709,11 +1776,72 @@ impl AgentSessions {
             },
             true,
             false,
-            move |book, key| {
-                book.orchestration.register_grant(key, None);
-                slot.commit_in(book, key.clone());
-            },
+            |book, key| book.orchestration.register_grant(key, None),
         )
+    }
+
+    fn worker_dispatch(
+        &self,
+        request: &WorkerStartRequest,
+        checked_checkout: Option<&crate::ports::CheckedAgentCheckout>,
+        caller: Option<&run_requests::VerifiedRunCaller>,
+    ) -> Result<(AuthorizedWorker, OrchestrationPermit), AgentError> {
+        let mut book = self.book();
+        if let Some(caller) = caller {
+            let grant = caller.current_grant(self, &book)?;
+            if grant.parent_session != request.parent_session {
+                return Err(OrchestrationError::NotAuthorized.into());
+            }
+        }
+        let parent_exited = book
+            .records
+            .get(&request.parent_session)
+            .is_some_and(|record| record.state.has_exited());
+        if parent_exited {
+            book.orchestration.revoke_grant(&request.parent_session);
+            return Err(AgentError::Orchestration(OrchestrationError::Revoked));
+        }
+        if book
+            .records
+            .get(&request.parent_session)
+            .is_some_and(|record| record.guarded_full_access)
+            && let Some(Some(grant)) = book.orchestration.grants.get_mut(&request.parent_session)
+        {
+            grant.downgrade_to_supervised();
+        }
+        let grant = book
+            .orchestration
+            .grants
+            .get(&request.parent_session)
+            .and_then(Option::as_ref)
+            .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
+        if grant.host_binding.as_deref()
+            != checked_checkout.and_then(crate::ports::CheckedAgentCheckout::host_binding)
+        {
+            return Err(AgentError::Orchestration(
+                OrchestrationError::CrossHostDenied,
+            ));
+        }
+        if grant.root_directories.as_slice()
+            != checked_checkout.map_or(&[][..], |checkout| checkout.root_directories.as_slice())
+        {
+            return Err(AgentError::Orchestration(
+                OrchestrationError::CrossProjectDenied,
+            ));
+        }
+        let authorized = authorize_worker_spawn(
+            grant,
+            &WorkerSpawnRequest {
+                parent_session: request.parent_session.clone(),
+                project_id: request.project.clone(),
+                host_id: request.host.clone(),
+                requested_mode: request.requested_mode,
+            },
+        )?;
+        let mut permit =
+            self.orchestration_permit(&book, &request.parent_session, Some(authorized.mode))?;
+        permit.caller = caller.cloned();
+        Ok((authorized, permit))
     }
 
     /// Verifies a task worktree request against the parent session's active
@@ -1722,6 +1850,15 @@ impl AgentSessions {
         &self,
         request: &WorktreeCreateRequest,
     ) -> Result<AuthorizedWorktree, AgentError> {
+        self.worktree_dispatch(request)
+            .map(|(authorized, _)| authorized)
+    }
+
+    /// Returns the decision and the grant that must still hold when Git starts.
+    pub(crate) fn worktree_dispatch(
+        &self,
+        request: &WorktreeCreateRequest,
+    ) -> Result<(AuthorizedWorktree, OrchestrationPermit), AgentError> {
         let mut book = self.book();
         if book
             .records
@@ -1737,36 +1874,47 @@ impl AgentSessions {
             .get(&request.parent_session)
             .and_then(Option::as_ref)
             .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
-        Ok(authorize_worktree_create(grant, request)?)
+        let authorized = authorize_worktree_create(grant, request)?;
+        let permit = self.orchestration_permit(&book, &request.parent_session, None)?;
+        Ok((authorized, permit))
+    }
+
+    fn orchestration_permit(
+        &self,
+        book: &Book,
+        parent: &SessionKey,
+        mode: Option<AgentMode>,
+    ) -> Result<OrchestrationPermit, AgentError> {
+        let launch = book
+            .records
+            .get(parent)
+            .and_then(|row| row.agent.clone())
+            .ok_or(AgentError::Orchestration(OrchestrationError::NotAuthorized))?;
+        Ok(OrchestrationPermit {
+            book: Arc::downgrade(&self.book),
+            parent: parent.clone(),
+            launch,
+            mode,
+            caller: None,
+        })
     }
 
     /// Returns the active orchestration grant for `parent_session`, if any.
     #[must_use]
     pub fn orchestration_grant(&self, parent_session: &SessionKey) -> Option<OrchestrationGrant> {
-        let book = self.book();
-        if book
-            .records
-            .get(parent_session)
-            .is_some_and(|record| record.state.has_exited())
-        {
-            return None;
-        }
-        book.orchestration
-            .grants
-            .get(parent_session)
-            .and_then(Option::as_ref)
-            .filter(|grant| grant.is_active())
-            .cloned()
+        self.book().active_orchestration(parent_session).cloned()
     }
 
-    /// Returns the number of active workers currently tracked for `project_id`.
+    /// Whether the original receiver can still exercise this parent's grant.
     #[must_use]
-    pub fn active_project_workers(&self, project_id: &ProjectId) -> usize {
-        self.book()
-            .orchestration
-            .active_workers
-            .get(project_id)
-            .map_or(0, HashSet::len)
+    pub fn orchestration_active(&self, parent_session: &SessionKey) -> bool {
+        let book = self.book();
+        book.active_orchestration(parent_session).is_some()
+            && book
+                .orchestration
+                .receivers
+                .get(parent_session)
+                .is_some_and(|receiver| matches!(receiver.has_changed(), Ok(false)))
     }
 
     /// Explicitly revokes an active orchestration grant (spec 26-R5).
@@ -1776,7 +1924,7 @@ impl AgentSessions {
         book.records.contains_key(parent_session) && book.orchestration.revoke_grant(parent_session)
     }
 
-    /// Ends the run's grant. A worker keeps its slot until the runtime confirms exit.
+    /// Ends the run's orchestration grant.
     pub fn end_run(&self, key: &SessionKey) -> Result<(), AgentError> {
         let mut book = self.book();
         if !book.records.contains_key(key) {
@@ -1794,11 +1942,16 @@ impl AgentSessions {
     /// the start, with the runtime's words.
     async fn run_start(
         &self,
-        start: &AgentStart,
+        start: &mut AgentStart,
     ) -> Result<crate::ports::AgentStarted, AgentRuntimeError> {
         match self.runtime.start(start).await {
-            Err(AgentRuntimeError::Full(_)) => {
-                while let Ok(Some(found)) = self.runtime.reconcile_one(&start.host).await {
+            Err(AgentRuntimeError::Full { host_binding, .. }) => {
+                start.retry_binding = host_binding;
+                while let Ok(Some(found)) = self
+                    .runtime
+                    .reconcile_one(&start.host, start.retry_binding.as_deref())
+                    .await
+                {
                     let grant = if let Some(crate::ports::AgentOrchestration::Parent(policy)) =
                         &found.orchestration
                     {
@@ -1806,7 +1959,7 @@ impl AgentSessions {
                             &found.started.key,
                             &found.started.key.host,
                             found.project.as_ref(),
-                            found.started.mode.unwrap_or(AgentMode::Supervised),
+                            found.started.mode,
                             Some(policy),
                         )
                         .ok()
@@ -1885,7 +2038,7 @@ impl AgentSessions {
         link: Option<crate::ports::AgentLink>,
         current_default: AgentMode,
     ) -> Result<SessionKey, AgentError> {
-        let (start, project) = {
+        let (mut start, project) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
             let (Some(cli), Some(conversation)) = (record.cli, record.conversation.clone()) else {
@@ -1899,6 +2052,7 @@ impl AgentSessions {
             let start = AgentStart {
                 guard: None,
                 host: key.host.clone(),
+                retry_binding: None,
                 link,
                 cli,
                 mode,
@@ -1908,10 +2062,12 @@ impl AgentSessions {
                 resume: Some(conversation.clone()),
                 project: record.project.clone(),
                 orchestration: None,
+                worker_dispatch: None,
+                checked_checkout: None,
             };
             (start, record.project.clone())
         };
-        let started = self.run_start(&start).await?;
+        let started = self.run_start(&mut start).await?;
         self.record_started(
             started.key,
             Record {
@@ -2605,7 +2761,6 @@ impl AgentSessions {
             self.publish_evidence(&mut book, key, state);
             if exited {
                 book.orchestration.revoke_grant(key);
-                book.orchestration.finish_worker(key);
             }
         }
         Ok(Applied::Taken)
@@ -2974,7 +3129,7 @@ impl AgentSessions {
             &key,
             &request.host,
             request.project.as_ref(),
-            launch_mode.unwrap_or(AgentMode::Supervised),
+            launch_mode,
             request.orchestration.as_ref(),
         )?;
         self.insert_with_hook(
@@ -4052,7 +4207,7 @@ impl AgentSessions {
 #[derive(Debug)]
 pub struct StreamSink<S> {
     inner: S,
-    sessions: std::sync::Weak<AgentSessions>,
+    sessions: Weak<AgentSessions>,
     handle: Arc<StreamHandle>,
 }
 
@@ -4137,7 +4292,7 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
 /// runtime; one that was cancelled leaves the loss as it is, for the next watcher's
 /// first pass to settle from the link.
 struct WatcherEnd {
-    sessions: std::sync::Weak<AgentSessions>,
+    sessions: Weak<AgentSessions>,
     host: HostRef,
     mine: u64,
     closed: bool,
@@ -4171,7 +4326,7 @@ impl Drop for WatcherEnd {
 /// the same when the task ended, was aborted or never started, and an older follower's
 /// end after a newer one was installed is a no-op.
 struct FollowerEnd {
-    sessions: std::sync::Weak<AgentSessions>,
+    sessions: Weak<AgentSessions>,
     host: HostRef,
     follower: u64,
 }
@@ -4187,7 +4342,7 @@ impl Drop for FollowerEnd {
 /// The end of a process poller, run by its drop: when it is still the host's
 /// current poller, the rows stop saying that process exits are checked.
 struct PollerEnd {
-    sessions: std::sync::Weak<AgentSessions>,
+    sessions: Weak<AgentSessions>,
     host: HostRef,
     poller: u64,
 }

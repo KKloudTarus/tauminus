@@ -179,7 +179,8 @@ macro_rules! registered_commands {
             agents::agent_capabilities,
             hook_entries::agent_hook_entries,
             hook_entries::agent_hook_remove,
-            agents::agent_start,
+            agents::agent_start::<tauri::Wry>,
+            agents::agent_orchestration_active,
             agents::agent_orchestration_grant,
             agents::agent_orchestration_revoke,
             agents::agent_orchestration_end_run,
@@ -1056,13 +1057,18 @@ fn manage_agents<R: tauri::Runtime>(
     let sources = test_sources(app, sources);
     let helper = Arc::clone(&sources.helper);
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
-        (Some(saved), Some(preflight)) => Arc::new(
-            tauminus_agents::TmuxAgentRuntime::new(
-                Arc::new(agents::PreflightInventory(preflight)),
-                Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+        (Some(saved), Some(preflight)) => {
+            let inventory: Arc<dyn tauminus_app::ports::AgentInventory> =
+                Arc::new(agents::PreflightInventory(preflight));
+            app.manage(Arc::clone(&inventory));
+            Arc::new(
+                tauminus_agents::TmuxAgentRuntime::new(
+                    inventory,
+                    Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+                )
+                .with_journal(Arc::clone(&helper), watched.clone()),
             )
-            .with_journal(Arc::clone(&helper), watched.clone()),
-        ),
+        }
         _ => Arc::new(agents::Offline(
             "the saved hosts or their checks could not be read".into(),
         )),
@@ -1161,21 +1167,21 @@ fn manage_agents<R: tauri::Runtime>(
             }
         });
     }
-    let consent: Arc<dyn agents::FullAccessConsent> = {
+    let consent: Arc<dyn agents::AgentConsent> = {
         #[cfg(test)]
         {
-            app.try_state::<Arc<dyn agents::FullAccessConsent>>()
+            app.try_state::<Arc<dyn agents::AgentConsent>>()
                 .map_or_else(
                     || {
-                        Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
-                            as Arc<dyn agents::FullAccessConsent>
+                        Arc::new(agents::DialogAgentConsent(app.handle().clone()))
+                            as Arc<dyn agents::AgentConsent>
                     },
                     |c| Arc::clone(&c),
                 )
         }
         #[cfg(not(test))]
         {
-            Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
+            Arc::new(agents::DialogAgentConsent(app.handle().clone()))
         }
     };
     let state_store = app

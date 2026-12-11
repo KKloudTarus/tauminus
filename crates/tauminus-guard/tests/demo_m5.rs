@@ -10,6 +10,9 @@
 mod agent_fill;
 #[path = "../../tauminus-ssh/tests/support/cut.rs"]
 mod cut;
+#[cfg(target_os = "linux")]
+#[path = "demo_m5/run_workers.rs"]
+mod run_workers;
 #[path = "../../tauminus-ssh/tests/support/mod.rs"]
 mod support;
 
@@ -197,6 +200,8 @@ async fn private_host() -> Option<Fixture> {
     fs::write(&executable, include_str!("fixtures/m5-agent.sh")).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let start = AgentTmuxStart {
+        worker_dispatch: None,
+        checked_checkout: None,
         name: SessionName::parse("m5-demo").unwrap(),
         folder: Some(home.0.to_str().unwrap().to_owned()),
         session: LaunchToken::parse("fedcba9876543210fedcba9876543210").unwrap(),
@@ -239,7 +244,11 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
         .await
         .unwrap();
     assert_eq!(collect(&mut check).await.1, Some(0));
-    let created = access.start(&host, None, &start).await.unwrap();
+    let binding = access.login_binding(&source.login.host).await.unwrap();
+    let created = access
+        .start(&host, None, Some(&binding), &start)
+        .await
+        .unwrap();
     wait_for(&home.path("working")).await;
     assert_eq!(fs::read(home.path("environment")).unwrap(), b"clean\n");
     let watched = Watched::default();
@@ -289,7 +298,14 @@ async fn m5_agent_keeps_its_key_and_replays_the_events_written_during_a_thirty_s
     proxy.set_cut(false);
     let (access, _reconnected) = connect(&source, &connector).await;
     let found = access
-        .find(&host, None, &start.session, &start.agent)
+        .find(
+            &host,
+            None,
+            Some(&binding),
+            false,
+            &start.session,
+            &start.agent,
+        )
         .await
         .unwrap()
         .unwrap();

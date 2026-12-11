@@ -305,6 +305,7 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string) => typedError<TaskWorktreeView, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name })),
+	/**  Only the authenticated run receiver may request a grant-backed checkout. */
 	projectOrchestratedCreateWorktree: (parentSession: AgentKeyView, id: string, expectedPath: string, name: string, runSetupCommands: boolean) => typedError<OrchestratedTaskWorktreeView, CommandError>(__TAURI_INVOKE("project_orchestrated_create_worktree", { parentSession, id, expectedPath, name, runSetupCommands })),
 	projectRemoveWorktree: (id: string, expectedPath: string, branch: string, path: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_remove_worktree", { id, expectedPath, branch, path })),
 	/**
@@ -351,24 +352,21 @@ export const commands = {
 	 *  vault secret (27-R8).
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	/**  Whether this session can still start workers and create task worktrees. */
+	agentOrchestrationActive: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_active", { parentSession })),
 	/**  Returns the active orchestration grant for `parent_session`, if any. */
 	agentOrchestrationGrant: (parentSession: AgentKeyView) => typedError<{
 	parentSession: AgentKeyView,
 	projectId: string,
 	hostId: string | null,
 	parentMode: LaunchModeView,
-	maxWorkers: number,
-	activeWorkers: number,
 	setupCommands: string[],
 } | null, CommandError>(__TAURI_INVOKE("agent_orchestration_grant", { parentSession })),
 	/**  Explicitly revokes an active orchestration grant (spec 26-R5). */
 	agentOrchestrationRevoke: (parentSession: AgentKeyView) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_orchestration_revoke", { parentSession })),
 	/**  Ends a run's orchestration grant. Only the runtime can confirm a worker's exit. */
 	agentOrchestrationEndRun: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_orchestration_end_run", { key })),
-	/**
-	 *  Spawns a worker agent verified against its parent session's orchestration
-	 *  grant (spec 26-R4, 26-R5).
-	 */
+	/**  Webview commands carry no authenticated calling run. */
 	agentOrchestrationSpawnWorker: (request: WorkerSpawnView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_orchestration_spawn_worker", { request })),
 	/**
 	 *  Reads the local launch default, reporting unreadable settings. Saved hosts
@@ -3263,16 +3261,11 @@ export type OrchestrationGrantView = {
 	projectId: string,
 	hostId: string | null,
 	parentMode: LaunchModeView,
-	maxWorkers: number,
-	activeWorkers: number,
 	setupCommands: string[],
 };
 
-/**  Orchestration settings requested when starting a parent agent run. */
-export type OrchestrationStartView = {
-	maxWorkers?: number | null,
-	setupCommands?: string[] | null,
-};
+/**  Opt in to the project's backend-owned orchestration policy for this run. */
+export type OrchestrationStartView = Record<string, never>;
 
 /**  Result of an OSC 52 read query from a session. */
 export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind: "denied"; hostId: string | null };

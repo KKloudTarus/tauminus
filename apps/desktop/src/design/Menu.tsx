@@ -25,6 +25,8 @@ export interface MenuItem {
   run?: () => void;
   /** Disclosure items change the menu in place. */
   expanded?: boolean;
+  /** Checkable choices change in place before a command is selected. */
+  checked?: boolean;
   /** Why the item is unavailable. Shown beside the label, together with `hint`. */
   reason?: string;
   danger?: boolean;
@@ -54,7 +56,7 @@ export interface MenuProps {
   head?: ReactNode;
 }
 
-const ITEM = '[role="menuitem"]';
+const ITEM = ':is([role="menuitem"],[role="menuitemcheckbox"])';
 const PRESS_FOCUSABLE = `:is(${FOCUSABLE},[tabindex],[contenteditable]:not([contenteditable="false"]),summary,[${PRESS_FOCUS_ATTR}]):not(:disabled)`;
 const pressesRestoringFocus = new WeakSet<PointerEvent>();
 
@@ -170,7 +172,8 @@ export function Menu({
       <button
         key={keys[i]}
         type="button"
-        role="menuitem"
+        role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+        aria-checked={it.checked}
         className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
         aria-expanded={it.expanded}
         aria-disabled={off || undefined}
@@ -183,7 +186,7 @@ export function Menu({
         data-reason={it.reason}
         onClick={() => {
           if (off) return;
-          if (it.expanded === undefined) onClose(true);
+          if (it.expanded === undefined && it.checked === undefined) onClose(true);
           it.run?.();
         }}
       >

@@ -21,9 +21,9 @@ fn saved_host(id: &str) -> HostRef {
     HostRef::Saved(HostId::parse(id).unwrap())
 }
 
-fn default_grant(mode: AgentMode) -> OrchestrationGrant {
+fn grant_for(mode: AgentMode) -> OrchestrationGrant {
     let parent = session_on(HostRef::Local, "$1");
-    OrchestrationGrant::with_defaults(
+    OrchestrationGrant::new(
         parent,
         project("tauminus"),
         HostRef::Local,
@@ -34,15 +34,13 @@ fn default_grant(mode: AgentMode) -> OrchestrationGrant {
 }
 
 #[test]
-fn grant_defaults_and_invariants_are_enforced() {
-    let grant = default_grant(AgentMode::Supervised);
-    assert_eq!(grant.max_workers, DEFAULT_MAX_WORKERS);
-    assert_eq!(grant.max_workers, 4);
+fn grant_requires_a_saved_project_and_its_parent_host() {
+    let grant = grant_for(AgentMode::Supervised);
     assert!(grant.is_active());
     assert!(grant.authorizes_setup_command("pnpm install"));
     assert!(!grant.authorizes_setup_command("rm -rf /"));
 
-    let home_err = OrchestrationGrant::with_defaults(
+    let home_err = OrchestrationGrant::new(
         session_on(HostRef::Local, "$1"),
         ProjectId::home(),
         HostRef::Local,
@@ -52,7 +50,7 @@ fn grant_defaults_and_invariants_are_enforced() {
     .unwrap_err();
     assert_eq!(home_err, OrchestrationError::MissingProject);
 
-    let host_err = OrchestrationGrant::with_defaults(
+    let host_err = OrchestrationGrant::new(
         session_on(HostRef::Local, "$1"),
         project("tauminus"),
         saved_host("prod"),
@@ -61,24 +59,11 @@ fn grant_defaults_and_invariants_are_enforced() {
     )
     .unwrap_err();
     assert_eq!(host_err, OrchestrationError::HostMismatch);
-
-    for bad_max in [0, MAX_WORKERS_CAP + 1] {
-        let err = OrchestrationGrant::new(
-            session_on(HostRef::Local, "$1"),
-            project("tauminus"),
-            HostRef::Local,
-            AgentMode::Supervised,
-            bad_max,
-            Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(err, OrchestrationError::InvalidMaxWorkers);
-    }
 }
 
 #[test]
 fn worker_must_stay_on_parent_host_and_project() {
-    let grant = default_grant(AgentMode::FullAccess);
+    let grant = grant_for(AgentMode::FullAccess);
 
     let cross_host = authorize_worker_spawn(
         &grant,
@@ -88,7 +73,6 @@ fn worker_must_stay_on_parent_host_and_project() {
             host_id: saved_host("remote"),
             requested_mode: None,
         },
-        0,
     )
     .unwrap_err();
     assert_eq!(cross_host, OrchestrationError::CrossHostDenied);
@@ -101,7 +85,6 @@ fn worker_must_stay_on_parent_host_and_project() {
             host_id: grant.host_id.clone(),
             requested_mode: None,
         },
-        0,
     )
     .unwrap_err();
     assert_eq!(cross_project, OrchestrationError::CrossProjectDenied);
@@ -114,7 +97,6 @@ fn worker_must_stay_on_parent_host_and_project() {
             host_id: grant.host_id.clone(),
             requested_mode: None,
         },
-        0,
     )
     .unwrap_err();
     assert_eq!(wrong_parent, OrchestrationError::NotAuthorized);
@@ -122,7 +104,7 @@ fn worker_must_stay_on_parent_host_and_project() {
 
 #[test]
 fn worker_never_gains_more_rights_than_parent() {
-    let supervised_grant = default_grant(AgentMode::Supervised);
+    let supervised_grant = grant_for(AgentMode::Supervised);
 
     let escalated = authorize_worker_spawn(
         &supervised_grant,
@@ -132,7 +114,6 @@ fn worker_never_gains_more_rights_than_parent() {
             host_id: supervised_grant.host_id.clone(),
             requested_mode: Some(AgentMode::FullAccess),
         },
-        0,
     )
     .unwrap_err();
     assert_eq!(escalated, OrchestrationError::ModeExceedsParent);
@@ -145,12 +126,11 @@ fn worker_never_gains_more_rights_than_parent() {
             host_id: supervised_grant.host_id.clone(),
             requested_mode: None,
         },
-        0,
     )
     .unwrap();
     assert_eq!(inherited.mode, AgentMode::Supervised);
 
-    let mut full_grant = default_grant(AgentMode::FullAccess);
+    let mut full_grant = grant_for(AgentMode::FullAccess);
     let downgraded_worker = authorize_worker_spawn(
         &full_grant,
         &WorkerSpawnRequest {
@@ -159,7 +139,6 @@ fn worker_never_gains_more_rights_than_parent() {
             host_id: full_grant.host_id.clone(),
             requested_mode: Some(AgentMode::Supervised),
         },
-        0,
     )
     .unwrap();
     assert_eq!(downgraded_worker.mode, AgentMode::Supervised);
@@ -172,7 +151,6 @@ fn worker_never_gains_more_rights_than_parent() {
             host_id: full_grant.host_id.clone(),
             requested_mode: None,
         },
-        0,
     )
     .unwrap();
     assert_eq!(full_worker.mode, AgentMode::FullAccess);
@@ -186,41 +164,14 @@ fn worker_never_gains_more_rights_than_parent() {
             host_id: full_grant.host_id.clone(),
             requested_mode: Some(AgentMode::FullAccess),
         },
-        0,
     )
     .unwrap_err();
     assert_eq!(after_guard, OrchestrationError::ModeExceedsParent);
 }
 
 #[test]
-fn concurrency_cap_enforces_max_workers_per_project() {
-    let grant = default_grant(AgentMode::Supervised);
-    let req = WorkerSpawnRequest {
-        parent_session: grant.parent_session.clone(),
-        project_id: grant.project_id.clone(),
-        host_id: grant.host_id.clone(),
-        requested_mode: None,
-    };
-
-    for active in 0..DEFAULT_MAX_WORKERS {
-        assert!(authorize_worker_spawn(&grant, &req, active).is_ok());
-    }
-
-    let capped = authorize_worker_spawn(&grant, &req, DEFAULT_MAX_WORKERS).unwrap_err();
-    assert_eq!(
-        capped,
-        OrchestrationError::WorkerLimitReached {
-            max: DEFAULT_MAX_WORKERS
-        }
-    );
-
-    // Once a worker finishes, active drops below max and spawning succeeds again.
-    assert!(authorize_worker_spawn(&grant, &req, DEFAULT_MAX_WORKERS - 1).is_ok());
-}
-
-#[test]
 fn revoked_grant_rejects_workers_and_worktrees_and_setup_commands() {
-    let mut grant = default_grant(AgentMode::Supervised);
+    let mut grant = grant_for(AgentMode::Supervised);
     let worktree_req = WorktreeCreateRequest {
         parent_session: grant.parent_session.clone(),
         project_id: grant.project_id.clone(),
@@ -258,7 +209,6 @@ fn revoked_grant_rejects_workers_and_worktrees_and_setup_commands() {
                 host_id: grant.host_id.clone(),
                 requested_mode: None,
             },
-            0,
         )
         .unwrap_err(),
         OrchestrationError::Revoked

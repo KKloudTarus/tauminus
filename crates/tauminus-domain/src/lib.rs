@@ -61,9 +61,9 @@ pub mod workspace;
 mod zmodem;
 
 pub use agent_orchestration::{
-    AuthorizedWorker, AuthorizedWorktree, DEFAULT_MAX_WORKERS, MAX_WORKERS_CAP, OrchestrationError,
-    OrchestrationGrant, WorkerSpawnRequest, WorktreeCreateRequest, authorize_worker_spawn,
-    authorize_worktree_create, resolve_worker_mode, validate_max_workers,
+    AuthorizedWorker, AuthorizedWorktree, OrchestrationError, OrchestrationGrant,
+    WorkerSpawnRequest, WorktreeCreateRequest, authorize_worker_spawn, authorize_worktree_create,
+    resolve_worker_mode,
 };
 pub use flow::{FlowControl, FlowSignal, Watermarks};
 pub use forward::{

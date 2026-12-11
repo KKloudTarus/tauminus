@@ -108,8 +108,14 @@ done
         script.to_str().unwrap().into(),
         endpoint.user.to_string(),
     ];
+    let binding = access.login_binding(&login.host).await.unwrap();
     let made = access
-        .start(&HostRef::Saved(login.host.clone()), None, &start)
+        .start(
+            &HostRef::Saved(login.host.clone()),
+            None,
+            Some(&binding),
+            &start,
+        )
         .await
         .unwrap();
     let size = TerminalSize::new(80, 24).unwrap();

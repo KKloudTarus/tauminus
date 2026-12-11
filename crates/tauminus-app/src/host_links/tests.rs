@@ -1885,6 +1885,7 @@ impl crate::ports::AgentRuntime for Sessions {
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, crate::ports::AgentRuntimeError>>
     {
         Box::pin(async { Ok(None) })

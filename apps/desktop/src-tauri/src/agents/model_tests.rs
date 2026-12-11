@@ -107,6 +107,7 @@ impl AgentRuntime for Fixed {
     fn reconcile_one<'a>(
         &'a self,
         _: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
     }

@@ -664,7 +664,7 @@ impl From<tauminus_app::OrchestratedTaskWorktree> for OrchestratedTaskWorktreeVi
     }
 }
 
-fn worktree_error(error: tauminus_app::TaskWorktreeError) -> CommandError {
+pub(crate) fn worktree_error(error: tauminus_app::TaskWorktreeError) -> CommandError {
     match error {
         tauminus_app::TaskWorktreeError::Orchestration(err) => {
             tauminus_app::agents::AgentError::Orchestration(err).into()
@@ -703,31 +703,21 @@ pub(crate) async fn project_create_worktree(
         .map_err(invalid)
 }
 
+/// Only the authenticated run receiver may request a grant-backed checkout.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn project_orchestrated_create_worktree(
-    state: State<'_, ProjectsState>,
-    agents: State<'_, crate::agents::AgentsState>,
+pub(crate) fn project_orchestrated_create_worktree(
     parent_session: crate::agents::AgentKeyView,
     id: String,
     expected_path: String,
     name: String,
     run_setup_commands: bool,
 ) -> Result<OrchestratedTaskWorktreeView, CommandError> {
-    let parent_session = parent_session.try_into()?;
-    state
-        .projects()?
-        .create_orchestrated_task_worktree(
-            &agents.sessions,
-            &parent_session,
-            &project_id(&id)?,
-            &expected_path,
-            &name,
-            run_setup_commands,
-        )
-        .await
-        .map(Into::into)
-        .map_err(worktree_error)
+    drop((parent_session, id, expected_path, name, run_setup_commands));
+    Err(tauminus_app::agents::AgentError::Orchestration(
+        tauminus_domain::OrchestrationError::NotAuthorized,
+    )
+    .into())
 }
 
 #[tauri::command]

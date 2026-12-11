@@ -14,7 +14,6 @@ use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::HostBook;
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, OrchestrationStart, StartRequest,
-    WorkerStartRequest,
 };
 use tauminus_app::guard_broker::LaunchGuard;
 use tauminus_app::ports::{
@@ -25,17 +24,22 @@ use tauminus_app::ports::{
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_orchestration::OrchestrationError;
+use tauminus_domain::agent_orchestration::request::RunOutcome;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
     HostId, HostRef, LaunchPane, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionId,
     SessionKey, TerminalSize,
 };
+use tauri::Manager as _;
 use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
+mod consent;
+pub(crate) use consent::{AgentConsent, DialogAgentConsent};
+use consent::{AgentConsentPrompt, DenyAgentConsent};
 mod explanation;
 #[cfg(test)]
 mod model_tests;
@@ -169,54 +173,12 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
         .collect()
 }
 
-/// Asks the user in a native dialog before an agent is allowed to run in full
-/// access on a host (spec 27-R2, ADR 0038). A webview cannot answer this.
-pub(crate) trait FullAccessConsent: Send + Sync + 'static {
-    fn approve(&self, host_label: String) -> BoxFuture<'_, bool>;
-}
-
-/// Fail-closed consent used when no dialog implementation is attached.
-struct DenyFullAccessConsent;
-
-impl FullAccessConsent for DenyFullAccessConsent {
-    fn approve(&self, _host_label: String) -> BoxFuture<'_, bool> {
-        Box::pin(async { false })
-    }
-}
-
-/// The system's own warning dialog for enabling full access on a host.
-pub(crate) struct DialogFullAccessConsent<R: tauri::Runtime>(pub(crate) tauri::AppHandle<R>);
-
-impl<R: tauri::Runtime> FullAccessConsent for DialogFullAccessConsent<R> {
-    fn approve(&self, host_label: String) -> BoxFuture<'_, bool> {
-        let app = self.0.clone();
-        Box::pin(async move {
-            tauri::async_runtime::spawn_blocking(move || {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                app.dialog()
-                    .message(format!(
-                        "Allow agents on \u{201c}{host_label}\u{201d} to run in full access without asking for approval? Codex also disables its sandbox."
-                    ))
-                    .title("Allow full access")
-                    .kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Allow".into(),
-                        "Cancel".into(),
-                    ))
-                    .blocking_show()
-            })
-            .await
-            .unwrap_or(false)
-        })
-    }
-}
-
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
     launch_guard: Option<Arc<LaunchGuard>>,
     pub(crate) sessions: Arc<AgentSessions>,
-    /// Native confirmation dialog for enabling full access on a host.
-    pub(crate) consent: Arc<dyn FullAccessConsent>,
+    /// Native confirmations for launch privileges.
+    pub(crate) consent: Arc<dyn AgentConsent>,
     /// Per-device `state.db` store for reading host default launch modes.
     pub(crate) state_store: Option<Arc<dyn tauminus_app::state::StateStore>>,
     /// The screen model of agent panes: what a pane shows becomes status.
@@ -489,7 +451,7 @@ impl AgentsState {
         Self {
             launch_guard,
             sessions,
-            consent: Arc::new(DenyFullAccessConsent),
+            consent: Arc::new(DenyAgentConsent),
             state_store: None,
             screens,
             streams: Mutex::default(),
@@ -500,7 +462,7 @@ impl AgentsState {
         }
     }
 
-    pub(crate) fn with_consent(mut self, consent: Arc<dyn FullAccessConsent>) -> Self {
+    pub(crate) fn with_consent(mut self, consent: Arc<dyn AgentConsent>) -> Self {
         self.consent = consent;
         self
     }
@@ -1332,8 +1294,9 @@ impl AgentRuntime for GuardedHostGate {
     fn reconcile_one<'a>(
         &'a self,
         host: &'a HostRef,
+        binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
-        self.inner.reconcile_one(host)
+        self.inner.reconcile_one(host, binding)
     }
 
     /// What the runtime kept of the host's unconfirmed starts goes with the
@@ -1380,6 +1343,7 @@ impl AgentRuntime for Offline {
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
     }
@@ -1390,10 +1354,7 @@ impl AgentRuntime for Offline {
 impl From<AgentError> for CommandError {
     fn from(error: AgentError) -> Self {
         let code = match &error {
-            AgentError::Cap
-            | AgentError::Orchestration(OrchestrationError::WorkerLimitReached { .. }) => {
-                ErrorCode::LimitReached
-            }
+            AgentError::Cap => ErrorCode::LimitReached,
             AgentError::NotFound | AgentError::Runtime(AgentRuntimeError::NotFound) => {
                 ErrorCode::NotFound
             }
@@ -1407,15 +1368,13 @@ impl From<AgentError> for CommandError {
                 | OrchestrationError::ModeExceedsParent,
             ) => ErrorCode::NotAllowed,
             AgentError::Orchestration(
-                OrchestrationError::InvalidMaxWorkers
-                | OrchestrationError::HostMismatch
-                | OrchestrationError::MissingProject,
+                OrchestrationError::HostMismatch | OrchestrationError::MissingProject,
             ) => ErrorCode::InvalidArgument,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
-            AgentError::Runtime(AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)) => {
-                ErrorCode::Unconfirmed
-            }
+            AgentError::Runtime(
+                AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full { .. },
+            ) => ErrorCode::Unconfirmed,
         };
         Self::new(code, error.to_string())
     }
@@ -1749,16 +1708,14 @@ impl AgentListEventView {
     }
 }
 
-/// Orchestration settings requested when starting a parent agent run.
+/// Opt in to the project's backend-owned orchestration policy for this run.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OrchestrationStartView {
-    #[serde(default)]
-    #[specta(optional)]
-    pub(crate) max_workers: Option<u32>,
-    #[serde(default)]
-    #[specta(optional)]
-    pub(crate) setup_commands: Option<Vec<String>>,
+    // Earlier clients sent a count. It has no effect on the project's grant.
+    #[serde(rename = "maxWorkers", default)]
+    #[specta(skip)]
+    _legacy_count: Option<serde::de::IgnoredAny>,
 }
 
 /// Active orchestration grant for a parent agent session.
@@ -1769,14 +1726,16 @@ pub(crate) struct OrchestrationGrantView {
     pub(crate) project_id: String,
     pub(crate) host_id: Option<String>,
     pub(crate) parent_mode: LaunchModeView,
-    pub(crate) max_workers: u32,
-    pub(crate) active_workers: u32,
     pub(crate) setup_commands: Vec<String>,
 }
 
 /// Request from an authorized parent session to start a worker agent.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "the rejected webview command retains its wire shape for existing clients"
+)]
 pub(crate) struct WorkerSpawnView {
     pub(crate) parent_session: AgentKeyView,
     pub(crate) host_id: Option<String>,
@@ -1819,29 +1778,7 @@ impl TryFrom<AgentStartView> for StartRequest {
 
     fn try_from(view: AgentStartView) -> Result<Self, CommandError> {
         let invalid = |what: String| CommandError::new(ErrorCode::InvalidArgument, what);
-        let orchestration = view
-            .orchestration
-            .map(|orch| {
-                let max_workers = orch
-                    .max_workers
-                    .map(|value| {
-                        usize::try_from(value)
-                            .map_err(|_| invalid("invalid max_workers".to_owned()))
-                    })
-                    .transpose()?;
-                if max_workers.is_some_and(|limit| {
-                    limit > tauminus_domain::agent_orchestration::DEFAULT_MAX_WORKERS
-                }) {
-                    return Err(invalid(
-                        "The launch request cannot raise the project's worker limit.".to_owned(),
-                    ));
-                }
-                Ok::<_, CommandError>(OrchestrationStart {
-                    max_workers,
-                    setup_commands: orch.setup_commands.unwrap_or_default(),
-                })
-            })
-            .transpose()?;
+        let orchestration = view.orchestration.map(|_| OrchestrationStart::default());
         Ok(Self {
             host: host_ref(view.host_id.as_deref())?,
             cli: AgentCli::from_id(&view.cli)
@@ -1965,7 +1902,11 @@ pub(crate) async fn agent_set_host_mode(
     }
     if mode == LaunchModeView::FullAccess {
         let host_label = full_access_host_label(&hosts, &host).await?;
-        if !agents.consent.approve(host_label).await {
+        if !agents
+            .consent
+            .approve(AgentConsentPrompt::FullAccess(host_label))
+            .await
+        {
             return Err(CommandError::new(
                 ErrorCode::Cancelled,
                 "Full access was not confirmed.",
@@ -2014,8 +1955,10 @@ pub(crate) async fn agent_set_session_mode(
 /// vault secret (27-R8).
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn agent_start(
+pub(crate) async fn agent_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     agents: State<'_, AgentsState>,
+    projects: State<'_, crate::projects::ProjectsState>,
     hosts: State<'_, crate::hosts::Hosts>,
     state_db: State<'_, crate::settings::StateDb>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
@@ -2023,19 +1966,130 @@ pub(crate) async fn agent_start(
 ) -> Result<AgentKeyView, CommandError> {
     let mut request: StartRequest = request.try_into()?;
     let host = request.host.clone();
-    request.mode = resolved_host_mode(state_db.store.as_ref().ok(), &host).await;
     let link = launch_link(&hosts, &links, &host).await?;
+    let store = state_db.store.as_ref().ok();
+    request.mode = resolved_host_mode(store, &host).await;
+    let checked = if request.orchestration.is_some() {
+        Some(
+            consent::approve_parent(&app, &agents, projects.projects()?, &mut request, store)
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let sessions = Arc::clone(&agents.sessions);
     // The start runs on its own task: a call that is dropped between the
     // host making the session and the record being made would otherwise
     // leave a session running that the list does not show.
-    let started =
-        tauri::async_runtime::spawn(async move { sessions.start_on_link(request, link).await })
-            .await
-            .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    let started = tauri::async_runtime::spawn(async move {
+        if let Some(checked) = checked {
+            let ticket = tauminus_agents::runtime::run_channel_ticket()?;
+            let (parent, receiver) = sessions
+                .start_with_run_receiver(request, link, checked, ticket)
+                .await?;
+            if let Some(receiver) = receiver {
+                tauri::async_runtime::spawn(serve_run_requests(app, receiver));
+            }
+            Ok(parent)
+        } else {
+            sessions.start_in_checkout(request, link, None).await
+        }
+    })
+    .await
+    .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
     Ok((&started?).into())
+}
+
+async fn serve_run_requests<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    mut receiver: tauminus_app::agents::run_requests::RunReceiver,
+) {
+    while let Some(delivery) = receiver.next().await {
+        let outcome = match dispatch_run_request(&app, &delivery.request).await {
+            Ok(_) => RunOutcome::Completed,
+            Err((outcome, _)) => outcome,
+        };
+        delivery.reply(outcome);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NativeRunResult {
+    Worker(AgentKeyView),
+    Worktree(crate::projects::OrchestratedTaskWorktreeView),
+}
+
+fn run_preflight_error(error: impl Into<CommandError>) -> (RunOutcome, CommandError) {
+    (RunOutcome::Refused, error.into())
+}
+
+async fn dispatch_run_request<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    received: &tauminus_app::agents::run_requests::RunRequest,
+) -> Result<NativeRunResult, (RunOutcome, CommandError)> {
+    use tauminus_app::agents::run_requests::RunOperation;
+    let agents = app.state::<AgentsState>();
+    let projects = app.state::<crate::projects::ProjectsState>();
+    let projects = projects.projects().map_err(run_preflight_error)?;
+    let grant = received
+        .caller()
+        .grant(&agents.sessions)
+        .map_err(run_preflight_error)?;
+    match received.operation() {
+        RunOperation::StartWorker { .. } => {
+            let hosts = app.state::<crate::hosts::Hosts>();
+            let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+            let link = launch_link(&hosts, &links, &grant.host_id)
+                .await
+                .map_err(run_preflight_error)?;
+            let checkout = projects
+                .received_worker_checkout(&agents.sessions, received)
+                .await
+                .map_err(|e| run_preflight_error(crate::projects::worktree_error(e)))?;
+            let started = received
+                .start_worker(&agents.sessions, link, checkout)
+                .await;
+            followed(&agents, &hosts, &links, &grant.host_id, &started).await;
+            let key = started.map_err(|e| (RunOutcome::from(&e), CommandError::from(e)))?;
+            Ok(NativeRunResult::Worker((&key).into()))
+        }
+        RunOperation::CreateWorktree { .. } => {
+            let result = projects
+                .create_received_worktree(&agents.sessions, received)
+                .await
+                .map_err(|e| (RunOutcome::from(&e), crate::projects::worktree_error(e)))?;
+            Ok(NativeRunResult::Worktree(result.into()))
+        }
+    }
+}
+
+/// A fake of the authenticated native receiver for desktop composition tests.
+#[cfg(test)]
+pub(crate) fn test_run_operation(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    parent: &serde_json::Value,
+    operation: tauminus_app::agents::run_requests::RunOperation,
+) -> Result<serde_json::Value, serde_json::Value> {
+    use tauminus_app::agents::run_requests::VerifiedRunCaller;
+    let key: SessionKey = serde_json::from_value::<AgentKeyView>(parent.clone())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sessions = &app.state::<AgentsState>().sessions;
+    let launch = sessions.row(&key).unwrap().agent.unwrap();
+    let (_connection, registration) = tokio::sync::watch::channel(());
+    let caller = VerifiedRunCaller::from_test_receiver(sessions, key, launch, registration);
+    tauri::async_runtime::block_on(async {
+        let request = sessions.test_receive_run_operation(caller, operation)?;
+        dispatch_run_request(app.handle(), &request)
+            .await
+            .map_err(|(_, error)| error)
+    })
+    .map(|result| serde_json::to_value(result).unwrap())
+    .map_err(|error: CommandError| serde_json::to_value(error).unwrap())
 }
 
 /// Returns the active orchestration grant for `parent_session`, if any.
@@ -2050,7 +2104,6 @@ pub(crate) fn agent_orchestration_grant(
     let Some(grant) = agents.sessions.orchestration_grant(&key) else {
         return Ok(None);
     };
-    let active_workers = agents.sessions.active_project_workers(&grant.project_id);
     Ok(Some(OrchestrationGrantView {
         parent_session: (&grant.parent_session).into(),
         project_id: grant.project_id.as_str().to_owned(),
@@ -2059,10 +2112,21 @@ pub(crate) fn agent_orchestration_grant(
             HostRef::Saved(id) => Some(id.as_str().to_owned()),
         },
         parent_mode: grant.parent_mode.into(),
-        max_workers: u32::try_from(grant.max_workers).unwrap_or(u32::MAX),
-        active_workers: u32::try_from(active_workers).unwrap_or(u32::MAX),
         setup_commands: grant.setup_commands,
     }))
+}
+
+/// Whether this session can still start workers and create task worktrees.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_orchestration_active(
+    agents: State<'_, AgentsState>,
+    parent_session: AgentKeyView,
+) -> Result<bool, CommandError> {
+    Ok(agents
+        .sessions
+        .orchestration_active(&parent_session.try_into()?))
 }
 
 /// Explicitly revokes an active orchestration grant (spec 26-R5).
@@ -2089,38 +2153,14 @@ pub(crate) fn agent_orchestration_end_run(
     Ok(agents.sessions.end_run(&key)?)
 }
 
-/// Spawns a worker agent verified against its parent session's orchestration
-/// grant (spec 26-R4, 26-R5).
+/// Webview commands carry no authenticated calling run.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn agent_orchestration_spawn_worker(
-    agents: State<'_, AgentsState>,
-    hosts: State<'_, crate::hosts::Hosts>,
-    links: State<'_, Arc<crate::host_links::SavedLinks>>,
+pub(crate) fn agent_orchestration_spawn_worker(
     request: WorkerSpawnView,
 ) -> Result<AgentKeyView, CommandError> {
-    let invalid = |what: String| CommandError::new(ErrorCode::InvalidArgument, what);
-    let host = host_ref(request.host_id.as_deref())?;
-    let worker_request = WorkerStartRequest {
-        parent_session: request.parent_session.try_into()?,
-        host: host.clone(),
-        project: ProjectId::parse(&request.project_id).map_err(|e| invalid(e.to_string()))?,
-        cli: AgentCli::from_id(&request.cli)
-            .ok_or_else(|| invalid(format!("no agent CLI is called {:?}", request.cli)))?,
-        requested_mode: request.mode.map(Into::into),
-        args: request.args,
-        folder: request.folder,
-        executable: request.executable,
-    };
-    let link = launch_link(&hosts, &links, &host).await?;
-    let sessions = Arc::clone(&agents.sessions);
-    let started = tauri::async_runtime::spawn(async move {
-        sessions.spawn_worker_on_link(worker_request, link).await
-    })
-    .await
-    .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
-    followed(&agents, &hosts, &links, &host, &started).await;
-    Ok((&started?).into())
+    drop(request);
+    Err(AgentError::Orchestration(OrchestrationError::NotAuthorized).into())
 }
 
 /// Capture the link under the host book lock. Watching the host and starting
@@ -2156,7 +2196,7 @@ async fn followed(
     let may_exist = matches!(
         started,
         Err(AgentError::Runtime(
-            AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)
+            AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full { .. }
         ))
     );
     if started.is_ok() || may_exist {

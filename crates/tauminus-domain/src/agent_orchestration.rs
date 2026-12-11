@@ -6,20 +6,15 @@
 //! Starting an agent run with orchestration enabled authorizes that parent
 //! session to create task worktrees and spawn workers for one `(project, host)`
 //! pair, including the project's configured setup commands. A worker stays on
-//! its parent's host and project, never gains more rights than its parent, and
-//! respects the project's concurrency cap (`DEFAULT_MAX_WORKERS = 4`).
+//! its parent's host and project and never gains more rights than its parent.
+
+pub mod request;
 
 use thiserror::Error;
 
 use crate::agent_launch::AgentMode;
 use crate::project::{HostRef, ProjectId};
 use crate::runtime::SessionKey;
-
-/// Default concurrent active workers allowed per project (spec 26-R4).
-pub const DEFAULT_MAX_WORKERS: usize = 4;
-
-/// Hard upper bound on `max_workers` for a single orchestration grant.
-pub const MAX_WORKERS_CAP: usize = 64;
 
 /// Why an orchestration grant or request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -34,14 +29,18 @@ pub enum OrchestrationError {
     CrossProjectDenied,
     #[error("worker cannot be granted more rights than its parent session")]
     ModeExceedsParent,
-    #[error("project already has the maximum number of active workers ({max})")]
-    WorkerLimitReached { max: usize },
-    #[error("max_workers must be between 1 and {MAX_WORKERS_CAP}")]
-    InvalidMaxWorkers,
     #[error("parent session host does not match orchestration host")]
     HostMismatch,
     #[error("orchestration requires a non-home project")]
     MissingProject,
+}
+
+/// One directory identifying the saved root and its Git administration at parent launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestrationDirectory {
+    pub path: String,
+    pub device: u64,
+    pub inode: u64,
 }
 
 /// Pure authorization record for an agent run started with orchestration enabled (spec 26-R5).
@@ -50,8 +49,10 @@ pub struct OrchestrationGrant {
     pub parent_session: SessionKey,
     pub project_id: ProjectId,
     pub host_id: HostRef,
+    /// Backend binding of the SSH route and account where the parent was launched.
+    pub host_binding: Option<String>,
+    pub root_directories: Vec<OrchestrationDirectory>,
     pub parent_mode: AgentMode,
-    pub max_workers: usize,
     pub setup_commands: Vec<String>,
     active: bool,
 }
@@ -63,7 +64,6 @@ impl OrchestrationGrant {
         project_id: ProjectId,
         host_id: HostRef,
         parent_mode: AgentMode,
-        max_workers: usize,
         setup_commands: Vec<String>,
     ) -> Result<Self, OrchestrationError> {
         if project_id.is_home() {
@@ -72,34 +72,16 @@ impl OrchestrationGrant {
         if parent_session.host != host_id {
             return Err(OrchestrationError::HostMismatch);
         }
-        validate_max_workers(max_workers)?;
         Ok(Self {
             parent_session,
             project_id,
             host_id,
+            host_binding: None,
+            root_directories: Vec::new(),
             parent_mode,
-            max_workers,
             setup_commands,
             active: true,
         })
-    }
-
-    /// Creates an active orchestration grant using [`DEFAULT_MAX_WORKERS`].
-    pub fn with_defaults(
-        parent_session: SessionKey,
-        project_id: ProjectId,
-        host_id: HostRef,
-        parent_mode: AgentMode,
-        setup_commands: Vec<String>,
-    ) -> Result<Self, OrchestrationError> {
-        Self::new(
-            parent_session,
-            project_id,
-            host_id,
-            parent_mode,
-            DEFAULT_MAX_WORKERS,
-            setup_commands,
-        )
     }
 
     /// Whether the grant is still active (not ended or revoked).
@@ -122,15 +104,6 @@ impl OrchestrationGrant {
     /// authorized by this grant.
     pub fn authorizes_setup_command(&self, command: &str) -> bool {
         self.active && self.setup_commands.iter().any(|allowed| allowed == command)
-    }
-}
-
-/// Checks `max_workers` is within `1..=MAX_WORKERS_CAP`.
-pub const fn validate_max_workers(max_workers: usize) -> Result<(), OrchestrationError> {
-    if max_workers == 0 || max_workers > MAX_WORKERS_CAP {
-        Err(OrchestrationError::InvalidMaxWorkers)
-    } else {
-        Ok(())
     }
 }
 
@@ -165,6 +138,9 @@ pub struct WorktreeCreateRequest {
 /// Approved worktree creation parameters resolved against the parent's grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedWorktree {
+    /// Effective SSH login and route admitted for the parent.
+    pub host_binding: Option<String>,
+    pub root_directories: Vec<OrchestrationDirectory>,
     pub parent_session: SessionKey,
     pub project_id: ProjectId,
     pub host_id: HostRef,
@@ -186,17 +162,10 @@ pub const fn resolve_worker_mode(
     }
 }
 
-/// Authorizes a worker spawn against `grant` and `active_project_workers`.
-///
-/// Enforces:
-/// 1. Grant is active and belongs to `request.parent_session`.
-/// 2. Worker stays on the parent's `host_id` and `project_id`.
-/// 3. Worker never receives more rights than its parent.
-/// 4. At most `grant.max_workers` active workers run concurrently on the project.
+/// Authorizes a worker in the active parent's project, on its host, at its mode or lower.
 pub fn authorize_worker_spawn(
     grant: &OrchestrationGrant,
     request: &WorkerSpawnRequest,
-    active_project_workers: usize,
 ) -> Result<AuthorizedWorker, OrchestrationError> {
     verify_grant_scope(
         grant,
@@ -205,11 +174,6 @@ pub fn authorize_worker_spawn(
         &request.project_id,
     )?;
     let mode = resolve_worker_mode(grant.parent_mode, request.requested_mode)?;
-    if active_project_workers >= grant.max_workers {
-        return Err(OrchestrationError::WorkerLimitReached {
-            max: grant.max_workers,
-        });
-    }
     Ok(AuthorizedWorker {
         parent_session: grant.parent_session.clone(),
         project_id: grant.project_id.clone(),
@@ -235,6 +199,8 @@ pub fn authorize_worktree_create(
         Vec::new()
     };
     Ok(AuthorizedWorktree {
+        host_binding: grant.host_binding.clone(),
+        root_directories: grant.root_directories.clone(),
         parent_session: grant.parent_session.clone(),
         project_id: grant.project_id.clone(),
         host_id: grant.host_id.clone(),

@@ -93,6 +93,7 @@ const COMMANDS: &[&str] = &[
     "agent_hook_entries",
     "agent_hook_remove",
     "agent_start",
+    "agent_orchestration_active",
     "agent_orchestration_grant",
     "agent_orchestration_revoke",
     "agent_orchestration_end_run",
