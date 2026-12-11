@@ -308,44 +308,8 @@ impl GitHost<'_> {
             false,
         )?;
         let capped = listing.truncated || listing.stopped_at_cap;
-        // A capped stream may end inside a record. Each record ends with NUL without renames.
-        let complete = if capped {
-            listing
-                .stdout
-                .iter()
-                .rposition(|&b| b == 0)
-                .map_or(&[][..], |end| &listing.stdout[..=end])
-        } else {
-            &listing.stdout[..]
-        };
         let family = self.repo().identity.toplevel.family();
-        let mut total = 0_usize;
-        let mut files = Vec::new();
-        visit_numstat_z(complete, |name, _, stats| {
-            total += 1;
-            if files.len() >= MAX_COMMITTED_FILES {
-                return;
-            }
-            let (path, unavailable) = match std::str::from_utf8(name) {
-                Err(_) => (
-                    String::from_utf8_lossy(name).into_owned(),
-                    Some("The filename is not UTF-8.".to_owned()),
-                ),
-                Ok(path) if super::operand(family, path).is_err() => (
-                    path.to_owned(),
-                    Some("The filename is not valid on this host.".to_owned()),
-                ),
-                Ok(path) if super::protected_git_filename(path) => {
-                    (path.to_owned(), Some(PROTECTED_FILE.to_owned()))
-                }
-                Ok(path) => (path.to_owned(), None),
-            };
-            files.push(CommittedEntry {
-                path,
-                stats,
-                unavailable,
-            });
-        })?;
+        let (files, total) = committed_entries(&listing.stdout, capped, family)?;
         Ok((files, total, capped))
     }
 
@@ -388,4 +352,52 @@ impl GitHost<'_> {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The first `MAX_COMMITTED_FILES` entries of a `git diff --numstat -z` listing and the number
+/// of complete records in it. A `capped` listing may end inside a record: only the records up
+/// to its last NUL count. A name that cannot be previewed on a host of `family` is listed as
+/// unavailable. O(n) in the listing.
+fn committed_entries(
+    stdout: &[u8],
+    capped: bool,
+    family: tauminus_domain::OsFamily,
+) -> Result<(Vec<CommittedEntry>, usize), GitError> {
+    // Each record ends with NUL without renames.
+    let complete = if capped {
+        stdout
+            .iter()
+            .rposition(|&b| b == 0)
+            .map_or(&[][..], |end| &stdout[..=end])
+    } else {
+        stdout
+    };
+    let mut total = 0_usize;
+    let mut files = Vec::new();
+    visit_numstat_z(complete, |name, _, stats| {
+        total += 1;
+        if files.len() >= MAX_COMMITTED_FILES {
+            return;
+        }
+        let (path, unavailable) = match std::str::from_utf8(name) {
+            Err(_) => (
+                String::from_utf8_lossy(name).into_owned(),
+                Some("The filename is not UTF-8.".to_owned()),
+            ),
+            Ok(path) if super::operand(family, path).is_err() => (
+                path.to_owned(),
+                Some("The filename is not valid on this host.".to_owned()),
+            ),
+            Ok(path) if super::protected_git_filename(path) => {
+                (path.to_owned(), Some(PROTECTED_FILE.to_owned()))
+            }
+            Ok(path) => (path.to_owned(), None),
+        };
+        files.push(CommittedEntry {
+            path,
+            stats,
+            unavailable,
+        });
+    })?;
+    Ok((files, total))
 }
