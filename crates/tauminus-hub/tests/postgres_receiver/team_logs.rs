@@ -129,6 +129,100 @@ fn histories(db: &mut Client, vault: VaultId) -> Vec<Vec<u8>> {
 
 #[test]
 #[ignore = "requires isolated local PostgreSQL"]
+fn restoring_writer_preserves_each_versions_retention_decision() {
+    ok(&invoke(&["init-db"], &[]));
+    let mut team = Team::new();
+    let vault = team.log.vault();
+    let keys = Keyring::open(&team.log, &team.owner).unwrap();
+    let reader = member(vault, &team.owner);
+    set_access(&reader, reader.device, Grant::ViewAndExport).unwrap();
+
+    let kept = team.record(1, b"first retained");
+    let excluded = team.record(2, b"first excluded");
+    accepts(
+        &reader,
+        &excluded,
+        Action::Export,
+        &team.log,
+        &keys,
+        b"first excluded",
+    );
+    let change_role = |team: &Team, role| {
+        team.log
+            .set_access(
+                &team.owner,
+                &keys,
+                &team.editor.card().user,
+                (role, false),
+                &[],
+            )
+            .unwrap()
+    };
+    let retain = |team: &Team, record| {
+        team.log
+            .retain_team_logs(
+                &team.owner,
+                &keys,
+                change_role(team, Role::Use),
+                std::slice::from_ref(record),
+            )
+            .unwrap()
+    };
+    let check_originals = |team: &Team| {
+        let reader = member(vault, &team.owner);
+        for action in [Action::View, Action::Export] {
+            accepts(&reader, &kept, action, &team.log, &keys, b"first retained");
+            denied(&reader, excluded.digest(), action, &team.log, &keys);
+        }
+    };
+    team.apply(retain(&team, &kept));
+    check_originals(&team);
+    team.apply(change_role(&team, Role::Edit));
+    check_originals(&team);
+    check_originals(&team);
+    assert!(
+        !invoke(&["put-team-log"], &excluded.to_bytes())
+            .status
+            .success()
+    );
+    let fresh = team.record(3, b"second retained");
+    let retired = team.record(4, b"second excluded");
+    let reader = member(vault, &team.owner);
+    accepts(
+        &reader,
+        &fresh,
+        Action::Export,
+        &team.log,
+        &keys,
+        b"second retained",
+    );
+    accepts(
+        &reader,
+        &retired,
+        Action::View,
+        &team.log,
+        &keys,
+        b"second excluded",
+    );
+    team.apply(retain(&team, &fresh));
+    team.apply(change_role(&team, Role::Edit));
+    check_originals(&team);
+    let reader = member(vault, &team.owner);
+    for action in [Action::View, Action::Export] {
+        accepts(
+            &reader,
+            &fresh,
+            action,
+            &team.log,
+            &keys,
+            b"second retained",
+        );
+        denied(&reader, retired.digest(), action, &team.log, &keys);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated local PostgreSQL"]
 fn upgrade_preserves_history_and_grants_no_access() {
     let mut db = database_config().connect(NoTls).unwrap();
     // The upgrade runner supplies the previous release schema. A fresh suite

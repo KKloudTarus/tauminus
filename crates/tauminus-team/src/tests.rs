@@ -101,6 +101,69 @@ fn read(log: &Log, ring: &Keyring, item: &SealedItem) -> Result<String, TeamErro
 }
 
 #[test]
+fn restoring_edit_does_not_restore_a_discarded_log_version() {
+    let owner = device("owner");
+    let writer = device("writer");
+    let mut vault = Vault::new(&owner);
+    vault.add(&owner, &writer, Role::Edit, false);
+    let keys = vault.ring(&writer);
+    let retained = seal_team_log(&vault.log, &keys, &writer, [7; 16], 1, b"retained").unwrap();
+    let excluded = seal_team_log(&vault.log, &keys, &writer, [7; 16], 2, b"excluded").unwrap();
+    let reader = vault.ring(&owner);
+    let change = vault
+        .log
+        .set_access(
+            &owner,
+            &reader,
+            &writer.card().user,
+            (Role::Use, false),
+            &[],
+        )
+        .unwrap();
+    vault.change(
+        vault
+            .log
+            .retain_team_logs(&owner, &reader, change, std::slice::from_ref(&retained))
+            .unwrap(),
+    );
+    assert_eq!(&*retained.open(&vault.log, &reader).unwrap(), b"retained");
+    assert!(excluded.open(&vault.log, &reader).is_err());
+    vault.set_access(&owner, "writer", Role::Edit, false);
+    let (replayed, reader) = vault.seen_by(&owner);
+    assert_eq!(&*retained.open(&replayed, &reader).unwrap(), b"retained");
+    assert!(
+        excluded.open(&replayed, &reader).is_err(),
+        "restoring edit made the excluded version readable"
+    );
+}
+
+#[test]
+fn restoring_credentials_preserves_the_separate_data_write_grant() {
+    let owner = device("owner");
+    let writer = device("writer");
+    let mut vault = Vault::new(&owner);
+    vault.add(&owner, &writer, Role::Edit, true);
+    let data = vault.write(&writer, 1, KeyKind::Data, "data");
+    let secret = vault.write(&writer, 2, KeyKind::Secrets, "old credential");
+    let reader = vault.ring(&owner);
+    let change = vault
+        .log
+        .set_access(
+            &owner,
+            &reader,
+            &writer.card().user,
+            (Role::Edit, false),
+            &[],
+        )
+        .unwrap();
+    vault.change(change);
+    vault.set_access(&owner, "writer", Role::Edit, true);
+    let (log, reader) = vault.seen_by(&owner);
+    assert_eq!(read(&log, &reader, &vault.items[data]).unwrap(), "data");
+    assert!(read(&log, &reader, &vault.items[secret]).is_err());
+}
+
+#[test]
 fn a_stored_item_remains_readable_after_its_write_authority_expires() {
     let owner = device("fixture-owner");
     let mut vault = Vault::new(&owner);
