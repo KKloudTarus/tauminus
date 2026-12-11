@@ -259,25 +259,84 @@ fn restored_credentials_leave_uninterrupted_data_available_to_use_item() {
 #[ignore = "requires isolated local PostgreSQL"]
 fn upgrade_preserves_history_and_grants_no_access() {
     let mut db = database_config().connect(NoTls).unwrap();
-    // The upgrade runner supplies the previous release schema. A fresh suite
-    // database can exercise the same idempotent initialization.
-    let existing: bool = db
-        .query_one("SELECT to_regclass('tauminus_hub.vaults') IS NOT NULL", &[])
-        .unwrap()
-        .get(0);
-    if !existing {
-        ok(&invoke(&["init-db"], &[]));
-    }
-    let team = Team::new();
-    let vault = team.log.vault();
-    let keys = Keyring::open(&team.log, &team.owner).unwrap();
-    let item = put_fixture(&team.log, &team.owner, &keys, KeyKind::Data, 91);
-    let prior = histories(&mut db, vault);
-    assert_eq!(prior.len(), 2);
+    // The previous writer stored these three relations before device projections
+    // or team-log permissions existed. Seed that format without calling a new writer.
+    db.batch_execute(include_str!("../fixtures/pre_team_logs.sql"))
+        .unwrap();
+    let vault = VaultId::random().unwrap();
+    let owner = device("upgrade-owner");
+    let editor = device("upgrade-editor");
+    let sibling = device("upgrade-editor");
+    let (mut log, genesis) = Log::create(vault, &owner).unwrap();
+    let keys = Keyring::open(&log, &owner).unwrap();
+    let addition = log
+        .add_member(&owner, &keys, editor.card(), Role::Edit, false)
+        .unwrap();
+    log.extend([&addition]).unwrap();
+    let enrollment = log.add_device(&owner, &keys, sibling.card()).unwrap();
+    log.extend([&enrollment]).unwrap();
+    let first_sequence = i64::try_from(enrollment.seq).unwrap();
+    let batches = vec![
+        framed_membership(&[genesis, addition]),
+        framed_membership(&[enrollment]),
+    ];
+    let pin = log.invite();
+    let sequence = i64::try_from(pin.seq).unwrap();
+    let keys = Keyring::open(&log, &owner).unwrap();
+    let item = seal_item(
+        &log,
+        &keys,
+        &owner,
+        [91; 16],
+        KeyKind::Data,
+        91,
+        b"synthetic fixture",
+    )
+    .unwrap();
+    let mut seed = db.transaction().unwrap();
+    seed.execute(
+        "INSERT INTO tauminus_hub.vaults(id,first_hash,sequence,head_hash,initial_history) VALUES($1,$2,$3,$4,$5)",
+        &[&&vault.0[..], &&pin.first[..], &sequence, &&pin.head[..], &batches[0]],
+    ).unwrap();
+    seed.execute(
+        "INSERT INTO tauminus_hub.membership_batches(vault,first_sequence,history) VALUES($1,$2,$3)",
+        &[&&vault.0[..], &first_sequence, &batches[1]],
+    ).unwrap();
+    seed.execute(
+        "INSERT INTO tauminus_hub.item_versions(vault,item_id,digest,envelope) VALUES($1,$2,$3,$4)",
+        &[
+            &&vault.0[..],
+            &&item.header.item[..],
+            &&item.digest()[..],
+            &item.to_bytes(),
+        ],
+    )
+    .unwrap();
+    seed.commit().unwrap();
+
     for _ in 0..2 {
         ok(&invoke(&["init-db"], &[]));
-        assert_eq!(histories(&mut db, vault), prior);
+        assert_eq!(histories(&mut db, vault), batches);
         assert_eq!(stored(&mut db, vault), vec![item.to_bytes()]);
+        let checkpoint = db.query_one(
+            "SELECT first_hash, sequence, head_hash, member_devices_head FROM tauminus_hub.vaults WHERE id=$1",
+            &[&&vault.0[..]],
+        ).unwrap();
+        assert_eq!(checkpoint.get::<_, &[u8]>(0), pin.first);
+        assert_eq!(checkpoint.get::<_, i64>(1), sequence);
+        assert_eq!(checkpoint.get::<_, &[u8]>(2), pin.head);
+        assert_eq!(checkpoint.get::<_, &[u8]>(3), pin.head);
+        let cards = db.query(
+            "SELECT device, subject, sign_key, seal_key FROM tauminus_hub.member_devices WHERE vault=$1",
+            &[&&vault.0[..]],
+        ).unwrap();
+        assert_eq!(cards.len(), 3);
+        for card in [owner.card(), editor.card(), sibling.card()] {
+            assert!(cards.iter().any(|row| row.get::<_, &[u8]>(0) == card.id().0
+                && row.get::<_, &str>(1) == card.user.as_str()
+                && row.get::<_, &[u8]>(2) == card.sign
+                && row.get::<_, &[u8]>(3) == card.seal));
+        }
         let count: i64 = db
             .query_one(
                 "SELECT count(*) FROM tauminus_hub.team_log_access WHERE vault=$1",

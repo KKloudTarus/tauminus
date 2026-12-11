@@ -40,13 +40,17 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-fn membership(pin: Invite, entries: &[Entry]) -> Child {
+fn framed_membership(entries: &[Entry]) -> Vec<u8> {
     let mut framed = Vec::new();
     for entry in entries {
         let bytes = entry.to_bytes();
         framed.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
         framed.extend(bytes);
     }
+    framed
+}
+
+fn membership(pin: Invite, entries: &[Entry]) -> Child {
     start(
         &[
             "accept-membership",
@@ -54,7 +58,7 @@ fn membership(pin: Invite, entries: &[Entry]) -> Child {
             &pin.seq.to_string(),
             &hex(&pin.head),
         ],
-        &framed,
+        &framed_membership(entries),
     )
 }
 
