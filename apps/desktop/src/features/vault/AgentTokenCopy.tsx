@@ -6,6 +6,7 @@ import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field } from "@/design/Field.tsx";
 import { Select, type SelectOption } from "@/design/Select.tsx";
+import { InfoTip } from "@/features/settings-dialog/parts.tsx";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import type { AgentTokenReviewView, IdentityView } from "@/ipc/vault.ts";
 
@@ -140,8 +141,10 @@ export function AgentTokenCopy({
 
   return (
     <section aria-label="Agent tokens">
-      <h4>Agent tokens</h4>
-      <p>Copy an agent CLI token from the vault to this host. Agent tokens never sync.</p>
+      <h4>
+        Agent tokens
+        <InfoTip text="Copy an agent CLI token from the vault to this host. Agent tokens never sync." />
+      </h4>
       {!unlocked ? (
         <>
           <p>Unlock the vault to copy an agent token.</p>
