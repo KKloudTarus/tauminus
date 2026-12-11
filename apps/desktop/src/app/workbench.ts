@@ -385,7 +385,7 @@ export class Workbench {
   /** The agent client factory the tab strip reads an agent tab's live status through. */
   readonly agents: () => Promise<AgentsClient>;
 
-  /** The guard of guarded hosts: the helper's status and its install. */
+  /** The guard helper: its status on each host and its install. */
   readonly guard: () => Promise<GuardClient>;
 
   readonly dependencies: HostDependenciesClient | undefined;

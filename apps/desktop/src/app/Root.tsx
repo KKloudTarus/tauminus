@@ -440,8 +440,8 @@ export function Root({
         name: h.label,
         ssh: h.protocol === "ssh",
         online: connectionOf(hostLinks.get(h.id))?.kind === "connected",
-        endpoint: JSON.stringify([h.protocol, h.target, h.guarded]),
-        prod: h.guarded,
+        endpoint: JSON.stringify([h.protocol, h.target]),
+        prod: isProd(h),
       })),
     [hostSnapshot.view.hosts, hostLinks],
   );

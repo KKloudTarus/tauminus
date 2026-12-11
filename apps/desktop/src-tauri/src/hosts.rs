@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::{Files, Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
-    Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId, HostName,
-    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS, MAX_PATTERNS,
-    Pattern, Protocol, Route, Settings, SnippetId, Tag, TriggerSetId, UserName, env_list,
+    Encoding, EnvError, EnvVar, Group, GroupId, Hop, Host, HostId, HostName, HostsError,
+    IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS, Protocol, Route, Settings,
+    SnippetId, Tag, TriggerSetId, UserName, env_list,
 };
 use tauminus_ssh::OpenSshConfig;
 use tauri::State;
@@ -67,8 +67,6 @@ pub(crate) struct SettingsSpec {
     /// or empty inherits.
     #[serde(default)]
     pub(crate) identity_agent: Option<String>,
-    #[serde(default)]
-    pub(crate) guard: Option<GuardSpec>,
     /// `ssh -A`; `null` inherits.
     #[serde(default)]
     pub(crate) forward_agent: Option<bool>,
@@ -157,22 +155,6 @@ pub(crate) struct EnvSpec {
     pub(crate) value: String,
 }
 
-/// The prod guard's settings on a host or group.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GuardSpec {
-    /// `null` inherits; with no level setting it, hosts tagged `prod` are
-    /// guarded.
-    #[serde(default)]
-    pub(crate) enabled: Option<bool>,
-    /// Command globs the built-in rules never ask about.
-    #[serde(default)]
-    pub(crate) allow: Vec<String>,
-    /// Command globs that always ask.
-    #[serde(default)]
-    pub(crate) deny: Vec<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GroupView {
@@ -197,9 +179,6 @@ pub(crate) struct HostView {
     /// when this is null. A problem prevents opening the terminal.
     pub(crate) target: Option<SshTargetSpec>,
     pub(crate) problem: Option<String>,
-    /// The host's guard setting is on: set on it or a group, or a `prod` tag
-    /// with no setting.
-    pub(crate) guarded: bool,
     /// The agent is forwarded, by the host's setting or a group's.
     pub(crate) forwards_agent: bool,
     pub(crate) forwards: Vec<ForwardSpec>,
@@ -392,7 +371,6 @@ fn view(book: &HostBook, inventory: &Inventory, revision: u64) -> HostsView {
                     settings: settings_spec(&h.settings),
                     target,
                     problem,
-                    guarded: inventory.guarded(&h.id).unwrap_or(false),
                     forwards_agent,
                     forwards: h.forwards.iter().map(ForwardSpec::from).collect(),
                     startup: h.startup.iter().map(ToString::to_string).collect(),
@@ -473,11 +451,6 @@ fn settings_spec(s: &Settings) -> SettingsSpec {
                 })
                 .collect()
         }),
-        guard: (!s.guard.is_empty()).then(|| GuardSpec {
-            enabled: s.guard.enabled,
-            allow: s.guard.allow().iter().map(ToString::to_string).collect(),
-            deny: s.guard.deny().iter().map(ToString::to_string).collect(),
-        }),
     }
 }
 
@@ -495,21 +468,6 @@ fn env_vars(spec: Option<Vec<EnvSpec>>) -> Result<Vec<EnvVar>, CommandError> {
         return Err(invalid("an environment variable is listed twice"));
     }
     Ok(sorted)
-}
-
-fn guard_settings(spec: Option<GuardSpec>) -> Result<GuardSettings, CommandError> {
-    let Some(spec) = spec else {
-        return Ok(GuardSettings::default());
-    };
-    let patterns = |list: Vec<String>| {
-        if list.len() > MAX_PATTERNS {
-            return Err(invalid(format!("at most {MAX_PATTERNS} patterns")));
-        }
-        list.iter()
-            .map(|p| Pattern::parse(p).map_err(invalid))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    GuardSettings::new(spec.enabled, patterns(spec.allow)?, patterns(spec.deny)?).map_err(invalid)
 }
 
 /// Most entries in one list field, against oversized input.
@@ -608,7 +566,6 @@ fn settings(spec: SettingsSpec) -> Result<Settings, CommandError> {
             .map(|a| IdentityAgent::parse(&a))
             .transpose()
             .map_err(invalid)?,
-        guard: guard_settings(spec.guard)?,
         forward_agent: spec.forward_agent,
         history: spec.history,
         encoding: spec.encoding.map(Encoding::from),

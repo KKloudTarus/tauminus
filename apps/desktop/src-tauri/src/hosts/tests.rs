@@ -186,11 +186,6 @@ async fn settings_survive_a_round_trip_through_the_view() {
         identity_files: Some(vec!["~/.ssh/id_work".into()]),
         identities_only: Some(true),
         identity_agent: Some("~/secretive/socket.ssh".into()),
-        guard: Some(GuardSpec {
-            enabled: Some(true),
-            allow: vec!["rm -rf /tmp/*".into()],
-            deny: vec!["systemctl stop *".into()],
-        }),
         forward_agent: Some(true),
         history: Some(false),
         identity: Some("work-1".into()),
@@ -231,7 +226,7 @@ fn an_unavailable_store_is_reported_on_every_call() {
 }
 
 #[tokio::test]
-async fn prod_hosts_are_guarded() {
+async fn a_prod_host_carries_its_tag_into_the_view() {
     let book = book().await;
     let mut prod = parse_host(
         &book,
@@ -251,29 +246,18 @@ async fn prod_hosts_are_guarded() {
         })
         .await
         .unwrap();
-    let guarded: Vec<_> = view(&book, &inventory, 0)
+    let tags: Vec<_> = view(&book, &inventory, 0)
         .hosts
         .iter()
-        .map(|h| (h.id.clone(), h.guarded))
+        .map(|h| (h.id.clone(), h.tags.clone()))
         .collect();
-    assert_eq!(guarded, [("db".into(), true), ("dev".into(), false)]);
-}
-
-#[test]
-fn guard_patterns_are_validated() {
-    let spec = |allow: Vec<String>| SettingsSpec {
-        guard: Some(GuardSpec {
-            enabled: None,
-            allow,
-            deny: vec![],
-        }),
-        ..SettingsSpec::default()
-    };
-    assert!(settings(spec(vec!["ls *".into()])).is_ok());
-    assert!(settings(spec(vec![" ".into()])).is_err());
-    assert!(settings(spec(vec!["a\u{1b}".into()])).is_err());
-    let many = (0..=MAX_PATTERNS).map(|n| n.to_string()).collect();
-    assert!(settings(spec(many)).is_err());
+    assert_eq!(
+        tags,
+        [
+            ("db".into(), vec!["prod".to_owned()]),
+            ("dev".into(), vec![])
+        ]
+    );
 }
 
 #[test]

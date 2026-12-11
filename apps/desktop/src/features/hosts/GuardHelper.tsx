@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The guard helper of a guarded host (ADR 0045): what the host has, and the
+// The guard helper of an SSH host (ADR 0045): what the host has, and the
 // Install helper and Update helper actions. The install starts only from a
 // click here, in Host tools or in the launcher's reason for an unavailable
-// agent, and runs only after the user confirms the offer the dialog shows
-// (and types the host name when the offer asks for it). A file that fails its
-// check at the helper's path is never replaced: the dialog shows the command
-// that removes it by hand.
+// agent, and runs only after the user confirms the offer the dialog shows.
+// A file that fails its check at the helper's path is never replaced: the
+// dialog shows the command that removes it by hand.
 //
 // A status is about the server the host's login reached when it was read.
 // The backend names that login (its binding covers every jump host, the

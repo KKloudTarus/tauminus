@@ -50,7 +50,6 @@ export {
   type EnvSpec,
   type ProtocolSpec,
   type GroupView,
-  type GuardSpec,
   type HostInput,
   type HostLoginView,
   type HostMoveTarget,

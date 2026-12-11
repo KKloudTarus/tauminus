@@ -96,15 +96,10 @@ export function fakeHostAddress(id: string): string | undefined {
 
 const ORDER_KEY = "e2e.tauminus.hostOrder";
 
-/** Both levels' patterns, sorted and each once, as `GuardSettings::inherit` keeps them. */
-function mergedPatterns(mine: readonly string[], theirs: readonly string[]): string[] {
-  return [...new Set([...mine, ...theirs])].toSorted();
-}
-
 /**
  * A child's settings with what it got from `parent` written in, as the
  * domain's `inherit` does when a group is deleted: a field the child leaves
- * unset takes the parent's, variables and patterns add up, the child's value
+ * unset takes the parent's, variables add up, the child's value
  * winning, and jump hosts and route come as one choice.
  */
 function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpec {
@@ -132,13 +127,6 @@ function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpe
     if (parent.jumps != null) out.jumps = parent.jumps;
     if (parent.route != null) out.route = parent.route;
   }
-  if (parent.guard) {
-    out.guard = {
-      enabled: child.guard?.enabled ?? parent.guard.enabled ?? null,
-      allow: mergedPatterns(child.guard?.allow ?? [], parent.guard.allow ?? []),
-      deny: mergedPatterns(child.guard?.deny ?? [], parent.guard.deny ?? []),
-    };
-  }
   const triggers = [
     ...(child.triggers ?? []),
     ...(parent.triggers ?? []).filter((t) => !(child.triggers ?? []).includes(t)),
@@ -162,7 +150,7 @@ function previewTransport(route: SettingsSpec["route"]): string | null {
 
 export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly string[] } {
   let groups: GroupView[] = [];
-  let hosts: Omit<HostView, "target" | "problem" | "guarded" | "forwardsAgent">[] = [];
+  let hosts: Omit<HostView, "target" | "problem" | "forwardsAgent">[] = [];
   let order: string[] = readStoredOrder(storage);
   let next = 1;
   const id = () => `id${next++}`;
@@ -315,18 +303,6 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
     return preview;
   }
 
-  /** The nearest level that turns the guard on or off; else the `prod` tag. */
-  const guarded = (host: (typeof hosts)[number]) => {
-    let enabled = host.settings.guard?.enabled;
-    let group = groups.find((g) => g.id === host.group);
-    while (enabled == null && group) {
-      enabled = group.settings.guard?.enabled;
-      const parent = group.parent;
-      group = groups.find((g) => g.id === parent);
-    }
-    return enabled ?? host.tags.includes("prod");
-  };
-
   const forwardsAgent = (host: (typeof hosts)[number]) => {
     let forward = host.settings.forwardAgent;
     let group = groups.find((g) => g.id === host.group);
@@ -370,7 +346,6 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
           identitiesOnly: false,
         },
         problem: null,
-        guarded: guarded(h),
         forwardsAgent: forwardsAgent(h),
       }),
     ),

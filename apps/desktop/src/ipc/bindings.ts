@@ -1064,7 +1064,7 @@ export const commands = {
 	 * 
 	 *  With `expected`, the file is compared with it before staging and again
 	 *  before the rename (ADR 0041). Without it the save never replaces a file:
-	 *  Save as. An automatic save also passes the host's policy twice.
+	 *  Save as. An automatic save also passes the sync review twice.
 	 */
 	inspectorWrite: (request: TAURI_REQUEST) => typedError<InspectorSaveView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
 	inspectorRead: (projectId: string, scope: InspectorReadScope, path: string, onData: Channel<ArrayBuffer>) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("inspector_read", { projectId, scope, path, onData })),
@@ -2514,19 +2514,6 @@ export type GuardInstallResultView = {
 	message: string,
 };
 
-/**  The prod guard's settings on a host or group. */
-export type GuardSpec = {
-	/**
-	 *  `null` inherits; with no level setting it, hosts tagged `prod` are
-	 *  guarded.
-	 */
-	enabled?: boolean | null,
-	/**  Command globs the built-in rules never ask about. */
-	allow?: string[],
-	/**  Command globs that always ask. */
-	deny?: string[],
-};
-
 export type HelperStateView = { state: "installed"; path: string; version: string } | 
 /**
  *  The helper is not usable on the host: `reason` says why in words and
@@ -2743,11 +2730,6 @@ export type HostView = {
 	 */
 	target: SshTargetSpec | null,
 	problem: string | null,
-	/**
-	 *  The host's guard setting is on: set on it or a group, or a `prod` tag
-	 *  with no setting.
-	 */
-	guarded: boolean,
 	/**  The agent is forwarded, by the host's setting or a group's. */
 	forwardsAgent: boolean,
 	forwards: ForwardSpec[],
@@ -4168,7 +4150,6 @@ export type SettingsSpec = {
 	 *  or empty inherits.
 	 */
 	identityAgent?: string | null,
-	guard?: GuardSpec | null,
 	/**  `ssh -A`; `null` inherits. */
 	forwardAgent?: boolean | null,
 	/**  Record commands in the history; `null` inherits (on at the root). */
