@@ -1897,8 +1897,10 @@ fn empty_tree(start: &str) -> &'static str {
 ///    attempt's administrative folder. A status read refuses early when it holds anything
 ///    beyond what Git checked out.
 /// 2. `git read-tree -m -u <start> <empty tree>` removes the files Git checked out, and the
-///    folders they leave empty. It refuses, removing nothing, when any of them differs from
-///    what was checked out, and it never touches an untracked or ignored file.
+///    folders they leave empty. It checks every one of them first and refuses, removing
+///    nothing, when one differs from what was checked out. It never touches an untracked or
+///    ignored file. A tracked file rewritten in the instant between Git's check and its
+///    removal is not seen: Git removes it by name.
 /// 3. The host removes the `.git` link and the folder with `rmdir`, which fails while the
 ///    folder holds anything: a file written after the status read keeps it. A kept folder
 ///    gets back the link and the files Git checked out, never over a file that is there.
@@ -1934,8 +1936,14 @@ async fn discard_issue_checkout(
     ];
     let admin_pins = created.admin_pins();
     let pins: Vec<PathPin> = checkout_pins.iter().chain(&admin_pins).cloned().collect();
-    if !empty_checkout(bound, path, &created.start, &pins).await {
-        return kept();
+    match empty_checkout(bound, path, &created.start, &pins).await {
+        Emptied::Yes => {}
+        Emptied::Refused => return kept(),
+        // Git may have stopped part way: put back what it removed.
+        Emptied::Unknown => {
+            restore_checkout(bound, path, &created, &pins).await;
+            return kept();
+        }
     }
     let release = bound
         .release_emptied_checkout(EmptiedCheckout {
@@ -1966,14 +1974,24 @@ async fn discard_issue_checkout(
     }
 }
 
+/// What [`empty_checkout`] did.
+enum Emptied {
+    Yes,
+    /// Nothing was removed: a check refused, or Git refused before removing a file.
+    Refused,
+    /// Git was stopped, failed to start or report, or a pin changed while it ran: some
+    /// files may be gone.
+    Unknown,
+}
+
 /// Remove the files Git checked out at `start` from `path`, and the folders they leave empty,
-/// when the checkout holds nothing else and none of them changed. `false` removed nothing.
+/// when the checkout holds nothing else and none of them changed.
 async fn empty_checkout(
     bound: &dyn BoundHostExec,
     path: &HostPath,
     start: &str,
     pins: &[PathPin],
-) -> bool {
+) -> Emptied {
     let extra = pinned_read(
         bound,
         path,
@@ -1993,7 +2011,7 @@ async fn empty_checkout(
     if !extra.is_ok_and(|output| output.stdout.is_empty())
         || verify_index_flags(bound, path, pins).await.is_err()
     {
-        return false;
+        return Emptied::Refused;
     }
     let mut empty = crate::project_git::request(
         path,
@@ -2010,11 +2028,15 @@ async fn empty_checkout(
     )
     .with_stderr(4096);
     empty.pins = pins.to_vec();
-    // Git checks every file before it removes one: a refusal removed nothing.
-    bound
-        .run(empty)
-        .await
-        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
+    match bound.run(empty).await {
+        Ok(output) if output.post_pin_error.is_some() => Emptied::Unknown,
+        Ok(output) if output.code == Some(0) => Emptied::Yes,
+        // Git checks every file before it removes one: an exit with an error removed nothing.
+        Ok(output) if output.code.is_some() => Emptied::Refused,
+        // Pins that failed before dispatch ran nothing.
+        Err(ExecError::ScopeChanged(_)) => Emptied::Refused,
+        Ok(_) | Err(_) => Emptied::Unknown,
+    }
 }
 
 /// Put back the files Git checked out in a kept checkout: the index from the start commit,
