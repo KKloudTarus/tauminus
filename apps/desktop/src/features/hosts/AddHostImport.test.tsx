@@ -610,7 +610,7 @@ describe("An import under way", () => {
       const pattern = outcome === "failure" ? /file write failed/ : /Imported.*PuTTY/;
       await expect.element(page.getByText(pattern)).toBeVisible();
       const imported = savedHosts(made).filter((host) => host.address.endsWith(".example"));
-      expect(imported.map((host) => host.address).sort()).toEqual(
+      expect(imported.map((host) => host.address).toSorted()).toEqual(
         outcome === "success" ? ["db.example", "web.example"] : [],
       );
       expect(made.app.hosts.getSnapshot().notice).toMatch(pattern);
