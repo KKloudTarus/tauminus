@@ -105,9 +105,8 @@ impl<const IS_LOG: bool> SealedRecord<IS_LOG> {
     pub fn verify_stored_version(&self, log: &Log) -> Result<(), TeamError> {
         self.verify_writer(log)?;
         let header = &self.header;
-        let (now, _) = log.head();
-        if may_write(log, header.writer, now, header.kind).is_err()
-            && !log.kept_after(&self.digest(), header.seq)
+        if let Some(loss) = log.first_write_loss(header.writer, header.seq, header.kind)?
+            && !log.kept_at(&self.digest(), loss)
         {
             return Err(TeamError::NotAllowed(
                 "the writer may no longer write, and no admin kept this version",

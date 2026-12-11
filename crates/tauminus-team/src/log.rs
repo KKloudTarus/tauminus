@@ -361,9 +361,36 @@ impl Log {
         Ok(())
     }
 
-    /// Whether an admin kept this item version, at an entry after `seq`.
-    pub(crate) fn kept_after(&self, digest: &Hash, seq: u64) -> bool {
-        self.kept.get(digest).is_some_and(|at| *at > seq)
+    /// The first signed change that interrupted this device's write grant
+    /// after the version was signed. A later grant starts a new period.
+    pub(crate) fn first_write_loss(
+        &self,
+        writer: DeviceId,
+        seq: u64,
+        kind: KeyKind,
+    ) -> Result<Option<u64>, TeamError> {
+        let device = self
+            .devices
+            .get(&writer)
+            .ok_or(TeamError::BadEntry("unknown writer"))?;
+        let changes = self
+            .access
+            .get(&device.card.user)
+            .ok_or(TeamError::BadEntry("unknown writer membership"))?;
+        let after = changes.partition_point(|(at, _)| *at <= seq);
+        let lost_role = changes[after..]
+            .iter()
+            .find(|(_, access)| {
+                !access.is_some_and(|a| {
+                    a.role >= Role::Edit && (kind == KeyKind::Data || a.credentials)
+                })
+            })
+            .map(|(at, _)| *at);
+        Ok(device.removed.into_iter().chain(lost_role).min())
+    }
+
+    pub(crate) fn kept_at(&self, digest: &Hash, seq: u64) -> bool {
+        self.kept.get(digest) == Some(&seq)
     }
 
     pub fn vault(&self) -> VaultId {

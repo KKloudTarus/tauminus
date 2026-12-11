@@ -223,6 +223,40 @@ fn restoring_writer_preserves_each_versions_retention_decision() {
 
 #[test]
 #[ignore = "requires isolated local PostgreSQL"]
+fn restored_credentials_leave_uninterrupted_data_available_to_use_item() {
+    ok(&invoke(&["init-db"], &[]));
+    let mut team = Team::new();
+    let user = team.editor.card().user.clone();
+    let change = |team: &Team, credentials| {
+        let keys = Keyring::open(&team.log, &team.owner).unwrap();
+        team.log
+            .set_access(&team.owner, &keys, &user, (Role::Edit, credentials), &[])
+            .unwrap()
+    };
+    team.apply(change(&team, true));
+    let writer = Keyring::open(&team.log, &team.editor).unwrap();
+    let data = put_fixture(&team.log, &team.editor, &writer, KeyKind::Data, 11);
+    let excluded = put_fixture(&team.log, &team.editor, &writer, KeyKind::Secrets, 12);
+    let vault = hex(&team.log.vault().0);
+    let owner = hex(&team.owner.id().0);
+    let read = |item: &tauminus_team::SealedItem| {
+        invoke(&["use-item", &vault, &owner, &hex(&item.digest())], &[])
+    };
+    delivered(&read(&excluded), &excluded);
+    for grant in [false, true] {
+        team.apply(change(&team, grant));
+        delivered(&read(&data), &data);
+        let no_bytes = read(&excluded);
+        assert!(!no_bytes.status.success());
+        assert_eq!(no_bytes.stdout.as_slice(), b"");
+    }
+    let current = Keyring::open(&team.log, &team.editor).unwrap();
+    let fresh = put_fixture(&team.log, &team.editor, &current, KeyKind::Secrets, 13);
+    delivered(&read(&fresh), &fresh);
+}
+
+#[test]
+#[ignore = "requires isolated local PostgreSQL"]
 fn upgrade_preserves_history_and_grants_no_access() {
     let mut db = database_config().connect(NoTls).unwrap();
     // The upgrade runner supplies the previous release schema. A fresh suite
