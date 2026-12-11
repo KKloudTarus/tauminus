@@ -515,6 +515,18 @@ async function maximisedSplit() {
 }
 
 describe("maximise and restore", () => {
+  it("keeps keyboard focus on the control that selects an inactive pane", async () => {
+    const { app, left } = await maximisedSplit();
+    const maximize = section(left).querySelector<HTMLButtonElement>(
+      '[aria-label="Maximize pane"]',
+    )!;
+    maximize.focus();
+    await expect.poll(() => tab(app).focused).toBe(left);
+    expect(document.activeElement).toBe(maximize);
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => section(left).dataset["maximized"]).toBe("true");
+  });
+
   it("keeps the split ratio, the selected tab, the content and the focus", async () => {
     const { app, sessions, left, right } = await maximisedSplit();
     const tabId = tab(app).id;

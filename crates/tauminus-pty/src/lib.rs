@@ -38,8 +38,8 @@ use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tauminus_app::ports::{
-    InputDelivery, LaunchError, PtyLauncher, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    Foreground, InputDelivery, LaunchError, PtyLauncher, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator,
 };
 use tauminus_domain::{LocalShell, TerminalSize};
 use tokio::sync::mpsc;
@@ -210,7 +210,7 @@ impl Terminator for PtyTerminator {
         self.end(process::Ending::Kill);
     }
 
-    fn foreground(&self) -> Vec<String> {
+    fn foreground(&self) -> Foreground {
         #[cfg(windows)]
         {
             self.shell_pid.map(foreground::below).unwrap_or_default()
@@ -226,7 +226,7 @@ impl Terminator for PtyTerminator {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            Vec::new()
+            Foreground::Idle
         }
     }
 }

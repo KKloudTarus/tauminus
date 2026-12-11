@@ -2686,6 +2686,110 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    async fn reviewed_git_mutations_follow_the_confirmed_branch_head_and_upstream() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+
+        let repo = GitTestRepo::new("reviewed-mutations").await;
+        let remote = repo.0.join(".git").join("private-origin.git");
+        repo.git(&["init", "--bare", remote.to_str().unwrap()])
+            .await;
+        repo.git(&["remote", "add", "origin", remote.to_str().unwrap()])
+            .await;
+        repo.git(&["config", "push.default", "simple"]).await;
+        let file = repo.0.join("file");
+        std::fs::write(&file, "base").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "fixture"]).await;
+        repo.git(&["branch", "-M", "main"]).await;
+        repo.git(&["push", "-qu", "origin", "main"]).await;
+        let original = repo.git(&["rev-parse", "origin/main"]).await;
+
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        let paths = ["file".to_owned()];
+        let mut branch = git
+            .status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap()
+            .status
+            .branch
+            .clone();
+        let first = git.reviewed(branch.clone());
+        std::fs::write(&file, "reviewed").unwrap();
+        first.stage(&id, &scope, &paths).await.unwrap();
+        first.unstage(&id, &scope, &paths).await.unwrap();
+        first.stage(&id, &scope, &paths).await.unwrap();
+        let commit = first.commit(&id, &scope, "reviewed commit").await.unwrap();
+        let refused = |error: GitError| {
+            assert!(
+                error
+                    .to_string()
+                    .contains("branch, HEAD or upstream changed"),
+                "{error}"
+            )
+        };
+        refused(first.push(&id, &scope).await.unwrap_err());
+        branch.oid = Some(commit.oid);
+        let reviewed = git.reviewed(branch.clone());
+
+        // Another client checks out a branch at the very same commit.
+        repo.git(&["switch", "-qc", "another"]).await;
+        repo.git(&["branch", "--set-upstream-to=origin/main"]).await;
+        std::fs::write(&file, "keep this edit").unwrap();
+        let index = repo.git(&["ls-files", "--stage"]).await;
+        let head = repo.git(&["rev-parse", "HEAD"]).await;
+        refused(reviewed.stage(&id, &scope, &paths).await.unwrap_err());
+        refused(reviewed.unstage(&id, &scope, &paths).await.unwrap_err());
+        refused(
+            reviewed
+                .commit(&id, &scope, "unconfirmed")
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            reviewed
+                .amend(&id, &scope, "unconfirmed")
+                .await
+                .unwrap_err(),
+        );
+        refused(reviewed.push(&id, &scope).await.unwrap_err());
+        refused(reviewed.rollback(&id, &scope, &paths).await.unwrap_err());
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+        assert_eq!(repo.git(&["ls-files", "--stage"]).await, index);
+        assert_eq!(repo.git(&["rev-parse", "origin/main"]).await, original);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep this edit");
+
+        repo.git(&["switch", "-q", "main"]).await;
+        repo.git(&["branch", "--unset-upstream"]).await;
+        refused(reviewed.push(&id, &scope).await.unwrap_err());
+        repo.git(&["branch", "--set-upstream-to=origin/main"]).await;
+        reviewed.rollback(&id, &scope, &paths).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "reviewed");
+        let amended = reviewed
+            .amend(&id, &scope, "revised message")
+            .await
+            .unwrap();
+        branch.oid = Some(amended.oid.clone());
+        git.reviewed(branch).push(&id, &scope).await.unwrap();
+        assert_eq!(
+            String::from_utf8(
+                repo.git(&[
+                    "--git-dir",
+                    remote.to_str().unwrap(),
+                    "rev-parse",
+                    "refs/heads/main"
+                ])
+                .await
+            )
+            .unwrap()
+            .trim(),
+            amended.oid
+        );
+    }
+
+    #[tokio::test]
     async fn worktree_move_holds_the_checkout_locks_until_its_child_exits() {
         let repo = GitTestRepo::new("worktree-move-locks").await;
         repo.git(&["commit", "--allow-empty", "-m", "fixture"])

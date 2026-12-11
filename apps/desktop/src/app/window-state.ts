@@ -305,7 +305,7 @@ export interface WorkbenchOptions {
 }
 
 /** A project's file tabs: kept ones in strip order, then the preview. */
-export interface FileTabs {
+interface FileTabs {
   readonly kept: readonly string[];
   readonly preview?: string | undefined;
 }

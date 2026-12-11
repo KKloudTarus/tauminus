@@ -3,16 +3,14 @@
 
 import { expect, type Locator } from "@playwright/test";
 
-/** A phone dialog fills the viewport below the window caption. */
-export async function expectPhoneDialogBounds(dialog: Locator) {
+/** A full-screen dialog leaves room for the caption of a native window. */
+export async function expectPhoneDialogBounds(dialog: Locator, captionBottom = 0) {
   const page = dialog.page();
   const { width, height } = page.viewportSize()!;
-  const top = await page
-    .locator(".tm-window-bar")
-    .evaluate((bar) => bar.getBoundingClientRect().bottom);
+  await expect(page.locator(".tm-window-bar")).toHaveCount(captionBottom > 0 ? 1 : 0);
   await expect
     .poll(() => dialog.boundingBox())
-    .toEqual({ x: 0, y: top, width, height: height - top });
+    .toEqual({ x: 0, y: captionBottom, width, height: height - captionBottom });
 }
 
 /** Compare every action in the current view with and without hover, including hidden ancestors. */

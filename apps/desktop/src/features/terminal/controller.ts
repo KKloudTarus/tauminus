@@ -150,7 +150,7 @@ type AcceptListener = (
 
 /** The completion list a pane shows, at the cursor's cell. */
 /** What the command input under a shell pane shows (see Composer.tsx). */
-export interface ComposerState {
+interface ComposerState {
   /**
    * The pane's shell marks its prompts (OSC 133), so the input has its
    * place under the terminal; it keeps that place, so the grid's size does
@@ -940,7 +940,7 @@ export class TerminalController {
     this.#spec = options.spec ?? LOCAL;
     if (this.#spec.kind === "local") {
       this.#foreground = new ForegroundWatch(
-        () => this.#session?.foreground?.() ?? Promise.resolve([]),
+        () => this.#session?.foreground?.() ?? Promise.resolve({ running: false, agent: null }),
         () => this.#notify(),
       );
     }

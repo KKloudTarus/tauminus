@@ -138,7 +138,11 @@ it("shares the same fake Git state across independently requested clients", asyn
   const { gitClient } = await import("./index.ts");
   const first = await gitClient();
   const second = await gitClient();
-  await first.stage("shared-git", ["README.md"]);
+  await first.stage(
+    "shared-git",
+    ["README.md"],
+    (await first.status("shared-git", "manual")).branch,
+  );
   expect((await second.status("shared-git", "manual")).entries).toContainEqual(
     expect.objectContaining({ path: "README.md", staged: true }),
   );
@@ -146,6 +150,14 @@ it("shares the same fake Git state across independently requested clients", asyn
 
 it("sends amend, push, and roll back with their arguments", async () => {
   vi.stubGlobal("window", { crypto: globalThis.crypto });
+  const review = {
+    name: "main",
+    oid: "abc",
+    detached: false,
+    upstream: "origin/main",
+    ahead: 2,
+    behind: 0,
+  };
   const calls: [string, unknown][] = [];
   mockIPC((command, args) => {
     calls.push([command, args]);
@@ -153,19 +165,19 @@ it("sends amend, push, and roll back with their arguments", async () => {
     if (command === "git_push") return { branch: "main", upstream: "origin/main", commits: 2 };
     return null;
   });
-  await tauriGit.commit("p", "s");
-  await tauriGit.commit("p", "s", true);
-  await expect(tauriGit.push("p")).resolves.toEqual({
+  await tauriGit.commit("p", "s", false, review);
+  await tauriGit.commit("p", "s", true, review);
+  await expect(tauriGit.push("p", review)).resolves.toEqual({
     branch: "main",
     upstream: "origin/main",
     commits: 2,
   });
-  await tauriGit.rollback("p", ["a", "b"]);
+  await tauriGit.rollback("p", ["a", "b"], review);
   expect(calls).toEqual([
-    ["git_commit", { projectId: "p", message: "s", amend: false }],
-    ["git_commit", { projectId: "p", message: "s", amend: true }],
-    ["git_push", { projectId: "p" }],
-    ["git_rollback", { projectId: "p", paths: ["a", "b"] }],
+    ["git_commit", { projectId: "p", message: "s", amend: false, review }],
+    ["git_commit", { projectId: "p", message: "s", amend: true, review }],
+    ["git_push", { projectId: "p", review }],
+    ["git_rollback", { projectId: "p", paths: ["a", "b"], review }],
   ]);
 });
 

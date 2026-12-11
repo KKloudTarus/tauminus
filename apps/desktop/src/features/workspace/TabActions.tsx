@@ -54,7 +54,7 @@ export function tabCancelReason(
 }
 
 /** What the menu needs beyond the tab: the Copy Path/Reference level and Rename Pane…. */
-export interface TabMenuExtras {
+interface TabMenuExtras {
   /** The menu shows the Copy Path/Reference items instead of its own. */
   copyOpen?: boolean;
   /** Opens or leaves the Copy Path/Reference level. */
@@ -205,7 +205,7 @@ export function tabActions(
               : { reason: ONE_PANE_CLOSE }),
           },
           {
-            label: "Share Session…",
+            label: "Share Session Preview…",
             icon: <Share />,
             run: showFirst(() => shell.tabs.showShare(tab.id)),
           },

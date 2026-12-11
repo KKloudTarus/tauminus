@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /** The Inspector views a request can open. */
-export type InspectorView = "files" | "changes";
+type InspectorView = "files" | "changes";
 
 /** One ask to show a project's Files or Changes in the Inspector. */
-export interface InspectorRequest {
+interface InspectorRequest {
   readonly project: string;
   readonly view: InspectorView;
   /** Grows with every request, so asking for the same view twice still shows it. */

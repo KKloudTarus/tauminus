@@ -19,6 +19,7 @@ import {
 } from "@/design/icons.tsx";
 import type {
   GitClient,
+  GitBranchView,
   GitDiffScopeSpec,
   GitStatusEntryView,
   GitStatusView,
@@ -62,9 +63,7 @@ const reason = (error: unknown) =>
 const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
 
 /** Why these files cannot return to HEAD, or "" when they all can. */
-export function rollbackReason(
-  items: readonly Pick<GitStatusEntryView, "state" | "exactPath">[],
-): string {
+function rollbackReason(items: readonly Pick<GitStatusEntryView, "state" | "exactPath">[]): string {
   if (!items.length) return "Check the files to roll back";
   if (items.some((e) => e.state === "untracked"))
     return "Unversioned files have no committed version to roll back to";
@@ -78,7 +77,7 @@ export function rollbackReason(
 }
 
 /** Why the branch cannot be pushed, or "" when it can; `adding` counts a commit about to be made. */
-export function pushReason(branch: GitStatusView["branch"], adding = 0): string {
+function pushReason(branch: GitStatusView["branch"], adding = 0): string {
   const name = branch.name;
   if (branch.detached || name === null) return "A detached HEAD has no branch to push";
   if (branch.upstream === null)
@@ -89,14 +88,18 @@ export function pushReason(branch: GitStatusView["branch"], adding = 0): string 
 }
 
 /** Why the last commit cannot be amended, or "" when it can. */
-export function amendReason(branch: GitStatusView["branch"]): string {
+function amendReason(branch: GitStatusView["branch"]): string {
   if (branch.oid === null) return "There is no commit to amend yet";
   if (branch.upstream !== null && branch.ahead === 0)
     return "The last commit is already pushed; amending it needs a force push from a terminal";
   return "";
 }
 
-type Confirm = { kind: "rollback"; paths: readonly string[] } | { kind: "push"; commit: boolean };
+type CommitPlan = ReturnType<typeof indexPlan> & { message: string; amend: boolean };
+type Confirm = { project: string; branch: GitBranchView } & (
+  | { kind: "rollback"; paths: readonly string[] }
+  | { kind: "push"; commit: CommitPlan | null }
+);
 
 /**
  * The project's Git changes, after the reference's IDE commit panel: a
@@ -216,16 +219,20 @@ export function ChangesPanel({
     status?.branch.name ?? (status?.branch.detached ? "detached HEAD" : "unborn branch");
   const ahead = status?.branch.ahead ?? 0;
   const locked = !status || loading || busy || status.stale || status.truncated;
-  const noAmend = status ? amendReason(status.branch) : "";
+  const stagedNameReason = changes.some((change) => change.staged && !change.exactPath)
+    ? "A staged filename cannot be displayed exactly. Unstage it in a terminal before committing or amending."
+    : "";
+  const noAmend = stagedNameReason || (status ? amendReason(status.branch) : "");
   const amending = amend && !noAmend;
   const commitReason =
-    !included && !amending
+    stagedNameReason ||
+    (!included && !amending
       ? "Select at least one file to commit"
       : !message.trim()
         ? "Write a commit message"
         : conflicts
           ? "Resolve conflicts before committing"
-          : "";
+          : "");
   const current = rows.find((r) => r.key === selected);
   const currentIndex = current ? rows.indexOf(current) : -1;
   const shownFile = current?.kind === "file" ? current.change : undefined;
@@ -254,12 +261,15 @@ export function ChangesPanel({
       mutation.current = false;
     }
   };
-  const commitNow = async () => {
-    // The index takes what the boxes show, then Git commits it.
-    const plan = indexPlan(changes, picked, index);
-    if (plan.unstage.length) await git.unstage(project, plan.unstage);
-    if (plan.stage.length) await git.stage(project, plan.stage);
-    const result = await git.commit(project, message, amending);
+  const commitPlan = (): CommitPlan => ({
+    ...indexPlan(changes, picked, index),
+    message,
+    amend: amending,
+  });
+  const commitNow = async (plan: CommitPlan, branch: GitBranchView) => {
+    if (plan.unstage.length) await git.unstage(project, plan.unstage, branch);
+    if (plan.stage.length) await git.stage(project, plan.stage, branch);
+    const result = await git.commit(project, plan.message, plan.amend, branch);
     if (mounted.current) {
       setMessage("");
       setAmend(false);
@@ -271,14 +281,18 @@ export function ChangesPanel({
         ? ""
         : " " + result.fileCount + (result.fileCount === 1 ? " file" : " files");
     toast(
-      (amending ? "Amended the last commit on " : "Committed" + count + " to ") +
+      (plan.amend ? "Amended the last commit on " : "Committed" + count + " to ") +
         (result.branch ?? "detached HEAD") +
         ": " +
         result.summary,
     );
+    return result;
   };
   const commit = () => {
-    if (!commitReason) void run(commitNow);
+    if (status && !commitReason)
+      void run(async () => {
+        await commitNow(commitPlan(), status.branch);
+      });
   };
   // Amend starts from the last commit's message when nothing is typed yet,
   // and unticking it takes back a message it filled in and nobody changed.
@@ -302,23 +316,45 @@ export function ChangesPanel({
   };
   const noPush = status ? pushReason(status.branch) : "";
   const noCommitPush = commitReason || (status ? pushReason(status.branch, amending ? 0 : 1) : "");
-  const push = (withCommit: boolean) => {
+  const requestPush = (withCommit: boolean) => {
+    if (status)
+      setConfirm({
+        kind: "push",
+        project,
+        branch: { ...status.branch },
+        commit: withCommit ? commitPlan() : null,
+      });
+  };
+  const requestRollback = (items: readonly FileChange[]) => {
+    if (status)
+      setConfirm({
+        kind: "rollback",
+        project,
+        branch: { ...status.branch },
+        paths: [...new Set(items.map((c) => c.path))],
+      });
+  };
+  const push = (snapshot: Extract<Confirm, { kind: "push" }>) => {
     setConfirm(undefined);
     void run(async () => {
-      if (withCommit) await commitNow();
-      if (mounted.current) setPushing(status?.branch.upstream ?? "");
+      let branch = snapshot.branch;
+      if (snapshot.commit) {
+        const result = await commitNow(snapshot.commit, branch);
+        branch = { ...branch, oid: result.oid };
+      }
+      if (mounted.current) setPushing(branch.upstream ?? "");
       try {
-        const result = await git.push(project);
+        const result = await git.push(project, branch);
         toast(`Pushed ${plural(result.commits, "commit")} to ${result.upstream}`);
       } finally {
         if (mounted.current) setPushing("");
       }
     });
   };
-  const rollback = (paths: readonly string[]) => {
+  const rollback = ({ paths, branch }: Extract<Confirm, { kind: "rollback" }>) => {
     setConfirm(undefined);
     void run(async () => {
-      await git.rollback(project, paths);
+      await git.rollback(project, paths, branch);
       if (mounted.current) {
         setSelected(undefined);
         setPicked((old) => {
@@ -388,11 +424,7 @@ export function ChangesPanel({
         ...(why || locked
           ? { reason: why || "Git is busy" }
           : {
-              run: () =>
-                setConfirm({
-                  kind: "rollback",
-                  paths: [...new Set(back.items.map((x) => x.path))],
-                }),
+              run: () => requestRollback(back.items),
             }),
       },
     ];
@@ -448,12 +480,7 @@ export function ChangesPanel({
             icon={<Undo />}
             disabled={locked || !!noRollback}
             {...(noRollback && { reason: noRollback })}
-            onClick={() =>
-              setConfirm({
-                kind: "rollback",
-                paths: [...new Set(target.items.map((c) => c.path))],
-              })
-            }
+            onClick={() => requestRollback(target.items)}
           />
           <IconButton
             size="sm"
@@ -523,11 +550,7 @@ export function ChangesPanel({
                 <strong>Working tree clean</strong>
                 <p>No changes on {branchName}.</p>
                 {!noPush && (
-                  <Button
-                    size="sm"
-                    disabled={locked}
-                    onClick={() => setConfirm({ kind: "push", commit: false })}
-                  >
+                  <Button size="sm" disabled={locked} onClick={() => requestPush(false)}>
                     Push {plural(ahead, "commit")}…
                   </Button>
                 )}
@@ -672,7 +695,11 @@ export function ChangesPanel({
               </span>
             )}
             <span className="changes-commit-meta" aria-live="polite">
-              {included ? `${plural(included, "file")} included` : "No files included"}
+              {stagedNameReason
+                ? "Included file count unavailable"
+                : included
+                  ? `${plural(included, "file")} included`
+                  : "No files included"}
             </span>
           </div>
           <textarea
@@ -707,7 +734,7 @@ export function ChangesPanel({
               size="sm"
               disabled={locked || !!noCommitPush}
               title={noCommitPush}
-              onClick={() => setConfirm({ kind: "push", commit: true })}
+              onClick={() => requestPush(true)}
             >
               Commit and Push…
             </Button>
@@ -732,7 +759,7 @@ export function ChangesPanel({
           }}
         />
       )}
-      {confirm?.kind === "rollback" && (
+      {confirm?.kind === "rollback" && confirm.project === project && (
         <Dialog
           size="sm"
           destructive
@@ -743,7 +770,7 @@ export function ChangesPanel({
               <Button data-autofocus onClick={() => setConfirm(undefined)}>
                 Cancel
               </Button>
-              <Button variant="danger" onClick={() => rollback(confirm.paths)}>
+              <Button variant="danger" onClick={() => rollback(confirm)}>
                 Roll back
               </Button>
             </>
@@ -751,7 +778,7 @@ export function ChangesPanel({
         >
           <p>
             Local changes in these files are lost. They return to the version in HEAD on{" "}
-            {branchName}.
+            {confirm.branch.name ?? "detached HEAD"}.
           </p>
           <ul className="changes-confirm-list">
             {confirm.paths.slice(0, 8).map((path) => (
@@ -761,20 +788,20 @@ export function ChangesPanel({
           </ul>
         </Dialog>
       )}
-      {confirm?.kind === "push" && status && (
+      {confirm?.kind === "push" && confirm.project === project && (
         <Dialog
           size="sm"
           title={
             confirm.commit
-              ? `Commit and push to ${upstream ?? ""}?`
-              : `Push ${plural(ahead, "commit")} to ${upstream ?? ""}?`
+              ? `Commit and push to ${confirm.branch.upstream ?? ""}?`
+              : `Push ${plural(confirm.branch.ahead, "commit")} to ${confirm.branch.upstream ?? ""}?`
           }
-          description={branchName}
+          description={confirm.branch.name ?? "detached HEAD"}
           onClose={() => setConfirm(undefined)}
           footer={
             <>
               <Button onClick={() => setConfirm(undefined)}>Cancel</Button>
-              <Button variant="primary" data-autofocus onClick={() => push(confirm.commit)}>
+              <Button variant="primary" data-autofocus onClick={() => push(confirm)}>
                 {confirm.commit ? "Commit and Push" : "Push"}
               </Button>
             </>
@@ -782,11 +809,11 @@ export function ChangesPanel({
         >
           <p>
             {confirm.commit
-              ? `${amending ? "The amended commit" : "The new commit"} and the ${plural(
-                  ahead,
+              ? `${confirm.commit.amend ? "The amended commit" : "The new commit"} and the ${plural(
+                  confirm.branch.ahead,
                   "earlier commit",
-                )} that ${upstream ?? "the upstream"} does not have yet go there.`
-              : `The commits on ${branchName} that ${upstream ?? "the upstream"} does not have yet go there.`}{" "}
+                )} that ${confirm.branch.upstream ?? "the upstream"} does not have yet go there.`
+              : `The commits on ${confirm.branch.name} that ${confirm.branch.upstream ?? "the upstream"} does not have yet go there.`}{" "}
             Nothing is forced: if the upstream has moved on, the push is refused.
           </p>
         </Dialog>

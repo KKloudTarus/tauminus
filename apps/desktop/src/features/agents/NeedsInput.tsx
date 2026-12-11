@@ -28,7 +28,7 @@ import {
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell }: { shell: Workbench }) {
+export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   const loaded = useSyncExternalStore(
@@ -60,20 +60,22 @@ export function NeedsInputButton({ shell }: { shell: Workbench }) {
   );
   return (
     <>
-      <button
-        type="button"
-        ref={setButton}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        className="inline-flex items-center gap-1 whitespace-nowrap hover:text-foreground"
-        onClick={() => shell.agentActivity.setNeedsInputOpen(!open)}
-      >
-        <AsksInput
-          aria-hidden
-          className={snapshot?.needsInput ? "size-3 text-status-attention" : "size-3"}
-        />
-        {reportedInputLabel(snapshot)}
-      </button>
+      {(!phone || !snapshot?.loaded || snapshot.error || open) && (
+        <button
+          type="button"
+          ref={setButton}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          className="inline-flex items-center gap-1 whitespace-nowrap hover:text-foreground"
+          onClick={() => shell.agentActivity.setNeedsInputOpen(!open)}
+        >
+          <AsksInput
+            aria-hidden
+            className={snapshot?.needsInput ? "size-3 text-status-attention" : "size-3"}
+          />
+          {reportedInputLabel(snapshot)}
+        </button>
+      )}
       {notice.dialog}
       {open && button && <NeedsInputPopover shell={shell} opener={button} />}
     </>

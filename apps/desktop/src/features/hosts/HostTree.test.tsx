@@ -866,7 +866,7 @@ function renderTreeWithSessionInfo(initialOpen?: string) {
             <Menu
               {...props}
               items={[
-                { label: "Share sessionâ€¦", reason: "No relay" },
+                { label: "Share session…", reason: "No relay" },
                 { label: "Session info", icon: <Info />, run: () => setInfoTab(tabId) },
                 { label: "Rename tab", run: rename },
               ]}

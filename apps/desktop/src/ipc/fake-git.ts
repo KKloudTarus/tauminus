@@ -3,6 +3,7 @@
 
 import type {
   GitClient,
+  GitBranchView,
   GitCommitView,
   GitDiffScopeSpec,
   GitDiffView,
@@ -45,6 +46,7 @@ export class FakeGitClient implements GitClient {
   readonly #projects = new Map<string, GitStatusView>();
   readonly #tracked = new Map<string, Set<string>>();
   /** The last commit message per project, for an amend. */
+  #revision = 0;
   readonly #last = new Map<string, string>();
 
   #project(projectId: string): GitStatusView {
@@ -194,20 +196,43 @@ export class FakeGitClient implements GitClient {
     });
   }
 
-  stage(projectId: string, paths: readonly string[]): Promise<void> {
-    return this.#updateIndex(projectId, paths, true);
+  #reviewed(projectId: string, review?: GitBranchView): GitStatusView {
+    const status = this.#project(projectId);
+    const branch = status.branch;
+    if (
+      review &&
+      (review.name !== branch.name ||
+        review.detached !== branch.detached ||
+        review.oid !== branch.oid ||
+        review.upstream !== branch.upstream)
+    ) {
+      throw new SessionCommandError({
+        code: "unavailable",
+        message: "The Git branch, HEAD or upstream changed. Refresh Changes and review again.",
+      });
+    }
+    return status;
   }
 
-  unstage(projectId: string, paths: readonly string[]): Promise<void> {
-    return this.#updateIndex(projectId, paths, false);
+  stage(projectId: string, paths: readonly string[], review?: GitBranchView): Promise<void> {
+    return this.#updateIndex(projectId, paths, true, review);
   }
 
-  #updateIndex(projectId: string, paths: readonly string[], staged: boolean): Promise<void> {
+  unstage(projectId: string, paths: readonly string[], review?: GitBranchView): Promise<void> {
+    return this.#updateIndex(projectId, paths, false, review);
+  }
+
+  #updateIndex(
+    projectId: string,
+    paths: readonly string[],
+    staged: boolean,
+    review?: GitBranchView,
+  ): Promise<void> {
     return Promise.resolve().then(() => {
       if (!paths.length || paths.length > 20_000)
         throw invalid("Select between 1 and 20,000 files");
       paths.forEach(validatePath);
-      const status = this.#project(projectId);
+      const status = this.#reviewed(projectId, review);
       const selected = new Set(paths);
       for (const file of status.entries) {
         if (file.staged === staged || file.origPath === null) continue;
@@ -235,13 +260,23 @@ export class FakeGitClient implements GitClient {
     });
   }
 
-  commit(projectId: string, message: string, amend = false): Promise<GitCommitView> {
+  commit(
+    projectId: string,
+    message: string,
+    amend = false,
+    review?: GitBranchView,
+  ): Promise<GitCommitView> {
     return Promise.resolve().then(() => {
       const text = message.trim();
       if (!text || message.includes("\0") || encoder.encode(message).length > 64 * 1024) {
         throw invalid("Enter a valid commit message");
       }
-      const status = this.#project(projectId);
+      const status = this.#reviewed(projectId, review);
+      if (status.entries.some((e) => e.staged && !e.exactPath)) {
+        throw invalid(
+          "A staged filename cannot be displayed exactly. Unstage it in a terminal before committing or amending.",
+        );
+      }
       if (status.entries.some(({ state }) => state === "conflicted")) {
         throw new SessionCommandError({
           code: "not_allowed",
@@ -272,13 +307,19 @@ export class FakeGitClient implements GitClient {
       status.entries = status.entries.filter(({ staged }) => !staged);
       if (status.branch.upstream !== null && !amend) status.branch.ahead += 1;
       this.#last.set(projectId, text);
-      return { branch: status.branch.name, fileCount, summary: text.split("\n", 1)[0] ?? text };
+      status.branch.oid = (++this.#revision).toString(16).padStart(40, "0");
+      return {
+        oid: status.branch.oid,
+        branch: status.branch.name,
+        fileCount,
+        summary: text.split("\n", 1)[0] ?? text,
+      };
     });
   }
 
-  push(projectId: string): Promise<GitPushView> {
+  push(projectId: string, review?: GitBranchView): Promise<GitPushView> {
     return Promise.resolve().then(() => {
-      const { branch } = this.#project(projectId);
+      const { branch } = this.#reviewed(projectId, review);
       if (branch.upstream === null || branch.name === null) {
         throw new SessionCommandError({
           code: "unavailable",
@@ -319,12 +360,12 @@ export class FakeGitClient implements GitClient {
     });
   }
 
-  rollback(projectId: string, paths: readonly string[]): Promise<void> {
+  rollback(projectId: string, paths: readonly string[], review?: GitBranchView): Promise<void> {
     return Promise.resolve().then(() => {
       if (!paths.length || paths.length > 20_000)
         throw invalid("Select between 1 and 20,000 files");
       paths.forEach(validatePath);
-      const status = this.#project(projectId);
+      const status = this.#reviewed(projectId, review);
       const selected = new Set(paths);
       const chosen = status.entries.filter((file) => selected.has(file.path));
       const refused = chosen.find((file) => file.state !== "modified" && file.state !== "deleted");

@@ -573,7 +573,17 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   };
   const preflight = {
     get: vi.fn<PreflightClient["get"]>(async () => inventory),
-    run: vi.fn<PreflightClient["run"]>(async () => inventory),
+    run: vi.fn<PreflightClient["run"]>(async () => ({
+      ...inventory,
+      probes: ["codex", "opencode"].map((group) => ({
+        group,
+        status: "notFound",
+        reason: null,
+        checkedMs: null,
+        observedMs: null,
+        data: [],
+      })),
+    })),
     setDefaultShell: vi.fn<PreflightClient["setDefaultShell"]>(async () => inventory),
   };
   const agents = new FakeAgents();
@@ -620,6 +630,7 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   expect(preflight.run).not.toHaveBeenCalled();
   await screen.getByRole("button", { name: "Rescan" }).click();
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
+  await expect.element(screen.getByText("2 not installed (Codex, OpenCode)")).toBeVisible();
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {

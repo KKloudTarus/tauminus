@@ -105,7 +105,7 @@ it("includes files with tri-state boxes and stages only what the boxes show on c
   await vi.waitFor(() =>
     expect(toast).toHaveBeenCalledWith("Committed 1 file to main: First line"),
   );
-  expect(stage).toHaveBeenCalledWith("p", ["README.md"]);
+  expect(stage).toHaveBeenCalledWith("p", ["README.md"], expect.objectContaining({ name: "main" }));
   expect(unstage).not.toHaveBeenCalled();
   await expect.element(item("README.md")).not.toBeInTheDocument();
 });
@@ -212,7 +212,7 @@ it("retains commit feedback after closing the panel using the host receipt", asy
   await view.getByRole("button", { name: "Commit", exact: true }).click();
   await vi.waitFor(() => expect(commit).toHaveBeenCalledOnce());
   await view.unmount();
-  finish({ summary: "receipt", branch: "published", fileCount: 9 });
+  finish({ oid: "abcd", summary: "receipt", branch: "published", fileCount: 9 });
   await vi.waitFor(() =>
     expect(toast).toHaveBeenCalledWith("Committed 9 files to published: receipt"),
   );
@@ -312,3 +312,76 @@ it("amends an unpushed commit, then commits and pushes after a review", async ()
     .element(amend)
     .toHaveAccessibleDescription(/already pushed; amending it needs a force push/u);
 });
+
+it("keeps the reviewed branch and HEAD when status refreshes behind an open rollback dialog", async () => {
+  const git = await resolved();
+  const original = await git.status("p", "manual");
+  const { view } = await setup(git);
+  await item("README.md").click();
+  await view
+    .getByRole("toolbar", { name: "Changes actions" })
+    .getByRole("button", { name: "Roll back…" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog).toBeVisible();
+  const changed = { ...original, branch: { ...original.branch, name: "another" } };
+  const status = vi.spyOn(git, "status").mockResolvedValue(changed);
+  const rollback = vi.spyOn(git, "rollback");
+  notifyGitRefresh("p", "editorSaved");
+  await vi.waitFor(() => expect(status).toHaveBeenCalled());
+  await expect.element(dialog.getByText(/on main/u)).toBeVisible();
+  await dialog.getByRole("button", { name: "Roll back", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(rollback).toHaveBeenCalledWith("p", ["README.md"], original.branch),
+  );
+});
+
+it.each([true, false])(
+  "blocks an ambiguous staged filename, including a display-name collision (staged = %s)",
+  async (staged) => {
+    const git = new FakeGitClient();
+    const current = await git.status("p", "manual");
+    current.entries = [
+      {
+        path: "normal.txt",
+        origPath: null,
+        state: "modified",
+        staged: true,
+        exactPath: true,
+      },
+      {
+        path: "unknown",
+        stats: null,
+        origPath: null,
+        state: "added",
+        staged,
+        exactPath: false,
+      },
+    ];
+    if (!staged)
+      current.entries.push({
+        path: "unknown",
+        origPath: null,
+        state: "added",
+        staged: true,
+        exactPath: true,
+        stats: null,
+      });
+    vi.spyOn(git, "status").mockResolvedValue(current);
+    const { view } = await setup(git);
+    await view.getByRole("textbox").fill("Reviewed change");
+    await expect.element(box("normal.txt")).toBeChecked();
+    await expect.element(box("unknown")).toBeDisabled();
+    expect(box("unknown").element()).toMatchObject({ checked: staged, indeterminate: !staged });
+    await expect.element(view.getByText("Included file count unavailable")).toBeVisible();
+    await box("normal.txt").click();
+    expect(box("Changes").element()).toHaveProperty("indeterminate", true);
+    await expect.element(view.getByText("Included file count unavailable")).toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Commit", exact: true })).toBeDisabled();
+    await expect.element(view.getByRole("button", { name: "Commit and Push…" })).toBeDisabled();
+    await expect.element(view.getByRole("checkbox", { name: "Amend" })).toBeDisabled();
+    await expect
+      .element(view.getByText(/A staged filename cannot be displayed exactly/u).last())
+      .toBeVisible();
+  },
+);

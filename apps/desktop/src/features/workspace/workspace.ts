@@ -778,7 +778,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     });
   }
 
-  focusPane(paneId: PaneId): void {
+  /** A control inside the pane can select it while keeping keyboard focus. */
+  focusPane(paneId: PaneId, { focusTerminal = true }: { focusTerminal?: boolean } = {}): void {
     const tab = this.#tabOf(paneId);
     if (!tab) return;
     if (tab.focused !== paneId || this.#snapshot.activeTabId !== tab.id) {
@@ -787,7 +788,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         activeTabId: tab.id,
       });
     }
-    this.terminal(paneId)?.focus();
+    if (focusTerminal) this.terminal(paneId)?.focus();
   }
 
   /** Moves focus to the pane on `side` of the focused one, if there is one. */

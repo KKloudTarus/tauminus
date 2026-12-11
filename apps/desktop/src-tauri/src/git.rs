@@ -84,7 +84,7 @@ impl From<GitFileState> for GitFileStateSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Type)]
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitBranchView {
     name: Option<String>,
@@ -97,6 +97,19 @@ pub(crate) struct GitBranchView {
 
 impl From<GitBranch> for GitBranchView {
     fn from(branch: GitBranch) -> Self {
+        Self {
+            name: branch.name,
+            oid: branch.oid,
+            detached: branch.detached,
+            upstream: branch.upstream,
+            ahead: branch.ahead,
+            behind: branch.behind,
+        }
+    }
+}
+
+impl From<GitBranchView> for GitBranch {
+    fn from(branch: GitBranchView) -> Self {
         Self {
             name: branch.name,
             oid: branch.oid,
@@ -299,6 +312,7 @@ impl From<FileDiff> for GitDiffView {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitCommitView {
+    oid: String,
     summary: String,
     branch: Option<String>,
     file_count: Option<u32>,
@@ -348,9 +362,11 @@ pub(crate) async fn git_stage(
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
     paths: Vec<String>,
+    review: GitBranchView,
 ) -> Result<(), CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    git.stage(&id, &scope, &paths)
+    git.reviewed(review.into())
+        .stage(&id, &scope, &paths)
         .await
         .map_err(CommandError::from)
 }
@@ -362,9 +378,11 @@ pub(crate) async fn git_unstage(
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
     paths: Vec<String>,
+    review: GitBranchView,
 ) -> Result<(), CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    git.unstage(&id, &scope, &paths)
+    git.reviewed(review.into())
+        .unstage(&id, &scope, &paths)
         .await
         .map_err(CommandError::from)
 }
@@ -377,8 +395,10 @@ pub(crate) async fn git_commit(
     project_id: String,
     message: String,
     amend: Option<bool>,
+    review: GitBranchView,
 ) -> Result<GitCommitView, CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
+    let git = git.reviewed(review.into());
     let result = if amend.unwrap_or(false) {
         git.amend(&id, &scope, &message).await
     } else {
@@ -388,6 +408,7 @@ pub(crate) async fn git_commit(
     Ok(GitCommitView {
         summary: result.summary,
         branch: result.branch,
+        oid: result.oid,
         file_count: result.file_count,
     })
 }
@@ -407,9 +428,14 @@ pub(crate) async fn git_push(
     projects: State<'_, ProjectsState>,
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
+    review: GitBranchView,
 ) -> Result<GitPushView, CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    let result = git.push(&id, &scope).await.map_err(CommandError::from)?;
+    let result = git
+        .reviewed(review.into())
+        .push(&id, &scope)
+        .await
+        .map_err(CommandError::from)?;
     Ok(GitPushView {
         branch: result.branch,
         upstream: result.upstream,
@@ -425,9 +451,11 @@ pub(crate) async fn git_rollback(
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
     paths: Vec<String>,
+    review: GitBranchView,
 ) -> Result<(), CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    git.rollback(&id, &scope, &paths)
+    git.reviewed(review.into())
+        .rollback(&id, &scope, &paths)
         .await
         .map_err(CommandError::from)
 }

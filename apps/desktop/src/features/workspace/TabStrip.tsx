@@ -164,13 +164,19 @@ export function TabStrip({ shell, files }: TabStripProps) {
   // The selected tab stays in view, however far the strip scrolled: when
   // the selection changes, when tabs move or are renamed, when the strip
   // narrows with the window, and when a tab grows.
-  const order = tabs.map((t) => `${t.id}\u0000${names.get(t.id) ?? ""}`).join("\u0001");
+  const fileTabs = files?.tabs ?? [];
+  const selectedFile = fileTabs.find((f) => f.selected);
+  const selectedId = selectedFile ? fileTabId(selectedFile.path) : activeTabId;
+  const order = [
+    ...tabs.map((t) => `${t.id}\u0000${names.get(t.id) ?? ""}`),
+    ...fileTabs.map((f) => fileTabId(f.path)),
+  ].join("\u0001");
   useEffect(() => {
     const el = list.current;
-    if (activeTabId === undefined || !el) return undefined;
+    if (selectedId === undefined || !el) return undefined;
     const reveal = () =>
       el
-        .querySelector<HTMLElement>(`[data-tab-wrap="${activeTabId}"]`)
+        .querySelector<HTMLElement>(`[data-tab-wrap="${CSS.escape(selectedId)}"]`)
         ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     reveal();
     if (typeof ResizeObserver === "undefined") return undefined;
@@ -181,14 +187,14 @@ export function TabStrip({ shell, files }: TabStripProps) {
     for (const wrapper of el.querySelectorAll("[data-tab-wrap]")) observer.observe(wrapper);
     return () => observer.disconnect();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- `order` is the trigger: tabs moved or renamed
-  }, [activeTabId, order]);
+  }, [selectedId, order]);
 
   const focusTab = (tabId: string) =>
-    list.current?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${tabId}"]`)?.focus();
+    list.current
+      ?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(tabId)}"]`)
+      ?.focus();
 
   // File tabs come after the terminal tabs in the arrow-key order.
-  const fileTabs = files?.tabs ?? [];
-  const fileShown = fileTabs.some((f) => f.selected);
   const ids = [...tabs.map((t) => t.id), ...fileTabs.map((f) => fileTabId(f.path))];
   const onKeyDown = (event: KeyboardEvent<HTMLElement>, index: number) => {
     const to =
@@ -212,7 +218,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
   return (
     // No line under the strip: tone and space set it apart. Its 8 px gutter
     // is the work area's, so the first tab starts where the pane card does.
-    <div className="flex h-[38px] min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 text-[12px] select-none">
+    <div className="flex h-[38px] min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 pt-1 text-[12px] select-none">
       {/* The strip scrolls inside itself; New tab follows the last tab and
       stays in view at the right edge while the strip scrolls. */}
       <div
@@ -231,7 +237,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
           role="tablist"
           aria-label="Terminal tabs"
           data-testid="tab-strip"
-          className="flex h-7 shrink-0 items-stretch gap-0.5"
+          className="flex h-6 shrink-0 items-stretch gap-0.5"
         >
           {tabs.map((tab, index) => (
             <TabItem
@@ -239,7 +245,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
               shell={shell}
               tab={tab}
               name={names.get(tab.id) || "Terminal"}
-              selected={tab.id === activeTabId && !fileShown}
+              selected={tab.id === selectedId}
               onPick={files?.onHide}
               maximized={maximized === tab.id}
               renaming={renaming === tab.id}

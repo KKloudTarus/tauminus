@@ -9,6 +9,7 @@ import type {
   AgentInputGateView,
   AgentInputGuardView,
   CommandError,
+  ForegroundView,
   ZmodemView,
 } from "./bindings.ts";
 import type { FakeProjects } from "./fake-projects.ts";
@@ -151,7 +152,7 @@ class FakeShell implements TerminalSession {
   /** Waiting on a question's line for its answer, after `ask`. */
   #asking = false;
   /** An agent CLI typed at the prompt (`claude`, `codex`), until `/exit` or Ctrl+C. */
-  #running: string | undefined;
+  #running: ForegroundView["agent"] = null;
   #size: GridSize;
   #ended = false;
   /** After `integrate`: prompts carry OSC 133 marks, as bash's integration. */
@@ -243,7 +244,7 @@ class FakeShell implements TerminalSession {
         this.#line = "";
       } else if (char === "\r" && this.#running) {
         if (this.#line.trim() === "/exit") {
-          this.#running = undefined;
+          this.#running = null;
           this.#print(`\r\n${this.#prompt}`);
         } else {
           this.#print("\r\n> ");
@@ -256,7 +257,7 @@ class FakeShell implements TerminalSession {
       } else if (char === "\u0003") {
         // As a shell does: drop the line and show a new prompt.
         this.#line = "";
-        this.#running = undefined;
+        this.#running = null;
         this.#print(`^C\r\n${this.#prompt}`);
       } else if (char === "\u007f") {
         if (this.#line.length > 0) {
@@ -278,8 +279,8 @@ class FakeShell implements TerminalSession {
 
   async acknowledge(): Promise<void> {}
 
-  async foreground(): Promise<string[]> {
-    return this.#running ? [this.#running] : [];
+  async foreground(): Promise<ForegroundView> {
+    return { running: this.#running !== null, agent: this.#running };
   }
 
   async close(): Promise<void> {
@@ -303,7 +304,7 @@ class FakeShell implements TerminalSession {
       case "claude":
       case "codex":
         // An agent CLI typed by hand: it runs in front of the shell.
-        this.#running = command;
+        this.#running = command === "claude" ? "claude-code" : "codex";
         this.#print(`${command} (fake): type /exit to leave\r\n> `);
         return;
       case "later":

@@ -137,6 +137,7 @@ test.describe("phone touch targets", () => {
   test("keeps controls on the four screens and tab sheet reachable without hover at 44 px or larger", async ({
     page,
   }) => {
+    await page.addInitScript(() => Object.assign(window, { isTauri: true }));
     await page.goto("/");
     const nav = page.getByRole("navigation", { name: "Workspace views" });
     async function checkScreen(screen: string) {

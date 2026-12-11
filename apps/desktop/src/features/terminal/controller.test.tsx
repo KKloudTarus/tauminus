@@ -2446,6 +2446,7 @@ describe("TerminalController completing the command being typed", () => {
     };
     const prompt = "\x1b]133;A\x07\x1b]7;file://db.example/work\x07$ \x1b]133;B\x07";
     await show(prompt + "cat no");
+    await settledSize(controller);
     const opening = controller.complete();
     await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
     scope = { ...scope, project: "replacement" };

@@ -601,6 +601,63 @@ fn attach_terminal(
     (session, send, writer)
 }
 
+#[test]
+fn foreground_ipc_reports_only_activity_and_a_known_badge() {
+    use tauminus_app::SessionManager;
+    use tauminus_app::ports::{Foreground, ForegroundAgent, TerminalStream, Terminator};
+    use tauminus_domain::SessionMeta;
+    use tauri::ipc::Channel;
+    use tokio::sync::mpsc;
+
+    struct Fixture(Foreground);
+    impl Terminator for Fixture {
+        fn terminate(&self) {}
+        fn foreground(&self) -> Foreground {
+            self.0
+        }
+    }
+
+    let (app, _scratch) = app("foreground-fixture");
+    let sessions = app.state::<Arc<SessionManager>>();
+    for (state, running, agent) in [
+        (Foreground::Idle, false, None),
+        (Foreground::Running, true, None),
+        (
+            Foreground::Agent(ForegroundAgent::ClaudeCode),
+            true,
+            Some("claude-code"),
+        ),
+        (
+            Foreground::Agent(ForegroundAgent::OpenCode),
+            true,
+            Some("opencode"),
+        ),
+    ] {
+        let (input, _writer) = mpsc::channel(1);
+        let (_send, events) = mpsc::channel(1);
+        let id = tauri::async_runtime::block_on(async {
+            sessions.attach(
+                sessions.reserve().unwrap(),
+                TerminalStream {
+                    input,
+                    events,
+                    terminator: Box::new(Fixture(state)),
+                },
+                crate::ipc::ChannelSink {
+                    output: Channel::new(|_| Ok(())),
+                    exit: Channel::new(|_| Ok(())),
+                },
+                SessionMeta::local(),
+            )
+        });
+        let args = json!({"id": id.get()});
+        assert_eq!(
+            call(&app, "session_foreground", args).unwrap(),
+            json!({"running": running, "agent": agent})
+        );
+    }
+}
+
 fn save_password_identity(
     app: &App<tauri::test::MockRuntime>,
     master: &str,
@@ -4358,13 +4415,12 @@ fn git_commit_receipt_uses_published_objects_after_external_staging() {
         run_test_git(&root, args);
     }
     let project = git_test_project(&app, &root);
-    let commit = || {
+    let commit = |review: &Value| {
         call(
             &app,
             "git_commit",
-            json!({"projectId":project,"message":"receipt"}),
+            json!({"projectId":project,"message":"receipt","review":review}),
         )
-        .unwrap()
     };
     std::fs::write(root.join("first"), "first").unwrap();
     run_test_git(&root, &["add", "first"]);
@@ -4379,16 +4435,27 @@ fn git_commit_receipt_uses_published_objects_after_external_staging() {
     run_test_git(&root, &["symbolic-ref", "HEAD", "refs/heads/published"]);
     std::fs::write(root.join("second"), "second").unwrap();
     run_test_git(&root, &["add", "second"]);
+    let refused = commit(&shown["branch"]).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("branch, HEAD or upstream changed")
+    );
+    let receipt = commit(&git_test_review(&root)).unwrap();
     assert_eq!(
-        commit(),
-        json!({"summary":"receipt","branch":"published","fileCount":2})
+        receipt,
+        json!({"summary":"receipt","branch":"published","fileCount":2,
+        "oid":String::from_utf8(run_test_git(&root, &["rev-parse", "HEAD"])).unwrap().trim()})
     );
     run_test_git(&root, &["checkout", "--detach", "--quiet"]);
     std::fs::write(root.join("first"), "different").unwrap();
     run_test_git(&root, &["add", "first"]);
+    let receipt = commit(&git_test_review(&root)).unwrap();
     assert_eq!(
-        commit(),
-        json!({"summary":"receipt","branch":null,"fileCount":1})
+        receipt,
+        json!({"summary":"receipt","branch":null,"fileCount":1,
+        "oid":String::from_utf8(run_test_git(&root, &["rev-parse", "HEAD"])).unwrap().trim()})
     );
 }
 
@@ -4414,6 +4481,9 @@ fn git_ipc_round_trips_unborn_index_diffs_and_commit() {
     let run = |command, args| {
         let mut args: Value = args;
         args["projectId"] = json!(project);
+        if matches!(command, "git_stage" | "git_unstage" | "git_commit") {
+            args["review"] = git_test_review(&root);
+        }
         call(&app, command, args)
     };
     // A wildcard path must stage only the file whose name is passed.
@@ -4489,6 +4559,21 @@ fn git_ipc_round_trips_unborn_index_diffs_and_commit() {
         run("git_diff", json!({"path": path})).unwrap()["content"]["kind"],
         "empty"
     );
+}
+
+fn git_test_review(root: &std::path::Path) -> Value {
+    let raw = run_test_git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=no",
+        ],
+    );
+    let status = tauminus_domain::git_status::parse_status(&raw, false).unwrap();
+    json!(crate::git::GitBranchView::from(status.branch))
 }
 
 fn run_test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
@@ -4852,7 +4937,7 @@ fn git_ipc_rejects_directory_operands_and_stages_a_large_selection_atomically() 
         let error = call(
             &app,
             command,
-            json!({ "projectId": id, "paths": ["sub"], "path": "sub" }),
+            json!({ "projectId": id, "review": git_test_review(&root), "paths": ["sub"], "path": "sub" }),
         )
         .unwrap_err();
         assert_eq!(error["code"], "invalid_argument", "{command}");
@@ -4860,7 +4945,7 @@ fn git_ipc_rejects_directory_operands_and_stages_a_large_selection_atomically() 
     let empty = call(
         &app,
         "git_stage",
-        json!({ "projectId": id, "paths": ["empty"] }),
+        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["empty"] }),
     )
     .unwrap_err();
     assert_eq!(empty["code"], "invalid_argument");
@@ -4874,7 +4959,7 @@ fn git_ipc_rejects_directory_operands_and_stages_a_large_selection_atomically() 
         call(
             &app,
             "git_stage",
-            json!({ "projectId": id, "paths": paths })
+            json!({ "projectId": id, "review": git_test_review(&root), "paths": paths })
         )
         .is_err()
     );
@@ -4883,7 +4968,7 @@ fn git_ipc_rejects_directory_operands_and_stages_a_large_selection_atomically() 
     call(
         &app,
         "git_stage",
-        json!({ "projectId": id, "paths": paths }),
+        json!({ "projectId": id, "review": git_test_review(&root), "paths": paths }),
     )
     .unwrap();
     let staged = run_test_git(&root, &["diff", "--cached", "--name-only", "-z"]);
@@ -4940,7 +5025,7 @@ fn git_ipc_worktree_rename_after_refresh_stages_and_unstages_both_sides() {
     call(
         &app,
         "git_stage",
-        json!({ "projectId": id, "paths": ["renamed.txt"] }),
+        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["renamed.txt"] }),
     )
     .unwrap();
     assert_eq!(
@@ -4950,7 +5035,7 @@ fn git_ipc_worktree_rename_after_refresh_stages_and_unstages_both_sides() {
     call(
         &app,
         "git_unstage",
-        json!({ "projectId": id, "paths": ["renamed.txt"] }),
+        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["renamed.txt"] }),
     )
     .unwrap();
     assert_eq!(
@@ -4987,7 +5072,7 @@ fn git_ipc_linked_worktree_refuses_pending_merge_and_resumes_normal_commands_aft
         let error = call(
             &app,
             "git_commit",
-            json!({ "projectId": id, "message": "ordinary" }),
+            json!({ "projectId": id, "review": git_test_review(root), "message": "ordinary" }),
         )
         .unwrap_err();
         assert_eq!(error["code"], "not_allowed");
@@ -5020,25 +5105,25 @@ fn git_ipc_linked_worktree_refuses_pending_merge_and_resumes_normal_commands_aft
         call(
             &app,
             "git_stage",
-            json!({ "projectId": id, "paths": ["base"] }),
+            json!({ "projectId": id, "review": git_test_review(root), "paths": ["base"] }),
         )
         .unwrap();
         call(
             &app,
             "git_unstage",
-            json!({ "projectId": id, "paths": ["base"] }),
+            json!({ "projectId": id, "review": git_test_review(root), "paths": ["base"] }),
         )
         .unwrap();
         call(
             &app,
             "git_stage",
-            json!({ "projectId": id, "paths": ["base"] }),
+            json!({ "projectId": id, "review": git_test_review(root), "paths": ["base"] }),
         )
         .unwrap();
         call(
             &app,
             "git_commit",
-            json!({ "projectId": id, "message": "ordinary" }),
+            json!({ "projectId": id, "review": git_test_review(root), "message": "ordinary" }),
         )
         .unwrap();
     }
@@ -5075,7 +5160,7 @@ fn git_ipc_retargets_a_symlink_without_reusing_a_cached_checkout() {
     call(
         &app,
         "git_stage",
-        json!({ "projectId": id, "paths": ["file"] }),
+        json!({ "projectId": id, "review": git_test_review(&alias), "paths": ["file"] }),
     )
     .unwrap();
     assert!(refresh()["repoRoot"].as_str().unwrap().ends_with("/second"));
@@ -5128,11 +5213,11 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
     let invalid = call(
         &app,
         "git_stage",
-        json!({ "projectId": id, "paths": ["only\u{fffd}.txt"] }),
+        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
     )
     .unwrap_err();
     assert_eq!(invalid["code"], "invalid_argument");
-    call(&app, "git_stage", json!({ "projectId": id, "paths": [lossy, ":(top)a*.txt", "C:notes.txt", "dir\\file.txt", "\\lead.txt"] })).unwrap();
+    call(&app, "git_stage", json!({ "projectId": id, "review": git_test_review(&root), "paths": [lossy, ":(top)a*.txt", "C:notes.txt", "dir\\file.txt", "\\lead.txt"] })).unwrap();
     assert_eq!(
         run_test_git(&root, &["ls-files", "-z"]),
         format!(":(top)a*.txt\0C:notes.txt\0\\lead.txt\0{lossy}\0dir\\file.txt\0").as_bytes(),
@@ -5458,7 +5543,7 @@ fn git_ipc_commit_drains_a_verbose_hook_before_observing_its_exit() {
     let commit = call(
         &app,
         "git_commit",
-        json!({ "projectId": id, "message": "verbose hook" }),
+        json!({ "projectId": id, "review": git_test_review(&root), "message": "verbose hook" }),
     )
     .unwrap();
     assert_eq!(commit["summary"], "verbose hook");
@@ -5517,7 +5602,7 @@ fn git_ipc_refuses_resolved_conflicts_until_their_operation_finishes() {
         call(
             &app,
             "git_commit",
-            json!({ "projectId": id, "message": "ordinary" }),
+            json!({ "projectId": id, "review": git_test_review(&root), "message": "ordinary" }),
         )
         .unwrap_err()
     };

@@ -188,13 +188,16 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  margin-top: var(--tm-space-1);
+  width: 100%;
+  margin-top: 6px;
   padding: 0 6px;
   font-size: 13px;
   text-align: left;
   min-width: 0;
   flex-shrink: 0;
+}
+.tm-phone-frame .inspector-root {
+  margin-top: 0;
 }
 .inspector-root:hover {
   background: var(--tm-hover);
@@ -285,16 +288,16 @@
   color: var(--tm-dim);
 }
 .inspector-tree {
+  position: relative;
   overflow: auto;
   min-height: 0;
   flex: 1;
 }
-/* The reference's JetBrains-style rows: 22 px, flat full-width tints, 13 px names. */
+/* The virtualizer supplies the row height for the current frame. */
 .inspector-row {
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
   position: relative;
   padding-right: 6px;
   font-size: 13px;

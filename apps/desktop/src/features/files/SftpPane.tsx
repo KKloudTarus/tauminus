@@ -48,7 +48,7 @@ function sortEntries(entries: readonly EntryView[], key: Column, asc: boolean) {
  * A root as people read it: Windows' long-path prefix is not shown
  * (`\\?\C:\` reads `C:`, `\\?\UNC\srv\share` reads `\\srv\share`).
  */
-export function rootLabel(root: string): string {
+function rootLabel(root: string): string {
   const unc = /^\\\\[?.]\\UNC\\/u;
   const clean = unc.test(root) ? "\\\\" + root.replace(unc, "") : root.replace(/^\\\\[?.]\\/u, "");
   return /^[A-Za-z]:[\\/]$/u.test(clean)

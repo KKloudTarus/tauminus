@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Page } from "@playwright/test";
-import type { GitStatusEntryView } from "../../src/ipc/git.ts";
+import type { GitBranchView, GitStatusEntryView } from "../../src/ipc/git.ts";
 
 import type { FakeGitFixture as Repository } from "../../src/ipc/fake-git.ts";
 declare global {
@@ -44,6 +44,26 @@ export async function demoRepository(page: Page, root: string, original: string)
     if (project !== "project-1" || paths.some((file) => file !== path))
       throw Error("Unexpected demo target");
   };
+  const branch = async (): Promise<GitBranchView> => {
+    const name = (await git("branch", "--show-current")).trim() || null;
+    return {
+      name,
+      oid: (await git("rev-parse", "HEAD")).trim(),
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      detached: name === null,
+    };
+  };
+  const verifyReview = async (review: GitBranchView) => {
+    const current = await branch();
+    if (
+      review.name !== current.name ||
+      review.oid !== current.oid ||
+      review.upstream !== current.upstream
+    )
+      throw Error("The Git branch, HEAD or upstream changed. Refresh Changes and review again.");
+  };
   let finishSave!: () => void;
   let observe!: () => void;
   const observedPendingSave = new Promise<void>((resolve) => {
@@ -78,14 +98,7 @@ export async function demoRepository(page: Page, root: string, original: string)
         entries,
         truncated: false,
         stale: false,
-        branch: {
-          name: "main",
-          oid: (await git("rev-parse", "HEAD")).trim(),
-          upstream: null,
-          ahead: 0,
-          behind: 0,
-          detached: false,
-        },
+        branch: await branch(),
       };
     },
     diff: async (project, file, scope) => {
@@ -125,19 +138,23 @@ export async function demoRepository(page: Page, root: string, original: string)
         },
       };
     },
-    stage: async (project, paths) => {
+    stage: async (project, paths, review) => {
+      await verifyReview(review);
       verify(project, paths);
       await git("add", "--", ...paths);
     },
-    unstage: async (project, paths) => {
+    unstage: async (project, paths, review) => {
+      await verifyReview(review);
       verify(project, paths);
       await git("restore", "--staged", "--", ...paths);
     },
-    commit: async (project, message, amend = false) => {
+    commit: async (project, message, amend, review) => {
+      await verifyReview(review);
       verify(project);
       await git("commit", "--quiet", ...(amend ? ["--amend"] : []), "-m", message);
       return {
-        branch: "main",
+        oid: (await git("rev-parse", "HEAD")).trim(),
+        branch: review.name,
         fileCount: 1,
         summary: (await git("log", "-1", "--format=%s")).trimEnd(),
       };
@@ -151,7 +168,8 @@ export async function demoRepository(page: Page, root: string, original: string)
       verify(project);
       return (await git("log", "-1", "--format=%B")).replace(/\n+$/u, "");
     },
-    rollback: async (project, paths) => {
+    rollback: async (project, paths, review) => {
+      await verifyReview(review);
       verify(project, paths);
       await git("restore", "--source=HEAD", "--staged", "--worktree", "--", ...paths);
     },

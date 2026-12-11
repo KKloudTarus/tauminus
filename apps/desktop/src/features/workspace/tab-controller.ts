@@ -52,6 +52,7 @@ import {
   type TabPlace,
   placeKey,
   localSpec,
+  plainSshSpec,
   specFor,
   sessionHost,
 } from "@/features/workspace/session-place.ts";
@@ -1079,10 +1080,27 @@ export class TabController {
         return this.#app.say({ ok: false, reason: NO_ROOM[direction] });
       }
     }
+    // The agent's launch is single-use. Split opens a shell beside it in the same place.
+    const spec = this.#app.workspace.focusedSpec();
+    let sibling: SessionSpec | undefined;
+    if (spec?.kind === "plain-agent") {
+      const project = spec.project ?? HOME_PROJECT;
+      const folder = spec.folder ? { folder: spec.folder } : {};
+      if (spec.hostId === null) {
+        sibling = { kind: "local", project, ...folder };
+      } else {
+        const host = this.#app.hosts
+          .getSnapshot()
+          .view.hosts.find((item) => item.id === spec.hostId);
+        const ssh = host && plainSshSpec(host);
+        if (!ssh) return this.#app.say({ ok: false, reason: "The saved SSH host is unavailable." });
+        sibling = { ...ssh, ...(project !== HOME_PROJECT && { project }), ...folder };
+      }
+    }
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
       this.#app.setState({ ...this.#state, maximized: undefined });
-    return this.opened(this.#app.workspace.split(direction));
+    return this.opened(this.#app.workspace.split(direction, sibling));
   }
 
   opened(opened: Opened): Opened {

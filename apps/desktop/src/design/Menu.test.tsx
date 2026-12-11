@@ -316,15 +316,20 @@ describe("Menu keyboard and reasons", () => {
     expect(document.activeElement).toBe(anchor.element());
   });
 
-  it("shows both the hint and the reason of an item", async () => {
+  it("shows the reason and shortcut when a menu opens from the keyboard", async () => {
     const screen = await render(
       <Custom items={[{ label: "Paste", hint: "Ctrl+V", reason: "Clipboard is empty" }]} />,
     );
-    await screen.getByRole("button", { name: "Actions" }).click();
+    screen.getByRole("button", { name: "Actions" }).element().focus();
+    await userEvent.keyboard("{Enter}");
     await expect.poll(menu).not.toBeNull();
     const item = screen.getByRole("menuitem", { name: "Paste", exact: true }).element();
-    expect(item.textContent).toContain("Clipboard is empty");
-    expect(item.textContent).toContain("Ctrl+V");
+    const notes = [...item.querySelectorAll("small")];
+    expect(notes.map((note) => note.textContent)).toEqual(["Clipboard is empty", "Ctrl+V"]);
+    for (const note of notes) {
+      expect(note.getBoundingClientRect().height).toBeGreaterThan(10);
+      expect(note.scrollWidth).toBeLessThanOrEqual(note.clientWidth + 1);
+    }
     expect(item.getAttribute("aria-disabled")).toBe("true");
     await expect
       .element(screen.getByRole("menuitem", { name: "Paste", exact: true }))

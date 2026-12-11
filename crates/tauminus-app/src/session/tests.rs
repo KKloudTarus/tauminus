@@ -2782,13 +2782,13 @@ async fn closing_an_agent_session_that_waits_for_its_tap_ends_it_at_once() {
 
 /// A terminator that says what runs in front of its shell.
 #[derive(Debug)]
-struct Running(Vec<String>);
+struct Running(Foreground);
 
 impl Terminator for Running {
     fn terminate(&self) {}
 
-    fn foreground(&self) -> Vec<String> {
-        self.0.clone()
+    fn foreground(&self) -> Foreground {
+        self.0
     }
 }
 
@@ -2800,7 +2800,9 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
     let stream = TerminalStream {
         input: input_tx,
         events,
-        terminator: Box::new(Running(vec!["claude".to_owned()])),
+        terminator: Box::new(Running(Foreground::Agent(
+            crate::ports::ForegroundAgent::ClaudeCode,
+        ))),
     };
     let id = h.sessions.attach(
         h.sessions.reserve().unwrap(),
@@ -2808,7 +2810,10 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
         h.sink.clone(),
         SessionMeta::local(),
     );
-    assert_eq!(h.sessions.foreground(id).await.unwrap(), ["claude"]);
+    assert_eq!(
+        h.sessions.foreground(id).await.unwrap(),
+        Foreground::Agent(crate::ports::ForegroundAgent::ClaudeCode)
+    );
     events_tx
         .send(TerminalEvent::Exited { code: Some(0) })
         .await

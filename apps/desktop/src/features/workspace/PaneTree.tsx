@@ -486,7 +486,7 @@ function TerminalPane({
   const controller = workspace.terminal(paneId);
   const paneName = useSyncExternalStore(workspace.subscribe, () => workspace.paneName(paneId));
   const shares = shell ? sharesOf(shell) : undefined;
-  const shared = useSyncExternalStore(
+  const sharePreview = useSyncExternalStore(
     shares?.subscribe ?? noSubscribe,
     () => shares?.get(paneId)?.active === true,
   );
@@ -505,8 +505,9 @@ function TerminalPane({
     () => broadcast?.has(paneId) ?? false,
   );
 
+  const pane = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (focused) controller?.focus();
+    if (focused && !pane.current?.contains(document.activeElement)) controller?.focus();
   }, [focused, controller]);
 
   if (!controller) {
@@ -516,13 +517,14 @@ function TerminalPane({
   const hidden = filling !== undefined && !fills;
   return (
     <section
+      ref={pane}
       aria-label={paneName || title || "Terminal"}
       data-pane-id={paneId}
       data-focused={focused}
       data-guarded={guarded}
       data-broadcast={broadcasting}
       data-maximized={fills}
-      data-shared={shared}
+      data-share-preview={sharePreview}
       inert={hidden}
       className={cx(
         // A card: rounded, no border; the space around it sets it apart.
@@ -531,13 +533,13 @@ function TerminalPane({
         fills ? "absolute inset-0 z-10" : "relative h-full",
         hidden && "invisible",
         split && !focused && !fills && "pane-dim",
-        // A shared pane: a teal outline inside the card, the share bar on top.
-        shared &&
+        // Outline the pane whose sharing options are being previewed.
+        sharePreview &&
           "after:pointer-events-none after:absolute after:inset-0 after:z-[3] after:rounded-[inherit] after:border after:border-[var(--tm-share)]",
       )}
       onPointerDown={() => workspace.focusPane(paneId)}
       onFocusCapture={() => {
-        if (!focused) workspace.focusPane(paneId);
+        if (!focused) workspace.focusPane(paneId, { focusTerminal: false });
       }}
     >
       {shell && <ShareBar shell={shell} tabId={tabId} paneId={paneId} />}
@@ -569,7 +571,7 @@ function TerminalPane({
       <PaneSize terminal={controller.terminal} />
       {split && !hidden && (onMaximize || onClosePane) && (
         <PaneControls
-          shared={shared}
+          sharePreview={sharePreview}
           paneId={paneId}
           maximized={fills}
           onMaximize={onMaximize}
@@ -588,14 +590,14 @@ const noSubscribe = (): (() => void) => () => {};
  * screen always does. Only tabs of two or more panes have them.
  */
 function PaneControls({
-  shared,
+  sharePreview,
   paneId,
   maximized,
   onMaximize,
   onClosePane,
 }: {
   /** Below the share bar, when the pane has one. */
-  shared: boolean;
+  sharePreview: boolean;
   paneId: PaneId;
   maximized: boolean;
   onMaximize: ((paneId: PaneId) => void) | undefined;
@@ -605,7 +607,7 @@ function PaneControls({
     <div
       data-pane-controls
       className={cx(
-        shared ? "top-8" : "top-1.5",
+        sharePreview ? "top-8" : "top-1.5",
         "absolute right-1.5 z-20 flex gap-0.5 rounded-[var(--tm-radius-sm)] bg-terminal",
         "pointer-events-none opacity-0 transition-opacity motion-reduce:transition-none",
         "group-focus-within/pane:pointer-events-auto group-focus-within/pane:opacity-100",

@@ -537,7 +537,7 @@ describe("TabStrip", () => {
     expect(labels.filter((l) => !/Recording|Captured|Upload|Cancel/u.test(l))).toEqual([
       "Maximize Pane",
       "Close Pane",
-      "Share Session…",
+      "Share Session Preview…",
       "Session Info",
       "Close",
       "Close Other Tabs",
@@ -649,13 +649,13 @@ describe("TabStrip", () => {
     await expect.element(page.getByRole("region", { name: "build" })).toBeInTheDocument();
   });
 
-  it("shares a session in this window only: scope and expiry first, then bar, tab mark and status", async () => {
+  it("previews session sharing without publishing links, sending invitations or reporting viewers", async () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
     await strip().getByRole("button", { name: "More actions for Terminal" }).click();
     await page.getByRole("menuitem", { name: /Share Session/u }).click();
-    const dialog = page.getByRole("dialog", { name: "Share session" });
+    const dialog = page.getByRole("dialog", { name: "Session sharing preview" });
     await expect.element(dialog.getByRole("radio", { name: /From now on/u })).toBeChecked();
     await dialog.getByRole("radio", { name: /From the start of the session/u }).click();
     await expect.element(dialog.getByText(/Earlier output can contain secrets/u)).toBeVisible();
@@ -666,13 +666,18 @@ describe("TabStrip", () => {
         buffer.getLine(i)?.translateToString(true),
       ).join("\n");
     };
-    await dialog.getByRole("button", { name: "Start sharing" }).click();
+    await expect
+      .element(
+        dialog.getByText(/Live viewing, share links and invitations require a connected relay/u),
+      )
+      .toBeVisible();
+    await dialog.getByRole("button", { name: "Start preview" }).click();
     await expect
       .element(dialog.getByTestId("share-scope"))
-      .toHaveTextContent("Viewers see: Whole session");
+      .toHaveTextContent("Output scope: Whole session");
 
     // Invite: accents ignored, chips, and an email outside the team is refused.
-    const invite = dialog.getByRole("combobox", { name: "Invite" });
+    const invite = dialog.getByRole("combobox", { name: "Example contacts" });
     await invite.fill("thao");
     await expect.element(dialog.getByRole("option", { name: /Thảo/u })).toBeVisible();
     await userEvent.keyboard("{Enter}");
@@ -681,25 +686,30 @@ describe("TabStrip", () => {
     await userEvent.keyboard(",");
     await expect
       .element(dialog.getByRole("alert"))
-      .toHaveTextContent("Not on this team. Send them the link instead.");
+      .toHaveTextContent("Choose an example team member for this preview.");
     await invite.fill("");
-    await dialog.getByRole("button", { name: "Invite", exact: true }).click();
-    await expect.element(dialog.getByText("Thảo joined as viewer")).toBeVisible();
+    await dialog.getByRole("button", { name: "Add to preview", exact: true }).click();
+    await expect.element(dialog.getByText("Added Thảo to the preview.")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Copy link" }).query()).toBeNull();
+    expect(dialog.element().textContent).not.toMatch(/https:\/\/|is viewing|joined as/u);
+    await expect.element(dialog.getByText("Example contact", { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "Done" }).click();
 
-    // The pane's bar, the tab's mark with one viewer, the status bar item.
-    const bar = page.getByRole("region", { name: "Session sharing" });
+    // The pane, tab and status bar all identify the local preview.
+    const bar = page.getByRole("region", { name: "Session sharing preview" });
     await expect.element(bar).toBeVisible();
-    await expect.element(bar.getByText("Thảo is viewing")).toBeVisible();
-    expect(document.querySelector('[data-pane-id][data-shared="true"]')).not.toBeNull();
-    await expect.element(strip().getByTestId("share-mark")).toHaveTextContent("1");
-    await expect.element(page.getByRole("button", { name: "Sharing 1 session" })).toBeVisible();
+    await expect.element(bar.getByText("Sharing preview", { exact: true })).toBeVisible();
+    expect(document.querySelector('[data-pane-id][data-share-preview="true"]')).not.toBeNull();
+    await expect
+      .element(strip().getByTestId("share-mark"))
+      .toHaveAccessibleName("Local sharing preview");
+    await expect.element(page.getByRole("button", { name: "1 sharing preview" })).toBeVisible();
     // Nothing was written into the terminal.
     expect(screen()).not.toMatch(/shar/iu);
 
-    await bar.getByRole("button", { name: "Stop sharing" }).click();
+    await bar.getByRole("button", { name: "End preview" }).click();
     await expect.element(bar).not.toBeInTheDocument();
-    expect(page.getByRole("button", { name: "Sharing 1 session" }).query()).toBeNull();
+    expect(page.getByRole("button", { name: "1 sharing preview" }).query()).toBeNull();
   });
 
   it("maximises the focused pane from the menu and restores the panes", async () => {
@@ -876,7 +886,9 @@ describe("TabStrip", () => {
     await expect.element(menu).toBeVisible();
     const infoItem = menu.getByRole("menuitem", { name: /Session Info/u });
     // The first item that can run takes focus; Session Info is the one after it.
-    await expect.element(menu.getByRole("menuitem", { name: "Share Session…" })).toHaveFocus();
+    await expect
+      .element(menu.getByRole("menuitem", { name: "Share Session Preview…" }))
+      .toHaveFocus();
     await userEvent.keyboard("{ArrowDown}");
     await expect.element(infoItem).toHaveFocus();
     await userEvent.keyboard("{Enter}");

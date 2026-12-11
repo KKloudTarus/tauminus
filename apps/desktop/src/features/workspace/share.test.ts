@@ -3,17 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import {
-  ShareStore,
-  TEAM,
-  inviteMatches,
-  newShare,
-  resolveInvitee,
-  shareAct,
-  shareLine,
-  shareMark,
-  sharingStatus,
-} from "./share.ts";
+import { ShareStore, TEAM, inviteMatches, resolveInvitee, sharingStatus } from "./share.ts";
 
 describe("share", () => {
   it("finds team members by name or email with accents ignored", () => {
@@ -24,34 +14,36 @@ describe("share", () => {
 
   it("refuses an email outside the team, a name taken twice and a name that matches none", () => {
     expect(resolveInvitee("someone@else.org", TEAM, [])).toEqual({
-      error: "Not on this team. Send them the link instead.",
+      error: "Choose an example team member for this preview.",
     });
-    expect(resolveInvitee("Linh", TEAM, ["Linh"])).toEqual({ error: "Linh is already invited" });
+    expect(resolveInvitee("Linh", TEAM, ["Linh"])).toEqual({
+      error: "Linh is already in the preview",
+    });
     expect(resolveInvitee("zz", TEAM, [])).toEqual({ error: "No team member matches “zz”" });
     expect(resolveInvitee("  ", TEAM, [])).toBeNull();
     expect(resolveInvitee("quang@example.com", TEAM, [])).toEqual({ member: TEAM[2] });
   });
 
-  it("hands control over on a request and takes it back", () => {
-    let s = shareAct(newShare("pane-1"), { t: "invite", name: "Linh", role: "control" });
-    expect(shareLine(s)).toBe("Linh is viewing");
-    s = shareAct(s, { t: "request", name: "Linh" });
-    expect(shareMark([s])).toEqual({
-      viewers: 1,
-      pending: true,
-      tip: "Linh is viewing. Linh requested control.",
+  it("keeps proposed invites and roles local and clears them when the preview ends", () => {
+    const store = new ShareStore();
+    store.start("pane-1", { scope: "now", linkExpiry: "1h" });
+    store.act("pane-1", { t: "invite", name: "Linh", role: "view" });
+    store.act("pane-1", { t: "invite", name: "Linh", role: "control" });
+    expect(store.get("pane-1")).toEqual({
+      active: true,
+      scope: "now",
+      linkExpiry: "1h",
+      invitees: [{ name: "Linh", role: "view" }],
     });
-    s = shareAct(s, { t: "allow", name: "Linh" });
-    expect(s.controller).toBe("Linh");
-    expect(shareLine(s)).toBe("Linh has control");
-    s = shareAct(s, { t: "take-back" });
-    s = shareAct(s, { t: "end" });
-    expect(s.active).toBe(false);
-    expect(s.ended).toBe("Sharing ended. 1 participant disconnected");
-    expect(shareMark([s])).toBeNull();
+    store.act("pane-1", { t: "role", name: "Linh", role: "control" });
+    expect(store.get("pane-1")?.invitees).toEqual([{ name: "Linh", role: "control" }]);
+    store.act("pane-1", { t: "end" });
+    store.act("pane-1", { t: "invite", name: "Minh", role: "view" });
+    expect(store.get("pane-1")).toMatchObject({ active: false, invitees: [] });
+    expect(store.active()).toEqual([]);
   });
 
-  it("keeps the shares of a window and counts the live ones", () => {
+  it("keeps independent previews for each pane in the window", () => {
     const store = new ShareStore();
     let calls = 0;
     store.subscribe(() => calls++);
@@ -60,7 +52,7 @@ describe("share", () => {
     expect(store.get("pane-1")).toMatchObject({ scope: "start", linkExpiry: "7d", active: true });
     store.act("pane-2", { t: "end" });
     expect(store.active()).toEqual(["pane-1"]);
-    expect(sharingStatus(store.active().length)).toBe("Sharing 1 session");
+    expect(sharingStatus(store.active().length)).toBe("1 sharing preview");
     expect(calls).toBe(3);
   });
 });

@@ -18,7 +18,7 @@ export interface LineMarker {
   dispose(): void;
 }
 
-export interface CommandBlock {
+interface CommandBlock {
   readonly id: number;
   /** Where the typed command starts: its line and column. */
   readonly command: LineMarker;
@@ -47,7 +47,7 @@ interface Open {
   sent?: string | undefined;
 }
 
-export interface BlockDeps {
+interface BlockDeps {
   /** A marker on the cursor's line. */
   mark(): LineMarker | undefined;
   cursorX(): number;
@@ -57,7 +57,7 @@ export interface BlockDeps {
 }
 
 /** Blocks kept per pane; older ones drop, as the scrollback does. */
-export const MAX_BLOCKS = 500;
+const MAX_BLOCKS = 500;
 
 export class BlockTracker {
   readonly #deps: BlockDeps;

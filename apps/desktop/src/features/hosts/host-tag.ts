@@ -19,7 +19,7 @@ export const TAG_COLOR_NAME: Record<TagColor, string> = {
   blue: "Blue",
   purple: "Purple",
 };
-export const TAG_MAX = 12;
+const TAG_MAX = 12;
 export const TAG_SETTING = "connections.tag";
 export const TAG_COLOR_SETTING = "connections.tagColor";
 
@@ -34,7 +34,7 @@ export interface OwnTag {
   color?: string | undefined;
 }
 
-export const isTagColor = (value: unknown): value is TagColor =>
+const isTagColor = (value: unknown): value is TagColor =>
   typeof value === "string" && (TAG_COLORS as readonly string[]).includes(value);
 
 /** The tag a host row shows, or `null` for none. O(1). */

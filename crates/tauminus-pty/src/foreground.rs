@@ -1,70 +1,128 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The programs a local terminal runs in front of its shell, so the view can
-//! show the mark of an agent CLI started by hand in a plain shell (`claude`
-//! typed at a prompt). Read only when the view asks; nothing here polls.
-//!
-//! - Windows: every process below the shell, from one Toolhelp snapshot.
-//! - Linux: the terminal's foreground process group leader, from `/proc`,
-//!   unless that is the shell itself.
-//! - Other systems: nothing yet.
-//!
-//! Names are file names without a directory or `.exe`, lower case on
-//! Windows, where names ignore case. A name is only ever compared with
-//! the names of known CLIs; no argument beyond the program is returned.
+//! Foreground activity in a local terminal, sampled only when asked.
+//! Windows inspects descendants' executable names. Linux inspects the
+//! foreground group leader's executable and, for known interpreters only,
+//! its script entry point. Only the closed set of badge identifiers leaves here.
 
+#[cfg(any(windows, test))]
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(any(target_os = "linux", test))]
+use std::io::{BufRead, BufReader, Read};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+#[cfg(any(windows, target_os = "linux", test))]
+use tauminus_app::ports::{Foreground, ForegroundAgent};
 
-/// The programs under `shell` on Windows, nearest first. O(p) in the
-/// number of processes on the system.
+#[cfg(any(windows, target_os = "linux", test))]
+fn agent(name: &str) -> Option<ForegroundAgent> {
+    use ForegroundAgent::{ClaudeCode, Codex, Cursor, GeminiCli, Hermes, Omp, OpenCode, Pi};
+    Some(match name {
+        "claude" => ClaudeCode,
+        "codex" => Codex,
+        "opencode" => OpenCode,
+        "gemini" => GeminiCli,
+        "hermes" => Hermes,
+        "omp" => Omp,
+        "pi" => Pi,
+        "cursor-agent" => Cursor,
+        _ => return None,
+    })
+}
+
 #[cfg(windows)]
-pub(crate) fn below(shell: u32) -> Vec<String> {
+pub(crate) fn below(shell: u32) -> Foreground {
     descendants(&processes(), shell)
 }
 
-/// The foreground group's program on Linux, `leader` being the terminal's
-/// foreground process group and `shell` the shell's pid. O(1) file reads.
 #[cfg(target_os = "linux")]
-pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Vec<String> {
-    let Some(leader) = leader.filter(|&leader| leader > 0 && Some(leader) != shell) else {
-        return Vec::new();
+pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Foreground {
+    let Some(pid) = leader.filter(|&pid| pid > 0 && Some(pid) != shell) else {
+        return Foreground::Idle;
     };
-    let cmdline = std::fs::read(format!("/proc/{leader}/cmdline")).unwrap_or_default();
-    let comm = std::fs::read_to_string(format!("/proc/{leader}/comm")).unwrap_or_default();
-    from_cmdline(&cmdline, comm.trim())
+    let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
+        return Foreground::Running;
+    };
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    classify(name, || std::fs::File::open(dir.join("cmdline")).ok())
 }
 
-/// Names a Linux process goes by: its `comm`, then the file names of its
-/// first two arguments, since an interpreter (`node`) runs a CLI's script
-/// as its first argument. Each name once, in that order.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(dead_code, reason = "read on Linux only")
-)]
-fn from_cmdline(cmdline: &[u8], comm: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let words = cmdline
-        .split(|&byte| byte == 0)
-        .filter(|word| !word.is_empty())
-        .take(2)
-        .map(|word| file_name(&String::from_utf8_lossy(word)));
-    for name in std::iter::once(comm.to_owned()).chain(words) {
-        if !name.is_empty() && !name.starts_with('-') && !names.contains(&name) {
-            names.push(name);
-        }
+/// Only a supported interpreter may use its first script argument to identify an agent.
+/// An ordinary executable's operands are never read, even if one happens to name an agent.
+#[cfg(any(target_os = "linux", test))]
+fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
+    if let Some(found) = agent(name) {
+        return Foreground::Agent(found);
     }
-    names
+    let python = name == "python"
+        || name == "python3"
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
+    if !matches!(name, "node" | "nodejs" | "bun") && !python {
+        return Foreground::Running;
+    }
+    let Some(input) = cmdline() else {
+        return Foreground::Running;
+    };
+    // Two Linux paths plus their delimiters. A missing or truncated script isn't a match.
+    let mut input = BufReader::new(input.take(2 * 4096 + 2));
+    let mut script = Vec::new();
+    if input.skip_until(0).is_err()
+        || input.read_until(0, &mut script).is_err()
+        || script.pop() != Some(0)
+    {
+        return Foreground::Running;
+    }
+    let Some(path) = std::str::from_utf8(&script)
+        .ok()
+        .filter(|s| !s.starts_with('-'))
+        .map(Path::new)
+    else {
+        return Foreground::Running;
+    };
+    let found = if python {
+        path.ends_with("bin/hermes")
+            .then_some(ForegroundAgent::Hermes)
+    } else {
+        // The same Node package entry points used by host installation inventory.
+        [
+            (
+                "node_modules/@anthropic-ai/claude-code/cli.js",
+                ForegroundAgent::ClaudeCode,
+            ),
+            (
+                "node_modules/@openai/codex/bin/codex.js",
+                ForegroundAgent::Codex,
+            ),
+            (
+                "node_modules/opencode-ai/bin/opencode",
+                ForegroundAgent::OpenCode,
+            ),
+            (
+                "node_modules/@google/gemini-cli/dist/index.js",
+                ForegroundAgent::GeminiCli,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
+        .or_else(|| {
+            let parent = path.parent()?;
+            if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
+                return None;
+            }
+            let id = agent(path.file_name()?.to_str()?)?;
+            (id != ForegroundAgent::Hermes).then_some(id)
+        })
+    };
+    found.map_or(Foreground::Running, Foreground::Agent)
 }
 
-/// The processes below `root`, by `(pid, parent pid, file name)`, nearest
-/// first. A pid listed twice, or a parent loop from a reused pid, is
-/// visited once. O(p) for p processes.
-#[cfg_attr(
-    not(any(test, windows)),
-    expect(dead_code, reason = "read on Windows only")
-)]
-fn descendants(processes: &[(u32, u32, String)], root: u32) -> Vec<String> {
+/// The nearest recognized descendant wins. Ordinary children keep the watch running.
+#[cfg(any(windows, test))]
+fn descendants(processes: &[(u32, u32, String)], root: u32) -> Foreground {
     let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
     for (at, &(pid, parent, _)) in processes.iter().enumerate() {
         if pid != parent {
@@ -73,32 +131,28 @@ fn descendants(processes: &[(u32, u32, String)], root: u32) -> Vec<String> {
     }
     let mut seen = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
-    let mut names = Vec::new();
+    let mut state = Foreground::Idle;
     while let Some(pid) = queue.pop_front() {
         for &at in children.get(&pid).map_or(&[][..], Vec::as_slice) {
             let (child, _, name) = &processes[at];
             if seen.insert(*child) {
-                let name = file_name(name).to_ascii_lowercase();
-                // The console host every console program gets is not the user's.
-                if name != "conhost" && !names.contains(&name) {
-                    names.push(name);
+                let name = name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(name)
+                    .to_ascii_lowercase();
+                let name = name.strip_suffix(".exe").unwrap_or(&name);
+                if let Some(found) = agent(name) {
+                    return Foreground::Agent(found);
+                }
+                if name != "conhost" {
+                    state = Foreground::Running;
                 }
                 queue.push_back(*child);
             }
         }
     }
-    names
-}
-
-/// `C:\x\claude.exe` and `/usr/bin/claude` both name `claude`.
-fn file_name(path: &str) -> String {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match name.len().checked_sub(4) {
-        Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
-            name[..stem].to_owned()
-        }
-        _ => name.to_owned(),
-    }
+    state
 }
 
 /// Every process on the system, from one Toolhelp snapshot.
@@ -157,45 +211,105 @@ mod tests {
     }
 
     #[test]
-    fn lists_what_runs_below_the_shell_nearest_first() {
-        let processes = tree(&[
-            (1, 0, "explorer.exe"),
+    fn windows_distinguishes_idle_ordinary_and_nearest_agent() {
+        let list = tree(&[
             (10, 1, "pwsh.exe"),
-            (11, 10, "conhost.exe"),
+            (11, 10, "ConHost.EXE"),
             (12, 10, "node.exe"),
-            (13, 12, "Codex.exe"),
-            (20, 1, "claude.exe"),
+            (13, 12, r"C:\bin\Codex.EXE"),
+            (14, 13, "claude.exe"),
+            (20, 1, "other.exe"),
         ]);
-        assert_eq!(descendants(&processes, 10), ["node", "codex"]);
-        // A shell with nothing running lists nothing.
-        assert_eq!(descendants(&processes, 20), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_parent_loop_from_a_reused_pid_ends() {
-        let processes = tree(&[
-            (10, 12, "pwsh.exe"),
-            (12, 10, "claude.exe"),
-            (12, 10, "x.exe"),
-        ]);
-        assert_eq!(descendants(&processes, 10), ["claude"]);
-    }
-
-    #[test]
-    fn names_a_linux_cli_by_its_command_or_its_script() {
-        assert_eq!(from_cmdline(b"claude\0--resume\0", "claude"), ["claude"]);
         assert_eq!(
-            from_cmdline(b"node\0/usr/lib/node_modules/.bin/codex\0exec\0", "node"),
-            ["node", "codex"]
+            descendants(&list, 10),
+            Foreground::Agent(ForegroundAgent::Codex)
         );
-        assert_eq!(from_cmdline(b"-bash\0", "bash"), ["bash"]);
-        assert_eq!(from_cmdline(b"", ""), Vec::<String>::new());
+        assert_eq!(descendants(&list[..3], 10), Foreground::Running);
+        assert_eq!(descendants(&list[..2], 10), Foreground::Idle);
+        assert_eq!(
+            descendants(&tree(&[(10, 12, "shell.exe"), (12, 10, "other.exe")]), 10),
+            Foreground::Running
+        );
     }
 
     #[test]
-    fn file_names_drop_the_folder_and_exe() {
-        assert_eq!(file_name(r"C:\Users\me\.local\bin\claude.exe"), "claude");
-        assert_eq!(file_name("/opt/bin/opencode"), "opencode");
-        assert_eq!(file_name("Claude.EXE"), "Claude");
+    fn native_agents_and_ordinary_programs_never_read_operands() {
+        for name in [
+            "claude",
+            "codex",
+            "opencode",
+            "gemini",
+            "hermes",
+            "omp",
+            "pi",
+            "cursor-agent",
+        ] {
+            assert_eq!(
+                classify(name, || -> Option<&[u8]> {
+                    panic!("unexpected cmdline read")
+                }),
+                Foreground::Agent(agent(name).unwrap())
+            );
+        }
+        for name in ["less", "sh", "other", "codex-notes"] {
+            assert_eq!(
+                classify(name, || -> Option<&[u8]> {
+                    panic!("unexpected cmdline read")
+                }),
+                Foreground::Running
+            );
+        }
+    }
+
+    #[test]
+    fn interpreter_recognizes_installed_entry_points_only() {
+        for (exe, argv, id) in [
+            (
+                "node",
+                "node\0/usr/lib/node_modules/.bin/codex\0exec\0",
+                "codex",
+            ),
+            (
+                "node",
+                "node\0/lib/node_modules/@openai/codex/bin/codex.js\0",
+                "codex",
+            ),
+            (
+                "nodejs",
+                "node\0/lib/node_modules/@anthropic-ai/claude-code/cli.js\0",
+                "claude",
+            ),
+            (
+                "node",
+                "node\0/lib/node_modules/@google/gemini-cli/dist/index.js\0",
+                "gemini",
+            ),
+            (
+                "node",
+                "node\0/lib/node_modules/opencode-ai/bin/opencode\0",
+                "opencode",
+            ),
+            ("bun", "bun\0/home/test/.local/bin/omp\0", "omp"),
+            ("python3.12", "python\0/test/venv/bin/hermes\0", "hermes"),
+        ] {
+            assert_eq!(
+                classify(exe, || Some(argv.as_bytes())),
+                Foreground::Agent(agent(id).unwrap())
+            );
+        }
+        for (exe, argv) in [
+            ("less", "less\0/private/codex\0"),
+            ("node", "node\0-e\0/test/bin/codex\0"),
+            ("node", "node\0/work/other.js\0/test/bin/codex\0"),
+            ("node", "node\0/work/codex\0"),
+            ("node", "node\0/work/node_modules/other/dist/index.js\0"),
+            ("node", "node\0/lib/node_modules/.bin/codex"),
+            ("python", "python\0/work/bin/codex\0"),
+            ("python", "python\0-c\0/test/bin/hermes\0"),
+            ("node", "node\0\0/test/bin/codex\0"),
+        ] {
+            assert_eq!(classify(exe, || Some(argv.as_bytes())), Foreground::Running);
+        }
+        assert_eq!(classify("node", || None::<&[u8]>), Foreground::Running);
     }
 }

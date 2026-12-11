@@ -465,6 +465,11 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .tm-menu-note:has(> small + small) > small {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: right;
+  }
   .tm-menu-item > small {
     margin-left: auto;
     color: var(--tm-muted);
@@ -690,8 +695,10 @@
       min-height: 20px;
     }
     .tm-dialog .tm-switch::before {
-      min-width: 44px;
-      min-height: 44px;
+      content: "";
+      position: absolute;
+      /* A 44 × 44 hit area around the track's 32 × 18 padding box. */
+      inset: -13px -6px;
     }
   }
   @container dialog-viewport (width < 480px) {

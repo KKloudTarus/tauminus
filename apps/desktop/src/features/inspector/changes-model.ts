@@ -9,8 +9,8 @@
 
 import type { GitDiffScopeSpec, GitFileStateSpec, GitStatusEntryView } from "@/ipc/git.ts";
 
-export type ChangeGroupId = "conflicts" | "changes" | "unversioned";
-export const GROUP_LABEL: Record<ChangeGroupId, string> = {
+type ChangeGroupId = "conflicts" | "changes" | "unversioned";
+const GROUP_LABEL: Record<ChangeGroupId, string> = {
   conflicts: "Merge Conflicts",
   changes: "Changes",
   unversioned: "Unversioned Files",
@@ -50,14 +50,14 @@ export function mergeEntries(entries: readonly GitStatusEntryView[]): FileChange
   });
 }
 
-export const groupOf = (c: FileChange): ChangeGroupId =>
+const groupOf = (c: FileChange): ChangeGroupId =>
   c.state === "conflicted"
     ? "conflicts"
     : c.state === "untracked" && !c.staged
       ? "unversioned"
       : "changes";
 
-export interface ChangeGroup {
+interface ChangeGroup {
   readonly id: ChangeGroupId;
   readonly label: string;
   readonly items: readonly FileChange[];
@@ -77,7 +77,7 @@ export function changeGroups(changes: readonly FileChange[]): ChangeGroup[] {
 /** A conflicted file, or one Git cannot name exactly, cannot go into a commit from here. */
 export const includable = (c: FileChange) => c.state !== "conflicted" && c.exactPath;
 
-export type Check = "on" | "off" | "mixed";
+type Check = "on" | "off" | "mixed";
 
 /**
  * What a file's box shows before the person touches it. With anything in
@@ -85,9 +85,9 @@ export type Check = "on" | "off" | "mixed";
  * empty index every tracked change is in, as the reference starts, and
  * unversioned files stay out.
  */
-export function baseCheck(c: FileChange, indexUsed: boolean): Check {
-  if (!includable(c)) return "off";
+function baseCheck(c: FileChange, indexUsed: boolean): Check {
   if (indexUsed) return c.staged ? (c.unstaged ? "mixed" : "on") : "off";
+  if (!includable(c)) return "off";
   return groupOf(c) === "unversioned" ? "off" : "on";
 }
 
@@ -99,18 +99,20 @@ export function fileCheck(
   picked: ReadonlyMap<string, boolean>,
   index: boolean,
 ): Check {
-  if (!includable(c)) return "off";
-  const choice = picked.get(c.path);
+  // Read-only rows still show what Git reports in the index.
+  const choice = includable(c) ? picked.get(c.path) : undefined;
   return choice === undefined ? baseCheck(c, index) : choice ? "on" : "off";
 }
 
-/** A list or folder box over the files it can include. */
+/** A list or folder box over editable files and read-only staged entries. */
 export function groupCheck(
   items: readonly FileChange[],
   picked: ReadonlyMap<string, boolean>,
   index: boolean,
 ): Check {
-  const states = items.filter(includable).map((c) => fileCheck(c, picked, index));
+  const states = items
+    .filter((c) => includable(c) || c.staged)
+    .map((c) => fileCheck(c, picked, index));
   if (!states.length) return "off";
   if (states.every((s) => s === "on")) return "on";
   return states.every((s) => s === "off") ? "off" : "mixed";
@@ -168,16 +170,16 @@ export interface ChangeRow {
   readonly change?: FileChange;
 }
 
-export const groupKey = (id: ChangeGroupId) => `g:${id}`;
+const groupKey = (id: ChangeGroupId) => `g:${id}`;
 /** Unversioned Files starts closed; everything else open. */
-export const isShut = (shut: ReadonlyMap<string, boolean>, key: string) =>
+const isShut = (shut: ReadonlyMap<string, boolean>, key: string) =>
   shut.get(key) ?? key === groupKey("unversioned");
 
 const dirOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 export const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 /** Files by parent folder: root files first, then folders by name. */
-export function byDirectory(items: readonly FileChange[]): { dir: string; items: FileChange[] }[] {
+function byDirectory(items: readonly FileChange[]): { dir: string; items: FileChange[] }[] {
   const m = new Map<string, FileChange[]>();
   for (const c of items) m.set(dirOf(c.path), [...(m.get(dirOf(c.path)) ?? []), c]);
   return [...m]
@@ -263,7 +265,7 @@ export const anyOpen = (
   shut: ReadonlyMap<string, boolean>,
 ) => nodeKeys(groups, byDir).some((k) => !isShut(shut, k));
 
-export type ChangeAction = { kind: "focus" | "toggle" | "open" | "check"; i: number } | null;
+type ChangeAction = { kind: "focus" | "toggle" | "open" | "check"; i: number } | null;
 
 /** Up, Down, Home and End move; Right opens or enters a node; Left closes it or goes to its parent; Space checks; Enter opens a diff or toggles. */
 export function changesKey(rows: readonly ChangeRow[], i: number, key: string): ChangeAction {

@@ -4,6 +4,7 @@
 import { commands } from "./bindings.ts";
 import type {
   CommandError,
+  GitBranchView,
   GitCommitView,
   GitDiffScopeSpec,
   GitDiffView,
@@ -14,6 +15,7 @@ import type {
 import { SessionCommandError } from "./sessions.ts";
 
 export type {
+  GitBranchView,
   GitCommitView,
   GitDiffContentView,
   GitDiffHunkView,
@@ -33,14 +35,19 @@ export interface GitClient {
     withCounts?: boolean,
   ): Promise<GitStatusView>;
   diff(projectId: string, path: string, scope?: GitDiffScopeSpec): Promise<GitDiffView>;
-  stage(projectId: string, paths: readonly string[]): Promise<void>;
-  unstage(projectId: string, paths: readonly string[]): Promise<void>;
+  stage(projectId: string, paths: readonly string[], review: GitBranchView): Promise<void>;
+  unstage(projectId: string, paths: readonly string[], review: GitBranchView): Promise<void>;
   /** With `amend`, the commit replaces the last one, which must not be pushed yet. */
-  commit(projectId: string, message: string, amend?: boolean): Promise<GitCommitView>;
+  commit(
+    projectId: string,
+    message: string,
+    amend: boolean,
+    review: GitBranchView,
+  ): Promise<GitCommitView>;
   /** Pushes the branch to its upstream; never forced. */
-  push(projectId: string): Promise<GitPushView>;
+  push(projectId: string, review: GitBranchView): Promise<GitPushView>;
   /** Returns tracked files to HEAD; their local changes are lost. */
-  rollback(projectId: string, paths: readonly string[]): Promise<void>;
+  rollback(projectId: string, paths: readonly string[], review: GitBranchView): Promise<void>;
   /** The last commit's message, for an amend to start from; null before the first commit. */
   headMessage(projectId: string): Promise<string | null>;
   /**
@@ -63,13 +70,15 @@ export const tauriGit: GitClient = {
   status: (projectId, trigger, withCounts = false) =>
     unwrap(commands.gitStatus(projectId, trigger, withCounts)),
   diff: (projectId, path, scope) => unwrap(commands.gitDiff(projectId, path, scope ?? null)),
-  stage: (projectId, paths) => unwrap(commands.gitStage(projectId, [...paths])).then(() => {}),
-  unstage: (projectId, paths) => unwrap(commands.gitUnstage(projectId, [...paths])).then(() => {}),
-  commit: (projectId, message, amend = false) =>
-    unwrap(commands.gitCommit(projectId, message, amend)),
-  push: (projectId) => unwrap(commands.gitPush(projectId)),
-  rollback: (projectId, paths) =>
-    unwrap(commands.gitRollback(projectId, [...paths])).then(() => {}),
+  stage: (projectId, paths, review) =>
+    unwrap(commands.gitStage(projectId, [...paths], review)).then(() => {}),
+  unstage: (projectId, paths, review) =>
+    unwrap(commands.gitUnstage(projectId, [...paths], review)).then(() => {}),
+  commit: (projectId, message, amend, review) =>
+    unwrap(commands.gitCommit(projectId, message, amend, review)),
+  push: (projectId, review) => unwrap(commands.gitPush(projectId, review)),
+  rollback: (projectId, paths, review) =>
+    unwrap(commands.gitRollback(projectId, [...paths], review)).then(() => {}),
   headMessage: (projectId) => unwrap(commands.gitHeadMessage(projectId)),
   ignored: (projectId, paths) => unwrap(commands.gitIgnored(projectId, [...paths])),
 };

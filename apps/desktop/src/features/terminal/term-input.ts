@@ -30,12 +30,7 @@ export const normalizePaste = (text: string): string => text.replaceAll(/\r\n?/g
 /** Lines in a command. */
 export const lineCount = (command: string): number => command.split("\n").length;
 
-/** A block's command scrolls inside past this many lines. */
-export const COMMAND_LINES = 8;
-/** A block's output scrolls inside past this many lines. */
-export const OUTPUT_LINES = 16;
-
-export interface Token {
+interface Token {
   text: string;
   kind?: "kw" | "cmd" | "str" | "var" | "op" | "num" | "com" | "flag";
 }

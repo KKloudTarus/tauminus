@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* oxlint-disable jsx-a11y/prefer-tag-over-role, jsx-a11y/no-noninteractive-element-to-interactive-role -- The invite field is an editable combobox with its own listbox, as the palette's; the marks are inline SVG with a name. */
 
-// Share session, as the reference shows it: what viewers see and how long the
-// link lasts are chosen before sharing starts; then invite by name or email,
-// set roles, answer control requests and end it. Sharing needs a relay, which
-// this build does not have: this window keeps the share and nothing leaves
-// the computer or is written into the terminal (spec 20).
+// A local preview of sharing options. Only the relay could publish a link,
+// deliver an invitation, or acknowledge a connected viewer.
 
 import { type KeyboardEvent, useId, useRef, useState, useSyncExternalStore } from "react";
 
@@ -14,7 +11,7 @@ import type { Workbench } from "@/app/workbench.ts";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
-import { Close, Copy, Share as ShareIcon, Warning } from "@/design/icons.tsx";
+import { Close, Share as ShareIcon, Warning } from "@/design/icons.tsx";
 import { Select } from "@/design/Select.tsx";
 import { isProd } from "@/features/hosts/hosts-store.ts";
 
@@ -28,12 +25,9 @@ import {
   type ShareAction,
   type ShareScope,
   TEAM,
-  copiedText,
   inviteMatches,
   resolveInvitee,
   scrollbackText,
-  shareLine,
-  shareMark,
   sharesOf,
   sharingStatus,
 } from "./share.ts";
@@ -49,33 +43,10 @@ const ROLE_OPTIONS = [
   { value: "control", label: "Can request control" },
 ];
 
-/** Copies the link and says so, with when it expires. */
-function copyLink(shell: Workbench, link: string, expiry: LinkExpiry) {
-  void navigator.clipboard
-    ?.writeText(link)
-    .then(() => shell.toast(copiedText(expiry)))
-    .catch(() => shell.toast("Copy blocked by the browser"));
-}
-
 /** Every share of the window, read for React. */
 function useShares(shell: Workbench) {
   const store = sharesOf(shell);
   return useSyncExternalStore(store.subscribe, store.getSnapshot);
-}
-
-/** "Linh joined as viewer", "Linh and Minh joined as viewers who can request control". */
-function joinedNote(names: readonly string[], role: Role): string {
-  const many = names.length > 1;
-  const who = many ? `${names.slice(0, -1).join(", ")} and ${names.at(-1) ?? ""}` : names[0];
-  const as =
-    role === "view"
-      ? many
-        ? "viewers"
-        : "viewer"
-      : many
-        ? "viewers who can request control"
-        : "viewer who can request control";
-  return `${who ?? ""} joined as ${as}`;
 }
 
 export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
@@ -100,7 +71,7 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
       <Dialog
         size="md"
         className="tm-workspace-dialog tm-share-dialog"
-        title="Share session"
+        title="Session sharing preview"
         description={description}
         onClose={close}
         footer={
@@ -111,23 +82,22 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
               icon={<ShareIcon />}
               onClick={() => store.start(paneId, { scope, linkExpiry: expiry })}
             >
-              Start sharing
+              Start preview
             </Button>
           </>
         }
       >
-        {share?.ended && <output className="block text-muted">{share.ended}</output>}
         <p>
-          Others see this terminal live. Viewers cannot type; you can hand over control to one
-          person at a time and take it back.
+          This preview stays in this window. Live viewing, share links and invitations require a
+          connected relay.
         </p>
         {host && isProd(host) && (
           <p className="tm-share-warn">
-            Production host: anyone you give control can run commands on {host.label}.
+            Production host {host.label}. Live control would let another person run commands here.
           </p>
         )}
         <fieldset className="tm-share-scope">
-          <legend id={`${id}-scope`}>What viewers see</legend>
+          <legend id={`${id}-scope`}>Proposed output scope</legend>
           <div role="radiogroup" aria-labelledby={`${id}-scope`}>
             <label className="tm-choice">
               <input
@@ -139,7 +109,7 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
               />
               <span>
                 From now on
-                <small>Viewers see output from this point. Earlier output stays private.</small>
+                <small>Include output from this point forward.</small>
               </span>
             </label>
             <label className="tm-choice">
@@ -161,7 +131,7 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
           </div>
         </fieldset>
         <div className="tm-share-expiry">
-          <span id={`${id}-expiry`}>Link expires after</span>
+          <span id={`${id}-expiry`}>Proposed link expiry</span>
           <Select
             aria-labelledby={`${id}-expiry`}
             value={expiry}
@@ -174,20 +144,15 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
   }
 
   const act = (action: ShareAction) => store.act(paneId, action);
-  const joined = share.participants.map((p) => p.name);
-  const allIn = TEAM.every((m) => joined.includes(m.name));
+  const selectedNames = share.invitees.map((person) => person.name);
+  const allIn = TEAM.every((member) => selectedNames.includes(member.name));
   const invite = (people: Member[]) => {
-    for (const m of people) act({ t: "invite", name: m.name, role });
-    setNote(
-      joinedNote(
-        people.map((m) => m.name),
-        role,
-      ),
-    );
+    for (const member of people) act({ t: "invite", name: member.name, role });
+    setNote(`Added ${people.map((member) => member.name).join(", ")} to the preview.`);
     setPicked([]);
   };
   const inviteOff = allIn
-    ? "Everyone on the team is invited"
+    ? "All example contacts are in the preview"
     : picked.length
       ? undefined
       : "Add a name or email first";
@@ -195,14 +160,11 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
     <Dialog
       size="md"
       className="tm-workspace-dialog tm-share-dialog"
-      title="Share session"
+      title="Session sharing preview"
       description={description}
       onClose={close}
       footer={
         <>
-          <span className="mr-auto text-[length:var(--tm-fs-sm)] text-muted">
-            {share.controller === "You" ? "You have control" : `${share.controller} has control`}
-          </span>
           <Button
             variant="danger"
             onClick={() => {
@@ -210,7 +172,7 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
               close();
             }}
           >
-            End sharing
+            End preview
           </Button>
           <Button variant="primary" onClick={close}>
             Done
@@ -218,34 +180,23 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
         </>
       }
     >
-      <div className="flex items-center gap-2" data-share-link>
-        <span className="min-w-0 flex-1 truncate font-mono text-[length:var(--tm-fs-sm)]">
-          {share.link}
-        </span>
+      <p>Preview only. No relay is connected. Links and invitations are unavailable.</p>
+      <div className="flex items-center gap-2">
+        <p data-testid="share-scope" className="mr-auto">
+          Output scope: <strong>{SHARE_SCOPE[share.scope]}</strong>
+        </p>
         <Select
-          aria-label="Link expires after"
+          aria-label="Proposed link expiry"
           value={share.linkExpiry}
-          options={EXPIRY_OPTIONS.map((o) => ({ value: o.value, label: `Expires in ${o.label}` }))}
+          options={EXPIRY_OPTIONS}
           onChange={(value) => act({ t: "expiry", value: expiryOf(value) })}
         />
-        <Button
-          icon={<Copy />}
-          onClick={() => {
-            copyLink(shell, share.link, share.linkExpiry);
-            setNote(copiedText(share.linkExpiry));
-          }}
-        >
-          Copy link
-        </Button>
       </div>
-      <p data-testid="share-scope">
-        Viewers see: <strong>{SHARE_SCOPE[share.scope]}</strong>
-      </p>
       <div className="flex items-end gap-2">
         <InviteField
           picked={picked}
           setPicked={setPicked}
-          taken={joined}
+          taken={selectedNames}
           disabled={allIn}
           onSubmit={invite}
         />
@@ -260,67 +211,30 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
           {...(inviteOff ? { disabled: true, reason: inviteOff } : {})}
           onClick={() => invite(picked)}
         >
-          {picked.length > 1 ? `Invite ${String(picked.length)}` : "Invite"}
+          Add to preview
         </Button>
       </div>
       {note && <output className="block text-muted">{note}</output>}
-      {share.requests.map((name) => (
-        <div key={name} role="alert" className="flex items-center gap-2">
-          <span className="flex-1">
-            <strong>{name}</strong> requested control
-          </span>
-          <Button onClick={() => act({ t: "deny", name })}>Deny</Button>
-          <Button variant="primary" onClick={() => act({ t: "allow", name })}>
-            Allow
-          </Button>
-        </div>
-      ))}
-      <ul aria-label="People in this session" className="flex flex-col gap-1">
-        <li className="flex items-center gap-2">
-          <span className="flex-1">
-            You{" "}
-            <small className="text-muted">
-              Owner{share.controller === "You" ? ", has control" : ""}
-            </small>
-          </span>
-          {share.controller !== "You" && (
-            <Button onClick={() => act({ t: "take-back" })}>Take back control</Button>
-          )}
-        </li>
-        {share.participants.map((p) => (
-          <li key={p.name} className="flex items-center gap-2">
+      <ul aria-label="Preview invitees" className="flex flex-col gap-1">
+        {share.invitees.map((person) => (
+          <li key={person.name} className="flex items-center gap-2">
             <span className="flex-1">
-              {p.name}{" "}
-              <small className="text-muted">
-                {share.controller === p.name
-                  ? "Has control. Typing goes to the shell."
-                  : p.role === "view"
-                    ? "View only"
-                    : "Viewing, can request control"}
-              </small>
+              {person.name} <small className="text-muted">Example contact</small>
             </span>
             <Select
-              aria-label={`Role for ${p.name}`}
-              value={p.role}
+              aria-label={`Proposed role for ${person.name}`}
+              value={person.role}
               options={ROLE_OPTIONS}
-              onChange={(value) => act({ t: "role", name: p.name, role: roleOf(value) })}
+              onChange={(value) => act({ t: "role", name: person.name, role: roleOf(value) })}
             />
-            {share.controller === p.name ? (
-              <Button onClick={() => act({ t: "take-back" })}>Revoke control</Button>
-            ) : p.role === "control" ? (
-              <Button onClick={() => act({ t: "allow", name: p.name })}>Give control</Button>
-            ) : null}
             <IconButton
               size="sm"
-              label={`Remove ${p.name}`}
+              label={`Remove ${person.name}`}
               icon={<Close />}
-              onClick={() => act({ t: "revoke", name: p.name })}
+              onClick={() => act({ t: "revoke", name: person.name })}
             />
           </li>
         ))}
-        {!share.participants.length && (
-          <li className="text-muted">Nobody has joined yet. Invite someone or send the link.</li>
-        )}
       </ul>
     </Dialog>
   );
@@ -329,7 +243,7 @@ export function ShareDialog({ shell, tab }: { shell: Workbench; tab: Tab }) {
 /**
  * Names or emails of the team as chips, with suggestions, accents ignored.
  * Enter, comma or Tab adds; Backspace on an empty field removes the last
- * chip; an email outside the team says to send the link instead.
+ * chip. Only the example contacts can be added to a preview.
  */
 function InviteField({
   picked,
@@ -390,7 +304,7 @@ function InviteField({
   };
   return (
     <div className="relative flex min-w-0 flex-1 flex-col gap-1">
-      <label htmlFor={`${id}-in`}>Invite</label>
+      <label htmlFor={`${id}-in`}>Example contacts</label>
       <div
         className={cx(
           "tm-input flex min-h-8 flex-wrap items-center gap-1",
@@ -428,7 +342,11 @@ function InviteField({
           spellCheck={false}
           className="min-w-24 flex-1 bg-transparent outline-none"
           placeholder={
-            disabled ? "Everyone on the team is invited" : picked.length ? "" : "Name or email"
+            disabled
+              ? "All example contacts are in the preview"
+              : picked.length
+                ? ""
+                : "Name or email"
           }
           value={text}
           onChange={(e) => {
@@ -446,7 +364,7 @@ function InviteField({
         <ul
           id={`${id}-list`}
           role="listbox"
-          aria-label="Team members"
+          aria-label="Example contacts"
           className="absolute top-full z-30 mt-1 w-full rounded-[var(--tm-radius)] border border-line bg-surface-3 p-1 shadow-[var(--tm-elev-2)]"
         >
           {list.map((m, i) => (
@@ -477,10 +395,6 @@ function InviteField({
   );
 }
 
-/**
- * The bar at the top of a shared pane: live dot, who is here, what they
- * see, a waiting control request, Copy link, Manage… and Stop sharing.
- */
 export function ShareBar({
   shell,
   tabId,
@@ -494,55 +408,17 @@ export function ShareBar({
   if (!share?.active) return null;
   const store = sharesOf(shell);
   const act = (action: ShareAction) => store.act(paneId, action);
-  const on = share.participants.filter((p) => p.conn === "connected");
-  const request = share.requests[0];
   return (
     <section
-      aria-label="Session sharing"
+      aria-label="Session sharing preview"
       data-share-bar
       className="flex h-[26px] shrink-0 items-center gap-2 border-b border-[var(--tm-share-line)] bg-[var(--tm-share-soft)] px-2 text-[length:var(--tm-fs-xs)] [&_button]:rounded-[var(--tm-radius-sm)] [&_button]:px-1.5 [&_button:hover]:bg-hover"
     >
       <span className="flex items-center gap-1.5 font-semibold text-[var(--tm-share)]">
-        <span aria-hidden className="size-1.5 rounded-full bg-[var(--tm-share)]" />
-        Sharing
+        Sharing preview
       </span>
-      {on.length > 0 && (
-        <span role="img" aria-label={on.map((p) => p.name).join(", ")} className="flex">
-          {on.slice(0, 4).map((p) => (
-            <span
-              key={p.name}
-              aria-hidden
-              className="-ml-1 flex size-4 items-center justify-center rounded-full bg-surface-3 text-[10px] first:ml-0"
-            >
-              {p.name[0]}
-            </span>
-          ))}
-        </span>
-      )}
-      <span className="min-w-0 truncate text-muted">
-        {on.length || share.controller !== "You" ? shareLine(share) : "Nobody has joined yet"}
-      </span>
-      <span className="shrink-0 text-muted">{SHARE_SCOPE[share.scope]}</span>
+      <span className="min-w-0 truncate text-muted">{SHARE_SCOPE[share.scope]}</span>
       <span className="flex-1" />
-      {request && (
-        <span role="alert" className="flex shrink-0 items-center gap-1">
-          <strong>{request}</strong> requested control
-          <button type="button" onClick={() => act({ t: "deny", name: request })}>
-            Deny
-          </button>
-          <button type="button" onClick={() => act({ t: "allow", name: request })}>
-            Allow
-          </button>
-        </span>
-      )}
-      {share.controller !== "You" && (
-        <button type="button" onClick={() => act({ t: "take-back" })}>
-          Take back control
-        </button>
-      )}
-      <button type="button" onClick={() => copyLink(shell, share.link, share.linkExpiry)}>
-        Copy link
-      </button>
       <button
         type="button"
         onClick={() => {
@@ -554,57 +430,54 @@ export function ShareBar({
         Manage…
       </button>
       <button type="button" onClick={() => act({ t: "end" })}>
-        Stop sharing
+        End preview
       </button>
     </section>
   );
 }
 
-/** The tab's live mark and viewer count while any of its panes is shared. */
+/** A preview marker has no live viewer count. */
 export function ShareMark({ shell, tab }: { shell: Workbench; tab: Tab }) {
   const all = useShares(shell);
-  const mark = shareMark(paneIds(tab.root).map((id) => all.get(id)));
-  if (!mark) return null;
+  if (!paneIds(tab.root).some((id) => all.get(id)?.active)) return null;
   return (
     <span
       role="img"
-      aria-label={mark.tip}
-      data-tip={mark.tip}
+      aria-label="Local sharing preview"
+      data-tip="Local sharing preview"
       data-testid="share-mark"
       className="flex shrink-0 items-center gap-0.5 text-[var(--tm-share)]"
     >
       <ShareIcon aria-hidden className="size-3" />
-      {mark.viewers > 0 && <span aria-hidden>{mark.viewers}</span>}
-      {mark.pending && <span aria-hidden className="size-1.5 rounded-full bg-warn" />}
     </span>
   );
 }
 
-/** "Sharing N sessions" in the status bar; opens the share that waits for an answer first. */
+/** The status bar reopens a preview on its original pane. */
 export function ShareStatus({ shell }: { shell: Workbench }) {
   const all = useShares(shell);
   const snapshot = useSyncExternalStore(shell.workspace.subscribe, shell.workspace.getSnapshot);
   const tabOf = (paneId: PaneId) => snapshot.tabs.find((t) => paneIds(t.root).includes(paneId));
-  const live = [...all].filter(([id, s]) => s.active && tabOf(id));
-  if (!live.length) return null;
-  const [first] = live.find(([, s]) => s.requests.length) ?? live[0] ?? [];
+  const previews = [...all].filter(([id, s]) => s.active && tabOf(id));
+  const first = previews[0]?.[0];
+  if (first === undefined) return null;
   return (
     <button
       type="button"
       aria-haspopup="dialog"
-      data-tip="Manage sharing"
+      data-tip="Manage sharing preview"
       data-share-status
       className="flex items-center gap-1 hover:text-foreground"
       onClick={() => {
-        const tab = first === undefined ? undefined : tabOf(first);
-        if (!tab || first === undefined) return;
+        const tab = tabOf(first);
+        if (!tab) return;
         shell.workspace.activateTab(tab.id);
         shell.workspace.focusPane(first);
         shell.tabs.showShare(tab.id);
       }}
     >
       <ShareIcon aria-hidden className="size-3" />
-      {sharingStatus(live.length)}
+      {sharingStatus(previews.length)}
     </button>
   );
 }

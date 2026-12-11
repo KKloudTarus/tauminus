@@ -18,8 +18,8 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::ports::{
-    InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput,
-    TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent,
+    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -683,14 +683,12 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Records that the view has processed `bytes` of output.
-    /// The programs running in front of the session's shell, by file name
-    /// (see [`Terminator::foreground`]). Reads the system's process list
-    /// for a local shell, so it runs on a blocking thread.
+    /// The session's foreground activity (see [`Terminator::foreground`]).
+    /// The local probe runs on a blocking thread.
     ///
     /// # Errors
     /// [`SessionError::NotFound`] for a session that has ended.
-    pub async fn foreground(&self, id: SessionId) -> Result<Vec<String>, SessionError> {
+    pub async fn foreground(&self, id: SessionId) -> Result<Foreground, SessionError> {
         let terminator = lock(&self.sessions)
             .get(&id)
             .and_then(|entry| entry.terminator.upgrade())
@@ -700,6 +698,7 @@ impl SessionManager {
             .unwrap_or_default())
     }
 
+    /// Records that the view has processed `bytes` of output.
     pub fn acknowledge(&self, id: SessionId, bytes: usize) -> Result<(), SessionError> {
         let control = self.control(id)?;
         control.acked_bytes.fetch_add(bytes, Ordering::Relaxed);

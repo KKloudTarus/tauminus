@@ -98,7 +98,9 @@ export function AgentInventory({
     };
   }, [client, host, scan]);
   const probes = inventory?.probes.filter((p) => Object.hasOwn(agentNames, p.group)) ?? [];
-  const missing = probes.filter((p) => p.status === "notFound");
+  const missingNames = probes
+    .filter((p) => p.status === "notFound")
+    .map((p) => agentNames[p.group]);
   const shown = probes.filter((p) => p.status !== "notFound");
   return (
     <section aria-label="Agent CLIs">
@@ -162,14 +164,11 @@ export function AgentInventory({
                   />,
                 ],
           )}
-          {missing.length > 0 && (
-            <li
-              className="tm-set-fold"
-              data-tip={missing.map((p) => agentNames[p.group]).join(", ")}
-            >
-              {missing.length === 1
-                ? `${agentNames[missing[0]!.group]}: Not installed`
-                : `${missing.length} not installed`}
+          {missingNames.length > 0 && (
+            <li className="tm-set-fold">
+              {missingNames.length === 1
+                ? `${missingNames[0]}: Not installed`
+                : `${missingNames.length} not installed (${missingNames.join(", ")})`}
             </li>
           )}
         </ul>

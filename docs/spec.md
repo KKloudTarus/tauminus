@@ -505,8 +505,9 @@ own message and action.
   one host and project.
 - One shared tab row; panes live inside a tab. Split horizontally or
   vertically, resize, move focus, maximise and restore, close one pane.
-- The **Pane layout** button at the right of the tab strip, and Ctrl+\ (⌘\),
-  arranges a tab's panes: **Single** (the focused pane alone, the others keep
+- The **Pane layout** button at the right of the tab strip opens the layout menu.
+  Press `Ctrl+Shift+\` (`⌘\` on macOS) to split a single pane or cycle layouts.
+  The menu offers **Single** (the focused pane alone, the others keep
   running), **Side by Side**, **Stacked**, **Grid** (2×2) and **Main and
   Side** (60% left). A layout that needs more panes is dimmed with its reason
   ("Needs N or more panes"). The menu also has **Split Right**, **Split Down**
@@ -594,8 +595,8 @@ registry that feeds labels, key matching and the Settings editor. A few that a
 user meets daily: split right **Ctrl+Shift+D** and split down **Ctrl+Shift+E**
 (⌘D and ⌘⇧D), maximise pane **Ctrl+Shift+Enter**, close pane **Ctrl+Shift+X**,
 close tab **Ctrl+Shift+W** (⌘W), save **Ctrl+S** or **⌘S** only while the editor
-has focus, and Settings **Ctrl+,** or **⌘,**. `Ctrl+\` (⌘\) opens the next pane layout,
-as in the UI reference ([ADR 0040](adr/0040-shortcuts-leave-shell-keys.md)).
+has focus, and Settings **Ctrl+,** or **⌘,**. `Ctrl+Shift+\` (`⌘\` on macOS) splits
+one pane or cycles through layouts. [ADR 0040](adr/0040-shortcuts-leave-shell-keys.md)
 Interrupt, clear screen and reverse search go to the terminal and cannot be
 rebound.
 

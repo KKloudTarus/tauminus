@@ -82,6 +82,62 @@ test("splits panes and moves focus between them", async ({ page }) => {
   await expect(panes(page)).toHaveCount(3);
 });
 
+async function launchOpenCode(page: Page) {
+  const ui = frame(page);
+  await ui.newTabButton.click();
+  await ui.launcher.getByRole("menuitem", { name: /^OpenCode\b/u }).click();
+  await expect(ui.tab({ selected: true })).toContainText("OpenCode");
+  await expect(ui.focusedScreen).toContainText("$");
+  return ui.pane(await ui.focusedPaneId());
+}
+
+test("splits a plain agent into an ordinary shell without restarting the agent", async ({
+  page,
+}) => {
+  const ui = frame(page);
+  const agent = await launchOpenCode(page);
+  await ui.inputOf(agent).press("Control+Shift+D");
+  await expect(ui.panes).toHaveCount(2);
+  const sibling = ui.pane(await ui.focusedPaneId());
+  await expect(ui.screenOf(sibling)).toContainText("$");
+  await typeIn(page, "echo sibling-ready");
+  await expect(ui.screenOf(sibling)).toContainText("sibling-ready");
+  await expect(ui.screenOf(agent)).not.toContainText("sibling-ready");
+
+  await sibling.getByRole("button", { name: "Close pane" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("This is a local shell. Closing the pane ends its process.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(ui.panes).toHaveCount(2);
+});
+
+test("keeps the first click on an unfocused pane control when the tab mixes a shell and an agent", async ({
+  page,
+}) => {
+  const ui = frame(page);
+  const shell = ui.pane(await ui.focusedPaneId());
+  const hint = page.getByRole("region", { name: "Getting started" });
+  await expect(hint).toBeVisible();
+  await typeIn(page, "echo still-here");
+  const agent = await launchOpenCode(page);
+  await ui.tab({ name: "Terminal", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Split and Move Right" }).click();
+  await expect(shell).toHaveAttribute("data-focused", "true");
+  await agent.hover();
+  await agent.getByRole("button", { name: "Maximize pane" }).click();
+  await expect(agent).toHaveAttribute("data-maximized", "true");
+  await expect(shell).toHaveAttribute("inert", "");
+  await agent.getByRole("button", { name: "Restore panes" }).click();
+  await expect(ui.screenOf(shell)).toContainText("still-here");
+  await shell.hover();
+  await shell.getByRole("button", { name: "Close pane" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("This is a local shell. Closing the pane ends its process.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(hint).toHaveCount(0);
+  await expect(ui.panes).toHaveCount(2);
+});
+
 test("closes a pane whose shell exits cleanly, and keeps one that fails", async ({ page }) => {
   await page.keyboard.press("Control+Shift+D");
   await expect(panes(page)).toHaveCount(2);
@@ -297,7 +353,7 @@ test("marks a tab from a pane split after it opened", async ({ page }) => {
   await expect(tabs(page).first().getByRole("img", { name: "New output" })).toBeVisible();
 });
 
-test("opens the tab menu from the keyboard, and Share session starts sharing in this window", async ({
+test("opens the tab menu from the keyboard, and opens the local sharing preview", async ({
   page,
 }) => {
   await tabs(page).first().focus();
@@ -307,7 +363,7 @@ test("opens the tab menu from the keyboard, and Share session starts sharing in 
   await expect(menu.getByRole("menuitem")).toHaveText([
     /Maximize Pane/u,
     /Close Pane/u,
-    /Share Session…/u,
+    /Share Session Preview…/u,
     /Session Info/u,
     /Start Recording/u,
     /Captured Lines/u,
@@ -326,7 +382,7 @@ test("opens the tab menu from the keyboard, and Share session starts sharing in 
     /Rename Pane…/u,
   ]);
   await menu.getByRole("menuitem", { name: /Share Session/u }).press("Enter");
-  const share = page.getByRole("dialog", { name: "Share session" });
+  const share = page.getByRole("dialog", { name: "Session sharing preview" });
   await expect(share.getByRole("radio", { name: /From now on/u })).toBeChecked();
   await share.getByRole("button", { name: "Cancel" }).click();
   await expect(share).toBeHidden();

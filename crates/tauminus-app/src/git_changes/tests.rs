@@ -2697,6 +2697,33 @@ async fn amend_replaces_head_with_a_commit_on_its_parents() {
 }
 
 #[tokio::test]
+async fn commit_and_amend_reject_an_inexact_staged_name_before_any_write() {
+    let mut changed = tracking(1, 0).into_bytes();
+    changed.extend_from_slice(b"1 M. N... 100644 100644 100644 a b regular\0");
+    changed.extend_from_slice(b"1 A. N... 000000 100644 100644 a b name-\xff\0");
+    for amend in [false, true] {
+        let (exec, git, id, scope) =
+            setup([("rev-parse", oid(OLD_HEAD)), ("status", ok(&changed))]);
+        let result = if amend {
+            git.amend(&id, &scope, "reviewed").await
+        } else {
+            git.commit(&id, &scope, "reviewed").await
+        };
+        assert_eq!(result.unwrap_err(), unrepresentable_staged_name());
+        assert!(
+            exec.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.argv.iter().any(|a| matches!(
+                    a.as_str(),
+                    "hook" | "write-tree" | "commit-tree" | "update-ref"
+                )))
+        );
+    }
+}
+
+#[tokio::test]
 async fn amend_refuses_a_pushed_commit_and_an_empty_history() {
     let pushed = format!(
         "{}1 M. N... 100644 100644 100644 a b file\0",
@@ -2746,7 +2773,7 @@ async fn push_sends_the_read_commit_to_the_configured_upstream_branch() {
             "for-each-ref",
             // As Git prints it for push.default=simple: no push refspec, so the
             // upstream's names are the ones read.
-            ok(b"refs/remotes/origin/main\0refs/remotes/origin/main\0origin\0refs/heads/main\n"),
+            ok(b"origin/main\0refs/remotes/origin/main\0refs/remotes/origin/main\0origin\0refs/heads/main\n"),
         ),
         ("push", ok(b"")),
     ]);
@@ -2791,7 +2818,7 @@ async fn push_sends_the_read_commit_to_the_configured_upstream_branch() {
 
 #[tokio::test]
 async fn push_says_why_it_cannot_push() {
-    const SAME: &str = "refs/remotes/origin/main\0refs/remotes/origin/main";
+    const SAME: &str = "origin/main\0refs/remotes/origin/main\0refs/remotes/origin/main";
     for (status, destination, expected) in [
         (
             format!("# branch.oid {OLD_HEAD}\0# branch.head main\0"),
@@ -2799,17 +2826,22 @@ async fn push_says_why_it_cannot_push() {
             "no upstream",
         ),
         (tracking(1, 3), None, "behind"),
+        (
+            tracking(1, 0),
+            Some("origin/other\0refs/remotes/origin/other\0refs/remotes/origin/other\0origin\0refs/heads/other\n".to_owned()),
+            "upstream changed",
+        ),
         // push.default=simple refuses a branch whose upstream has another name.
         (
             tracking(1, 0),
-            Some("refs/remotes/origin/main\0\0origin\0refs/heads/main\n".to_owned()),
+            Some("origin/main\0refs/remotes/origin/main\0\0origin\0refs/heads/main\n".to_owned()),
             "other than its upstream",
         ),
         // A pushRemote that is not the upstream's remote.
         (
             tracking(1, 0),
             Some(
-                "refs/remotes/origin/main\0refs/remotes/fork/main\0fork\0refs/heads/main\n"
+                "origin/main\0refs/remotes/origin/main\0refs/remotes/fork/main\0fork\0refs/heads/main\n"
                     .to_owned(),
             ),
             "other than its upstream",

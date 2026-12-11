@@ -311,7 +311,7 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         let stage_err = call(
             &app,
             "git_stage",
-            json!({ "projectId": project_id, "paths": [bad] }),
+            json!({ "projectId": project_id, "review": git_test_review(&repo_root), "paths": [bad] }),
         )
         .unwrap_err();
         assert_eq!(
@@ -322,7 +322,7 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         let unstage_err = call(
             &app,
             "git_unstage",
-            json!({ "projectId": project_id, "paths": [bad] }),
+            json!({ "projectId": project_id, "review": git_test_review(&repo_root), "paths": [bad] }),
         )
         .unwrap_err();
         assert_eq!(
@@ -333,7 +333,7 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         let rollback_err = call(
             &app,
             "git_rollback",
-            json!({ "projectId": project_id, "paths": [bad] }),
+            json!({ "projectId": project_id, "review": git_test_review(&repo_root), "paths": [bad] }),
         )
         .unwrap_err();
         assert_eq!(
@@ -373,7 +373,7 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         let stage_err = call(
             &app,
             "git_stage",
-            json!({ "projectId": project_id, "paths": [symlink_escape] }),
+            json!({ "projectId": project_id, "review": git_test_review(&repo_root), "paths": [symlink_escape] }),
         )
         .unwrap_err();
         assert_eq!(
@@ -384,7 +384,7 @@ fn git_ipc_refuses_dotdot_outside_absolute_and_symlink_escapes() {
         let unstage_err = call(
             &app,
             "git_unstage",
-            json!({ "projectId": project_id, "paths": [symlink_escape] }),
+            json!({ "projectId": project_id, "review": git_test_review(&repo_root), "paths": [symlink_escape] }),
         )
         .unwrap_err();
         assert_eq!(

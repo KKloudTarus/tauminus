@@ -68,8 +68,6 @@ import {
 const noStore = () => () => {};
 const noSnapshot = () => undefined;
 
-/** A Files row's height in px, as the reference draws a JetBrains-style tree. */
-const FILE_ROW = 22;
 /** Expand all looks at the first rows only, so a huge folder lists a bounded number of folders. */
 const EXPAND_LIMIT = 200;
 /** Where a level of the Files tree starts, in px: 6 px, then 16 px a level. */
@@ -403,6 +401,8 @@ function TreePane({
   const [listing, setListing] = useState<"idle" | "running" | "done">("idle");
   // The root row opens and closes the whole listing; closing it keeps what is listed.
   const [rootOpen, setRootOpen] = useState(true);
+  const rootRow = useRef<HTMLButtonElement>(null);
+  const rowHeight = frame.phone ? 40 : 22;
   const listingRun = useRef(0);
   const [prompt, setPrompt] = useState<
     { prompt: PromptKind; answer: (a: AnswerSpec) => void } | undefined
@@ -419,6 +419,10 @@ function TreePane({
     [],
   );
   const list = useRef<HTMLDivElement>(null);
+  const entries = useRef<HTMLDivElement>(null);
+  // Virtual row offsets start below the root and any inline naming field.
+  const syncScroll = () =>
+    setScroll((list.current?.scrollTop ?? 0) - (entries.current?.offsetTop ?? 0));
   const [height, setHeight] = useState(600);
   useEffect(() => {
     if (tab !== "files") return undefined;
@@ -529,19 +533,24 @@ function TreePane({
     };
   });
   // Filtering/collapse may remove the focused row. Keep roving focus on a visible ancestor.
-  const focusPath = rows.some((r) => r.path === selected)
-    ? selected
-    : (rows.find((r) => selected.startsWith(`${r.path}/`))?.path ?? rows[0]?.path);
+  const focusPath =
+    !selected || rows.some((r) => r.path === selected)
+      ? selected
+      : (rows.find((r) => selected.startsWith(`${r.path}/`))?.path ?? rows[0]?.path);
   const focus = (index: number) => {
-    const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
+    if (index < 0) {
+      rootRow.current?.focus();
+      return;
+    }
+    const row = rows[index];
     if (!row) return;
     setSelected(row.path);
     if (list.current) {
-      const top = index * FILE_ROW;
+      const top = (entries.current?.offsetTop ?? 0) + index * rowHeight;
       if (top < list.current.scrollTop) list.current.scrollTop = top;
-      else if (top + FILE_ROW > list.current.scrollTop + list.current.clientHeight)
-        list.current.scrollTop = top + FILE_ROW - list.current.clientHeight;
-      setScroll(list.current.scrollTop);
+      else if (top + rowHeight > list.current.scrollTop + list.current.clientHeight)
+        list.current.scrollTop = top + rowHeight - list.current.clientHeight;
+      syncScroll();
     }
     const existing = list.current?.querySelector<HTMLElement>(
       `[data-file-path="${CSS.escape(row.path)}"]`,
@@ -621,7 +630,7 @@ function TreePane({
       fileActions.name("Rename", parentOf(row.path), row);
     } else if (event.key === "ArrowDown") focus(index + 1);
     else if (event.key === "ArrowUp") focus(index - 1);
-    else if (event.key === "Home") focus(0);
+    else if (event.key === "Home") focus(-1);
     else if (event.key === "End") focus(rows.length - 1);
     else if (event.key === "ArrowRight" && row.entry.kind === "dir") {
       if (row.open) {
@@ -631,7 +640,7 @@ function TreePane({
       if (row.open && canToggle(row)) void tree.toggle(row.path);
       else {
         const parent = rows.findIndex((r) => r.path === parentOf(row.path));
-        if (parent >= 0) focus(parent);
+        focus(parent);
       }
     } else if (event.key === "Enter") open(row);
     else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
@@ -694,8 +703,8 @@ function TreePane({
       );
       const i = revealedRows.findIndex((r) => r.path === value);
       if (list.current && i >= 0) {
-        list.current.scrollTop = i * FILE_ROW;
-        setScroll(i * FILE_ROW);
+        list.current.scrollTop = (entries.current?.offsetTop ?? 0) + i * rowHeight;
+        syncScroll();
         requestAnimationFrame(() =>
           list.current
             ?.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(value)}"]`)
@@ -811,14 +820,17 @@ function TreePane({
   ];
   const virtual = rows.length > 500;
   const start = virtual
-    ? Math.min(Math.max(0, rows.length - 1), Math.max(0, Math.floor(scroll / FILE_ROW) - 10))
+    ? Math.min(Math.max(0, rows.length - 1), Math.max(0, Math.floor(scroll / rowHeight) - 10))
     : 0;
   const end = virtual
-    ? Math.min(rows.length, start + Math.ceil(height / FILE_ROW) + 20)
+    ? Math.min(rows.length, start + Math.ceil(height / rowHeight) + 20)
     : rows.length;
-  const tabFocusPath = rows.slice(start, end).some((row) => row.path === focusPath)
-    ? focusPath
-    : rows[start]?.path;
+  const tabFocusPath =
+    !rootOpen || !focusPath
+      ? ""
+      : rows.slice(start, end).some((row) => row.path === focusPath)
+        ? focusPath
+        : rows[start]?.path;
   const errors = useMemo(() => {
     const paths = ["", ...rows.map((row) => row.path)];
     return paths.flatMap((failedPath) => {
@@ -964,7 +976,10 @@ function TreePane({
                           ? row.entry.name.toLowerCase().includes(needle)
                           : row.path === tabFocusPath,
                       );
-                      if (index >= 0) {
+                      if (!rootOpen || (!needle && !tabFocusPath)) {
+                        e.preventDefault();
+                        focus(-1);
+                      } else if (index >= 0) {
                         e.preventDefault();
                         focus(index);
                       }
@@ -1051,19 +1066,6 @@ function TreePane({
                 Offline; showing the last listing.
               </p>
             )}
-            <button
-              type="button"
-              className="inspector-root"
-              aria-expanded={rootOpen}
-              aria-controls={`${panelId}-tree`}
-              title={`${host}: ${tree.project.path}`}
-              onClick={() => setRootOpen(!rootOpen)}
-            >
-              <ChevronRight aria-hidden className={rootOpen ? "open" : undefined} />
-              <FolderOpen aria-hidden />
-              <span className="inspector-root-name">{tree.project.name}</span>
-              <span className="inspector-root-path">{tree.project.path}</span>
-            </button>
             {limited && (
               <output className="inspector-note">
                 Filter checked the first {CANDIDATE_LIMIT.toLocaleString("en-US")} listed names.
@@ -1104,25 +1106,69 @@ function TreePane({
             )}
             <div
               ref={list}
-              className="inspector-tree"
-              id={`${panelId}-tree`}
-              hidden={!rootOpen}
               role="tree"
               aria-label={`Files in ${tree.project.name}`}
-              onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
+              className="inspector-tree"
+              onScroll={syncScroll}
             >
-              {fileActions.editAnchor === "" && fileActions.editor}
-              {!rows.length && root?.state === "ready" && (
+              <button
+                ref={rootRow}
+                type="button"
+                role="treeitem"
+                aria-level={1}
+                aria-selected={tabFocusPath === ""}
+                tabIndex={tabFocusPath === "" ? 0 : -1}
+                className="inspector-root"
+                style={{ height: rowHeight, minHeight: rowHeight }}
+                aria-expanded={rootOpen}
+                aria-controls={`${panelId}-entries`}
+                title={`${host}: ${tree.project.path}`}
+                onFocus={() => setSelected("")}
+                onClick={() => setRootOpen(!rootOpen)}
+                onKeyDown={(e) => {
+                  switch (e.key) {
+                    case "ArrowLeft":
+                      setRootOpen(false);
+                      break;
+                    case "ArrowRight":
+                      if (!rootOpen) setRootOpen(true);
+                      else focus(0);
+                      break;
+                    case "ArrowDown":
+                      if (rootOpen) focus(0);
+                      break;
+                    case "End":
+                      if (rootOpen) focus(rows.length - 1);
+                      break;
+                    case "Home":
+                    case "ArrowUp":
+                      break;
+                    default:
+                      return;
+                  }
+                  e.preventDefault();
+                }}
+              >
+                <ChevronRight aria-hidden className={rootOpen ? "open" : undefined} />
+                <FolderOpen aria-hidden />
+                <span className="inspector-root-name">{tree.project.name}</span>
+                <span className="inspector-root-path">{tree.project.path}</span>
+              </button>
+              {rootOpen && fileActions.editAnchor === "" && fileActions.editor}
+              {rootOpen && !rows.length && root?.state === "ready" && (
                 <p className="inspector-note">
                   {query ? "No listed file matches." : "Empty folder."}
                 </p>
               )}
-              {!rows.length && root?.state === "loading" && (
+              {rootOpen && !rows.length && root?.state === "loading" && (
                 <p className="inspector-note">Listing…</p>
               )}
               <div
+                ref={entries}
+                id={`${panelId}-entries`}
+                hidden={!rootOpen}
                 style={{
-                  height: virtual ? rows.length * FILE_ROW : undefined,
+                  height: virtual ? rows.length * rowHeight : undefined,
                   position: "relative",
                 }}
               >
@@ -1130,7 +1176,7 @@ function TreePane({
                   <div
                     key={row.path}
                     role="treeitem"
-                    aria-level={row.depth + 1}
+                    aria-level={row.depth + 2}
                     aria-expanded={row.entry.kind === "dir" ? row.open : undefined}
                     aria-selected={focusPath === row.path}
                     tabIndex={tabFocusPath === row.path ? 0 : -1}
@@ -1150,9 +1196,10 @@ function TreePane({
                       .join(" ")}
                     title={rowTip(row.entry, tree.project.host !== null)}
                     style={{
+                      height: rowHeight,
                       paddingLeft: indent(row.depth + 1),
                       ...(virtual
-                        ? { position: "absolute", top: (start + offset) * FILE_ROW, width: "100%" }
+                        ? { position: "absolute", top: (start + offset) * rowHeight, width: "100%" }
                         : {}),
                     }}
                     draggable={fileActions.editAnchor !== row.path}

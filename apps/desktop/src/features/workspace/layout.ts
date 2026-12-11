@@ -342,7 +342,7 @@ export const MIN_PANE_WIDTH = 260;
 /** The lowest a pane gets above or below another, in CSS px. */
 export const MIN_PANE_HEIGHT = 120;
 /** The space between two pane cards, in CSS px. */
-export const SEPARATOR_PX = 4;
+const SEPARATOR_PX = 4;
 
 /**
  * The least space `node` needs along `direction` (`row` measures width,

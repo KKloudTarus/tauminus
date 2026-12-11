@@ -85,6 +85,55 @@ test("opens a file over the work area as a file tab after the terminal tabs", as
   await expect(text(page, "notes.txt")).toHaveText("first line");
 });
 
+test("keeps project file tabs reachable before its first terminal", async ({ page }) => {
+  await page.addInitScript((seed) => {
+    window.tauminusSeed = seed;
+  }, TWO_PROJECTS);
+  await page.goto("/");
+  const work = frame(page);
+  await work.project("site").click();
+  await expect(work.tabs).toHaveCount(0);
+  await newFile(page, "alpha.txt");
+  await row(page, "alpha.txt").click();
+  const alpha = work.fileTab("alpha.txt");
+  await expect(alpha).toHaveAccessibleName("alpha.txt, file, preview");
+  await newFile(page, "beta.txt");
+  await row(page, "beta.txt").click();
+  const beta = work.fileTab("beta.txt");
+  await expect(beta).toHaveAccessibleName("beta.txt, file, preview");
+  await expect(alpha).toHaveCount(0);
+  await beta.dblclick();
+  await row(page, "alpha.txt").click();
+  await expect(work.tabs).toHaveText(["beta.txt", "alpha.txt"]);
+  await beta.click();
+  await expect(text(page, "beta.txt")).toBeFocused();
+  await work.project("Home").click();
+  await expect(work.fileTab()).toHaveCount(0);
+  await expect(work.terminalInput).toBeFocused();
+  await work.project("site").click();
+  await expect(beta).toHaveAttribute("aria-selected", "true");
+  await expect(text(page, "beta.txt")).toBeFocused();
+  await work.tabList.getByRole("button", { name: "Close beta.txt" }).click();
+  await expect(alpha).toHaveAttribute("aria-selected", "true");
+  await expect(text(page, "alpha.txt")).toBeFocused();
+  await work.tabList.getByRole("button", { name: "Close alpha.txt" }).click();
+  await expect(work.tabs).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Open terminal", exact: true })).toBeVisible();
+
+  // Starting this project's first terminal selects it and keeps the open file available.
+  await row(page, "alpha.txt").click();
+  await page.getByRole("button", { name: "New tab", exact: true }).click();
+  await work.launcher
+    .getByRole("group", { name: "Terminal", exact: true })
+    .getByRole("menuitem")
+    .first()
+    .click();
+  await expect(work.terminalInput).toBeFocused();
+  await expect(alpha).toHaveAttribute("aria-selected", "false");
+  await alpha.click();
+  await expect(text(page, "alpha.txt")).toBeFocused();
+});
+
 test("unsaved text survives Host tools and a switch to another project", async ({ page }) => {
   await page.addInitScript((seed) => {
     window.tauminusSeed = seed;

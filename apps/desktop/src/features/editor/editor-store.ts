@@ -148,7 +148,7 @@ export interface EditorSnapshot {
 }
 
 /** A file kind the editor can also show rendered. */
-export type PreviewKind = "markdown";
+type PreviewKind = "markdown";
 /** Source only, source and preview side by side, or preview only. */
 export type DocumentView = "source" | "split" | "preview";
 const DOCUMENT_VIEWS: ReadonlySet<string> = new Set<DocumentView>(["source", "split", "preview"]);

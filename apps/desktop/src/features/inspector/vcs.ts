@@ -56,7 +56,7 @@ export function folderStatuses(changes: readonly Change[]): ReadonlyMap<string, 
 }
 
 /** At most this many paths are asked about at once: one folder's entries. */
-export const IGNORE_QUERY_MAX = 2_000;
+const IGNORE_QUERY_MAX = 2_000;
 
 /**
  * The project folder's path inside its repository, ending in "/" ("" at the

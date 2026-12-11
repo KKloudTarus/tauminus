@@ -68,7 +68,7 @@ older tables (8 ids and 14 ids) are merged into it.
 | Next and previous tab | Ctrl+Tab, Ctrl+Shift+Tab (also Ctrl+PageDown, Ctrl+PageUp) | ⌘⇧], ⌘⇧[ (also Ctrl+Tab, Ctrl+Shift+Tab) | everywhere |
 | Focus the pane left, right, up, down | Alt+Arrow | ⌘⌥Arrow | a pane has focus |
 | Move the pane left, right, up, down (swap with its neighbour) | Alt+Shift+Arrow | ⌘⌥⇧Arrow | a pane has focus |
-| Pane layout: split a single pane, else the next layout | Ctrl+\ | ⌘\ | a pane has focus |
+| Pane layout: split a single pane, else the next layout | Ctrl+Shift+\ | ⌘\ | a pane has focus |
 | Equalize pane sizes | unbound | unbound | a pane has focus |
 | Copy and paste in the terminal | Ctrl+Shift+C, Ctrl+Shift+V | ⌘C, ⌘V | a terminal has focus |
 | Move tab left and right | Ctrl+Shift+PageUp, Ctrl+Shift+PageDown | ⌘⇧←, ⌘⇧→ | everywhere |
@@ -85,11 +85,10 @@ Three rules sit behind the table:
 - **Save applies only while the editor has focus.** A terminal never loses
   Ctrl+S, which a shell uses to stop output (XOFF). The binding is a property of
   the editor, not of the window.
-- **`Ctrl+\` (macOS `⌘\`) is bound to Pane layout**, `pane.nextLayout`, as in
-  the UI reference: it splits a single pane, else moves to the next layout. It
-  is the one default that is also a shell key (a terminal sends it as SIGQUIT),
-  so a user can rebind it and Settings warns as for any shell key. Split right
-  stays Ctrl+Shift+D and split down Ctrl+Shift+E.
+- **Pane layout** uses `Ctrl+Shift+\` on Windows and Linux and `⌘\` on macOS.
+  It splits a single pane or cycles through layouts when the tab has multiple panes.
+  Plain `Ctrl+\` passes through to the terminal and can send SIGQUIT on Unix.
+  Split right stays Ctrl+Shift+D and split down Ctrl+Shift+E.
 - **Settings is the one allowed exception to the Ctrl+Shift rule.** Ctrl+, has no
   encoding in the terminal protocol Tauminus uses today (a classic terminal
   cannot send a comma with Ctrl held), so the shell loses nothing. Extended

@@ -511,6 +511,28 @@ pub enum TerminalEvent {
     Lost,
 }
 
+/// What the view needs to show an agent badge and decide whether to poll again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Foreground {
+    #[default]
+    Idle,
+    Running,
+    Agent(ForegroundAgent),
+}
+
+/// Agent programs recognized by the local PTY. Process names and arguments stay in the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundAgent {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    GeminiCli,
+    Hermes,
+    Omp,
+    Pi,
+    Cursor,
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -526,13 +548,10 @@ pub trait Terminator: Send + Sync + 'static {
         self.terminate();
     }
 
-    /// The file names of the programs running in front of the shell, such
-    /// as `claude`, so the view can mark a plain shell that runs an agent
-    /// CLI. Empty when nothing runs or the stream cannot tell, as a remote
-    /// one cannot. May read the system's process list: call it off the
-    /// async runtime's workers.
-    fn foreground(&self) -> Vec<String> {
-        Vec::new()
+    /// Reads the local foreground state off the async runtime's workers.
+    /// Streams without a foreground probe, including remote ones, report idle.
+    fn foreground(&self) -> Foreground {
+        Foreground::Idle
     }
 }
 

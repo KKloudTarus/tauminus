@@ -170,7 +170,17 @@ describe("Root", () => {
     expect(regions.every((r) => header.element().contains(r))).toBe(true);
   });
 
-  it("keeps a title bar with the window buttons in a phone-sized window", async () => {
+  it("opens a phone browser directly into the app header", async ({ onTestFinished }) => {
+    const { innerWidth, innerHeight } = window;
+    onTestFinished(() => page.viewport(innerWidth, innerHeight));
+    await page.viewport(390, 844);
+    const view = await render(<Root shell={shell()} />);
+    expect(view.getByRole("group", { name: "Window" }).query()).toBeNull();
+    expect(view.getByRole("banner").element().getBoundingClientRect().top).toBe(0);
+  });
+
+  it("keeps a title bar with the window buttons in a phone-sized native window", async () => {
+    vi.stubGlobal("isTauri", true);
     const app = shell();
     app.workspace.newTab(HOME_TERMINAL);
     try {
@@ -190,6 +200,7 @@ describe("Root", () => {
         expect(button.hasAttribute("data-tauri-drag-region")).toBe(false);
       }
     } finally {
+      vi.unstubAllGlobals();
       await page.viewport(1200, 760);
     }
   });

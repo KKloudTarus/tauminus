@@ -96,6 +96,21 @@ test("M7 saves README, includes it, sends its line note to the chosen agent, and
   await expect(
     inspector.getByRole("checkbox", { name: "Include README.md in the commit", exact: true }),
   ).toBeChecked();
+  // Keep the user's uncommitted edit when another client switches branches
+  // after the destructive dialog opens, even when both branches share HEAD.
+  await inspector.getByRole("treeitem", { name: /^README\.md,/u }).click();
+  await inspector.getByRole("button", { name: "Roll back…" }).click();
+  const rollback = page.getByRole("dialog", { name: "Roll back 1 file?" });
+  await expect(rollback).toContainText("on main");
+  await repository.git("switch", "-qc", "other");
+  await rollback.getByRole("button", { name: "Roll back", exact: true }).click();
+  await expect(inspector.getByText(/Git branch, HEAD or upstream changed/u)).toBeVisible();
+  expect(await repository.contents()).toBe(original + added + "\n");
+  expect(await repository.git("diff", "--cached", "--name-only")).toBe("");
+  await repository.git("switch", "-q", "main");
+  await inspector.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(inspector.getByRole("textbox", { name: "Commit message for main" })).toBeVisible();
+
   await inspector.getByTitle("README.md", { exact: true }).dblclick();
   const diff = page.getByRole("region", { name: "Diff for README.md" });
   await expect(diff).toContainText("Working tree diff");

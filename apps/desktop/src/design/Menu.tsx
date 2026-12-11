@@ -202,24 +202,13 @@ export function Menu({
           {it.label}
         </span>
         {reason || it.hint ? (
-          // One line, as in the reference: the shortcut when there is one,
-          // else the reason, cut short. The item's description and the
-          // tooltip hold the whole reason.
           <span className="tm-menu-note">
             {reason ? (
-              <small
-                id={`${baseId}-${i}`}
-                className={it.hint ? "sr-only" : undefined}
-                data-tip={it.hint ? undefined : reason}
-              >
+              <small id={`${baseId}-${i}`} data-tip={reason}>
                 {reason}
               </small>
             ) : null}
-            {it.hint ? (
-              <small id={`${baseId}-h${i}`} data-tip={reason}>
-                {it.hint}
-              </small>
-            ) : null}
+            {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
           </span>
         ) : null}
         {it.checked ? (

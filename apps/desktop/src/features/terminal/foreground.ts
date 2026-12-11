@@ -1,37 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * Agent CLIs by the program file name the backend reports, to the name the
- * agents list shows (`cliName`), which picks the mark. A program is matched
- * by its whole name only.
- */
-const AGENT_PROGRAMS: Readonly<Record<string, string>> = {
-  claude: "Claude Code",
+import type { ForegroundAgentView, ForegroundView } from "@/ipc/sessions.ts";
+
+/** The display name for each badge identifier returned by the local PTY. */
+const AGENT_NAMES: Record<ForegroundAgentView, string> = {
+  "claude-code": "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
-  gemini: "Gemini CLI",
+  "gemini-cli": "Gemini CLI",
   hermes: "Hermes",
   omp: "oh-my-pi",
   pi: "Pi",
-  "cursor-agent": "Cursor",
+  cursor: "Cursor",
 };
-
-/** The agent CLI among `programs`, nearest the shell first; `undefined` for none. O(n). */
-export function agentOfPrograms(programs: readonly string[]): string | undefined {
-  for (const program of programs) {
-    const name = program.toLowerCase();
-    if (Object.hasOwn(AGENT_PROGRAMS, name)) return AGENT_PROGRAMS[name];
-  }
-  return undefined;
-}
 
 /** Reads soon after Enter, so a CLI that just started is in the process list. */
 export const FIRST_LOOK_MS = 800;
 /** Reads again while something runs, so the mark goes once the CLI exits. */
 export const RUNNING_LOOK_MS = 3000;
 
-export interface Timers {
+interface Timers {
   set(run: () => void, ms: number): ReturnType<typeof setTimeout>;
   clear(handle: ReturnType<typeof setTimeout>): void;
 }
@@ -53,12 +42,12 @@ export class ForegroundWatch {
   #disposed = false;
   #reading = false;
 
-  readonly #read: () => Promise<readonly string[]>;
+  readonly #read: () => Promise<ForegroundView>;
   readonly #changed: () => void;
   readonly #timers: Timers;
 
   constructor(
-    read: () => Promise<readonly string[]>,
+    read: () => Promise<ForegroundView>,
     changed: () => void,
     timers: Timers = browserTimers,
   ) {
@@ -110,18 +99,18 @@ export class ForegroundWatch {
       return;
     }
     this.#reading = true;
-    let programs: readonly string[] = [];
+    let state: ForegroundView | undefined;
     try {
-      programs = await this.#read();
+      state = await this.#read();
     } catch {
-      programs = [];
+      // A session that ended may no longer have a foreground probe.
     } finally {
       this.#reading = false;
     }
     if (this.#disposed) return;
-    this.#set(agentOfPrograms(programs));
+    this.#set(state?.agent ? AGENT_NAMES[state.agent] : undefined);
     // A poke while reading scheduled its own look; else keep watching what runs.
-    if (programs.length > 0 && this.#timer === undefined) this.#schedule(RUNNING_LOOK_MS);
+    if (state?.running && this.#timer === undefined) this.#schedule(RUNNING_LOOK_MS);
   }
 
   #set(agent: string | undefined): void {

@@ -5,6 +5,7 @@
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
+import { expectPhoneDialogBounds } from "./phone-controls.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
 const hostsButton = (page: Page) => frame(page).sidebarToggle;
@@ -34,6 +35,7 @@ for (const width of [1200, 683, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: 760 });
+    await page.addInitScript(() => Object.assign(window, { isTauri: true }));
     await page.goto("/");
     if (width < 760) await phoneTab(page, "Hosts").click();
     const opener =
@@ -59,7 +61,8 @@ for (const width of [1200, 683, 390]) {
       };
     });
     expect(caption.drag).toBe(true);
-    expect((await dialog.boundingBox())!.y).toBeGreaterThanOrEqual(caption.bottom);
+    if (width < 760) await expectPhoneDialogBounds(dialog, caption.bottom);
+    else expect((await dialog.boundingBox())!.y).toBeGreaterThanOrEqual(caption.bottom);
     await page.mouse.click(caption.x, caption.y);
     await expect(address).toBeFocused();
     await controls
@@ -91,6 +94,23 @@ for (const width of [1200, 683, 390]) {
     await expect(opener).toBeFocused();
   });
 }
+
+test("a narrow desktop window gives the Appearance switch a 44 px hit target", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 760 });
+  await page.addInitScript(() => Object.assign(window, { isTauri: true }));
+  await page.goto("/");
+  await phoneTab(page, "More").click();
+  await page.getByRole("main", { name: "More" }).getByRole("button", { name: "Settings" }).click();
+  const settings = dialogs(page).named("Settings");
+  await settings.getByRole("button", { name: "Appearance", exact: true }).click();
+  const avatars = settings.getByRole("switch", { name: "Show repository avatars" });
+  await expect(avatars).toBeChecked();
+  await avatars.scrollIntoViewIfNeeded();
+  const track = (await avatars.boundingBox())!;
+  // One pixel inside the top-left corner of the hit target, outside the visible track.
+  await page.mouse.click(track.x + track.width / 2 - 21, track.y + track.height / 2 - 21);
+  await expect(avatars).not.toBeChecked();
+});
 
 test.describe("on a phone", () => {
   test.use({ viewport: PHONE });

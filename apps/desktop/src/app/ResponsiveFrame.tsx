@@ -6,6 +6,7 @@ import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore
 
 import { Sheet } from "@/design/Sheet.tsx";
 import { PhoneMore, type PhoneMoreContext } from "@/features/mobile/PhoneMore.tsx";
+import { hasNativeWindow } from "@/ipc/lifecycle.ts";
 import type { GitClient } from "@/ipc/git.ts";
 import { PhoneScreenHeader } from "@/features/mobile/PhoneScreen.tsx";
 import {
@@ -52,7 +53,7 @@ export function ResponsiveFrame({
   };
   return (
     <>
-      {phone && desktop.windowControls && (
+      {phone && hasNativeWindow() && desktop.windowControls && (
         // The window has no native title bar (decorations off), so a phone-sized
         // window still needs a way to move, minimise, maximise and close it.
         <div data-tauri-drag-region className="tm-window-bar">

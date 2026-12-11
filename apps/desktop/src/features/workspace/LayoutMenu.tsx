@@ -26,7 +26,7 @@ import {
 import { splitReason } from "./workspace.ts";
 
 /** Why Equalize Sizes has nothing to do. */
-export const ONE_PANE = "Only one pane in this tab";
+const ONE_PANE = "Only one pane in this tab";
 
 /** Each layout but Main and Side as rows of named cells. */
 const DRAWING: Record<Exclude<LayoutChoice, "main">, readonly (readonly string[])[]> = {
@@ -74,7 +74,7 @@ function LayoutPreview({ choice, current }: { choice: LayoutChoice; current: boo
 }
 
 /** The menu's entries for the active tab. Pure but for reading the shell. */
-export function layoutEntries(shell: Workbench, maximized: boolean): MenuEntry[] {
+function layoutEntries(shell: Workbench, maximized: boolean): MenuEntry[] {
   const { workspace } = shell;
   const tab = workspace.activeTab;
   const count = tab ? paneIds(tab.root).length : 0;
@@ -127,6 +127,7 @@ export function LayoutMenu({ shell }: { shell: Workbench }) {
         icon={<PaneLayout />}
         {...(chord ? { kbd: `${displayChord(chord, shell.platform)} for the next layout` } : {})}
         {...(off ? { disabled: true, reason: off } : {})}
+        aria-controls={menu.at ? "pane-layout-menu" : undefined}
         {...menu.buttonProps}
       />
       {menu.at && !off && (
@@ -134,7 +135,8 @@ export function LayoutMenu({ shell }: { shell: Workbench }) {
           // The menu hangs from the button's right edge, as the reference's does.
           x={menu.at.opener.getBoundingClientRect().right}
           align="end"
-          y={menu.at.y}
+          y={menu.at.opener.getBoundingClientRect().bottom + 4}
+          id="pane-layout-menu"
           label="Pane layout"
           items={layoutEntries(shell, tab !== undefined && maximized === tab.id)}
           onClose={menu.close}

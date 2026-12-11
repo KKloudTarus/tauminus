@@ -16,6 +16,8 @@ import {
   type EndView,
   type ErrorClassView,
   type ErrorCode,
+  type ForegroundAgentView,
+  type ForegroundView,
   type GridSize,
   type HostOpenKind,
   type LocalShellView,
@@ -37,6 +39,8 @@ export type {
   EndpointSpec,
   EndView,
   ErrorCode,
+  ForegroundAgentView,
+  ForegroundView,
   GridSize,
   LocalShellView,
   PromptKind,
@@ -350,12 +354,8 @@ export interface TerminalSession {
   /** Reports output bytes the terminal has parsed, so the backend can resume. */
   acknowledge(bytes: number): Promise<void>;
   close(): Promise<void>;
-  /**
-   * The programs running in front of a local shell, by file name (`claude`),
-   * so a plain shell that runs an agent CLI shows its mark. Absent or empty
-   * where the transport cannot tell.
-   */
-  foreground?(): Promise<string[]>;
+  /** Local foreground activity and an optional recognized agent identifier. */
+  foreground?(): Promise<ForegroundView>;
   /**
    * Whether the session's saved host has a login password the vault may
    * type, and the identity's name (`null` while the vault is locked);

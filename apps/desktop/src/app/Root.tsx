@@ -202,7 +202,8 @@ export function Root({
   if (fileOverView && fileOverView !== viewKey) setFileOverView(undefined);
   // On phones the project editor lives in More > Files. A diff can still open its file here.
   // On the desktop a picked terminal tab sends the file behind it, until its file tab is picked.
-  const behind = !phone && project !== undefined && filesBehind.has(project.id);
+  const behind =
+    !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
     setFileOverView(viewKey);
@@ -228,6 +229,7 @@ export function Root({
       onShow: (path) => {
         showFile();
         if (path !== open) openFromTab(path);
+        else shell.focusActivePane();
       },
       onHide: () => shell.tabs.setFileBehind(projectId, true),
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
@@ -257,26 +259,35 @@ export function Root({
   useEffect(() => {
     const before = lastDoc.current;
     lastDoc.current = { project: projectId, path: openPath };
-    if (projectId && before.project === projectId && before.path && openPath === undefined)
+    if (projectId && before.project === projectId && before.path && openPath === undefined) {
+      const index = shell.tabs.openFiles(projectId).indexOf(before.path);
       shell.tabs.fileTab(projectId, before.path, "drop");
-  }, [projectId, openPath, shell]);
-  // Moving from one terminal tab to another of the same project, by any
-  // means, sends its open file behind the tabs. A diff or preview tab covers
+      // Without a terminal to return to, select the nearest remaining file tab.
+      if (!phone && activeTabId === undefined && index >= 0) {
+        const remaining = shell.tabs.openFiles(projectId);
+        const next = remaining[Math.min(index, remaining.length - 1)];
+        if (next !== undefined) openFromTab(next);
+      }
+    }
+  }, [projectId, openPath, shell, phone, activeTabId, openFromTab]);
+  // Selecting a session in the same project, including its first terminal,
+  // sends the open file behind the tabs. A diff or preview tab covers
   // the file by itself, so going there and back leaves the file in front, as
   // the tab that was selected. Each project keeps whether its file was in front.
-  const shownTab = useRef({ id: active?.id, project: place?.project, view: viewKey });
+  const shownTab = useRef({ id: activeTabId, project: projectId, view: viewKey });
   useEffect(() => {
     const before = shownTab.current;
-    shownTab.current = { id: active?.id, project: place?.project, view: viewKey };
+    shownTab.current = { id: activeTabId, project: projectId, view: viewKey };
     if (
-      before.id !== active?.id &&
-      before.project === place?.project &&
+      before.id !== activeTabId &&
+      activeTabId !== undefined &&
+      before.project === projectId &&
       before.view === undefined &&
       viewKey === undefined &&
-      place?.project
+      projectId
     )
-      shell.tabs.setFileBehind(place.project, true);
-  }, [active?.id, place?.project, viewKey, shell]);
+      shell.tabs.setFileBehind(projectId, true);
+  }, [activeTabId, projectId, viewKey, shell, shownTab]);
   const diffProject = active?.diff
     ? projects.projects.find((p) => p.id === active.project)
     : undefined;
@@ -443,7 +454,7 @@ export function Root({
             <WorkStatus shell={shell} />
             <HeldCallNotice shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} />
+            <NeedsInputButton shell={shell} phone={phone} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard
@@ -563,11 +574,7 @@ export function Root({
           {!phone && (
             <TabStrip
               shell={shell}
-              files={
-                editor && project && place?.project === project.id
-                  ? fileTabsView(project.id, editor)
-                  : undefined
-              }
+              files={editor && project ? fileTabsView(project.id, editor) : undefined}
             />
           )}
           <FirstLaunchHint shell={shell} />
@@ -685,11 +692,12 @@ export function Root({
                         : {
                             // The corner buttons act on their own pane, focused first.
                             onMaximize: (paneId: string) => {
-                              if (maximized !== active.id) workspace.focusPane(paneId);
+                              if (maximized !== active.id)
+                                workspace.focusPane(paneId, { focusTerminal: false });
                               shell.tabs.toggleMaximize(active.id);
                             },
                             onClosePane: (paneId: string) => {
-                              workspace.focusPane(paneId);
+                              workspace.focusPane(paneId, { focusTerminal: false });
                               shell.tabs.requestClosePane();
                             },
                           })}

@@ -25,7 +25,6 @@ import {
   ArrowsClockwise as PhArrowsClockwise,
   ArrowDown as PhArrowDown,
   ArrowRight as PhArrowRight,
-  SquareSplitHorizontal as PhSquareSplitHorizontal,
   CaretDown as PhCaretDown,
   CaretRight as PhCaretRight,
   ChatCircleDots as PhChatCircleDots,
@@ -125,8 +124,6 @@ function adapt(Glyph: PhosphorIcon): (props: IconProps) => React.JSX.Element {
 export const ArrowLeft = adapt(PhArrowLeft);
 export const ArrowRight = adapt(PhArrowRight);
 export const ArrowDown = adapt(PhArrowDown);
-/** Change split layout: side by side to stacked and back. */
-export const FlipLayout = adapt(PhSquareSplitHorizontal);
 export const Refresh = adapt(PhArrowsClockwise);
 export const Undo = adapt(PhArrowCounterClockwise);
 export const AppMark = adapt(PhAppWindow);
@@ -154,7 +151,6 @@ export const Warning = adapt(PhWarning);
 export const WarningCircle = adapt(PhWarningCircle);
 export const Close = adapt(PhX);
 export const Maximize = adapt(PhArrowsOut);
-export const Square = adapt(PhSquare);
 export const Restore = adapt(PhArrowsIn);
 export const Share = adapt(PhShareNetwork);
 export const SplitPane = adapt(PhColumns);

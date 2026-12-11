@@ -3,7 +3,7 @@
 
 import "@/app/styles.css";
 import { Root } from "@/app/Root.tsx";
-import { Frame } from "@/app/Frame.tsx";
+import { Frame, FrameContext } from "@/app/Frame.tsx";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
@@ -199,8 +199,8 @@ it("keeps keyboard re-entry after filtering the last row out of a scrolled virtu
   expect(document.querySelectorAll('[role="treeitem"][tabindex="0"]').length).toBe(1);
   await userEvent.keyboard("{ArrowDown}");
   expect(document.activeElement?.getAttribute("role")).toBe("treeitem");
-  // The tree's tools and its root row sit between the filter and the rows.
-  view.getByRole("button", { name: "Work", exact: false }).element().focus();
+  // Tab from the last toolbar action re-enters at the sole visible tab stop.
+  view.getByRole("button", { name: "Project folder actions" }).element().focus();
   await userEvent.keyboard("{Tab}");
   expect(document.querySelector('[role="tree"]')?.contains(document.activeElement)).toBe(true);
   const before = document.activeElement?.getAttribute("data-file-path");
@@ -324,7 +324,7 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   await expect.element(view.getByRole("button", { name: "Collapse all folders" })).toBeVisible();
 });
 
-it("virtualizes more than 500 rows and End mounts and focuses the true last entry", async () => {
+it.each([false, true])("keeps virtual file rows reachable with phone layout %s", async (phone) => {
   const f = await fixture();
   await Promise.all(
     Array.from({ length: 620 }, (_, i) =>
@@ -333,17 +333,24 @@ it("virtualizes more than 500 rows and End mounts and focuses the true last entr
   );
   const view = await render(
     <div style={{ height: 400, width: 340 }}>
-      <Inspector {...f} project={project} visible />
+      <FrameContext value={{ mode: phone ? "narrow" : "wide", phone, dismiss: () => {} }}>
+        <Inspector {...f} project={project} visible />
+      </FrameContext>
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   expect(document.querySelectorAll('[role="treeitem"]').length).toBeLessThan(100);
-  row("src").focus();
+  const tree = view.getByRole("tree", { name: "Files in Work" });
+  const root = tree.getByRole("treeitem", { name: /^Work/u });
+  expect(row("src").getBoundingClientRect().height).toBe(phone ? 40 : 22);
+  root.element().focus();
   await userEvent.keyboard("{End}");
   await vi.waitFor(() => expect(document.activeElement).toBe(row("README")));
   expect(document.querySelectorAll('[role="treeitem"]').length).toBeLessThan(100);
   await userEvent.keyboard("{Home}");
-  await vi.waitFor(() => expect(document.activeElement).toBe(row("src")));
+  await expect.element(root).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.poll(() => document.activeElement).toBe(row("src"));
   await view.unmount();
 });
 
@@ -637,7 +644,7 @@ it("opens Changes without a Files refresh and supports explicit refresh and Reve
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   // A reveal opens the project folder's row when it was closed.
-  await view.getByRole("button", { name: /^Work/u }).click();
+  await view.getByRole("treeitem", { name: /^Work/u }).click();
   await view.getByRole("tab", { name: "Changes" }).click();
   await view.getByRole("button", { name: "Refresh" }).click();
   await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(3));
@@ -648,7 +655,7 @@ it("opens Changes without a Files refresh and supports explicit refresh and Reve
     .click({ button: "right" });
   await view.getByRole("menuitem", { name: "Reveal in tree" }).click();
   await expect
-    .element(view.getByRole("button", { name: /^Work/u }))
+    .element(view.getByRole("treeitem", { name: /^Work/u }))
     .toHaveAttribute("aria-expanded", "true");
   await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledWith("p", "src"));
   await expect
@@ -724,15 +731,24 @@ it("heads Files with the filter, icon tools and the project folder as the first 
     .element(tools.getByRole("button", { name: "Show hidden files" }))
     .toHaveAttribute("aria-pressed", "false");
   // The root row names the folder and dims its path; its tooltip says where it is.
-  const root = view.getByRole("button", { name: /^Work/u });
+  const root = view
+    .getByRole("tree", { name: "Files in Work" })
+    .getByRole("treeitem", { name: /^Work/u });
   await expect.element(root).toHaveAttribute("title", "This computer: /home/me/work");
   await expect.element(root).toHaveAttribute("aria-expanded", "true");
   await expect.element(root).toHaveTextContent("Work/home/me/work");
-  await root.click();
+  await expect.element(root).toHaveAttribute("aria-level", "1");
+  root.element().focus();
+  await userEvent.keyboard("{ArrowLeft}");
   await expect.element(root).toHaveAttribute("aria-expanded", "false");
-  expect(document.querySelector('[role="tree"]')?.hasAttribute("hidden")).toBe(true);
-  await root.click();
-  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  expect(row("src").checkVisibility()).toBe(false);
+  await userEvent.keyboard("{ArrowRight}{ArrowDown}");
+  expect(document.activeElement).toBe(row("src"));
+  expect(row("src").getAttribute("aria-level")).toBe("2");
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect.element(root).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{ArrowUp}");
+  await expect.element(root).toHaveFocus();
   // No Git line, listing line, text-button row or relative-path form.
   expect(view.getByText(/Listed|Listing/u).query()).toBeNull();
   expect(view.getByText(/Not a repository|Git unavailable/u).query()).toBeNull();
@@ -1987,8 +2003,8 @@ it("navigates filter-expanded ancestors without saving or relisting them", async
   vi.mocked(f.client.saveBranches).mockClear();
   row("src").focus();
   await userEvent.keyboard("{ArrowLeft}");
-  expect(document.activeElement).toBe(row("src"));
-  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(view.getByRole("treeitem", { name: /^Work/u })).toHaveFocus();
+  await userEvent.keyboard("{ArrowRight}{ArrowRight}");
   expect(document.activeElement).toBe(row("src/inner"));
   await userEvent.click(row("src/inner"));
   await userEvent.keyboard("{Enter}");

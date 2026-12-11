@@ -3,17 +3,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { FIRST_LOOK_MS, ForegroundWatch, RUNNING_LOOK_MS, agentOfPrograms } from "./foreground.ts";
-
-describe("agentOfPrograms", () => {
-  it("names the first agent CLI among the programs, by its whole file name", () => {
-    expect(agentOfPrograms(["node", "codex"])).toBe("Codex");
-    expect(agentOfPrograms(["claude"])).toBe("Claude Code");
-    expect(agentOfPrograms(["Claude"])).toBe("Claude Code");
-    expect(agentOfPrograms(["claude-notes", "vim", "toString"])).toBeUndefined();
-    expect(agentOfPrograms([])).toBeUndefined();
-  });
-});
+import type { ForegroundView } from "@/ipc/sessions.ts";
+import { FIRST_LOOK_MS, ForegroundWatch, RUNNING_LOOK_MS } from "./foreground.ts";
 
 describe("ForegroundWatch", () => {
   beforeEach(() => {
@@ -24,41 +15,47 @@ describe("ForegroundWatch", () => {
   });
 
   it("reads only after Enter, then while something runs, and drops the mark when it exits", async () => {
-    let running: string[] = [];
-    const read = vi.fn<() => Promise<string[]>>(() => Promise.resolve(running));
+    let state: ForegroundView = { running: false, agent: null };
+    const read = vi.fn<() => Promise<ForegroundView>>(() => Promise.resolve(state));
     const changed = vi.fn<() => void>();
     const watch = new ForegroundWatch(read, changed);
     // An idle shell is never read.
     await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS * 3);
     expect(read).not.toHaveBeenCalled();
 
-    running = ["claude"];
+    state = { running: true, agent: null };
     watch.poke();
     await vi.advanceTimersByTimeAsync(FIRST_LOOK_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(watch.agent).toBeUndefined();
+    expect(changed).not.toHaveBeenCalled();
+
+    state = { running: true, agent: "claude-code" };
+    await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS);
     expect(watch.agent).toBe("Claude Code");
     expect(changed).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS);
-    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(3);
     expect(changed).toHaveBeenCalledTimes(1);
 
-    running = [];
+    state = { running: false, agent: null };
     await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS);
     expect(watch.agent).toBeUndefined();
     expect(changed).toHaveBeenCalledTimes(2);
     // Nothing runs: the watch stops reading.
     await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS * 3);
-    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenCalledTimes(4);
   });
 
   it("treats a failed read as nothing running, and stops after reset or dispose", async () => {
-    const read = vi.fn<() => Promise<string[]>>().mockRejectedValue(new Error("ended"));
+    const read = vi.fn<() => Promise<ForegroundView>>().mockRejectedValue(new Error("ended"));
     const watch = new ForegroundWatch(read, () => {});
     watch.poke();
     await vi.advanceTimersByTimeAsync(FIRST_LOOK_MS);
     expect(watch.agent).toBeUndefined();
 
-    read.mockResolvedValue(["codex"]);
+    read.mockResolvedValue({ running: true, agent: "codex" });
     watch.poke();
     await vi.advanceTimersByTimeAsync(FIRST_LOOK_MS);
     expect(watch.agent).toBe("Codex");

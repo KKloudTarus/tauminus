@@ -436,7 +436,7 @@ mod windows {
     /// What a command typed in the shell runs shows as its foreground,
     /// which is how a plain shell running `claude` gets Claude Code's mark.
     #[tokio::test]
-    async fn foreground_names_what_runs_below_the_shell() {
+    async fn an_ordinary_child_reports_activity_without_a_program_name() {
         let mut handle = NativePtyLauncher
             .launch(
                 &shell("cmd.exe", &["/D", "/Q", "/C", "ping -n 30 127.0.0.1 >NUL"]),
@@ -456,17 +456,17 @@ mod windows {
                         .await;
                 }
                 let probe = Arc::clone(&terminator);
-                let names = tokio::task::spawn_blocking(move || probe.foreground())
+                let state = tokio::task::spawn_blocking(move || probe.foreground())
                     .await
                     .unwrap();
-                if names.iter().any(|name| name == "ping") {
-                    return names;
+                if state != Foreground::Idle {
+                    return state;
                 }
             }
         })
         .await
         .expect("ping shows in front of the shell");
-        assert!(!seen.contains(&"conhost".to_owned()), "{seen:?}");
+        assert_eq!(seen, Foreground::Running);
         terminator.kill();
     }
 

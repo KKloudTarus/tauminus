@@ -136,7 +136,7 @@ export function commandName(path: string): string {
 }
 
 /** Whether an inventory has looked for any agent CLI yet. */
-export function checkedAgents(inventory: InventoryView): boolean {
+function checkedAgents(inventory: InventoryView): boolean {
   return agentTools.some(([group]) => inventory.probes.some((probe) => probe.group === group));
 }
 

@@ -43,7 +43,7 @@
 
 .tm-phone-header {
   padding-top: env(safe-area-inset-top);
-  background: var(--tm-phone-surface);
+  background: var(--tm-phone-base);
   box-shadow: 0 1px var(--tm-phone-hairline);
 }
 
@@ -80,7 +80,7 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   padding-bottom: env(safe-area-inset-bottom);
   border-top: 1px solid var(--tm-phone-hairline);
-  background: var(--tm-phone-surface);
+  background: var(--tm-phone-base);
 }
 
 .tm-phone-nav button {
@@ -124,6 +124,9 @@
 }
 
 @media (orientation: landscape) and (height < 500px) {
+  :root:has(.tm-phone-frame) {
+    --tm-phone-nav-height: 48px;
+  }
   .tm-phone-nav-mark > svg {
     display: none;
   }

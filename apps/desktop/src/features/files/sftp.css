@@ -3,8 +3,7 @@
 
 /* SFTP, as the reference lays it out: two file panes as cards with the copy
    buttons between them, then the transfer queue as one collapsible line. */
-/* The dialog keeps the width of every other section, as the reference's
-   does; narrow panes drop the Perms and Modified columns. */
+/* The dialog keeps its normal width. The file grid scrolls inside each pane. */
 .sftp-page {
   display: flex;
   flex-direction: column;
@@ -219,13 +218,21 @@
   font-size: var(--tm-fs-sm);
 }
 @container sftp (max-width: 520px) {
-  .sftp-table .c-mode {
-    display: none;
+  .sftp-table {
+    min-width: 300px;
   }
-}
-@container sftp (max-width: 400px) {
+  .sftp-table th button,
+  .sftp-table td {
+    padding-inline: var(--tm-space-1);
+  }
+  .sftp-table .c-size {
+    width: 48px;
+  }
   .sftp-table .c-modified {
-    display: none;
+    width: 84px;
+  }
+  .sftp-table .c-mode {
+    width: 80px;
   }
 }
 .sftp-name {

@@ -4,7 +4,7 @@
 import { File, FileCode, FileLock, FileText, FileZip } from "@/design/icons.tsx";
 
 /** Which file a name is, for its icon and colour, as the reference sorts them. */
-export function fileKind(name: string): {
+function fileKind(name: string): {
   kind: "code" | "text" | "cfg" | "archive" | "key" | "plain";
   tone?: string;
 } {
