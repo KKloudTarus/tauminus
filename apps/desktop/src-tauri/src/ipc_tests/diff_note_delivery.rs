@@ -346,10 +346,21 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(std::fs::read(&parent.1).unwrap(), b"");
+    assert_eq!(std::fs::read(&sibling.1).unwrap(), b"");
     for (session, _) in [&selected, &sibling, &parent] {
         call(&app, "session_close", json!({"id": session})).unwrap();
     }
-    assert_eq!(std::fs::read(selected.1).unwrap(), payload.as_bytes());
-    assert_eq!(std::fs::read(parent.1).unwrap(), b"");
-    assert_eq!(std::fs::read(sibling.1).unwrap(), b"");
+    // Closing the terminal writes a newline and its end-of-file character, which the
+    // raw `cat` keeps when it reads them before it stops. Nothing else arrives.
+    let closed = |file: &Path, before: &[u8]| {
+        let after = std::fs::read(file).unwrap();
+        assert!(
+            after == before || after == [before, b"\n\x04"].concat(),
+            "{after:?}"
+        );
+    };
+    closed(&selected.1, payload.as_bytes());
+    closed(&parent.1, b"");
+    closed(&sibling.1, b"");
 }
