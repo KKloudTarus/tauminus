@@ -12,6 +12,8 @@ use tauminus_team::{DeviceId, Entry, Hash, Invite, KeyKind, Log, Role, SealedIte
 
 use super::{AuditRow, MAX_ENTRY, audit_row, read_entries};
 
+pub mod team_logs;
+
 type Error = Box<dyn std::error::Error>;
 
 fn database() -> Result<Client, Error> {
@@ -189,7 +191,7 @@ fn current(
     Ok(log)
 }
 
-pub(super) fn put() -> Result<(), Error> {
+fn read_envelope() -> Result<Vec<u8>, Error> {
     let mut wire = Vec::new();
     io::stdin()
         .lock()
@@ -198,6 +200,11 @@ pub(super) fn put() -> Result<(), Error> {
     if wire.len() > MAX_ENTRY {
         return Err("sealed item exceeds the input limit".into());
     }
+    Ok(wire)
+}
+
+pub(super) fn put() -> Result<(), Error> {
+    let wire = read_envelope()?;
     let item = SealedItem::from_bytes(&wire)?;
     let mut db = database()?;
     let log = current(

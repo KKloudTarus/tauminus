@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{ITEM, ItemHeader, SIGNED_ITEM, SealedItem};
+use super::{ItemHeader, SealedRecord};
 use crate::{DeviceId, KeyKind, TeamError, VaultId};
 
 const INVALID: TeamError = TeamError::BadEntry("invalid sealed item encoding");
@@ -19,14 +19,14 @@ fn field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], TeamError> {
     Ok(field)
 }
 
-impl SealedItem {
+impl<const IS_LOG: bool> SealedRecord<IS_LOG> {
     /// Decodes a canonical envelope without opening the ciphertext.
     pub fn from_bytes(mut input: &[u8]) -> Result<Self, TeamError> {
-        if field(&mut input)? != SIGNED_ITEM {
+        if field(&mut input)? != Self::SIGNED_DOMAIN {
             return Err(INVALID);
         }
         let mut bytes = field(&mut input)?;
-        if field(&mut bytes)? != ITEM {
+        if field(&mut bytes)? != Self::DOMAIN {
             return Err(INVALID);
         }
         let header = ItemHeader {
@@ -34,7 +34,7 @@ impl SealedItem {
             item: fixed(&mut bytes)?,
             kind: match fixed::<1>(&mut bytes)? {
                 [1] => KeyKind::Data,
-                [2] => KeyKind::Secrets,
+                [2] if !IS_LOG => KeyKind::Secrets,
                 _ => return Err(INVALID),
             },
             epoch: u32::from_be_bytes(fixed(&mut bytes)?),

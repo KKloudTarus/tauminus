@@ -38,4 +38,19 @@ CREATE TABLE IF NOT EXISTS tauminus_hub.item_versions (
     envelope bytea NOT NULL CHECK (octet_length(envelope) BETWEEN 1 AND 4194304),
     PRIMARY KEY (vault, digest)
 );
+-- Session logs are distinct from shared vault items. Neither personal recordings
+-- nor the generic item-use path can address these versions.
+CREATE TABLE IF NOT EXISTS tauminus_hub.team_log_versions (
+    vault bytea NOT NULL REFERENCES tauminus_hub.vaults(id),
+    digest bytea NOT NULL CHECK (octet_length(digest) = 32),
+    envelope bytea NOT NULL CHECK (octet_length(envelope) BETWEEN 1 AND 4194304),
+    PRIMARY KEY (vault, digest)
+);
+-- A missing grant denies both actions. Export includes permission to view.
+CREATE TABLE IF NOT EXISTS tauminus_hub.team_log_access (
+    vault bytea NOT NULL REFERENCES tauminus_hub.vaults(id),
+    device bytea NOT NULL CHECK (octet_length(device) = 16),
+    may_export boolean NOT NULL,
+    PRIMARY KEY (vault, device)
+);
 COMMIT;

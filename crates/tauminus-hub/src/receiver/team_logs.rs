@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Storage and release of signed, encrypted team recordings. The transport
+//! supplies the principal after authenticating the member and enrolled device.
+
+use postgres::{Client, Transaction};
+use tauminus_team::{DeviceId, Hash, Log, Role, SealedTeamLog, UserId, VaultId};
+
+use super::{Error, LOCK, checkpoint, current, database, read_envelope};
+
+/// Identity supplied by the trusted transport, separately from request data.
+/// Constructing this value does not authenticate a network caller.
+#[derive(Debug)]
+pub struct Member<'a> {
+    pub vault: VaultId,
+    pub subject: &'a UserId,
+    pub device: DeviceId,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    View,
+    Export,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Grant {
+    None,
+    View,
+    ViewAndExport,
+}
+
+fn locked<'a>(db: &'a mut Client, log: &Log) -> Result<Transaction<'a>, Error> {
+    let mut tx = db.transaction()?;
+    let row = tx.query_one(LOCK, &[&&log.vault().0[..]])?;
+    if checkpoint(&row)? != log.invite() {
+        return Err("team membership changed during this request".into());
+    }
+    Ok(tx)
+}
+
+fn role(log: &Log, member: &Member<'_>) -> Result<Role, Error> {
+    let seq = log.head().0;
+    let card = log
+        .device_at(member.device, seq)
+        .filter(|card| &card.user == member.subject && log.vault() == member.vault)
+        .ok_or("not a current member device of this team")?;
+    log.role_at(&card.user, seq)
+        .map(|(role, _)| role)
+        .ok_or_else(|| "not a current member device of this team".into())
+}
+
+pub(crate) fn put() -> Result<(), Error> {
+    let bytes = read_envelope()?;
+    let record = SealedTeamLog::from_bytes(&bytes)?;
+    let header = &record.header;
+    let mut db = database()?;
+    let log = current(
+        &mut db,
+        header.vault,
+        Some((header.seq, header.head)),
+        |_| {},
+    )?;
+    record.verify_new_write(&log)?;
+    let mut tx = locked(&mut db, &log)?;
+    tx.execute(
+        "INSERT INTO tauminus_hub.team_log_versions(vault,digest,envelope)
+                VALUES ($1,$2,$3) ON CONFLICT (vault,digest) DO NOTHING",
+        &[&&header.vault.0[..], &&record.digest()[..], &bytes],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Set one enrolled device's permissions for this team's logs. A grant never
+/// follows its owner to another device. Membership and rights changes share
+/// the same lock with the final release decision.
+pub fn set_access(admin: &Member<'_>, target: DeviceId, grant: Grant) -> Result<(), Error> {
+    let mut db = database()?;
+    let log = current(&mut db, admin.vault, None, |_| {})?;
+    let mut tx = locked(&mut db, &log)?;
+    if role(&log, admin)? != Role::Admin {
+        return Err("only a current team admin may change log permissions".into());
+    }
+    let key = &admin.vault.0[..];
+    let device = &target.0[..];
+    match grant {
+        Grant::None => {
+            tx.execute(
+                "DELETE FROM tauminus_hub.team_log_access WHERE vault=$1 AND device=$2",
+                &[&key, &device],
+            )?;
+        }
+        Grant::View | Grant::ViewAndExport => {
+            let seq = log.head().0;
+            if log
+                .device_at(target, seq)
+                .and_then(|card| log.role_at(&card.user, seq))
+                .is_none()
+            {
+                return Err("log grants require a current member device".into());
+            }
+            tx.execute("INSERT INTO tauminus_hub.team_log_access(vault,device,may_export) VALUES ($1,$2,$3)
+                        ON CONFLICT (vault,device) DO UPDATE SET may_export=EXCLUDED.may_export",
+                       &[&key,&device,&matches!(grant, Grant::ViewAndExport)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Return exactly one sealed version at the authorized library handoff.
+/// A later request always rechecks the current role and the requested action.
+pub fn release(member: &Member<'_>, version: Hash, action: Action) -> Result<Vec<u8>, Error> {
+    let mut db = database()?;
+    let log = current(&mut db, member.vault, None, |_| {})?;
+    let mut tx = locked(&mut db, &log)?;
+    role(&log, member)?;
+    let row = tx
+        .query_opt(
+            "SELECT v.envelope FROM tauminus_hub.team_log_access a
+          JOIN tauminus_hub.team_log_versions v ON v.vault=a.vault
+          WHERE a.vault=$1 AND a.device=$2 AND v.digest=$3 AND (NOT $4 OR a.may_export)",
+            &[
+                &&member.vault.0[..],
+                &&member.device.0[..],
+                &&version[..],
+                &matches!(action, Action::Export),
+            ],
+        )?
+        .ok_or("team log unavailable for this operation")?;
+    let bytes: Vec<u8> = row.try_get(0)?;
+    let record = SealedTeamLog::from_bytes(&bytes)?;
+    if record.header.vault != member.vault || record.digest() != version {
+        return Err("inconsistent stored team log".into());
+    }
+    record.verify_stored_version(&log)?;
+    tx.commit()?;
+    Ok(bytes)
+}

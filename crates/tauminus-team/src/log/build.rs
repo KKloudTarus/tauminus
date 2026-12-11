@@ -6,7 +6,7 @@
 //! own changes the way it checks everyone else's.
 
 use super::{Access, Entry, Keyring, Log, Op, Role, Rotation, checked_access};
-use crate::item::{SealedItem, may_write, open_item};
+use crate::item::{SealedItem, SealedTeamLog, may_write, open_item};
 use crate::keys::{DeviceCard, DeviceId, DeviceKeys, UserId, VaultId};
 use crate::seal::{self, KeyKind, Wrap};
 use crate::{Hash, TeamError};
@@ -180,6 +180,44 @@ impl Log {
             *kept = digests;
         }
         Ok(self.signed(admin, op))
+    }
+
+    /// Add verified session-log versions to the admin's pending removal or
+    /// downgrade. Preserve previously selected vault items in the same entry.
+    pub fn retain_team_logs(
+        &self,
+        admin: &DeviceKeys,
+        ring: &Keyring,
+        change: Entry,
+        records: &[SealedTeamLog],
+    ) -> Result<Entry, TeamError> {
+        if change.signer != admin.id() || change.seq != self.now() {
+            return Err(TeamError::BadEntry(
+                "expected this admin's next signed change",
+            ));
+        }
+        let after = self.clone().append([&change])?;
+        let mut op = change.op;
+        let (Op::SetAccess { kept, .. }
+        | Op::RemoveDevice { kept, .. }
+        | Op::RemoveMember { kept, .. }) = &mut op
+        else {
+            return Err(TeamError::BadEntry("expected a membership rights change"));
+        };
+        for record in records {
+            let h = &record.header;
+            record.open(self, ring)?;
+            if may_write(&after, h.writer, change.seq, h.kind).is_err()
+                && !self.kept.contains_key(&record.digest())
+            {
+                kept.push(record.digest());
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        let signed = self.signed(admin, op);
+        self.clone().append([&signed])?;
+        Ok(signed)
     }
 
     /// A device enters a vault once: it is never added back after it was
