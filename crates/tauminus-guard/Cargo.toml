@@ -5,7 +5,7 @@
 name = "tauminus-guard"
 description = "The helper the desktop installs on a host: the agent status journal, supervised Codex and agent run requests (ADR 0045)"
 # A different helper release installs alongside earlier helper binaries.
-version = "0.0.4"
+version = "0.0.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
