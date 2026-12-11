@@ -511,6 +511,15 @@ pub enum TerminalEvent {
     Lost,
 }
 
+/// A local child whose process identity can be held for a conditional handoff.
+pub trait HandoffChild: Send + Sync + 'static {
+    /// Inspect this child's PID while its process handle still excludes PID reuse.
+    fn inspect(&self, verify: &mut dyn FnMut(u32) -> bool) -> bool;
+
+    /// End the suspended child only if the verifier accepts it. On refusal, resume it.
+    fn end_if(&self, verify: &mut dyn FnMut(u32) -> bool) -> bool;
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -518,6 +527,21 @@ pub enum TerminalEvent {
 /// on the process or channel directly, and both methods must be idempotent and
 /// safe to call after the stream has ended.
 pub trait Terminator: Send + Sync + 'static {
+    fn handoff_child(&self) -> Option<Arc<dyn HandoffChild>> {
+        None
+    }
+
+    /// Whether this exact live process is running the given executable in the given directory.
+    fn child_uses(&self, _executable: &std::fs::File, _folder: &std::fs::File) -> bool {
+        false
+    }
+
+    /// Resolves only after the adapter has successfully waited for its own child.
+    /// Closing a transport or exhausting its grace period is insufficient.
+    fn child_reaped(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
 

@@ -34,6 +34,7 @@ use tauri::ipc::Channel;
 
 use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
+pub(crate) mod chat;
 mod explanation;
 #[cfg(test)]
 mod model_tests;
@@ -211,6 +212,7 @@ impl<R: tauri::Runtime> FullAccessConsent for DialogFullAccessConsent<R> {
 
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
+    chats: chat::Registry,
     launch_guard: Option<Arc<LaunchGuard>>,
     pub(crate) sessions: Arc<AgentSessions>,
     /// Native confirmation dialog for enabling full access on a host.
@@ -486,6 +488,7 @@ impl AgentsState {
     ) -> Self {
         Self {
             launch_guard,
+            chats: chat::Registry::default(),
             sessions,
             consent: Arc::new(DenyFullAccessConsent),
             state_store: None,
@@ -780,6 +783,7 @@ impl AgentsState {
 
     /// Ends every list subscription, as when the view reloads.
     pub(crate) fn clear_streams(&self) {
+        self.chats.clear();
         for task in self
             .streams
             .lock()
@@ -2105,6 +2109,8 @@ pub(crate) struct AgentInputConfirmationView {
 #[derive(Debug, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentInputGuardView {
+    #[specta(optional)]
+    raw_note_conversation: Option<String>,
     session: SessionHandle,
     epoch: u32,
     /// Bytes of output parsed; a count below 2^53.
@@ -2137,6 +2143,7 @@ impl TryFrom<AgentInputGuardView> for tauminus_app::agents::InputGuard {
             .transpose()?;
         Ok(Self {
             session: view.session.into(),
+            raw_turn: None,
             epoch: u64::from(view.epoch),
             seen,
         })
@@ -2219,6 +2226,8 @@ pub(crate) fn agent_gate_user_send(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_write_user_send(
+    paths: State<'_, crate::Paths>,
+    sessions: State<'_, Arc<tauminus_app::SessionManager>>,
     agents: State<'_, AgentsState>,
     session: SessionHandle,
     data: String,
@@ -2229,8 +2238,22 @@ pub(crate) async fn agent_write_user_send(
     let confirmed = input_confirmation(confirmed)?;
     let guards = guards
         .into_iter()
-        .map(TryInto::try_into)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|mut guard| {
+            let conversation = guard.raw_note_conversation.take();
+            let mut guard = tauminus_app::agents::InputGuard::try_from(guard)?;
+            if let Some(id) = conversation {
+                if guard.session != session.into() {
+                    return Err(CommandError::new(
+                        ErrorCode::NotAllowed,
+                        "The selected note pane changed.",
+                    ));
+                }
+                guard.raw_turn =
+                    chat::raw_write_turn(&agents, &sessions, &paths, guard.session, &id)?;
+            }
+            Ok(guard)
+        })
+        .collect::<Result<Vec<_>, CommandError>>()?;
     Ok(input_verdict(match confirmed.as_ref() {
         Some(ticket) => {
             agents

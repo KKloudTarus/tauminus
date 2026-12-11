@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { ChatReceiver } from "./agent-chat.ts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
@@ -78,6 +79,8 @@ export type SessionSpec =
       hostLabel: string;
       project?: string;
       folder?: string;
+      /** One native handoff, passed only to open and never saved in a workspace. */
+      fromChat?: ChatReceiver;
       hasRequest?: () => boolean;
       takeRequest?: () => AgentStartView | undefined;
       key?: AgentKeyView;
@@ -315,6 +318,8 @@ export interface TerminalSession {
   /** Raw output callback used to correlate the native terminal benchmark. */
   readonly benchmarkChannel?: number;
   write(data: string): Promise<void>;
+  /** One emulator-generated reply to a query from this session. */
+  writeReply?(data: string): Promise<void>;
   /** Validates the reported agent question again at the receiving writer. */
   answerQuestion?(key: AgentKeyView, revision: string, hotkey: string): Promise<void>;
   /**
@@ -476,9 +481,14 @@ export const tauriSessions: SessionClient = {
     const prompts = () => promptChannel(events.onPrompt);
     let opening: CommandResult<number | OpenedSession>;
     if (spec.kind === "plain-agent") {
-      const request = spec.takeRequest?.();
-      if (!request) throw new Error("Start this agent again from New tab.");
-      opening = commands.agentOpenPlain(request, size, ...channels()).then((result) => {
+      const handoff = spec.fromChat;
+      const request = handoff ? undefined : spec.takeRequest?.();
+      if (!request && !handoff) throw new Error("Start this agent again from New tab.");
+      const cli = request?.cli ?? spec.conversation?.cli;
+      const native = handoff
+        ? commands.agentChatResumeRaw(handoff.key, handoff.generation, size, ...channels())
+        : commands.agentOpenPlain(request!, size, ...channels());
+      opening = native.then((result) => {
         if (result.status === "error") return result;
         const { session: id, key: agentKey, conversation } = result.data;
         return {
@@ -486,8 +496,8 @@ export const tauriSessions: SessionClient = {
           data: {
             id,
             agentKey,
-            ...(conversation
-              ? { conversation: { id: conversation, cli: request.cli, hostId: request.hostId } }
+            ...(conversation && cli
+              ? { conversation: { id: conversation, cli, hostId: spec.hostId } }
               : {}),
           },
         };
@@ -547,6 +557,7 @@ export const tauriSessions: SessionClient = {
       ...session,
       ...(benchmarkChannel === undefined ? {} : { benchmarkChannel }),
       write: (data) => done(commands.sessionWrite(id, data)),
+      writeReply: (data) => done(commands.sessionWriteReply(id, data)),
       answerQuestion: (key, revision, hotkey) =>
         done(commands.agentAnswer(key, id, revision, hotkey)),
       writeAutomatic: (data, confirmed, guards) =>

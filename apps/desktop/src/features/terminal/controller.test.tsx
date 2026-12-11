@@ -45,6 +45,7 @@ class FakeSessions implements SessionClient {
   session = {
     id: 1,
     write: vi.fn<TerminalSession["write"]>(async () => {}),
+    writeReply: vi.fn<(data: string) => Promise<void>>(async () => {}),
     writeBytes: vi.fn<TerminalSession["writeBytes"]>(async () => {}),
     resize: vi.fn<TerminalSession["resize"]>(async () => {}),
     acknowledge: vi.fn<TerminalSession["acknowledge"]>(async () => {}),
@@ -133,6 +134,106 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  it("preserves queued raw keystrokes when Chat is requested during a write", async () => {
+    const { controller, sessions } = setup();
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const first = deferred();
+    sessions.session.write.mockImplementationOnce(() => first.promise);
+    controller.type("draft");
+    controller.type(" suffix");
+    try {
+      await expect(controller.setChatInputLocked(true)).rejects.toThrow(/raw input/i);
+      expect(controller.inputLocked).toBe(false);
+    } finally {
+      first.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(sessions.session.write.mock.calls).toEqual([["draft"], [" suffix"]]),
+    );
+    await controller.setChatInputLocked(true);
+    expect(controller.inputLocked).toBe(true);
+  });
+
+  it("drops pending raw input and old terminal callbacks across chat handoff", async () => {
+    const key = { hostId: null, instance: "plain", runtimeId: "old" };
+    const conversation = { hostId: null, cli: "claude-code", id: "local-conversation" };
+    const { sessions, controller } = setup({
+      spec: {
+        kind: "plain-agent",
+        hostId: null,
+        hostLabel: "This computer",
+        label: "Claude Code",
+        key,
+        conversation,
+      },
+    });
+    await mount(controller);
+    const old = sessions.events;
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await controller.setChatInputLocked(true);
+    controller.type("old input");
+    old.onExit(0, false);
+    expect(controller.lostConversation).toBeUndefined();
+    expect(controller.keepsProcessOnSwitch).toBe(true);
+    const receiver = { key, generation: "handoff" };
+    const resumed = controller.resumeFromChat(receiver);
+    const current = sessions.events;
+    expect(current).not.toBe(old);
+    expect(sessions.opened.at(-1)?.spec).toMatchObject({ fromChat: receiver });
+    // An old exit callback can arrive after the replacement has already opened.
+    current.onOutput(new TextEncoder().encode("fresh prompt"));
+    Object.assign(sessions.session, { agentKey: { ...key, runtimeId: "new" }, conversation });
+    sessions.resolveOpen();
+    await resumed;
+    old.onExit(0, false);
+    old.onOutput(new TextEncoder().encode("stale output"));
+    expect(controller.status.kind).toBe("running");
+    expect(controller.spec).not.toHaveProperty("fromChat");
+    expect(controller.spec).not.toHaveProperty("exited");
+    await controller.setChatInputLocked(false);
+    controller.type("new input");
+    await vi.waitFor(() => expect(sessions.session.write.mock.calls).toEqual([["new input"]]));
+    await vi.waitFor(() =>
+      expect(controller.terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+        "fresh prompt",
+      ),
+    );
+  });
+
+  it("keeps raw recovery available when the resumed CLI exits before open acknowledges", async () => {
+    const key = { hostId: null, instance: "plain", runtimeId: "original" };
+    const conversation = { hostId: null, cli: "claude-code", id: "saved-conversation" };
+    const { controller, sessions } = setup({
+      spec: {
+        kind: "plain-agent",
+        key,
+        conversation,
+        hostId: null,
+        hostLabel: "This computer",
+        label: "Claude Code",
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await controller.setChatInputLocked(true);
+    sessions.events.onExit(0, false);
+    const opening = controller.resumeFromChat({ key, generation: "handoff" });
+    sessions.events.onExit(1, false);
+    Object.assign(sessions.session, {
+      agentKey: { ...key, runtimeId: "replacement" },
+      conversation,
+    });
+    sessions.resolveOpen();
+    await opening;
+    await controller.setChatInputLocked(false);
+    expect(controller.status).toMatchObject({ kind: "exited", code: 1 });
+    expect(controller.lostConversation).toEqual(conversation);
+  });
+
   it("keeps the manually typed line when an automatic Enter is refused", async () => {
     const { controller } = await running("web");
     controller.type("manual");
@@ -1076,6 +1177,77 @@ describe("TerminalController with TerminalView", () => {
     await expect
       .poll(() => sessions.session.write.mock.calls.map(([data]) => data.replace("\u001b", "ESC")))
       .toEqual([expect.stringMatching(/^ESC\[\d+;\d+R$/)]);
+  });
+
+  it("writes each plain agent reply separately and sends an identical Shift+F3 as a key", async () => {
+    const { sessions, controller } = setup({
+      spec: { kind: "plain-agent", hostId: null, hostLabel: "This computer", label: "Claude" },
+    });
+    const view = await mount(controller);
+    const output = (data: string) => sessions.events.onOutput(new TextEncoder().encode(data));
+    output("\x1b[1;2H\x1b[");
+    output("6n");
+    await new Promise<void>((done) => controller.terminal.write("", done));
+    expect(sessions.session.writeReply).not.toHaveBeenCalled();
+    const blocked = deferred();
+    sessions.session.writeReply.mockImplementationOnce(() => blocked.promise);
+    sessions.resolveOpen();
+    try {
+      await vi.waitFor(() =>
+        expect(sessions.session.writeReply.mock.calls).toEqual([["\x1b[1;2R"]]),
+      );
+      await view.getByTestId("terminal-host").click();
+      await userEvent.keyboard("{Shift>}{F3}{/Shift}");
+      output("\x1b[c\x1b[>c\x1b[?6n");
+      await new Promise<void>((done) => controller.terminal.write("", done));
+      controller.terminal.input("\x1b[1;2R", false);
+      expect(sessions.session.write).not.toHaveBeenCalled();
+    } finally {
+      blocked.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(sessions.session.write.mock.calls).toEqual([["\x1b[1;2R"], ["\x1b[1;2R"]]),
+    );
+    expect(sessions.session.writeReply.mock.calls).toEqual([
+      ["\x1b[1;2R"],
+      ["\x1b[?1;2c"],
+      ["\x1b[>0;276;0c"],
+      ["\x1b[?1;2R"],
+    ]);
+    const replies = sessions.session.writeReply.mock.invocationCallOrder;
+    const keys = sessions.session.write.mock.invocationCallOrder;
+    expect([replies[0], keys[0], ...replies.slice(1), keys[1]]).toEqual(
+      [...replies, ...keys].toSorted((a, b) => a - b),
+    );
+  });
+
+  it("drops retired agent queries and starts a fresh query parser for the resumed PTY", async () => {
+    const key = { hostId: null, instance: "plain", runtimeId: "original" };
+    const { sessions, controller } = setup({
+      spec: {
+        kind: "plain-agent",
+        hostId: null,
+        hostLabel: "This computer",
+        label: "Claude",
+        key,
+        conversation: { id: "conversation", cli: "claude-code", hostId: null },
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const encoder = new TextEncoder();
+    sessions.events.onOutput(encoder.encode("\x1b[?6n\x1b[5n\x1b["));
+    // Resume before xterm's scheduled parse of the old output.
+    const resuming = controller.resumeFromChat({ key, generation: "handoff" });
+    sessions.events.onOutput(encoder.encode("6n\x1b[>c"));
+    await new Promise<void>((done) => controller.terminal.write("", done));
+    sessions.resolveOpen();
+    await resuming;
+    await vi.waitFor(() =>
+      expect(sessions.session.writeReply.mock.calls).toEqual([["\x1b[>0;276;0c"]]),
+    );
+    expect(sessions.session.write).not.toHaveBeenCalled();
   });
 
   it.each([

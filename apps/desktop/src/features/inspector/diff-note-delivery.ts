@@ -27,15 +27,58 @@ export interface ProjectAgentTarget {
   readonly hostLabel: string;
   readonly projectName: string;
   readonly statusLabel: string;
+  /** The view and conversation that the user saw in the diff-note preview. */
+  readonly receiver?: DiffNoteReceiver | undefined;
+}
+
+export interface DiffNoteReceiver {
+  readonly kind: "cli" | "chat";
+  readonly token: string;
+  /** The local conversation selected when the Raw note preview opened. */
+  readonly rawNoteConversation?: string | undefined;
+}
+
+/** An earlier recorded batch was confirmed; the current preview was not sent. */
+export type DiffNoteChatOutcome =
+  | UserSendOutcome
+  | { ok: true; previousVersions: readonly DiffNoteVersionSpec[] };
+export type DiffNoteSendOutcome =
+  | UserSendOutcome
+  | { ok: false; reason: string; reviewRemaining: true };
+
+export interface DiffNoteChatDelivery {
+  current(projectId: string, paneId: PaneId): DiffNoteReceiver | undefined;
+  rawNoteReceipt?(
+    project: string,
+    pane: PaneId,
+    token: string,
+    session: number,
+    text: string,
+    versions: readonly DiffNoteVersionSpec[],
+  ): Promise<readonly DiffNoteVersionSpec[] | null>;
+  /** Resolve successfully only after the selected receiver acknowledges the message. */
+  send(
+    projectId: string,
+    paneId: PaneId,
+    expectedToken: string,
+    text: string,
+    noteVersions: readonly DiffNoteVersionSpec[],
+  ): Promise<DiffNoteChatOutcome>;
 }
 
 export class DiffNoteDelivery {
   readonly client: DiffNotesClient | undefined;
   readonly #app: Workbench;
   readonly #gate: AgentsClient["gateUserSend"];
+  readonly #chat: DiffNoteChatDelivery | undefined;
 
-  constructor(app: Workbench, options: WorkbenchOptions) {
+  constructor(
+    app: Workbench,
+    options: Pick<WorkbenchOptions, "diffNotes" | "gateUserSend">,
+    chat?: DiffNoteChatDelivery,
+  ) {
     this.#app = app;
+    this.#chat = chat;
     this.client = options.diffNotes;
     this.#gate =
       options.gateUserSend ??
@@ -105,6 +148,138 @@ export class DiffNoteDelivery {
     return out;
   }
 
+  noteTargets(
+    projectId: string,
+    snapshot = this.#app.agentSessions?.getSnapshot(),
+  ): ProjectAgentTarget[] {
+    const targets = this.targets(projectId, snapshot);
+    for (const target of targets) {
+      Object.assign(target, { receiver: this.#chat?.current(projectId, target.paneId) });
+    }
+    return targets;
+  }
+
+  async sendNotes(
+    projectId: string,
+    target: ProjectAgentTarget,
+    payload: string,
+    sentNotes: readonly DiffNoteVersionSpec[],
+  ): Promise<DiffNoteSendOutcome> {
+    const { paneId, receiver, sessionId } = target;
+    const changedReceiver = () => {
+      const current = this.#chat?.current(projectId, paneId);
+      if (
+        receiver?.kind !== current?.kind ||
+        receiver?.token !== current?.token ||
+        receiver?.rawNoteConversation !== current?.rawNoteConversation ||
+        (receiver?.kind !== "chat" &&
+          this.#app.workspace.terminal(paneId)?.sessionId !== target.sessionId)
+      ) {
+        return "The selected agent session changed. Reopen Send notes to select the current session.";
+      }
+      return undefined;
+    };
+    if (receiver?.kind !== "chat") {
+      let beforeWrite: (() => Promise<string | undefined>) | undefined;
+      if (receiver && sessionId !== undefined && this.#chat?.rawNoteReceipt) {
+        const current = () =>
+          changedReceiver() ??
+          (this.targets(projectId).some(
+            (candidate) => candidate.paneId === paneId && candidate.tabId === target.tabId,
+          )
+            ? undefined
+            : "The selected agent session changed.");
+        const before = current();
+        if (before) return { ok: false, reason: before };
+        try {
+          const check = () =>
+            this.#chat!.rawNoteReceipt!(
+              projectId,
+              paneId,
+              receiver.token,
+              sessionId,
+              payload,
+              sentNotes,
+            );
+          const recorded = await check();
+          const after = current();
+          if (after) return { ok: false, reason: after };
+          if (recorded) {
+            if (!recorded.length)
+              return { ok: false, reason: "The earlier note delivery could not be verified." };
+            if (
+              recorded.length === sentNotes.length &&
+              recorded.every((a) =>
+                sentNotes.some((b) => a.id === b.id && a.revision === b.revision),
+              )
+            )
+              return this.#finishSend({ ok: true }, projectId, recorded);
+            return this.#consumePrevious(projectId, recorded);
+          }
+          beforeWrite = async () =>
+            (await check())
+              ? "The earlier delivery changed. Reopen Send notes to review the saved revisions."
+              : current();
+        } catch (error) {
+          return {
+            ok: false,
+            reason:
+              error instanceof Error
+                ? error.message
+                : "The earlier note delivery could not be verified.",
+          };
+        }
+      }
+      return this.#sendPaste(
+        projectId,
+        paneId,
+        payload,
+        sentNotes,
+        undefined,
+        false,
+        changedReceiver,
+        beforeWrite,
+        beforeWrite ? receiver?.rawNoteConversation : undefined,
+      );
+    }
+    const invalid = changedReceiver();
+    if (invalid) return { ok: false, reason: invalid };
+    if (!payload || sentNotes.length === 0) return { ok: false, reason: "No notes to send" };
+    if (
+      !this.#chat ||
+      !this.targets(projectId).some(
+        (candidate) => candidate.paneId === paneId && candidate.tabId === target.tabId,
+      )
+    ) {
+      return { ok: false, reason: "Target session is not an agent in this project" };
+    }
+    const outcome = await this.#chat.send(projectId, paneId, receiver.token, payload, sentNotes);
+    if (outcome.ok && "previousVersions" in outcome)
+      return this.#consumePrevious(projectId, outcome.previousVersions);
+    return this.#finishSend(outcome, projectId, sentNotes);
+  }
+
+  async #consumePrevious(
+    projectId: string,
+    versions: readonly DiffNoteVersionSpec[],
+  ): Promise<DiffNoteSendOutcome> {
+    try {
+      if (!this.client) throw new Error("Diff notes are unavailable.");
+      await this.client.consume(projectId, versions);
+    } catch {
+      return {
+        ok: false,
+        reason:
+          "The earlier notes reached Chat, but their saved revisions could not be cleared. Reopen Send notes to check them again.",
+      };
+    }
+    return {
+      ok: false,
+      reviewRemaining: true,
+      reason: "The earlier notes reached Chat. Review the remaining notes before sending.",
+    };
+  }
+
   /**
    * Sends formatted diff line notes into `targetPaneId` as one bracketed paste
    * without appending Enter (`\r` or `\n`), routed through the user-send gate
@@ -113,13 +288,34 @@ export class DiffNoteDelivery {
    * exact `(id, revision)` note versions when full delivery succeeds, and treats
    * post-delivery cleanup errors as non-retryable.
    */
-  async send(
+  send(
     projectId: string,
     targetPaneId: string,
     payload: string,
     sentNotes: readonly DiffNoteVersionSpec[],
     confirmed?: AgentInputConfirmationView,
     offerConfirmation = false,
+  ): Promise<UserSendOutcome> {
+    return this.#sendPaste(
+      projectId,
+      targetPaneId,
+      payload,
+      sentNotes,
+      confirmed,
+      offerConfirmation,
+    );
+  }
+
+  async #sendPaste(
+    projectId: string,
+    targetPaneId: string,
+    payload: string,
+    sentNotes: readonly DiffNoteVersionSpec[],
+    confirmed: AgentInputConfirmationView | undefined,
+    offerConfirmation: boolean,
+    changedReceiver?: () => string | undefined,
+    beforeWrite?: () => Promise<string | undefined>,
+    rawNoteConversation?: string,
   ): Promise<UserSendOutcome> {
     if (payload.length === 0) {
       return { ok: false, reason: "No notes to send" };
@@ -130,6 +326,8 @@ export class DiffNoteDelivery {
       return { ok: false, reason: "No notes to send" };
     }
     const verifyTarget = (): string | undefined => {
+      const changed = changedReceiver?.();
+      if (changed) return changed;
       const targetProject = this.resolveTargetProject(projectId);
       if (!targetProject) {
         return "Target session is not an agent in this project";
@@ -167,7 +365,8 @@ export class DiffNoteDelivery {
     if (!controller || session === undefined) {
       return { ok: false, reason: verifyTarget() ?? "Session unavailable" };
     }
-    const guards: AgentInputGuardView[] = [{ session, epoch: controller.inputEpoch, seen: null }];
+    const guard: AgentInputGuardView = { session, epoch: controller.inputEpoch, seen: null };
+    if (rawNoteConversation !== undefined) guard.rawNoteConversation = rawNoteConversation;
     const outcome = await this.#app.terminalInput.automaticInput.sendUser(
       controller,
       (sessionId) =>
@@ -179,10 +378,19 @@ export class DiffNoteDelivery {
         controller.type(pasted, { paste: true, pasteConfirmed: true });
       },
       () => (controller.sessionId === session ? verifyTarget() : "Session unavailable"),
-      guards,
+      [guard],
       confirmed,
       offerConfirmation,
+      beforeWrite,
     );
+    return this.#finishSend(outcome, projectId, sentNotes);
+  }
+
+  async #finishSend(
+    outcome: UserSendOutcome,
+    projectId: string,
+    sentNotes: readonly DiffNoteVersionSpec[],
+  ): Promise<UserSendOutcome> {
     if (outcome.ok && this.client && sentNotes.length > 0) {
       try {
         await this.client.consume(projectId, sentNotes);

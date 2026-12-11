@@ -59,6 +59,8 @@ const MAX_EDIT_RAW_BYTES: usize = 30 * 1024 * 1024;
 /// - `recording_start`: 4 MiB (`tauminus_app::recording::MAX_INITIAL`, < 10 MiB).
 fn max_string_bytes(command: &str) -> usize {
     match command {
+        "session_write_reply" => 32,
+        "agent_chat_send" | "agent_chat_raw_note_receipt" => crate::agents::chat::MAX_INPUT_BYTES,
         "clipboard_write_text" => MAX_CLIPBOARD_STRING_BYTES,
         "recording_start" => MAX_RECORDING_INITIAL_STRING_BYTES,
         _ => MAX_STRING_BYTES,
@@ -73,6 +75,13 @@ fn max_string_bytes(command: &str) -> usize {
 /// - `git_stage` / `git_unstage`: 8 MiB of path bytes (`git_changes`) + 64 KiB.
 fn max_total_string_bytes(command: &str) -> usize {
     match command {
+        // Include the session key, every supported note ID and both JSON keys.
+        "agent_chat_send" | "agent_chat_raw_note_receipt" => {
+            crate::agents::chat::MAX_INPUT_BYTES
+                + 4096
+                + tauminus_domain::diff_notes::MAX_NOTES_PER_PROJECT
+                    * (tauminus_app::state::MAX_ID_BYTES + "id".len() + "revision".len())
+        }
         "clipboard_write_text" => MAX_CLIPBOARD_STRING_BYTES + 64 * 1024,
         "recording_start" => MAX_RECORDING_INITIAL_STRING_BYTES + 64 * 1024,
         "recording_save_bookmarks" => MAX_RECORDING_BOOKMARKS_TOTAL_BYTES,
@@ -236,6 +245,27 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_complete_diff_note_batch_only_for_the_chat_sender() {
+        let limit = crate::agents::chat::MAX_INPUT_BYTES;
+        let versions: Vec<_> = (0..tauminus_domain::diff_notes::MAX_NOTES_PER_PROJECT)
+            .map(|i| {
+                let id = format!("{i:0width$x}", width = tauminus_app::state::MAX_ID_BYTES);
+                json!({"id": id, "revision": u32::MAX})
+            })
+            .collect();
+        let payload = InvokeBody::Json(json!({
+            "text": "a".repeat(limit),
+            "generation": "g",
+            "key": {"name": "k"},
+            "noteVersions": versions
+        }));
+        assert!(check_invoke_body("agent_chat_send", &payload).is_ok());
+        assert!(check_invoke_body("session_write", &payload).is_err());
+        let over = InvokeBody::Json(json!({"text":"a".repeat(limit+1)}));
+        assert!(check_invoke_body("agent_chat_send", &over).is_err());
+    }
+
+    #[test]
     fn enforces_json_nesting_depth_limit() {
         assert!(
             check_json_value(
@@ -373,6 +403,15 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn terminal_reply_is_limited_to_one_short_report() {
+        let valid = InvokeBody::Json(json!({"id":1,"data":"\u{1b}[?65535;65535R"}));
+        assert!(check_invoke_body("session_write_reply", &valid).is_ok());
+        let too_long = InvokeBody::Json(json!({"id":1,"data":"x".repeat(33)}));
+        assert!(check_invoke_body("session_write_reply", &too_long).is_err());
+        assert!(check_invoke_body("session_write", &too_long).is_ok());
     }
 
     #[test]

@@ -102,6 +102,7 @@ macro_rules! registered_commands {
             runtime_install::runtime_install_dismiss,
             runtime_install::runtime_install_recheck,
             commands::session_write,
+            commands::session_write_reply,
             fill::session_fill_offer,
             fill::session_fill_password,
             migration_notice::migration_notice_get,
@@ -183,6 +184,12 @@ macro_rules! registered_commands {
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
             agents::plain::agent_open_plain,
+            agents::chat::agent_chat_state,
+            agents::chat::agent_chat_open,
+            agents::chat::agent_chat_send,
+            agents::chat::agent_chat_raw_note_receipt,
+            agents::chat::agent_chat_close,
+            agents::chat::agent_chat_resume_raw,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,
@@ -1102,6 +1109,16 @@ fn manage_agents<R: tauri::Runtime>(
         }
         hosts::Hosts::Unavailable(_) => runtime,
     };
+    manage_agent_sessions(app, sessions, runtime, sources, launch);
+}
+
+fn manage_agent_sessions<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    sessions: &Arc<SessionManager>,
+    runtime: Arc<dyn tauminus_app::ports::AgentRuntime>,
+    sources: agents::Sources,
+    launch: Option<Arc<tauminus_app::guard_broker::LaunchGuard>>,
+) {
     // What an agent pane shows becomes its status: the screen rules, over the
     // built-in rule sets.
     let screens = Arc::new(tauminus_agents::AgentScreens::new(
@@ -1168,6 +1185,15 @@ fn manage_agents<R: tauri::Runtime>(
                 }
             }
         });
+    }
+    if app
+        .try_state::<Arc<dyn agents::chat::ChatTrust>>()
+        .is_none()
+    {
+        app.manage(
+            Arc::new(agents::chat::NativeChatTrust(app.handle().clone()))
+                as Arc<dyn agents::chat::ChatTrust>,
+        );
     }
     let consent: Arc<dyn agents::FullAccessConsent> = {
         #[cfg(test)]
