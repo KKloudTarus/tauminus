@@ -47,7 +47,7 @@ class Authority(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        auth = "Basic " + base64.b64encode(b"test-client:test-secret").decode()
+        auth = "Basic " + base64.b64encode(b"test%3Aid+%2B%25:test%3A%2B+secret%25").decode()
         if self.path != "/introspect" or self.headers.get("Authorization") != auth:
             self.send_error(403)
             return
@@ -88,7 +88,7 @@ def exercise():
                     SERVER_KEY=profile/"server.key", ISSUER_CA=profile/"ca.pem",
                     INTROSPECTION_URL=f"https://localhost:{provider.server_port}/introspect",
                     ISSUER="https://issuer.invalid", AUDIENCE="tauminus-test",
-                    CLIENT_ID="test-client", CLIENT_SECRET="test-secret")
+                    CLIENT_ID="test:id +%", CLIENT_SECRET="test:+ secret%")
     env = {**os.environ, **{"TAUMINUS_HUB_" + name: str(value) for name, value in settings.items()}}
     process = subprocess.Popen([hub, "serve-members", "127.0.0.1:0"], env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, text=True)

@@ -76,8 +76,8 @@ pub(super) struct Authority {
     endpoint: Url,
     issuer: String,
     audience: String,
-    client_id: String,
-    secret: String,
+    encoded_client_id: String,
+    encoded_secret: String,
 }
 
 #[derive(Deserialize)]
@@ -159,8 +159,15 @@ impl Authority {
             endpoint,
             issuer: setting("ISSUER")?,
             audience: setting("AUDIENCE")?,
-            client_id: setting("CLIENT_ID")?,
-            secret: setting("CLIENT_SECRET")?,
+            // RFC 6749 section 2.3.1 encodes each credential before Basic joins them.
+            encoded_client_id: url::form_urlencoded::byte_serialize(
+                setting("CLIENT_ID")?.as_bytes(),
+            )
+            .collect(),
+            encoded_secret: url::form_urlencoded::byte_serialize(
+                setting("CLIENT_SECRET")?.as_bytes(),
+            )
+            .collect(),
         })
     }
     pub(super) async fn resolve(
@@ -176,7 +183,7 @@ impl Authority {
         let mut response = self
             .client
             .post(self.endpoint.clone())
-            .basic_auth(&self.client_id, Some(&self.secret))
+            .basic_auth(&self.encoded_client_id, Some(&self.encoded_secret))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(form)
             .send()

@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS tauminus_hub.team_log_access (
 -- cannot authorize a request, including during an upgrade from an older Hub.
 ALTER TABLE tauminus_hub.vaults ADD COLUMN IF NOT EXISTS member_devices_head bytea
     CHECK (octet_length(member_devices_head) = 32);
+-- The backfill takes the next stale vault in ID order on every iteration.
+CREATE INDEX IF NOT EXISTS vaults_stale_member_devices ON tauminus_hub.vaults (id)
+    WHERE member_devices_head IS DISTINCT FROM head_hash;
 CREATE TABLE IF NOT EXISTS tauminus_hub.member_devices (
     vault bytea NOT NULL REFERENCES tauminus_hub.vaults(id),
     device bytea NOT NULL CHECK (octet_length(device) = 16),
