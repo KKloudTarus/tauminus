@@ -626,9 +626,13 @@ impl Projects {
             Some(_) => Some(start_commit(bound, root, origin).await?),
             None => None,
         };
+        // Absolute administrative links, whatever `worktree.useRelativePaths` says: the undo
+        // reads them as host paths. Git before 2.48 ignores the unknown setting.
         let mut request = crate::project_git::request(
             root,
             &[
+                "-c",
+                "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
                 "-b",

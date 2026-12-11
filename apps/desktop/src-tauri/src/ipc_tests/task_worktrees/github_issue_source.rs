@@ -607,21 +607,20 @@ fn exercise_setup_origin() {
             }
         );
         let error = create_from_review(&f, name, &reviewed, approved).unwrap_err();
-        let checkout = f.scratch.0.join(format!("notes-task-{name}"));
-        let message = error["message"].as_str().unwrap();
-        assert!(
-            message.contains("GitHub repository") && message.contains("removed the branch"),
-            "{error}"
-        );
-        // The refusal leaves nothing from the attempt: no folder, branch or registration.
-        assert!(!checkout.exists(), "{}", checkout.display());
-        assert!(!branch_exists(root, &format!("task/{name}")));
-        assert!(
-            !String::from_utf8(run_test_git(root, &["worktree", "list", "--porcelain"]))
-                .unwrap()
-                .contains(checkout.to_str().unwrap())
-        );
+        assert_discarded(&f, name, &error);
     }
+    // A repository that asks Git for relative administrative links still has its refused
+    // checkout recognised and removed: creation asks for absolute links.
+    run_test_git(
+        root,
+        &["config", "--local", "worktree.useRelativePaths", "true"],
+    );
+    let error = create_from_review(&f, "other-relative", &review(), false).unwrap_err();
+    assert_discarded(&f, "other-relative", &error);
+    run_test_git(
+        root,
+        &["config", "--local", "--unset", "worktree.useRelativePaths"],
+    );
     // A branch and folder that existed before the attempt are never touched by its refusal.
     let start = run_test_git(root, &["rev-parse", "HEAD"]);
     run_test_git(root, &["commit", "--allow-empty", "-m", "independent work"]);
@@ -673,6 +672,28 @@ fn exercise_setup_origin() {
     let reviewed = review();
     assert_eq!(reviewed[1], json!([command]));
     check_setup_origin_outcome(&f, &reviewed, other);
+}
+
+/// The refusal leaves nothing from the attempt: no folder, branch or registration.
+fn assert_discarded(f: &RemovalFixture, name: &str, error: &Value) {
+    let checkout = f.scratch.0.join(format!("notes-task-{name}"));
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("GitHub repository") && message.contains("removed the branch"),
+        "{name}: {error}"
+    );
+    assert!(!checkout.exists(), "{}", checkout.display());
+    assert!(!branch_exists(&f.root, &format!("task/{name}")));
+    let registered =
+        String::from_utf8(run_test_git(&f.root, &["worktree", "list", "--porcelain"])).unwrap();
+    assert!(
+        !registered.contains(checkout.to_str().unwrap()),
+        "{registered}"
+    );
+    assert!(
+        !registered.contains("tm-branch"),
+        "no reservation is left: {registered}"
+    );
 }
 
 fn branch_exists(root: &Path, branch: &str) -> bool {
