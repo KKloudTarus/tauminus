@@ -1362,7 +1362,13 @@ pub(super) mod runtime {
                 .execs
                 .iter()
                 .chain(&state.journals)
-                .filter(|c| c.contains("tauminus-guard"))
+                // A quoted word that ends with the helper's installed file name.
+                .filter(|c| {
+                    c.contains(&format!(
+                        "/{}'",
+                        tauminus_domain::agent_journal::HELPER_FILE
+                    ))
+                })
                 .cloned()
                 .collect()
         });
