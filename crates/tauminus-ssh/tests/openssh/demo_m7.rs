@@ -236,7 +236,7 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
         .await
         .unwrap();
     let (patch, status) = tokio::join!(left_read, right_read);
-    assert_eq!(patch.unwrap().0, merge_base.trim());
+    assert_eq!(patch.unwrap().merge_base, merge_base.trim());
     assert!(status.unwrap().entries.is_empty());
     for (n, task) in tasks.iter().enumerate() {
         let read = projects
@@ -251,11 +251,21 @@ async fn saved_host_committed_task_comparison_reads_only_the_selected_checkout()
             .unwrap();
         let status = read.status().await.unwrap();
         assert!(status.entries.is_empty());
-        let (_, _, files) = read.committed_diff("main").await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, FILE);
-        let tauminus_domain::git_status::DiffContent::Patch { hunks, .. } = &files[0].content
-        else {
+        // The listing names the file; its patch is read on its own.
+        let listing = read.committed_diff("main").await.unwrap();
+        assert_eq!(listing.total_files, 1);
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.files[0].path, FILE);
+        assert_eq!(listing.files[0].unavailable, None);
+        let file = read.committed_file("main", FILE).await.unwrap();
+        assert_eq!(
+            (file.merge_base.as_str(), file.head.as_str()),
+            (listing.merge_base.as_str(), listing.head.as_str())
+        );
+        let tauminus_app::CommittedPreview::Diff(diff) = &file.preview else {
+            panic!("expected a preview: {:?}", file.preview)
+        };
+        let tauminus_domain::git_status::DiffContent::Patch { hunks, .. } = &diff.content else {
             panic!("expected a text patch")
         };
         let expected = ["first", "second"];
