@@ -45,7 +45,7 @@ use tauminus_domain::agent_token::{
 use tauminus_domain::{HostRef, SecretSlot};
 
 use crate::hosts::HostBook;
-use crate::ports::{BoundHostExec, BoxFuture, ExecError, ExecRequest, HostExec};
+use crate::ports::{BoundHostExec, BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec};
 use crate::vault::{Vault, VaultError};
 
 /// Reviews that may wait at once. A new one past this drops the oldest
@@ -67,7 +67,10 @@ const SCRIPT_NAME: &str = "tauminus-agent-token";
 /// (`who`), and each account whose shell lets it log in (`user <uid> <name>`),
 /// whatever its UID. A shell named `nologin`, `false`, `sync`, `halt` or
 /// `shutdown` does not; an empty one is `/bin/sh` and does. macOS says
-/// `os darwin`: its directory services are not read.
+/// `os darwin`: its directory services are not read. The completion marker
+/// follows only an account listing that succeeded: a failed `getent`, an
+/// unreadable `/etc/passwd`, an empty listing or a failed filter exits 74
+/// without it, and the host's other people are then unknown.
 const PROBE: &str = r#"me=$(id -un) || exit 70
 printf 'me %s\n' "$me"
 case "${SSH_CONNECTION:-}" in ?*) printf 'from %s\n' "${SSH_CONNECTION%% *}" ;; esac
@@ -77,8 +80,13 @@ if test -r /etc/nsswitch.conf; then
   sed -n 's/^[[:space:]]*passwd[[:space:]]*:/nss /p' /etc/nsswitch.conf
 fi
 LC_ALL=C who 2>/dev/null | sed 's/^/who /'
-if command -v getent >/dev/null 2>&1; then getent passwd; elif test -r /etc/passwd; then cat /etc/passwd; fi |
-  awk -F: '$7 !~ /(^|\/)(nologin|false|sync|halt|shutdown)$/ { print "user " $3 " " $1 }'
+if command -v getent >/dev/null 2>&1; then accounts=$(getent passwd) || exit 74
+elif test -r /etc/passwd; then accounts=$(cat /etc/passwd) || exit 74
+else exit 74
+fi
+test -n "$accounts" || exit 74
+printf '%s\n' "$accounts" |
+  awk -F: '$7 !~ /(^|\/)(nologin|false|sync|halt|shutdown)$/ { print "user " $3 " " $1 }' || exit 74
 printf '%s\n' tauminus-users-end
 "#;
 
@@ -605,12 +613,20 @@ async fn probe(bound: &dyn BoundHostExec) -> Result<OtherUsers, AgentTokenError>
     ])
     .limited(PROBE_OUTPUT, HOST_TIMEOUT);
     match bound.run(request).await {
-        Ok(out) if out.code == Some(0) && !out.truncated && !out.stopped_at_cap => {
-            Ok(parse_users(&out.stdout))
-        }
-        Ok(_) | Err(ExecError::TimedOut) => Ok(OtherUsers::Unknown),
+        Ok(out) => Ok(probed_users(&out)),
+        Err(ExecError::TimedOut) => Ok(OtherUsers::Unknown),
         Err(ExecError::Spawn(_)) => Err(AgentTokenError::NoShell),
         Err(_) => Err(AgentTokenError::Unreachable),
+    }
+}
+
+/// The other accounts a finished probe reported: unknown unless it exited 0
+/// with all of its output, which then ends with the completion marker.
+fn probed_users(out: &ExecOutput) -> OtherUsers {
+    if out.code == Some(0) && !out.truncated && !out.stopped_at_cap {
+        parse_users(&out.stdout)
+    } else {
+        OtherUsers::Unknown
     }
 }
 

@@ -25,11 +25,12 @@ fn ok(code: i32, out: &str) -> ExecOutput {
     }
 }
 
-/// One host: answers the account probe with `users` and the write with
-/// `write_code`, and records every request.
+/// One host: answers the account probe with `users`, or with `probe` when set,
+/// and the write with `write_code`, and records every request.
 #[derive(Default)]
 struct FakeHost {
     users: StdMutex<String>,
+    probe: StdMutex<Option<ExecOutput>>,
     write_code: StdMutex<i32>,
     generation: AtomicU64,
     unreachable: AtomicBool,
@@ -83,6 +84,9 @@ impl BoundHostExec for Bound {
                 return Err(ExecError::Cancelled);
             }
             if request.argv[2] == PROBE {
+                if let Some(out) = host.probe.lock().unwrap().clone() {
+                    return Ok(out);
+                }
                 Ok(ok(0, &host.users.lock().unwrap()))
             } else {
                 Ok(ok(*host.write_code.lock().unwrap(), ""))
@@ -1127,6 +1131,65 @@ async fn an_unsafe_folder_is_reported_without_the_token() {
     assert_eq!(error, AgentTokenError::UnsafeFolder("~/.codex".into()));
     assert!(error.to_string().contains("Check ~/.codex on the host"));
     assert!(!error.to_string().contains(TOKEN));
+}
+
+/// A `getent passwd` that fails after printing part of its list: the probe under `sh`
+/// exits without its marker, the review does not know the host's other accounts, and the
+/// native confirmation warns that they could not be determined (27-R9).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_account_listing_warns_that_other_users_are_unknown() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = tempfile::tempdir().unwrap();
+    let getent = bin.path().join("getent");
+    std::fs::write(
+        &getent,
+        "#!/bin/sh\nprintf 'alice:x:1001:1001::/home/alice:/bin/bash\\n'\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = tokio::process::Command::new("/bin/sh")
+        .args(["-c", PROBE, SCRIPT_NAME])
+        .env("PATH", path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(74));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(PROBE_END), "{stdout}");
+    assert!(!stdout.contains("alice"), "{stdout}");
+    let probed = ExecOutput {
+        code: out.status.code(),
+        stdout: stdout.into_bytes(),
+        ..ok(0, "")
+    };
+    assert_eq!(probed_users(&probed), OtherUsers::Unknown);
+
+    let r = rig().await;
+    *r.host.probe.lock().unwrap() = Some(probed);
+    let review = r
+        .tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    assert_eq!(review.others, OtherUsers::Unknown);
+    assert!(review.others.shared());
+    r.tokens
+        .copy(&review.review, &r.web, AgentCli::Codex)
+        .await
+        .unwrap();
+    let asked = r.consent.asked.lock().unwrap().clone();
+    assert!(
+        asked[0].contains("Warning: Tauminus could not tell whether other people use this host."),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("found no other local accounts"));
 }
 
 /// The account probe under `sh` on this machine ends with its marker.
