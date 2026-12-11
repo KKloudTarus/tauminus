@@ -2801,10 +2801,6 @@ fn extended_remote_command(
     encode_remote_command(sh, &script, words, request)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one POSIX script, built in the order the host runs it"
-)]
 fn extended_parts(
     mut words: Vec<String>,
     scrub_git_config: bool,

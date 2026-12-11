@@ -1986,6 +1986,10 @@ pub trait TriggerStore: Send + Sync + 'static {
 
 /// A host as `~/.ssh/config` describes it, before validation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "main's imported options are independent flags read from each client"
+)]
 pub struct ConfigHost {
     /// The `Host` alias, which becomes the label.
     pub alias: String,

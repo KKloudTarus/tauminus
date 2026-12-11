@@ -1000,6 +1000,33 @@ async fn stage_plain(
     }
 }
 
+/// The words that verify a selected task checkout in the pane, checked with the
+/// launch words they precede. A run with worktree and worker access starts from
+/// the project's own checkout, never a selected task checkout.
+fn task_checkout_guard(
+    start: &AgentTmuxStart,
+    checkout: Option<&crate::ports::TaskAgentPin>,
+) -> Result<Vec<String>, TmuxError> {
+    let guard = checkout.map(|pin| pin.posix_argv(&[])).unwrap_or_default();
+    if guard.is_empty() {
+        return Ok(guard);
+    }
+    if start.checked_checkout.is_some() {
+        return Err(TmuxError::Refused(
+            "worktree and worker access starts from the project's own checkout".into(),
+        ));
+    }
+    if start.folder.is_none() {
+        return Err(TmuxError::Refused(
+            "the selected task has no launch folder".into(),
+        ));
+    }
+    let mut checked = guard.clone();
+    checked.extend_from_slice(&start.argv);
+    check_launch_words(start.agent.as_str(), Some(start.cli), &checked)?;
+    Ok(guard)
+}
+
 /// A link to a saved host that is open and authorized already, with what an
 /// action on it is raced against: the host being disabled or its sign-in
 /// changing.
@@ -1170,20 +1197,7 @@ impl SshHosts {
         // path then comes from the host, and is checked with them again
         // before the create.
         check_launch_words(start.agent.as_str(), Some(start.cli), &start.argv)?;
-        let checkout_guard = checkout
-            .as_ref()
-            .map(|pin| pin.posix_argv(&[]))
-            .unwrap_or_default();
-        if !checkout_guard.is_empty() {
-            if start.folder.is_none() {
-                return Err(TmuxError::Refused(
-                    "the selected task has no launch folder".into(),
-                ));
-            }
-            let mut checked = checkout_guard.clone();
-            checked.extend_from_slice(&start.argv);
-            check_launch_words(start.agent.as_str(), Some(start.cli), &checked)?;
-        }
+        let checkout_guard = task_checkout_guard(start, checkout.as_ref())?;
         let first = &start.argv[0];
         let tmux = self
             .check_launch_on_host(
@@ -3284,6 +3298,50 @@ fn invalid_listing() -> ExecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_checkout_guard_refuses_worker_access_and_a_missing_folder() {
+        let id = crate::ports::DirIdentity {
+            device: 1,
+            inode: 2,
+        };
+        let pin = crate::ports::TaskAgentPin {
+            posix_git: Some("/usr/bin/git".into()),
+            symbolic_head: "refs/heads/task/chosen".into(),
+            directory: id,
+            git_link: id,
+            git_dir: id,
+            common_dir: id,
+            connection: None,
+            registration: Vec::new(),
+        };
+        let mut start = AgentTmuxStart {
+            name: SessionName::parse("task").unwrap(),
+            folder: Some("/checkout".into()),
+            cli: AgentCli::Codex,
+            session: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
+            agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([2; 16]),
+            argv: vec!["/usr/bin/codex".into()],
+            worker_dispatch: None,
+            checked_checkout: None,
+        };
+        assert!(task_checkout_guard(&start, None).unwrap().is_empty());
+        assert!(!task_checkout_guard(&start, Some(&pin)).unwrap().is_empty());
+        start.checked_checkout = Some(crate::ports::CheckedAgentCheckout::for_test_directory(
+            "/checkout",
+        ));
+        assert!(task_checkout_guard(&start, None).unwrap().is_empty());
+        assert!(matches!(
+            task_checkout_guard(&start, Some(&pin)),
+            Err(TmuxError::Refused(_))
+        ));
+        start.checked_checkout = None;
+        start.folder = None;
+        assert!(matches!(
+            task_checkout_guard(&start, Some(&pin)),
+            Err(TmuxError::Refused(_))
+        ));
+    }
 
     #[test]
     fn supervised_worker_refuses_metadata_paths_tmux_cannot_preserve() {

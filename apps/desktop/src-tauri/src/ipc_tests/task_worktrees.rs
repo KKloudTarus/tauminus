@@ -22,6 +22,25 @@ use super::{app, call, init_test_git, orchestration_test_setup, run_test_git};
 #[cfg(unix)]
 mod ssh_actions;
 
+#[test]
+fn a_selected_task_checkout_refuses_worktree_and_worker_access() {
+    let fixture = RemovalFixture::new("task-agent-orchestration");
+    let path = fixture.tree["path"].as_str().unwrap();
+    let request = json!({
+        "hostId": null, "projectId": fixture.project["id"], "folder": path,
+        "cli": "claude-code", "executable": null, "args": [], "orchestration": {},
+        "taskCheckout": {
+            "projectId": fixture.project["id"], "projectPath": fixture.project["path"],
+            "path": path, "branch": fixture.tree["branch"], "identity": fixture.tree["identity"],
+        }
+    });
+    let error = call(&fixture.app, "agent_start", json!({ "request": request })).unwrap_err();
+    assert!(
+        error.to_string().contains("project's own checkout"),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 #[expect(
