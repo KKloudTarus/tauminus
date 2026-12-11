@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Screen rules recorded on Claude Code 2.1.334 in tmux at 200 x 50 and
-# the 2.1.345 trust dialog on Windows ConPTY at 20 to 64 columns. See
+# the 2.1.345 trust dialogs on Windows ConPTY at 20 to 100 columns. See
 # tests/fixtures/claude-code for the captures. Patterns run in multi-line mode.
 
 format = 1
 agent = "claude-code"
-version = 2
+version = 3
 
 # The tool permission dialog: the question, the numbered choices, the footer.
 # A live dialog is the last thing on screen; the same text quoted in the
@@ -34,6 +34,24 @@ priority = 30
 activity = "needs-input"
 kind = "permission"
 
+# Linked worktrees show the main repository's scope between the guide and
+# the choices. Compact screens shorten the notice and affirmative label.
+# Reject both unselected choices and two selected choices.
+[[rule]]
+name = "repository-trust"
+region = "rows"
+rows = 24
+pattern = '^ *(Saying yes trusts|Trust the whole) .*(\n.*){0,8}\n *[>❯ ] No,\s+(exit|continue\s+without\s+these\s+permissions)\n *[>❯ ] Yes,\s+I\s+trust\s+this\s+folder(\s+and\s+its\s+repository)?\n *(?i:enter\s+to\s+confirm\s+·\s+esc\s+to\s+cancel)\z'
+unless = [
+  '^ *No,(.*\n){1,5} +Yes,',
+  '^ *[>❯] +No,(.*\n){1,5} +[>❯] +Yes,',
+  '^─{20,}\n[❯>]',
+  '\? for shortcuts',
+]
+priority = 30
+activity = "needs-input"
+kind = "permission"
+
 # A turn in progress: the footer offers to interrupt it.
 [[rule]]
 name = "working"
@@ -44,12 +62,12 @@ priority = 20
 activity = "working"
 
 # The input box between its two rules, with no dialog over it. The prompt
-# sign is followed by a no-break space.
+# sign is followed by a no-break space; Windows ConPTY renders it as >.
 [[rule]]
 name = "prompt"
 region = "rows"
 rows = 8
-pattern = '^─{20,}\n❯(?:[ \x{a0}].*)?\n─{20,}$'
+pattern = '^─{20,}\n[❯>](?:[ \x{a0}].*)?\n─{20,}$'
 unless = ['esc to interrupt']
 priority = 10
 activity = "idle"
