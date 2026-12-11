@@ -28,6 +28,53 @@ priority = 10
 activity = "idle"
 "#;
 
+/// Claude Code 2.1.345 on Windows ConPTY, launched in an untrusted
+/// linked worktree. Each offset is the end of a captured redraw. The
+/// final input was No; Claude continued in its manual-mode composer.
+#[tokio::test(start_paused = true)]
+async fn refusing_after_a_live_pane_resize_clears_repository_permission() {
+    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, InputKind};
+
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree.bin");
+    let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+    let (signals, mut receiver) = mpsc::channel(64);
+    let mut size = TerminalSize::new(100, 36).unwrap();
+    let tap = screens.watch(&HostRef::Local, "claude-code", size, signals);
+    let mut state = AgentState::launched(HostTime(0));
+    let mut from = 0;
+    for (cols, rows, to, kind) in [
+        (100, 36, 2035, Some(InputKind::Permission)),
+        (48, 32, 4124, Some(InputKind::Permission)),
+        (28, 24, 5809, Some(InputKind::Permission)),
+        (14, 24, 7872, Some(InputKind::Permission)),
+        (14, 24, stream.len(), None),
+    ] {
+        let next = TerminalSize::new(cols, rows).unwrap();
+        if size != next {
+            tap.resize(next);
+            size = next;
+        }
+        tap.output(&stream[from..to]);
+        from = to;
+        settle().await;
+        while let Ok(signal) = receiver.try_recv() {
+            match signal {
+                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
+                    state = state.apply(evidence);
+                }
+                PaneSignal::Gap => panic!("lost the recorded redraw at {cols} x {rows}"),
+            }
+        }
+        let activity = if kind.is_some() {
+            Activity::NeedsInput
+        } else {
+            Activity::Idle
+        };
+        assert_eq!(state.activity(), activity, "byte {to} at {cols} x {rows}");
+        assert_eq!(state.input_kind(), kind);
+    }
+}
+
 /// No signal arrived.
 const NOTHING: [&str; 0] = [];
 

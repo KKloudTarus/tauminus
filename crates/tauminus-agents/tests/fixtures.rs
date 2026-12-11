@@ -294,6 +294,15 @@ fn a_short_composer_box_needs_its_live_mode_footer() {
         (composer.clone(), false),
         (format!("{composer}\r\n  ordinary text"), false),
         (format!("{composer}\r\n  ⏸ paused"), false),
+        (format!("{composer}\r\n  ⏸ manual\r\n  Not logs…"), false),
+        (
+            format!("{composer}\r\n  ⏸ manual\r\n  Not logge…\r\n  ◐ medium …\r\nMore output"),
+            false,
+        ),
+        (
+            format!("{composer}\r\n  ⏸ manual\r\n  Note about a\r\n  ◐ medium …"),
+            false,
+        ),
         ("  ⏵⏵ auto  ·".to_owned(), false),
         (format!("{composer}\r\n  ⏸ manual\r\nEnd of example"), false),
     ] {

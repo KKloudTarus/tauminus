@@ -7,7 +7,7 @@
 
 format = 1
 agent = "claude-code"
-version = 4
+version = 5
 
 # The tool permission dialog: the question, the numbered choices, the footer.
 # A live dialog is the last thing on screen; the same text quoted in the
@@ -72,13 +72,13 @@ unless = ['esc to interrupt']
 priority = 10
 activity = "idle"
 
-# Short borders also occur in ordinary output. A compact composer ends
-# with the mode indicator below its input box, even when the hint is cut.
+# Short borders also occur in ordinary output. The compact composer has
+# a mode indicator below its input box, then optional login and effort rows.
 [[rule]]
 name = "compact-prompt"
 region = "rows"
-rows = 4
-pattern = '^─{2,19}\n[❯>](?:[ \x{a0}].*)?\n─{2,19}\n +(?:⏵⏵ (?:auto|accept|don\x27t)|⏸ (?:manual|plan))(?: [^\n]*)?\z'
+rows = 6
+pattern = '^─{2,19}\n[❯>](?:[ \x{a0}].*)?\n─{2,19}\n +(?:⏵⏵ (?:auto|accept|don\x27t)|⏸ (?:manual|plan))(?: [^\n]*)?(?:\n +Not log(?:(?:g|ge|ged|ged i?)?…|ged in(?:…| [^\n]*)?))?(?:\n +◐ \S[^\n]*)?\z'
 unless = ['esc to interrupt']
 priority = 10
 activity = "idle"
