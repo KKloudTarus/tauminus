@@ -245,6 +245,10 @@ mod tests {
     use super::*;
     use std::process::{Command, Output};
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture setup runs before and between the awaited calls under test"
+    )]
     fn git(cwd: &Path, args: &[&str]) -> Output {
         Command::new("git")
             .arg("-C")
@@ -336,6 +340,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one reservation scenario: each unexpected file is checked where it was left"
+    )]
     async fn reviewed_task_reservation_guards_attached_head_and_preserves_unexpected_files() {
         let scratch =
             GitSnapshotDir::create_at(&std::env::temp_dir(), "tm-reservation-test").unwrap();

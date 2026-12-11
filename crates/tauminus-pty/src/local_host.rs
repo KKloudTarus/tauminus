@@ -1122,7 +1122,10 @@ fn spawn_process_at(
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "std has no fchdir for a child; see the SAFETY note on pre_exec"
+)]
 fn setup_directory(
     command: &mut Command,
     path: &str,
@@ -2042,7 +2045,7 @@ mod tests {
     async fn setup_waiting_for_project_ownership_leaves_the_last_git_slot_available() {
         let host = LocalHost::new();
         let reserved = Arc::clone(&host.slots)
-            .acquire_many_owned((CONCURRENT - 1) as u32)
+            .acquire_many_owned(u32::try_from(CONCURRENT - 1).unwrap())
             .await
             .unwrap();
         let lease = host.bind(&HostRef::Local, false).await.unwrap();
@@ -3349,6 +3352,14 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one selected checkout, observed before and after its branch moves"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture setup runs before and between the awaited calls under test"
+    )]
     async fn selected_task_agent_receives_only_its_registered_branch() {
         use tauminus_app::ports::TaskAgentPin;
         let repo = GitTestRepo::new("task-agent-selected-head").await;
@@ -3449,10 +3460,10 @@ mod cancellation_tests {
                 .await,
             b"refs/heads/other\n"
         );
-        assert!(
+        assert_eq!(
             repo.git(&["-C", checkout.to_str().unwrap(), "status", "--porcelain"])
-                .await
-                .is_empty()
+                .await,
+            b""
         );
     }
 
