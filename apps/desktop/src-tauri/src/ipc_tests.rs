@@ -1847,6 +1847,115 @@ fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() {
+    use tauminus_app::state::InventoryCacheRecord;
+    let (app, dir) = app("windows-split-shell");
+    let project = dir.0.join("local project");
+    std::fs::create_dir(&project).unwrap();
+    let added = call(&app, "project_add", json!({"input": {"path": project}})).unwrap();
+    let project_id = &added["added"]["id"];
+    let list = || call(&app, "local_shells", json!({})).unwrap();
+    let native = list()[0]["path"].as_str().unwrap().to_owned();
+    let name = std::path::Path::new(&native)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let open = |shell: Option<&str>| {
+        let id = call(
+            &app,
+            "session_open",
+            json!({
+                "project": project_id, "size": {"cols": 100, "rows": 30}, "shell": shell,
+                "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
+            }),
+        )
+        .unwrap();
+        // ConPTY waits for the cursor report that xterm.js sends on startup.
+        call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
+        id
+    };
+    let original = open(None);
+    let cmd = std::env::var("ComSpec").unwrap();
+    let stored = json!({"version":1,"default_shell":null,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd.exe","path":cmd,"version":null,"signed_in":"unknown","login":true,"args":[]
+        }]
+    }]});
+    let state = app.state::<crate::settings::StateDb>();
+    tauri::async_runtime::block_on(state.store.as_ref().unwrap().put_inventory(
+        "local".into(),
+        InventoryCacheRecord {
+            payload: stored.to_string(),
+            fetched_ms: 1,
+        },
+    ))
+    .unwrap();
+    let inventory = call(&app, "inventory_get", json!({"hostId": null})).unwrap();
+    assert_eq!(inventory["probes"][0]["data"][0]["login"], true);
+    let offered = list();
+    assert!(
+        offered[0]["path"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case(&native)
+    );
+    assert_eq!(offered[0]["default"], true);
+
+    let right = open(None);
+    let down = open(None);
+    let saved = call(
+        &app,
+        "host_default_shell_set",
+        json!({"hostId":null,"path":cmd}),
+    )
+    .unwrap();
+    assert_eq!(saved["defaultShell"], cmd);
+    let configured = open(None);
+    let selected = open(Some(&native));
+    for (id, marker, expected) in [
+        (&original, "original", name.as_str()),
+        (&right, "right", name.as_str()),
+        (&down, "down", name.as_str()),
+        (&selected, "selected", name.as_str()),
+        (&configured, "configured", "cmd"),
+    ] {
+        let command = if expected == "cmd" {
+            format!("echo %COMSPEC%>{marker}\r")
+        } else {
+            format!(
+                "'{{0}} {{1}}' -f (Get-Process -Id $PID).ProcessName,$PSVersionTable.PSVersion | Set-Content -Encoding ascii {marker}\r"
+            )
+        };
+        call(&app, "session_write", json!({"id":id,"data":command})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let path = project.join(marker);
+        let actual = loop {
+            if let Ok(actual) = std::fs::read_to_string(&path)
+                && !actual.trim().is_empty()
+            {
+                break actual;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{expected} did not write {path:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let actual = actual.trim();
+        eprintln!("{marker} in {} reported {actual}", project.display());
+        if expected == "cmd" {
+            assert!(actual.eq_ignore_ascii_case(&cmd), "{actual}");
+        } else {
+            let (process, _version) = actual.split_once(' ').unwrap();
+            assert!(process.eq_ignore_ascii_case(expected), "{actual}");
+        }
+        call(&app, "session_close", json!({"id": id})).unwrap();
+    }
+}
+
 #[test]
 fn an_unreadable_inventory_never_blocks_a_local_terminal_launch() {
     use tauminus_app::state::InventoryCacheRecord;

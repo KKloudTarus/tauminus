@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { familyOfText } from "@/features/hosts/project-dialog.ts";
 
 import { AgentIcon, BrandMark, ShellIcon } from "@/design/BrandMark.tsx";
 import { osMark } from "@/design/brand.ts";
@@ -283,7 +284,9 @@ export function EnvironmentPanel({
     shells && (shells.status === "found" || shells.status === "failed") ? shells.data : [];
   const usable = shells?.status === "found";
   const login = choices.find((s) => s.login);
-  const current = inventory?.defaultShell ?? login?.path;
+  const localWindows =
+    host === null && choices.some((shell) => familyOfText(shell.path) === "windows");
+  const current = inventory?.defaultShell ?? (localWindows ? undefined : login?.path);
 
   const probes = inventory?.probes ?? [];
   // Agents a check read and did not find fold into one quiet line, as the launcher does.
@@ -301,7 +304,11 @@ export function EnvironmentPanel({
           </span>
           <p className="tm-set-desc">Shell for new terminals on {label}.</p>
           <p className="tm-set-meta">
-            <span>{inventory?.defaultShell ? "Chosen" : "Login shell"}</span>
+            {inventory?.defaultShell ? (
+              <span>Chosen</span>
+            ) : (
+              login && !localWindows && <span>Login shell</span>
+            )}
             <span>This device only</span>
             {usable && current ? (
               <EnvironmentHelp className="tm-env-path" text={current}>
@@ -321,6 +328,7 @@ export function EnvironmentPanel({
             <Select
               aria-labelledby="tm-env-shell"
               value={current}
+              placeholder={localWindows ? "System default" : ""}
               options={choices.map((s) => {
                 const short =
                   `${shellLabel(s.name)} ${shortVersion(s.name, s.version) ?? ""}`.trim();

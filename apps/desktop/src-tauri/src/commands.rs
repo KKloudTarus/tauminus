@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::{LocalShells, ProjectsError, SessionManager, UnknownShell};
-use tauminus_domain::{LocalShell, ProjectError, ProjectId, TerminalSize};
+use tauminus_domain::{LocalShell, OsFamily, ProjectError, ProjectId, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -18,6 +18,12 @@ use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
 use crate::projects::{ProjectsState, invalid};
+
+const LOCAL_FAMILY: OsFamily = if cfg!(windows) {
+    OsFamily::Windows
+} else {
+    OsFamily::Posix
+};
 
 /// Opens a local shell in the folder of `project`, a project of This
 /// computer (`home` for Home). A folder that is gone refuses the shell; it
@@ -57,7 +63,7 @@ pub(crate) async fn session_open(
     apply_bench_pty_path(&mut base);
     let mut shell = shell;
     if let Some(inventory) = preflight.local_for_launch().await {
-        match crate::preflight::local_choice(&inventory, shell.as_deref()) {
+        match crate::preflight::local_choice(&inventory, shell.as_deref(), LOCAL_FAMILY) {
             crate::preflight::LocalChoice::Shell(selected) => {
                 base.program = Some(selected.path.clone());
                 base.args = selected.args.clone();
@@ -133,8 +139,9 @@ pub(crate) struct LocalShellView {
 /// so the caller falls back to the native discovery.
 pub(crate) fn inventory_shell_views(
     inventory: &tauminus_domain::preflight::HostInventory,
+    family: OsFamily,
 ) -> Vec<LocalShellView> {
-    let default = match crate::preflight::local_choice(inventory, None) {
+    let default = match crate::preflight::local_choice(inventory, None, family) {
         crate::preflight::LocalChoice::Shell(shell) => Some(shell.path.as_str()),
         _ => None,
     };
@@ -150,33 +157,46 @@ pub(crate) fn inventory_shell_views(
     views
 }
 
-/// The shells a new terminal on This computer may start, the default
-/// first: the known shells found on `PATH` until the inventory lists them
-/// (spec 7.2-R2). Nothing is run to find them.
+/// The shells a new terminal on This computer may start, the default first
+/// (spec 7.2-R2). Windows also offers native shells absent from preflight.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn local_shells(
     shells: State<'_, LocalShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
-    if let Some(inventory) = preflight.local_for_launch().await {
-        let views = inventory_shell_views(&inventory);
-        if !views.is_empty() {
-            return Ok(views);
-        }
+    let mut views = preflight
+        .local_for_launch()
+        .await
+        .map(|inventory| inventory_shell_views(&inventory, LOCAL_FAMILY))
+        .unwrap_or_default();
+    if !cfg!(windows) && !views.is_empty() {
+        return Ok(views);
     }
     let shells = shells.inner().clone();
     let found = tauri::async_runtime::spawn_blocking(move || shells.shells())
         .await
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
-    Ok(found
-        .into_iter()
-        .map(|shell| LocalShellView {
-            path: shell.path,
-            name: shell.name,
-            default: shell.default,
-        })
-        .collect())
+    // A Store-installed pwsh can be a native launch choice even when the
+    // inventory omitted its WindowsApps alias. Keep one row for each path.
+    let has_default = views.iter().any(|shell| shell.default);
+    for shell in found {
+        let default = !has_default && shell.default;
+        if let Some(existing) = views
+            .iter_mut()
+            .find(|entry| cfg!(windows) && entry.path.eq_ignore_ascii_case(&shell.path))
+        {
+            existing.default |= default;
+        } else {
+            views.push(LocalShellView {
+                path: shell.path,
+                name: shell.name,
+                default,
+            });
+        }
+    }
+    views.sort_by_key(|shell| !shell.default);
+    Ok(views)
 }
 
 impl From<UnknownShell> for CommandError {
@@ -188,13 +208,7 @@ impl From<UnknownShell> for CommandError {
 /// Restores an explicitly saved local directory, including for a Home tab.
 /// The PTY also receives that directory, so a removal after this check fails the spawn.
 async fn restored_local_shell(folder: &str) -> Result<LocalShell, CommandError> {
-    use tauminus_domain::{HostPath, OsFamily};
-    let family = if cfg!(windows) {
-        OsFamily::Windows
-    } else {
-        OsFamily::Posix
-    };
-    let path = HostPath::parse(family, folder)
+    let path = tauminus_domain::HostPath::parse(LOCAL_FAMILY, folder)
         .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?;
     if path.is_network() {
         return Err(CommandError::new(

@@ -20,9 +20,8 @@ export const commands = {
 	 */
 	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
-	 *  The shells a new terminal on This computer may start, the default
-	 *  first: the known shells found on `PATH` until the inventory lists them
-	 *  (spec 7.2-R2). Nothing is run to find them.
+	 *  The shells a new terminal on This computer may start, the default first
+	 *  (spec 7.2-R2). Windows also offers native shells absent from preflight.
 	 */
 	localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
 	deviceViewList: () => typedError<LocalDeviceViewTarget[], CommandError>(__TAURI_INVOKE("device_view_list")),

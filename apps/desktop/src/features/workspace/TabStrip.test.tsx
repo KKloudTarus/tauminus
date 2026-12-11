@@ -1985,31 +1985,44 @@ describe("New tab launcher", () => {
     expect(app.settings.controller.request).toEqual({ group: "terminal" });
   });
 
-  it("opens the picked shell for the new tab only, in the project's folder", async () => {
-    const { app, home } = await setup();
-    open(app, home, 1);
-    await show(app);
+  it("keeps the launcher's shell and project in both split directions", async () => {
+    const { app } = await setup();
+    const { added: project } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    open(app, project, 1);
+    await show(app, WIDE);
     await openLauncher();
     await page.getByRole("menuitem", { name: "zsh", exact: true }).click();
     await expect.poll(() => app.workspace.getSnapshot().tabs).toHaveLength(2);
     await expect.poll(launcher).toBeNull();
     const picked = app.workspace.activeTab!;
-    expect(app.tabs.tabPlace(picked)).toEqual({ host: null, project: "home" });
+    expect(app.tabs.tabPlace(picked)).toEqual({ host: null, project: project.id });
     expect(focusedOf(app, picked.id).spec).toEqual({
       kind: "local",
-      project: "home",
+      project: project.id,
       shell: "/bin/zsh",
     });
-    await running(app, picked.id);
 
-    // The default row starts the default shell, as before: nothing picked.
+    async function checkSplit(tabId: string, command: "pane.splitRight" | "pane.splitDown") {
+      await running(app, tabId);
+      const original = focusedOf(app, tabId);
+      const session = original.sessionId;
+      app.commands.run(command);
+      await running(app, tabId);
+      const sibling = focusedOf(app, tabId);
+      expect(sibling.sessionId).not.toBe(session);
+      expect(sibling.spec).toEqual(original.spec);
+      expect(original.sessionId).toBe(session);
+    }
+    await checkSplit(picked.id, "pane.splitRight");
+    await checkSplit(picked.id, "pane.splitDown");
+
     await openLauncher();
     await page.getByRole("menuitem", { name: "bash", exact: true }).click();
     await expect.poll(() => app.workspace.getSnapshot().tabs).toHaveLength(3);
-    expect(focusedOf(app, app.workspace.activeTab!.id).spec).toEqual({
-      kind: "local",
-      project: "home",
-    });
+    const defaultTab = app.workspace.activeTab!.id;
+    expect(focusedOf(app, defaultTab).spec).toEqual({ kind: "local", project: project.id });
+    await checkSplit(defaultTab, "pane.splitDown");
+    await checkSplit(defaultTab, "pane.splitRight");
   });
 
   it("marks the default shell with the word default, also on a saved host", async () => {
