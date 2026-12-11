@@ -116,8 +116,6 @@ interface HostState {
   /** An older version is on the host. */
   older: string | null;
   installed: boolean;
-  /** The host name to type, when the install asks for it. */
-  confirmName: string | null;
   /** Moves the offer's digest: what would be installed changed. */
   offerRevision: number;
 }
@@ -164,7 +162,6 @@ export class FakeGuard implements GuardClient {
         login: loginAt(ENDPOINT),
         older: null,
         installed: false,
-        confirmName: null,
         offerRevision: 1,
       };
       this.#hosts.set(hostId, state);
@@ -177,8 +174,8 @@ export class FakeGuard implements GuardClient {
   /**
    * The host runs Windows, its home folder does not allow running programs, it
    * has an older helper or a file that fails its check at the helper's path,
-   * its SFTP server lacks hardlink@openssh.com, its files cannot be read, it
-   * asks for its typed name, or another desktop installed the helper.
+   * its SFTP server lacks hardlink@openssh.com, its files cannot be read, or
+   * another desktop installed the helper.
    */
   setHost(
     hostId: string,
@@ -188,7 +185,6 @@ export class FakeGuard implements GuardClient {
         | "windows"
         | "noExec"
         | "older"
-        | "confirmName"
         | "checkFailed"
         | "hardlink"
         | "unchecked"
@@ -288,7 +284,6 @@ export class FakeGuard implements GuardClient {
         exec("id -u", "before this dialog, and again when the install starts"),
         sftp(`lstat ${HOME} and each folder down to ${folder}, and ${path}`),
       ],
-      confirmRequired: state.confirmName !== null,
       digest: `offer:${state.offerRevision}:${state.older ?? "-"}:${SHA256}`,
       update: state.older !== null,
     };
@@ -427,9 +422,6 @@ export class FakeGuard implements GuardClient {
     const offer = this.#offer(state);
     if (request.digest !== offer.digest) {
       return outcome("rejected", "What you confirmed no longer matches. Review the install again.");
-    }
-    if (state.confirmName !== null && request.confirmName !== state.confirmName) {
-      return outcome("rejected", "The host name you typed does not match.");
     }
     // The consent is recorded before the first byte is written.
     this.consents.push({

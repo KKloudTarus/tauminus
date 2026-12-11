@@ -195,14 +195,10 @@ pub(crate) struct InstallOfferView {
     steps: Vec<HostActionView>,
     /// The read-only lookups, in summary.
     lookups: Vec<HostActionView>,
-    /// The guard is on for the host: the install asks for its typed name. The
-    /// name is not here, so a caller has nothing to echo: the backend compares
-    /// what was typed with the host's own name.
-    confirm_required: bool,
     /// The digest of this offer (host, version, bundled digest, size, account,
-    /// path, folders, the host's policy revision and the steps). The install must carry it
-    /// back and the backend recomputes it, so an install is bound to the offer
-    /// the user was shown.
+    /// path, folders and the steps). The install must carry it back and the
+    /// backend recomputes it, so an install is bound to the offer the user was
+    /// shown.
     digest: String,
     update: bool,
 }
@@ -221,7 +217,6 @@ impl From<InstallOffer> for InstallOfferView {
                 .into_iter()
                 .map(HostActionView::from)
                 .collect(),
-            confirm_required: offer.confirm_required,
             digest: offer.digest,
             update: offer.update,
         }
@@ -315,13 +310,12 @@ fn helper_view(status: HelperStatus, login: Option<&CheckedLogin>) -> HelperStat
 }
 
 /// What the user confirmed in the dialog: the digest of the offer as it was
-/// shown, and the host name typed when the offer asks for it.
+/// shown.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstallRequestView {
     host_id: String,
     digest: String,
-    confirm_name: Option<String>,
 }
 
 fn host_id(text: &str) -> Result<HostId, CommandError> {
@@ -336,7 +330,6 @@ impl TryFrom<InstallRequestView> for InstallRequest {
         Ok(Self {
             host: host_id(&view.host_id)?,
             digest: view.digest,
-            confirm_name: view.confirm_name,
         })
     }
 }

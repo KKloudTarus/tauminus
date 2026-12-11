@@ -35,7 +35,7 @@ it("offers the install of a host with no helper, with the reason and the action"
     code: "not-installed",
     action: "install",
   });
-  expect(await offer()).toMatchObject({ sha256: SHA256, update: false, confirmRequired: false });
+  expect(await offer()).toMatchObject({ sha256: SHA256, update: false });
 });
 
 it("offers an update when an older helper is there, and keeps the older one", async () => {
@@ -69,23 +69,6 @@ it("refuses an install that is not what the user saw, and writes and records not
   expect(stale).toMatchObject({ installed: false, kind: "rejected" });
   expect(guard.consents).toEqual([]);
   expect(guard.written).toEqual([]);
-});
-
-it("asks for the typed host name when the offer wants it and never hands it out", async () => {
-  guard.setHost("web", { confirmName: "prod-web-1" });
-  const shown = await offer();
-  expect(shown.confirmRequired).toBe(true);
-  expect(JSON.stringify(shown)).not.toContain("prod-web-1");
-  const results = await Promise.all(
-    [null, "db", "PROD-WEB-1"].map((typed) =>
-      guard.installHelper(installRequest("web", shown, typed)),
-    ),
-  );
-  expect(results.map((result) => result.kind)).toEqual(["rejected", "rejected", "rejected"]);
-  expect(guard.written).toEqual([]);
-  expect((await guard.installHelper(installRequest("web", shown, "prod-web-1"))).installed).toBe(
-    true,
-  );
 });
 
 it("removes an upload whose checksum differs and reports it", async () => {
@@ -156,7 +139,6 @@ it("says on a Windows host that the helper has no build for it", async () => {
   const result = await guard.installHelper({
     hostId: "pc",
     digest: "0".repeat(64),
-    confirmName: null,
   });
   expect(result).toMatchObject({ installed: false, kind: "rejected" });
   expect(guard.written).toEqual([]);

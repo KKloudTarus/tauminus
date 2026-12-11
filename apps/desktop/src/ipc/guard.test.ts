@@ -28,21 +28,16 @@ const offer: InstallOfferView = {
   path: "/home/a/.local/share/tauminus/guard/0.5.0/tauminus-guard",
   steps: [],
   lookups: [],
-  confirmRequired: true,
   digest: "cd".repeat(32),
   update: false,
 };
 
 describe("the guard requests", () => {
-  it("builds the install request from the digest of the offer as it was shown, and the typed name", () => {
-    expect(installRequest("web", offer, "web")).toEqual({
+  it("builds the install request from the digest of the offer as it was shown", () => {
+    expect(installRequest("web", offer)).toEqual({
       hostId: "web",
       digest: "cd".repeat(32),
-      confirmName: "web",
     });
-    expect(installRequest("web", offer).confirmName).toBeNull();
-    // The offer holds no name to echo, only that one is wanted.
-    expect(JSON.stringify(offer)).not.toContain('"web"');
   });
 });
 
@@ -74,7 +69,7 @@ describe("tauriGuard", () => {
       message: "Guard helper 0.5.0 is installed.",
     };
     commands.guardHelperInstall.mockResolvedValueOnce({ status: "ok", data: result });
-    const request = installRequest("web", offer, "web");
+    const request = installRequest("web", offer);
     await expect(tauriGuard.installHelper(request)).resolves.toEqual(result);
     expect(commands.guardHelperInstall).toHaveBeenCalledWith(request);
   });

@@ -83,8 +83,6 @@ pub enum Unavailable {
     /// dropped or timed out, or another I/O error. Nothing is known, so no
     /// install is offered until a later check reads the host.
     Unchecked,
-    /// The host's guard settings could not be read before an install step.
-    NoPolicy,
 }
 
 /// What the user can do about it.
@@ -111,7 +109,6 @@ impl Unavailable {
             Self::CheckFailed => "check-failed",
             Self::PublishUnsupported { .. } => "publish-unsupported",
             Self::Unchecked => "unchecked",
-            Self::NoPolicy => "no-policy",
         }
     }
 
@@ -162,7 +159,6 @@ impl Unavailable {
                 "The guard helper on this host could not be checked. Check again."
                     .to_owned()
             }
-            Self::NoPolicy => "The guard settings of this host could not be read.".to_owned(),
         }
     }
 

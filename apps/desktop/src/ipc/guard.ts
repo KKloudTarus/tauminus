@@ -45,25 +45,16 @@ export interface GuardClient {
   helperLogin(hostId: string): Promise<CheckedLoginView | null>;
   /**
    * Installs the helper after the user's yes. `request` carries the digest of
-   * the offer as it was shown, and the host name typed when the offer asks for it
-   * (`confirmRequired`; the name is not in the offer): the backend reads the host
-   * again, recomputes the digest and installs only if it still is what the user
-   * saw. Nothing is written to a host by any other call. The call itself is the
+   * the offer as it was shown: the backend reads the host again, recomputes
+   * the digest and installs only if it still is what the user saw. Nothing is written to a host by any other call. The call itself is the
    * consent: a native confirmation is not part of it.
    */
   installHelper(request: InstallRequestView): Promise<GuardInstallResultView>;
 }
 
-/**
- * The request that confirms `offer` for `hostId`. `typedName` is what the user
- * typed when the offer asks for the host name.
- */
-export function installRequest(
-  hostId: string,
-  offer: InstallOfferView,
-  typedName: string | null = null,
-): InstallRequestView {
-  return { hostId, digest: offer.digest, confirmName: typedName };
+/** The request that confirms `offer` for `hostId`. */
+export function installRequest(hostId: string, offer: InstallOfferView): InstallRequestView {
+  return { hostId, digest: offer.digest };
 }
 
 async function unwrap<T>(

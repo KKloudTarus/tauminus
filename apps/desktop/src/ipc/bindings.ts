@@ -43,11 +43,8 @@ export const commands = {
 	runtimeUpdatePlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_update_plan", { hostId, runtime })),
 	/**  Reads the host and offers one plan. Nothing on the host changes. */
 	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
-	/**
-	 *  Runs the plan the user confirmed. `typed_name` is what the person typed on a guarded host;
-	 *  the backend compares it with the host's own name. The log streams on `on_event`.
-	 */
-	runtimeInstall: (hostId: string | null, planId: string, typedName: string | null, onEvent: Channel<InstallEvent>) => typedError<RunReply, CommandError>(__TAURI_INVOKE("runtime_install", { hostId, planId, typedName, onEvent })),
+	/**  Runs the plan the user confirmed. The log streams on `on_event`. */
+	runtimeInstall: (hostId: string | null, planId: string, onEvent: Channel<InstallEvent>) => typedError<RunReply, CommandError>(__TAURI_INVOKE("runtime_install", { hostId, planId, onEvent })),
 	/**  The slot of a host: what is on offer, what runs, how the last install ended. */
 	runtimeInstallStatus: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_status", { hostId })),
 	/**  Postpones the reviewed operation only while the same offer is still open. */
@@ -2908,16 +2905,10 @@ export type InstallOfferView = {
 	/**  The read-only lookups, in summary. */
 	lookups: HostActionView[],
 	/**
-	 *  The guard is on for the host: the install asks for its typed name. The
-	 *  name is not here, so a caller has nothing to echo: the backend compares
-	 *  what was typed with the host's own name.
-	 */
-	confirmRequired: boolean,
-	/**
 	 *  The digest of this offer (host, version, bundled digest, size, account,
-	 *  path, folders, the host's policy revision and the steps). The install must carry it
-	 *  back and the backend recomputes it, so an install is bound to the offer
-	 *  the user was shown.
+	 *  path, folders and the steps). The install must carry it back and the
+	 *  backend recomputes it, so an install is bound to the offer the user was
+	 *  shown.
 	 */
 	digest: string,
 	update: boolean,
@@ -2934,18 +2925,16 @@ export type InstallPlanView = {
 	permission: string,
 	changes: string,
 	commands: string[],
-	confirmName: string | null,
 	expiresMs: number | null,
 };
 
 /**
  *  What the user confirmed in the dialog: the digest of the offer as it was
- *  shown, and the host name typed when the offer asks for it.
+ *  shown.
  */
 export type InstallRequestView = {
 	hostId: string,
 	digest: string,
-	confirmName: string | null,
 };
 
 export type InstallStatusView = {

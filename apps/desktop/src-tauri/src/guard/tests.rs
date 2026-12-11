@@ -146,7 +146,6 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
             HostAction::new(Transport::Exec, "/home/a/x version"),
         ],
         lookups: vec![HostAction::new(Transport::Exec, "uname -sm")],
-        confirm_required: true,
         digest: "cd".repeat(32),
         update: true,
     };
@@ -191,7 +190,6 @@ fn a_missing_or_older_helper_names_its_action_and_carries_the_offer() {
         let got_offer = got_offer.unwrap();
         assert_eq!(got_offer.size, 2048);
         assert_eq!(got_offer.digest, "cd".repeat(32));
-        assert!(got_offer.confirm_required);
         assert!(got_offer.update);
         // The steps keep their order, transport and case.
         assert_eq!(

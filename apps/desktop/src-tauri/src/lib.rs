@@ -778,7 +778,7 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     )));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(app, &saved, &hosts);
+    manage_guard(app, &saved);
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -821,11 +821,7 @@ fn project_state(
 /// The helper install of the saved hosts. It needs the state database for the
 /// install record, so a build whose state database did not open has none and
 /// says so. Nothing here writes to a host: the install is a click.
-fn manage_guard<R: tauri::Runtime>(
-    app: &tauri::App<R>,
-    saved: &Arc<tauminus_app::SshHosts>,
-    hosts: &Arc<HostBook>,
-) {
+fn manage_guard<R: tauri::Runtime>(app: &tauri::App<R>, saved: &Arc<tauminus_app::SshHosts>) {
     // A test's saved hosts, when it manages them, carry the helper too: the
     // helper status and the install read them as the agents do.
     #[cfg(test)]
@@ -851,9 +847,6 @@ fn manage_guard<R: tauri::Runtime>(
                 records: Arc::new(tauminus_store::guard_records::StateGuardRecords::new(
                     Arc::clone(&state),
                 )),
-                guard: Arc::new(runtime_install::Guard {
-                    book: Arc::clone(hosts),
-                }),
                 clock: Arc::new(tauminus_app::ports::SystemClock),
                 bindings: Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
             },
@@ -897,7 +890,7 @@ fn manage_host_discovery<R: tauri::Runtime>(
                         saved: Arc::clone(saved),
                         local: Arc::clone(&access.local) as Arc<dyn tauminus_app::ports::HostExec>,
                     }),
-                    Arc::new(runtime_install::Guard {
+                    Arc::new(runtime_install::Labels {
                         book: Arc::clone(hosts),
                     }),
                     Arc::clone(preflight),
