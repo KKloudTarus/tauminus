@@ -31,6 +31,32 @@ fn proof(dir: &Path, name: &str, vault: VaultId, device: &DeviceKeys) -> Value {
     json!({"vault":hex(&vault.0),"device":hex(&device.id().0),"binding":hex(&signature)})
 }
 
+fn queue_export_behind_downgrade(
+    db: &mut Client,
+    admin: &Member<'_>,
+    device: tauminus_team::DeviceId,
+    input: &mut std::process::ChildStdin,
+) {
+    let mut observer = database_config().connect(NoTls).unwrap();
+    let mut gate = db.transaction().unwrap();
+    let pid = gate
+        .query_one(
+            "SELECT pg_backend_pid() FROM tauminus_hub.vaults WHERE id=$1 FOR UPDATE",
+            &[&&admin.vault.0[..]],
+        )
+        .unwrap()
+        .get(0);
+    std::thread::scope(|scope| {
+        let downgrade =
+            scope.spawn(|| set_access(admin, device, Grant::View).map_err(|e| e.to_string()));
+        let setter = blocked_receiver(&mut observer, pid);
+        writeln!(input, "queue export downgrade").unwrap();
+        blocked_receiver(&mut observer, setter);
+        gate.commit().unwrap();
+        downgrade.join().unwrap().unwrap();
+    });
+}
+
 #[test]
 #[ignore = "requires isolated PostgreSQL, Python 3, and OpenSSL (ci/hub-postgres.sh)"]
 fn signed_in_members_use_enrolled_devices_for_each_log_request() {
@@ -114,24 +140,7 @@ fn signed_in_members_use_enrolled_devices_for_each_log_request() {
     line.clear();
     output.read_line(&mut line).unwrap();
     assert_eq!(line.trim_end(), "queue export downgrade");
-    let mut observer = database_config().connect(NoTls).unwrap();
-    let mut gate = db.transaction().unwrap();
-    let pid = gate
-        .query_one(
-            "SELECT pg_backend_pid() FROM tauminus_hub.vaults WHERE id=$1 FOR UPDATE",
-            &[&&vault.0[..]],
-        )
-        .unwrap()
-        .get(0);
-    std::thread::scope(|scope| {
-        let downgrade =
-            scope.spawn(|| set_access(&admin, reader.id(), Grant::View).map_err(|e| e.to_string()));
-        let setter = blocked_receiver(&mut observer, pid);
-        writeln!(input, "queue export downgrade").unwrap();
-        blocked_receiver(&mut observer, setter);
-        gate.commit().unwrap();
-        downgrade.join().unwrap().unwrap();
-    });
+    queue_export_behind_downgrade(&mut db, &admin, reader.id(), &mut input);
     line.clear();
     output.read_line(&mut line).unwrap();
     assert_eq!(line.trim_end(), "restore export");
