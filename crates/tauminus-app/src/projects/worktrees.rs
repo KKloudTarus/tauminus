@@ -1741,6 +1741,23 @@ struct CreatedCheckout {
     directory: Option<DirIdentity>,
     /// The checkout's `.git` file, which names the administrative folder Git made.
     link: Option<(HostPath, PinnedFile)>,
+    /// The administrative folder the `.git` file names: its identity, and its `gitdir` file,
+    /// which names the checkout's `.git` back.
+    admin: Option<AdminFolder>,
+}
+
+struct AdminFolder {
+    path: HostPath,
+    id: DirIdentity,
+    back_link: (HostPath, PinnedFile),
+}
+
+/// The one line of a file Git wrote, without its line ending.
+fn git_line(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .map(|text| text.strip_suffix('\r').unwrap_or(text))
 }
 
 impl CreatedCheckout {
@@ -1753,25 +1770,65 @@ impl CreatedCheckout {
                 .map(|file| (link, file)),
             Err(_) => None,
         };
+        let admin = match link.as_ref().and_then(|(_, file)| {
+            git_line(&file.bytes)
+                .and_then(|text| text.strip_prefix("gitdir: "))
+                .and_then(|admin| HostPath::parse(path.family(), admin).ok())
+        }) {
+            Some(admin) => Self::admin(bound, admin).await,
+            None => None,
+        };
         Self {
             start,
             directory,
             link,
+            admin,
         }
     }
 
+    async fn admin(bound: &dyn BoundHostExec, path: HostPath) -> Option<AdminFolder> {
+        let id = directory_identity(bound, &path).await.ok()?;
+        let gitdir = git_path(&path, "gitdir").ok()?;
+        let file = inspect_git_file(bound, &gitdir).await.ok()?;
+        Some(AdminFolder {
+            path,
+            id,
+            back_link: (gitdir, file),
+        })
+    }
+
+    /// The pins that keep the administrative folder and its back-link as recorded.
+    fn admin_pins(&self) -> Vec<PathPin> {
+        self.admin.as_ref().map_or_else(Vec::new, |admin| {
+            vec![
+                PathPin::Dir {
+                    path: admin.path.to_string(),
+                    id: admin.id,
+                },
+                file_pin(&admin.back_link.0, &admin.back_link.1),
+            ]
+        })
+    }
+
     /// A fresh checkout's `.git` file names `worktrees/<folder name>`, with a number appended
-    /// when that name was taken. A link to another checkout names a different folder.
+    /// when that name was taken, and that folder's `gitdir` file names this checkout's `.git`
+    /// back. A link to another checkout names a different folder, or a folder whose back-link
+    /// names that other checkout.
     fn names_own_admin_folder(&self, path: &HostPath) -> bool {
-        let Some((_, file)) = &self.link else {
+        let Some((link, file)) = &self.link else {
             return false;
         };
+        let Some(admin) = &self.admin else {
+            return false;
+        };
+        let back = git_line(&admin.back_link.1.bytes)
+            .and_then(|back| HostPath::parse(path.family(), back).ok());
+        if back.as_ref() != Some(link) {
+            return false;
+        }
         let folder = path.as_str().rsplit(['/', '\\']).next().unwrap_or_default();
-        let Some(admin) = std::str::from_utf8(&file.bytes)
-            .ok()
+        let Some(admin) = git_line(&file.bytes)
             .and_then(|text| text.strip_prefix("gitdir: "))
-            .and_then(|text| text.strip_suffix('\n'))
-            .map(|text| text.strip_suffix('\r').unwrap_or(text))
             .and_then(|gitdir| gitdir.rsplit_once(['/', '\\']))
             .and_then(|(parent, name)| {
                 parent
@@ -1838,13 +1895,14 @@ async fn discard_issue_checkout(
     ) else {
         return kept();
     };
-    let pins = [
+    let mut pins = vec![
         PathPin::Dir {
             path: path.to_string(),
             id: directory,
         },
         file_pin(link, file),
     ];
+    pins.extend(created.admin_pins());
     // `git worktree remove` keeps untracked files but deletes ignored ones.
     let extra = pinned_read(
         bound,
@@ -2055,30 +2113,68 @@ mod tests {
     #[test]
     fn a_created_checkout_is_recognised_only_by_its_own_admin_folder() {
         let path = HostPath::parse(OsFamily::Posix, "/p/notes-task-x").unwrap();
-        let created = |link: Option<&str>| CreatedCheckout {
+        let file = |text: &str| PinnedFile {
+            id: DirIdentity {
+                device: 1,
+                inode: 2,
+            },
+            generation: None,
+            bytes: text.as_bytes().to_vec(),
+        };
+        // `link` is the checkout's `.git` file; `back` the admin folder's `gitdir` file.
+        let created = |link: Option<&str>, back: Option<&str>| CreatedCheckout {
             start: "a".repeat(40),
             directory: None,
-            link: link.map(|text| {
-                (
-                    git_path(&path, ".git").unwrap(),
-                    PinnedFile {
+            link: link.map(|text| (git_path(&path, ".git").unwrap(), file(text))),
+            admin: link
+                .and_then(|text| git_line(text.as_bytes()))
+                .and_then(|text| text.strip_prefix("gitdir: "))
+                .zip(back)
+                .map(|(admin, back)| {
+                    let admin = HostPath::parse(OsFamily::Posix, admin).unwrap();
+                    AdminFolder {
+                        back_link: (git_path(&admin, "gitdir").unwrap(), file(back)),
+                        path: admin,
                         id: DirIdentity {
                             device: 1,
-                            inode: 2,
+                            inode: 3,
                         },
-                        generation: None,
-                        bytes: text.as_bytes().to_vec(),
-                    },
-                )
-            }),
+                    }
+                }),
         };
-        for own in [
+        let own = "/p/notes-task-x/.git\n";
+        for link in [
             "gitdir: /p/notes/.git/worktrees/notes-task-x\n",
+            // Git appends a number when the folder name was taken.
             "gitdir: /p/notes/.git/worktrees/notes-task-x1\n",
             "gitdir: /p/notes/.git/worktrees/notes-task-x\r\n",
         ] {
-            assert!(created(Some(own)).names_own_admin_folder(&path), "{own}");
+            assert!(
+                created(Some(link), Some(own)).names_own_admin_folder(&path),
+                "{link}"
+            );
+            assert!(
+                created(Some(link), Some("/p/notes-task-x/.git\r\n")).names_own_admin_folder(&path),
+                "{link}"
+            );
+            // Without the back-link, or with one to another checkout, it is not this one's.
+            assert!(
+                !created(Some(link), None).names_own_admin_folder(&path),
+                "{link}"
+            );
+            assert!(
+                !created(Some(link), Some("/p/notes-task-x1/.git\n")).names_own_admin_folder(&path),
+                "{link}"
+            );
         }
+        // The `.git` file of checkout `x1`, swapped in for `x`: its admin folder names `x1`.
+        assert!(
+            !created(
+                Some("gitdir: /p/notes/.git/worktrees/notes-task-x1\n"),
+                Some("/p/notes-task-x1/.git\n")
+            )
+            .names_own_admin_folder(&path)
+        );
         for other in [
             // A link swapped in for an earlier task checkout names that checkout's folder.
             "gitdir: /p/notes/.git/worktrees/notes-task-other\n",
@@ -2088,11 +2184,23 @@ mod tests {
             "/p/notes/.git/worktrees/notes-task-x\n",
         ] {
             assert!(
-                !created(Some(other)).names_own_admin_folder(&path),
+                !created(Some(other), Some(own)).names_own_admin_folder(&path),
                 "{other}"
             );
         }
-        assert!(!created(None).names_own_admin_folder(&path));
+        assert!(!created(None, Some(own)).names_own_admin_folder(&path));
+        // The admin folder and its back-link are pinned for the removal.
+        let pins = created(
+            Some("gitdir: /p/notes/.git/worktrees/notes-task-x\n"),
+            Some(own),
+        )
+        .admin_pins();
+        assert!(matches!(
+            pins.as_slice(),
+            [PathPin::Dir { path: dir, .. }, PathPin::FileSnapshot { path: back, .. }]
+                if dir == "/p/notes/.git/worktrees/notes-task-x"
+                    && back == "/p/notes/.git/worktrees/notes-task-x/gitdir"
+        ));
     }
     use tauminus_domain::OsFamily;
 
