@@ -58,7 +58,8 @@ export function LocalAgentDefault({ agents }: { agents: () => Promise<AgentsClie
       <div className="tm-set-text">
         <span className="tm-set-label">Launch mode</span>
         <p className="tm-set-desc">
-          How new agents start on this computer. Running ones keep theirs.
+          How new agents start on this computer. Running ones keep theirs. Closing an agent's
+          terminal ends its process.
         </p>
         {error && (
           <p role="alert" className="tm-set-error">

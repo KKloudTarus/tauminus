@@ -583,6 +583,10 @@ it("shows the recorded local launch default and confirms a return to Supervised"
   );
   const region = screen.getByRole("region", { name: "Local agent launch default" });
   await expect.element(region.getByText("Full access", { exact: true })).toBeVisible();
+  // In App scope, beside the local setting: how long a local agent lives.
+  await expect
+    .element(region.getByText(/Closing an agent's terminal ends its process\.$/u))
+    .toBeVisible();
   await region.getByRole("button", { name: "Use Supervised by default" }).click();
   await expect.element(region.getByText("Supervised", { exact: true })).toBeVisible();
   expect(change.mock.calls).toEqual([[null, "supervised"]]);
@@ -675,6 +679,16 @@ it("reads the host agent inventory and rescans only when requested", async () =>
       preToolHook: unavailable,
     },
     {
+      id: "codex",
+      name: "Codex",
+      launch: { state: "available" },
+      status: "screen",
+      statusNote: null,
+      structured: unavailable,
+      resume: unavailable,
+      preToolHook: unavailable,
+    },
+    {
       id: "claude",
       name: "Claude Code",
       launch: { state: "available" },
@@ -702,11 +716,13 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
   // A custom command has no check, so its status source shows before any.
   const clis = screen.getByRole("region", { name: "Agent CLIs" });
-  await expect
-    .element(clis.getByText("Status from process presence: fixture status note."))
-    .toBeVisible();
+  const custom = clis.getByText("Status from process presence");
+  await expect.element(custom).toBeVisible();
+  // The long reason sits in the source's tooltip.
+  expect(custom.element().getAttribute("data-tip")).toBe("fixture status note");
   // So has a built-in agent the host has not been checked for.
-  await expect.element(clis.getByText("Status from hook events.")).toBeVisible();
+  await expect.element(clis.getByText("Status from hook events")).toBeVisible();
+  await expect.element(clis.getByText("Status from the terminal screen")).toBeVisible();
   await expect
     .element(screen.getByText(/^Restore attaches only to the original session\./u))
     .toBeVisible();
@@ -721,6 +737,8 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await screen.getByRole("button", { name: "Rescan" }).click();
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
   await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
+  // A scan that finds nothing leaves the source the agent is known to have.
+  await expect.element(clis.getByText("Status from the terminal screen")).toBeVisible();
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {

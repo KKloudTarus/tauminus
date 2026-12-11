@@ -9,7 +9,8 @@ import type { AgentsClient } from "@/ipc/agents.ts";
 
 import type { AgentInventoryCheck } from "./use-agent-inventory.ts";
 
-type Source = Awaited<ReturnType<AgentsClient["capabilities"]>>[number]["status"];
+type Capability = Awaited<ReturnType<AgentsClient["capabilities"]>>[number];
+type Source = Capability["status"];
 
 const SOURCE_LABEL: Record<Source, string> = {
   hook: "hook events",
@@ -134,11 +135,7 @@ export function AgentInventory({
                     {item.path}
                   </code>
                 ) : null}
-                {item && source ? (
-                  <p className="tm-set-desc" data-tip={source.statusNote ?? undefined}>
-                    Status from {SOURCE_LABEL[source.status]}
-                  </p>
-                ) : null}
+                {source ? <SourceLine source={source} /> : null}
               </li>
             );
           })}
@@ -150,14 +147,21 @@ export function AgentInventory({
                   <strong>{row.name}</strong>
                 </span>
               </div>
-              <p className="tm-set-desc">
-                Status from {SOURCE_LABEL[row.status]}
-                {row.statusNote ? `: ${row.statusNote}` : ""}.
-              </p>
+              <SourceLine source={row} />
             </li>
           ))}
         </ul>
       )}
     </section>
+  );
+}
+
+/** Where an agent's status comes from, known with or without a check; the
+ * reason stays in the tooltip. */
+function SourceLine({ source }: { source: Capability }) {
+  return (
+    <p className="tm-set-desc" data-tip={source.statusNote ?? undefined}>
+      Status from {SOURCE_LABEL[source.status]}
+    </p>
   );
 }
