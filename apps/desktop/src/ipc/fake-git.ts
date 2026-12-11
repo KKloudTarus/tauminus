@@ -313,9 +313,17 @@ export class FakeGitClient implements GitClient {
   }
 
   /** The fake's tree is its staged entries, each one a change against HEAD. */
-  commitTreeChanges(projectId: string, tree: string): Promise<GitStatusEntryView[]> {
+  commitTreeChanges(
+    projectId: string,
+    tree: string,
+    parent: string | null,
+  ): Promise<GitStatusEntryView[]> {
     return Promise.resolve().then(() => {
-      this.#project(projectId);
+      if (this.#project(projectId).branch.oid !== parent)
+        throw new SessionCommandError({
+          code: "unavailable",
+          message: "The branch moved. Refresh and draft again.",
+        });
       const entries = this.#trees.get(tree);
       if (!entries) throw invalid("Unknown commit tree");
       return entries.map(({ path, origPath, state, exactPath }) => ({

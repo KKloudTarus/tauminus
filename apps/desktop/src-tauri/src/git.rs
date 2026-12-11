@@ -605,7 +605,8 @@ pub(crate) async fn git_rollback(
 }
 
 /// The files a commit of `tree` (from `git_select_commit_tree`) changes
-/// against HEAD, for the commit draft to name. Read only.
+/// against `parent`, the reviewed HEAD (`null` on an unborn branch), for the
+/// commit draft to name. Fails when HEAD moved since. Read only.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn git_commit_tree_changes(
@@ -613,10 +614,11 @@ pub(crate) async fn git_commit_tree_changes(
     git: State<'_, Arc<GitChanges>>,
     project_id: String,
     tree: String,
+    parent: Option<String>,
 ) -> Result<Vec<GitStatusEntryView>, CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
     let entries = git
-        .commit_tree_changes(&id, &scope, &tree)
+        .commit_tree_changes(&id, &scope, &tree, parent.as_deref())
         .await
         .map_err(CommandError::from)?;
     Ok(entries.into_iter().map(Into::into).collect())

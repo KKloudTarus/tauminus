@@ -274,7 +274,46 @@ it("drafts only the files the proposed commit tree changes", async () => {
     expect.objectContaining({ name: "main" }),
     null,
   );
-  expect(changes).toHaveBeenCalledExactlyOnceWith("p", "proposed");
+  expect(changes).toHaveBeenCalledExactlyOnceWith("p", "proposed", status.branch.oid);
+});
+
+it("says why when the proposed commit tree changes nothing", async () => {
+  // a.txt alone: staged, then its working copy restored to HEAD.
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual", true);
+  const base = { origPath: null, exactPath: true, state: "modified" as const };
+  status.entries = [
+    { ...base, path: "a.txt", staged: true },
+    { ...base, path: "a.txt", staged: false },
+  ];
+  vi.spyOn(git, "status").mockResolvedValue(status);
+  vi.spyOn(git, "selectCommitTree").mockResolvedValue({ before: "index", after: "head" });
+  vi.spyOn(git, "commitTreeChanges").mockResolvedValue([]);
+  await setup(git);
+  await box("a.txt").click();
+  await expect.element(box("a.txt")).toBeChecked();
+  await draftButton().click();
+  await expect
+    .element(page.getByRole("alert"))
+    .toHaveTextContent("The included files match the last commit. There is nothing to draft.");
+  await expect.element(messageField()).toHaveValue("");
+});
+
+it("asks for a refresh when the branch moved after the preview", async () => {
+  const git = await renameStaged();
+  await setup(git);
+  await expect.element(draftButton()).toBeEnabled();
+  vi.spyOn(git, "commitTreeChanges").mockRejectedValueOnce(
+    new SessionCommandError({
+      code: "unavailable",
+      message: "The branch moved. Refresh and draft again.",
+    }),
+  );
+  await draftButton().click();
+  await expect
+    .element(page.getByRole("alert"))
+    .toHaveTextContent("The branch moved. Refresh and draft again.");
+  await expect.element(messageField()).toHaveValue("");
 });
 
 it("drops a draft whose tree arrives after the message was edited", async () => {

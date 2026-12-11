@@ -736,19 +736,22 @@ impl GitChanges {
         result.map_err(public_error)
     }
 
-    /// The files a commit of `tree` changes against HEAD (the empty tree
-    /// before the first commit), renames found. `tree` comes from
+    /// The files a commit of `tree` changes against `parent`, the HEAD of
+    /// the reviewed status (`None` on an unborn branch, compared with the
+    /// empty tree), renames found. `tree` comes from
     /// [`Self::select_commit_tree`], so this names exactly what the Changes
     /// panel's commit would record. Read only: the index is not touched.
     ///
     /// # Errors
-    /// Returns an error for an invalid object id, more than
-    /// [`MAX_STATUS_ENTRIES`] files, or when Git cannot answer.
+    /// Returns an error for an invalid object id, a HEAD that moved away
+    /// from `parent`, more than [`MAX_STATUS_ENTRIES`] files, or when Git
+    /// cannot answer.
     pub async fn commit_tree_changes(
         &self,
         id: &ProjectId,
         scope: &ProjectScope,
         tree: &str,
+        parent: Option<&str>,
     ) -> Result<Vec<GitStatusEntry>, GitError> {
         let state = self.project(id, scope)?;
         let _operation = state.operation.lock().await;
@@ -756,7 +759,7 @@ impl GitChanges {
         let result = async {
             GitHost::inspect(&*self.exec, &state, false)
                 .await?
-                .tree_changes(tree)
+                .tree_changes(tree, parent)
                 .await
         }
         .await;
@@ -3623,12 +3626,22 @@ impl<'a> GitHost<'a> {
         Ok(parse_ignored(&out.stdout))
     }
 
-    async fn tree_changes(&self, tree: &str) -> Result<Vec<GitStatusEntry>, GitError> {
+    async fn tree_changes(
+        &self,
+        tree: &str,
+        parent: Option<&str>,
+    ) -> Result<Vec<GitStatusEntry>, GitError> {
         let empty = self.repo().empty_tree;
-        if !valid_oid(tree, empty.len()) {
+        if !valid_oid(tree, empty.len()) || parent.is_some_and(|oid| !valid_oid(oid, empty.len())) {
             return Err(GitError::InvalidSelection);
         }
-        let head = self.head().await?;
+        // The tree was built on the reviewed HEAD; a newer parent would
+        // count another commit's changes as this one's.
+        if self.head().await?.as_deref() != parent {
+            return Err(GitError::Unavailable(
+                "The branch moved. Refresh and draft again.".into(),
+            ));
+        }
         let out = check(
             self.runner
                 .read(
@@ -3640,7 +3653,7 @@ impl<'a> GitHost<'a> {
                         "--find-renames",
                         "--no-ext-diff",
                         "--no-textconv",
-                        head.as_deref().unwrap_or(empty),
+                        parent.unwrap_or(empty),
                         tree,
                         "--",
                     ],

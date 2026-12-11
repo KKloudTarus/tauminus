@@ -4528,7 +4528,7 @@ fn draft_changes(
     let changes = call(
         app,
         "git_commit_tree_changes",
-        json!({"projectId": project, "tree": trees["after"]}),
+        json!({"projectId": project, "tree": trees["after"], "parent": shown["branch"]["oid"]}),
     )
     .unwrap();
     assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
@@ -4588,6 +4588,94 @@ fn commit_draft_names_only_files_the_proposed_tree_changes() {
 }
 
 #[test]
+fn commit_draft_refuses_a_tree_compared_with_a_newer_head() {
+    let (app, scratch) = app("git-draft-moved");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    for path in ["b.txt", "c.txt"] {
+        std::fs::write(root.join(path), "base\n").unwrap();
+    }
+    run_test_git(&root, &["add", "b.txt", "c.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    std::fs::write(root.join("b.txt"), "selected\n").unwrap();
+    let shown = call(
+        &app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    let trees = call(
+        &app,
+        "git_select_commit_tree",
+        json!({"projectId": project, "review": shown["branch"],
+            "selection": {"stage": ["b.txt"], "unstage": [], "statusId": shown["reviewId"], "expected": null}}),
+    )
+    .unwrap();
+    // Another terminal commits c.txt between the preview and the comparison.
+    std::fs::write(root.join("c.txt"), "elsewhere\n").unwrap();
+    run_test_git(&root, &["commit", "-qm", "c only", "--", "c.txt"]);
+    let compare = || {
+        call(
+            &app,
+            "git_commit_tree_changes",
+            json!({"projectId": project, "tree": trees["after"], "parent": shown["branch"]["oid"]}),
+        )
+    };
+    let moved = compare().unwrap_err();
+    assert_eq!(moved["code"], "unavailable", "{moved}");
+    assert_eq!(
+        moved["message"], "The branch moved. Refresh and draft again.",
+        "{moved}"
+    );
+    // Back on the reviewed commit, the same tree names only b.txt.
+    run_test_git(&root, &["reset", "-q", "--soft", "HEAD~1"]);
+    let same = compare().unwrap();
+    assert_eq!(same.as_array().unwrap().len(), 1, "{same}");
+    assert_eq!(same[0]["path"], "b.txt");
+    assert_eq!(same[0]["state"], "modified");
+}
+
+#[test]
+fn commit_draft_compares_an_unborn_branch_with_the_empty_tree() {
+    let (app, scratch) = app("git-draft-unborn");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    let project = git_test_project(&app, &root);
+    std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+    run_test_git(&root, &["add", "staged.txt"]);
+    std::fs::write(root.join("first.txt"), "hello\n").unwrap();
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["first.txt"]),
+        [
+            ("first.txt".to_owned(), None, "added".to_owned()),
+            ("staged.txt".to_owned(), None, "added".to_owned()),
+        ]
+    );
+    // A parent that is not HEAD is refused on an unborn branch too.
+    let shown = call(
+        &app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    assert!(shown["branch"]["oid"].is_null(), "{shown}");
+    let moved = call(
+        &app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "parent": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        moved["message"],
+        "The branch moved. Refresh and draft again."
+    );
+}
+
+#[test]
 fn commit_draft_names_added_deleted_and_renamed_files() {
     let (app, scratch) = app("git-draft-kinds");
     let root = scratch.0.join("repo");
@@ -4617,7 +4705,7 @@ fn commit_draft_names_added_deleted_and_renamed_files() {
     let bad = call(
         &app,
         "git_commit_tree_changes",
-        json!({"projectId": project, "tree": "HEAD"}),
+        json!({"projectId": project, "tree": "HEAD", "parent": null}),
     )
     .unwrap_err();
     assert_eq!(bad["code"], "invalid_argument", "{bad}");

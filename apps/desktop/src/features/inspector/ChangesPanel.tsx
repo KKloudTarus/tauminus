@@ -224,10 +224,12 @@ export function ChangesPanel({
           next.branch,
           null,
         );
-        const changed = await git.commitTreeChanges(project, trees.after);
+        const changed = await git.commitTreeChanges(project, trees.after, next.branch.oid);
         if (!current()) return;
+        // Formatting can refuse an empty change; the catch must still see this request.
+        const text = draftIncludedMessage(changed, counted);
         draftRequested.current = undefined;
-        setMessage(draftIncludedMessage(changed, counted));
+        setMessage(text);
       } catch (cause) {
         if (!current()) return;
         draftRequested.current = undefined;

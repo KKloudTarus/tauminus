@@ -1156,9 +1156,10 @@ export const commands = {
 	gitCommit: (projectId: string, message: string, amend: boolean | null, review: GitBranchView, expectedTree: string | null) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message, amend, review, expectedTree })),
 	/**
 	 *  The files a commit of `tree` (from `git_select_commit_tree`) changes
-	 *  against HEAD, for the commit draft to name. Read only.
+	 *  against `parent`, the reviewed HEAD (`null` on an unborn branch), for the
+	 *  commit draft to name. Fails when HEAD moved since. Read only.
 	 */
-	gitCommitTreeChanges: (projectId: string, tree: string) => typedError<GitStatusEntryView_Serialize[], CommandError>(__TAURI_INVOKE("git_commit_tree_changes", { projectId, tree })),
+	gitCommitTreeChanges: (projectId: string, tree: string, parent: string | null) => typedError<GitStatusEntryView_Serialize[], CommandError>(__TAURI_INVOKE("git_commit_tree_changes", { projectId, tree, parent })),
 	/**  Pushes the current branch to its upstream, never forced. */
 	gitPush: (projectId: string, review: GitBranchView) => typedError<GitPushView, CommandError>(__TAURI_INVOKE("git_push", { projectId, review })),
 	/**  Returns tracked files to HEAD; their local changes are lost. */
