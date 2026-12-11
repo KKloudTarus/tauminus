@@ -1437,7 +1437,8 @@ export type AgentTokenReviewView = {
 	hostLabel: string,
 	agent: string,
 	agentName: string,
-	credentialRecord: string,
+	/**  The vault record's name, never its id or secret. */
+	credentialRecordName: string,
 	destination: string,
 	otherUsers: OtherUsersView,
 	/**  The confirmation warns: other accounts or sessions, or none known. */

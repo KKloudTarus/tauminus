@@ -197,7 +197,7 @@ export function AgentTokenCopy({
         >
           <dl>
             <dt>Vault record</dt>
-            <dd>{review.credentialRecord}</dd>
+            <dd>{review.credentialRecordName}</dd>
             <dt>Host</dt>
             <dd>{review.hostLabel}</dd>
             <dt>File created</dt>

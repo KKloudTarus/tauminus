@@ -276,7 +276,7 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
         hostLabel: host ?? "This computer",
         agent,
         agentName: agent === "codex" ? "Codex" : "Gemini CLI",
-        credentialRecord: found.name,
+        credentialRecordName: found.name,
         destination,
         otherUsers: others,
         shared: names.length > 0,

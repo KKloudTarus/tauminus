@@ -76,7 +76,8 @@ pub(crate) struct AgentTokenReviewView {
     host_label: String,
     agent: String,
     agent_name: String,
-    credential_record: String,
+    /// The vault record's name, never its id or secret.
+    credential_record_name: String,
     destination: String,
     other_users: OtherUsersView,
     /// The confirmation warns: other accounts or sessions, or none known.
@@ -95,7 +96,7 @@ impl From<CopyReview> for AgentTokenReviewView {
             host_label: review.host_label,
             agent: review.cli.id().to_owned(),
             agent_name: review.cli.name().to_owned(),
-            credential_record: review.record_name,
+            credential_record_name: review.record_name,
             destination: review.destination,
             other_users: match review.others {
                 OtherUsers::Known {

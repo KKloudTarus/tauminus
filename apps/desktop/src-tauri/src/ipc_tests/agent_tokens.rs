@@ -63,7 +63,7 @@ fn agent_token_copy_needs_the_native_yes_and_a_cancel_writes_nothing() {
     assert_eq!(first["hostLabel"], "This computer");
     assert_eq!(first["host"], serde_json::Value::Null);
     assert_eq!(first["agentName"], "Codex");
-    assert_eq!(first["credentialRecord"], "Codex key");
+    assert_eq!(first["credentialRecordName"], "Codex key");
     assert_eq!(first["destination"], "~/.codex/auth.json");
     let kind = first["otherUsers"]["kind"].as_str().unwrap();
     assert!(matches!(kind, "known" | "unknown"), "{first}");
