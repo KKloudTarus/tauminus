@@ -60,10 +60,11 @@ const SCRIPT_NAME: &str = "tauminus-agent-token";
 /// Reports what [`parse_users`] needs to name the host's other people,
 /// one tagged line each: this login (`me`), the address this command came
 /// from (`from`), the `passwd:` sources of `/etc/nsswitch.conf` (`nss`,
-/// after `nss-read` when the file could be read), `UID_MIN` from
-/// `/etc/login.defs` (`uidmin`), the login sessions (`who`), and each
-/// account with a login shell (`user <uid> <name>`). macOS says `os darwin`:
-/// its directory services are not read.
+/// after `nss-read` when the file could be read), the login sessions
+/// (`who`), and each account whose shell lets it log in (`user <uid> <name>`),
+/// whatever its UID. A shell named `nologin`, `false`, `sync`, `halt` or
+/// `shutdown` does not; an empty one is `/bin/sh` and does. macOS says
+/// `os darwin`: its directory services are not read.
 const PROBE: &str = r#"me=$(id -un) || exit 70
 printf 'me %s\n' "$me"
 case "${SSH_CONNECTION:-}" in ?*) printf 'from %s\n' "${SSH_CONNECTION%% *}" ;; esac
@@ -72,12 +73,9 @@ if test -r /etc/nsswitch.conf; then
   printf 'nss-read\n'
   sed -n 's/^[[:space:]]*passwd[[:space:]]*:/nss /p' /etc/nsswitch.conf
 fi
-if test -r /etc/login.defs; then
-  awk '$1 == "UID_MIN" { print "uidmin " $2 }' /etc/login.defs 2>/dev/null
-fi
 LC_ALL=C who 2>/dev/null | sed 's/^/who /'
 if command -v getent >/dev/null 2>&1; then getent passwd; elif test -r /etc/passwd; then cat /etc/passwd; fi |
-  awk -F: '$7 !~ /(nologin|false)$/ { print "user " $3 " " $1 }'
+  awk -F: '$7 !~ /(^|\/)(nologin|false|sync|halt|shutdown)$/ { print "user " $3 " " $1 }'
 printf '%s\n' tauminus-users-end
 "#;
 
@@ -641,7 +639,6 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
     let mut from = None;
     let mut nss_read = false;
     let mut nss_local = true;
-    let mut uid_min = None;
     let mut sessions = Vec::new();
     let mut accounts = Vec::new();
     for line in body.lines() {
@@ -651,7 +648,6 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
             "from" => from = Some(rest),
             "nss-read" => nss_read = true,
             "nss" => nss_local &= local_sources(rest),
-            "uidmin" => uid_min = rest.trim().parse::<u64>().ok().or(uid_min),
             "who" => sessions.push(rest),
             "user" => accounts.push(rest),
             "" => {}
@@ -665,12 +661,13 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
     if !nss_read || !nss_local {
         return OtherUsers::Unknown;
     }
-    let uid_min = uid_min.unwrap_or(1000);
     let mut others: Vec<&str> = Vec::new();
     for account in accounts {
         let (uid, name) = account.split_once(' ').unwrap_or((account, ""));
-        // A UID that does not parse is counted: it may belong to a person.
-        if name.is_empty() || uid.parse::<u64>().is_ok_and(|uid| uid < uid_min) {
+        // Every account that can log in counts, below `UID_MIN` too: a person's
+        // account may have any UID. UID 0 is the administrator the question
+        // already names. A UID that does not parse is counted.
+        if name.is_empty() || uid.parse::<u64>() == Ok(0) {
             continue;
         }
         others.push(name);

@@ -716,24 +716,98 @@ fn accounts_kept_in_a_directory_are_unknown() {
 }
 
 #[test]
-fn accounts_count_from_the_hosts_uid_min_with_no_upper_bound() {
-    let accounts = "user 0 root\nuser 600 old\nuser 1000 tester\nuser 1001 alice\nuser 65000 high\nuser x odd\n";
-    // No `UID_MIN`: from 1000. A UID that does not parse is counted.
+fn every_account_that_can_log_in_counts_whatever_its_uid() {
+    // `old` sits below the host's `UID_MIN` with a login shell and no session: a person
+    // with an account made before `UID_MIN` moved still reads the host.
+    let accounts = "user 0 root\nuser 00 toor\nuser 600 old\nuser 1000 tester\nuser 1001 alice\nuser 65000 high\nuser x odd\n";
     let OtherUsers::Known { count, names, .. } = probe(&format!("nss-read\n{accounts}")) else {
         panic!("known");
     };
-    assert_eq!(count, 3);
-    assert_eq!(names, ["alice", "high", "odd"]);
-    // The host's own `UID_MIN` from `/etc/login.defs`.
-    let OtherUsers::Known { count, names, .. } =
-        probe(&format!("nss-read\nuidmin 500\n{accounts}"))
-    else {
-        panic!("known");
-    };
+    // UID 0 is the administrator the question names already; a UID that does not parse counts.
     assert_eq!(count, 4);
     assert_eq!(names, ["alice", "high", "odd", "old"]);
-    // A value that is not a number keeps the default.
-    assert_eq!(probe("nss-read\nuidmin many\nuser 600 old\n"), known(0, 0));
+    // A line about `UID_MIN` is not part of the probe's answer any more.
+    assert_eq!(
+        probe("nss-read\nuidmin 500\nuser 600 old\n"),
+        OtherUsers::Unknown
+    );
+}
+
+/// The probe's account filter, run under `sh` against a fixture `passwd`: a shell that
+/// refuses logins is left out by its file name, every other shell (none is `/bin/sh`) is
+/// listed, and no UID bound applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_probe_lists_every_account_with_a_login_shell() {
+    let program = PROBE
+        .split_once("awk -F: '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .unwrap()
+        .0;
+    assert!(!PROBE.contains("UID_MIN"), "{PROBE}");
+    let passwd = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        passwd.path(),
+        concat!(
+            "root:x:0:0:root:/root:/bin/bash\n",
+            "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n",
+            "sync:x:4:65534:sync:/bin:/bin/sync\n",
+            "shutdown:x:6:0:shutdown:/sbin:/sbin/shutdown\n",
+            "halt:x:7:0:halt:/sbin:/sbin/halt\n",
+            "svc:x:120:120::/var/lib/svc:/bin/false\n",
+            "old:x:600:600:Old Person:/home/old:/bin/bash\n",
+            "async:x:601:601::/home/async:/opt/bin/async\n",
+            "blank:x:602:602::/home/blank:\n",
+            "alice:x:1001:1001::/home/alice:/bin/zsh\n",
+        ),
+    )
+    .unwrap();
+    let out = tokio::process::Command::new("awk")
+        .args(["-F:", program])
+        .arg(passwd.path())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "user 0 root\nuser 600 old\nuser 601 async\nuser 602 blank\nuser 1001 alice\n"
+    );
+}
+
+#[tokio::test]
+async fn the_native_confirmation_warns_about_an_account_below_uid_min() {
+    let r = rig().await;
+    *r.host.users.lock().unwrap() = concat!(
+        "me tester\nnss-read\nnss files systemd\n",
+        "user 0 root\nuser 600 old\nuser 1000 tester\n",
+        "tauminus-users-end\n",
+    )
+    .into();
+    let review = r
+        .tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    assert_eq!(
+        review.others,
+        OtherUsers::Known {
+            count: 1,
+            names: vec!["old".into()],
+            sessions: 0,
+        }
+    );
+    r.tokens
+        .copy(&review.review, &r.web, AgentCli::Codex)
+        .await
+        .unwrap();
+    let asked = r.consent.asked.lock().unwrap().clone();
+    assert!(
+        asked[0].contains("Warning: this host has 1 other account: old."),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("found no other local accounts"));
 }
 
 #[test]
