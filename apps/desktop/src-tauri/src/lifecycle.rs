@@ -1286,6 +1286,12 @@ pub(crate) fn restore_main_window<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// Another launch of the app while this one runs: it exits, and this window comes
+/// forward, out of the tray or the taskbar. Its arguments and folder are unused.
+pub(crate) fn on_second_launch<R: Runtime>(app: &AppHandle<R>, _args: Vec<String>, _cwd: String) {
+    restore_main_window(app);
+}
+
 /// Restores and focuses the main window, invalidates any in-flight hide probe,
 /// and requests the Quit confirmation dialog atomically under `transition_lock`.
 /// Shared by tray Quit, app-menu/palette Quit, and Close-triggered Quit.
@@ -1988,6 +1994,42 @@ plugin=org.kde.plasma.digitalclock
                 LifecycleEvent::HiddenToTray,
                 LifecycleEvent::RestoredFromTray,
                 opened
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_launch_brings_the_window_back_from_the_tray() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let app = mock_builder()
+            .manage(LifecycleState::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let state = app.state::<LifecycleState>();
+        let (channel, seen) = capture_channel();
+        state.set_tray_status(true, false);
+        state.set_channel(channel);
+        hide_to_tray(app.handle(), &window);
+        assert!(state.in_tray());
+        // A Close still deciding where the window goes cannot hide it again.
+        let close = state.begin_hide_probe().unwrap();
+
+        on_second_launch(app.handle(), vec!["tauminus".into()], "C:\\".into());
+
+        assert!(!state.in_tray());
+        assert_eq!(
+            state.finish_hide_probe(close, true, |_| panic!("late Close changed the window")),
+            HideOutcome::Cancelled
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                LifecycleEvent::HiddenToTray,
+                LifecycleEvent::RestoredFromTray
             ]
         );
     }

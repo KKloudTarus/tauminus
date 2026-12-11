@@ -1483,7 +1483,11 @@ fn init_logging() {
 pub fn run() -> anyhow::Result<()> {
     init_logging();
 
-    let app = ipc_bounds::configure(tauri::Builder::default());
+    // First, as the plugin asks: a second launch hands over to this process and
+    // exits before it opens state.db, which only one process may hold.
+    let app = ipc_bounds::configure(tauri::Builder::default().plugin(
+        tauri_plugin_single_instance::init(lifecycle::on_second_launch),
+    ));
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]

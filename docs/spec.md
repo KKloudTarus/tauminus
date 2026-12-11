@@ -853,6 +853,10 @@ runtime reports):
   - **Quit** exits for good, as its own action.
 - In the tray, connections, agents, transfers and forwarding keep running.
   Restoring the window keeps tabs and panes.
+- **One app at a time:** launching Tauminus while it runs, from a shortcut or
+  another build that shares its data, opens nothing new. The running window
+  comes forward, out of the tray or the taskbar, and the second launch exits
+  before it touches the workspace file.
 - **Quit** lists what it affects: local terminals and agents, forwarding,
   transfers, plain SSH sessions. Hosts with tmux or Herdr are listed as keeping
   their sessions only when connected and confirmed; a host that is offline is
