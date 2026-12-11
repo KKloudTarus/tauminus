@@ -65,9 +65,11 @@ export function AgentInventory({
   }, [agents, family]);
   const probes = inventory?.probes.filter((p) => Object.hasOwn(agentNames, p.group)) ?? [];
   const sourceOf = (name: string) => capabilities.find((row) => row.name === name);
-  // An agent no check finds (a custom command): its status source and its
-  // limit are known without one, so it is listed whatever the inventory holds.
-  const unprobed = capabilities.filter((row) => !Object.values(agentNames).includes(row.name));
+  // An agent with no inventory line (a custom command, or any agent before a
+  // check or when the host is offline): its status source is known without
+  // one, so it is listed on its own.
+  const probed = new Set(probes.map((probe) => agentNames[probe.group]));
+  const unprobed = capabilities.filter((row) => !probed.has(row.name));
   // As the reference: every agent on its own line, found or not, with where it runs
   // from and where its status comes from.
   return (

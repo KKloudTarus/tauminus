@@ -674,6 +674,16 @@ it("reads the host agent inventory and rescans only when requested", async () =>
       resume: unavailable,
       preToolHook: unavailable,
     },
+    {
+      id: "claude",
+      name: "Claude Code",
+      launch: { state: "available" },
+      status: "hook",
+      statusNote: null,
+      structured: unavailable,
+      resume: unavailable,
+      preToolHook: unavailable,
+    },
   ];
   const screen = await render(
     <SettingsDialog
@@ -695,6 +705,8 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await expect
     .element(clis.getByText("Status from process presence: fixture status note."))
     .toBeVisible();
+  // So has a built-in agent the host has not been checked for.
+  await expect.element(clis.getByText("Status from hook events.")).toBeVisible();
   await expect
     .element(screen.getByText(/^Restore attaches only to the original session\./u))
     .toBeVisible();
