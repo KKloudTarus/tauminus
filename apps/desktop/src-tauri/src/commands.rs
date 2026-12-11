@@ -42,7 +42,7 @@ const LOCAL_FAMILY: OsFamily = if cfg!(windows) {
 pub(crate) async fn session_open(
     shells: State<'_, LocalShells>,
     windows: State<'_, crate::windows_shells::WindowsShells>,
-    preflight: State<'_, crate::preflight::PreflightState>,
+    cache: State<'_, crate::preflight::InventoryCache>,
     projects: State<'_, ProjectsState>,
     project: String,
     size: GridSize,
@@ -66,7 +66,7 @@ pub(crate) async fn session_open(
     if cfg!(windows) {
         let profiles = windows
             .profiles(
-                &preflight,
+                &cache,
                 crate::windows_shells::Request::Launch(shell.as_deref()),
             )
             .await?;
@@ -86,7 +86,7 @@ pub(crate) async fn session_open(
         base.program = Some(selected.path);
         base.args = selected.args;
         shell = None;
-    } else if let Some(inventory) = preflight.local_for_launch().await {
+    } else if let Some(inventory) = cache.local_for_launch().await {
         match crate::preflight::local_choice(&inventory, shell.as_deref()) {
             crate::preflight::LocalChoice::Shell(selected) => {
                 base.program = Some(selected.path.clone());
@@ -187,14 +187,14 @@ pub(crate) fn inventory_shell_views(
 pub(crate) async fn local_shells(
     shells: State<'_, LocalShells>,
     windows: State<'_, crate::windows_shells::WindowsShells>,
-    preflight: State<'_, crate::preflight::PreflightState>,
+    cache: State<'_, crate::preflight::InventoryCache>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
     let found = if cfg!(windows) {
         windows
-            .profiles(&preflight, crate::windows_shells::Request::List)
+            .profiles(&cache, crate::windows_shells::Request::List)
             .await?
     } else {
-        if let Some(inventory) = preflight.local_for_launch().await {
+        if let Some(inventory) = cache.local_for_launch().await {
             let views = inventory_shell_views(&inventory);
             if !views.is_empty() {
                 return Ok(views);

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::preflight::{
-    LAUNCH_CHECK_BUDGET, PathCheck, PreflightState, ShellChecks, runnable_here,
+    InventoryCache, LAUNCH_CHECK_BUDGET, PathCheck, ShellChecks, runnable_here,
 };
 
 #[derive(Clone)]
@@ -169,11 +169,11 @@ impl WindowsShells {
 
     pub(crate) async fn profiles(
         &self,
-        preflight: &PreflightState,
+        cache: &InventoryCache,
         request: Request<'_>,
     ) -> Result<Vec<FoundShell>, crate::ipc::CommandError> {
         let deadline = Instant::now() + LAUNCH_CHECK_BUDGET;
-        let inventory = preflight.local_for_launch_until(deadline);
+        let inventory = cache.local_for_launch_until(deadline);
         let native = self.native_until(deadline, request);
         tokio::pin!(inventory, native);
         let (inventory, native) = tokio::select! {
@@ -312,7 +312,7 @@ mod tests {
             default: true,
         };
         let resolver = WindowsShells::new(Arc::new(Installed(pwsh.clone())));
-        let unavailable = PreflightState(None, None);
+        let unavailable = InventoryCache(None);
         let default = resolver.profiles(&unavailable, Request::Launch(None)).await;
         assert_eq!(
             default.unwrap_err().code,

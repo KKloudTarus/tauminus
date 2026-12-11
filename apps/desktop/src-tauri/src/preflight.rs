@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauminus_app::{
     ports::HostFolders,
-    preflight::{Preflight, Reason},
+    preflight::{InventoryStore, Preflight, Reason},
 };
 use tauminus_domain::{
     HostId, HostRef,
@@ -21,6 +21,9 @@ pub(crate) struct PreflightState(
     pub(crate) Option<(Arc<Preflight>, Arc<dyn HostFolders>)>,
     pub(crate) Option<Arc<tauminus_app::SshHosts>>,
 );
+/// Cached inventories live in state.db independently of the saved-host configuration.
+pub(crate) struct InventoryCache(pub(crate) Option<Arc<dyn InventoryStore>>);
+
 /// The outstanding filesystem checks at one time, across all requests.
 const MAX_OUTSTANDING_CHECKS: usize = 4;
 
@@ -212,7 +215,7 @@ pub(crate) fn local_choice<'a>(
         .map_or(LocalChoice::Native, LocalChoice::Shell)
 }
 
-impl PreflightState {
+impl InventoryCache {
     /// The inventory of This computer for a launch, or `None` when it is unavailable
     /// or unreadable (corrupt, or written by a newer version).
     pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
@@ -241,15 +244,17 @@ impl PreflightState {
         deadline: tokio::time::Instant,
     ) -> Result<Option<HostInventory>, CommandError> {
         use tauminus_app::state::StateError;
-        let Some((state, _)) = &self.0 else {
+        let Some(store) = &self.0 else {
             return Err(CommandError::new(
                 ErrorCode::Unavailable,
                 "The local shell preference store is unavailable. Reopen the app to try again.",
             ));
         };
         let mut inventory =
-            match tokio::time::timeout_at(deadline, state.inventory_get(&HostRef::Local)).await {
-                Ok(Ok(inventory)) => inventory,
+            match tokio::time::timeout_at(deadline, store.get(&HostRef::Local)).await {
+                // This computer never has a saved SSH login binding.
+                Ok(Ok(inventory)) if inventory.host_binding.is_none() => inventory,
+                Ok(Ok(_)) => return Ok(None),
                 Ok(Err(StateError::Corrupt(_) | StateError::NewerVersion { .. })) => {
                     return Ok(None);
                 }
@@ -284,7 +289,9 @@ impl PreflightState {
         }
         Ok(Some(inventory))
     }
+}
 
+impl PreflightState {
     /// The shell a saved host's next terminal starts, when its inventory names one
     /// that is valid for the login in use. Any inventory problem answers `None`.
     pub(crate) async fn saved_shell(
@@ -522,7 +529,6 @@ mod tests {
     use super::*;
     use tauminus_app::ports::{BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec};
     use tauminus_app::preflight::HostBindings;
-    use tauminus_app::preflight::InventoryStore;
     use tauminus_app::state::{InventoryCacheRecord, MemoryStateStore, StateStore};
     use tauminus_domain::preflight::ProbeResult;
 
@@ -604,12 +610,16 @@ mod tests {
             Arc::default(),
         )
     }
+    fn cache_over(state: &Arc<MemoryStateStore>) -> InventoryCache {
+        InventoryCache(Some(Arc::new(
+            tauminus_store::preflight::StateInventory::new(Arc::clone(state) as Arc<dyn StateStore>),
+        )))
+    }
+
     fn state_over(state: &Arc<MemoryStateStore>, binding: Option<String>) -> PreflightState {
         let preflight = Preflight::new(
             Arc::new(NoExec),
-            Arc::new(tauminus_store::preflight::StateInventory::new(
-                Arc::clone(state) as Arc<dyn StateStore>,
-            )),
+            cache_over(state).0.unwrap(),
             Arc::new(Bound(binding)),
         );
         PreflightState(
@@ -673,9 +683,7 @@ mod tests {
             saved: inventory(CheckStatus::Found, vec![profile], Some(&cmd)),
             delayed: AtomicBool::new(true),
         });
-        let preflight = Preflight::new(Arc::new(NoExec), store.clone(), Arc::new(Bound(None)));
-        let state = PreflightState(Some((Arc::new(preflight), Arc::new(NoFolders))), None);
-        let builder = tauri::test::mock_builder().manage(state);
+        let builder = tauri::test::mock_builder().manage(InventoryCache(Some(store.clone())));
         let mut folder = std::path::PathBuf::new();
         let (app, _scratch) = app_with_builder(
             "slow-local-shell-preference",
@@ -783,11 +791,11 @@ mod tests {
         for payload in [CORRUPT, NEWER] {
             let memory = Arc::new(MemoryStateStore::default());
             write(&memory, "local", payload).await;
-            let state = state_over(&memory, None);
+            let state = cache_over(&memory);
             assert!(state.local_for_launch().await.is_none(), "{payload}");
             // The inventory commands still say what is wrong.
             assert!(
-                state
+                state_over(&memory, None)
                     .ready()
                     .unwrap()
                     .0
@@ -937,7 +945,7 @@ mod tests {
             .put(&HostRef::Local, &stored, 1)
             .await
             .unwrap();
-        let state = state_over(&memory, None);
+        let state = cache_over(&memory);
         let launch = state.local_for_launch().await.unwrap();
         assert_eq!(
             launch.default_launch().map(|s| s.path.as_str()),
@@ -947,7 +955,7 @@ mod tests {
         let views = crate::commands::inventory_shell_views(&launch);
         assert_eq!(views.len(), 1);
         // The stored inventory itself is not rewritten by a launch.
-        let kept = state
+        let kept = state_over(&memory, None)
             .ready()
             .unwrap()
             .0
@@ -972,7 +980,7 @@ mod tests {
             .put(&HostRef::Local, &stored, 1)
             .await
             .unwrap();
-        let state = state_over(&memory, None);
+        let state = cache_over(&memory);
         let checks = Arc::new(ShellChecks::new(4));
         // A check on an unavailable mount blocks until it is released or five seconds pass.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
@@ -1065,7 +1073,7 @@ mod tests {
             .put(&HostRef::Local, &stored, 1)
             .await
             .unwrap();
-        let state = state_over(&memory, None);
+        let state = cache_over(&memory);
         let checks = Arc::new(ShellChecks::new(4));
         let check: Arc<PathCheck> = Arc::new(|_| Some(true));
         let launch = state

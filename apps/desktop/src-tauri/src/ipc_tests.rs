@@ -2295,6 +2295,90 @@ fn host_test_refuses_what_it_cannot_try_before_connecting_and_saves_nothing() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn home_opens_its_saved_local_shell_when_the_host_file_is_unreadable() {
+    use tauminus_app::state::{InventoryCacheRecord, StateStore};
+
+    let cmd = std::env::var("ComSpec").unwrap();
+    let payload = json!({"version":1,"default_shell":cmd,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd","path":cmd,"version":null,"signed_in":"unknown","login":false,"args":[]
+        }]
+    }]})
+    .to_string();
+    let (app, scratch) = app_with_config("home-shell-broken-hosts", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        std::fs::write(config.join("hosts.json"), b"{ not json").unwrap();
+        let db = tauminus_store::state::SqliteStateStore::open(config)
+            .unwrap()
+            .store;
+        tauri::async_runtime::block_on(db.put_inventory(
+            "local".into(),
+            InventoryCacheRecord {
+                payload: payload.clone(),
+                fetched_ms: 1,
+            },
+        ))
+        .unwrap();
+    });
+    assert_eq!(
+        call(&app, "hosts_list", json!({})).unwrap_err()["code"],
+        "store_failed"
+    );
+    let listed = call(&app, "local_shells", json!({})).unwrap();
+    assert_eq!(listed[0]["path"], cmd);
+    assert_eq!(listed[0]["default"], true);
+    let id = call(
+        &app,
+        "session_open",
+        json!({
+            "project":"home","shell":null,"size":{"cols":80,"rows":24},
+            "onOutput":"__CHANNEL__:1","onExit":"__CHANNEL__:2"
+        }),
+    )
+    .unwrap();
+    call(
+        &app,
+        "session_write",
+        json!({"id":id, "data":"\u{1b}[1;1R"}),
+    )
+    .unwrap();
+    let marker = scratch.0.join("home-shell.txt");
+    call(
+        &app,
+        "session_write",
+        json!({"id":id, "data":format!("echo %COMSPEC%>\"{}\"\r",marker.display())}),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Ok(actual) = std::fs::read_to_string(&marker)
+            && actual.trim().eq_ignore_ascii_case(&cmd)
+        {
+            eprintln!("Home with unreadable hosts.json reported {}", actual.trim());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Home CMD did not write {marker:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    call(&app, "session_close", json!({"id":id})).unwrap();
+    let state = app.state::<crate::settings::StateDb>();
+    let retained =
+        tauri::async_runtime::block_on(state.store.as_ref().unwrap().inventory("local".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(retained.payload, payload);
+    assert_eq!(retained.fetched_ms, 1);
+    assert_eq!(
+        std::fs::read(scratch.0.join("config/hosts.json")).unwrap(),
+        b"{ not json"
+    );
+}
+
 #[test]
 fn an_unreadable_host_file_is_reported_and_left_alone() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-broken-{}", std::process::id()));
