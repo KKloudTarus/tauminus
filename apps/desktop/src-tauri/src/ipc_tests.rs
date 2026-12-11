@@ -6533,6 +6533,7 @@ fn keys_page_ipc_exposes_only_public_metadata() {
             "publicKey",
             "certificateValidity",
             "sync",
+            "deviceOnly",
             "references"
         ])
     );
