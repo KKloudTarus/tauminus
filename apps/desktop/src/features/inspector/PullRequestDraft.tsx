@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useState } from "react";
+import { GitChanges } from "@/design/icons.tsx";
+
+import "./pull-request-draft.css";
 
 /** Mounted per checkout and head. The comparison reads committed Git objects only. */
 export function PullRequestDraft({ compare }: { compare: (base: string) => Promise<string> }) {
@@ -23,15 +26,22 @@ export function PullRequestDraft({ compare }: { compare: (base: string) => Promi
     }
   };
   return (
-    <fieldset aria-label="Pull request draft">
-      <button aria-expanded={open} onClick={() => setOpen(!open)}>
-        Draft pull request
+    <fieldset aria-label="Pull request draft" className="tm-pr-draft">
+      <button
+        type="button"
+        className="tm-btn tm-btn-secondary tm-btn-sm"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <GitChanges aria-hidden="true" />
+        <span className="tm-btn-text">Draft pull request</span>
       </button>
       {open && (
         <>
-          <label>
-            Base branch
+          <label className="tm-field">
+            <span className="tm-field-label">Base branch</span>
             <input
+              className="tm-input"
               value={base}
               placeholder="main or refs/remotes/origin/main"
               disabled={pending || text !== undefined}
@@ -39,16 +49,32 @@ export function PullRequestDraft({ compare }: { compare: (base: string) => Promi
             />
           </label>
           {text === undefined ? (
-            <button disabled={!base.trim() || pending} onClick={() => void generate()}>
+            <button
+              type="button"
+              className="tm-btn tm-btn-primary tm-btn-sm"
+              disabled={!base.trim() || pending}
+              onClick={() => void generate()}
+            >
               Generate from committed changes
             </button>
           ) : (
             <>
-              <label>
-                Pull request description
-                <textarea value={text} rows={8} onChange={(e) => setText(e.target.value)} />
+              <label className="tm-field">
+                <span className="tm-field-label">Pull request description</span>
+                <textarea
+                  className="tm-input tm-textarea"
+                  value={text}
+                  rows={8}
+                  onChange={(e) => setText(e.target.value)}
+                />
               </label>
-              <button onClick={() => setText(undefined)}>Discard draft and compare again</button>
+              <button
+                type="button"
+                className="tm-btn tm-btn-secondary tm-btn-sm"
+                onClick={() => setText(undefined)}
+              >
+                Discard draft and compare again
+              </button>
             </>
           )}
           {pending && <output>Comparing branches…</output>}

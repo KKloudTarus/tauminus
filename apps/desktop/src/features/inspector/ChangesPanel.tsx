@@ -21,6 +21,7 @@ import {
   Folder,
   GitBranch,
   GroupByFolder,
+  Pencil,
   Refresh,
   ShowDiff,
   Undo,
@@ -38,6 +39,8 @@ import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
 import { gitRoot } from "./git-root.ts";
+import { draftIncludedMessage } from "./staged-message.ts";
+import { PullRequestDraft } from "./PullRequestDraft.tsx";
 import { FileIcon } from "./FileIcon.tsx";
 import {
   type ChangeRow,
@@ -193,6 +196,8 @@ export function ChangesPanel({
   const scroller = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
   const mutation = useRef(false);
+  /** The boxes when Draft commit message was asked for, until a fresh status answers it. */
+  const draftRequested = useRef<ReadonlyMap<string, boolean>>(undefined);
   const refresh = useCallback(
     async (trigger: GitRefreshTriggerSpec, announce = false) => {
       const ticket = ++generation.current;
@@ -206,9 +211,19 @@ export function ChangesPanel({
           if (announce && !next.stale)
             notifyGitRefresh(project, trigger, { statusAlreadyRead: true });
           setError("");
+          const boxes = draftRequested.current;
+          if (boxes) {
+            draftRequested.current = undefined;
+            try {
+              setMessage(draftIncludedMessage(next, boxes));
+            } catch (cause) {
+              setError(reason(cause));
+            }
+          }
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
+          draftRequested.current = undefined;
           setStatus(undefined);
           onUnavailable(reason(e));
           const plain = e instanceof Error && "code" in e && e.code === "not_a_repository";
@@ -272,6 +287,19 @@ export function ChangesPanel({
         : conflicts
           ? "Resolve conflicts before committing"
           : "");
+  const draftReason = message
+    ? "Clear the message to draft a new one"
+    : stagedNameReason ||
+      (!included
+        ? "Select at least one file to draft from"
+        : conflicts
+          ? "Resolve conflicts before drafting"
+          : "");
+  const draft = () => {
+    if (locked || draftReason) return;
+    draftRequested.current = picked;
+    void refresh("manual");
+  };
   const current = rows.find((r) => r.key === selected);
   const currentIndex = current ? rows.indexOf(current) : -1;
   const shownFile = current?.kind === "file" ? current.change : undefined;
@@ -381,6 +409,8 @@ export function ChangesPanel({
   // Amend starts from the last commit's message when nothing is typed yet,
   // and unticking it takes back a message it filled in and nobody changed.
   const toggleAmend = (on: boolean) => {
+    // Amend starts its own message; a draft still reading the status yields to it.
+    draftRequested.current = undefined;
     setAmend(on);
     if (!on) {
       if (prefilled.current !== undefined && message === prefilled.current) setMessage("");
@@ -667,6 +697,12 @@ export function ChangesPanel({
                 )}
               </div>
             )}
+            {status.branch.name && status.branch.oid && !status.stale && (
+              <PullRequestDraft
+                key={JSON.stringify([project, projectRoot, status.branch.name, status.branch.oid])}
+                compare={(base) => git.pullRequestText(project, base)}
+              />
+            )}
             {!!rows.length && (
               <div role="tree" aria-label="Changes" aria-multiselectable="false">
                 <WindowedRows
@@ -812,6 +848,14 @@ export function ChangesPanel({
                   ? `${plural(included, "file")} included`
                   : "No files included"}
             </span>
+            <IconButton
+              size="sm"
+              label="Draft commit message"
+              icon={<Pencil />}
+              disabled={locked || !!draftReason}
+              {...(draftReason && { reason: draftReason })}
+              onClick={draft}
+            />
           </div>
           <textarea
             className="changes-message"
@@ -822,7 +866,10 @@ export function ChangesPanel({
             value={message}
             disabled={busy}
             readOnly={!!submission}
-            onChange={(e) => setMessage(e.target.value)}
+            onChange={(e) => {
+              draftRequested.current = undefined;
+              setMessage(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
