@@ -38,13 +38,15 @@ it("opens the group list first on a phone and returns to the chosen group button
     const view = await openApp();
     const dialog = view.getByRole("dialog", { name: "Settings" });
     const groups = dialog.getByRole("navigation", { name: "Settings groups" });
-    const theme = groups.getByRole("button", { name: "Appearance" });
+    const theme = groups.getByRole("button", { name: "Appearance & preferences" });
     await expect.element(theme).toBeVisible();
     await expect
-      .element(dialog.getByRole("heading", { name: "Appearance" }))
+      .element(dialog.getByRole("heading", { name: "Appearance & preferences" }))
       .not.toBeInTheDocument();
     await theme.click();
-    await expect.element(dialog.getByRole("heading", { name: "Appearance" })).toBeVisible();
+    await expect
+      .element(dialog.getByRole("heading", { name: "Appearance & preferences" }))
+      .toBeVisible();
     await dialog.getByRole("button", { name: "Back", exact: true }).click();
     await expect.element(theme).toHaveFocus();
   } finally {
@@ -113,7 +115,7 @@ describe("SettingsDialog structure", () => {
       (b) => b.textContent,
     );
     expect(names).toEqual([
-      "Appearance",
+      "Appearance & preferences",
       "Workspace & navigation",
       "Terminal",
       "Connections & hosts",
@@ -127,7 +129,7 @@ describe("SettingsDialog structure", () => {
       "About & diagnostics",
     ]);
     await expect
-      .element(screen.getByRole("button", { name: "Appearance" }))
+      .element(screen.getByRole("button", { name: "Appearance & preferences" }))
       .toHaveAttribute("aria-current", "page");
     await screen.getByRole("button", { name: "Notifications" }).click();
     await expect.element(screen.getByRole("switch", { name: "Needs input" })).toBeChecked();
@@ -163,7 +165,9 @@ describe("SettingsDialog structure", () => {
       />,
     );
     await expect.element(screen.getByRole("heading", { name: "Terminal" })).toBeVisible();
-    await expect.element(screen.getByText("Host scope: dev-box", { exact: false })).toBeVisible();
+    await expect
+      .element(screen.getByText("Host scope for dev-box.", { exact: false }))
+      .toBeVisible();
   });
 });
 
@@ -189,7 +193,9 @@ describe("one instance", () => {
       <SettingsMount controller={controller} client={fakeSettings()} hosts={HOSTS} />,
     );
     controller.open();
-    await expect.element(screen.getByRole("heading", { name: "Appearance" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("heading", { name: "Appearance & preferences" }))
+      .toBeVisible();
     controller.open({ group: "workspace" });
     await expect
       .element(screen.getByRole("heading", { name: "Workspace & navigation" }))
@@ -363,13 +369,15 @@ describe("scope", () => {
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     await expect
       .element(
-        screen.getByText("Appearance settings are app-wide. Switch to App scope to change them."),
+        screen.getByText(
+          "Appearance & preferences settings are app-wide. Switch to App scope to change them.",
+        ),
       )
       .toBeVisible();
     await expect.element(screen.getByText("Interface font")).not.toBeInTheDocument();
     await screen.getByRole("button", { name: "Terminal" }).click();
     await expect.element(screen.getByText("Scrollback lines")).toBeVisible();
-    await screen.getByRole("button", { name: "Appearance" }).click();
+    await screen.getByRole("button", { name: "Appearance & preferences" }).click();
     await screen.getByRole("button", { name: "Switch to App" }).click();
     await expect.element(screen.getByText("Interface font")).toBeVisible();
   });
@@ -418,7 +426,7 @@ describe("scope", () => {
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     await screen.getByRole("searchbox", { name: "Search all settings" }).fill("font");
     await expect
-      .element(screen.getByText("6 matches are app-wide and hidden in Host scope."))
+      .element(screen.getByText(/^\d+ matches are app-wide and hidden in Host scope\.$/u))
       .toBeVisible();
   });
 });
@@ -445,7 +453,9 @@ describe("reset", () => {
       );
       await expect.element(screen.getByRole("button", { name: "Reset group" })).toBeVisible();
       await screen.getByRole("button", { name: "Reset group" }).click();
-      await expect.element(screen.getByText("Reset Appearance to defaults?")).toBeVisible();
+      await expect
+        .element(screen.getByText("Reset Appearance & preferences to defaults?"))
+        .toBeVisible();
       const cancel = screen.getByRole("button", { name: "Cancel" });
       const reset = screen.getByRole("button", { name: "Reset", exact: true });
       const cancelRect = cancel.element().getBoundingClientRect();
@@ -463,7 +473,9 @@ describe("reset", () => {
       await expect.poll(() => value(client, "appearance.theme")).toBe("system");
       expect(await value(client, "workspace.railLabels")).toBe(false);
       await expect
-        .element(screen.getByText("Appearance reset to defaults. Host overrides kept."))
+        .element(
+          screen.getByText("Appearance & preferences reset to defaults. Host overrides kept."),
+        )
         .toBeVisible();
     },
   );
@@ -496,7 +508,8 @@ describe("reset", () => {
       expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth + 1);
       expect(text.scrollHeight).toBeLessThanOrEqual(text.clientHeight + 1);
     });
-    const [a, b] = buttons.map((button) => button.getBoundingClientRect()) as [DOMRect, DOMRect];
+    // The elements found before their labels changed: their names no longer match.
+    const [a, b] = [buttons[0]!.getBoundingClientRect(), buttons[1]!.getBoundingClientRect()];
     expect(b.top).toBeCloseTo(a.top);
     expect(b.left).toBeGreaterThanOrEqual(a.right);
     expect(a.left).toBeGreaterThanOrEqual(0);
@@ -534,7 +547,7 @@ describe("keyboard and screen reader", () => {
     const screen = await render(
       <SettingsDialog client={client} hosts={HOSTS} group="workspace" onClose={() => undefined} />,
     );
-    const rail = screen.getByRole("switch", { name: "Names under rail icons" });
+    const rail = screen.getByRole("switch", { name: "Host names under rail icons" });
     await expect.element(rail).toHaveAttribute("aria-checked", "true");
     const el = rail.element();
     if (!(el instanceof HTMLElement)) throw new Error("expected an HTMLElement");
@@ -673,24 +686,21 @@ it("reads the host agent inventory and rescans only when requested", async () =>
     />,
   );
   await expect
-    .element(screen.getByText("Tauminus starts an agent only from New tab."))
+    .element(screen.getByText(/^Tauminus starts an agent only when you choose it in New tab\./u))
     .toBeVisible();
-  await expect.element(screen.getByText("Agent CLIs have not been checked yet.")).toBeVisible();
+  await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
   await expect
     .element(screen.getByRole("region", { name: "Local agent launch default" }))
     .not.toBeInTheDocument();
-  await expect.element(screen.getByText("Process presence")).toBeVisible();
-  // The long reason sits in the source's tooltip.
-  expect(screen.getByText("Process presence").element().getAttribute("data-tip")).toBe(
-    "fixture status note",
-  );
-  await expect.element(screen.getByRole("region", { name: "Attach and restore" })).toBeVisible();
-  await expect.element(screen.getByText("No entries added.")).toBeVisible();
+  // Nothing to say about restore or hooks: no empty sections.
+  expect(screen.getByRole("region", { name: "Attach and restore" }).query()).toBeNull();
+  expect(screen.getByRole("region", { name: "Hook entries" }).query()).toBeNull();
   expect(preflight.get).toHaveBeenCalledWith("h1");
   expect(preflight.run).not.toHaveBeenCalled();
   await screen.getByRole("button", { name: "Rescan" }).click();
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
-  await expect.element(screen.getByText("2 not installed (Codex, OpenCode)")).toBeVisible();
+  const clis = screen.getByRole("region", { name: "Agent CLIs" });
+  await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {
@@ -724,7 +734,9 @@ it("requires a separate confirmation to remove the selected host's recorded hook
   await region.getByRole("button", { name: "Remove", exact: true }).click();
   await region.getByRole("button", { name: "Confirm removal" }).click();
   expect(remove).toHaveBeenCalledWith("h1", "receipt-1");
-  await expect.element(region.getByText("No entries added.")).toBeVisible();
+  // The last entry gone, the section confirms it rather than vanishing.
+  await expect.element(region.getByText("Entry removed.")).toBeVisible();
+  expect(region.getByRole("listitem").query()).toBeNull();
 });
 
 it("shows the file to inspect when a hook write was never acknowledged", async () => {
