@@ -168,8 +168,6 @@ macro_rules! registered_commands {
             projects::project_move,
             projects::project_move_relative,
             projects::project_check,
-            projects::project_linear_issues,
-            projects::project_github_issues,
             projects::project_task_worktrees,
             projects::project_create_worktree,
             projects::project_worktree_setup,

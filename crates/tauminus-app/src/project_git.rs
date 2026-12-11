@@ -108,29 +108,6 @@ pub(crate) fn request(
     request
 }
 
-/// Read the effective fetch URL without exposing the whole Git configuration.
-#[must_use]
-pub fn origin_request(root: &HostPath) -> ExecRequest {
-    request(root, &["remote", "get-url", "origin"], 8192, TIMEOUT).with_stderr(4096)
-}
-
-/// Return only the canonical repository from a complete, successful Git response.
-#[must_use]
-pub fn github_origin(output: &crate::ports::ExecOutput) -> Option<String> {
-    if output.code != Some(0)
-        || output.truncated
-        || output.stopped_at_cap
-        || output.post_pin_error.is_some()
-        || !output.stderr.is_empty()
-    {
-        return None;
-    }
-    let line = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    tauminus_domain::forge::github_repository(line)
-}
-
 /// A project-relative, exact filename and porcelain status letters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {

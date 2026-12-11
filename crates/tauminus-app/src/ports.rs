@@ -2891,22 +2891,6 @@ pub enum PathPin {
         id: DirIdentity,
         sha256: String,
     },
-    /// A local Git configuration whose name is a chain of symbolic links. Each link keeps
-    /// its own identity and target text; the regular file at the end keeps its identity
-    /// and full digest. A retargeted or replaced link, or a changed file, fails the pin.
-    LinkedGitConfig {
-        path: String,
-        links: Vec<LinkPin>,
-        id: DirIdentity,
-        sha256: String,
-    },
-}
-
-/// One symbolic link of a [`PathPin::LinkedGitConfig`] chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkPin {
-    pub id: DirIdentity,
-    pub target: String,
 }
 
 /// Identity and contents obtained from a bounded regular-file read.
@@ -3055,8 +3039,6 @@ pub struct ExecRequest {
     pub argv: Vec<String>,
     /// Filesystem conditions that must hold immediately before dispatch.
     pub pins: Vec<PathPin>,
-    /// Local checkout and canonical GitHub repository to recheck at process admission.
-    pub github_origin: Option<(tauminus_domain::HostPath, String)>,
     /// Dispatch conditions that the command itself may change.
     pub dispatch_pins: Vec<PathPin>,
     /// Bytes of output kept; more is dropped and reported as truncated.
@@ -3126,7 +3108,6 @@ impl fmt::Debug for ExecRequest {
         f.debug_struct("ExecRequest")
             .field("argv", &self.argv)
             .field("pins", &self.pins)
-            .field("github_origin", &self.github_origin)
             .field("dispatch_pins", &self.dispatch_pins)
             .field("max_output", &self.max_output)
             .field("stdout_limit", &self.stdout_limit)
@@ -3168,7 +3149,6 @@ impl ExecRequest {
             argv,
             pins: Vec::new(),
             dispatch_pins: Vec::new(),
-            github_origin: None,
             max_output: EXEC_OUTPUT,
             stdout_limit: OutputLimit::Stop,
             max_stderr: 0,
@@ -3428,51 +3408,9 @@ pub trait BoundHostExec: Send + Sync + 'static {
         })
     }
 
-    /// Remove a checkout Git has emptied of its own files: its `.git` link, the folder,
-    /// then its administrative folder. Any other entry in the folder, one that arrives
-    /// before the folder is removed included, keeps the folder and its link. `Err` changed
-    /// nothing.
-    fn release_emptied_checkout(
-        &self,
-        _release: EmptiedCheckout,
-    ) -> BoxFuture<'_, Result<CheckoutRelease, ExecError>> {
-        Box::pin(async {
-            Err(ExecError::Unreachable(
-                "Removing a checkout is unavailable on this host.".into(),
-            ))
-        })
-    }
-
     fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         self.run_cancellable(request, None)
     }
-}
-
-/// A checkout this app created and Git has emptied of the files it checked out, for
-/// [`BoundHostExec::release_emptied_checkout`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmptiedCheckout {
-    /// The checkout folder.
-    pub checkout: String,
-    /// The folder and its `.git` link as recorded when Git created them: a
-    /// [`PathPin::Dir`] and a [`PathPin::FileSnapshot`].
-    pub checkout_pins: Vec<PathPin>,
-    /// The administrative folder the link names, `<common dir>/worktrees/<name>`.
-    pub admin: String,
-    /// The administrative folder and its `gitdir` back-link to the checkout.
-    pub admin_pins: Vec<PathPin>,
-}
-
-/// What [`BoundHostExec::release_emptied_checkout`] removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckoutRelease {
-    /// The folder and its administrative folder are gone.
-    Released,
-    /// The folder held or gained another entry, or changed: it and its link stay.
-    FolderKept,
-    /// The folder is gone. Its administrative folder changed or could not be removed,
-    /// and stays until `git worktree prune`.
-    RegistrationKept,
 }
 
 /// Resolves on a cancellation signal or when its owner disappears.
@@ -4413,9 +4351,7 @@ impl TaskAgentPin {
                 PathPin::FileSnapshot { path, id, sha256 } => {
                     ["f".into(), path.clone(), identity(id), sha256.clone()]
                 }
-                PathPin::Absent { .. }
-                | PathPin::RemoteGitConfig { .. }
-                | PathPin::LinkedGitConfig { .. } => {
+                PathPin::Absent { .. } | PathPin::RemoteGitConfig { .. } => {
                     return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
                 }
             };

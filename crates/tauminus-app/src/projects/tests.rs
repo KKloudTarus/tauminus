@@ -1269,36 +1269,6 @@ async fn a_root_that_never_comes_leaves_no_git_info() {
 }
 
 #[tokio::test]
-async fn issue_page_excludes_pull_requests_and_uses_the_selected_repository() {
-    let r = rig().await;
-    r.exec.answer("api", Ok(ok(0, r#"[{"number":9,"title":"open issue","pr":false},{"number":3,"title":"a PR","pr":true}]"#)));
-    let (issues, more) = r.projects.github_issue_page("octo/notes", 2).await.unwrap();
-    assert_eq!(
-        issues,
-        vec![(
-            "https://github.com/octo/notes/issues/9".to_owned(),
-            "open issue".to_owned()
-        )]
-    );
-    assert!(!more);
-    let (where_, req) = r
-        .exec
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(_, req)| req.argv.first().is_some_and(|x| x == "gh"))
-        .cloned()
-        .unwrap();
-    assert_eq!(where_, HostRef::Local);
-    assert_eq!(
-        req.argv.last().unwrap(),
-        "repos/octo/notes/issues?state=open&per_page=50&page=2"
-    );
-    assert!(req.argv.iter().all(|arg| !arg.contains("fixture-token")));
-}
-
-#[tokio::test]
 async fn the_forge_comes_from_the_url_git_fetches_origin_from() {
     let r = rig().await;
     let local = add(&r, &HostRef::Local, "/srv/api").await.unwrap();

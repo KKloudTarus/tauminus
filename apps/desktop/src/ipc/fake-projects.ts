@@ -699,19 +699,15 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
       return project.path;
     },
-    linearIssues: async () => {
-      throw new Error("Configure a Linear project for this repository.");
-    },
-    githubIssues: async () => ["", [], false],
     taskWorktrees: async (id) => worktrees.get(worktreeKey(find(id))) ?? [],
-    worktreeSetup: async (id, expectedPath, expectedHost, githubSource) => {
+    worktreeSetup: async (id, expectedPath, expectedHost) => {
       const project = find(id);
       if (project.path !== expectedPath || project.host !== (expectedHost ?? null))
         return fail(
           "invalid_argument",
           "The project folder changed. Reopen Task worktrees to review the new location.",
         );
-      return [githubSource ?? (project.host === null ? "" : worktreeKey(project)), []];
+      return [project.host === null ? "" : worktreeKey(project), []];
     },
     createWorktreeWithSetup: async () =>
       fail("unavailable", "Local worktree setup is unavailable in this build."),
@@ -763,7 +759,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     taskPullRequestText: async () =>
       fail("invalid_argument", "This task has no committed changes relative to the base."),
     taskDiff: async () => fail("git_file_absent", "The Git file is no longer present."),
-    createWorktree: async (id, expectedPath, name, _linear, origin, expectedHost) => {
+    createWorktree: async (id, expectedPath, name, origin, expectedHost) => {
       const project = find(id);
       if (
         project.path !== expectedPath ||

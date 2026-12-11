@@ -17,7 +17,7 @@ use tauminus_app::ports::{
     BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
     FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
     MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
-    PinnedFile, SubFolder, exec_cancelled,
+    PinnedFile, SubFolder, exec_cancelled, sha256_hex,
 };
 mod streaming;
 use tauminus_app::ports::{Dispatch, Run, StopSignal};
@@ -254,15 +254,6 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
-    fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
-        let path = path.to_owned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || fingerprint_config(&path))
-                .await
-                .map_err(|e| ExecError::ScopeChanged(e.to_string()))?
-        })
-    }
-
     fn inspect_file<'a>(
         &'a self,
         path: &'a str,
@@ -297,17 +288,6 @@ impl BoundHostExec for LocalBoundExec {
         destination: String,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         git_reservation::merge(Arc::clone(&self.slots), request, common, destination)
-    }
-
-    fn release_emptied_checkout(
-        &self,
-        release: tauminus_app::ports::EmptiedCheckout,
-    ) -> BoxFuture<'_, Result<tauminus_app::ports::CheckoutRelease, ExecError>> {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || checkout_release::release(&release))
-                .await
-                .map_err(|error| ExecError::Unresolved(error.to_string()))?
-        })
     }
 
     fn run_git_transport(
@@ -525,138 +505,6 @@ fn fingerprint_git_index(
     })
 }
 
-/// Symbolic links followed from one configuration name before its pin is refused.
-const MAX_CONFIG_LINKS: usize = 8;
-
-/// Pin a Git configuration by the name Git reports. On Unix that name may be a chain of
-/// symbolic links, as dotfile managers create: each link is pinned by identity and target
-/// text, and the regular file at the end by identity and digest. Windows still refuses links.
-fn fingerprint_config(path: &str) -> Result<PathPin, ExecError> {
-    #[cfg(unix)]
-    {
-        let changed = || {
-            ExecError::ScopeChanged("Git configuration changed or could not be verified.".into())
-        };
-        let (links, resolved) = config_links(Path::new(path))?;
-        if links.is_empty() {
-            return fingerprint_file(path);
-        }
-        let PathPin::FileSnapshot { id, sha256, .. } =
-            fingerprint_file(resolved.to_str().ok_or_else(changed)?)?
-        else {
-            // Git would skip a dangling link silently. A later target could then add settings.
-            return Err(changed());
-        };
-        // A link replaced while the file was read no longer names the digested file.
-        if config_links(Path::new(path))? != (links.clone(), resolved) {
-            return Err(changed());
-        }
-        Ok(PathPin::LinkedGitConfig {
-            path: path.to_owned(),
-            links,
-            id,
-            sha256,
-        })
-    }
-    #[cfg(not(unix))]
-    fingerprint_file(path)
-}
-
-/// Follow the final component of `path` link by link. Returns the links and the first name
-/// that is not a link, or that does not exist.
-#[cfg(unix)]
-fn config_links(path: &Path) -> Result<(Vec<tauminus_app::ports::LinkPin>, PathBuf), ExecError> {
-    use std::os::unix::fs::MetadataExt as _;
-    let changed =
-        || ExecError::ScopeChanged("Git configuration changed or could not be verified.".into());
-    let mut current = path.to_owned();
-    let mut links = Vec::new();
-    loop {
-        let meta = match std::fs::symlink_metadata(&current) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((links, current)),
-            Err(_) => return Err(changed()),
-        };
-        if !meta.file_type().is_symlink() {
-            return Ok((links, current));
-        }
-        if links.len() == MAX_CONFIG_LINKS {
-            return Err(changed());
-        }
-        let target = std::fs::read_link(&current).map_err(|_| changed())?;
-        let after = std::fs::symlink_metadata(&current).map_err(|_| changed())?;
-        if !after.file_type().is_symlink() || (after.dev(), after.ino()) != (meta.dev(), meta.ino())
-        {
-            return Err(changed());
-        }
-        let text = target.to_str().ok_or_else(changed)?.to_owned();
-        let next = if target.is_absolute() {
-            target
-        } else {
-            current.parent().ok_or_else(changed)?.join(target)
-        };
-        links.push(tauminus_app::ports::LinkPin {
-            id: DirIdentity {
-                device: meta.dev(),
-                inode: meta.ino(),
-            },
-            target: text,
-        });
-        current = next;
-    }
-}
-
-/// Stream the digest with constant working memory. Configs can exceed the
-/// limit for files whose actual contents are returned to the application.
-fn fingerprint_file(path: &str) -> Result<PathPin, ExecError> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-    let changed =
-        || ExecError::ScopeChanged("Git configuration changed or could not be verified.".into());
-    let (file, id) = match open_pinned_file(Path::new(path)) {
-        Ok(pair) => pair,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PathPin::Absent {
-                path: path.to_owned(),
-            });
-        }
-        Err(_) => return Err(changed()),
-    };
-    let size = file.metadata().map_err(|_| changed())?.len();
-    if size > MAX_GIT_INDEX_SNAPSHOT_BYTES {
-        return Err(changed());
-    }
-    let mut input = (&file).take(size + 1);
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 16384];
-    let mut read = 0u64;
-    loop {
-        let n = input.read(&mut buffer).map_err(|_| changed())?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        read += n as u64;
-    }
-    if read != size
-        || file.metadata().map_err(|_| changed())?.len() != size
-        || open_pinned_file(Path::new(path)).map_err(|_| changed())?.1 != id
-    {
-        return Err(changed());
-    }
-    let digest = hash.finalize();
-    let mut sha256 = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        write!(sha256, "{b:02x}").expect("String write");
-    }
-    Ok(PathPin::FileSnapshot {
-        path: path.to_owned(),
-        id,
-        sha256,
-    })
-}
-
 fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
     for pin in pins {
         let matched = match pin {
@@ -666,12 +514,9 @@ fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
             }
             PathPin::Absent { path } => std::fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-            PathPin::FileSnapshot { path, .. } => {
-                fingerprint_file(path).is_ok_and(|actual| actual == *pin)
-            }
-            PathPin::LinkedGitConfig { path, .. } => {
-                fingerprint_config(path).is_ok_and(|actual| actual == *pin)
-            }
+            PathPin::FileSnapshot { path, id, sha256 } => inspect_file(path).is_ok_and(|file| {
+                file.is_some_and(|file| file.id == *id && sha256_hex(&file.bytes) == *sha256)
+            }),
         };
         if !matched {
             return Err(ExecError::ScopeChanged(
@@ -933,78 +778,24 @@ async fn run_local_process(
 }
 
 async fn run_process_at(
-    mut request: ExecRequest,
+    request: ExecRequest,
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
     directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
 ) -> Result<ExecOutput, ExecError> {
-    let Some((root, expected)) = request.github_origin.take() else {
-        return Box::pin(run_child_at(
-            request,
-            deadline,
-            cancellation,
-            transaction,
-            directory,
-        ))
-        .await;
-    };
-    // Keep the subprocess futures off the caller's stack, including the extra origin probes.
-    Box::pin(async move {
-        let mut probes = vec![tauminus_app::project_git::origin_request(&root)];
-        if let Some((path, _, _)) = &directory {
-            let checkout = HostPath::parse(root.family(), path).map_err(|_| {
-                ExecError::ScopeChanged("The selected worktree directory changed.".into())
-            })?;
-            if checkout != root {
-                probes.push(tauminus_app::project_git::origin_request(&checkout));
-            }
-        }
-        for probe in &mut probes {
-            probe.pins.clone_from(&request.pins);
-        }
-        tokio::pin!(cancellation);
-        // External Git writers can change configuration after the final sample and before spawn.
-        // A second sample on completion reports a changed source even after a successful child.
-        verify_github_origins(&probes, &expected, deadline, cancellation.as_mut()).await?;
-        let mut result = run_child_at(
-            request,
-            deadline,
-            cancellation.as_mut(),
-            transaction,
-            directory,
-        )
-        .await?;
-        if result.post_pin_error.is_none() {
-            result.post_pin_error =
-                verify_github_origins(&probes, &expected, deadline, cancellation.as_mut())
-                    .await
-                    .err();
-        }
-        Ok(result)
-    })
+    // Keep the subprocess future off the caller's stack.
+    Box::pin(run_child_at(
+        request,
+        deadline,
+        cancellation,
+        transaction,
+        directory,
+    ))
     .await
 }
 
-async fn verify_github_origins(
-    probes: &[ExecRequest],
-    expected: &str,
-    deadline: tokio::time::Instant,
-    cancellation: impl Future<Output = ()>,
-) -> Result<(), ExecError> {
-    tokio::pin!(cancellation);
-    for probe in probes {
-        let seen = run_child_at(probe.clone(), deadline, cancellation.as_mut(), None, None).await?;
-        if tauminus_app::project_git::github_origin(&seen).as_deref() != Some(expected) {
-            return Err(ExecError::ScopeChanged(
-                "The selected GitHub repository changed.".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-// All admission probes have completed. The native spawn still checks filesystem pins.
+// The native spawn still checks filesystem pins.
 async fn run_child_at(
     mut request: ExecRequest,
     deadline: tokio::time::Instant,
@@ -1169,9 +960,6 @@ pub use process_job::hold_task_agent_directory;
 
 #[cfg(windows)]
 use process_job::spawn as spawn_process_at;
-
-#[path = "local_host/checkout_release.rs"]
-mod checkout_release;
 
 #[path = "local_host/git_reservation.rs"]
 mod git_reservation;
@@ -1978,81 +1766,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    #[test]
-    fn a_stable_linked_git_config_is_pinned_and_a_retargeted_link_is_refused() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let dotfiles = dir.path().join("dotfiles");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&dotfiles).unwrap();
-        std::fs::write(dotfiles.join("gitconfig"), "[include]\n\tpath = extra\n").unwrap();
-        std::fs::write(dotfiles.join("other"), "[include]\n\tpath = other-extra\n").unwrap();
-        // Two links, as dotfile managers create: a relative one and an absolute one.
-        symlink("../dotfiles/gitconfig", home.join("managed")).unwrap();
-        let config = home.join(".gitconfig");
-        symlink(home.join("managed"), &config).unwrap();
-        let path = config.to_str().unwrap();
-
-        let pin = fingerprint_config(path).unwrap();
-        let PathPin::LinkedGitConfig { links, sha256, .. } = &pin else {
-            panic!("{pin:?}");
-        };
-        assert_eq!(
-            links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
-            [
-                home.join("managed").to_str().unwrap(),
-                "../dotfiles/gitconfig"
-            ]
-        );
-        assert_eq!(
-            *sha256,
-            tauminus_app::ports::sha256_hex(b"[include]\n\tpath = extra\n")
-        );
-        assert!(verify_pins(std::slice::from_ref(&pin)).is_ok());
-        // The original file pin still refuses the link, so other pins keep their meaning.
-        assert!(fingerprint_file(path).is_err());
-
-        // Retarget the inner link by replacing it.
-        let moved = home.join("managed.new");
-        symlink("../dotfiles/other", &moved).unwrap();
-        std::fs::rename(&moved, home.join("managed")).unwrap();
-        assert!(verify_pins(std::slice::from_ref(&pin)).is_err());
-        std::fs::remove_file(home.join("managed")).unwrap();
-        symlink("../dotfiles/gitconfig", home.join("managed")).unwrap();
-
-        let pin = fingerprint_config(path).unwrap();
-        assert!(verify_pins(std::slice::from_ref(&pin)).is_ok());
-        // An edit of the resolved file is refused, even with the links unchanged.
-        std::fs::write(dotfiles.join("gitconfig"), "[include]\n\tpath = EXTRA\n").unwrap();
-        assert!(verify_pins(std::slice::from_ref(&pin)).is_err());
-    }
-
-    #[test]
-    fn a_dangling_or_endless_git_config_link_is_refused_and_a_plain_file_is_unchanged() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let dangling = dir.path().join("dangling");
-        symlink("missing", &dangling).unwrap();
-        assert!(fingerprint_config(dangling.to_str().unwrap()).is_err());
-        let first = dir.path().join("first");
-        symlink("second", &first).unwrap();
-        symlink("first", dir.path().join("second")).unwrap();
-        assert!(fingerprint_config(first.to_str().unwrap()).is_err());
-        let plain = dir.path().join("plain");
-        std::fs::write(&plain, "[user]\n").unwrap();
-        let path = plain.to_str().unwrap();
-        assert_eq!(
-            fingerprint_config(path).unwrap(),
-            fingerprint_file(path).unwrap()
-        );
-        let absent = dir.path().join("absent");
-        assert!(matches!(
-            fingerprint_config(absent.to_str().unwrap()).unwrap(),
-            PathPin::Absent { .. }
-        ));
-    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3413,7 +3126,7 @@ mod cancellation_tests {
             registration.push(PathPin::FileSnapshot {
                 path: path.to_str().unwrap().into(),
                 id: pin.id,
-                sha256: tauminus_app::ports::sha256_hex(&pin.bytes),
+                sha256: sha256_hex(&pin.bytes),
             });
         }
         let pin = TaskAgentPin {

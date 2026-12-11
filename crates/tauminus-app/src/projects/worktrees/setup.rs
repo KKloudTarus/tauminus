@@ -13,7 +13,6 @@ const MAX_BYTES: usize = 16 * 1024;
 struct SetupDeclaration {
     identity: String,
     pins: Vec<PathPin>,
-    github_repo: Option<String>,
     commands: Vec<Vec<String>>,
     invalid: bool,
 }
@@ -30,11 +29,8 @@ impl Projects {
         &self,
         id: &ProjectId,
         expected_path: &str,
-        github_source: Option<&str>,
     ) -> Result<(String, Option<Vec<Vec<String>>>), TaskWorktreeError> {
-        let declaration = self
-            .setup_declaration(id, expected_path, github_source)
-            .await?;
+        let declaration = self.setup_declaration(id, expected_path).await?;
         Ok((
             declaration.identity,
             (!declaration.invalid).then_some(declaration.commands),
@@ -45,7 +41,6 @@ impl Projects {
         &self,
         id: &ProjectId,
         expected_path: &str,
-        github_source: Option<&str>,
     ) -> Result<SetupDeclaration, TaskWorktreeError> {
         let root = self.local_task_root(id, Some(expected_path)).await?;
         let _guard = self.hold_task_project(id, &root).await?;
@@ -54,18 +49,7 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        let (mut identity, mut pins) = source_pins(bound.as_ref(), &root).await?;
-        let github_repo = if let Some(selected) = github_source {
-            let (repo, source) =
-                super::github_issue_source(bound.as_ref(), &root, &identity, &mut pins).await?;
-            if source != selected {
-                return Err(TaskWorktreeError::ProjectChanged);
-            }
-            identity = source;
-            Some(repo)
-        } else {
-            None
-        };
+        let (identity, pins) = source_pins(bound.as_ref(), &root).await?;
         let (commands, invalid) = match Self::setup_at(bound.as_ref(), &root, &pins).await {
             Ok(commands) => (commands, false),
             Err(TaskWorktreeError::SetupConfig) => (Vec::new(), true),
@@ -74,7 +58,6 @@ impl Projects {
         Ok(SetupDeclaration {
             identity,
             pins,
-            github_repo,
             commands,
             invalid,
         })
@@ -185,7 +168,6 @@ impl Projects {
             bound,
             root,
             setup: SetupDeclaration {
-                github_repo: None,
                 identity,
                 pins,
                 commands,
@@ -237,7 +219,7 @@ impl Projects {
         let bound = declaration.bound.as_ref();
         let root = &declaration.root;
         let tree = self
-            .add_task_checkout(id, host, root, name, None, &setup.pins, None, bound)
+            .add_task_checkout(id, host, root, name, &setup.pins, bound)
             .await?;
         let result = if approved.is_some() {
             self.setup_remote_checkout(id, host, &declaration, &tree)
@@ -301,28 +283,14 @@ impl Projects {
         id: &ProjectId,
         expected_path: &str,
         name: &str,
-        linear: Option<&str>,
         origin: &str,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
-        let declared = self
-            .setup_declaration(
-                id,
-                expected_path,
-                origin.starts_with("github:").then_some(origin),
-            )
-            .await?;
+        let declared = self.setup_declaration(id, expected_path).await?;
         if declared.identity != origin {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        self.create_task_worktree_checked(
-            id,
-            expected_path,
-            name,
-            linear,
-            &declared.pins,
-            declared.github_repo.as_deref(),
-        )
-        .await
+        self.create_task_worktree_checked(id, expected_path, name, &declared.pins)
+            .await
     }
 
     /// Creates a fresh checkout and runs only the argument lists that were displayed for it.
@@ -332,17 +300,9 @@ impl Projects {
         id: &ProjectId,
         expected_path: &str,
         name: &str,
-        linear: Option<&str>,
         reviewed: &(String, Vec<Vec<String>>),
     ) -> Result<(TaskWorktree, Result<(), String>), TaskWorktreeError> {
-        let origin = reviewed.0.as_str();
-        let declared = self
-            .setup_declaration(
-                id,
-                expected_path,
-                origin.starts_with("github:").then_some(origin),
-            )
-            .await?;
+        let declared = self.setup_declaration(id, expected_path).await?;
         if declared.commands.is_empty()
             || declared.identity != reviewed.0
             || declared.commands != reviewed.1
@@ -350,14 +310,7 @@ impl Projects {
             return Err(TaskWorktreeError::SetupChanged);
         }
         let tree = self
-            .create_task_worktree_checked(
-                id,
-                expected_path,
-                name,
-                linear,
-                &declared.pins,
-                declared.github_repo.as_deref(),
-            )
+            .create_task_worktree_checked(id, expected_path, name, &declared.pins)
             .await?;
         let result = self
             .setup_new_checkout(id, expected_path, &tree, &declared)
@@ -457,10 +410,6 @@ impl Projects {
                 .collect();
             request.pins.clone_from(&pins);
             request.pins.extend_from_slice(&declared.pins);
-            request.github_origin = declared
-                .github_repo
-                .as_ref()
-                .map(|repo| (root.clone(), repo.clone()));
             let result = bound
                 .run_worktree_setup(request, tree.path.to_string(), directory, dispatch)
                 .await

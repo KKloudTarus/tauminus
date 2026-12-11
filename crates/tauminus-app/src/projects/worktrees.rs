@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod branch_actions;
-#[cfg(all(test, unix))]
-mod issue_membership_tests;
-mod linear;
 mod setup;
 
 use std::sync::Arc;
@@ -18,8 +15,7 @@ use super::{Projects, ProjectsError};
 use crate::ProjectScope;
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
-    BoundHostExec, CheckoutRelease, DirIdentity, EmptiedCheckout, ExecError, ExecOutput, PathPin,
-    PinnedFile, ProjectFs, sha256_hex,
+    BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, PinnedFile, ProjectFs, sha256_hex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,32 +285,6 @@ pub enum TaskWorktreeError {
     Occupied,
     #[error("The task branch already exists. Inspect it in Git or choose a different task name.")]
     BranchExists,
-    #[error("This project needs a GitHub origin to list issues.")]
-    GithubOrigin,
-    #[error(
-        "Git created branch {branch} at {path}, but could not confirm its GitHub repository. Inspect the checkout before retrying."
-    )]
-    CreatedGithubSource { branch: String, path: HostPath },
-    #[error(
-        "The new task branch did not resolve to the selected issue's GitHub repository. Git removed the branch and folder this attempt created."
-    )]
-    GithubSourceDiscarded,
-    #[error(
-        "Git created branch {branch}, but it did not resolve to the selected issue's GitHub repository. Its folder was removed. Inspect the branch before retrying."
-    )]
-    CreatedGithubBranch { branch: String },
-    #[error(
-        "Set tauminus.linearProject to the Linear project UUID in this repository?s local Git config."
-    )]
-    LinearProject,
-    #[error(
-        "Linear issues could not be read. Check the Linear CLI installation, sign-in and project access."
-    )]
-    LinearIssues,
-    #[error(
-        "GitHub issues could not be read. Check the GitHub CLI installation, sign-in and repository access."
-    )]
-    IssueList,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -359,13 +329,6 @@ pub enum TaskWorktreeError {
         #[source]
         source: ExecError,
     },
-}
-
-#[derive(serde::Deserialize)]
-struct GithubIssueRow {
-    number: u64,
-    title: String,
-    pr: bool,
 }
 
 fn task_name(name: &str) -> bool {
@@ -438,85 +401,6 @@ impl Projects {
         Ok(root.root)
     }
 
-    /// List issues together with the checkout and canonical repository that supplied them.
-    pub async fn github_issues(
-        &self,
-        id: &ProjectId,
-        expected_path: &str,
-        page: u32,
-    ) -> Result<(String, Vec<(String, String)>, bool), TaskWorktreeError> {
-        if page == 0 {
-            return Err(TaskWorktreeError::IssueList);
-        }
-        let root = self.local_task_root(id, Some(expected_path)).await?;
-        let bound = self
-            .exec
-            .bind(&HostRef::Local, false)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
-        let source = async || {
-            let _guard = self.hold_task_project(id, &root).await?;
-            let (identity, mut pins) = setup::source_pins(bound.as_ref(), &root).await?;
-            github_issue_source(bound.as_ref(), &root, &identity, &mut pins).await
-        };
-        let (repo, selected) = source().await?;
-        // Release the project lock while the forge performs network I/O.
-        let (entries, more) = self.github_issue_page(&repo, page).await?;
-        if source().await?.1 != selected {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
-        Ok((selected, entries, more))
-    }
-
-    /// One page of open issues through the local `gh` and its own sign-in.
-    pub(super) async fn github_issue_page(
-        &self,
-        repo: &str,
-        page: u32,
-    ) -> Result<(Vec<(String, String)>, bool), TaskWorktreeError> {
-        let endpoint = format!("repos/{repo}/issues?state=open&per_page=50&page={page}");
-        let mut request = crate::ports::ExecRequest::new(vec![
-            "gh".into(),
-            "api".into(),
-            "--hostname".into(),
-            "github.com".into(),
-            "--jq".into(),
-            "[.[] | {number,title,pr:has(\"pull_request\")}]".into(),
-            endpoint,
-        ])
-        .limited(256 * 1024, Duration::from_secs(25));
-        request.env.push(("GH_PROMPT_DISABLED".into(), "1".into()));
-        let out = self
-            .exec
-            .run(&HostRef::Local, request)
-            .await
-            .map_err(|_| TaskWorktreeError::IssueList)?;
-        if out.code != Some(0) || out.truncated || out.stopped_at_cap {
-            return Err(TaskWorktreeError::IssueList);
-        }
-        let rows: Vec<GithubIssueRow> =
-            serde_json::from_slice(&out.stdout).map_err(|_| TaskWorktreeError::IssueList)?;
-        if rows.len() > 50
-            || rows
-                .iter()
-                .any(|r| r.number == 0 || r.title.is_empty() || r.title.len() > 4096)
-        {
-            return Err(TaskWorktreeError::IssueList);
-        }
-        let more = rows.len() == 50;
-        let entries = rows
-            .into_iter()
-            .filter(|r| !r.pr)
-            .map(|r| {
-                (
-                    format!("https://github.com/{repo}/issues/{}", r.number),
-                    r.title,
-                )
-            })
-            .collect();
-        Ok((entries, more))
-    }
-
     /// Creates a new branch and sibling checkout without reusing an existing branch.
     pub async fn create_task_worktree(
         &self,
@@ -524,19 +408,7 @@ impl Projects {
         expected_path: &str,
         name: &str,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
-        self.create_task_worktree_for_issue(id, expected_path, name, None)
-            .await
-    }
-
-    /// Create a checkout after rechecking the optional Linear association used to choose its issue.
-    pub async fn create_task_worktree_for_issue(
-        &self,
-        id: &ProjectId,
-        expected_path: &str,
-        name: &str,
-        linear_project: Option<&str>,
-    ) -> Result<TaskWorktree, TaskWorktreeError> {
-        self.create_task_worktree_checked(id, expected_path, name, linear_project, &[], None)
+        self.create_task_worktree_checked(id, expected_path, name, &[])
             .await
     }
 
@@ -545,9 +417,7 @@ impl Projects {
         id: &ProjectId,
         expected_path: &str,
         name: &str,
-        linear_project: Option<&str>,
         origin: &[PathPin],
-        github: Option<&str>,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
         if !task_name(name) {
             return Err(TaskWorktreeError::Name);
@@ -558,32 +428,17 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        self.add_task_checkout(
-            id,
-            &HostRef::Local,
-            &root,
-            name,
-            linear_project,
-            origin,
-            github,
-            bound.as_ref(),
-        )
-        .await
+        self.add_task_checkout(id, &HostRef::Local, &root, name, origin, bound.as_ref())
+            .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the project, host and selected issue must stay bound to this Git operation"
-    )]
     async fn add_task_checkout(
         &self,
         id: &ProjectId,
         host: &HostRef,
         root: &HostPath,
         name: &str,
-        linear_project: Option<&str>,
         origin: &[PathPin],
-        github: Option<&str>,
         bound: &dyn BoundHostExec,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
         let path = location(root, name).ok_or(TaskWorktreeError::Repository)?;
@@ -595,26 +450,16 @@ impl Projects {
         {
             return Err(TaskWorktreeError::Occupied);
         }
-        // Configuration can depend on the new branch or checkout, so an issue checkout is only
-        // confirmed after Git creates it. Record the start commit to undo exactly that creation.
-        let start = match github {
-            Some(_) => Some(start_commit(bound, root, origin).await?),
-            None => None,
-        };
-        // Absolute administrative links, whatever `worktree.useRelativePaths` says: the undo
-        // reads them as host paths. Git before 2.48 ignores the unknown setting.
         let mut request = crate::project_git::request(
             root,
             &[
-                "-c",
-                "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
                 "-b",
                 &branch,
                 "--",
                 path.as_str(),
-                start.as_deref().unwrap_or("HEAD"),
+                "HEAD",
             ],
             16_384,
             Duration::from_secs(120),
@@ -629,13 +474,7 @@ impl Projects {
         if !saved.is_some_and(|project| project.host == *host && project.path == *root) {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        if let Some(selected) = linear_project
-            && self.linear_project(root).await? != selected
-        {
-            return Err(TaskWorktreeError::ProjectChanged);
-        }
         request.pins.extend_from_slice(origin);
-        request.github_origin = github.map(|repo| (root.clone(), repo.to_owned()));
         request.dispatch_pins.push(PathPin::Absent {
             path: path.as_str().to_owned(),
         });
@@ -647,15 +486,7 @@ impl Projects {
                 path: path.as_str().to_owned(),
                 source,
             })?;
-        // Record the folder Git just made, so the undo can recognise it later.
-        let created = match (start, output.code) {
-            (Some(start), Some(0)) => Some(CreatedCheckout::record(bound, &path, start).await),
-            _ => None,
-        };
         if let Some(source) = output.post_pin_error {
-            if let Some(created) = created {
-                return Err(discard_issue_checkout(bound, root, &path, &branch, created).await);
-            }
             return Err(TaskWorktreeError::Interrupted {
                 branch,
                 path: path.to_string(),
@@ -665,16 +496,7 @@ impl Projects {
         if output.code != Some(0) {
             return Err(failed_checkout(bound, root, &branch).await);
         }
-        let identity = if let (Some(expected_repo), Some(created)) = (github, created) {
-            let Some(identity) =
-                created_issue_checkout(bound, root, &path, &branch, origin, expected_repo).await
-            else {
-                return Err(discard_issue_checkout(bound, root, &path, &branch, created).await);
-            };
-            Some(identity)
-        } else {
-            task_agent_identity(bound, &path).await
-        };
+        let identity = task_agent_identity(bound, &path).await;
         Ok(TaskWorktree {
             branch,
             path,
@@ -1493,213 +1315,6 @@ async fn directory_pin(
     })
 }
 
-/// Keep the files supplying the effective GitHub URL pinned through checkout creation.
-async fn github_issue_source(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    identity: &str,
-    pins: &mut Vec<PathPin>,
-) -> Result<(String, String), TaskWorktreeError> {
-    let metadata = worktree_repository(bound, root, pins, None).await?;
-    let structural_pins = pins.len();
-    let paths = github_config_paths(bound, root, &metadata.git_dir, pins).await?;
-    let mut sources = paths.clone();
-    sources.insert(git_path(&metadata.common_dir, "config")?.to_string());
-    sources.insert(git_path(&metadata.git_dir, "config.worktree")?.to_string());
-    for path in sources {
-        pins.push(
-            bound
-                .git_config_pin(&path)
-                .await
-                .map_err(TaskWorktreeError::Execution)?,
-        );
-    }
-    // Recheck both emitting files and resolved include targets. The effective-URL read
-    // then checks the captured file contents on both sides of its native Git process.
-    if github_config_paths(bound, root, &metadata.git_dir, &pins[..structural_pins]).await? != paths
-    {
-        return Err(TaskWorktreeError::ProjectChanged);
-    }
-    let repo = pinned_github_origin(bound, root, pins)
-        .await
-        .ok_or(TaskWorktreeError::GithubOrigin)?;
-    let source = format!("github:{repo}:{identity}");
-    Ok((repo, source))
-}
-
-/// Ask Git which files can supply or rewrite the URL, including empty or absent include targets.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pinned Git read per kind of configuration source, collected in order"
-)]
-async fn github_config_paths(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    git_dir: &HostPath,
-    pins: &[PathPin],
-) -> Result<std::collections::BTreeSet<String>, TaskWorktreeError> {
-    let mut paths = std::collections::BTreeSet::new();
-
-    let args = [
-        "config",
-        "--includes",
-        "--null",
-        "--show-origin",
-        "--name-only",
-        "--get-regexp",
-        // A hasconfig include may depend on the URL of a remote other than origin.
-        r"^(remote\..*\.url|url\..*\.insteadof|include\.path|includeif\..*\.path)$",
-    ];
-    let config = pinned_read(bound, root, &args, 256 * 1024, pins)
-        .await
-        .map_err(|_| TaskWorktreeError::GithubOrigin)?;
-    let nul_terminated = config
-        .stdout
-        .strip_suffix(&[0])
-        .ok_or(TaskWorktreeError::GithubOrigin)?;
-    let mut fields = nul_terminated.split(|&b| b == 0);
-    while let Some(origin) = fields.next() {
-        let key = fields.next().ok_or(TaskWorktreeError::GithubOrigin)?;
-        if origin == b"command line:" {
-            continue;
-        }
-        if key.is_empty() {
-            return Err(TaskWorktreeError::GithubOrigin);
-        }
-        let path = origin
-            .strip_prefix(b"file:")
-            .and_then(|raw| std::str::from_utf8(raw).ok())
-            .ok_or(TaskWorktreeError::GithubOrigin)?;
-        let path = std::path::Path::new(path);
-        let absolute = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            std::path::Path::new(root.as_str()).join(path)
-        };
-        paths.insert(
-            absolute
-                .to_str()
-                .ok_or(TaskWorktreeError::GithubOrigin)?
-                .to_owned(),
-        );
-    }
-    // Git reports conditional declarations even when inactive. Guard each declared target:
-    // writing its first rewrite rule could otherwise change the effective URL.
-    let mut includes = crate::project_git::request(
-        root,
-        &[
-            "config",
-            "--includes",
-            "--null",
-            "--show-origin",
-            "--type=path",
-            "--get-regexp",
-            r"^include(if\..*)?\.path$",
-        ],
-        256 * 1024,
-        Duration::from_secs(15),
-    )
-    .with_stderr(4096);
-    includes.pins = pins.to_vec();
-    let listed = bound
-        .run(includes)
-        .await
-        .map_err(TaskWorktreeError::Execution)?;
-    if listed.post_pin_error.is_some()
-        || listed.truncated
-        || listed.stopped_at_cap
-        || !listed.stderr.is_empty()
-        || !(listed.code == Some(0) || (listed.code == Some(1) && listed.stdout.is_empty()))
-    {
-        return Err(TaskWorktreeError::GithubOrigin);
-    }
-    if !listed.stdout.is_empty() {
-        let mut fields = listed
-            .stdout
-            .strip_suffix(&[0])
-            .ok_or(TaskWorktreeError::GithubOrigin)?
-            .split(|&b| b == 0);
-        while let Some(origin) = fields.next() {
-            let entry = fields.next().ok_or(TaskWorktreeError::GithubOrigin)?;
-            let (key, target) = std::str::from_utf8(entry)
-                .ok()
-                .and_then(|s| s.split_once('\n'))
-                .ok_or(TaskWorktreeError::GithubOrigin)?;
-            if key.starts_with("includeif.onbranch:") {
-                paths.insert(git_path(git_dir, "HEAD")?.to_string());
-            }
-            let origin = origin
-                .strip_prefix(b"file:")
-                .and_then(|path| std::str::from_utf8(path).ok())
-                .ok_or(TaskWorktreeError::GithubOrigin)?;
-            let origin = std::path::Path::new(root.as_str()).join(origin);
-            let target = origin
-                .parent()
-                .ok_or(TaskWorktreeError::GithubOrigin)?
-                .join(target);
-            paths.insert(
-                target
-                    .to_str()
-                    .ok_or(TaskWorktreeError::GithubOrigin)?
-                    .to_owned(),
-            );
-        }
-    }
-    Ok(paths)
-}
-
-async fn pinned_github_origin(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    pins: &[PathPin],
-) -> Option<String> {
-    let mut request = crate::project_git::origin_request(root);
-    request.pins.extend_from_slice(pins);
-    crate::project_git::github_origin(&bound.run(request).await.ok()?)
-}
-
-/// Read branch-dependent configuration from the new checkout before returning its identity.
-async fn created_issue_checkout(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    checkout: &HostPath,
-    branch: &str,
-    source_pins: &[PathPin],
-    expected_repo: &str,
-) -> Option<String> {
-    let directory = directory_identity(bound, checkout).await.ok()?;
-    let link = git_path(checkout, ".git").ok()?;
-    let file = inspect_git_file(bound, &link).await.ok()?;
-    let mut pins = source_pins.to_vec();
-    pins.extend([
-        PathPin::Dir {
-            path: checkout.to_string(),
-            id: directory,
-        },
-        file_pin(&link, &file),
-    ]);
-    let head = format!("refs/heads/{branch}");
-    let repo = worktree_repository(bound, checkout, &pins, Some(&head))
-        .await
-        .ok()?;
-    pin_selected_head(bound, checkout, &repo.git_dir, branch, &mut pins)
-        .await
-        .ok()?;
-    if pinned_github_origin(bound, checkout, &pins)
-        .await
-        .as_deref()
-        != Some(expected_repo)
-    {
-        return None;
-    }
-    // The selected branch and origin must belong to the reviewed project's linked checkout.
-    (Projects::verify_registered_checkout(bound, root, checkout, branch, &pins)
-        .await
-        .ok()?
-        == repo)
-        .then(|| selection_identity(directory, &file))
-}
-
 /// Why `git worktree add` failed: the branch name was taken, or something else.
 async fn failed_checkout(
     bound: &dyn BoundHostExec,
@@ -1718,379 +1333,6 @@ async fn failed_checkout(
         Ok(_) => TaskWorktreeError::Create,
         Err(error) => TaskWorktreeError::Execution(error),
     }
-}
-
-/// What one `git worktree add` created, read right after it returned.
-struct CreatedCheckout {
-    start: String,
-    directory: Option<DirIdentity>,
-    /// The checkout's `.git` file, which names the administrative folder Git made.
-    link: Option<(HostPath, PinnedFile)>,
-    /// The administrative folder the `.git` file names: its identity, and its `gitdir` file,
-    /// which names the checkout's `.git` back.
-    admin: Option<AdminFolder>,
-}
-
-struct AdminFolder {
-    path: HostPath,
-    id: DirIdentity,
-    back_link: (HostPath, PinnedFile),
-}
-
-/// The one line of a file Git wrote, without its line ending.
-fn git_line(bytes: &[u8]) -> Option<&str> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| text.strip_suffix('\n'))
-        .map(|text| text.strip_suffix('\r').unwrap_or(text))
-}
-
-impl CreatedCheckout {
-    async fn record(bound: &dyn BoundHostExec, path: &HostPath, start: String) -> Self {
-        let directory = directory_identity(bound, path).await.ok();
-        let link = match git_path(path, ".git") {
-            Ok(link) => inspect_git_file(bound, &link)
-                .await
-                .ok()
-                .map(|file| (link, file)),
-            Err(_) => None,
-        };
-        let admin = match link.as_ref().and_then(|(_, file)| {
-            git_line(&file.bytes)
-                .and_then(|text| text.strip_prefix("gitdir: "))
-                .and_then(|admin| HostPath::parse(path.family(), admin).ok())
-        }) {
-            Some(admin) => Self::admin(bound, admin).await,
-            None => None,
-        };
-        Self {
-            start,
-            directory,
-            link,
-            admin,
-        }
-    }
-
-    async fn admin(bound: &dyn BoundHostExec, path: HostPath) -> Option<AdminFolder> {
-        let id = directory_identity(bound, &path).await.ok()?;
-        let gitdir = git_path(&path, "gitdir").ok()?;
-        let file = inspect_git_file(bound, &gitdir).await.ok()?;
-        Some(AdminFolder {
-            path,
-            id,
-            back_link: (gitdir, file),
-        })
-    }
-
-    /// The pins that keep the administrative folder and its back-link as recorded.
-    fn admin_pins(&self) -> Vec<PathPin> {
-        self.admin.as_ref().map_or_else(Vec::new, |admin| {
-            vec![
-                PathPin::Dir {
-                    path: admin.path.to_string(),
-                    id: admin.id,
-                },
-                file_pin(&admin.back_link.0, &admin.back_link.1),
-            ]
-        })
-    }
-
-    /// A fresh checkout's `.git` file names `worktrees/<folder name>`, with a number appended
-    /// when that name was taken, and that folder's `gitdir` file names this checkout's `.git`
-    /// back. A link to another checkout names a different folder, or a folder whose back-link
-    /// names that other checkout.
-    fn names_own_admin_folder(&self, path: &HostPath) -> bool {
-        let Some((link, file)) = &self.link else {
-            return false;
-        };
-        let Some(admin) = &self.admin else {
-            return false;
-        };
-        let back = git_line(&admin.back_link.1.bytes)
-            .and_then(|back| HostPath::parse(path.family(), back).ok());
-        if back.as_ref() != Some(link) {
-            return false;
-        }
-        let folder = path.as_str().rsplit(['/', '\\']).next().unwrap_or_default();
-        let Some(admin) = git_line(&file.bytes)
-            .and_then(|text| text.strip_prefix("gitdir: "))
-            .and_then(|gitdir| gitdir.rsplit_once(['/', '\\']))
-            .and_then(|(parent, name)| {
-                parent
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .is_some_and(|dir| dir == "worktrees")
-                    .then_some(name)
-            })
-        else {
-            return false;
-        };
-        !folder.is_empty()
-            && admin
-                .strip_prefix(folder)
-                .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit()))
-    }
-}
-
-/// The commit an issue checkout starts from, read with the reviewed configuration pinned.
-async fn start_commit(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    pins: &[PathPin],
-) -> Result<String, TaskWorktreeError> {
-    let output = pinned_read(
-        bound,
-        root,
-        &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
-        1024,
-        pins,
-    )
-    .await
-    .map_err(|_| TaskWorktreeError::Create)?;
-    let oid = std::str::from_utf8(&output.stdout)
-        .ok()
-        .and_then(|text| text.strip_suffix('\n'))
-        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or(TaskWorktreeError::Create)?;
-    Ok(oid.to_owned())
-}
-
-/// Git's empty tree, in each object format: the tree a checkout is emptied to.
-fn empty_tree(start: &str) -> &'static str {
-    if start.len() == 64 {
-        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
-    } else {
-        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    }
-}
-
-/// Undo a refused issue checkout, removing only what this attempt created and never a file
-/// another writer made, at any moment.
-///
-/// 1. The checkout must be the folder recorded after creation, whose `.git` file names this
-///    attempt's administrative folder. A status read refuses early when it holds anything
-///    beyond what Git checked out.
-/// 2. `git read-tree -m -u <start> <empty tree>` removes the files Git checked out, and the
-///    folders they leave empty. It checks every one of them first and refuses, removing
-///    nothing, when one differs from what was checked out. It never touches an untracked or
-///    ignored file. A tracked file rewritten in the instant between Git's check and its
-///    removal is not seen: Git removes it by name.
-/// 3. The host removes the `.git` link and the folder with `rmdir`, which fails while the
-///    folder holds anything: a file written after the status read keeps it. A kept folder
-///    gets back the link and the files Git checked out, never over a file that is there.
-/// 4. The branch is deleted while Git reserves it in a worktree of its own, so no other
-///    worktree can check it out, and only while it still names the start commit.
-async fn discard_issue_checkout(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    path: &HostPath,
-    branch: &str,
-    created: CreatedCheckout,
-) -> TaskWorktreeError {
-    let kept = || TaskWorktreeError::CreatedGithubSource {
-        branch: branch.to_owned(),
-        path: path.clone(),
-    };
-    // A folder swapped for a link to another checkout before the record names that
-    // checkout's administrative folder instead.
-    let (Some(directory), true, Some((link, file)), Some(admin)) = (
-        created.directory,
-        created.names_own_admin_folder(path),
-        &created.link,
-        &created.admin,
-    ) else {
-        return kept();
-    };
-    let checkout_pins = vec![
-        PathPin::Dir {
-            path: path.to_string(),
-            id: directory,
-        },
-        file_pin(link, file),
-    ];
-    let admin_pins = created.admin_pins();
-    let pins: Vec<PathPin> = checkout_pins.iter().chain(&admin_pins).cloned().collect();
-    match empty_checkout(bound, path, &created.start, &pins).await {
-        Emptied::Yes => {}
-        Emptied::Refused => return kept(),
-        // Git may have stopped part way: put back what it removed.
-        Emptied::Unknown => {
-            restore_checkout(bound, path, &created, &pins).await;
-            return kept();
-        }
-    }
-    let release = bound
-        .release_emptied_checkout(EmptiedCheckout {
-            checkout: path.to_string(),
-            checkout_pins,
-            admin: admin.path.to_string(),
-            admin_pins,
-        })
-        .await;
-    match release {
-        Ok(CheckoutRelease::Released) => {}
-        Ok(CheckoutRelease::RegistrationKept) => {
-            return TaskWorktreeError::CreatedGithubBranch {
-                branch: branch.to_owned(),
-            };
-        }
-        Ok(CheckoutRelease::FolderKept) | Err(_) => {
-            restore_checkout(bound, path, &created, &pins).await;
-            return kept();
-        }
-    }
-    if delete_reserved_branch(bound, root, admin, branch, &created.start).await {
-        TaskWorktreeError::GithubSourceDiscarded
-    } else {
-        TaskWorktreeError::CreatedGithubBranch {
-            branch: branch.to_owned(),
-        }
-    }
-}
-
-/// What [`empty_checkout`] did.
-enum Emptied {
-    Yes,
-    /// Nothing was removed: a check refused, or Git refused before removing a file.
-    Refused,
-    /// Git was stopped, failed to start or report, or a pin changed while it ran: some
-    /// files may be gone.
-    Unknown,
-}
-
-/// Remove the files Git checked out at `start` from `path`, and the folders they leave empty,
-/// when the checkout holds nothing else and none of them changed.
-async fn empty_checkout(
-    bound: &dyn BoundHostExec,
-    path: &HostPath,
-    start: &str,
-    pins: &[PathPin],
-) -> Emptied {
-    let extra = pinned_read(
-        bound,
-        path,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-        1024,
-        pins,
-    )
-    .await;
-    // Git trusts an entry marked assume-unchanged or skip-worktree without reading the file.
-    if !extra.is_ok_and(|output| output.stdout.is_empty())
-        || verify_index_flags(bound, path, pins).await.is_err()
-    {
-        return Emptied::Refused;
-    }
-    let mut empty = crate::project_git::request(
-        path,
-        &[
-            "read-tree",
-            "-m",
-            "-u",
-            "--no-recurse-submodules",
-            start,
-            empty_tree(start),
-        ],
-        16_384,
-        Duration::from_secs(60),
-    )
-    .with_stderr(4096);
-    empty.pins = pins.to_vec();
-    match bound.run(empty).await {
-        Ok(output) if output.post_pin_error.is_some() => Emptied::Unknown,
-        Ok(output) if output.code == Some(0) => Emptied::Yes,
-        // Git checks every file before it removes one: an exit with an error removed nothing.
-        Ok(output) if output.code.is_some() => Emptied::Refused,
-        // Pins that failed before dispatch ran nothing.
-        Err(ExecError::ScopeChanged(_)) => Emptied::Refused,
-        Ok(_) | Err(_) => Emptied::Unknown,
-    }
-}
-
-/// Put back the files Git checked out in a kept checkout: the index from the start commit,
-/// then each file that is missing. `checkout-index` without `--force` never writes over a
-/// file that is there, ignored or not. Best effort: the caller keeps the checkout either way.
-///
-/// The host may have put the `.git` link back as a new file with the recorded bytes: the
-/// link is pinned as it is now, and only while it holds those bytes.
-async fn restore_checkout(
-    bound: &dyn BoundHostExec,
-    path: &HostPath,
-    created: &CreatedCheckout,
-    pins: &[PathPin],
-) {
-    let Some((link, recorded)) = &created.link else {
-        return;
-    };
-    let Ok(now) = inspect_git_file(bound, link).await else {
-        return;
-    };
-    if now.bytes != recorded.bytes {
-        return;
-    }
-    let pins: Vec<PathPin> = pins
-        .iter()
-        .map(|pin| match pin {
-            PathPin::FileSnapshot { path, .. } if path == link.as_str() => file_pin(link, &now),
-            other => other.clone(),
-        })
-        .collect();
-    let mut index = crate::project_git::request(
-        path,
-        &["read-tree", &created.start],
-        16_384,
-        Duration::from_secs(60),
-    );
-    index.pins.clone_from(&pins);
-    if !bound
-        .run(index)
-        .await
-        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
-    {
-        return;
-    }
-    let mut files = crate::project_git::request(
-        path,
-        &["checkout-index", "--all", "--quiet", "-u"],
-        16_384,
-        Duration::from_secs(60),
-    );
-    files.pins = pins;
-    let _ = bound.run(files).await;
-}
-
-/// Delete `refs/heads/<branch>` only while it names `start`, with Git holding the branch in a
-/// worktree of its own for the whole update: Git refuses that reservation while any other
-/// worktree has the branch checked out, and refuses to check it out anywhere while the
-/// reservation holds it.
-async fn delete_reserved_branch(
-    bound: &dyn BoundHostExec,
-    root: &HostPath,
-    admin: &AdminFolder,
-    branch: &str,
-    start: &str,
-) -> bool {
-    // The administrative folder is `<common dir>/worktrees/<name>`.
-    let Some(common) = admin.path.parent().and_then(|worktrees| worktrees.parent()) else {
-        return false;
-    };
-    let reference = format!("refs/heads/{branch}");
-    let delete = crate::project_git::request(
-        root,
-        &["update-ref", "-d", &reference, start],
-        1024,
-        Duration::from_secs(10),
-    );
-    bound
-        .run_git_branch_merge(delete, common.to_string(), branch.to_owned())
-        .await
-        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
 }
 
 async fn directory_identity(
@@ -2246,98 +1488,6 @@ fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_created_checkout_is_recognised_only_by_its_own_admin_folder() {
-        let path = HostPath::parse(OsFamily::Posix, "/p/notes-task-x").unwrap();
-        let file = |text: &str| PinnedFile {
-            id: DirIdentity {
-                device: 1,
-                inode: 2,
-            },
-            generation: None,
-            bytes: text.as_bytes().to_vec(),
-        };
-        // `link` is the checkout's `.git` file; `back` the admin folder's `gitdir` file.
-        let created = |link: Option<&str>, back: Option<&str>| CreatedCheckout {
-            start: "a".repeat(40),
-            directory: None,
-            link: link.map(|text| (git_path(&path, ".git").unwrap(), file(text))),
-            admin: link
-                .and_then(|text| git_line(text.as_bytes()))
-                .and_then(|text| text.strip_prefix("gitdir: "))
-                .zip(back)
-                .map(|(admin, back)| {
-                    let admin = HostPath::parse(OsFamily::Posix, admin).unwrap();
-                    AdminFolder {
-                        back_link: (git_path(&admin, "gitdir").unwrap(), file(back)),
-                        path: admin,
-                        id: DirIdentity {
-                            device: 1,
-                            inode: 3,
-                        },
-                    }
-                }),
-        };
-        let own = "/p/notes-task-x/.git\n";
-        for link in [
-            "gitdir: /p/notes/.git/worktrees/notes-task-x\n",
-            // Git appends a number when the folder name was taken.
-            "gitdir: /p/notes/.git/worktrees/notes-task-x1\n",
-            "gitdir: /p/notes/.git/worktrees/notes-task-x\r\n",
-        ] {
-            assert!(
-                created(Some(link), Some(own)).names_own_admin_folder(&path),
-                "{link}"
-            );
-            assert!(
-                created(Some(link), Some("/p/notes-task-x/.git\r\n")).names_own_admin_folder(&path),
-                "{link}"
-            );
-            // Without the back-link, or with one to another checkout, it is not this one's.
-            assert!(
-                !created(Some(link), None).names_own_admin_folder(&path),
-                "{link}"
-            );
-            assert!(
-                !created(Some(link), Some("/p/notes-task-x1/.git\n")).names_own_admin_folder(&path),
-                "{link}"
-            );
-        }
-        // The `.git` file of checkout `x1`, swapped in for `x`: its admin folder names `x1`.
-        assert!(
-            !created(
-                Some("gitdir: /p/notes/.git/worktrees/notes-task-x1\n"),
-                Some("/p/notes-task-x1/.git\n")
-            )
-            .names_own_admin_folder(&path)
-        );
-        for other in [
-            // A link swapped in for an earlier task checkout names that checkout's folder.
-            "gitdir: /p/notes/.git/worktrees/notes-task-other\n",
-            "gitdir: /p/notes/.git/worktrees/notes-task-x-old\n",
-            "gitdir: /p/notes/.git/elsewhere/notes-task-x\n",
-            "gitdir: /p/notes/.git/worktrees/notes-task-x",
-            "/p/notes/.git/worktrees/notes-task-x\n",
-        ] {
-            assert!(
-                !created(Some(other), Some(own)).names_own_admin_folder(&path),
-                "{other}"
-            );
-        }
-        assert!(!created(None, Some(own)).names_own_admin_folder(&path));
-        // The admin folder and its back-link are pinned for the removal.
-        let pins = created(
-            Some("gitdir: /p/notes/.git/worktrees/notes-task-x\n"),
-            Some(own),
-        )
-        .admin_pins();
-        assert!(matches!(
-            pins.as_slice(),
-            [PathPin::Dir { path: dir, .. }, PathPin::FileSnapshot { path: back, .. }]
-                if dir == "/p/notes/.git/worktrees/notes-task-x"
-                    && back == "/p/notes/.git/worktrees/notes-task-x/gitdir"
-        ));
-    }
     use tauminus_domain::OsFamily;
 
     #[cfg(unix)]

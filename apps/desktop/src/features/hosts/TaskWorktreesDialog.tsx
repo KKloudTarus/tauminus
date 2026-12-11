@@ -17,25 +17,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import type { ProjectView, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
-import { LinearIssuePicker } from "./LinearIssuePicker.tsx";
-import { ProjectIssuePicker } from "./ProjectIssuePicker.tsx";
 import { projectKey } from "./tree-state.ts";
-
-/** Derive a Git-safe task name locally. No request is made to the issue tracker. */
-function taskName(input: string): string | undefined {
-  if (/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input)) return input;
-  const link = input.trim();
-  const github =
-    /^https:\/\/github\.com\/[a-z\d-]+\/[\w.-]+\/issues\/([1-9]\d{0,18})\/?(?:[?#][^\s]*)?$/i.exec(
-      link,
-    );
-  if (github) return `gh-${github[1]}`;
-  const linear =
-    /^https:\/\/linear\.app\/[\w-]+\/issue\/([a-z][a-z\d]{0,30}-[1-9]\d{0,18})(?:\/[^\s/?#]+)?\/?(?:[?#][^\s]*)?$/i.exec(
-      link,
-    );
-  return linear?.[1]?.toLowerCase();
-}
 
 type TaskDialogProps = {
   shell: Workbench;
@@ -75,27 +57,10 @@ function TaskWorktreesForm({
   const [entries, setEntries] = useState<TaskWorktreeView[]>();
   const [comparing, setComparing] = useState(false);
   const [input, setInput] = useState("");
-  const [linearSelection, setLinearSelection] = useState<{
-    id: string;
-    path: string;
-    provider: string;
-  }>();
-  const [githubSelection, setGithubSelection] = useState<{
-    id: string;
-    path: string;
-    source: string;
-  }>();
-  const enter = (value: string) => {
-    setGithubSelection(undefined);
-    setInput(value);
-    setLinearSelection(undefined);
-  };
   const [setupPlan, setSetupPlan] = useState<{
     id: string;
     path: string;
     name: string;
-    linear: string | undefined;
-    githubUrl: string | undefined;
     origin: string;
     commands: string[][];
     readError?: string;
@@ -147,13 +112,7 @@ function TaskWorktreesForm({
       active = false;
     };
   }, [shell, project.id, project.path, project.host]);
-  const selectedIssue = githubSelection ?? linearSelection;
-  const selectionCurrent =
-    !selectedIssue ||
-    (selectedIssue.id === project.id &&
-      selectedIssue.path === project.path &&
-      project.host === null);
-  const name = selectionCurrent ? taskName(input) : undefined;
+  const name = /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input) ? input : undefined;
   const stillSelected = (id: string, path: string) =>
     activeProject.current?.id === id && activeProject.current.path === path;
   const create = async (plan: NonNullable<typeof setupPlan>, runSetup: boolean) => {
@@ -167,7 +126,6 @@ function TaskWorktreesForm({
             plan.path,
             plan.name,
             [plan.origin, plan.commands],
-            plan.linear,
             ...(project.host === null ? [] : [project.host]),
           )
         : ([
@@ -175,7 +133,6 @@ function TaskWorktreesForm({
               plan.id,
               plan.path,
               plan.name,
-              plan.linear,
               plan.origin,
               ...(project.host === null ? [] : [project.host]),
             ),
@@ -205,8 +162,6 @@ function TaskWorktreesForm({
       id: project.id,
       path: project.path,
       name,
-      linear: linearSelection?.provider,
-      githubUrl: githubSelection ? input : undefined,
       commands: [] as string[][],
       origin: "",
     };
@@ -215,19 +170,7 @@ function TaskWorktreesForm({
       const [origin, commands] =
         project.host !== null && remoteSetup
           ? remoteSetup
-          : githubSelection
-            ? await shell.projects.worktreeSetup(
-                plan.id,
-                plan.path,
-                undefined,
-                githubSelection.source,
-              )
-            : await shell.projects.worktreeSetup(plan.id, plan.path);
-      if (githubSelection && origin !== githubSelection.source) {
-        throw new Error(
-          "The issue?s source checkout changed. List the issues and select it again.",
-        );
-      }
+          : await shell.projects.worktreeSetup(plan.id, plan.path);
       plan.origin = origin;
       if (commands === null) {
         if (stillSelected(plan.id, plan.path))
@@ -365,11 +308,6 @@ function TaskWorktreesForm({
           </code>{" "}
           on <code>{hostLabel}</code>.
         </p>
-        {setupPlan.githubUrl && (
-          <p>
-            Issue <code>{setupPlan.githubUrl}</code>
-          </p>
-        )}
         {setupPlan.readError ? (
           <p role="alert">Could not read project setup. {setupPlan.readError}</p>
         ) : (
@@ -544,28 +482,6 @@ function TaskWorktreesForm({
           ))}
         </ul>
       )}
-      {project.host === null && (
-        <>
-          <ProjectIssuePicker
-            key={JSON.stringify([project.id, project.path])}
-            load={(page) => shell.projects.githubIssues(project, page)}
-            choose={(url, source) => {
-              enter(url);
-              setGithubSelection({ id: project.id, path: project.path, source });
-            }}
-            disabled={pending || !entries}
-          />
-          <LinearIssuePicker
-            key={JSON.stringify(["linear", project.id, project.path])}
-            load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
-            choose={(url, provider) => {
-              enter(url);
-              setLinearSelection({ id: project.id, path: project.path, provider });
-            }}
-            disabled={pending || !entries}
-          />
-        </>
-      )}
       <form
         id="create-task-worktree"
         onSubmit={(event) => {
@@ -573,20 +489,16 @@ function TaskWorktreesForm({
           void reviewCreate();
         }}
       >
-        <Field
-          label="Task name"
-          hint="Enter a task name or paste a GitHub or Linear issue link."
-          error={input && !name ? "Enter a valid task name or issue link." : undefined}
-        >
+        <Field label="Task name">
           {(control) => (
             <TextInput
               {...control}
               data-autofocus
               disabled={pending}
               value={input}
-              maxLength={2048}
+              maxLength={64}
               placeholder="release-notes"
-              onChange={(event) => enter(event.target.value)}
+              onChange={(event) => setInput(event.target.value)}
             />
           )}
         </Field>

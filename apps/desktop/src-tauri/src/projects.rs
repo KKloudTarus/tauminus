@@ -450,10 +450,6 @@ fn project_id(id: &str) -> Result<ProjectId, CommandError> {
     ProjectId::parse(id).map_err(invalid)
 }
 
-/// One page of issues: the source it was read from, each issue's URL and title, and where the
-/// next page starts (a cursor, or whether there is one).
-type IssuePage<Next> = (String, Vec<(String, String)>, Next);
-
 /// The checkout source a setup review read, and the commands it would run.
 type SetupReview = (String, Option<Vec<Vec<String>>>);
 
@@ -660,42 +656,6 @@ impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn project_linear_issues(
-    state: State<'_, ProjectsState>,
-    id: String,
-    expected_path: String,
-    expected_project: Option<String>,
-    after: Option<String>,
-) -> Result<IssuePage<Option<String>>, CommandError> {
-    state
-        .projects()?
-        .linear_issues(
-            &project_id(&id)?,
-            &expected_path,
-            expected_project.as_deref(),
-            after.as_deref(),
-        )
-        .await
-        .map_err(invalid)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn project_github_issues(
-    state: State<'_, ProjectsState>,
-    id: String,
-    expected_path: String,
-    page: u32,
-) -> Result<IssuePage<bool>, CommandError> {
-    state
-        .projects()?
-        .github_issues(&project_id(&id)?, &expected_path, page)
-        .await
-        .map_err(invalid)
-}
-
-#[tauri::command]
-#[specta::specta]
 pub(crate) async fn project_task_worktrees(
     state: State<'_, ProjectsState>,
     id: String,
@@ -715,7 +675,6 @@ pub(crate) async fn project_create_worktree(
     id: String,
     expected_path: String,
     name: String,
-    linear_project: Option<String>,
     reviewed_origin: Option<String>,
     expected_host: Option<String>,
 ) -> Result<TaskWorktreeView, CommandError> {
@@ -723,28 +682,19 @@ pub(crate) async fn project_create_worktree(
     let id = project_id(&id)?;
     let tree = if let Some(host) = expected_host {
         let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
-        let origin = reviewed_origin
-            .as_deref()
-            .filter(|_| linear_project.is_none())
-            .ok_or_else(|| {
-                invalid("Review the remote project again before creating a checkout.")
-            })?;
+        let origin = reviewed_origin.as_deref().ok_or_else(|| {
+            invalid("Review the remote project again before creating a checkout.")
+        })?;
         projects
             .create_remote_task_worktree(&id, &expected_path, &host, &name, origin)
             .await
     } else if let Some(origin) = reviewed_origin {
         projects
-            .create_reviewed_without_setup(
-                &id,
-                &expected_path,
-                &name,
-                linear_project.as_deref(),
-                &origin,
-            )
+            .create_reviewed_without_setup(&id, &expected_path, &name, &origin)
             .await
     } else {
         projects
-            .create_task_worktree_for_issue(&id, &expected_path, &name, linear_project.as_deref())
+            .create_task_worktree(&id, &expected_path, &name)
             .await
     };
     tree.map(Into::into).map_err(invalid)
@@ -757,12 +707,8 @@ pub(crate) async fn project_worktree_setup(
     id: String,
     expected_path: String,
     expected_host: Option<String>,
-    github_source: Option<String>,
 ) -> Result<SetupReview, CommandError> {
     if let Some(host) = expected_host {
-        if github_source.is_some() {
-            return Err(invalid("Select a GitHub issue from this project again."));
-        }
         let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
         return state
             .projects()?
@@ -772,7 +718,7 @@ pub(crate) async fn project_worktree_setup(
     }
     state
         .projects()?
-        .worktree_setup(&project_id(&id)?, &expected_path, github_source.as_deref())
+        .worktree_setup(&project_id(&id)?, &expected_path)
         .await
         .map_err(invalid)
 }
@@ -784,16 +730,12 @@ pub(crate) async fn project_create_worktree_with_setup(
     id: String,
     expected_path: String,
     name: String,
-    linear_project: Option<String>,
     reviewed: (String, Vec<Vec<String>>),
     expected_host: Option<String>,
 ) -> Result<(TaskWorktreeView, Option<String>), CommandError> {
     let projects = state.projects()?;
     let id = project_id(&id)?;
     let (tree, outcome) = if let Some(host) = expected_host {
-        if linear_project.is_some() {
-            return Err(invalid("Choose a task on the selected SSH host."));
-        }
         let host = HostRef::Saved(HostId::parse(&host).map_err(invalid)?);
         projects
             .create_remote_with_setup(
@@ -807,13 +749,7 @@ pub(crate) async fn project_create_worktree_with_setup(
             .await
     } else {
         projects
-            .create_with_setup(
-                &id,
-                &expected_path,
-                &name,
-                linear_project.as_deref(),
-                &reviewed,
-            )
+            .create_with_setup(&id, &expected_path, &name, &reviewed)
             .await
     }
     .map_err(invalid)?;

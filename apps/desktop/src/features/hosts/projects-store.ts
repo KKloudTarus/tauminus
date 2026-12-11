@@ -118,14 +118,6 @@ export class ProjectsStore {
     return true;
   }
 
-  linearIssues(project: ProjectView, expectedProject: string | null, after: string | null) {
-    return this.#needClient().linearIssues(project.id, project.path, expectedProject, after);
-  }
-
-  githubIssues(project: ProjectView, page: number) {
-    return this.#needClient().githubIssues(project.id, project.path, page);
-  }
-
   taskWorktrees(id: string) {
     return this.#needClient().taskWorktrees(id);
   }
@@ -235,9 +227,7 @@ export class ProjectsStore {
     return this.#needClient().taskDiff(selection, path, scope);
   }
 
-  worktreeSetup(id: string, expectedPath: string, expectedHost?: string, githubSource?: string) {
-    if (githubSource !== undefined)
-      return this.#needClient().worktreeSetup(id, expectedPath, expectedHost, githubSource);
+  worktreeSetup(id: string, expectedPath: string, expectedHost?: string) {
     if (expectedHost !== undefined)
       return this.#needClient().worktreeSetup(id, expectedPath, expectedHost);
     return this.#needClient().worktreeSetup(id, expectedPath);
@@ -248,7 +238,6 @@ export class ProjectsStore {
     expectedPath: string,
     name: string,
     reviewed: [string, string[][]],
-    linearProject?: string,
     expectedHost?: string,
   ) {
     return this.#needClient().createWorktreeWithSetup(
@@ -256,7 +245,6 @@ export class ProjectsStore {
       expectedPath,
       name,
       reviewed,
-      linearProject,
       ...(expectedHost === undefined ? [] : [expectedHost]),
     );
   }
@@ -265,7 +253,6 @@ export class ProjectsStore {
     id: string,
     expectedPath: string,
     name: string,
-    linearProject?: string,
     reviewedOrigin?: string,
     expectedHost?: string,
   ) {
@@ -274,21 +261,12 @@ export class ProjectsStore {
         id,
         expectedPath,
         name,
-        linearProject,
         reviewedOrigin,
         expectedHost,
       );
     if (reviewedOrigin !== undefined)
-      return this.#needClient().createWorktree(
-        id,
-        expectedPath,
-        name,
-        linearProject,
-        reviewedOrigin,
-      );
-    return linearProject
-      ? this.#needClient().createWorktree(id, expectedPath, name, linearProject)
-      : this.#needClient().createWorktree(id, expectedPath, name);
+      return this.#needClient().createWorktree(id, expectedPath, name, reviewedOrigin);
+    return this.#needClient().createWorktree(id, expectedPath, name);
   }
 
   async removeWorktree(project: ProjectView, entry: TaskWorktreeView): Promise<string> {

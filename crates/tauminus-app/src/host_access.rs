@@ -2594,11 +2594,6 @@ fn remote_words(
     request: &ExecRequest,
     force_extended: bool,
 ) -> Result<(Vec<String>, bool, bool), ExecError> {
-    if request.github_origin.is_some() {
-        return Err(ExecError::ScopeChanged(
-            "GitHub issue selection requires a local checkout.".into(),
-        ));
-    }
     // The containment check runs only inside an index transaction's shell.
     if request.contained_file.is_some() && request.git_index_transaction.is_none() {
         return Err(pin_changed());
@@ -2961,8 +2956,6 @@ fn append_remote_pins<'a>(
                 ),
             ),
             PathPin::Absent { path } => (path, REMOTE_PATH_ABSENT.to_owned()),
-            // Local link chains are never verified over SSH.
-            PathPin::LinkedGitConfig { .. } => return Err(pin_changed()),
             PathPin::RemoteGitConfig { path, id, sha256 } => {
                 if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(pin_changed());

@@ -73,17 +73,6 @@ export interface ProjectsClient {
   list(options?: { refresh?: boolean }): Promise<ProjectView[]>;
   /** Committed local project IDs for placing a new terminal after a move or removal. */
   localTerminalProjectIds(): Promise<string[]>;
-  linearIssues(
-    id: string,
-    expectedPath: string,
-    expectedProject: string | null,
-    after: string | null,
-  ): Promise<[string, [string, string][], string | null]>;
-  githubIssues(
-    id: string,
-    expectedPath: string,
-    page: number,
-  ): Promise<[source: string, issues: [string, string][], more: boolean]>;
   taskWorktrees(id: string): Promise<TaskWorktreeView[]>;
   /**
    * Lists the committed changes against `base` from one Git listing, up to 1000 files, with
@@ -124,21 +113,18 @@ export interface ProjectsClient {
     id: string,
     expectedPath: string,
     expectedHost?: string,
-    githubSource?: string,
   ): Promise<[string, string[][] | null]>;
   createWorktreeWithSetup(
     id: string,
     expectedPath: string,
     name: string,
     reviewed: [string, string[][]],
-    linearProject?: string,
     expectedHost?: string,
   ): Promise<[TaskWorktreeView, string | null]>;
   createWorktree(
     id: string,
     expectedPath: string,
     name: string,
-    linearProject?: string,
     reviewedOrigin?: string,
     expectedHost?: string,
   ): Promise<TaskWorktreeView>;
@@ -206,10 +192,6 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriProjects: ProjectsClient = {
   list: ({ refresh = false } = {}) => unwrap(commands.projectsList(refresh)),
   localTerminalProjectIds: () => unwrap(commands.localTerminalProjectIds()),
-  linearIssues: (id, expectedPath, expectedProject, after) =>
-    unwrap(commands.projectLinearIssues(id, expectedPath, expectedProject, after)),
-  githubIssues: (id, expectedPath, page) =>
-    unwrap(commands.projectGithubIssues(id, expectedPath, page)),
   taskWorktrees: (id) => unwrap(commands.projectTaskWorktrees(id)),
   taskCommittedDiff: (selection, base) =>
     unwrap(commands.projectTaskCommittedDiff(selection, base)),
@@ -224,28 +206,24 @@ export const tauriProjects: ProjectsClient = {
   taskPortInUse: (selection, port) => unwrap(commands.projectTaskPortInUse(selection, port)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
-  worktreeSetup: (id, expectedPath, expectedHost, githubSource) =>
-    unwrap(
-      commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null, githubSource ?? null),
-    ),
-  createWorktreeWithSetup: (id, expectedPath, name, reviewed, linearProject, expectedHost) =>
+  worktreeSetup: (id, expectedPath, expectedHost) =>
+    unwrap(commands.projectWorktreeSetup(id, expectedPath, expectedHost ?? null)),
+  createWorktreeWithSetup: (id, expectedPath, name, reviewed, expectedHost) =>
     unwrap(
       commands.projectCreateWorktreeWithSetup(
         id,
         expectedPath,
         name,
-        linearProject ?? null,
         reviewed,
         expectedHost ?? null,
       ),
     ),
-  createWorktree: (id, expectedPath, name, linearProject, reviewedOrigin, expectedHost) =>
+  createWorktree: (id, expectedPath, name, reviewedOrigin, expectedHost) =>
     unwrap(
       commands.projectCreateWorktree(
         id,
         expectedPath,
         name,
-        linearProject ?? null,
         reviewedOrigin ?? null,
         expectedHost ?? null,
       ),
