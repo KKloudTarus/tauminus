@@ -3,7 +3,7 @@
 
 import { displayName } from "@/features/hosts/project-dialog.ts";
 import type { GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
-import { type FileChange, fileCheck, indexUsed, mergeEntries } from "./changes-model.ts";
+import { fileCheck, indexPlan, indexUsed, mergeEntries } from "./changes-model.ts";
 
 /** Keep the draft editable even for repositories with a large index or long paths. */
 function pathLabel(path: string): string {
@@ -43,60 +43,64 @@ export function draftStagedMessage(status: GitStatusView): string {
 }
 
 /**
- * The draft for what the Changes panel's commit takes: the files whose box is
- * on, read from a fresh status. A file the commit stages whole reports its
- * line counts only when Git measured that one part; a partly staged file the
- * person left alone goes in with its staged part. O(n).
+ * What Draft commit message asks the backend for: the index plan the commit
+ * would apply, and the line counts Git measured for a file whose committed
+ * change is one status part alone (its staged part, or its only part).
+ * Read from a fresh status. O(n).
  */
-export function draftIncludedMessage(
+export function draftRequest(
   status: GitStatusView,
   picked: ReadonlyMap<string, boolean>,
-): string {
+): { plan: ReturnType<typeof indexPlan>; counted: GitStatusEntryView[] } {
   const changes = mergeEntries(status.entries);
   const index = indexUsed(changes);
-  const included = changes.flatMap((change) => {
-    const check = fileCheck(change, picked, index);
-    const entry = check === "off" ? null : committedEntry(change, check === "mixed");
-    return entry ? [entry] : [];
-  });
+  const included = changes.filter((change) => fileCheck(change, picked, index) !== "off");
   if (
     status.truncated ||
     status.stale ||
     !included.length ||
-    included.some((row) => !row.exactPath) ||
+    included.some((change) => !change.exactPath) ||
     changes.some((change) => change.state === "conflicted")
   )
     throw new Error(
       "A complete set of included files without conflicts is required to draft a commit message.",
     );
-  return stagedMessage(included, "files");
+  const counted = included.flatMap((change) => {
+    const only = change.entries.length === 1 ? change.entries[0] : undefined;
+    const part =
+      fileCheck(change, picked, index) === "mixed"
+        ? change.entries.find((entry) => entry.staged)
+        : only;
+    return part?.stats ? [part] : [];
+  });
+  return { plan: indexPlan(changes, picked, index), counted };
 }
 
+/** Git names a file new to the commit "added" whether it was staged or not. */
+const committedKind = (state: GitStatusEntryView["state"]) =>
+  state === "untracked" ? "added" : state;
+
 /**
- * What the commit records for one file: its staged part alone, or the whole
- * file from HEAD to the working tree, named from both parts. `null` for a
- * file added in the index and deleted since, which the commit leaves out.
+ * The draft for the files the proposed commit tree changes against HEAD, as
+ * the backend lists them. A file keeps the line counts of `counted` when its
+ * change there is the same one. O(n).
  */
-function committedEntry(change: FileChange, stagedPart: boolean): GitStatusEntryView | null {
-  const staged = change.entries.find((entry) => entry.staged);
-  const work = change.entries.find((entry) => !entry.staged);
-  const only = change.entries.length === 1 ? change.entries[0] : undefined;
-  const source = stagedPart ? staged : only;
-  const base = { staged: true, exactPath: change.exactPath, stats: source?.stats ?? null };
-  if (source) return { ...base, path: change.path, origPath: source.origPath, state: source.state };
-  if (!staged || !work)
-    return { ...base, path: change.path, origPath: change.origPath, state: change.state };
-  // Both parts go in: name the change from HEAD to the working tree.
-  if (staged.state === "added")
-    return work.state === "deleted"
-      ? null
-      : { ...base, path: change.path, origPath: null, state: "added" };
-  if (work.state === "deleted")
-    // A renamed file deleted since leaves HEAD's file deleted.
-    return { ...base, path: staged.origPath ?? change.path, origPath: null, state: "deleted" };
-  if (staged.state === "renamed")
-    return { ...base, path: change.path, origPath: staged.origPath, state: "renamed" };
-  return { ...base, path: change.path, origPath: null, state: "modified" };
+export function draftIncludedMessage(
+  changed: readonly GitStatusEntryView[],
+  counted: readonly GitStatusEntryView[],
+): string {
+  if (!changed.length)
+    throw new Error("The included files match the last commit. There is nothing to draft.");
+  const stats = new Map(counted.map((entry) => [entry.path, entry]));
+  return stagedMessage(
+    changed.map((entry) => {
+      const part = stats.get(entry.path);
+      const same =
+        part && committedKind(part.state) === entry.state && part.origPath === entry.origPath;
+      return { ...entry, stats: same ? (part.stats ?? null) : null };
+    }),
+    "files",
+  );
 }
 
 export function stagedMessage(

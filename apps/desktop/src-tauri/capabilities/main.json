@@ -336,6 +336,7 @@
     "allow-git-unstage",
     "allow-git-select-commit-tree",
     "allow-git-commit",
+    "allow-git-commit-tree-changes",
     "allow-git-push",
     "allow-git-rollback",
     "allow-git-head-message",

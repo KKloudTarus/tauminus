@@ -11,6 +11,7 @@ import type {
   GitDiffView,
   GitPushView,
   GitRefreshTriggerSpec,
+  GitStatusEntryView,
   GitStatusView,
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -55,6 +56,11 @@ export interface GitClient {
     review: GitBranchView,
     expectedTree?: string,
   ): Promise<GitCommitView>;
+  /**
+   * The files a commit of `tree` (from `selectCommitTree`) changes against
+   * HEAD, renames found. Read only; the index is not touched.
+   */
+  commitTreeChanges(projectId: string, tree: string): Promise<GitStatusEntryView[]>;
   /** Pushes the branch to its upstream; never forced. */
   push(projectId: string, review: GitBranchView): Promise<GitPushView>;
   /** Returns tracked files to HEAD; their local changes are lost. */
@@ -97,6 +103,7 @@ export const tauriGit: GitClient = {
     ),
   commit: (projectId, message, amend, review, expectedTree) =>
     unwrap(commands.gitCommit(projectId, message, amend, review, expectedTree ?? null)),
+  commitTreeChanges: (projectId, tree) => unwrap(commands.gitCommitTreeChanges(projectId, tree)),
   push: (projectId, review) => unwrap(commands.gitPush(projectId, review)),
   rollback: (projectId, paths, review) =>
     unwrap(commands.gitRollback(projectId, [...paths], review)).then(() => {}),

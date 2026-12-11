@@ -345,6 +345,7 @@ const COMMANDS: &[&str] = &[
     "git_unstage",
     "git_select_commit_tree",
     "git_commit",
+    "git_commit_tree_changes",
     "git_push",
     "git_rollback",
     "git_head_message",

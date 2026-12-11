@@ -604,6 +604,24 @@ pub(crate) async fn git_rollback(
         .map_err(CommandError::from)
 }
 
+/// The files a commit of `tree` (from `git_select_commit_tree`) changes
+/// against HEAD, for the commit draft to name. Read only.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_commit_tree_changes(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+    tree: String,
+) -> Result<Vec<GitStatusEntryView>, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    let entries = git
+        .commit_tree_changes(&id, &scope, &tree)
+        .await
+        .map_err(CommandError::from)?;
+    Ok(entries.into_iter().map(Into::into).collect())
+}
+
 /// The last commit's message, for an amend to start from.
 #[tauri::command]
 #[specta::specta]

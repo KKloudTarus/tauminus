@@ -420,6 +420,7 @@ macro_rules! registered_commands {
             git::git_unstage,
             git::git_select_commit_tree,
             git::git_commit,
+            git::git_commit_tree_changes,
             git::git_push,
             git::git_rollback,
             git::git_head_message,

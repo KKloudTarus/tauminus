@@ -244,6 +244,59 @@ it("lets the message Amend fills in win over a draft still reading the status", 
   await expect.element(messageField()).toHaveValue("Initial commit");
 });
 
+it("drafts only the files the proposed commit tree changes", async () => {
+  // a.txt and b.txt are staged; a.txt's working copy is back at HEAD.
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual", true);
+  const base = { origPath: null, exactPath: true, state: "modified" as const };
+  status.entries = [
+    { ...base, path: "a.txt", staged: true },
+    { ...base, path: "a.txt", staged: false },
+    { ...base, path: "b.txt", staged: true },
+  ];
+  vi.spyOn(git, "status").mockResolvedValue(status);
+  const trees = { before: "index", after: "proposed" };
+  const select = vi.spyOn(git, "selectCommitTree").mockResolvedValue(trees);
+  // The backend's list: staging a.txt's working copy leaves it as in HEAD.
+  const changes = vi
+    .spyOn(git, "commitTreeChanges")
+    .mockResolvedValue([{ ...base, path: "b.txt", staged: true }]);
+  await setup(git);
+  await box("a.txt").click();
+  await expect.element(box("a.txt")).toBeChecked();
+  await draftButton().click();
+  await expect.element(messageField()).toHaveValue("Update b.txt\n\n- Update b.txt");
+  expect(select).toHaveBeenCalledExactlyOnceWith(
+    "p",
+    ["a.txt"],
+    [],
+    status.reviewId,
+    expect.objectContaining({ name: "main" }),
+    null,
+  );
+  expect(changes).toHaveBeenCalledExactlyOnceWith("p", "proposed");
+});
+
+it("drops a draft whose tree arrives after the message was edited", async () => {
+  const git = await renameStaged();
+  await setup(git);
+  await expect.element(draftButton()).toBeEnabled();
+  let finish!: (value: Awaited<ReturnType<typeof git.commitTreeChanges>>) => void;
+  vi.spyOn(git, "commitTreeChanges").mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await draftButton().click();
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  await messageField().fill("Typed");
+  finish([]);
+  await expect.element(page.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  await expect.element(messageField()).toHaveValue("Typed");
+  expect(page.getByRole("alert").elements()).toHaveLength(0);
+});
+
 it("refuses to draft from a fresh status with new conflicts", async () => {
   const git = new FakeGitClient();
   const conflicted = await git.status("p", "manual", true);

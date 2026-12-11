@@ -63,6 +63,8 @@ export class FakeGitClient implements GitClient {
 
   readonly #projects = new Map<string, GitStatusView>();
   readonly #tracked = new Map<string, Set<string>>();
+  /** What each previewed commit tree changes against HEAD: its staged entries. */
+  readonly #trees = new Map<string, GitStatusEntryView[]>();
   /** The last commit message per project, for an amend. */
   #revision = 0;
   readonly #last = new Map<string, string>();
@@ -303,7 +305,27 @@ export class FakeGitClient implements GitClient {
     )
       throw changedIndex();
     if (expected) Object.assign(status, selected);
+    this.#trees.set(
+      trees.after,
+      selected.entries.filter(({ staged }) => staged),
+    );
     return trees;
+  }
+
+  /** The fake's tree is its staged entries, each one a change against HEAD. */
+  commitTreeChanges(projectId: string, tree: string): Promise<GitStatusEntryView[]> {
+    return Promise.resolve().then(() => {
+      this.#project(projectId);
+      const entries = this.#trees.get(tree);
+      if (!entries) throw invalid("Unknown commit tree");
+      return entries.map(({ path, origPath, state, exactPath }) => ({
+        path,
+        origPath,
+        state,
+        staged: true,
+        exactPath,
+      }));
+    });
   }
 
   commit(

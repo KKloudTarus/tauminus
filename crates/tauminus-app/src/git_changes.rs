@@ -15,7 +15,7 @@ use tauminus_domain::git_status::{
     GitStatus, GitStatusEntry, MAX_COMMIT_MESSAGE_BYTES, MAX_DIFF_BYTES, MAX_STATUS_BYTES,
     MAX_STATUS_ENTRIES, MAX_STDERR_BYTES, REFRESH_DEBOUNCE_MS, RefreshDirective, RefreshSchedule,
     RefreshTrigger, cap_stderr, is_not_a_repository, parse_diff_with_numstat, parse_status,
-    validate_commit_message, validate_repo_path,
+    parse_tree_changes, validate_commit_message, validate_repo_path,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
 use thiserror::Error;
@@ -727,6 +727,36 @@ impl GitChanges {
             GitHost::inspect(&*self.exec, &state, false)
                 .await?
                 .head_message()
+                .await
+        }
+        .await;
+        if let Err(error) = &result {
+            state.observe_error(error);
+        }
+        result.map_err(public_error)
+    }
+
+    /// The files a commit of `tree` changes against HEAD (the empty tree
+    /// before the first commit), renames found. `tree` comes from
+    /// [`Self::select_commit_tree`], so this names exactly what the Changes
+    /// panel's commit would record. Read only: the index is not touched.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid object id, more than
+    /// [`MAX_STATUS_ENTRIES`] files, or when Git cannot answer.
+    pub async fn commit_tree_changes(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        tree: &str,
+    ) -> Result<Vec<GitStatusEntry>, GitError> {
+        let state = self.project(id, scope)?;
+        let _operation = state.operation.lock().await;
+        state.check_scope()?;
+        let result = async {
+            GitHost::inspect(&*self.exec, &state, false)
+                .await?
+                .tree_changes(tree)
                 .await
         }
         .await;
@@ -3591,6 +3621,40 @@ impl<'a> GitHost<'a> {
         args.extend(paths.iter().map(String::as_str));
         let out = check(self.runner.read(&args, MAX_STATUS_BYTES).await?, true)?;
         Ok(parse_ignored(&out.stdout))
+    }
+
+    async fn tree_changes(&self, tree: &str) -> Result<Vec<GitStatusEntry>, GitError> {
+        let empty = self.repo().empty_tree;
+        if !valid_oid(tree, empty.len()) {
+            return Err(GitError::InvalidSelection);
+        }
+        let head = self.head().await?;
+        let out = check(
+            self.runner
+                .read(
+                    &[
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--name-status",
+                        "--find-renames",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        head.as_deref().unwrap_or(empty),
+                        tree,
+                        "--",
+                    ],
+                    MAX_STATUS_BYTES,
+                )
+                .await?,
+            false,
+        )?;
+        if out.truncated {
+            return Err(GitError::Unavailable(
+                "The proposed commit changes too many files to list".into(),
+            ));
+        }
+        Ok(parse_tree_changes(&out.stdout, false)?)
     }
 
     /// HEAD's full message, without its final newline; `None` before the first commit.

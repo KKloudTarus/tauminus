@@ -3,7 +3,7 @@
 
 import { expect, it } from "vitest";
 import type { GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
-import { draftIncludedMessage, stagedMessage } from "./staged-message.ts";
+import { draftIncludedMessage, draftRequest, stagedMessage } from "./staged-message.ts";
 
 const entry = (path: string): GitStatusEntryView => ({
   path,
@@ -33,29 +33,49 @@ it("keeps unusual names on their own line and bounds the draft for a large stage
   expect(stagedMessage([])).toBe("");
 });
 
-it("drafts what the commit takes: the staged part of a mixed file, a whole file without counts", () => {
+const fixture = (entries: GitStatusEntryView[]): GitStatusView => ({
+  reviewId: "fixture",
+  repoRoot: "/demo",
+  branch: { name: "main", oid: "1111111", upstream: null, detached: false, ahead: 0, behind: 0 },
+  entries,
+  truncated: false,
+  stale: false,
+});
+
+it("asks for the commit's index plan and keeps counts only for a single measured part", () => {
   const count = { binary: false, additions: 2, deletions: 1 };
-  const status: GitStatusView = {
-    reviewId: "fixture",
-    repoRoot: "/demo",
-    branch: { name: "main", oid: "1111111", upstream: null, detached: false, ahead: 0, behind: 0 },
-    entries: [
-      { ...entry("mixed.txt"), stats: count },
-      { ...entry("mixed.txt"), staged: false, stats: { ...count, additions: 9 } },
-      { ...entry("both.txt"), stats: count },
-      { ...entry("both.txt"), staged: false, stats: count },
-      { ...entry("left out.txt"), staged: false, stats: count },
-    ],
-    truncated: false,
-    stale: false,
-  };
+  const status = fixture([
+    { ...entry("mixed.txt"), stats: count },
+    { ...entry("mixed.txt"), staged: false, stats: { ...count, additions: 9 } },
+    { ...entry("both.txt"), stats: count },
+    { ...entry("both.txt"), staged: false, stats: count },
+    { ...entry("left out.txt"), staged: false, stats: count },
+    { ...entry("new.txt"), state: "untracked", staged: false, stats: count },
+  ]);
   // Left alone, the mixed file goes in with its staged part only.
-  expect(draftIncludedMessage(status, new Map([["both.txt", true]]))).toBe(
-    "Update 2 files\n\n- Update mixed.txt (+2, -1)\n- Update both.txt",
+  const request = draftRequest(
+    status,
+    new Map([
+      ["both.txt", true],
+      ["new.txt", true],
+    ]),
   );
-  expect(() => draftIncludedMessage(status, new Map([["mixed.txt", false]]))).not.toThrow();
-  expect(() =>
+  expect(request.plan).toEqual({ stage: ["both.txt", "new.txt"], unstage: [] });
+  expect(request.counted.map((part) => [part.path, part.staged])).toEqual([
+    ["mixed.txt", true],
+    ["new.txt", false],
+  ]);
+  // The backend names what the tree changes; a file Git adds keeps its count.
+  expect(
     draftIncludedMessage(
+      [entry("both.txt"), entry("mixed.txt"), { ...entry("new.txt"), state: "added" }],
+      request.counted,
+    ),
+  ).toBe(
+    "Update 3 files\n\n- Update both.txt\n- Update mixed.txt (+2, -1)\n- Add new.txt (+2, -1)",
+  );
+  expect(() =>
+    draftRequest(
       status,
       new Map([
         ["mixed.txt", false],
@@ -63,43 +83,30 @@ it("drafts what the commit takes: the staged part of a mixed file, a whole file 
       ]),
     ),
   ).toThrow("A complete set of included files without conflicts is required");
-  expect(() => draftIncludedMessage({ ...status, stale: true }, new Map())).toThrow();
+  expect(() => draftRequest({ ...status, stale: true }, new Map())).toThrow(
+    "A complete set of included files without conflicts is required",
+  );
 });
 
-it("names a whole file from HEAD to the working tree when both of its parts go in", () => {
-  const part = (
-    state: GitStatusEntryView["state"],
-    staged: boolean,
-    origPath: string | null = null,
-  ) => ({
-    ...entry("f.txt"),
-    state,
-    staged,
-    origPath,
-  });
-  const draft = (entries: GitStatusEntryView[]) =>
-    draftIncludedMessage(
-      {
-        reviewId: "fixture",
-        repoRoot: "/demo",
-        branch: { name: "main", oid: "1", upstream: null, detached: false, ahead: 0, behind: 0 },
-        entries: [...entries, { ...entry("other.txt") }],
-        truncated: false,
-        stale: false,
-      },
-      new Map([["f.txt", true]]),
-    );
-  expect(draft([part("added", true), part("modified", false)])).toContain("- Add f.txt");
-  expect(draft([part("renamed", true, "e.txt"), part("modified", false)])).toContain(
-    "- Rename e.txt to f.txt",
+it("names only what the proposed tree changes when a file's edits cancel", () => {
+  // a.txt: staged edit, working copy back at HEAD. Fully checked, it commits HEAD's contents.
+  const status = fixture([entry("a.txt"), { ...entry("a.txt"), staged: false }, entry("b.txt")]);
+  const request = draftRequest(status, new Map([["a.txt", true]]));
+  expect(request.plan).toEqual({ stage: ["a.txt"], unstage: [] });
+  expect(draftIncludedMessage([entry("b.txt")], request.counted)).toBe(
+    "Update b.txt\n\n- Update b.txt",
   );
-  expect(draft([part("renamed", true, "e.txt"), part("deleted", false)])).toContain(
-    "- Delete e.txt",
+  expect(() => draftIncludedMessage([], request.counted)).toThrow(
+    "The included files match the last commit. There is nothing to draft.",
   );
-  expect(draft([part("modified", true), part("deleted", false)])).toContain("- Delete f.txt");
-  expect(draft([part("modified", true), part("modified", false)])).toContain("- Update f.txt");
-  // Added, then deleted: the commit leaves it out.
-  expect(draft([part("added", true), part("deleted", false)])).toBe(
-    "Update other.txt\n\n- Update other.txt",
+});
+
+it("drops a count whose part names a different change than the tree", () => {
+  const counted = [{ ...entry("f.txt"), stats: { binary: false, additions: 3, deletions: 0 } }];
+  expect(draftIncludedMessage([{ ...entry("f.txt"), state: "deleted" }], counted)).toBe(
+    "Delete f.txt\n\n- Delete f.txt",
   );
+  expect(
+    draftIncludedMessage([{ ...entry("f.txt"), state: "renamed", origPath: "e.txt" }], counted),
+  ).toBe("Rename e.txt to f.txt\n\n- Rename e.txt to f.txt");
 });

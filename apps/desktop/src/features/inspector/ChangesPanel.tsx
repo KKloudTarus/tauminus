@@ -39,7 +39,7 @@ import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
 import { gitRoot } from "./git-root.ts";
-import { draftIncludedMessage } from "./staged-message.ts";
+import { draftIncludedMessage, draftRequest } from "./staged-message.ts";
 import { PullRequestDraft } from "./PullRequestDraft.tsx";
 import { FileIcon } from "./FileIcon.tsx";
 import {
@@ -196,8 +196,46 @@ export function ChangesPanel({
   const scroller = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
   const mutation = useRef(false);
-  /** The boxes when Draft commit message was asked for, until a fresh status answers it. */
-  const draftRequested = useRef<ReadonlyMap<string, boolean>>(undefined);
+  /**
+   * The boxes when Draft commit message was asked for, until the draft is
+   * written. Each fresh status starts the draft again and only the newest
+   * run writes; typing, Amend or another request drops it.
+   */
+  const draftRequested = useRef<{ boxes: ReadonlyMap<string, boolean>; run?: number }>(undefined);
+  /**
+   * Drafts from the tree the commit would record: the backend previews the
+   * index plan on a private index and lists what that tree changes against
+   * HEAD, so a file whose staged and working edits cancel is left out.
+   */
+  const writeDraft = useCallback(
+    async (next: GitStatusView, ticket: number) => {
+      const request = draftRequested.current;
+      if (!request) return;
+      request.run = ticket;
+      const current = () =>
+        mounted.current && draftRequested.current === request && request.run === ticket;
+      try {
+        const { plan, counted } = draftRequest(next, request.boxes);
+        const trees = await git.selectCommitTree(
+          project,
+          plan.stage,
+          plan.unstage,
+          next.reviewId,
+          next.branch,
+          null,
+        );
+        const changed = await git.commitTreeChanges(project, trees.after);
+        if (!current()) return;
+        draftRequested.current = undefined;
+        setMessage(draftIncludedMessage(changed, counted));
+      } catch (cause) {
+        if (!current()) return;
+        draftRequested.current = undefined;
+        setError(reason(cause));
+      }
+    },
+    [git, project],
+  );
   const refresh = useCallback(
     async (trigger: GitRefreshTriggerSpec, announce = false) => {
       const ticket = ++generation.current;
@@ -211,15 +249,7 @@ export function ChangesPanel({
           if (announce && !next.stale)
             notifyGitRefresh(project, trigger, { statusAlreadyRead: true });
           setError("");
-          const boxes = draftRequested.current;
-          if (boxes) {
-            draftRequested.current = undefined;
-            try {
-              setMessage(draftIncludedMessage(next, boxes));
-            } catch (cause) {
-              setError(reason(cause));
-            }
-          }
+          void writeDraft(next, ticket);
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
@@ -234,7 +264,7 @@ export function ChangesPanel({
         if (mounted.current && ticket === generation.current) setLoading(false);
       }
     },
-    [git, project, onUnavailable],
+    [git, project, onUnavailable, writeDraft],
   );
   useEffect(() => {
     mounted.current = true;
@@ -297,7 +327,7 @@ export function ChangesPanel({
           : "");
   const draft = () => {
     if (locked || draftReason) return;
-    draftRequested.current = picked;
+    draftRequested.current = { boxes: picked };
     void refresh("manual");
   };
   const current = rows.find((r) => r.key === selected);

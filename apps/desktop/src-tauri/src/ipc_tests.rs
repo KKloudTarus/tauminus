@@ -4502,6 +4502,127 @@ fn reviewed_commit_retry_pushes_one_tree_and_leaves_the_other_hunk_unstaged() {
     assert_eq!(std::fs::read(file).unwrap(), work.as_bytes());
 }
 
+/// Previews the commit of `stage` and lists what it changes against HEAD,
+/// checking that neither call writes the repository's index.
+fn draft_changes(
+    app: &App<tauri::test::MockRuntime>,
+    root: &std::path::Path,
+    project: &str,
+    stage: &[&str],
+) -> Vec<(String, Option<String>, String)> {
+    let shown = call(
+        app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let staged = run_test_git(root, &["diff", "--cached", "--name-status"]);
+    let trees = call(
+        app,
+        "git_select_commit_tree",
+        json!({"projectId": project, "review": shown["branch"],
+            "selection": {"stage": stage, "unstage": [], "statusId": shown["reviewId"], "expected": null}}),
+    )
+    .unwrap();
+    let changes = call(
+        app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": trees["after"]}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        run_test_git(root, &["diff", "--cached", "--name-status"]),
+        staged
+    );
+    let mut out: Vec<_> = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["staged"], true);
+            assert_eq!(entry["exactPath"], true);
+            (
+                entry["path"].as_str().unwrap().to_owned(),
+                entry["origPath"].as_str().map(str::to_owned),
+                entry["state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn commit_draft_names_only_files_the_proposed_tree_changes() {
+    let (app, scratch) = app("git-draft-tree");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(path), "base\n").unwrap();
+    }
+    run_test_git(&root, &["add", "a.txt", "b.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(path), "staged\n").unwrap();
+    }
+    run_test_git(&root, &["add", "a.txt", "b.txt"]);
+    // The working copy of a.txt goes back to HEAD; its staged edit stays.
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    // a.txt is fully checked, so the commit takes its working copy.
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["a.txt"]),
+        [("b.txt".to_owned(), None, "modified".to_owned())]
+    );
+    // Left alone, a.txt goes in with its staged part.
+    assert_eq!(
+        draft_changes(&app, &root, &project, &[]),
+        [
+            ("a.txt".to_owned(), None, "modified".to_owned()),
+            ("b.txt".to_owned(), None, "modified".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn commit_draft_names_added_deleted_and_renamed_files() {
+    let (app, scratch) = app("git-draft-kinds");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    let body = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    std::fs::write(root.join("old.txt"), body).unwrap();
+    std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
+    run_test_git(&root, &["add", "old.txt", "gone.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    run_test_git(&root, &["mv", "old.txt", "moved.txt"]);
+    run_test_git(&root, &["rm", "-q", "gone.txt"]);
+    std::fs::write(root.join("new.txt"), "hello\n").unwrap();
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["new.txt"]),
+        [
+            ("gone.txt".to_owned(), None, "deleted".to_owned()),
+            (
+                "moved.txt".to_owned(),
+                Some("old.txt".to_owned()),
+                "renamed".to_owned()
+            ),
+            ("new.txt".to_owned(), None, "added".to_owned()),
+        ]
+    );
+    let bad = call(
+        &app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": "HEAD"}),
+    )
+    .unwrap_err();
+    assert_eq!(bad["code"], "invalid_argument", "{bad}");
+}
+
 #[test]
 fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree() {
     let (app, scratch) = app("git-selected-tree");

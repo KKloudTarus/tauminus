@@ -1154,6 +1154,11 @@ export const commands = {
 	gitUnstage: (projectId: string, paths: string[], review: GitBranchView) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths, review })),
 	gitSelectCommitTree: (projectId: string, review: GitBranchView, selection: GitCommitSelection) => typedError<GitCommitTrees, CommandError>(__TAURI_INVOKE("git_select_commit_tree", { projectId, review, selection })),
 	gitCommit: (projectId: string, message: string, amend: boolean | null, review: GitBranchView, expectedTree: string | null) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message, amend, review, expectedTree })),
+	/**
+	 *  The files a commit of `tree` (from `git_select_commit_tree`) changes
+	 *  against HEAD, for the commit draft to name. Read only.
+	 */
+	gitCommitTreeChanges: (projectId: string, tree: string) => typedError<GitStatusEntryView_Serialize[], CommandError>(__TAURI_INVOKE("git_commit_tree_changes", { projectId, tree })),
 	/**  Pushes the current branch to its upstream, never forced. */
 	gitPush: (projectId: string, review: GitBranchView) => typedError<GitPushView, CommandError>(__TAURI_INVOKE("git_push", { projectId, review })),
 	/**  Returns tracked files to HEAD; their local changes are lost. */
