@@ -24,3 +24,10 @@ mkdir "$TAUMINUS_HUB_PGHOST"
     -o "-k $TAUMINUS_HUB_PGHOST -p $TAUMINUS_HUB_PGPORT -c listen_addresses=''" -w start
 "$bin/createdb" -h "$TAUMINUS_HUB_PGHOST" -p "$TAUMINUS_HUB_PGPORT" -U "$TAUMINUS_HUB_PGUSER" "$TAUMINUS_HUB_PGDATABASE"
 cargo test --locked -p tauminus-hub --test postgres_receiver -- --ignored --test-threads=1
+# The release transaction must still see a rights change committed while
+# waiting for the vault lock when the database defaults to a fixed snapshot.
+"$bin/psql" -X -v ON_ERROR_STOP=1 -h "$TAUMINUS_HUB_PGHOST" -p "$TAUMINUS_HUB_PGPORT" \
+    -U "$TAUMINUS_HUB_PGUSER" -d "$TAUMINUS_HUB_PGDATABASE" \
+    -c "ALTER DATABASE tauminus_hub_test SET default_transaction_isolation TO 'repeatable read'"
+cargo test --locked -p tauminus-hub --test postgres_receiver \
+    team_logs_receiver::queued_export_rechecks_action_after_downgrade -- --ignored --exact --test-threads=1

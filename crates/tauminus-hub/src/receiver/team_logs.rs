@@ -4,7 +4,7 @@
 //! Storage and release of signed, encrypted team recordings. The transport
 //! supplies the principal after authenticating the member and enrolled device.
 
-use postgres::{Client, Transaction};
+use postgres::{Client, IsolationLevel, Transaction};
 use tauminus_team::{DeviceId, Hash, Log, Role, SealedTeamLog, UserId, VaultId};
 
 use super::{Error, LOCK, checkpoint, current, database, read_envelope};
@@ -32,7 +32,12 @@ pub enum Grant {
 }
 
 fn locked<'a>(db: &'a mut Client, log: &Log) -> Result<Transaction<'a>, Error> {
-    let mut tx = db.transaction()?;
+    // The ACL is a separate row. Its read needs a fresh snapshot after
+    // acquiring the vault lock, even if the server default is stricter.
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
     let row = tx.query_one(LOCK, &[&&log.vault().0[..]])?;
     if checkpoint(&row)? != log.invite() {
         return Err("team membership changed during this request".into());
@@ -66,7 +71,9 @@ pub(crate) fn put() -> Result<(), Error> {
     let mut tx = locked(&mut db, &log)?;
     tx.execute(
         "INSERT INTO tauminus_hub.team_log_versions(vault,digest,envelope)
-                VALUES ($1,$2,$3) ON CONFLICT (vault,digest) DO NOTHING",
+                VALUES ($1,$2,$3) ON CONFLICT (vault,digest) DO UPDATE
+                SET envelope=EXCLUDED.envelope
+                WHERE team_log_versions.envelope <> EXCLUDED.envelope",
         &[&&header.vault.0[..], &&record.digest()[..], &bytes],
     )?;
     tx.commit()?;

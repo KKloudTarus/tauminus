@@ -244,6 +244,20 @@ fn read_and_export_bind_member_device_vault_version_and_record_format() {
         denied(&b, first.digest(), Action::View, log, &keys);
         denied(&b, first.digest(), Action::Export, log, &keys);
     }
+    // A successful retry must make the genuine version available. The
+    // ordinary duplicate after the repair must return the same bytes.
+    for _ in 0..2 {
+        ok(&invoke(&["put-team-log"], &first.to_bytes()));
+        accepts(&b, &first, Action::View, log, &keys, b"team fixture one");
+        let persisted: Vec<u8> = db
+            .query_one(
+                "SELECT envelope FROM tauminus_hub.team_log_versions WHERE vault=$1 AND digest=$2",
+                &[&&vault.0[..], &&first.digest()[..]],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(persisted, first.to_bytes());
+    }
     set_access(&a, b.device, Grant::None).unwrap();
     denied(&b, second.digest(), Action::View, log, &keys);
     denied(&b, second.digest(), Action::Export, log, &keys);
