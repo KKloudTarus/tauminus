@@ -2628,6 +2628,13 @@ fn remote_words(
         words.push("-u".to_owned());
         words.push(name.trim_end_matches('*').to_owned());
     }
+    // A remote command line can be read by other accounts on the host, in
+    // its process list. A secret goes on standard input or not to a host.
+    if let Some((name, _)) = request.env.iter().find(|(name, _)| secret_variable(name)) {
+        return Err(ExecError::Spawn(format!(
+            "{name} holds a secret and is never put on a remote command line"
+        )));
+    }
     for (name, value) in &request.env {
         if !(comparison && name == "GIT_INDEX_FILE"
             || untracked && matches!(name.as_str(), "GIT_INDEX_FILE" | "GIT_OBJECT_DIRECTORY"))
@@ -2637,6 +2644,15 @@ fn remote_words(
     }
     words.extend(request.argv.iter().cloned());
     Ok((words, scrub_git_config, extended))
+}
+
+/// Whether a variable named `name` holds a secret by its name: a forge token
+/// or any `*_TOKEN`, `*_API_KEY` or `*_SECRET`. O(1).
+fn secret_variable(name: &str) -> bool {
+    matches!(name, "GH_TOKEN" | "LINEAR_API_KEY")
+        || ["_TOKEN", "_API_KEY", "_SECRET"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 /// Use control-free argv words for the login shell. The inner POSIX shell

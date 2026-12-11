@@ -6708,3 +6708,35 @@ async fn a_plain_agent_gets_its_complete_data_before_its_pty() {
     );
     assert_eq!(r.conn.agent_ptys.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_secret_variable_is_never_put_on_a_remote_command_line() {
+    const SECRET: &str = "fixture-remote-secret-5";
+    for name in [
+        "GH_TOKEN",
+        "LINEAR_API_KEY",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "AWS_SECRET",
+    ] {
+        for extended in [false, true] {
+            let mut request = ExecRequest::new(vec!["gh".into(), "api".into()]);
+            if extended {
+                request = request.with_stdin(b"input".to_vec());
+            }
+            request.env.push((name.into(), SECRET.into()));
+            let refused = remote_command(&request).unwrap_err();
+            assert!(
+                matches!(&refused, ExecError::Spawn(why) if why.contains(name)),
+                "{name}: {refused:?}"
+            );
+            assert!(!refused.to_string().contains(SECRET));
+        }
+    }
+    // Other variables still travel as before.
+    let mut request = ExecRequest::new(vec!["gh".into()]);
+    request.env.push(("GH_PROMPT_DISABLED".into(), "1".into()));
+    request.env.push(("TOKEN_FILE".into(), "path".into()));
+    let command = remote_command(&request).unwrap();
+    assert!(command.contains("'GH_PROMPT_DISABLED=1'"), "{command}");
+}
