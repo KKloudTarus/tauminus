@@ -113,7 +113,6 @@ export interface ProjectsClient {
     approved: string | null,
   ): Promise<string>;
   taskPullRequestText(selection: TaskCheckoutSelection, base: string): Promise<string>;
-  taskReviewFeedback(selection: TaskCheckoutSelection, head: string, pr: string): Promise<string>;
   taskPortInUse(selection: TaskCheckoutSelection, port: number): Promise<boolean>;
   taskStatus(selection: TaskCheckoutSelection): Promise<GitStatusView>;
   taskDiff(
@@ -223,8 +222,6 @@ export const tauriProjects: ProjectsClient = {
   taskPullRequestText: (selection, base) =>
     unwrap(commands.projectTaskPullRequestText(selection, base)),
   taskPortInUse: (selection, port) => unwrap(commands.projectTaskPortInUse(selection, port)),
-  taskReviewFeedback: (selection, head, pr) =>
-    unwrap(commands.projectTaskReviewFeedback(selection, head, pr)),
   taskStatus: (selection) => unwrap(commands.projectTaskStatus(selection)),
   taskDiff: (selection, path, scope) => unwrap(commands.projectTaskDiff(selection, path, scope)),
   worktreeSetup: (id, expectedPath, expectedHost, githubSource) =>

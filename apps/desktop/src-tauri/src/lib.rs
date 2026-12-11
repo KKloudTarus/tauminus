@@ -186,7 +186,6 @@ macro_rules! registered_commands {
             projects::project_task_branch_action,
             projects::project_task_conflict_resolution::<tauri::Wry>,
             projects::project_task_pull_request_text,
-            projects::project_task_review_feedback,
             projects::project_forge,
             projects::forge_avatar,
             projects::project_browse,

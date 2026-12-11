@@ -326,7 +326,6 @@ export const commands = {
 	projectTaskBranchAction: (selection: TaskCheckoutSelection, destination: string | null, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_branch_action", { selection, destination, approved })),
 	projectTaskConflictResolution: (selection: TaskCheckoutSelection, path: string, approved: string | null) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_conflict_resolution", { selection, path, approved })),
 	projectTaskPullRequestText: (selection: TaskCheckoutSelection, base: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_pull_request_text", { selection, base })),
-	projectTaskReviewFeedback: (selection: TaskCheckoutSelection, head: string, pr: string) => typedError<string, CommandError>(__TAURI_INVOKE("project_task_review_feedback", { selection, head, pr })),
 	/**
 	 *  The forge of the project's `origin` remote, and the owner for GitHub.
 	 *  On a saved host it asks only over a connection already open. A GitHub

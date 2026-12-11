@@ -10,8 +10,6 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod review_feedback;
-
 use tauminus_domain::git_status::{DiffScope, FileDiff, GitStatus};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 use thiserror::Error;
@@ -321,16 +319,6 @@ pub enum TaskWorktreeError {
     /// The vault record chosen for the issue reader cannot be used now.
     #[error(transparent)]
     ForgeCredential(#[from] crate::forge_credentials::ForgeCredentialError),
-    #[error("Enter a GitHub pull request number or URL.")]
-    ReviewInput,
-    #[error("The selected checkout needs a GitHub origin to read review feedback.")]
-    ReviewOrigin,
-    #[error(
-        "The pull request does not match this checkout and commit. Refresh the task and check the PR."
-    )]
-    ReviewChanged,
-    #[error("Could not read GitHub review feedback. Check the PR and GitHub CLI access.")]
-    ReviewRead,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]

@@ -1069,7 +1069,7 @@ pub(crate) async fn project_task_committed_file(
         .map_err(Into::into)
 }
 
-/// Review feedback and the service port check read this computer's GitHub CLI and ports.
+/// The service port check reads this computer's ports.
 fn local_only(
     task: tauminus_app::TaskCheckout,
 ) -> Result<tauminus_app::TaskCheckout, CommandError> {
@@ -1080,27 +1080,6 @@ fn local_only(
             "This action is available for task checkouts on this computer.",
         ))
     }
-}
-
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn project_task_review_feedback(
-    state: State<'_, ProjectsState>,
-    selection: TaskCheckoutSelection,
-    head: String,
-    pr: String,
-) -> Result<String, CommandError> {
-    let projects = state.projects()?;
-    local_only(selection.resolve(&state).await?)?
-        .review_feedback(
-            projects,
-            &selection.project_path,
-            &selection.branch,
-            &head,
-            &pr,
-        )
-        .await
-        .map_err(forge_read_error)
 }
 
 #[tauri::command]

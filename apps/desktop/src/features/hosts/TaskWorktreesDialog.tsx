@@ -5,7 +5,6 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { TaskServicePort } from "./TaskServicePort.tsx";
 import { CompareTaskWorktrees } from "./CompareTaskWorktrees.tsx";
-import { TaskReviewFeedback } from "./TaskReviewFeedback.tsx";
 import { PullRequestDraft } from "@/features/inspector/PullRequestDraft.tsx";
 import { TaskFileReview } from "./TaskFileReview.tsx";
 import { TaskCommitDraft } from "./TaskCommitDraft.tsx";
@@ -695,14 +694,6 @@ export function TaskWorktreeDetails({
         <output>Reading changes…</output>
       ) : (
         <>
-          {project.host === null && status.branch.oid && !status.stale && (
-            <TaskReviewFeedback
-              key={JSON.stringify([selection, status.branch.oid])}
-              shell={shell}
-              selection={selection}
-              head={status.branch.oid}
-            />
-          )}
           {status.branch.oid && !status.stale && (
             <PullRequestDraft
               key={status.branch.oid}
