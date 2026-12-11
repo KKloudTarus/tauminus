@@ -339,7 +339,7 @@ function FlyoutRow({
   const button = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState(false);
   return (
-    <div data-flyout-item className="group flex min-w-0 items-center">
+    <div data-flyout-item className="tm-flyout-item group flex min-w-0 items-center">
       {renaming ? (
         <TabRenameField
           className="ml-7 w-full"
