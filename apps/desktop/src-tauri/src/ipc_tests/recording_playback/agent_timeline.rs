@@ -14,6 +14,10 @@ use crate::agents::{AgentKeyView, AgentsState, app_with_test_agents};
 use crate::ipc_tests::{attach_terminal, call, git_test_project, init_test_git};
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn only_the_attached_launch_and_current_journal_reach_the_sealed_recording() {
     let (app, scratch) = app_with_test_agents("recorded-agent-journal");
     call(
@@ -158,7 +162,7 @@ fn only_the_attached_launch_and_current_journal_reach_the_sealed_recording() {
         if index == 0 {
             assert_eq!(markers, ["tauminus:tool:Read"]);
         } else {
-            assert!(markers.is_empty());
+            assert_eq!(markers, Vec::<&str>::new());
         }
     }
 }

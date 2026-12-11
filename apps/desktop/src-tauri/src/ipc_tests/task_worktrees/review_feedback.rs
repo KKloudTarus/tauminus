@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 
 /// Give only this test's subprocess a fixture gh; other parallel tests keep their own PATH.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
 fn task_feedback_verifies_checkout_project_and_pull_request_head() {
     const FIXTURE: &str = "TAUMINUS_REVIEW_FEEDBACK_FIXTURE";
     let Some(folder) = std::env::var_os(FIXTURE) else {

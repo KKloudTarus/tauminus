@@ -23,6 +23,10 @@ fn github_issue_selection_keeps_its_repository_and_checkout_through_creation() {
     );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
 fn with_github_fixture(test: &str, run: impl FnOnce()) {
     const FIXTURE: &str = "TAUMINUS_GITHUB_ISSUE_FIXTURE";
     if std::env::var_os(FIXTURE).is_none() {
@@ -341,7 +345,7 @@ fn exercise_creation(configured: bool, run_setup: bool) {
     let untouched = |roots: [&Path; 2]| {
         assert!(!created.exists());
         for path in roots {
-            assert!(run_test_git(path, &["branch", "--list", "task/gh-71"]).is_empty());
+            assert_eq!(run_test_git(path, &["branch", "--list", "task/gh-71"]), b"");
             assert!(!path.join("setup.cwd").exists());
         }
     };
@@ -437,7 +441,10 @@ fn exercise_creation(configured: bool, run_setup: bool) {
         run_test_git(root, &["rev-parse", "refs/heads/task/gh-71"]),
         run_test_git(&created, &["rev-parse", "HEAD"])
     );
-    assert!(run_test_git(&replacement, &["branch", "--list", "task/gh-71"]).is_empty());
+    assert_eq!(
+        run_test_git(&replacement, &["branch", "--list", "task/gh-71"]),
+        b""
+    );
     assert!(created.join("tracked.txt").is_file());
     if run_setup {
         assert_eq!(
@@ -546,6 +553,10 @@ fn create_from_review(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn exercise_setup_origin() {
     let f = RemovalFixture::new("github-setup-origin");
     let root = &f.root;

@@ -208,6 +208,14 @@ fn only_the_selected_agent_pane_receives_the_prepared_line_note() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn task_committed_line_paste_reaches_only_its_checkout_writer() {
     let (app, scratch) = super::app("task-note-writers");
     let folder = scratch.0.join("notes");
@@ -327,7 +335,7 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
     };
     assert_eq!(write(1)["kind"], "skipped");
     for (_, file) in [&parent, &sibling, &selected] {
-        assert!(std::fs::read(file).unwrap().is_empty());
+        assert_eq!(std::fs::read(file).unwrap(), b"");
     }
     assert_eq!(write(2)["kind"], "allowed");
     let start = std::time::Instant::now();
@@ -342,6 +350,6 @@ fn task_committed_line_paste_reaches_only_its_checkout_writer() {
         call(&app, "session_close", json!({"id": session})).unwrap();
     }
     assert_eq!(std::fs::read(selected.1).unwrap(), payload.as_bytes());
-    assert!(std::fs::read(parent.1).unwrap().is_empty());
-    assert!(std::fs::read(sibling.1).unwrap().is_empty());
+    assert_eq!(std::fs::read(parent.1).unwrap(), b"");
+    assert_eq!(std::fs::read(sibling.1).unwrap(), b"");
 }

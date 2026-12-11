@@ -462,6 +462,13 @@ fn project_id(id: &str) -> Result<ProjectId, CommandError> {
     ProjectId::parse(id).map_err(invalid)
 }
 
+/// One page of issues: the source it was read from, each issue's URL and title, and where the
+/// next page starts (a cursor, or whether there is one).
+type IssuePage<Next> = (String, Vec<(String, String)>, Next);
+
+/// The checkout source a setup review read, and the commands it would run.
+type SetupReview = (String, Option<Vec<Vec<String>>>);
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn projects_list(
@@ -671,7 +678,7 @@ pub(crate) async fn project_linear_issues(
     expected_path: String,
     expected_project: Option<String>,
     after: Option<String>,
-) -> Result<(String, Vec<(String, String)>, Option<String>), CommandError> {
+) -> Result<IssuePage<Option<String>>, CommandError> {
     state
         .projects()?
         .linear_issues(
@@ -691,7 +698,7 @@ pub(crate) async fn project_github_issues(
     id: String,
     expected_path: String,
     page: u32,
-) -> Result<(String, Vec<(String, String)>, bool), CommandError> {
+) -> Result<IssuePage<bool>, CommandError> {
     state
         .projects()?
         .github_issues(&project_id(&id)?, &expected_path, page)
@@ -763,7 +770,7 @@ pub(crate) async fn project_worktree_setup(
     expected_path: String,
     expected_host: Option<String>,
     github_source: Option<String>,
-) -> Result<(String, Option<Vec<Vec<String>>>), CommandError> {
+) -> Result<SetupReview, CommandError> {
     if let Some(host) = expected_host {
         if github_source.is_some() {
             return Err(invalid("Select a GitHub issue from this project again."));

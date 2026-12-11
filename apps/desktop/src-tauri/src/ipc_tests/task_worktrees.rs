@@ -28,6 +28,10 @@ mod ssh_actions;
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
 fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replacement() {
     // The foreground CLI is an inert program reporting its own cwd.
     let fixture = RemovalFixture::new("task-agent-cwd");
@@ -76,6 +80,10 @@ fn selected_task_agent_runs_once_in_the_registered_checkout_and_refuses_a_replac
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
 fn admitted_task_agent_checks_the_branch_from_its_working_directory() {
     let fixture = RemovalFixture::new("task-agent-branch");
     let path = Path::new(fixture.tree["path"].as_str().unwrap());
@@ -171,6 +179,14 @@ git rev-parse --path-format=absolute --show-toplevel --git-path index --symbolic
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn reftable_task_launch_checks_the_selected_branch_and_receiver() {
     let Some(f) = RemovalFixture::with_ref_format("reftable-task-agent", Some("reftable")) else {
         return;
@@ -274,14 +290,14 @@ fn reftable_task_launch_checks_the_selected_branch_and_receiver() {
     // Exercise a request that already passed project selection before the switch.
     #[cfg(unix)]
     {
-        let argv = reviewed.posix_argv(&[
+        let pinned = reviewed.posix_argv(&[
             "/bin/sh".into(),
             "-c".into(),
             "echo stale >> receiver".into(),
         ]);
         assert_eq!(
-            std::process::Command::new(&argv[0])
-                .args(&argv[1..])
+            std::process::Command::new(&pinned[0])
+                .args(&pinned[1..])
                 .current_dir(path)
                 .status()
                 .unwrap()
@@ -368,7 +384,25 @@ fn task_interpreters_confirm_the_selected_program_before_opening_a_session() {
     }
 }
 
+/// A loopback Git daemon, killed and reaped when dropped.
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs() {
     let f = RemovalFixture::new("task-branch-actions");
     let checkout = Path::new(f.tree["path"].as_str().unwrap());
@@ -439,13 +473,6 @@ fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs()
         .local_addr()
         .unwrap()
         .port();
-    struct Daemon(std::process::Child);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     // `git daemon` runs `git-daemon` as its child, which outlives a kill of `git`: start the
     // daemon itself, so the kill and wait in `Drop` reach it.
     let exec_path = String::from_utf8(run_test_git(checkout, &["--exec-path"])).unwrap();
@@ -575,7 +602,7 @@ fn reviewed_task_conflict_protected_files_show_only_metadata() {
     }
     write_task_index(checkout, &records);
     let before = run_test_git(checkout, &["ls-files", "-u"]);
-    assert!(!before.is_empty());
+    assert_ne!(before, b"");
     let status = call(
         &f.app,
         "project_task_status",
@@ -679,7 +706,10 @@ fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
         run_test_git(checkout, &["show", ":large/file-1599.txt"]),
         b"saved resolution\n"
     );
-    assert!(run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]).is_empty());
+    assert_eq!(
+        run_test_git(checkout, &["ls-files", "-u", "--", "tracked.txt"]),
+        b""
+    );
     assert_eq!(
         run_test_git(checkout, &["show", ":tracked.txt"]),
         b"changed resolution\r\n"
@@ -699,6 +729,10 @@ fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
     let f = RemovalFixture::new("task-setup-consent");
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
@@ -832,6 +866,10 @@ fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() 
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
 fn project_worktree_setup_ignores_another_repositories_git_environment() {
     const REENTRY: &str = "TAUMINUS_TEST_WORKTREE_SETUP_ENV_CHILD";
     if let Some(root) = std::env::var_os(REENTRY) {
@@ -929,6 +967,10 @@ fn project_task_port_observes_a_real_loopback_conflict_for_the_selected_checkout
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn reviewed_committed_task_patches_read_two_clean_branches_and_refuse_sensitive_content() {
     let fixture = RemovalFixture::new("task-committed-patches");
     run_test_git(&fixture.root, &["branch", "comparison-base"]);
@@ -1323,6 +1365,10 @@ fn reviewed_committed_task_patch_refuses_a_base_that_moves_during_the_read() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn project_task_changes_read_the_selected_checkout_and_reject_its_replacement() {
     let fixture = RemovalFixture::new("task-changes-scope");
     let checkout = Path::new(fixture.tree["path"].as_str().unwrap());
@@ -1726,7 +1772,7 @@ fn project_task_worktree_removal_refuses_changes_hidden_by_index_flags() {
     ] {
         run_test_git(path, &["update-index", set, "tracked.txt"]);
         std::fs::write(path.join("tracked.txt"), b"hidden change").unwrap();
-        assert!(run_test_git(path, &["status", "--porcelain"]).is_empty());
+        assert_eq!(run_test_git(path, &["status", "--porcelain"]), b"");
         let error = fixture.remove(&fixture.tree).unwrap_err();
         assert!(
             error["message"].as_str().unwrap().contains("index flags"),
@@ -1751,6 +1797,14 @@ impl RemovalFixture {
         Self::with_ref_format(label, None).expect("ordinary Git fixture")
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a synchronous test, with no async runtime to block"
+    )]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a fixture this Git cannot make says why its test does nothing"
+    )]
     fn with_ref_format(label: &str, format: Option<&str>) -> Option<Self> {
         let (app, scratch) = app(label);
         let root = scratch.0.join("notes");
@@ -2358,19 +2412,33 @@ fn saved_project_ownership_orders_task_checkout_against_other_windows() {
                 error.to_string().contains("Reopen Task worktrees"),
                 "{error}"
             );
-            assert!(run_test_git(&root, &["branch", "--list", "task/review"]).is_empty());
+            assert_eq!(
+                run_test_git(&root, &["branch", "--list", "task/review"]),
+                b""
+            );
             assert!(!target.exists());
             if !remove {
                 call(&app, "project_remove", json!({"id":id.as_str()})).unwrap();
             }
         }
-        assert!(run_test_git(&replacement, &["branch", "--list", "task/review"]).is_empty());
+        assert_eq!(
+            run_test_git(&replacement, &["branch", "--list", "task/review"]),
+            b""
+        );
         assert!(!physical.join("replacement-task-review").exists());
     }
 }
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a synchronous test, with no async runtime to block"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario through the IPC commands, checked step by step"
+)]
 fn linear_picker_uses_the_selected_project_and_rechecks_before_creation() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -2433,7 +2501,7 @@ cat "$dir/response"
     let page = |next: bool, issues: serde_json::Value| json!({"data":{"project":{"id":ID,"issues":{"nodes":issues,"pageInfo":{"hasNextPage":next,"endCursor":"next+/="}}}}});
     let item = |key: &str, kind: &str| json!({"identifier":key,"title":"Fix wrapped lines","url":format!("https://linear.app/octo/issue/{key}/title?api_key=fixture-cli-secret"),"state":{"type":kind},"irrelevant":"fixture-cli-secret"});
     let answer = |value: serde_json::Value| {
-        std::fs::write(tool_dir.join("response"), value.to_string()).unwrap()
+        std::fs::write(tool_dir.join("response"), value.to_string()).unwrap();
     };
     answer(page(
         true,
@@ -2497,7 +2565,10 @@ cat "$dir/response"
         )
     };
     assert!(create().is_err());
-    assert!(run_test_git(&f.root, &["branch", "--list", "task/eng-10"]).is_empty());
+    assert_eq!(
+        run_test_git(&f.root, &["branch", "--list", "task/eng-10"]),
+        b""
+    );
     run_test_git(
         &f.root,
         &["config", "--local", "tauminus.linearProject", ID],

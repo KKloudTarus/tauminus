@@ -227,7 +227,8 @@ impl Start {
 #[specta::specta]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Tauri injects separate services and terminal channels"
+    clippy::too_many_lines,
+    reason = "Tauri injects separate services and terminal channels, and the open checks each before the launch"
 )]
 pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
