@@ -14,6 +14,7 @@ import type { Workbench } from "@/app/workbench.ts";
 import { HookEntries } from "./HookEntries.tsx";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import {
+  type KeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -67,6 +68,7 @@ import { HostInventoryExport } from "./HostInventoryExport.tsx";
 import { ProfileBackup, UnmatchedHostSettings } from "./ProfileBackup.tsx";
 import { SavedItemExport } from "./SavedItemExport.tsx";
 import { AgentInventory } from "./AgentInventory.tsx";
+import { tmuxUnavailable, useAgentInventory } from "./use-agent-inventory.ts";
 import { LocalAgentDefault } from "./LocalAgentDefault.tsx";
 import { EnvironmentPanel } from "./EnvironmentPanel.tsx";
 import { SectionHead } from "./parts.tsx";
@@ -76,6 +78,7 @@ import { CATALOG, catalogForTray, type Entry, GROUPS, type GroupId } from "./cat
 import { readKeymap } from "./readers.ts";
 import { groupLabel, searchEntries, SUGGESTIONS } from "./search.ts";
 import { SettingRow } from "./SettingRow.tsx";
+import { AgentRuntimeSetting } from "./AgentRuntimeSetting.tsx";
 import { type ShortcutsSetup, ShortcutsPage } from "./ShortcutsPage.tsx";
 import { isStale, runSettled } from "./write.ts";
 import { TAG_COLOR_SETTING, TAG_SETTING } from "@/features/hosts/host-tag.ts";
@@ -274,6 +277,21 @@ export function SettingsDialog({
   const askKey = `${hostId ?? ""}\u0000${group}`;
   const asking = askingFor === askKey;
   const setAsking = (on: boolean) => setAskingFor(on ? askKey : undefined);
+  const cancelResetOnEscape = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setAsking(false);
+    }
+  };
+  const cancelReset = useRef<HTMLButtonElement>(null);
+  const resetButton = useRef<HTMLButtonElement>(null);
+  const previousReset = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (asking) cancelReset.current?.focus();
+    else if (previousReset.current === askKey) resetButton.current?.focus();
+    previousReset.current = asking ? askKey : undefined;
+  }, [asking, askKey]);
 
   // Opening Settings again while it is open moves to the group and host asked for.
   const [seen, setSeen] = useState({ group: initialGroup, host: initialHost });
@@ -476,13 +494,15 @@ export function SettingsDialog({
     );
   };
 
-  const override = (entry: Entry) => {
+  const override = (entry: Entry, initial?: SettingValue) => {
     const view = byId.get(entry.id);
     if (!view || hostId === undefined) return;
     const key = pendKey(hostId, entry.id);
     clearError(key);
     const forHost = hostId;
-    send(forHost, () => client.override(forHost, entry.id, settingFromSpec(view.value))).then(
+    send(forHost, () =>
+      client.override(forHost, entry.id, initial ?? settingFromSpec(view.value)),
+    ).then(
       (list) => {
         if (list.find((v) => v.id === entry.id)?.source !== "host") {
           fail(key, new Error("the store was busy and did not take the change"));
@@ -581,10 +601,19 @@ export function SettingsDialog({
     const results = await Promise.all(
       batch.map(async ([key, p]) => {
         try {
-          const list = await send(p.host, () => write(p.id, p.value, p.host));
+          const list = await send(p.host, async () => {
+            if (p.host !== undefined && p.id === "agents.defaultRuntime" && p.value === "tmux") {
+              const reason = tmuxUnavailable(
+                await agentInventory.preflight?.readRuntimeInventory(p.host),
+              );
+              if (reason) throw new Error(reason);
+            }
+            return write(p.id, p.value, p.host);
+          });
           if (stored(list, p.id) !== p.value) {
             throw new Error("the store was busy and did not take the change");
           }
+          clearError(key);
           const view = list.find((v) => v.id === p.id);
           if (view?.apply === "restart") notes.add("restart Tauminus");
           if (view?.apply === "reconnect") notes.add("reconnect");
@@ -683,23 +712,42 @@ export function SettingsDialog({
   const matches = useMemo(() => searchEntries(catalog, query), [catalog, query]);
   const shownMatches = matches.filter(scopable);
   const hiddenMatches = matches.length - shownMatches.length;
+  const showsAgentInventory = searching
+    ? hostScope !== undefined &&
+      host?.ssh !== false &&
+      shownMatches.some((entry) => entry.id === "agents.defaultRuntime")
+    : group === "agents";
+  const agentInventory = useAgentInventory(
+    preflight,
+    hostId ?? null,
+    Boolean(views && showsAgentInventory),
+  );
 
   const row = (entry: Entry) => {
     const key = pendKey(hostId, entry.id);
-    return (
-      <SettingRow
-        key={entry.id}
-        entry={entry}
-        view={byId.get(entry.id)}
-        host={hostScope}
-        pending={pending[key]?.value}
-        error={errors[key]}
-        fontAvailable={fontAvailable}
-        onChange={(v) => change(entry, v)}
-        onOverride={() => override(entry)}
-        onUseApp={() => clearHostOverride(entry)}
-      />
-    );
+    const props = {
+      entry,
+      view: byId.get(entry.id),
+      host: hostScope,
+      pending: pending[key]?.value,
+      error: errors[key],
+      fontAvailable,
+      onChange: (v: SettingValue) => change(entry, v),
+      onOverride: () => override(entry),
+      onUseApp: () => clearHostOverride(entry),
+    };
+    if (entry.id === "agents.defaultRuntime") {
+      return (
+        <AgentRuntimeSetting
+          key={entry.id}
+          {...props}
+          ssh={host?.ssh}
+          check={agentInventory}
+          overridePlain={() => override(entry, "plain")}
+        />
+      );
+    }
+    return <SettingRow key={entry.id} {...props} />;
   };
 
   const goto = (g: GroupId) => {
@@ -813,10 +861,20 @@ export function SettingsDialog({
             asking ? (
               <fieldset className="tm-set-confirm" aria-label="Confirm reset">
                 <span>{what}?</span>
-                <Button size="sm" data-autofocus onClick={() => setAsking(false)}>
+                <Button
+                  size="sm"
+                  ref={cancelReset}
+                  onKeyDown={cancelResetOnEscape}
+                  onClick={() => setAsking(false)}
+                >
                   Cancel
                 </Button>
-                <Button size="sm" variant="danger" onClick={() => resetGroup(group)}>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onKeyDown={cancelResetOnEscape}
+                  onClick={() => resetGroup(group)}
+                >
                   Reset
                 </Button>
               </fieldset>
@@ -825,6 +883,7 @@ export function SettingsDialog({
                 size="sm"
                 variant="ghost"
                 className="tm-set-reset"
+                ref={resetButton}
                 icon={<Undo />}
                 disabled={n === 0}
                 {...(n === 0 ? { reason: "Nothing changed in this group" } : {})}
@@ -890,23 +949,22 @@ export function SettingsDialog({
             </section>
             {preflight && (
               <AgentInventory
-                key={hostId ?? "local"}
-                client={preflight}
+                key={`inventory-${hostId ?? ""}`}
+                check={agentInventory}
                 agents={agents}
-                host={hostId ?? null}
                 online={host?.ssh !== false && host?.online !== false}
               />
             )}
           </>
         )}
-        {group === "terminal" && preflight ? (
+        {group === "terminal" && agentInventory.preflight ? (
           hostScope && host?.ssh === false ? (
             <p className="tm-set-note">
               Shell checks cover This computer and SSH hosts. {hostScope.name} is not an SSH host.
             </p>
           ) : (
             <EnvironmentPanel
-              client={preflight}
+              client={agentInventory.preflight}
               installs={installs}
               host={hostScope ? hostScope.id : null}
               label={hostScope ? hostScope.name : "This computer"}
@@ -985,7 +1043,7 @@ export function SettingsDialog({
               <ConnectionActions
                 host={hostScope.id}
                 label={hostScope.name}
-                preflight={preflight}
+                preflight={agentInventory.preflight}
                 checkReason={
                   host?.ssh === false
                     ? `${hostScope.name} is not an SSH host, so there is nothing to check.`

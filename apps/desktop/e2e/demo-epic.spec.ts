@@ -111,9 +111,7 @@ test("the project keeps its tmux session through a commit, transfer, preview and
     await expect(
       inspector.getByRole("checkbox", { name: "Include README.md in the commit", exact: true }),
     ).toBeChecked();
-    await inspector
-      .getByRole("textbox", { name: "Commit message for main" })
-      .fill(commitMessage);
+    await inspector.getByRole("textbox", { name: "Commit message for main" }).fill(commitMessage);
     await inspector.getByRole("button", { name: "Commit", exact: true }).click();
     await expect(inspector.getByText("Working tree clean")).toBeVisible();
     expect(await repository.git("show", "HEAD:README.md")).toBe(readme + line + "\n");
