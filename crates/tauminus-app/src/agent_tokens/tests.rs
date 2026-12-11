@@ -282,7 +282,10 @@ async fn a_confirmed_copy_writes_the_token_once_through_stdin() {
         write.stdin.as_deref(),
         Some(format!("{{\"OPENAI_API_KEY\":\"{TOKEN}\"}}\n").as_bytes())
     );
-    assert!(write.atomic_stdin);
+    assert!(
+        !write.atomic_stdin,
+        "never buffered in the host's temporary folder"
+    );
     let length = format!("{{\"OPENAI_API_KEY\":\"{TOKEN}\"}}\n")
         .len()
         .to_string();
@@ -815,6 +818,32 @@ fn the_question_names_accounts_and_sessions_and_never_claims_nobody() {
         review(OtherUsers::Unknown)
             .question()
             .contains("could not tell whether other people use this host")
+    );
+}
+
+/// The command an SSH host runs for a copy reads standard input straight into
+/// the destination folder: none of the atomic wrapper's buffering in
+/// `${TMPDIR:-/tmp}`.
+#[test]
+fn a_token_copy_is_never_buffered_in_the_hosts_temporary_folder() {
+    let destination = TokenDestination::for_cli(AgentCli::Codex).unwrap();
+    let request = write_request(
+        destination,
+        format!("{{\"OPENAI_API_KEY\":\"{TOKEN}\"}}\n").as_bytes(),
+    );
+    assert!(!request.atomic_stdin);
+    let command = crate::host_access::remote_command(&request).unwrap();
+    for buffering in ["TMPDIR", "tm-in.", "tmpsrc"] {
+        assert!(!command.contains(buffering), "{buffering}: {command}");
+    }
+    assert!(!command.contains(TOKEN));
+    // The same request made atomic would buffer there: the check can fail.
+    let mut atomic = write_request(destination, b"x");
+    atomic.atomic_stdin = true;
+    assert!(
+        crate::host_access::remote_command(&atomic)
+            .unwrap()
+            .contains("TMPDIR")
     );
 }
 

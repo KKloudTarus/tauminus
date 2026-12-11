@@ -12,9 +12,9 @@
 //! answer. A cancel before the write, a "no", an expired review, a reconnect
 //! or a change in the host's accounts writes nothing.
 //!
-//! The token reaches the host only on the command's standard input, which
-//! the adapter delivers whole or not at all, and lands in a new file created
-//! with mode 0600. An existing file is never replaced. The token is never
+//! The token reaches the host only on the command's standard input, never in
+//! a temporary file outside the destination folder, and lands in a new file
+//! created with mode 0600 only when every byte arrived. An existing file is never replaced. The token is never
 //! returned, logged, put in an argument, or kept outside the vault.
 //!
 //! Tokens never sync: a vault record that this device shares through sync is
@@ -488,18 +488,8 @@ impl AgentTokens {
             return Err(AgentTokenError::Cancelled);
         }
         let shown = taken.destination.display();
-        let mut request = ExecRequest::new(vec![
-            "sh".into(),
-            "-c".into(),
-            WRITE.into(),
-            SCRIPT_NAME.into(),
-            taken.destination.folder.into(),
-            taken.destination.file.into(),
-            contents.len().to_string(),
-        ])
-        .limited(4096, HOST_TIMEOUT)
-        .with_stdin(contents.as_bytes().to_vec());
-        request.atomic_stdin = true;
+        let request = write_request(taken.destination, contents.as_bytes());
+        drop(contents);
         let output = taken
             .bound
             .run_cancellable(request, Some(taken.cancel.clone()))
@@ -539,6 +529,27 @@ impl AgentTokens {
     fn reviews(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
         self.reviews.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The write of `contents` to `destination`. The token reaches the host on
+/// standard input only, never buffered outside the destination folder: the
+/// request is not atomic, because an atomic one is first written to a file
+/// in the host's `${TMPDIR:-/tmp}`. [`WRITE`] itself counts the bytes and
+/// removes a short file, so a cut transfer publishes nothing.
+fn write_request(destination: TokenDestination, contents: &[u8]) -> ExecRequest {
+    let mut request = ExecRequest::new(vec![
+        "sh".into(),
+        "-c".into(),
+        WRITE.into(),
+        SCRIPT_NAME.into(),
+        destination.folder.into(),
+        destination.file.into(),
+        contents.len().to_string(),
+    ])
+    .limited(4096, HOST_TIMEOUT)
+    .with_stdin(contents.to_vec());
+    request.atomic_stdin = false;
+    request
 }
 
 fn record_error(error: VaultError) -> AgentTokenError {
