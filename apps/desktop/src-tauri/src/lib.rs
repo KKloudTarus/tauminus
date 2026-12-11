@@ -319,7 +319,6 @@ macro_rules! registered_commands {
             files::transfers_clear_history,
             files::transfers_ack,
             drops::file_drops,
-            hosts::guard_check,
             links::open_link,
             clipboard::clipboard_read_text,
             clipboard::clipboard_write_text,

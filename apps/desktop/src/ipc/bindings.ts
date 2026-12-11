@@ -902,12 +902,6 @@ export const commands = {
 	transfersAck: (acks: AckSpec[]) => __TAURI_INVOKE<void>("transfers_ack", { acks }),
 	/**  Sends each later drop of files on the window to `on_drop`. */
 	fileDrops: (onDrop: Channel<DroppedFiles_Deserialize>) => __TAURI_INVOKE<void>("file_drops", { onDrop }),
-	/**
-	 *  Checks the readings of a command line about to run on a saved host
-	 *  against its prod guard. Lines are never logged: they may hold a secret
-	 *  typed on the command line.
-	 */
-	guardCheck: (id: string, lines: string[]) => typedError<GuardVerdict, CommandError>(__TAURI_INVOKE("guard_check", { id, lines })),
 	/**  Opens an `http` or `https` link in the default browser. */
 	openLink: (url: string) => typedError<null, CommandError>(__TAURI_INVOKE("open_link", { url })),
 	/**  The clipboard's text, or "" when it holds none. */
@@ -2542,22 +2536,7 @@ export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView }
  */
 { kind: "alive" };
 
-/**
- *  What a verdict asks of the user, from least to most. On a host tagged
- *  `prod`, `highImpact` and `unread` ask for the typed host name; the
- *  others ask with the confirm dialog, or not at all for `clean`.
- */
-export type GuardClass = "clean" | "ask" | "unread" | "highImpact";
-
 export type GuardDecisionView = "allow" | "deny";
-
-export type GuardFinding = {
-	/**  A stable rule name such as `recursive-delete`. */
-	rule: string,
-	reason: string,
-	/**  The command as the shell would run it, at most 200 characters. */
-	command: string,
-};
 
 export type GuardHelperStatusView = {
 	hostId: string,
@@ -2607,18 +2586,6 @@ export type GuardSpec = {
 	allow?: string[],
 	/**  Command globs that always ask. */
 	deny?: string[],
-};
-
-/**  Why a command line needs confirmation, empty when it may run. */
-export type GuardVerdict = {
-	findings: GuardFinding[],
-	/**  The shell waits for another line before running this one. */
-	incomplete: boolean,
-	/**
-	 *  Which question the pane asks, as the domain decides it for this
-	 *  host (`pane_decision`).
-	 */
-	class: GuardClass,
 };
 
 export type HelperStateView = { state: "installed"; path: string; version: string } | 

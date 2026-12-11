@@ -11,10 +11,9 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::{Files, Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
-    Decision, Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId,
-    HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS,
-    MAX_PATTERNS, Pattern, Protocol, Route, Settings, SnippetId, Tag, TriggerSetId, UserName,
-    VerdictClass, env_list, pane_decision,
+    Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId, HostName,
+    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS, MAX_PATTERNS,
+    Pattern, Protocol, Route, Settings, SnippetId, Tag, TriggerSetId, UserName, env_list,
 };
 use tauminus_ssh::OpenSshConfig;
 use tauri::State;
@@ -172,51 +171,6 @@ pub(crate) struct GuardSpec {
     /// Command globs that always ask.
     #[serde(default)]
     pub(crate) deny: Vec<String>,
-}
-
-/// Why a command line needs confirmation, empty when it may run.
-#[derive(Debug, Clone, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GuardVerdict {
-    pub(crate) findings: Vec<GuardFinding>,
-    /// The shell waits for another line before running this one.
-    pub(crate) incomplete: bool,
-    /// Which question the pane asks, as the domain decides it for this
-    /// host (`pane_decision`).
-    pub(crate) class: GuardClass,
-}
-
-/// What a verdict asks of the user, from least to most. On a host tagged
-/// `prod`, `highImpact` and `unread` ask for the typed host name; the
-/// others ask with the confirm dialog, or not at all for `clean`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum GuardClass {
-    Clean,
-    Ask,
-    Unread,
-    HighImpact,
-}
-
-impl From<VerdictClass> for GuardClass {
-    fn from(class: VerdictClass) -> Self {
-        match class {
-            VerdictClass::Clean => Self::Clean,
-            VerdictClass::Ask => Self::Ask,
-            VerdictClass::Unread => Self::Unread,
-            VerdictClass::HighImpact => Self::HighImpact,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GuardFinding {
-    /// A stable rule name such as `recursive-delete`.
-    pub(crate) rule: String,
-    pub(crate) reason: String,
-    /// The command as the shell would run it, at most 200 characters.
-    pub(crate) command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -1457,80 +1411,6 @@ pub(crate) async fn group_delete(
     // Its hosts move to the parent group and may inherit other settings.
     stop_moved(&forwards, &before, &inventory);
     Ok(listed(book))
-}
-
-/// Checks the readings of a command line about to run on a saved host
-/// against its prod guard. Lines are never logged: they may hold a secret
-/// typed on the command line.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn guard_check(
-    hosts: State<'_, Hosts>,
-    gate: State<'_, crate::sync::Gate>,
-    id: String,
-    lines: Vec<String>,
-) -> Result<GuardVerdict, CommandError> {
-    check_lines(hosts.book()?, &id, lines, async |host: &HostId| {
-        !gate.passes(&hosts, host).await
-    })
-    .await
-}
-
-/// Most readings of one Enter checked together; the view sends at most 8.
-const MAX_CANDIDATES: usize = 8;
-
-/// Checks the readings of one submitted line: the line as typed, the whole
-/// screen line, the rows below, the keys typed. Findings from all of them
-/// count; `incomplete` comes from the first.
-/// `held`, asked after the policy is read: another device changed the
-/// host and the user has not seen it, so its guard is on, without the
-/// allow patterns it may have brought.
-async fn check_lines(
-    book: &HostBook,
-    id: &str,
-    lines: Vec<String>,
-    held: impl AsyncFnOnce(&HostId) -> bool,
-) -> Result<GuardVerdict, CommandError> {
-    let id = HostId::parse(id).map_err(invalid)?;
-    if lines.len() > MAX_CANDIDATES {
-        return Err(invalid(format!("at most {MAX_CANDIDATES} lines per check")));
-    }
-    let mut policy = book.guard_policy(&id).await.map_err(invalid)?;
-    if held(&id).await {
-        policy.active = true;
-        policy.allow.clear();
-    }
-    // Lines over `MAX_LINE` bytes come back flagged unread, without a parse.
-    // The readings share one budget (8·MAX_LINE characters lexed, 64 Mi
-    // characters matched) but may take milliseconds, so they run off the
-    // async workers.
-    let prod = policy.prod;
-    let verdict = tauri::async_runtime::spawn_blocking(move || {
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        policy.check_all(&lines)
-    })
-    .await
-    .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
-    let class = match pane_decision(Ok(&verdict), prod) {
-        Decision::Allow => GuardClass::Clean,
-        Decision::Ask(class) => class.into(),
-        // The pane path never denies; were it to, the line is asked about
-        // as one the guard could not read.
-        Decision::Deny(_) => GuardClass::Unread,
-    };
-    Ok(GuardVerdict {
-        class,
-        findings: verdict
-            .findings
-            .into_iter()
-            .map(|f| GuardFinding {
-                rule: f.rule.id().to_owned(),
-                reason: f.rule.reason().to_owned(),
-                command: f.command,
-            })
-            .collect(),
-        incomplete: verdict.incomplete,
-    })
 }
 
 /// How many hosts `~/.ssh/config` names, for the first-run offer. Reads the

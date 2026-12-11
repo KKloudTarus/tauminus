@@ -2312,26 +2312,13 @@ fn share_a_host(a: &App<tauri::test::MockRuntime>, target: &Value) -> String {
     host
 }
 
-/// What an open session on a host waiting for review gets: the guard on,
-/// and no history.
+/// What an open session on a host waiting for review gets: no history.
 fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
-    // An open session on it keeps the safe values until then: the guard
-    // on, and no history.
+    // An open session on it keeps the safe values until then: no history.
     let duplicate = call(b, "host_duplicate", json!({"id": host})).unwrap_err();
     assert_eq!(duplicate["code"], "needs_review", "{duplicate}");
     let hosts = call(b, "hosts_list", json!({})).unwrap();
     assert_eq!(hosts["hosts"].as_array().unwrap().len(), 1);
-    let verdict = call(
-        b,
-        "guard_check",
-        json!({"id": host, "lines": ["rm -rf /srv"]}),
-    )
-    .unwrap();
-    assert_eq!(
-        verdict["findings"].as_array().unwrap().len(),
-        1,
-        "{verdict}"
-    );
     let recorded = call(
         b,
         "history_record",
@@ -2461,13 +2448,6 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
         json!({"seen": [{"host": host, "fingerprint": review["fingerprint"]}]}),
     );
     assert_eq!(stale.unwrap(), json!([]));
-    let verdict = call(
-        &b,
-        "guard_check",
-        json!({"id": host, "lines": ["rm -rf /srv"]}),
-    )
-    .unwrap();
-    assert_eq!(verdict["findings"], json!([]), "not a prod host");
     // The user's own edit after accepting is no change to review.
     call(
         &b,

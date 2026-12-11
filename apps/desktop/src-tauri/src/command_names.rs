@@ -245,7 +245,6 @@ const COMMANDS: &[&str] = &[
     "transfers_clear_history",
     "transfers_ack",
     "file_drops",
-    "guard_check",
     "open_link",
     "clipboard_read_text",
     "clipboard_write_text",

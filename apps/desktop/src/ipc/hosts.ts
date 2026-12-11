@@ -15,10 +15,7 @@ import {
   type ProtocolSpec,
   type EnvSpec,
   type GroupView,
-  type GuardClass,
-  type GuardFinding,
   type GuardSpec,
-  type GuardVerdict,
   type HostInput,
   type ForwardEditSpec,
   type HostLoginView,
@@ -51,10 +48,7 @@ export type {
   EnvSpec,
   GroupInput,
   GroupView,
-  GuardClass,
-  GuardFinding,
   GuardSpec,
-  GuardVerdict,
   HostInput,
   HostMoveTarget,
   HostLoginView,
@@ -141,11 +135,6 @@ export interface HostsClient {
   cloudPreview(ask: CloudAsk): Promise<CloudPreview>;
   /** Imports what the preview with `token` showed. */
   cloudImport(token: number): Promise<CloudResult>;
-  /**
-   * Checks the readings of a command line about to run on a saved host
-   * against its prod guard. `incomplete` comes from the first.
-   */
-  checkCommand(hostId: string, lines: string[]): Promise<GuardVerdict>;
 }
 
 type Result<T> = Promise<
@@ -204,5 +193,4 @@ export const tauriHosts: HostsClient = {
   csvImport: (token, chosen) => unwrap(commands.csvImportChosen(token, chosen)),
   cloudPreview: (ask) => unwrap(commands.cloudPreview(ask)),
   cloudImport: (token) => unwrap(commands.cloudImport(token)),
-  checkCommand: (hostId, lines) => unwrap(commands.guardCheck(hostId, lines)),
 };

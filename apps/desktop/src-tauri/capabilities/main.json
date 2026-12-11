@@ -243,7 +243,6 @@
     "allow-transfers-clear-history",
     "allow-transfers-ack",
     "allow-file-drops",
-    "allow-guard-check",
     "allow-open-link",
     "allow-clipboard-read-text",
     "allow-clipboard-write-text",
