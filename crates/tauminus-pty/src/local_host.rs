@@ -524,50 +524,7 @@ async fn run_local(
     {
         return Ok(failed);
     }
-    if request.git_snapshot.is_some() {
-        verify_pins(&request.pins)?;
-    }
-    let snapshot = request
-        .git_snapshot
-        .as_ref()
-        .map(|policy| GitSnapshotDir::prepare(policy, &mut request.argv))
-        .transpose()?;
-    if let Some(snapshot) = &snapshot
-        && request
-            .git_snapshot
-            .as_ref()
-            .is_some_and(|policy| policy.blob_comparison.is_some() || policy.untracked_comparison)
-    {
-        let untracked = request
-            .git_snapshot
-            .as_ref()
-            .is_some_and(|s| s.untracked_comparison);
-        let setup = if untracked {
-            snapshot.untracked_index_request(&mut request)?
-        } else {
-            snapshot.comparison_index_request(&mut request)?
-        };
-        let output = Box::pin(run_local_process(
-            setup,
-            deadline,
-            cancellation.as_mut(),
-            None,
-            None,
-        ))
-        .await?;
-        if let Some(error) = output.post_pin_error {
-            return Err(error);
-        }
-        if output.code != Some(0) {
-            return Err(ExecError::Spawn(format!(
-                "could not prepare private Git comparison index: {}",
-                String::from_utf8_lossy(&output.stderr),
-            )));
-        }
-        if !untracked {
-            git_snapshot::verify_comparison_file(&request)?;
-        }
-    }
+    let snapshot = prepare_git_snapshot(&mut request, deadline, cancellation.as_mut()).await?;
     if let Some(selection) = selection {
         let transaction = transaction.as_ref().expect("review uses private Git index");
         let output = run_local_process(
@@ -623,6 +580,51 @@ async fn run_local(
     output
 }
 
+async fn prepare_git_snapshot(
+    request: &mut ExecRequest,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+) -> Result<Option<GitSnapshotDir>, ExecError> {
+    if request.git_snapshot.is_some() {
+        verify_pins(&request.pins)?;
+    }
+    let snapshot = request
+        .git_snapshot
+        .as_ref()
+        .map(|policy| GitSnapshotDir::prepare(policy, &mut request.argv))
+        .transpose()?;
+    if let Some(snapshot) = &snapshot
+        && request
+            .git_snapshot
+            .as_ref()
+            .is_some_and(|policy| policy.blob_comparison.is_some() || policy.untracked_comparison)
+    {
+        let untracked = request
+            .git_snapshot
+            .as_ref()
+            .is_some_and(|s| s.untracked_comparison);
+        let setup = if untracked {
+            snapshot.untracked_index_request(request)?
+        } else {
+            snapshot.comparison_index_request(request)?
+        };
+        let output = Box::pin(run_local_process(setup, deadline, cancellation, None, None)).await?;
+        if let Some(error) = output.post_pin_error {
+            return Err(error);
+        }
+        if output.code != Some(0) {
+            return Err(ExecError::Spawn(format!(
+                "could not prepare private Git comparison index: {}",
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+        if !untracked {
+            git_snapshot::verify_comparison_file(request)?;
+        }
+    }
+    Ok(snapshot)
+}
+
 fn selection_prefix_len(request: &ExecRequest) -> Result<usize, ExecError> {
     tauminus_app::ports::GitIndexSelection::git_prefix_len(&request.argv)
         .ok_or_else(|| ExecError::Spawn("invalid Git selection command".into()))
@@ -638,7 +640,7 @@ async fn transaction_tree(
     cmd.argv.truncate(selection_prefix_len(request)?);
     cmd.argv.push("write-tree".into());
     cmd.stdin = None;
-    run_local_process(cmd, deadline, cancellation, None, permit).await
+    Box::pin(run_local_process(cmd, deadline, cancellation, None, permit)).await
 }
 
 fn stale_index(mut output: ExecOutput) -> ExecOutput {
@@ -701,7 +703,14 @@ async fn guard_index_restores(
             let mut guard = ExecRequest::new(args).with_stderr(request.max_stderr);
             guard.env.clone_from(&request.env);
             guard.env_remove.clone_from(&request.env_remove);
-            let out = run_local_process(guard, deadline, cancellation.as_mut(), None, None).await?;
+            let out = Box::pin(run_local_process(
+                guard,
+                deadline,
+                cancellation.as_mut(),
+                None,
+                None,
+            ))
+            .await?;
             if out.code != Some(0) {
                 return Ok(Some(out));
             }
