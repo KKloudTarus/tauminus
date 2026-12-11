@@ -236,6 +236,11 @@ fn prepare_export_fixture(
             })
             .manage(Destination::default()),
     );
+    // The parent inspects this profile after the child exits. Finish the
+    // startup SQLite work here because this fixture does not own a Scratch.
+    if let Some(history) = app.try_state::<std::sync::Arc<tauminus_app::history::History>>() {
+        tauri::async_runtime::block_on(history.settle());
+    }
     app.manage(canaries);
     call(&app, "vault_create", json!({"password": MASTER})).unwrap();
     let id = call(
