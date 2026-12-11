@@ -219,6 +219,90 @@ async fn malformed_local_putty_port_is_disabled_and_reported_on_retry() {
 }
 
 #[tokio::test]
+async fn picked_registry_export_reports_unreadable_ports_and_retries_only_the_valid_row() {
+    let dir = scratch("putty-export-port");
+    let export = dir.join("sessions.reg");
+    let binary = "de,ad,be,ef";
+    std::fs::write(
+        &export,
+        format!(
+            r#"Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\db]
+"HostName"="db.example"
+"portnumber"=hex:{binary}
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\jump]
+"HostName"="jump.example"
+"ProxyMethod"=dword:00000006
+"ProxyHost"="bastion.example"
+"ProxyPort"=hex:{binary}
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\web]
+"HostName"="web.example"
+"PortNumber"=dword:000008ae
+"ProxyPort"=hex:{binary}
+"#
+        ),
+    )
+    .unwrap();
+    let book = book_in(&dir).await;
+    let import = CsvImport::default();
+    let review = fixed_preview(&import, &book, None, move || {
+        session_rows(ImportKind::PuttyExport, &export, Path::new("."))
+    })
+    .await
+    .unwrap();
+    assert_eq!(review.rows.len(), 3);
+    let web = review
+        .rows
+        .iter()
+        .position(|row| row.name == "web")
+        .unwrap();
+    assert!(review.rows[web].problem.is_none());
+    assert!(!serde_json::to_string(&review).unwrap().contains(binary));
+    assert!(
+        apply(&import, &book, review.token, vec![0, 1, 2])
+            .await
+            .is_err()
+    );
+    assert!(!dir.join("hosts.json").exists());
+
+    let saved = apply(
+        &import,
+        &book,
+        review.token,
+        vec![u32::try_from(web).unwrap()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.result.added, 1);
+    assert_eq!(saved.result.skipped_count, 2);
+    for (name, field) in [("db", "PortNumber"), ("jump", "ProxyPort")] {
+        let row = review.rows.iter().find(|row| row.name == name).unwrap();
+        let reason = format!("{field} is not a valid port");
+        assert_eq!(row.problem.as_deref(), Some(reason.as_str()));
+        let skipped = saved
+            .result
+            .skipped
+            .iter()
+            .find(|item| item.alias == name)
+            .unwrap();
+        assert_eq!(
+            skipped.reason,
+            format!("item {}: {reason}", row.source_item)
+        );
+    }
+    assert!(!serde_json::to_string(&saved).unwrap().contains(binary));
+    let persisted = book_in(&dir).await.snapshot().await;
+    assert_eq!(persisted.hosts().count(), 1);
+    let host = persisted.hosts().next().unwrap();
+    assert_eq!(host.address.as_str(), "web.example");
+    assert_eq!(host.settings.port, Some(2222));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn switching_from_local_putty_to_a_registry_export_retires_the_local_selection() {
     let dir = scratch("putty-switch-source");
     let sessions = dir.join("sessions");

@@ -69,6 +69,29 @@ fn a_regedit_export_reads_every_session_but_the_template() {
 }
 
 #[test]
+fn exported_port_distinguishes_invalid_encodings_from_removed_settings() {
+    let entry = r#"[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\web]
+"HostName"="web.example"
+"PortNumber"=dword:000008ae"#;
+    for value in [
+        "hex:01,00",
+        "dword:invalid",
+        "hex(2):32,00,zz",
+        "hex(2):32,00,01",
+    ] {
+        let hosts = registry_export(&format!("{entry}\n\"PortNumber\"={value}"));
+        assert_eq!(
+            hosts[0].problem.as_deref(),
+            Some("PortNumber is not a valid port")
+        );
+    }
+    let hosts = registry_export(&format!("{entry}\n\"PortNumber\"=-"));
+    assert_eq!((hosts[0].port, &hosts[0].problem), (None, &None));
+    let hosts = registry_export(&format!("{entry}\n\"PortNumber\"=hex(2):32,00,32,00,00,00"));
+    assert_eq!((hosts[0].port, &hosts[0].problem), (Some(22), &None));
+}
+
+#[test]
 fn a_utf16_export_and_regedit4_read_the_same() {
     let wide: Vec<u8> = [0xFF, 0xFE]
         .into_iter()
@@ -134,7 +157,7 @@ fn local_session_remembers_only_whether_a_proxy_password_was_configured() {
             format!("HostName=db.example\nProxyMethod=6\nProxyHost=relay.example\n{setting}");
         let host = session_file("db", &text).unwrap();
         assert_eq!(host.proxy_password_omitted, expected);
-        assert!(host.identity_files.is_empty());
+        assert_eq!(host.identity_files, Vec::<PathBuf>::new());
         assert_eq!(host.proxy_jump.as_deref(), Some("relay.example"));
         assert!(!format!("{host:?}").contains(MARKER));
     }
