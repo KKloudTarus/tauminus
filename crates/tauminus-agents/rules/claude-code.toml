@@ -7,7 +7,7 @@
 
 format = 1
 agent = "claude-code"
-version = 3
+version = 4
 
 # The tool permission dialog: the question, the numbered choices, the footer.
 # A live dialog is the last thing on screen; the same text quoted in the
@@ -68,6 +68,17 @@ name = "prompt"
 region = "rows"
 rows = 8
 pattern = '^─{20,}\n[❯>](?:[ \x{a0}].*)?\n─{20,}$'
+unless = ['esc to interrupt']
+priority = 10
+activity = "idle"
+
+# Short borders also occur in ordinary output. A compact composer ends
+# with the mode indicator below its input box, even when the hint is cut.
+[[rule]]
+name = "compact-prompt"
+region = "rows"
+rows = 4
+pattern = '^─{2,19}\n[❯>](?:[ \x{a0}].*)?\n─{2,19}\n +(?:⏵⏵ (?:auto|accept|don\x27t)|⏸ (?:manual|plan))(?: [^\n]*)?\z'
 unless = ['esc to interrupt']
 priority = 10
 activity = "idle"
