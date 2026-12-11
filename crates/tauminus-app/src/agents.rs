@@ -3822,15 +3822,6 @@ impl AgentSessions {
         self.book().records.contains_key(key)
     }
 
-    /// The stream currently attached to this launch on this host.
-    #[must_use]
-    pub fn recording_stream(&self, host: &HostRef, launch: &LaunchToken) -> Option<SessionId> {
-        let book = self.book();
-        let key = book.by_agent.get(launch).filter(|key| &key.host == host)?;
-        let stream = book.records.get(key)?.attached?;
-        (book.current_stream_key(stream).as_ref() == Some(key)).then_some(stream)
-    }
-
     /// The observed launch attached to this exact terminal stream.
     #[must_use]
     pub fn recording_agent(

@@ -3317,18 +3317,27 @@ mod tests {
             name: SessionName::parse("task").unwrap(),
             folder: Some("/checkout".into()),
             cli: AgentCli::Codex,
-            session: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
-            agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([2; 16]),
+            session: LaunchToken::from_bytes([1; 16]),
+            agent: LaunchToken::from_bytes([2; 16]),
             argv: vec!["/usr/bin/codex".into()],
             worker_dispatch: None,
             checked_checkout: None,
         };
-        assert!(task_checkout_guard(&start, None).unwrap().is_empty());
-        assert!(!task_checkout_guard(&start, Some(&pin)).unwrap().is_empty());
+        assert_eq!(
+            task_checkout_guard(&start, None).unwrap(),
+            [] as [String; 0]
+        );
+        assert_ne!(
+            task_checkout_guard(&start, Some(&pin)).unwrap(),
+            [] as [String; 0]
+        );
         start.checked_checkout = Some(crate::ports::CheckedAgentCheckout::for_test_directory(
             "/checkout",
         ));
-        assert!(task_checkout_guard(&start, None).unwrap().is_empty());
+        assert_eq!(
+            task_checkout_guard(&start, None).unwrap(),
+            [] as [String; 0]
+        );
         assert!(matches!(
             task_checkout_guard(&start, Some(&pin)),
             Err(TmuxError::Refused(_))
