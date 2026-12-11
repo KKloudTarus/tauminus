@@ -1931,7 +1931,7 @@ enum PauseAt {
     CheckoutDiscard,
     /// After Git removed its files, before the host removes the link and the folder.
     CheckoutRelease,
-    /// Before the branch is deleted.
+    /// Before the branch is reserved and deleted.
     BranchDiscard,
 }
 
@@ -2021,6 +2021,13 @@ impl BoundHostExec for PausedCheckout {
         branch: String,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
+            if request
+                .argv
+                .windows(2)
+                .any(|args| args == ["update-ref", "-d"])
+            {
+                self.gate.pause(PauseAt::BranchDiscard).await;
+            }
             self.gate.pause(PauseAt::MergeDispatch).await;
             self.inner
                 .run_git_branch_merge(request, checkout, branch)
@@ -2082,13 +2089,6 @@ impl BoundHostExec for PausedCheckout {
                 .any(|args| args == ["read-tree", "-m", "-u"])
             {
                 self.gate.pause(PauseAt::CheckoutDiscard).await;
-            }
-            if request
-                .argv
-                .windows(2)
-                .any(|args| args == ["update-ref", "-d"])
-            {
-                self.gate.pause(PauseAt::BranchDiscard).await;
             }
             self.gate.pause(PauseAt::GitDispatch).await;
             self.inner.run_cancellable(request, cancel).await

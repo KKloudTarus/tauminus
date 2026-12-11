@@ -724,7 +724,8 @@ struct DiscardCase<'a> {
 /// Work written by another process between creation and the undo is kept, at every step of
 /// the undo: a file written before or after the status read, or after Git removed the files
 /// it checked out, keeps the folder with that file and every file Git checked out. A changed
-/// tracked file is never removed. A moved branch keeps the branch.
+/// tracked file is never removed. A moved branch, or one another worktree checked out, keeps
+/// the branch and that worktree.
 fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     let root = f.root.clone();
     let exclude = root.join(".git/info/exclude");
@@ -736,6 +737,7 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     let untracked = |checkout: &Path| {
         std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
     };
+    let elsewhere = f.scratch.0.join("elsewhere-in-use");
     let cases = [
         DiscardCase {
             name: "other-untracked",
@@ -779,6 +781,23 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
             },
             kept_status: None,
         },
+        // Another worktree checks the branch out at the start commit once the folder is gone.
+        DiscardCase {
+            name: "other-in-use",
+            at: PauseAt::BranchDiscard,
+            change: &|_: &Path| {
+                run_test_git(
+                    &root,
+                    &[
+                        "worktree",
+                        "add",
+                        elsewhere.to_str().unwrap(),
+                        "task/other-in-use",
+                    ],
+                );
+            },
+            kept_status: None,
+        },
     ];
     for case in cases {
         let error = paused_discard(f, reviewed, &case);
@@ -786,45 +805,60 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
         let checkout = f.scratch.0.join(format!("notes-task-{name}"));
         assert!(error.contains("Inspect the"), "{name}: {error}");
         if let Some(status) = case.kept_status {
-            assert!(checkout.is_dir(), "{name}: the folder is kept");
-            assert_eq!(
-                run_test_git(
-                    &checkout,
-                    &["status", "--porcelain", "--untracked-files=all"]
-                ),
-                status.as_bytes(),
-                "{name}"
-            );
-            if name == "other-tracked" {
-                assert_eq!(
-                    std::fs::read(checkout.join("tracked.txt")).unwrap(),
-                    b"mine"
-                );
-            } else {
-                assert_eq!(
-                    std::fs::read(checkout.join("notes.txt")).unwrap(),
-                    b"independent\n",
-                    "{name}"
-                );
-                assert_eq!(
-                    std::fs::read(checkout.join("tracked.txt")).unwrap(),
-                    b"base"
-                );
-                assert!(checkout.join(".gitignore").is_file(), "{name}");
-            }
-            assert_eq!(
-                run_test_git(&checkout, &["symbolic-ref", "HEAD"]),
-                format!("refs/heads/task/{name}\n").as_bytes()
-            );
+            assert_kept(&checkout, name, status);
         } else {
             assert!(!checkout.exists(), "{name}");
         }
         std::fs::write(&exclude, excluded.as_deref().unwrap_or_default()).unwrap();
     }
+    // The worktree that checked the branch out during the undo is intact and still on it.
+    let start = run_test_git(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(run_test_git(&elsewhere, &["rev-parse", "HEAD"]), start);
+    assert_eq!(
+        run_test_git(&elsewhere, &["symbolic-ref", "HEAD"]),
+        b"refs/heads/task/other-in-use\n"
+    );
+    assert_eq!(run_test_git(&elsewhere, &["status", "--porcelain"]), b"");
+    run_test_git(&root, &["worktree", "remove", elsewhere.to_str().unwrap()]);
     match excluded {
         Some(bytes) => std::fs::write(&exclude, bytes).unwrap(),
         None => std::fs::remove_file(&exclude).unwrap(),
     }
+}
+
+/// The kept checkout: still on its branch, with the other writer's file and every file Git
+/// checked out, and `status` from `git status --porcelain --untracked-files=all`.
+fn assert_kept(checkout: &Path, name: &str, status: &str) {
+    assert!(checkout.is_dir(), "{name}: the folder is kept");
+    assert_eq!(
+        run_test_git(
+            checkout,
+            &["status", "--porcelain", "--untracked-files=all"]
+        ),
+        status.as_bytes(),
+        "{name}"
+    );
+    if name == "other-tracked" {
+        assert_eq!(
+            std::fs::read(checkout.join("tracked.txt")).unwrap(),
+            b"mine"
+        );
+    } else {
+        assert_eq!(
+            std::fs::read(checkout.join("notes.txt")).unwrap(),
+            b"independent\n",
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(checkout.join("tracked.txt")).unwrap(),
+            b"base"
+        );
+        assert!(checkout.join(".gitignore").is_file(), "{name}");
+    }
+    assert_eq!(
+        run_test_git(checkout, &["symbolic-ref", "HEAD"]),
+        format!("refs/heads/task/{name}\n").as_bytes()
+    );
 }
 
 /// Create the checkout for `case`, pause its undo at `case.at`, apply `case.change`, and

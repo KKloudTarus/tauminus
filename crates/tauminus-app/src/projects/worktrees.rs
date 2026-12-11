@@ -1902,7 +1902,8 @@ fn empty_tree(start: &str) -> &'static str {
 /// 3. The host removes the `.git` link and the folder with `rmdir`, which fails while the
 ///    folder holds anything: a file written after the status read keeps it. A kept folder
 ///    gets back the link and the files Git checked out, never over a file that is there.
-/// 4. The branch is deleted only while it still names the start commit.
+/// 4. The branch is deleted while Git reserves it in a worktree of its own, so no other
+///    worktree can check it out, and only while it still names the start commit.
 async fn discard_issue_checkout(
     bound: &dyn BoundHostExec,
     root: &HostPath,
@@ -1956,18 +1957,7 @@ async fn discard_issue_checkout(
             return kept();
         }
     }
-    let reference = format!("refs/heads/{branch}");
-    let delete = crate::project_git::request(
-        root,
-        &["update-ref", "-d", &reference, &created.start],
-        1024,
-        Duration::from_secs(10),
-    );
-    if bound
-        .run(delete)
-        .await
-        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
-    {
+    if delete_reserved_branch(bound, root, admin, branch, &created.start).await {
         TaskWorktreeError::GithubSourceDiscarded
     } else {
         TaskWorktreeError::CreatedGithubBranch {
@@ -2077,6 +2067,34 @@ async fn restore_checkout(
     );
     files.pins = pins;
     let _ = bound.run(files).await;
+}
+
+/// Delete `refs/heads/<branch>` only while it names `start`, with Git holding the branch in a
+/// worktree of its own for the whole update: Git refuses that reservation while any other
+/// worktree has the branch checked out, and refuses to check it out anywhere while the
+/// reservation holds it.
+async fn delete_reserved_branch(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    admin: &AdminFolder,
+    branch: &str,
+    start: &str,
+) -> bool {
+    // The administrative folder is `<common dir>/worktrees/<name>`.
+    let Some(common) = admin.path.parent().and_then(|worktrees| worktrees.parent()) else {
+        return false;
+    };
+    let reference = format!("refs/heads/{branch}");
+    let delete = crate::project_git::request(
+        root,
+        &["update-ref", "-d", &reference, start],
+        1024,
+        Duration::from_secs(10),
+    );
+    bound
+        .run_git_branch_merge(delete, common.to_string(), branch.to_owned())
+        .await
+        .is_ok_and(|output| output.code == Some(0) && output.post_pin_error.is_none())
 }
 
 async fn directory_identity(
