@@ -411,7 +411,7 @@ impl Projects {
             request.pins.clone_from(&pins);
             request.pins.extend_from_slice(&declared.pins);
             let result = bound
-                .run_worktree_setup(request, tree.path.to_string(), directory, dispatch)
+                .run_worktree_setup_guarded(request, tree.path.to_string(), directory, dispatch)
                 .await
                 .map_err(|e| format!("Setup command {} could not finish: {e}", i + 1))?;
             if let Some(e) = result.post_pin_error {

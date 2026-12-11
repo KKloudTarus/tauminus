@@ -11,7 +11,7 @@
 
 use super::{
     BoxFuture, ExecError, ExecOutput, ExecRequest, PIN_FAILURE, SshBoundExec, append_remote_pins,
-    encode_remote_command, extended_remote_parts, sh_quote,
+    encode_remote_command, extended_remote_parts, remote_shell, sh_quote,
 };
 
 /// The word the outer script replaces with the private Git directory.
@@ -116,7 +116,7 @@ fn wrapped(request: &ExecRequest, body: &str, leading: Vec<String>) -> Result<St
     let script = format!("inner={}; {PRELUDE}{body}", sh_quote(&inner));
     let mut all = leading;
     all.extend(words);
-    encode_remote_command(&script, all, request)
+    encode_remote_command(remote_shell(request, false), &script, all, request)
 }
 
 /// The argument after `-C` in a Git request: the checkout the command runs in.
@@ -191,7 +191,9 @@ impl SshBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
             let command = merge_command(&request, &common, &destination)?;
-            let output = self.run_command(request, command, None, dispatch).await?;
+            let output = self
+                .run_command(request, command, None, dispatch, None)
+                .await?;
             if output.code == Some(RETAINED_STATUS) && output.stdout.ends_with(RETAINED.as_bytes())
             {
                 return Err(ExecError::Unresolved(
@@ -212,7 +214,8 @@ impl SshBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
             let command = transport_command(&request, &common, sha256)?;
-            self.run_command(request, command, None, dispatch).await
+            self.run_command(request, command, None, dispatch, None)
+                .await
         })
     }
 }
