@@ -376,6 +376,7 @@ function FlyoutRow({
           size="sm"
           label={`More actions for ${label}`}
           icon={<More />}
+          data-row-action
           className="shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
           {...actions.buttonProps}
         />
