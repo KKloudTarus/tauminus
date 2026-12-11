@@ -66,8 +66,11 @@ function baseName(tab: Tab, terminal: TitledTerminal | undefined): string {
 export class TabNames<T extends TitledTerminal, S> {
   readonly #workspace: Workspace<T, S>;
   readonly #listeners = new Set<() => void>();
-  /** A plain agent's original tab can supply its name even after a merge. */
-  readonly #watched = new Map<T, { stop: () => void; origin?: string; given?: string }>();
+  /** A plain agent keeps the last tab name given to it across a merge. */
+  readonly #watched = new Map<
+    T,
+    { stop: () => void; nameTab?: string; lastTabName: string | undefined; given?: string }
+  >();
   readonly #agentKey: (terminal: T) => string | null | undefined;
   #names: ReadonlyMap<string, string> = new Map();
   #agentNames: ReadonlyMap<string, string> = new Map();
@@ -152,13 +155,17 @@ export class TabNames<T extends TitledTerminal, S> {
       open.add(terminal);
       let watch = this.#watched.get(terminal);
       if (!watch) {
-        watch = { stop: terminal.subscribe(() => this.#refresh()) };
-        if (key !== undefined && firstAgent && tab.kind === "agent") watch.origin = tab.id;
+        watch = { stop: terminal.subscribe(() => this.#refresh()), lastTabName: tab.name };
+        if (key !== undefined && firstAgent && tab.kind === "agent") watch.nameTab = tab.id;
         this.#watched.set(terminal, watch);
       }
       if (key === undefined) continue;
       firstAgent = false;
-      if (watch.origin === tab.id) {
+      // A subsequent rename of a sole pane's tab belongs to that session, even after a move.
+      if (tab.root.kind === "pane" && tab.name !== undefined && tab.name !== watch.lastTabName)
+        watch.nameTab = tab.id;
+      watch.lastTabName = tab.name;
+      if (watch.nameTab === tab.id) {
         if (tab.name === undefined) delete watch.given;
         else watch.given = tab.name;
       }

@@ -1188,6 +1188,46 @@ describe("opening a plain agent's row", () => {
     await rowButton(/^Review parser\./u).click();
     expect(app.workspace.activeTab?.focused).toBe(second);
   });
+
+  it("renames the moved agent when it is the only pane left in a shell tab", async () => {
+    const { app } = await setup({ agents: fakeAgents });
+    const shell = app.workspace.activeTab!;
+    expect(app.tabs.openPlainAgent(startRequest, "claude", "This computer").ok).toBe(true);
+    const agentTab = app.workspace.activeTab!.id;
+    await show(app);
+    const pane = await plainAgentRunning(app, agentTab);
+    const spec = app.workspace.terminal(pane)!.spec;
+    if (spec.kind !== "plain-agent" || !spec.key) throw new Error("missing plain agent key");
+    fakeAgents.report(spec.key, { activity: "needsInput", inputKind: "permission" });
+
+    app.workspace.renameTab(shell.id, "Shell work");
+    await page.getByRole("tab", { name: "Shell work", exact: true }).click();
+    await page.getByRole("button", { name: "More actions for claude" }).click();
+    await page.getByRole("menuitem", { name: "Split and Move Right" }).click();
+    await expect.poll(() => app.workspace.activeTab!.id).toBe(shell.id);
+    app.workspace.focusPane(shell.focused);
+    expect(app.commands.run("pane.close").status).toBe("ran");
+    await page.getByRole("dialog").getByRole("button", { name: "End process" }).click();
+    await expect.poll(() => paneIds(app.workspace.activeTab!.root)).toEqual([pane]);
+    await expect.element(rowButton(/^claude\./u)).toBeVisible();
+
+    await page.getByRole("button", { name: "More actions for Shell work" }).click();
+    await page.getByRole("menuitem", { name: "Rename Tab…" }).click();
+    await page.getByRole("textbox", { name: "Tab name" }).fill("Release");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("tab", { name: "Release", exact: true })).toBeVisible();
+    await expect
+      .element(rowButton(/^Release\./u).getByText("Release", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(region().getByRole("button", { name: "Actions for Release" }))
+      .toBeInTheDocument();
+    await page.getByRole("button", { name: "1 need input", exact: true }).click();
+    const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await flyout.getByRole("button", { name: /Claude Code · Release/u }).click();
+    await expect.element(flyout).not.toBeInTheDocument();
+    expect(app.workspace.activeTab?.focused).toBe(pane);
+  });
 });
 
 describe("the seen watcher", () => {
