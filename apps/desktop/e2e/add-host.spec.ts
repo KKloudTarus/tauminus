@@ -53,6 +53,65 @@ test("Quick connect fills the form, and Enter connects, verifies and saves", asy
   await expect(frame(page).host("prompt").getByRole("img", { name: "Ubuntu" })).toBeVisible();
 });
 
+for (const entry of ["Host tools", "phone Hosts", "phone More"] as const) {
+  test(`Open from ${entry} reveals the new host terminal`, async ({ page }) => {
+    const ui = frame(page);
+    const views = page.getByRole("navigation", { name: "Workspace views" });
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    let wizard = tools;
+    if (entry === "Host tools") {
+      await ui.sidebar.getByRole("button", { name: "Host tools", exact: true }).click();
+    } else {
+      await page.setViewportSize({ width: 390, height: 844 });
+      if (entry === "phone Hosts") {
+        await views.getByRole("button", { name: "Hosts", exact: true }).click();
+        wizard = ui.addHostDialog;
+      } else {
+        await views.getByRole("button", { name: "More", exact: true }).click();
+        await page
+          .getByRole("main", { name: "More" })
+          .getByRole("button", { name: "Host tools" })
+          .click();
+        await tools
+          .getByRole("navigation", { name: "Host tools sections" })
+          .getByRole("button", { name: "Hosts", exact: true })
+          .click();
+      }
+    }
+    const hostList = entry === "phone Hosts" ? page.getByRole("main", { name: "Hosts" }) : tools;
+    await hostList.getByRole("button", { name: "Add host", exact: true }).click();
+    await wizard.getByRole("textbox", { name: "Quick connect" }).fill("alice@prompt.test");
+    await wizard.getByRole("button", { name: "Connect & check environment" }).click();
+    await wizard.getByRole("button", { name: "Trust and continue" }).click();
+    const password = page.getByRole("dialog", { name: "Password for alice@prompt.test" });
+    const input = password.getByLabel("Password", { exact: true });
+    await input.fill("secret");
+    await input.press("Enter");
+    await wizard.getByRole("radio", { name: /Continue without persistence/ }).click();
+    await wizard.getByRole("button", { name: "Continue", exact: true }).click();
+    await wizard.getByRole("button", { name: "Open prompt" }).click();
+    await expect(wizard).toHaveCount(0);
+    // The fake terminal opens its own SSH connection.
+    await page
+      .getByRole("dialog", { name: "New host: prompt.test" })
+      .getByRole("button", { name: "Trust and remember" })
+      .click();
+    await input.fill("secret");
+    await input.press("Enter");
+    await expect(ui.focusedScreen).toContainText("Welcome to prompt.test");
+    if (entry === "Host tools") {
+      await expect(ui.project("Home on prompt")).toBeVisible();
+      await ui.run("pwd");
+    } else {
+      await expect(views.getByRole("button", { name: "Terminal" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(ui.focusedScreen).toContainText("$");
+    }
+  });
+}
+
 test("an unreachable host keeps every entry on Connection", async ({ page }) => {
   await open(page, "alice@offline.test");
   await button(page, "Connect & check environment").click();
