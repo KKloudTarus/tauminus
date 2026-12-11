@@ -1876,6 +1876,8 @@ enum PauseAt {
     CheckoutAdd,
     RemovalDispatch,
     MergeDispatch,
+    /// The undo's status read, which must see ignored files `git worktree remove` would delete.
+    DiscardStatus,
     CheckoutDiscard,
     BranchDiscard,
 }
@@ -2007,6 +2009,9 @@ impl BoundHostExec for PausedCheckout {
                 && !request.argv.iter().any(|arg| arg == "--patch")
             {
                 self.gate.pause(PauseAt::ComparisonRead).await;
+            }
+            if request.argv.iter().any(|arg| arg == "--ignored=matching") {
+                self.gate.pause(PauseAt::DiscardStatus).await;
             }
             if request
                 .argv

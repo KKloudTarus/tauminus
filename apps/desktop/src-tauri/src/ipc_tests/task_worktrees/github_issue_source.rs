@@ -679,19 +679,32 @@ fn branch_exists(root: &Path, branch: &str) -> bool {
         .success()
 }
 
-/// Work written by another process between creation and the undo is kept: an untracked file
-/// keeps the folder and branch, and a moved branch keeps the branch.
+/// Work written by another process between creation and the undo is kept: an untracked file,
+/// or an ignored one written before the undo reads the checkout's status, keeps the folder and
+/// branch, and a moved branch keeps the branch.
 fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
     use super::{Gate, LocalHost, Notify, PauseAt, PausedGit, ProjectId, window};
     use std::{sync::Arc, time::Duration};
     type Change<'a> = &'a dyn Fn(&Path);
 
     let root = f.root.clone();
-    let cases: [(&str, PauseAt, Change<'_>); 2] = [
+    let exclude = root.join(".git/info/exclude");
+    let excluded = std::fs::read(&exclude).ok();
+    let cases: [(&str, PauseAt, Change<'_>); 3] = [
         (
             "other-untracked",
             PauseAt::CheckoutDiscard,
             &|checkout: &Path| {
+                std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
+            },
+        ),
+        // `git worktree remove` deletes ignored files without asking: only the status read
+        // before it sees this one.
+        (
+            "other-ignored",
+            PauseAt::DiscardStatus,
+            &|checkout: &Path| {
+                std::fs::write(&exclude, "notes.txt\n").unwrap();
                 std::fs::write(checkout.join("notes.txt"), "independent\n").unwrap();
             },
         ),
@@ -738,7 +751,8 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
             run_test_git(&root, &["rev-parse", &format!("refs/heads/task/{name}")]),
             changed
         );
-        if at == PauseAt::CheckoutDiscard {
+        if matches!(at, PauseAt::CheckoutDiscard | PauseAt::DiscardStatus) {
+            assert!(checkout.is_dir(), "{name}: the folder is kept");
             assert_eq!(
                 std::fs::read(checkout.join("notes.txt")).unwrap(),
                 b"independent\n"
@@ -746,6 +760,10 @@ fn discard_preserves_concurrent_work(f: &RemovalFixture, reviewed: &Value) {
         } else {
             assert!(!checkout.exists());
         }
+    }
+    match excluded {
+        Some(bytes) => std::fs::write(&exclude, bytes).unwrap(),
+        None => std::fs::remove_file(&exclude).unwrap(),
     }
 }
 
