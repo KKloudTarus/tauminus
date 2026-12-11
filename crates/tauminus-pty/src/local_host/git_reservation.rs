@@ -48,6 +48,10 @@ fn linked_path<'a>(
     Ok(target)
 }
 
+/// What a reftable repository writes in a linked worktree's `HEAD` file. The real `HEAD`
+/// lives in the worktree's own reftable stack.
+const REFTABLE_HEAD: &[u8] = b"ref: refs/heads/.invalid";
+
 /// A no-checkout worktree has no working files and contains only its Git link.
 struct Reservation {
     path: PathBuf,
@@ -56,6 +60,9 @@ struct Reservation {
     admin: PathBuf,
     admin_id: DirIdentity,
     destination: String,
+    /// The `HEAD` file holds [`REFTABLE_HEAD`]: Git is asked which branch the reservation
+    /// holds instead ([`symbolic_head`]).
+    reftable: bool,
 }
 impl Reservation {
     fn capture(path: PathBuf, common: &str, destination: String) -> Result<Self, ExecError> {
@@ -68,6 +75,7 @@ impl Reservation {
         if admin.parent() != Some(registrations.as_path()) {
             return Err(retained(&path));
         }
+        let reftable = read_link(&admin.join("HEAD"))?.bytes.trim_ascii_end() == REFTABLE_HEAD;
         let reservation = Self {
             dir_id: directory_pin(&path)?,
             admin_id: directory_pin(&admin)?,
@@ -75,6 +83,7 @@ impl Reservation {
             link,
             admin,
             destination,
+            reftable,
         };
         reservation.verify()?;
         Ok(reservation)
@@ -92,8 +101,9 @@ impl Reservation {
             || current.bytes != self.link.bytes
             || fs::canonicalize(linked_path(&backlink, b"", path)?).map_err(|_| retained(path))?
                 != fs::canonicalize(&link_path).map_err(|_| retained(path))?
-            || head.bytes.trim_ascii_end()
+            || (head.bytes.trim_ascii_end()
                 != format!("ref: refs/heads/{}", self.destination).as_bytes()
+                && !(self.reftable && head.bytes.trim_ascii_end() == REFTABLE_HEAD))
         {
             return Err(retained(path));
         }
@@ -141,6 +151,33 @@ impl Reservation {
         }
         Ok(backup)
     }
+}
+
+/// Whether Git says the reservation at `path` holds `destination`: the check a reftable
+/// reservation needs, whose `HEAD` file names no branch.
+async fn symbolic_head(
+    slots: &Arc<Semaphore>,
+    request: &ExecRequest,
+    path: &str,
+    destination: &str,
+) -> bool {
+    let mut command = request.clone();
+    let Some(at) = command.argv.iter().position(|arg| arg == "-C") else {
+        return false;
+    };
+    command.argv.truncate(at);
+    command
+        .argv
+        .extend(["-C", path, "symbolic-ref", "HEAD"].map(str::to_owned));
+    command.stdin = None;
+    command.atomic_stdin = false;
+    command.max_output = 4096;
+    local_run(slots, command, None, None)
+        .await
+        .is_ok_and(|out| {
+            out.code == Some(0)
+                && out.stdout.trim_ascii_end() == format!("refs/heads/{destination}").as_bytes()
+        })
 }
 
 async fn worktree(
@@ -204,7 +241,31 @@ pub(super) fn merge(
             if registered.post_pin_error.is_some() {
                 return Err(retained(&path));
             }
-            let reservation = Reservation::capture(path.clone(), &common, destination)?;
+            let reservation = match Reservation::capture(path.clone(), &common, destination) {
+                Ok(reservation)
+                    if !reservation.reftable
+                        || symbolic_head(&slots, &request, &path_arg, &reservation.destination)
+                            .await =>
+                {
+                    reservation
+                }
+                // Release what was registered, so no locked worktree keeps the branch.
+                captured => {
+                    let _ = worktree(
+                        &slots,
+                        &request,
+                        vec!["unlock".into(), "--".into(), path_arg.clone()],
+                    )
+                    .await;
+                    let _ = worktree(
+                        &slots,
+                        &request,
+                        vec!["remove".into(), "--".into(), path_arg.clone()],
+                    )
+                    .await;
+                    return Err(captured.err().unwrap_or_else(|| retained(&path)));
+                }
+            };
             let (guard, result) = reservation.advance(&slots, request.clone(), gone).await?;
             reservation.verify()?;
             let unlocked = worktree(
@@ -336,6 +397,103 @@ mod tests {
         assert_eq!(
             successful(root, &["symbolic-ref", "HEAD"]),
             "refs/heads/integration"
+        );
+    }
+
+    /// A reftable repository's reservation `HEAD` file names no branch: Git is asked, and a
+    /// branch delete under the reservation goes through. A branch another worktree has
+    /// checked out is refused and nothing stays registered.
+    #[tokio::test]
+    async fn a_reftable_reservation_deletes_a_free_branch_and_refuses_one_in_use() {
+        let scratch = GitSnapshotDir::create_at(&std::env::temp_dir(), "tm-reftable-test").unwrap();
+        let root = scratch.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let init = git(
+            &root,
+            &["init", "-q", "-b", "main", "--ref-format=reftable"],
+        );
+        if !init.status.success() {
+            // This Git has no reftable support: nothing to check.
+            return;
+        }
+        successful(&root, &["config", "user.name", "Fixture"]);
+        successful(&root, &["config", "user.email", "fixture@example.test"]);
+        successful(
+            &root,
+            &[
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let start = successful(&root, &["rev-parse", "HEAD"]);
+        let delete = |branch: &str| {
+            ExecRequest::new(
+                [
+                    "git",
+                    "-C",
+                    root.to_str().unwrap(),
+                    "update-ref",
+                    "-d",
+                    &format!("refs/heads/{branch}"),
+                    &start,
+                ]
+                .map(str::to_owned)
+                .into(),
+            )
+        };
+        let common = root.join(".git").to_str().unwrap().to_owned();
+        let before = successful(&root, &["worktree", "list", "--porcelain"]);
+        successful(&root, &["branch", "task/free"]);
+        let out = merge(
+            Arc::new(Semaphore::new(1)),
+            delete("task/free"),
+            common.clone(),
+            "task/free".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.code, Some(0));
+        assert!(
+            !git(&root, &["rev-parse", "--verify", "refs/heads/task/free"])
+                .status
+                .success()
+        );
+        assert_eq!(
+            successful(&root, &["worktree", "list", "--porcelain"]),
+            before
+        );
+
+        let other = scratch.path().join("other");
+        successful(&root, &["branch", "task/used"]);
+        successful(
+            &root,
+            &["worktree", "add", other.to_str().unwrap(), "task/used"],
+        );
+        let registered = successful(&root, &["worktree", "list", "--porcelain"]);
+        let refused = merge(
+            Arc::new(Semaphore::new(1)),
+            delete("task/used"),
+            common,
+            "task/used".into(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(refused.code, Some(0));
+        assert_eq!(
+            successful(&root, &["rev-parse", "refs/heads/task/used"]),
+            start
+        );
+        assert_eq!(
+            successful(&other, &["symbolic-ref", "HEAD"]),
+            "refs/heads/task/used"
+        );
+        assert_eq!(
+            successful(&root, &["worktree", "list", "--porcelain"]),
+            registered
         );
     }
 
