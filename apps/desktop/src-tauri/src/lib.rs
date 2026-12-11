@@ -1504,18 +1504,12 @@ pub fn run() -> anyhow::Result<()> {
             // Before anything in the data folder is opened: another desktop
             // session of this account can run a Tauminus the single-instance
             // plugin cannot reach.
-            match lifecycle::claim_data_folder(&paths.config_dir) {
-                lifecycle::DataFolder::Held(lock) => {
-                    app.manage(lock);
-                }
-                lifecycle::DataFolder::Taken => {
-                    tracing::info!("another Tauminus holds the data folder; this launch exits");
-                    std::process::exit(0);
-                }
-                lifecycle::DataFolder::Unlockable(error) => {
-                    tracing::warn!(%error, "the data folder cannot be locked; a second Tauminus is not detected");
-                }
+            if !lifecycle::take_data_folder(app.handle(), &paths.config_dir) {
+                return Ok(());
             }
+            // Only now: a page is what reaches the app's state, so a launch
+            // refused above has none.
+            lifecycle::open_main_window(app)?;
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());

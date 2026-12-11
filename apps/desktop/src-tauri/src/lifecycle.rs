@@ -1307,6 +1307,71 @@ pub(crate) struct DataFolderLock {
     _file: std::fs::File,
 }
 
+impl tauri::Resource for DataFolderLock {}
+
+/// Keeps the lock for the app's life. It sits in the app's resource table,
+/// which Tauri clears before it exits and before an update's restart starts
+/// the new process, so that process finds the folder free.
+pub(crate) fn hold_data_folder<R: Runtime>(app: &AppHandle<R>, lock: DataFolderLock) {
+    app.resources_table().add(lock);
+}
+
+/// Claims the data folder for this launch before anything in it is opened.
+/// `false` when another Tauminus holds it: this launch is then refused, and
+/// exits once the person has read why. A folder that cannot be locked is
+/// used anyway, with a warning, as before the lock existed.
+pub(crate) fn take_data_folder<R: Runtime>(app: &AppHandle<R>, dir: &std::path::Path) -> bool {
+    match claim_data_folder(dir) {
+        DataFolder::Held(lock) => hold_data_folder(app, lock),
+        DataFolder::Unlockable(error) => {
+            tracing::warn!(%error, "the data folder cannot be locked; a second Tauminus is not detected");
+        }
+        DataFolder::Taken => {
+            let dialogs = app.clone();
+            refuse_launch(app, move |text, exit| {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                dialogs
+                    .dialog()
+                    .message(text)
+                    .title("Tauminus")
+                    .kind(MessageDialogKind::Info)
+                    .show(move |_| exit());
+            });
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds the main window from its configuration, which is marked not to be
+/// created with the app: Tauri would build it before setup, and its page
+/// would start before the data folder is known to be this launch's.
+///
+/// # Errors
+/// The window could not be built.
+pub(crate) fn open_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+    if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+    }
+    Ok(())
+}
+
+/// What a launch refused for the data folder tells the person.
+pub(crate) const FOLDER_TAKEN: &str =
+    "Tauminus is already open in another session of this account. Close it there to open it here.";
+
+/// Ends a launch whose data folder another Tauminus holds, without opening
+/// anything in it: it has no window yet (see `open_main_window`), so `tell`
+/// shows `FOLDER_TAKEN` on its own and is given the exit to run once read.
+pub(crate) fn refuse_launch<R: Runtime>(
+    app: &AppHandle<R>,
+    tell: impl FnOnce(&'static str, Box<dyn FnOnce() + Send>),
+) {
+    tracing::info!("another Tauminus holds the data folder; this launch exits");
+    let handle = app.clone();
+    tell(FOLDER_TAKEN, Box::new(move || handle.exit(0)));
+}
+
 /// Claims `dir` for this process. The single-instance plugin finds a running
 /// Tauminus only within its own desktop session (its D-Bus session on
 /// Linux), and two sessions of one account share this folder, so the folder
@@ -2063,6 +2128,50 @@ plugin=org.kde.plasma.digitalclock
         drop(first);
         assert!(matches!(claim_data_folder(&dir), DataFolder::Held(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_data_folder_is_free_once_the_app_cleans_up_to_exit_or_restart() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let dir = std::env::temp_dir().join(format!("tauminus-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let DataFolder::Held(lock) = claim_data_folder(&dir) else {
+            panic!("the folder was not free");
+        };
+        hold_data_folder(app.handle(), lock);
+        assert!(matches!(claim_data_folder(&dir), DataFolder::Taken));
+        // What exit and an update's restart run before the next process starts.
+        app.cleanup_before_exit();
+        assert!(matches!(claim_data_folder(&dir), DataFolder::Held(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_main_window_opens_only_when_setup_asks() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let config: tauri::utils::config::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main = config
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .unwrap();
+        // Not built with the app, so a refused launch never has a page.
+        assert!(!main.create);
+        let mut context = mock_context(noop_assets());
+        context.config_mut().app.windows = config.app.windows.clone();
+        let app = mock_builder().build(context).unwrap();
+        assert!(app.get_webview_window("main").is_none());
+        let mut told = None;
+        refuse_launch(app.handle(), |text, _exit| told = Some(text));
+        assert_eq!(told, Some(FOLDER_TAKEN));
+        assert!(app.get_webview_window("main").is_none());
+        open_main_window(&app).unwrap();
+        assert!(app.get_webview_window("main").is_some());
     }
 
     #[test]

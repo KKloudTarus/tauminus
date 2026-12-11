@@ -861,7 +861,8 @@ runtime reports):
   comes forward, out of the tray or the taskbar, and the second launch exits
   before it touches the workspace file. A launch from another desktop session
   of the same account, which cannot reach that window, finds the data folder
-  locked and exits the same way.
+  locked. It opens no window, says Tauminus is open in another session, and
+  exits.
 - **Quit** lists what it affects: local terminals and agents, forwarding,
   transfers, plain SSH sessions. Hosts with tmux or Herdr are listed as keeping
   their sessions only when connected and confirmed; a host that is offline is
