@@ -143,12 +143,18 @@ export function ShellForgeCredentialPicker({
   service,
   project,
   disabled,
+  onRecord,
 }: {
   shell: Workbench;
   service: ForgeService;
   /** The project's id. */
   project: string;
   disabled?: boolean;
+  /**
+   * Told the record the issue reader signs in with: the project's own, else this device's
+   * default ("" for the CLI's own sign-in), `undefined` while the project's choice loads.
+   */
+  onRecord?: (record: string | undefined) => void;
 }) {
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const views = useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
@@ -156,6 +162,12 @@ export function ShellForgeCredentialPicker({
   const [error, setError] = useState<string>();
   const { setting } = SERVICES[service];
   const chosen = valueOf(views, setting);
+  const device = typeof chosen === "string" ? chosen : "";
+  const projectRecord = own?.project === project ? own.record : undefined;
+  const effective = projectRecord === undefined ? undefined : (projectRecord ?? device);
+  useEffect(() => {
+    onRecord?.(effective);
+  }, [onRecord, effective]);
   useEffect(() => {
     let live = true;
     shell.vault.projectForgeCredential(project, service).then(
@@ -174,8 +186,8 @@ export function ShellForgeCredentialPicker({
     <>
       <ForgeCredentialPicker
         service={service}
-        project={own?.project === project ? own.record : undefined}
-        device={typeof chosen === "string" ? chosen : ""}
+        project={projectRecord}
+        device={device}
         identities={vault.identities}
         unlocked={vault.status?.unlocked === true}
         disabled={disabled === true || !shell.settings.available}

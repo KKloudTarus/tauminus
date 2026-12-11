@@ -115,6 +115,9 @@ function TaskWorktreesForm({
   const [error, setError] = useState<string>();
   const [inspectPath, setInspectPath] = useState<string>();
   const [recoveryPath, setRecoveryPath] = useState<string>();
+  // The vault record each issue reader signs in with; a change drops the list read before it.
+  const [githubRecord, setGithubRecord] = useState<string>();
+  const [linearRecord, setLinearRecord] = useState<string>();
   const publish = (trees: TaskWorktreeView[]) => {
     const current = shell.projects.publishTaskWorktrees(project, trees);
     if (current && revealInTree) {
@@ -553,9 +556,11 @@ function TaskWorktreesForm({
             service="github"
             project={project.id}
             disabled={pending}
+            onRecord={setGithubRecord}
           />
+          {/* A list read with another vault record is not shown under the new one. */}
           <ProjectIssuePicker
-            key={JSON.stringify([project.id, project.path])}
+            key={JSON.stringify([project.id, project.path, githubRecord ?? null])}
             load={(page) => shell.projects.githubIssues(project, page)}
             choose={(url, source) => {
               enter(url);
@@ -568,9 +573,10 @@ function TaskWorktreesForm({
             service="linear"
             project={project.id}
             disabled={pending}
+            onRecord={setLinearRecord}
           />
           <LinearIssuePicker
-            key={JSON.stringify(["linear", project.id, project.path])}
+            key={JSON.stringify(["linear", project.id, project.path, linearRecord ?? null])}
             load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
             choose={(url, provider) => {
               enter(url);

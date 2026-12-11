@@ -136,6 +136,8 @@ interface Options {
   settings?: boolean;
   /** Wraps the saved hosts' client, such as to hold a delete. */
   hostsClient?: (client: HostsClient) => HostsClient;
+  /** The vault, such as one already unlocked with records. */
+  vault?: ReturnType<typeof fakeVault>;
 }
 
 /** This computer with Home and one tab, and host web with project api. */
@@ -189,7 +191,7 @@ async function setup(options: Options = {}): Promise<Setup> {
     hosts: options.hostsClient ? options.hostsClient(hosts) : hosts,
     cloudMachines: options.cloudMachines,
     layout,
-    vault: fakeVault(),
+    vault: options.vault ?? fakeVault(),
     ...(options.inventory && { inventory: options.inventory }),
     ...(options.links && { hostLinks: options.links }),
     ...(options.sync && { sync: options.sync }),
@@ -1612,6 +1614,40 @@ describe("HostsPanel", () => {
       .toBeVisible();
     expect(worktreeSetup).toHaveBeenCalledWith(added.id, added.path, undefined, source);
     expect((await projects.taskWorktrees(added.id))[0]?.path).toBe("/home/me/notes-task-gh-71");
+  });
+
+  it("drops a listed GitHub page when the project's vault record changes", async () => {
+    const source = "github:octo/notes:checkout-one";
+    const githubIssues = vi
+      .fn<ProjectsClient["githubIssues"]>()
+      .mockResolvedValue([
+        source,
+        [["https://github.com/octo/notes/issues/71", "Fix wrapped lines"]],
+        false,
+      ]);
+    const vault = fakeVault();
+    await vault.create("fixture master");
+    await vault.saveIdentity({ name: "Project bot", password: "ghp_fixtureProjectBot" });
+    const { app } = await setup({ githubIssues, vault, settings: true });
+    await app.vault.refresh();
+    await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for Notes" }).click();
+    await page.getByRole("menuitem", { name: "Task worktrees..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Task worktrees for Notes" });
+    const issue = dialog.getByRole("button", { name: "#71 Fix wrapped lines" });
+    await dialog.getByRole("button", { name: "List open issues" }).click();
+    await expect.element(issue).toBeVisible();
+
+    // The list read with the device's default is gone once the project signs in as another record.
+    await dialog.getByRole("button", { name: "GitHub sign-in for this project" }).click();
+    await page.getByRole("option", { name: "Project bot" }).click();
+    await expect
+      .element(dialog.getByRole("button", { name: "GitHub sign-in for this project" }))
+      .toHaveTextContent("Project bot");
+    await expect.element(issue).not.toBeInTheDocument();
+    await expect.element(dialog.getByRole("button", { name: "List open issues" })).toBeVisible();
+    expect(githubIssues).toHaveBeenCalledOnce();
   });
 
   it("refuses a changed GitHub selection and lets a new manual name use the current checkout", async () => {
