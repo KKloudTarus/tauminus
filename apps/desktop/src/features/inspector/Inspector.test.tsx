@@ -2613,6 +2613,7 @@ it("keeps the dirty editor and its selection when inspecting a conflicted POSIX 
 
 it("with Open files with set to Double click, a click only selects a file", async () => {
   const f = await fixture();
+  const editor = new EditorStore();
   const settings = f.shell.settings.fileSettings;
   vi.spyOn(f.shell.settings, "fileSettings", "get").mockReturnValue({
     ...settings,
@@ -2620,7 +2621,7 @@ it("with Open files with set to Double click, a click only selects a file", asyn
   });
   await render(
     <div style={{ height: 600, width: 340 }}>
-      <Inspector {...f} project={project} visible />
+      <Inspector {...f} project={project} visible editor={editor} />
     </div>,
   );
   await vi.waitFor(() => expect(row("README")).not.toBeNull());
@@ -2634,6 +2635,7 @@ it("with Open files with set to Double click, a click only selects a file", asyn
   await vi.waitFor(() =>
     expect(f.client.read).toHaveBeenCalledWith("p", "README", expect.anything()),
   );
+  expect(editor.getSnapshot().docs.get("p")?.keepTab).toBe(true);
 });
 
 it("marks the open file, locates it and colours names by Git state", async () => {

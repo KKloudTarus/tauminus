@@ -46,6 +46,8 @@ export interface OpenRequest {
   readonly download?: () => Promise<void>;
   readonly openInTerminal?: () => void | Promise<void>;
   readonly path: string;
+  /** Keep this file's tab once the editor accepts the open request. */
+  readonly keepTab?: boolean;
 }
 
 type DocBody =
@@ -83,6 +85,7 @@ export interface EditorDoc {
   readonly projectName: string;
   readonly host: string;
   readonly path: string;
+  readonly keepTab: boolean;
   readonly language: Language;
   readonly body: DocBody;
   /** The text differs from what was opened or last saved. */
@@ -604,6 +607,7 @@ export class EditorStore {
     this.#waiting.delete(request.projectId);
     this.#focus.add(request.projectId);
     if (current?.path === request.path) {
+      if (request.keepTab && !current.keepTab) this.#doc(request.projectId, { keepTab: true });
       this.#views.get(request.projectId)?.focus();
       return;
     }
@@ -635,6 +639,7 @@ export class EditorStore {
       projectName: request.projectName,
       host: request.host,
       path,
+      keepTab: request.keepTab ?? false,
       language: languageOf(path),
       body: { kind: "loading" },
       ...(savedAt !== undefined && { savedAt }),

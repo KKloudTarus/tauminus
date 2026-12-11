@@ -85,6 +85,29 @@ test("opens a file over the work area as a file tab after the terminal tabs", as
   await expect(text(page, "notes.txt")).toHaveText("first line");
 });
 
+for (const gesture of ["double-click", "Enter"]) {
+  test(`keeps a clean Files preview after ${gesture} on its tree row`, async ({ page }) => {
+    await page.goto("/");
+    await newFile(page, "package.json");
+    await newFile(page, "vite.config.ts");
+    const work = frame(page);
+    const file = row(page, "package.json");
+    const kept = work.fileTab("package.json");
+    await file.click();
+    await expect(kept).toHaveAccessibleName("package.json, file, preview");
+    if (gesture === "double-click") await file.dblclick();
+    else await file.press("Enter");
+
+    await row(page, "vite.config.ts").click();
+    await expect(work.fileTab("vite.config.ts")).toHaveAccessibleName(
+      "vite.config.ts, file, preview",
+    );
+    await expect(kept).toHaveAccessibleName("package.json, file");
+    await kept.click();
+    await expect(text(page, "package.json")).toBeFocused();
+  });
+}
+
 test("keeps project file tabs reachable before its first terminal", async ({ page }) => {
   await page.addInitScript((seed) => {
     window.tauminusSeed = seed;
