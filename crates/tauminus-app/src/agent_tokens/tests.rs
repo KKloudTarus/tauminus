@@ -550,11 +550,44 @@ async fn a_copied_token_stays_out_of_sync() {
         .unwrap();
     let synced = r.vault.synced_identities().await.unwrap();
     assert!(synced.iter().all(|identity| identity.id != r.record));
-    assert!(!r.vault.peek(&r.record).await.unwrap().unwrap().sync);
+    let summary = r.vault.peek(&r.record).await.unwrap().unwrap();
+    assert!(!summary.sync);
+    assert!(summary.device_only, "the record stays on this device");
     assert!(
         r.tokens.reviews().is_empty(),
         "nothing about the copy is kept"
     );
+    // The identity editor later asks to share the record: refused, and it is not exported.
+    assert_eq!(
+        r.vault
+            .save_identity(IdentityInput {
+                id: Some(r.record.clone()),
+                name: "Codex key".into(),
+                sync: Some(true),
+                ..IdentityInput::default()
+            })
+            .await,
+        Err(VaultError::DeviceOnly)
+    );
+    let synced = r.vault.synced_identities().await.unwrap();
+    assert!(synced.iter().all(|identity| identity.id != r.record));
+    assert!(!r.vault.peek(&r.record).await.unwrap().unwrap().sync);
+}
+
+#[tokio::test]
+async fn a_declined_copy_leaves_the_record_as_it_was() {
+    let r = rig().await;
+    r.consent.answer.store(false, Ordering::SeqCst);
+    let review = r
+        .tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.tokens.copy(&review.review, &r.web, AgentCli::Codex).await,
+        Err(AgentTokenError::Cancelled)
+    );
+    assert!(!r.vault.peek(&r.record).await.unwrap().unwrap().device_only);
 }
 
 #[tokio::test]

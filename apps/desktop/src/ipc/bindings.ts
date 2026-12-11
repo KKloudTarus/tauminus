@@ -2875,6 +2875,11 @@ export type IdentityView = {
 	certificateValidity: [string, string] | null,
 	/**  This device shares it through sync. */
 	sync: boolean,
+	/**
+	 *  It held an agent token copied to a host: it stays on this device, and
+	 *  sharing through sync cannot be turned on.
+	 */
+	deviceOnly: boolean,
 	/**  Where a password manager holds a secret: names only. */
 	references: SecretRefsView,
 };

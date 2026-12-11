@@ -18,7 +18,10 @@
 //! returned, logged, put in an argument, or kept outside the vault.
 //!
 //! Tokens never sync: a vault record that this device shares through sync is
-//! refused, and nothing about a copy is stored anywhere.
+//! refused. A copy marks its record device-only in the vault before the token
+//! is read ([`Vault::keep_on_device`]), so sharing can never be turned on for
+//! it afterwards and the shared export leaves it out. Nothing else about a
+//! copy is stored.
 //!
 //! Complexity: a review is one account probe of the host (at most
 //! [`PROBE_OUTPUT`] bytes read, O(n log n) to sort the names it lists) and a copy
@@ -481,6 +484,17 @@ impl AgentTokens {
             return Err(AgentTokenError::Changed);
         }
         self.usable_record(&taken.record).await?;
+        // Kept on this device for good before the token leaves the vault: the mark and the
+        // sharing check are one vault operation.
+        if self
+            .vault
+            .keep_on_device(&taken.record)
+            .await
+            .map_err(record_error)?
+            .sync
+        {
+            return Err(AgentTokenError::Synced);
+        }
         let secret = self
             .vault
             .credentials(&taken.record)

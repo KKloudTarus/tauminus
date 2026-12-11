@@ -173,6 +173,12 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
     async saveIdentity(edit) {
       open();
       const old = identities.find((i) => i.id === edit.id);
+      // As the vault: a record that held a copied agent token never syncs.
+      if (old?.deviceOnly && edit.sync === true)
+        fail(
+          "invalid_argument",
+          "This identity held an agent token copied to a host. Agent tokens never sync, so it stays on this device.",
+        );
       const generated = edit.generate ? `${edit.generate}-${next}` : undefined;
       const stored: Stored = {
         id: edit.id ?? `identity${next++}`,
@@ -182,7 +188,8 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
         privateKey: generated ?? keep(edit.privateKey, old?.privateKey),
         hasPassword: false,
         hasKey: false,
-        sync: edit.sync ?? old?.sync ?? false,
+        sync: !old?.deviceOnly && (edit.sync ?? old?.sync ?? false),
+        deviceOnly: old?.deviceOnly ?? false,
         references: edit.references ?? old?.references ?? {},
         certificateValidity: edit.certificate
           ? ["0", "18446744073709551615"]
@@ -288,6 +295,9 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
       reviews.delete(review);
       if (!pending) fail("stale", "this review expired or was cancelled");
       if (pending.host !== host || pending.agent !== agent) fail("stale", "the host changed");
+      const record = identities.find((i) => i.id === pending.record);
+      if (record?.sync) fail("not_allowed", "this vault record is shared through sync");
+      if (record) record.deviceOnly = true;
       copied.push(`${host ?? "local"} ${agent} ${pending.record}`);
     },
     async cancelAgentToken(review) {

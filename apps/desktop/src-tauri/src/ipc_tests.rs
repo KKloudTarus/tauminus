@@ -6143,6 +6143,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
         json!([{
             "id":id, "name":"imported", "user":"fixture-user", "hasPassword":true,
             "hasKey":true, "publicKey":PUBLIC, "certificateValidity":null, "sync":false,
+            "deviceOnly":false,
             "references":{"passwordRef":null,"privateKeyRef":null,"passphraseRef":null}
         }])
     );

@@ -118,8 +118,8 @@ fn agent_token_copy_needs_the_native_yes_and_a_cancel_writes_nothing() {
     refusals(&app, &record, MASTER);
 }
 
-/// What a review refuses: a synced record, a locked vault, a CLI with no
-/// token file.
+/// What follows a copy, and what a review refuses: the copied record shared
+/// through sync, a synced record, a locked vault, a CLI with no token file.
 #[cfg(target_os = "linux")]
 fn refusals(app: &tauri::App<tauri::test::MockRuntime>, record: &serde_json::Value, master: &str) {
     let review = || {
@@ -129,20 +129,48 @@ fn refusals(app: &tauri::App<tauri::test::MockRuntime>, record: &serde_json::Val
             json!({"host": null, "agent": "codex", "credentialRecord": record}),
         )
     };
-    // A record shared through sync is refused before the host is asked.
-    call(
+    // The copied record stays on this device: the identity editor cannot share it.
+    let refused = call(
         app,
         "identity_save",
         json!({"identity": {"id": record, "name": "Codex key", "sync": true}}),
     )
-    .unwrap();
-    assert_eq!(review().unwrap_err()["code"], "not_allowed");
-    call(
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("Agent tokens never sync"),
+        "{refused}"
+    );
+    let rows = call(app, "identities_list", json!({})).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *record)
+        .unwrap();
+    assert_eq!(
+        (&row["sync"], &row["deviceOnly"]),
+        (&json!(false), &json!(true))
+    );
+    // A record shared through sync is refused before the host is asked.
+    let shared = call(
         app,
         "identity_save",
-        json!({"identity": {"id": record, "name": "Codex key", "sync": false}}),
+        json!({"identity": {"name": "Shared key", "password": "sk-sharedFixture0123", "sync": true}}),
     )
     .unwrap();
+    assert_eq!(
+        call(
+            app,
+            "agent_token_review",
+            json!({"host": null, "agent": "codex", "credentialRecord": shared}),
+        )
+        .unwrap_err()["code"],
+        "not_allowed"
+    );
 
     // A locked vault asks for an unlock.
     call(app, "vault_lock", json!({})).unwrap();
