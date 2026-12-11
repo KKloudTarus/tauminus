@@ -1296,8 +1296,8 @@ pub(crate) enum DataFolder {
     Held(DataFolderLock),
     /// Another Tauminus holds it: this launch must not open any state.
     Taken,
-    /// The lock could not be asked for (a file system without locks), so a
-    /// second Tauminus is not detected here.
+    /// The lock could not be taken (an unwritable lock file, a file system
+    /// without locks), so whether another Tauminus holds it is unknown.
     Unlockable(std::io::Error),
 }
 
@@ -1317,30 +1317,51 @@ pub(crate) fn hold_data_folder<R: Runtime>(app: &AppHandle<R>, lock: DataFolderL
 }
 
 /// Claims the data folder for this launch before anything in it is opened.
-/// `false` when another Tauminus holds it: this launch is then refused, and
-/// exits once the person has read why. A folder that cannot be locked is
-/// used anyway, with a warning, as before the lock existed.
+/// `false` when the launch is refused, because another Tauminus holds the
+/// folder or the lock cannot be taken at all: it then says why in a native
+/// message and exits once that is read.
 pub(crate) fn take_data_folder<R: Runtime>(app: &AppHandle<R>, dir: &std::path::Path) -> bool {
+    let dialogs = app.clone();
+    claim_or_refuse(app, dir, move |text, exit| {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        dialogs
+            .dialog()
+            .message(text)
+            .title("Tauminus")
+            .kind(MessageDialogKind::Info)
+            .show(move |_| exit());
+    })
+}
+
+/// `take_data_folder` with the message shown by `tell`. Only a lock this
+/// process holds lets it go on: without one, it cannot know that no other
+/// Tauminus writes the same files.
+fn claim_or_refuse<R: Runtime>(
+    app: &AppHandle<R>,
+    dir: &std::path::Path,
+    tell: impl FnOnce(String, Box<dyn FnOnce() + Send>),
+) -> bool {
     match claim_data_folder(dir) {
-        DataFolder::Held(lock) => hold_data_folder(app, lock),
-        DataFolder::Unlockable(error) => {
-            tracing::warn!(%error, "the data folder cannot be locked; a second Tauminus is not detected");
+        DataFolder::Held(lock) => {
+            hold_data_folder(app, lock);
+            true
         }
         DataFolder::Taken => {
-            let dialogs = app.clone();
-            refuse_launch(app, move |text, exit| {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-                dialogs
-                    .dialog()
-                    .message(text)
-                    .title("Tauminus")
-                    .kind(MessageDialogKind::Info)
-                    .show(move |_| exit());
-            });
-            return false;
+            tracing::info!("another Tauminus holds the data folder; this launch exits");
+            refuse_launch(app, FOLDER_TAKEN.to_owned(), tell);
+            false
+        }
+        DataFolder::Unlockable(error) => {
+            let lock = dir.join(INSTANCE_LOCK);
+            tracing::error!(%error, path = %lock.display(), "the data folder cannot be locked; this launch exits");
+            let text = format!(
+                "Tauminus could not lock its data folder, so it cannot open safely. {}: {error}",
+                lock.display()
+            );
+            refuse_launch(app, text, tell);
+            false
         }
     }
-    true
 }
 
 /// Builds the main window from its configuration, which is marked not to be
@@ -1360,16 +1381,16 @@ pub(crate) fn open_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
 pub(crate) const FOLDER_TAKEN: &str =
     "Tauminus is already open in another session of this account. Close it there to open it here.";
 
-/// Ends a launch whose data folder another Tauminus holds, without opening
-/// anything in it: it has no window yet (see `open_main_window`), so `tell`
-/// shows `FOLDER_TAKEN` on its own and is given the exit to run once read.
-pub(crate) fn refuse_launch<R: Runtime>(
+/// Ends a launch refused the data folder, without opening anything in it:
+/// it has no window yet (see `open_main_window`), so `tell` shows `text` on
+/// its own and is given the exit to run once it is read.
+fn refuse_launch<R: Runtime>(
     app: &AppHandle<R>,
-    tell: impl FnOnce(&'static str, Box<dyn FnOnce() + Send>),
+    text: String,
+    tell: impl FnOnce(String, Box<dyn FnOnce() + Send>),
 ) {
-    tracing::info!("another Tauminus holds the data folder; this launch exits");
     let handle = app.clone();
-    tell(FOLDER_TAKEN, Box::new(move || handle.exit(0)));
+    tell(text, Box::new(move || handle.exit(0)));
 }
 
 /// Claims `dir` for this process. The single-instance plugin finds a running
@@ -2149,6 +2170,30 @@ plugin=org.kde.plasma.digitalclock
     }
 
     #[test]
+    fn a_lock_that_cannot_be_taken_refuses_the_launch_and_says_why() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let dir = std::env::temp_dir().join(format!("tauminus-unlockable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A lock path that cannot be opened for writing, as a read-only
+        // instance.lock; a folder there fails the same way for every user,
+        // root included.
+        std::fs::create_dir_all(dir.join(INSTANCE_LOCK)).unwrap();
+        assert!(matches!(claim_data_folder(&dir), DataFolder::Unlockable(_)));
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let mut told = None;
+        assert!(!claim_or_refuse(app.handle(), &dir, |text, _exit| told = Some(text)));
+        let told = told.expect("no message");
+        assert!(
+            told.starts_with("Tauminus could not lock its data folder"),
+            "{told}"
+        );
+        assert!(told.contains(INSTANCE_LOCK), "{told}");
+        assert!(app.get_webview_window("main").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_main_window_opens_only_when_setup_asks() {
         use tauri::test::{mock_builder, mock_context, noop_assets};
 
@@ -2166,10 +2211,17 @@ plugin=org.kde.plasma.digitalclock
         context.config_mut().app.windows = config.app.windows.clone();
         let app = mock_builder().build(context).unwrap();
         assert!(app.get_webview_window("main").is_none());
+        let dir = std::env::temp_dir().join(format!("tauminus-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let DataFolder::Held(other) = claim_data_folder(&dir) else {
+            panic!("the folder was not free");
+        };
         let mut told = None;
-        refuse_launch(app.handle(), |text, _exit| told = Some(text));
-        assert_eq!(told, Some(FOLDER_TAKEN));
+        assert!(!claim_or_refuse(app.handle(), &dir, |text, _exit| told = Some(text)));
+        assert_eq!(told.as_deref(), Some(FOLDER_TAKEN));
         assert!(app.get_webview_window("main").is_none());
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
         open_main_window(&app).unwrap();
         assert!(app.get_webview_window("main").is_some());
     }
