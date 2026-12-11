@@ -551,7 +551,7 @@ it("opens verified directory-link targets without alias recursion and shows inac
   await view.unmount();
 });
 
-async function openDelayedFileLink() {
+async function delayedFileLinkFixture() {
   const f = await fixture();
   const editor = new EditorStore();
   const alias = "link.txt";
@@ -581,6 +581,17 @@ async function openDelayedFileLink() {
       <Root shell={f.shell} inspector={f.store} editor={editor} />
     </div>,
   );
+  const resolveLatest = () => pending.pop()!(target);
+  const finishLookups = async () => {
+    pending.forEach((resolve) => resolve(target));
+    await Promise.all(lookup.mock.results.map((result) => result.value));
+  };
+  return { view, editor, alias, lookup, resolveLatest, finishLookups };
+}
+
+async function openDelayedFileLink() {
+  const { view, editor, alias, lookup, resolveLatest, finishLookups } =
+    await delayedFileLinkFixture();
   await view.getByRole("treeitem", { name: /^README/ }).click();
   const draft = view.getByRole("textbox", { name: "Edit README" });
   await draft.fill("unsaved draft");
@@ -588,14 +599,35 @@ async function openDelayedFileLink() {
   const prompt = view.getByRole("dialog", { name: "Unsaved changes in README" });
   await expect.element(prompt).not.toBeInTheDocument();
   // A duplicate lookup returning late used to overwrite the keep request or reopen the prompt.
-  pending.pop()!(target);
+  resolveLatest();
   await expect.element(prompt).toBeVisible();
-  const finishOlderLookups = async () => {
-    pending.forEach((resolve) => resolve(target));
-    await Promise.all(lookup.mock.results.map((result) => result.value));
-  };
-  return { view, editor, prompt, draft, lookup, finishOlderLookups };
+  return { view, editor, prompt, draft, lookup, finishOlderLookups: finishLookups };
 }
+
+it.each(["double-click", "Enter"])(
+  "keeps an open file symlink on %s before another lookup finishes",
+  async (gesture) => {
+    const { view, alias, resolveLatest, finishLookups } = await delayedFileLinkFixture();
+    const link = view.getByRole("treeitem", { name: alias });
+    await link.click();
+    resolveLatest();
+    await expect.element(view.getByRole("tab", { name: "link.txt, file, preview" })).toBeVisible();
+    if (gesture === "double-click") await link.dblClick();
+    else {
+      await link.click();
+      await userEvent.keyboard("{Enter}");
+    }
+    await view.getByRole("treeitem", { name: "next.txt", exact: true }).click();
+    const next = view.getByRole("tab", { name: "next.txt, file, preview" });
+    await expect.element(next).toHaveAttribute("aria-selected", "true");
+    await finishLookups();
+    await expect
+      .element(view.getByRole("tab", { name: "link.txt, file", exact: true }))
+      .toBeVisible();
+    await expect.element(next).toHaveAttribute("aria-selected", "true");
+    await expect.element(view.getByRole("textbox", { name: "Edit next.txt" })).toHaveFocus();
+  },
+);
 
 it("dismisses a double-clicked file symlink once when the user keeps editing", async () => {
   const { view, editor, prompt, draft, lookup, finishOlderLookups } = await openDelayedFileLink();

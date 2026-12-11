@@ -524,6 +524,18 @@ function TreePane({
   }>(undefined);
   const open = (row: Row, action?: "preview" | "keep") => {
     setSelected(row.path);
+    if (
+      row.entry.kind === "link" &&
+      action === "keep" &&
+      openDoc?.path === row.path &&
+      !phone &&
+      !preferences.preview
+    ) {
+      // Keeping the open document needs no new lookup, even if its first click started one.
+      pendingLink.current = undefined;
+      openFile(row.path, action);
+      return;
+    }
     const previous = pendingLink.current;
     if (row.entry.kind === "link" && previous?.path === row.path && previous.valid(row.path)) {
       if (action === "keep") previous.action = action;
