@@ -527,11 +527,12 @@ function TreePane({
     if (
       row.entry.kind === "link" &&
       action === "keep" &&
-      openDoc?.path === row.path &&
       !phone &&
-      !preferences.preview
+      !preferences.preview &&
+      (openDoc?.path === row.path ||
+        shell.getState().fileTabs.get(tree.project.id)?.preview === row.path)
     ) {
-      // Keeping the open document needs no new lookup, even if its first click started one.
+      // An existing file tab already identifies the link as a file, even behind another tab.
       pendingLink.current = undefined;
       openFile(row.path, action);
       return;

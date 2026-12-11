@@ -604,14 +604,34 @@ async function openDelayedFileLink() {
   return { view, editor, prompt, draft, lookup, finishOlderLookups: finishLookups };
 }
 
-it.each(["double-click", "Enter"])(
-  "keeps an open file symlink on %s before another lookup finishes",
-  async (gesture) => {
-    const { view, alias, resolveLatest, finishLookups } = await delayedFileLinkFixture();
-    const link = view.getByRole("treeitem", { name: alias });
-    await link.click();
-    resolveLatest();
-    await expect.element(view.getByRole("tab", { name: "link.txt, file, preview" })).toBeVisible();
+async function fileLinkPreview() {
+  const { view, alias, resolveLatest, finishLookups } = await delayedFileLinkFixture();
+  await view.getByRole("treeitem", { name: /^README/ }).dblClick();
+  const readme = view.getByRole("tab", { name: "README, file", exact: true });
+  await expect.element(readme).toHaveAttribute("aria-selected", "true");
+  const link = view.getByRole("treeitem", { name: alias });
+  await link.click();
+  resolveLatest();
+  const preview = view.getByRole("tab", { name: "link.txt, file, preview" });
+  await expect.element(preview).toHaveAttribute("aria-selected", "true");
+  return { view, readme, link, preview, finishLookups };
+}
+
+it.each([
+  ["selected", "double-click"],
+  ["selected", "Enter"],
+  ["background", "double-click"],
+  ["background", "Enter"],
+])(
+  "keeps a %s symlink preview on %s before another lookup finishes",
+  async (selection, gesture) => {
+    const { view, readme, link, finishLookups } = await fileLinkPreview();
+    if (selection === "background") await readme.click();
+    const selected =
+      selection === "background"
+        ? readme
+        : view.getByRole("tab", { name: "link.txt, file, preview" });
+    await expect.element(selected).toHaveAttribute("aria-selected", "true");
     if (gesture === "double-click") await link.dblClick();
     else {
       await link.click();
@@ -628,6 +648,27 @@ it.each(["double-click", "Enter"])(
     await expect.element(view.getByRole("textbox", { name: "Edit next.txt" })).toHaveFocus();
   },
 );
+
+it("asks before opening a background symlink preview over unsaved edits", async () => {
+  const { view, readme, link, preview, finishLookups } = await fileLinkPreview();
+  await readme.click();
+  const draft = view.getByRole("textbox", { name: "Edit README" });
+  await draft.fill("unsaved draft");
+  const prompt = view.getByRole("dialog", { name: "Unsaved changes in README" });
+  await link.dblClick();
+  await finishLookups();
+  await prompt.getByRole("button", { name: "Keep editing" }).click();
+  await expect.element(draft).toHaveTextContent("unsaved draft");
+  await expect.element(preview).toHaveAttribute("aria-selected", "false");
+
+  await link.dblClick();
+  await finishLookups();
+  await prompt.getByRole("button", { name: "Discard" }).click();
+  await expect
+    .element(view.getByRole("tab", { name: "link.txt, file", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  await expect.element(view.getByRole("textbox", { name: "Edit link.txt" })).toHaveFocus();
+});
 
 it("dismisses a double-clicked file symlink once when the user keeps editing", async () => {
   const { view, editor, prompt, draft, lookup, finishOlderLookups } = await openDelayedFileLink();
