@@ -460,8 +460,6 @@ pub const READERS: &[&str] = &[
     "connections.keepalive",
     "connections.jump",
     "connections.identity",
-    "forge.githubCredential",
-    "forge.linearCredential",
 ];
 
 /// Largest whole number a JavaScript number holds exactly.
@@ -1049,28 +1047,7 @@ pub const BUILTIN: &[Definition] = &[
         device: false,
         sync: SyncPolicy::Held,
     },
-    // The vault records the GitHub and Linear issue readers sign in with
-    // (spec 29-R1). Kept on this device: the record id means nothing in
-    // another device's vault. Empty leaves the signed-in CLI to read.
-    forge_credential("forge.githubCredential"),
-    forge_credential("forge.linearCredential"),
 ];
-
-const fn forge_credential(id: &'static str) -> Definition {
-    Definition {
-        id,
-        group: "forge",
-        kind: Kind::Text {
-            max: 128,
-            check: TextCheck::IdentityRef,
-        },
-        default: DefaultValue::Text(""),
-        apply: ApplyMode::Now,
-        host: false,
-        device: true,
-        sync: SyncPolicy::Local,
-    }
-}
 
 /// The webview keys of the first settings and the setting each becomes
 /// (ADR 0042: the webview keeps nothing under `tauminus.*`).

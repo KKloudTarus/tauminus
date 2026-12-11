@@ -2655,13 +2655,12 @@ fn remote_words(
     Ok((words, scrub_git_config, extended))
 }
 
-/// Whether a variable named `name` holds a secret by its name: a forge token
-/// or any `*_TOKEN`, `*_API_KEY` or `*_SECRET`. O(1).
+/// Whether a variable named `name` holds a secret by its name: any `*_TOKEN`,
+/// `*_API_KEY` or `*_SECRET`. O(1).
 fn secret_variable(name: &str) -> bool {
-    matches!(name, "GH_TOKEN" | "LINEAR_API_KEY")
-        || ["_TOKEN", "_API_KEY", "_SECRET"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    ["_TOKEN", "_API_KEY", "_SECRET"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 /// Use control-free argv words for the login shell. The inner POSIX shell

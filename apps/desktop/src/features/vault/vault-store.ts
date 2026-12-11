@@ -10,8 +10,6 @@ import {
   type VaultStatusSpec,
 } from "@/ipc/index.ts";
 
-import type { ForgeServiceSpec } from "@/ipc/vault.ts";
-
 import { sameReferences } from "./references.ts";
 
 export interface VaultState {
@@ -155,19 +153,6 @@ export class VaultStore {
 
   cancelAgentToken(review: string): Promise<boolean> {
     return this.#client.cancelAgentToken(review);
-  }
-
-  /** A project's own issue-reader record and this device's default (spec 29-R1). */
-  projectForgeCredential(project: string, service: ForgeServiceSpec) {
-    return this.#client.projectForgeCredential(project, service);
-  }
-
-  setProjectForgeCredential(
-    project: string,
-    service: ForgeServiceSpec,
-    credentialRecord: string | null,
-  ) {
-    return this.#client.setProjectForgeCredential(project, service, credentialRecord);
   }
 
   setKeychain(on: boolean, password?: string): Promise<void> {

@@ -22,7 +22,6 @@ mod broadcast;
 mod clipboard;
 mod diff_note_delivery;
 #[cfg(target_os = "linux")]
-mod forge_credentials;
 #[cfg(target_os = "linux")]
 mod git_sync;
 mod herdr_attach;

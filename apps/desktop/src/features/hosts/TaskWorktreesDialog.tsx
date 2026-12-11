@@ -17,7 +17,6 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import type { ProjectView, TaskWorktreeView } from "@/ipc/projects.ts";
 import { messageOf } from "./hosts-store.ts";
-import { ShellForgeCredentialPicker } from "./ForgeCredentialPicker.tsx";
 import { LinearIssuePicker } from "./LinearIssuePicker.tsx";
 import { ProjectIssuePicker } from "./ProjectIssuePicker.tsx";
 import { projectKey } from "./tree-state.ts";
@@ -114,9 +113,6 @@ function TaskWorktreesForm({
   const [error, setError] = useState<string>();
   const [inspectPath, setInspectPath] = useState<string>();
   const [recoveryPath, setRecoveryPath] = useState<string>();
-  // The vault record each issue reader signs in with; a change drops the list read before it.
-  const [githubRecord, setGithubRecord] = useState<string>();
-  const [linearRecord, setLinearRecord] = useState<string>();
   const publish = (trees: TaskWorktreeView[]) => {
     const current = shell.projects.publishTaskWorktrees(project, trees);
     if (current && revealInTree) {
@@ -550,16 +546,8 @@ function TaskWorktreesForm({
       )}
       {project.host === null && (
         <>
-          <ShellForgeCredentialPicker
-            shell={shell}
-            service="github"
-            project={project.id}
-            disabled={pending}
-            onRecord={setGithubRecord}
-          />
-          {/* A list read with another vault record is not shown under the new one. */}
           <ProjectIssuePicker
-            key={JSON.stringify([project.id, project.path, githubRecord ?? null])}
+            key={JSON.stringify([project.id, project.path])}
             load={(page) => shell.projects.githubIssues(project, page)}
             choose={(url, source) => {
               enter(url);
@@ -567,15 +555,8 @@ function TaskWorktreesForm({
             }}
             disabled={pending || !entries}
           />
-          <ShellForgeCredentialPicker
-            shell={shell}
-            service="linear"
-            project={project.id}
-            disabled={pending}
-            onRecord={setLinearRecord}
-          />
           <LinearIssuePicker
-            key={JSON.stringify(["linear", project.id, project.path, linearRecord ?? null])}
+            key={JSON.stringify(["linear", project.id, project.path])}
             load={(provider, after) => shell.projects.linearIssues(project, provider, after)}
             choose={(url, provider) => {
               enter(url);

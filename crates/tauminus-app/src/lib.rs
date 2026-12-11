@@ -20,7 +20,6 @@ pub mod diff_notes;
 mod fakes;
 mod files;
 mod fill;
-pub mod forge_credentials;
 mod forwards;
 mod git_changes;
 pub mod guard_broker;

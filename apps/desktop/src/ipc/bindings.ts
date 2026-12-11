@@ -305,13 +305,6 @@ export const commands = {
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	projectLinearIssues: (id: string, expectedPath: string, expectedProject: string | null, after: string | null) => typedError<[string, ([string, string])[], string | null], CommandError>(__TAURI_INVOKE("project_linear_issues", { id, expectedPath, expectedProject, after })),
 	projectGithubIssues: (id: string, expectedPath: string, page: number) => typedError<[string, ([string, string])[], boolean], CommandError>(__TAURI_INVOKE("project_github_issues", { id, expectedPath, page })),
-	/**  The record project `id` reads `service` with, and this device's default. */
-	projectForgeCredential: (id: string, service: ForgeServiceSpec) => typedError<ForgeCredentialView, CommandError>(__TAURI_INVOKE("project_forge_credential", { id, service })),
-	/**
-	 *  Sets project `id`'s own record for `service`; `null` uses this device's
-	 *  default again. Kept in `state.db`, never synced.
-	 */
-	projectForgeCredentialSet: (id: string, service: ForgeServiceSpec, credentialRecord: string | null) => typedError<ForgeCredentialView, CommandError>(__TAURI_INVOKE("project_forge_credential_set", { id, service, credentialRecord })),
 	projectTaskWorktrees: (id: string) => typedError<TaskWorktreeView_Serialize[], CommandError>(__TAURI_INVOKE("project_task_worktrees", { id })),
 	projectCreateWorktree: (id: string, expectedPath: string, name: string, linearProject: string | null, reviewedOrigin: string | null, expectedHost: string | null) => typedError<TaskWorktreeView_Serialize, CommandError>(__TAURI_INVOKE("project_create_worktree", { id, expectedPath, name, linearProject, reviewedOrigin, expectedHost })),
 	projectWorktreeSetup: (id: string, expectedPath: string, expectedHost: string | null, githubSource: string | null) => typedError<[string, string[][] | null], CommandError>(__TAURI_INVOKE("project_worktree_setup", { id, expectedPath, expectedHost, githubSource })),
@@ -2158,16 +2151,6 @@ export type FolderView = {
 	likelyDenied: string | null,
 	project: ProjectMarkView | null,
 };
-
-/**  What a project reads one service with, by vault record id. */
-export type ForgeCredentialView = {
-	/**  The project's own record; `null` uses this device's default. */
-	credentialRecord: string | null,
-	/**  This device's default; `null` uses the CLI's own sign-in. */
-	deviceCredentialRecord: string | null,
-};
-
-export type ForgeServiceSpec = "github" | "linear";
 
 /**
  *  The forge of a project's `origin` remote. The remote itself stays in the

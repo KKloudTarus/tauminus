@@ -16,7 +16,6 @@ use thiserror::Error;
 
 use super::{Projects, ProjectsError};
 use crate::ProjectScope;
-use crate::forge_credentials::{ForgeService, ForgeToken};
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
     BoundHostExec, CheckoutRelease, DirIdentity, EmptiedCheckout, ExecError, ExecOutput, PathPin,
@@ -316,9 +315,6 @@ pub enum TaskWorktreeError {
         "GitHub issues could not be read. Check the GitHub CLI installation, sign-in and repository access."
     )]
     IssueList,
-    /// The vault record chosen for the issue reader cannot be used now.
-    #[error(transparent)]
-    ForgeCredential(#[from] crate::forge_credentials::ForgeCredentialError),
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -452,8 +448,6 @@ impl Projects {
         if page == 0 {
             return Err(TaskWorktreeError::IssueList);
         }
-        // Before any process starts: a locked vault runs nothing.
-        let token = self.forge_token(ForgeService::Github, id).await?;
         let root = self.local_task_root(id, Some(expected_path)).await?;
         let bound = self
             .exec
@@ -467,20 +461,18 @@ impl Projects {
         };
         let (repo, selected) = source().await?;
         // Release the project lock while the forge performs network I/O.
-        let (entries, more) = self.github_issue_page(&repo, page, token.as_ref()).await?;
+        let (entries, more) = self.github_issue_page(&repo, page).await?;
         if source().await?.1 != selected {
             return Err(TaskWorktreeError::ProjectChanged);
         }
         Ok((selected, entries, more))
     }
 
-    /// One page of open issues through the local `gh`. A chosen vault record
-    /// reaches `gh` only as `GH_TOKEN` in its own environment.
+    /// One page of open issues through the local `gh` and its own sign-in.
     pub(super) async fn github_issue_page(
         &self,
         repo: &str,
         page: u32,
-        token: Option<&ForgeToken>,
     ) -> Result<(Vec<(String, String)>, bool), TaskWorktreeError> {
         let endpoint = format!("repos/{repo}/issues?state=open&per_page=50&page={page}");
         let mut request = crate::ports::ExecRequest::new(vec![
@@ -494,12 +486,6 @@ impl Projects {
         ])
         .limited(256 * 1024, Duration::from_secs(25));
         request.env.push(("GH_PROMPT_DISABLED".into(), "1".into()));
-        if let Some(token) = token {
-            request.env.push((
-                ForgeService::Github.variable().into(),
-                token.expose().to_owned(),
-            ));
-        }
         let out = self
             .exec
             .run(&HostRef::Local, request)

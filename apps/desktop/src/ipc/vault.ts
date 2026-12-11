@@ -3,8 +3,6 @@
 
 import {
   type AgentTokenReviewView,
-  type ForgeCredentialView,
-  type ForgeServiceSpec,
   type IdentityEdit,
   type IdentityView as WireIdentity,
   type KnownHostView,
@@ -21,8 +19,6 @@ export type IdentityView = Omit<WireIdentity, "references"> & { references: Secr
 
 export type {
   AgentTokenReviewView,
-  ForgeCredentialView,
-  ForgeServiceSpec,
   KnownHostView,
   IdentityEdit,
   KeyKindSpec,
@@ -69,14 +65,6 @@ export interface VaultClient {
   copyAgentToken(review: string, host: string | null, agent: string): Promise<void>;
   /** Drops a review; nothing is written. */
   cancelAgentToken(review: string): Promise<boolean>;
-  /** The vault record a project's issue reader uses, and this device's default, by id. */
-  projectForgeCredential(project: string, service: ForgeServiceSpec): Promise<ForgeCredentialView>;
-  /** Sets the project's own record; `null` uses this device's default again. */
-  setProjectForgeCredential(
-    project: string,
-    service: ForgeServiceSpec,
-    credentialRecord: string | null,
-  ): Promise<ForgeCredentialView>;
 }
 
 type Result<T> = Promise<
@@ -128,8 +116,4 @@ export const tauriVault: VaultClient = {
     unwrap(commands.agentTokenReview(host, agent, credentialRecord)),
   copyAgentToken: (review, host, agent) => done(commands.agentTokenCopy(review, host, agent)),
   cancelAgentToken: (review) => unwrap(commands.agentTokenCancel(review)),
-  projectForgeCredential: (project, service) =>
-    unwrap(commands.projectForgeCredential(project, service)),
-  setProjectForgeCredential: (project, service, credentialRecord) =>
-    unwrap(commands.projectForgeCredentialSet(project, service, credentialRecord)),
 };
