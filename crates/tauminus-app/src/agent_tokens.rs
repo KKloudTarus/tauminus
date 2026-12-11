@@ -83,26 +83,36 @@ printf '%s\n' tauminus-users-end
 
 /// Creates `$HOME/$1/$2` from standard input, `$3` bytes, mode 0600, and
 /// never replaces a file: the bytes go to a new private file first, and a
-/// hard link publishes it only when the name is free.
-const WRITE: &str = r#"set -eu
+/// hard link publishes it only when the name is free. The folder must be a
+/// real folder this account owns that neither its group nor others can
+/// write to (exit 71), so no one else can swap the file or its link.
+const WRITE: &str = r#"set -euf
 umask 077
 case "${HOME:-}" in /*) ;; *) exit 70 ;; esac
 dir=$HOME/$1
 dest=$dir/$2
+unsafe() { printf 'tauminus: %s\n' "$1" >&2; exit 71; }
 if test -e "$dir" || test -L "$dir"; then
-  if test -L "$dir" || ! test -d "$dir"; then exit 71; fi
+  if test -L "$dir" || ! test -d "$dir"; then unsafe "$dir is not a folder"; fi
 else
-  mkdir "$dir" || exit 71
+  mkdir "$dir" || unsafe "$dir could not be created"
 fi
+set -- "$2" "$3" $(LC_ALL=C ls -ldn -- "$dir")
+test "$5" = "$(id -u)" || unsafe "$dir is owned by another account"
+case $3 in
+  ?????w*|????????w*) unsafe "$dir can be written by other accounts" ;;
+esac
 if test -e "$dest" || test -L "$dest"; then exit 72; fi
-tmp=$dir/.tauminus-token.$$
-trap 'rm -f "$tmp"' EXIT HUP INT TERM
-(set -C; cat > "$tmp") || exit 73
-test "$(wc -c < "$tmp" | tr -d ' ')" = "$3" || exit 73
+tmp=
+trap 'if test -n "$tmp"; then rm -f "$tmp"; fi' EXIT HUP INT TERM
+tmp=$(mktemp "$dir/.tauminus-token.XXXXXX") || exit 73
+cat > "$tmp" || exit 73
+test "$(wc -c < "$tmp" | tr -d ' ')" = "$2" || exit 73
 if ! ln "$tmp" "$dest"; then
   if test -e "$dest"; then exit 72; fi
   exit 73
 fi
+if test -L "$dest" || ! test -f "$dest"; then exit 73; fi
 "#;
 
 /// The host's login accounts other than the one the copy runs as.
@@ -251,6 +261,10 @@ pub enum AgentTokenError {
         "{0} already exists on the host. Tauminus never replaces it: remove it there first, or sign in to the CLI on the host."
     )]
     Exists(String),
+    #[error(
+        "Tauminus writes a token only into a folder your account owns and no other account can write to. Check {0} on the host. Nothing was written."
+    )]
+    UnsafeFolder(String),
     #[error("The host did not create {0}. Nothing was replaced.")]
     Failed(String),
     #[error("The copy stopped while it ran. Check {0} on the host.")]
@@ -488,6 +502,7 @@ impl AgentTokens {
             return Err(AgentTokenError::Cancelled);
         }
         let shown = taken.destination.display();
+        let folder = taken.destination.folder;
         let request = write_request(taken.destination, contents.as_bytes());
         drop(contents);
         let output = taken
@@ -497,9 +512,10 @@ impl AgentTokens {
         match output {
             Ok(out) if out.code == Some(0) => Ok(()),
             Ok(out) if out.code == Some(72) => Err(AgentTokenError::Exists(shown)),
-            Ok(out) if matches!(out.code, Some(70 | 71 | 73)) => {
-                Err(AgentTokenError::Failed(shown))
+            Ok(out) if out.code == Some(71) => {
+                Err(AgentTokenError::UnsafeFolder(format!("~/{folder}")))
             }
+            Ok(out) if matches!(out.code, Some(70 | 73)) => Err(AgentTokenError::Failed(shown)),
             Ok(_) | Err(ExecError::Cancelled | ExecError::TimedOut) => {
                 Err(AgentTokenError::Unconfirmed(shown))
             }

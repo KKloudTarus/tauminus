@@ -890,6 +890,136 @@ fn the_write_script_creates_a_private_file_and_never_replaces_one() {
     assert_eq!(left, ["auth.json"], "no temporary file is left");
 }
 
+/// Runs [`WRITE`] under `sh` with `home` as `HOME` and `path` first in
+/// `PATH`, writing `contents` to `~/.codex/auth.json`. The exit code and
+/// standard error.
+#[cfg(unix)]
+fn write_script(
+    home: &std::path::Path,
+    path: Option<&std::path::Path>,
+    contents: &str,
+) -> (Option<i32>, String) {
+    use std::io::Write as _;
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", WRITE, SCRIPT_NAME, ".codex", "auth.json"])
+        .arg(contents.len().to_string())
+        .env("HOME", home)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(path) = path {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut joined = std::ffi::OsString::from(path);
+        joined.push(":");
+        joined.push(inherited);
+        command.env("PATH", joined);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// What the write left in `~/.codex`.
+#[cfg(unix)]
+fn left_in(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.join(".codex"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The write refuses a folder that another account owns or can write to,
+/// before any token byte lands in it.
+#[cfg(unix)]
+#[test]
+fn the_write_script_refuses_a_folder_others_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let contents = format!("{{\"OPENAI_API_KEY\":\"{TOKEN}\"}}\n");
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+
+    // Writable by its group, or by everyone.
+    for open in [0o770, 0o707, 0o777] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".codex");
+        std::fs::create_dir(&dir).unwrap();
+        mode(&dir, open);
+        let (code, stderr) = write_script(home.path(), None, &contents);
+        assert_eq!(code, Some(71), "{open:o}");
+        assert!(
+            stderr.contains("can be written by other accounts"),
+            "{stderr}"
+        );
+        assert!(left_in(home.path()).is_empty(), "{open:o}");
+    }
+
+    // Owned by another account: this account's `id -u` says another number.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".codex")).unwrap();
+    mode(&home.path().join(".codex"), 0o700);
+    let bin = tempfile::tempdir().unwrap();
+    let id = bin.path().join("id");
+    std::fs::write(&id, "#!/bin/sh\necho 4242424\n").unwrap();
+    mode(&id, 0o755);
+    let (code, stderr) = write_script(home.path(), Some(bin.path()), &contents);
+    assert_eq!(code, Some(71));
+    assert!(stderr.contains("owned by another account"), "{stderr}");
+    assert!(left_in(home.path()).is_empty());
+
+    // A folder that is a link is refused too.
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".codex")).unwrap();
+    assert_eq!(write_script(home.path(), None, &contents).0, Some(71));
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+
+    // This account's own private folder takes the file, and no temporary
+    // file stays beside it.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".codex")).unwrap();
+    mode(&home.path().join(".codex"), 0o755);
+    assert_eq!(
+        write_script(home.path(), None, &contents),
+        (Some(0), String::new())
+    );
+    assert_eq!(left_in(home.path()), ["auth.json"]);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".codex/auth.json")).unwrap(),
+        contents
+    );
+}
+
+#[tokio::test]
+async fn an_unsafe_folder_is_reported_without_the_token() {
+    let r = rig().await;
+    *r.host.write_code.lock().unwrap() = 71;
+    let review = r
+        .tokens
+        .review(r.web.clone(), AgentCli::Codex, &r.record)
+        .await
+        .unwrap();
+    let error = r
+        .tokens
+        .copy(&review.review, &r.web, AgentCli::Codex)
+        .await
+        .unwrap_err();
+    assert_eq!(error, AgentTokenError::UnsafeFolder("~/.codex".into()));
+    assert!(error.to_string().contains("Check ~/.codex on the host"));
+    assert!(!error.to_string().contains(TOKEN));
+}
+
 /// The account probe under `sh` on this machine ends with its marker.
 #[cfg(unix)]
 #[tokio::test]

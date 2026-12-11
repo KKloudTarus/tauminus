@@ -124,7 +124,9 @@ fn error(error: &AgentTokenError) -> CommandError {
         AgentTokenError::Busy => ErrorCode::Busy,
         AgentTokenError::Unsupported(_) | AgentTokenError::NoShell => ErrorCode::Unsupported,
         AgentTokenError::HostGone | AgentTokenError::Missing => ErrorCode::NotFound,
-        AgentTokenError::Synced | AgentTokenError::NotToken => ErrorCode::NotAllowed,
+        AgentTokenError::Synced | AgentTokenError::NotToken | AgentTokenError::UnsafeFolder(_) => {
+            ErrorCode::NotAllowed
+        }
         AgentTokenError::Unavailable(_) => ErrorCode::SecretUnavailable,
         AgentTokenError::Failed(_) => ErrorCode::Internal,
         AgentTokenError::Unconfirmed(_) => ErrorCode::Unconfirmed,
