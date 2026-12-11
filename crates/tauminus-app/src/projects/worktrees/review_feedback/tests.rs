@@ -4,7 +4,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn page(nodes: Value) -> Value {
+fn page(nodes: &Value) -> Value {
     json!({"nodes": nodes, "pageInfo": {"more": false}})
 }
 
@@ -12,12 +12,12 @@ fn reply() -> Value {
     json!({"data":{"repository":{"pullRequest":{
         "number": 41, "headRefName":"task/notes", "headRefOid":"abc",
         "headRepository":{"nameWithOwner":"Fork/notes"}, "baseRepository":{"nameWithOwner":"Up/notes"},
-        "reviews":page(json!([{"state":"CHANGES_REQUESTED","body":"Revisit the error path"}])),
-        "reviewThreads":page(json!([
-            {"isResolved":false,"isOutdated":false,"comments":page(json!([{"path":"src/a.rs","line":12,"body":"Handle the missing file"}]))},
-            {"isResolved":true,"isOutdated":false,"comments":page(json!([{"path":"old","line":1,"body":"already done"}]))}
+        "reviews":page(&json!([{"state":"CHANGES_REQUESTED","body":"Revisit the error path"}])),
+        "reviewThreads":page(&json!([
+            {"isResolved":false,"isOutdated":false,"comments":page(&json!([{"path":"src/a.rs","line":12,"body":"Handle the missing file"}]))},
+            {"isResolved":true,"isOutdated":false,"comments":page(&json!([{"path":"old","line":1,"body":"already done"}]))}
         ])),
-        "commits":{"nodes":[{"commit":{"oid":"abc","statusCheckRollup":{"contexts":page(json!([
+        "commits":{"nodes":[{"commit":{"oid":"abc","statusCheckRollup":{"contexts":page(&json!([
             {"__typename":"CheckRun","name":"lint","conclusion":"FAILURE"},
             {"__typename":"CheckRun","name":"build","conclusion":"SUCCESS"},
             {"__typename":"StatusContext","context":"legacy","state":"ERROR"}

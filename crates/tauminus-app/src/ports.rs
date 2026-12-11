@@ -3135,6 +3135,7 @@ impl fmt::Debug for ExecRequest {
             .field("atomic_stdin", &self.atomic_stdin)
             .field("git_snapshot", &self.git_snapshot)
             .field("git_index_transaction", &self.git_index_transaction)
+            .field("contained_file", &self.contained_file)
             .field("timeout", &self.timeout)
             .field(
                 "env",
@@ -4203,7 +4204,7 @@ pub trait ProcessCheck: Send + Sync + 'static {
 /// bounded at [`tauminus_domain::agent_journal::EVIDENCE_CAPACITY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalItem {
-    /// A named tool from a validated PreToolUse hook. Its host report is advisory.
+    /// A named tool from a validated `PreToolUse` hook. Its host report is advisory.
     ToolCall {
         agent: tauminus_domain::agent_launch::LaunchToken,
         name: String,
@@ -4330,13 +4331,6 @@ impl TaskAgentPin {
     /// Paths, expectations and the user's argv remain separate shell arguments.
     #[must_use]
     pub fn posix_argv(&self, argv: &[String]) -> Vec<String> {
-        let Some(git) = self
-            .posix_git
-            .as_deref()
-            .filter(|p| Self::valid_posix_git(p))
-        else {
-            return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
-        };
         const CHECK: &str = concat!(
             r#"git=$1; shift; "#,
             r#"stat=/usr/bin/stat; test -x "$stat" || stat=/bin/stat; "#,
@@ -4352,6 +4346,13 @@ impl TaskAgentPin {
             r#"printf '%s\n' "$m" | { IFS= read -r w && IFS= read -r a && IFS= read -r c && IFS= read -r b && test "$b" = "$5" && test "$(ident "$w")" = "$1" && test "$(ident "$a")" = "$3" && test "$(ident "$c")" = "$4"; } || exit 97; "#,
             r#"shift 5; exec "$@""#,
         );
+        let Some(git) = self
+            .posix_git
+            .as_deref()
+            .filter(|p| Self::valid_posix_git(p))
+        else {
+            return vec!["/bin/sh".into(), "-c".into(), "exit 97".into()];
+        };
         let identity = |id: &DirIdentity| format!("{}:{}", id.device, id.inode);
         let mut result = vec![
             "/bin/sh".into(),

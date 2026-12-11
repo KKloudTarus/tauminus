@@ -534,6 +534,10 @@ async fn a_recording_whose_session_ended_can_be_deleted() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one recorded launch with its fake audit, checked decision by decision"
+)]
 async fn only_the_recorded_launch_receives_durable_decisions_and_observed_tools() {
     use crate::guard_broker::audit::{
         AuditError, GuardAudit, GuardBatch, GuardEvent, GuardEventPhase,

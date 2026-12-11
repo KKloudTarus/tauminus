@@ -33,7 +33,9 @@ pub struct TaskWorktree {
 
 /// A Git view scoped to one verified, registered checkout on the selected host.
 pub struct TaskCheckout {
-    _project_guard: Option<crate::ports::StoreLock>,
+    /// Keeps the project selected while it is held: a local checkout holds it, a saved host's
+    /// does not and takes it again when a write is queued.
+    project_guard: Option<crate::ports::StoreLock>,
     store: Arc<dyn crate::ports::ProjectStore>,
     project_root: HostPath,
     bound: Arc<dyn BoundHostExec>,
@@ -44,7 +46,7 @@ pub struct TaskCheckout {
     pins: Vec<PathPin>,
 }
 
-/// GitChanges performs several discovery and content reads. Each must reach the
+/// `GitChanges` performs several discovery and content reads. Each must reach the
 /// same executor that verified the registered row, even if SSH reconnects.
 struct SelectedExec {
     host: HostRef,
@@ -92,12 +94,8 @@ impl TaskCheckout {
     }
 
     /// Whether this checkout keeps the project selected, as a local checkout does.
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "the guard is kept for its drop; a write reads it to choose how to take the project"
-    )]
     fn holds_project(&self) -> bool {
-        self._project_guard.is_some()
+        self.project_guard.is_some()
     }
 
     /// Take the selected project when a single write is queued on a saved host. The
@@ -864,6 +862,10 @@ impl Projects {
     }
 
     /// Keep the durable project selected until the native launcher has admitted the child.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one admission: each check of the project, checkout and agent precedes the launch it guards"
+    )]
     pub async fn task_agent_target(
         &self,
         id: &ProjectId,
@@ -1099,7 +1101,7 @@ impl Projects {
             return Err(TaskWorktreeError::Selection);
         }
         Ok(TaskCheckout {
-            _project_guard: guard,
+            project_guard: guard,
             store: Arc::clone(&self.store),
             project_root: root,
             bound: Arc::clone(&bound),
@@ -1547,6 +1549,10 @@ async fn github_issue_source(
 }
 
 /// Ask Git which files can supply or rewrite the URL, including empty or absent include targets.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pinned Git read per kind of configuration source, collected in order"
+)]
 async fn github_config_paths(
     bound: &dyn BoundHostExec,
     root: &HostPath,
@@ -2206,7 +2212,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a synchronous test, with no async runtime to block"
+    )]
     fn task_git_uses_the_physical_installation_from_absolute_host_path_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::fs::symlink;
         use std::process::Command;
 
@@ -2246,7 +2257,7 @@ mod tests {
         assert_eq!(selected.stdout, format!("{}\n", git.display()).as_bytes());
         let refused = select("relative::.", &[]);
         assert_eq!(refused.status.code(), Some(1));
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, b"");
 
         let fallback_only = select("relative::.", &[&fallback]);
         assert!(fallback_only.status.success());
@@ -2256,7 +2267,6 @@ mod tests {
         );
 
         // A default location can also be an alias into a checkout. Check the target.
-        use std::os::unix::fs::PermissionsExt as _;
         std::fs::create_dir(scratch.path().join(".git")).unwrap();
         let tool = scratch.path().join("fixture-git");
         std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -2265,11 +2275,15 @@ mod tests {
         symlink(&tool, &alias).unwrap();
         let refused = select("", &[&alias]);
         assert_eq!(refused.status.code(), Some(1));
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, b"");
     }
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a synchronous test, with no async runtime to block"
+    )]
     fn task_git_distinguishes_the_homebrew_keg_from_the_selected_checkout() {
         let scratch = tempfile::tempdir().unwrap();
         let result = std::process::Command::new("/bin/sh")

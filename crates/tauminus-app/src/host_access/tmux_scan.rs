@@ -3876,6 +3876,14 @@ mod tests {
     /// refusal status and must never acquire the receipt used to reconcile a launch.
     #[cfg(unix)]
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario on one real tmux server, from preflight to the refused receipt"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture setup runs before and between the awaited calls under test"
+    )]
     async fn a_real_task_pane_checks_its_registration_before_publishing_a_receipt() {
         use crate::ports::{DirIdentity, PathPin, TaskAgentPin, sha256_hex};
         use std::os::unix::fs::MetadataExt as _;
@@ -6196,6 +6204,7 @@ mod tests {
     /// see it. Attached the plain way, it does (which is why `-E` is there).
     #[tokio::test]
     #[cfg(unix)]
+    #[expect(clippy::too_many_lines, reason = "one scenario on one server")]
     async fn a_real_tmux_client_attaching_to_an_agent_session_leaves_its_environment_empty() {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncWriteExt as _;

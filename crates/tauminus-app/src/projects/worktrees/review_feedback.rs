@@ -194,7 +194,7 @@ impl ReviewSource {
         let number = number
             .parse::<u32>()
             .ok()
-            .filter(|n| *n > 0 && *n <= i32::MAX as u32)
+            .filter(|n| *n > 0 && i32::try_from(*n).is_ok())
             .ok_or(TaskWorktreeError::ReviewInput)?;
         let (owner, name) = repo.split_once('/').ok_or(TaskWorktreeError::ReviewInput)?;
         let mut request = ExecRequest::new(vec![

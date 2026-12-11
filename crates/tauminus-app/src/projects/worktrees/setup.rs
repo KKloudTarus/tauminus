@@ -81,7 +81,7 @@ impl Projects {
     }
 
     async fn setup_at(
-        bound: &dyn crate::ports::BoundHostExec,
+        bound: &dyn BoundHostExec,
         root: &HostPath,
         pins: &[PathPin],
     ) -> Result<Vec<Vec<String>>, TaskWorktreeError> {
@@ -291,7 +291,7 @@ impl Projects {
         }
         .await
         .map_err(|e| e.to_string())?;
-        self.run_setup_commands(id, host, root, bound, tree, checked, &declaration.setup)
+        self.run_setup_commands(id, (host, root), bound, tree, checked, &declaration.setup)
             .await
     }
 
@@ -405,11 +405,10 @@ impl Projects {
         {
             return Err(TaskWorktreeError::SetupChanged.to_string());
         }
-        drop(checkout._project_guard);
+        drop(checkout.project_guard);
         self.run_setup_commands(
             id,
-            &HostRef::Local,
-            &root,
+            (&HostRef::Local, &root),
             checkout.bound.as_ref(),
             tree,
             (checkout.pins, directory),
@@ -418,20 +417,21 @@ impl Projects {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Run the reviewed setup commands in the checkout; each takes the project, saved on
+    /// `project` (its host and root), again as it is dispatched.
     async fn run_setup_commands(
         &self,
         id: &ProjectId,
-        host: &HostRef,
-        root: &HostPath,
+        project: (&HostRef, &HostPath),
         bound: &dyn BoundHostExec,
         tree: &TaskWorktree,
         checkout: (Vec<PathPin>, crate::ports::DirIdentity),
         declared: &SetupDeclaration,
     ) -> Result<(), String> {
+        let (host, root) = project;
         let (pins, directory) = checkout;
         for (i, argv) in declared.commands.iter().enumerate() {
-            let store = std::sync::Arc::clone(&self.store);
+            let store = Arc::clone(&self.store);
             let id = id.clone();
             let saved_root = root.clone();
             let saved_host = host.clone();
@@ -480,7 +480,7 @@ impl Projects {
 }
 
 pub(super) async fn source_pins(
-    bound: &dyn crate::ports::BoundHostExec,
+    bound: &dyn BoundHostExec,
     root: &HostPath,
 ) -> Result<(String, Vec<PathPin>), TaskWorktreeError> {
     let root_id = super::directory_identity(bound, root).await?;

@@ -25,6 +25,10 @@ impl TaskCheckout {
     ///
     /// # Errors
     /// Returns an error for a changed selection, an unsupported origin, or an unconfirmed update.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one reviewed push: the preview the approval must match, then its guarded transport"
+    )]
     pub async fn push_branch(
         mut self,
         projects: &crate::Projects,
@@ -42,7 +46,7 @@ impl TaskCheckout {
         .await?;
         let head = self.action_oid(&src).await?;
         let url = self.push_url().await?;
-        drop(self._project_guard.take());
+        drop(self.project_guard.take());
         // The selected host's null device, which differs from this computer's for an SSH checkout.
         let null = if self.scope.root.family() == tauminus_domain::OsFamily::Windows {
             "NUL"
@@ -161,7 +165,7 @@ impl TaskCheckout {
                 "--force-with-lease={src}:{}",
                 before.as_deref().unwrap_or("")
             );
-            let dispatch: crate::ports::LocalSetupDispatch = match current._project_guard.take() {
+            let dispatch: crate::ports::LocalSetupDispatch = match current.project_guard.take() {
                 Some(guard) => Box::new(move || Box::pin(async move { Ok(guard) })),
                 None => current.project_dispatch(),
             };
@@ -432,6 +436,10 @@ fn push_origin(address: &str, saved_host: bool) -> Result<String, TaskWorktreeEr
     Err(TaskWorktreeError::PushDestination)
 }
 
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Git refuses a ref component ending in exactly `.lock`; other cases are valid names"
+)]
 fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
