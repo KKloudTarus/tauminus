@@ -333,6 +333,9 @@ async function twoFileRepository() {
   const b = { path: "b.txt", head: "original b", index: "original b", worktree: "external b" };
   const files = [a, b];
   const indexTree = () => JSON.stringify(files.map((file) => file.index));
+  const changedIndex = new Error(
+    "The Git index or selected contents changed. Refresh Changes and review again.",
+  );
   git.status = async () => ({
     ...initial,
     branch: { ...branch },
@@ -353,7 +356,7 @@ async function twoFileRepository() {
     for (const file of files) if (paths.includes(file.path)) file.index = file.head;
   };
   git.selectCommitTree = async (project, add, remove, statusId, review, expected) => {
-    expect(statusId).toBe(JSON.stringify(files));
+    if (statusId !== JSON.stringify(files)) throw changedIndex;
     const trees = {
       before: indexTree(),
       after: JSON.stringify(
@@ -365,17 +368,14 @@ async function twoFileRepository() {
       ),
     };
     if (expected) {
-      expect(expected).toEqual(trees);
+      if (expected.before !== trees.before || expected.after !== trees.after) throw changedIndex;
       await git.unstage(project, remove, review);
       stage(add);
     }
     return trees;
   };
   git.commit = async (_project, message, amend, _review, expectedTree) => {
-    if (expectedTree !== undefined && expectedTree !== indexTree())
-      throw new Error(
-        "The Git index or selected contents changed. Refresh Changes and review again.",
-      );
+    if (expectedTree !== undefined && expectedTree !== indexTree()) throw changedIndex;
     const fileCount = files.filter((file) => file.head !== file.index).length;
     for (const file of files) file.head = file.index;
     branch.oid = "2222222";
@@ -395,6 +395,7 @@ it.each(["Commit", "Amend"])(
     await expect.element(box("a.txt")).toBeChecked();
     await expect.element(box("b.txt")).toBeChecked();
     await box("b.txt").click();
+    await expect.element(box("b.txt")).not.toBeChecked();
     if (action === "Amend") await view.getByRole("checkbox", { name: "Amend" }).click();
     await view.getByRole("textbox").fill("Keep only a");
     const commit = git.commit.bind(git);
@@ -417,9 +418,10 @@ it.each(["Commit", "Amend"])(
       committedB: "original b",
     });
     expect(b.index).toBe("external b");
-    expect(refused.entries).toContainEqual(
-      expect.objectContaining({ path: "b.txt", staged: true }),
-    );
+    expect(refused.entries.filter((file) => file.staged).map((file) => file.path)).toEqual([
+      "a.txt",
+      "b.txt",
+    ]);
     await expect.element(view.getByText(/index or selected contents changed/u)).toBeVisible();
 
     await expect.element(box("a.txt")).toBeChecked();
@@ -428,6 +430,7 @@ it.each(["Commit", "Amend"])(
     const receipt =
       action === "Amend" ? "Amended the last commit on main" : "Committed 1 file to main";
     await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(receipt + ": Keep only a"));
+    expect(attempt).toHaveBeenCalledTimes(2);
     const fresh = await git.status("p", "manual");
     expect(fresh.branch.oid).not.toBe(original.oid);
     expect(fresh.branch.ahead).toBe(action === "Amend" ? original.ahead : original.ahead + 1);
