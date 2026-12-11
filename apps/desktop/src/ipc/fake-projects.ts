@@ -727,6 +727,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       )
         return fail("invalid_argument", "The selected task worktree changed.");
       return {
+        reviewId: "fixture",
         repoRoot: selection.path,
         branch: {
           name: selection.branch,

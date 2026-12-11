@@ -26,6 +26,7 @@ const selection = (entry: typeof first) => ({
   ...entry,
 });
 const status = (s: TaskCheckoutSelection): GitStatusView => ({
+  reviewId: "fixture",
   repoRoot: s.path,
   branch: { name: s.branch, oid: s.identity, upstream: null, detached: false, ahead: 0, behind: 0 },
   entries: [

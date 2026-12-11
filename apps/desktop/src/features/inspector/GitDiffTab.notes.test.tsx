@@ -381,6 +381,7 @@ describe("GitDiffTab diff line notes", () => {
     await shell.projects.load();
     const task = { branch: "task/review", path: "/home/me/app-task-review", identity: "fixture" };
     vi.spyOn(shell.projects, "taskStatus").mockResolvedValue({
+      reviewId: "fixture",
       repoRoot: task.path,
       branch: {
         name: task.branch,
@@ -451,6 +452,7 @@ describe("GitDiffTab diff line notes", () => {
     const task = { branch: "task/review", path: "/home/me/app-task-review", identity: "fixture" };
     let resolved = false;
     const read = vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (selection) => ({
+      reviewId: "fixture",
       repoRoot: selection.path,
       branch: {
         name: task.branch,
@@ -521,6 +523,7 @@ describe("GitDiffTab diff line notes", () => {
     await shell.projects.load();
     const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
     vi.spyOn(shell.projects, "taskStatus").mockResolvedValue({
+      reviewId: "fixture",
       repoRoot: task.path,
       branch: {
         name: task.branch,
@@ -610,6 +613,7 @@ describe("GitDiffTab diff line notes", () => {
     const first = tasks[0]!,
       second = tasks[1]!;
     vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (selection) => ({
+      reviewId: "fixture",
       repoRoot: selection.path,
       branch: {
         name: selection.branch,
@@ -667,6 +671,7 @@ describe("GitDiffTab diff line notes", () => {
     const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
     let resolved = false;
     vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (selection) => ({
+      reviewId: "fixture",
       repoRoot: selection.path,
       branch: {
         name: task.branch,
@@ -803,6 +808,7 @@ describe("GitDiffTab diff line notes", () => {
         h.writesBySession.get(shell.workspace.terminal(p.paneId)!.sessionId!)!,
       );
       vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (s) => ({
+        reviewId: "fixture",
         repoRoot: s.path,
         branch: {
           name: s.branch,
@@ -1041,6 +1047,7 @@ describe("GitDiffTab diff line notes", () => {
     await shell.projects.load();
     const task = { branch: "task/" + name, path: added.path + "-task-" + name, identity: name };
     const read = vi.spyOn(shell.projects, "taskStatus").mockImplementation(async (s) => ({
+      reviewId: "fixture",
       repoRoot: s.path,
       branch: {
         name: s.branch,

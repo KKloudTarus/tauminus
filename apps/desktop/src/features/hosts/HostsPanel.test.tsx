@@ -1567,6 +1567,7 @@ describe("HostsPanel", () => {
     const taskStatus = vi
       .fn<ProjectsClient["taskStatus"]>()
       .mockImplementation(async (selection) => ({
+        reviewId: "fixture",
         repoRoot: selection.path,
         branch: {
           name: selection.branch,
