@@ -15,6 +15,7 @@ declare global {
     m7Diff: Repository["diff"];
     m7Stage: Repository["stage"];
     m7Unstage: Repository["unstage"];
+    m7SelectCommitTree: Repository["selectCommitTree"];
     m7Commit: Repository["commit"];
     m7Push: Repository["push"];
     m7Rollback: Repository["rollback"];
@@ -73,6 +74,10 @@ export async function demoRepository(page: Page, root: string, original: string)
   const pending = new Promise<void>((resolve) => {
     finishSave = resolve;
   });
+  const noUpstream = (project: string): Promise<never> => {
+    verify(project);
+    return Promise.reject(new Error("main has no upstream branch; push it once from a terminal"));
+  };
   const repo = {
     saved: async (project, file, text) => {
       verify(project, [file]);
@@ -94,6 +99,7 @@ export async function demoRepository(page: Page, root: string, original: string)
           entries.push({ path, origPath: null, staged, exactPath: true, state: "modified" });
       }
       return {
+        reviewId: state,
         repoRoot: "/demo",
         entries,
         truncated: false,
@@ -159,11 +165,9 @@ export async function demoRepository(page: Page, root: string, original: string)
         summary: (await git("log", "-1", "--format=%s")).trimEnd(),
       };
     },
-    // The scratch repository has no remote to push to.
-    push: (project) => {
-      verify(project);
-      return Promise.reject(new Error("main has no upstream branch; push it once from a terminal"));
-    },
+    // Commit and Push is unavailable in this scratch repository.
+    selectCommitTree: noUpstream,
+    push: noUpstream,
     headMessage: async (project) => {
       verify(project);
       return (await git("log", "-1", "--format=%B")).replace(/\n+$/u, "");
@@ -190,6 +194,7 @@ export async function demoRepository(page: Page, root: string, original: string)
     page.exposeFunction("m7Diff", repo.diff),
     page.exposeFunction("m7Stage", repo.stage),
     page.exposeFunction("m7Unstage", repo.unstage),
+    page.exposeFunction("m7SelectCommitTree", repo.selectCommitTree),
     page.exposeFunction("m7Commit", repo.commit),
     page.exposeFunction("m7Push", repo.push),
     page.exposeFunction("m7Rollback", repo.rollback),
@@ -203,6 +208,7 @@ export async function demoRepository(page: Page, root: string, original: string)
       diff: (...args) => window.m7Diff(...args),
       stage: (...args) => window.m7Stage(...args),
       unstage: (...args) => window.m7Unstage(...args),
+      selectCommitTree: (...args) => window.m7SelectCommitTree(...args),
       commit: (...args) => window.m7Commit(...args),
       push: (...args) => window.m7Push(...args),
       rollback: (...args) => window.m7Rollback(...args),

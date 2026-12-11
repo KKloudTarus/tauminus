@@ -96,6 +96,7 @@ async function fixture() {
   const gitStatus = vi.spyOn(git, "status").mockImplementation(async () => {
     const raw = await rawStatus("p");
     return {
+      reviewId: JSON.stringify(raw.changes),
       repoRoot: "/work",
       branch: { name: raw.branch, oid: null, upstream: null, ahead: 0, behind: 0, detached: false },
       stale: false,

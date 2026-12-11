@@ -1627,6 +1627,7 @@ async fn index_commands_send_one_literal_nul_selection_and_never_enable_hooks() 
             git_dir: "/repo/.git".into(),
             common_dir: "/repo/.git".into(),
             symbolic_ref: Some("refs/heads/main".into()),
+            selection: None,
         })
     );
     for request in writes {
@@ -1868,6 +1869,7 @@ fn cache_evicts_lru_snapshots_by_entry_byte_and_project_budgets_and_forgets_stat
                 &state,
                 CachedGitStatus {
                     status: Arc::new(status),
+                    review_id: String::new(),
                     stale: false,
                 },
             );

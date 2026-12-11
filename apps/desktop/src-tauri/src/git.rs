@@ -149,6 +149,7 @@ impl From<GitStatusEntry> for GitStatusEntryView {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitStatusView {
+    review_id: String,
     repo_root: String,
     branch: GitBranchView,
     entries: Vec<GitStatusEntryView>,
@@ -160,6 +161,7 @@ impl From<CachedGitStatus> for GitStatusView {
     fn from(cached: CachedGitStatus) -> Self {
         let status = Arc::unwrap_or_clone(cached.status);
         Self {
+            review_id: cached.review_id,
             repo_root: status.repo_root,
             branch: status.branch.into(),
             entries: status.entries.into_iter().map(Into::into).collect(),
@@ -387,6 +389,48 @@ pub(crate) async fn git_unstage(
         .map_err(CommandError::from)
 }
 
+/// Content-addressed index before the operation and the exact selected tree afterward.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitTrees {
+    before: String,
+    after: String,
+}
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitSelection {
+    stage: Vec<String>,
+    unstage: Vec<String>,
+    status_id: String,
+    expected: Option<GitCommitTrees>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn git_select_commit_tree(
+    projects: State<'_, ProjectsState>,
+    git: State<'_, Arc<GitChanges>>,
+    project_id: String,
+    review: GitBranchView,
+    selection: GitCommitSelection,
+) -> Result<GitCommitTrees, CommandError> {
+    let (id, scope) = resolve_project(&projects, &project_id)?;
+    let (before, after) = git
+        .reviewed(review.into())
+        .select_commit_tree(
+            &id,
+            &scope,
+            &selection.stage,
+            &selection.unstage,
+            selection.status_id,
+            selection.expected.map(|t| (t.before, t.after)),
+        )
+        .await
+        .map_err(CommandError::from)?;
+    Ok(GitCommitTrees { before, after })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn git_commit(
@@ -396,9 +440,10 @@ pub(crate) async fn git_commit(
     message: String,
     amend: Option<bool>,
     review: GitBranchView,
+    expected_tree: Option<String>,
 ) -> Result<GitCommitView, CommandError> {
     let (id, scope) = resolve_project(&projects, &project_id)?;
-    let git = git.reviewed(review.into());
+    let git = git.reviewed(review.into()).with_commit_tree(expected_tree);
     let result = if amend.unwrap_or(false) {
         git.amend(&id, &scope, &message).await
     } else {

@@ -139,6 +139,8 @@ pub struct CommitResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedGitStatus {
     pub status: Arc<GitStatus>,
+    /// Digest of the exact porcelain v2 records shown in the inspector.
+    pub review_id: String,
     pub stale: bool,
 }
 
@@ -385,6 +387,7 @@ impl ProjectRegistry {
 #[derive(Clone)]
 pub struct GitChanges {
     review: Option<GitBranch>,
+    commit_tree: Option<String>,
     exec: Arc<dyn HostExec>,
     debounce: Duration,
     projects: Arc<Mutex<ProjectRegistry>>,
@@ -404,6 +407,7 @@ impl GitChanges {
     pub fn new(exec: Arc<dyn HostExec>) -> Self {
         Self {
             review: None,
+            commit_tree: None,
             exec,
             debounce: Duration::from_millis(REFRESH_DEBOUNCE_MS),
             projects: Arc::default(),
@@ -418,6 +422,13 @@ impl GitChanges {
             review: Some(branch),
             ..self.clone()
         }
+    }
+
+    /// Binds commit and amend to the immutable tree that was confirmed.
+    #[must_use]
+    pub fn with_commit_tree(mut self, tree: Option<String>) -> Self {
+        self.commit_tree = tree;
+        self
     }
 
     /// Verify a disposable checkout using the same sealed policy as the Changes panel.
@@ -735,15 +746,7 @@ impl GitChanges {
         if paths.is_empty() || paths.len() > MAX_STATUS_ENTRIES {
             return Err(GitError::InvalidSelection);
         }
-        let mut paths = paths
-            .iter()
-            .map(|path| operand(scope.root.family(), path))
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.sort_unstable();
-        paths.dedup();
-        if paths.iter().map(|path| path.len() + 1).sum::<usize>() > MAX_STATUS_BYTES {
-            return Err(GitError::InvalidSelection);
-        }
+        let paths = index_operands(scope.root.family(), paths)?;
         let state = self.project(id, scope)?;
         let exec = Arc::clone(&self.exec);
         let review = self.review.clone();
@@ -751,6 +754,43 @@ impl GitChanges {
             GitHost::inspect(&*exec, &state, false)
                 .await?
                 .update_index(&paths, operation, review.as_ref(), cancel)
+                .await
+        })
+        .await
+    }
+
+    /// Prepares the selected tree for confirmation or applies that same selection.
+    /// The host compares both sides of an apply while holding the index lock.
+    ///
+    /// # Errors
+    /// Returns an error when the reviewed status, branch, index or selected content changed.
+    pub async fn select_commit_tree(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        stage: &[String],
+        unstage: &[String],
+        status_id: String,
+        expected: Option<(String, String)>,
+    ) -> Result<(String, String), GitError> {
+        let Some(review) = self.review.clone() else {
+            return Err(changed_review());
+        };
+        if !valid_oid(&status_id, 64)
+            || stage.len().saturating_add(unstage.len()) > MAX_STATUS_ENTRIES
+        {
+            return Err(GitError::InvalidSelection);
+        }
+        let stage = index_operands(scope.root.family(), stage)?;
+        let unstage = index_operands(scope.root.family(), unstage)?;
+        if stage.iter().any(|p| unstage.binary_search(p).is_ok()) {
+            return Err(GitError::InvalidSelection);
+        }
+        let state = self.project(id, scope)?;
+        let exec = Arc::clone(&self.exec);
+        mutate(state, move |state, cancel| async move {
+            let host = GitHost::inspect(&*exec, &state, false).await?;
+            host.select_commit_tree(&stage, &unstage, &review, &status_id, expected, cancel)
                 .await
         })
         .await
@@ -851,10 +891,11 @@ impl GitChanges {
         let exec = Arc::clone(&self.exec);
         let review = self.review.clone();
         let message = message.to_owned();
+        let tree = self.commit_tree.clone();
         mutate(state, move |state, cancel| async move {
             GitHost::inspect(&*exec, &state, false)
                 .await?
-                .commit(&message, amend, review.as_ref(), cancel)
+                .commit(&message, amend, review.as_ref(), tree.as_deref(), cancel)
                 .await
         })
         .await
@@ -958,6 +999,19 @@ fn operand(family: OsFamily, path: &str) -> Result<String, GitPathError> {
     } else {
         path.to_owned()
     })
+}
+
+fn index_operands(family: OsFamily, paths: &[String]) -> Result<Vec<String>, GitError> {
+    let mut paths = paths
+        .iter()
+        .map(|path| operand(family, path))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.iter().map(|path| path.len() + 1).sum::<usize>() > MAX_STATUS_BYTES {
+        return Err(GitError::InvalidSelection);
+    }
+    Ok(paths)
 }
 
 async fn mutate<T, F>(
@@ -1076,7 +1130,7 @@ async fn refresh(
     let result = async {
         state.check_scope()?;
         let git = GitHost::inspect(exec, state, passive).await?;
-        let mut status = git.read_status().await?;
+        let (mut status, review_id) = git.read_status().await?;
         if with_counts {
             // Keep partial results if an optional count reaches the refresh budget.
             if let Ok(Err(
@@ -1093,11 +1147,11 @@ async fn refresh(
                 return Err(error);
             }
         }
-        Ok(status)
+        Ok((status, review_id))
     }
     .await;
     match result {
-        Ok(status) => {
+        Ok((status, review_id)) => {
             state.check_scope()?;
             let mut projects = projects.lock().unwrap_or_else(PoisonError::into_inner);
             let mut cache = state.cache();
@@ -1113,6 +1167,7 @@ async fn refresh(
             }
             let result = CachedGitStatus {
                 status: Arc::new(status),
+                review_id,
                 stale: false,
             };
             projects.store_locked(&mut cache, result.clone());
@@ -1180,6 +1235,7 @@ struct GitWriteDispatch {
 #[derive(Clone)]
 struct UncertainCommit {
     review: Option<GitBranch>,
+    tree: Option<String>,
     repo: RepoIdentity,
     target: CommitTarget,
     /// It replaces the commit it was made over instead of following it.
@@ -1577,15 +1633,17 @@ impl<'a> GitHost<'a> {
         result
     }
 
-    async fn read_status(&self) -> Result<GitStatus, GitError> {
-        let mut status = self.status_for(&[], true).await?;
+    async fn read_status(&self) -> Result<(GitStatus, String), GitError> {
+        let out = self.status_output(&[], true).await?;
+        let mut status = parse_status(&out.stdout, out.truncated)?;
+        let review_id = sha256_hex(&out.stdout);
         self.check_status_clean_filters(&status).await?;
         self.repo()
             .identity
             .toplevel
             .as_str()
             .clone_into(&mut status.repo_root);
-        Ok(status)
+        Ok((status, review_id))
     }
 
     async fn status_for(
@@ -1593,6 +1651,15 @@ impl<'a> GitHost<'a> {
         paths: &[&str],
         include_untracked: bool,
     ) -> Result<GitStatus, GitError> {
+        let out = self.status_output(paths, include_untracked).await?;
+        Ok(parse_status(&out.stdout, out.truncated)?)
+    }
+
+    async fn status_output(
+        &self,
+        paths: &[&str],
+        include_untracked: bool,
+    ) -> Result<ExecOutput, GitError> {
         let mut args = vec![
             "status",
             "--porcelain=v2",
@@ -1610,8 +1677,7 @@ impl<'a> GitHost<'a> {
             args.push("--");
             args.extend(paths);
         }
-        let out = check(self.runner.read(&args, MAX_STATUS_BYTES).await?, false)?;
-        Ok(parse_status(&out.stdout, out.truncated)?)
+        check(self.runner.read(&args, MAX_STATUS_BYTES).await?, false)
     }
 
     async fn check_status_clean_filters(&self, status: &GitStatus) -> Result<(), GitError> {
@@ -2455,9 +2521,24 @@ impl<'a> GitHost<'a> {
     ) -> Result<(), GitError> {
         self.check_repo_write()?;
         let status = self.index_selection_status().await?;
+        let (args, input, dispatch) = self.index_update(paths, operation, review, &status).await?;
+        self.project.mark_stale();
+        let out = self
+            .write_pinned(args, Some(input), false, cancel, dispatch)
+            .await?;
+        self.finish_index_update(&out)
+    }
+
+    async fn index_update(
+        &self,
+        paths: &[String],
+        operation: IndexOp,
+        review: Option<&GitBranch>,
+        status: &GitStatus,
+    ) -> Result<(&'static [&'static str], Vec<u8>, GitWriteDispatch), GitError> {
         let review_pins = self.review_pins(review, &status.branch).await?;
         if review.is_some() {
-            check_staged_names(&status)?;
+            check_staged_names(status)?;
         }
         let staged = operation == IndexOp::Unstage;
         let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -2537,10 +2618,10 @@ impl<'a> GitHost<'a> {
             }
         };
         dispatch.pins.extend(review_pins);
-        self.project.mark_stale();
-        let out = self
-            .write_pinned(args, Some(input), false, cancel, dispatch)
-            .await?;
+        Ok((args, input, dispatch))
+    }
+
+    fn finish_index_update(&self, out: &ExecOutput) -> Result<(), GitError> {
         if let Some(error) = &out.post_pin_error {
             if matches!(error, ExecError::ScopeChanged(_)) {
                 self.project.invalidate_repository();
@@ -2551,7 +2632,70 @@ impl<'a> GitHost<'a> {
                 ));
             }
         }
-        check_write(&out)
+        check_write(out)
+    }
+
+    async fn select_commit_tree(
+        &self,
+        stage: &[String],
+        unstage: &[String],
+        branch: &GitBranch,
+        status_id: &str,
+        expected: Option<(String, String)>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(String, String), GitError> {
+        self.check_repo_write()?;
+        // The snapshot precedes the status check. The host rechecks its tree under lock.
+        let before = self.parse_oid(self.runner.read(&["write-tree"], SMALL_OUTPUT).await?)?;
+        if expected
+            .as_ref()
+            .is_some_and(|(from, to)| from != &before || !valid_oid(to, before.len()))
+        {
+            return Err(changed_index());
+        }
+        let out = self.status_output(&[], true).await?;
+        let status = parse_status(&out.stdout, out.truncated)?;
+        check_review(Some(branch), &status.branch)?;
+        if status.truncated || sha256_hex(&out.stdout) != status_id {
+            return Err(changed_index());
+        }
+        self.check_commit_state(&status).await?;
+        let (_, input, mut dispatch) = self
+            .index_update(unstage, IndexOp::Unstage, Some(branch), &status)
+            .await?;
+        let (args, stage_paths, staging) = self
+            .index_update(stage, IndexOp::Stage, None, &status)
+            .await?;
+        dispatch.pins.extend(staging.pins);
+        let applying = expected.is_some();
+        dispatch
+            .index_transaction
+            .as_mut()
+            .expect("unstage uses a locked index")
+            .selection = Some(crate::ports::GitIndexSelection {
+            before: before.clone(),
+            after: expected.map(|(_, tree)| tree),
+            stage_paths,
+            stage_removals: args.contains(&"--remove"),
+        });
+        let out = self
+            .write_pinned(
+                &crate::ports::GitIndexSelection::INDEX_INFO,
+                Some(input),
+                false,
+                cancel,
+                dispatch,
+            )
+            .await?;
+        if out.code == Some(123) {
+            return Err(changed_index());
+        }
+        self.finish_index_update(&out)?;
+        let after = self.parse_oid(out)?;
+        if applying {
+            self.project.mark_stale();
+        }
+        Ok((before, after))
     }
 
     async fn index_selection_status(&self) -> Result<GitStatus, GitError> {
@@ -2612,6 +2756,7 @@ impl<'a> GitHost<'a> {
             git_dir: identity.git_dir.as_str().to_owned(),
             common_dir: identity.common_dir.as_str().to_owned(),
             symbolic_ref,
+            selection: None,
         });
         Ok(GitWriteDispatch {
             pins,
@@ -2781,6 +2926,7 @@ impl<'a> GitHost<'a> {
         message: &str,
         amend: bool,
         review: Option<&GitBranch>,
+        expected_tree: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Result<CommitResult, GitError> {
         self.check_repo_write()?;
@@ -2794,7 +2940,12 @@ impl<'a> GitHost<'a> {
                 (None, None) => true,
                 _ => false,
             };
-            if published && same_review && pending.message == message && pending.amend == amend {
+            if published
+                && same_review
+                && pending.tree.as_deref() == expected_tree
+                && pending.message == message
+                && pending.amend == amend
+            {
                 if let Some(mut after) = pending.review {
                     after.oid = Some(pending.expected_oid);
                     check_review(Some(&after), &self.status_for(&[], false).await?.branch)?;
@@ -2845,6 +2996,11 @@ impl<'a> GitHost<'a> {
         if !staged && !amend {
             return Err(GitError::NothingStaged);
         }
+        if let Some(tree) = expected_tree
+            && self.parse_oid(self.runner.read(&["write-tree"], SMALL_OUTPUT).await?)? != tree
+        {
+            return Err(changed_index());
+        }
         let (cleaned, mut result) = self.clean_commit_message(message).await?;
         let sign = self.commit_signing().await?;
         self.check_message_hooks().await?;
@@ -2871,14 +3027,21 @@ impl<'a> GitHost<'a> {
                 "Git HEAD changed during commit".into(),
             ));
         }
+        let tree = self.parse_oid(
+            self.write(&["write-tree"], None, false, cancel.clone())
+                .await?,
+        )?;
+        if expected_tree.is_some_and(|expected| expected != tree) {
+            return Err(changed_index());
+        }
         let expected_oid = match &parents {
             Some(parents) => {
                 let head = before_head.as_deref().unwrap_or_default();
-                self.amend_commit(head, parents, cleaned, sign, &cancel)
+                self.amend_commit(head, parents, &tree, cleaned, sign, &cancel)
                     .await?
             }
             None => {
-                self.create_commit(before_head.as_deref(), cleaned, sign, &cancel)
+                self.create_commit(before_head.as_deref(), &tree, cleaned, sign, &cancel)
                     .await?
             }
         };
@@ -2926,6 +3089,7 @@ impl<'a> GitHost<'a> {
         result.file_count = self.commit_file_count(&expected_oid).await;
         let attempt = UncertainCommit {
             review: review.cloned(),
+            tree: expected_tree.map(str::to_owned),
             repo: self.repo().identity.clone(),
             target,
             amend,
@@ -3213,14 +3377,11 @@ impl<'a> GitHost<'a> {
     async fn create_commit(
         &self,
         before_head: Option<&str>,
+        tree: &str,
         message: Vec<u8>,
         sign: bool,
         cancel: &watch::Receiver<bool>,
     ) -> Result<String, GitError> {
-        let tree = self.parse_oid(
-            self.write(&["write-tree"], None, false, cancel.clone())
-                .await?,
-        )?;
         if before_head.is_none() && tree == self.repo().empty_tree {
             return Err(GitError::NothingStaged);
         }
@@ -3240,7 +3401,7 @@ impl<'a> GitHost<'a> {
             args.extend(["-p", head]);
         }
         args.push(if sign { "-S" } else { "--no-gpg-sign" });
-        args.push(tree.as_str());
+        args.push(tree);
         self.parse_oid(
             self.write(&args, Some(message), false, cancel.clone())
                 .await?,
@@ -3252,22 +3413,19 @@ impl<'a> GitHost<'a> {
         &self,
         head: &str,
         parents: &[String],
+        tree: &str,
         message: Vec<u8>,
         sign: bool,
         cancel: &watch::Receiver<bool>,
     ) -> Result<String, GitError> {
         // As `git commit --amend`, the commit keeps the author of the one it replaces.
         let author = self.commit_author(head).await?;
-        let tree = self.parse_oid(
-            self.write(&["write-tree"], None, false, cancel.clone())
-                .await?,
-        )?;
         let mut args = vec!["commit-tree"];
         for parent in parents {
             args.extend(["-p", parent.as_str()]);
         }
         args.push(if sign { "-S" } else { "--no-gpg-sign" });
-        args.push(tree.as_str());
+        args.push(tree);
         self.parse_oid(
             self.write_pinned(
                 &args,
@@ -4319,6 +4477,12 @@ fn reflog_prefix(amend: bool, initial: bool) -> &'static str {
     } else {
         "commit"
     }
+}
+
+fn changed_index() -> GitError {
+    GitError::Unavailable(
+        "The Git index or selected contents changed. Refresh Changes and review again.".into(),
+    )
 }
 
 fn changed_review() -> GitError {

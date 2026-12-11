@@ -404,6 +404,7 @@ macro_rules! registered_commands {
             diff_notes::git_diff_notes_consume,
             git::git_stage,
             git::git_unstage,
+            git::git_select_commit_tree,
             git::git_commit,
             git::git_push,
             git::git_rollback,

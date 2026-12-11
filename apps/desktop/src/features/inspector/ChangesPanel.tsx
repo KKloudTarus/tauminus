@@ -20,6 +20,7 @@ import {
 import type {
   GitClient,
   GitBranchView,
+  GitCommitTrees,
   GitDiffScopeSpec,
   GitStatusEntryView,
   GitStatusView,
@@ -96,9 +97,10 @@ function amendReason(branch: GitStatusView["branch"]): string {
 }
 
 type CommitPlan = ReturnType<typeof indexPlan> & { message: string; amend: boolean };
+type ReviewedCommit = CommitPlan & { statusId: string; trees: GitCommitTrees };
 type Confirm = { project: string; branch: GitBranchView } & (
   | { kind: "rollback"; paths: readonly string[] }
-  | { kind: "push"; commit: CommitPlan | null }
+  | { kind: "push"; commit: ReviewedCommit | null }
 );
 
 /**
@@ -238,19 +240,19 @@ export function ChangesPanel({
   const shownFile = current?.kind === "file" ? current.change : undefined;
   const target = rollbackTarget(current);
   const noRollback = target.reason || rollbackReason(target.items);
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>, refreshAfter = true) => {
     if (locked || mutation.current) return;
     mutation.current = true;
     setBusy(true);
     let failure = "";
     try {
       await action();
-      notifyGitRefresh(project, "manual");
+      if (refreshAfter) notifyGitRefresh(project, "manual");
     } catch (e) {
       failure = reason(e);
     } finally {
       if (mounted.current) {
-        await refresh("manual");
+        if (refreshAfter || failure) await refresh("manual");
         if (mounted.current) {
           setBusy(false);
           if (failure) setError(failure);
@@ -266,10 +268,27 @@ export function ChangesPanel({
     message,
     amend: amending,
   });
-  const commitNow = async (plan: CommitPlan, branch: GitBranchView) => {
-    if (plan.unstage.length) await git.unstage(project, plan.unstage, branch);
-    if (plan.stage.length) await git.stage(project, plan.stage, branch);
-    const result = await git.commit(project, plan.message, plan.amend, branch);
+  const commitNow = async (plan: CommitPlan | ReviewedCommit, branch: GitBranchView) => {
+    if ("trees" in plan) {
+      await git.selectCommitTree(
+        project,
+        plan.stage,
+        plan.unstage,
+        plan.statusId,
+        branch,
+        plan.trees,
+      );
+    } else {
+      if (plan.unstage.length) await git.unstage(project, plan.unstage, branch);
+      if (plan.stage.length) await git.stage(project, plan.stage, branch);
+    }
+    const result = await git.commit(
+      project,
+      plan.message,
+      plan.amend,
+      branch,
+      "trees" in plan ? plan.trees.after : undefined,
+    );
     if (mounted.current) {
       setMessage("");
       setAmend(false);
@@ -317,13 +336,26 @@ export function ChangesPanel({
   const noPush = status ? pushReason(status.branch) : "";
   const noCommitPush = commitReason || (status ? pushReason(status.branch, amending ? 0 : 1) : "");
   const requestPush = (withCommit: boolean) => {
-    if (status)
-      setConfirm({
-        kind: "push",
+    if (!status) return;
+    const branch = { ...status.branch };
+    if (!withCommit) {
+      setConfirm({ kind: "push", project, branch, commit: null });
+      return;
+    }
+    const plan = commitPlan();
+    const statusId = status.reviewId;
+    void run(async () => {
+      const trees = await git.selectCommitTree(
         project,
-        branch: { ...status.branch },
-        commit: withCommit ? commitPlan() : null,
-      });
+        plan.stage,
+        plan.unstage,
+        statusId,
+        branch,
+        null,
+      );
+      if (mounted.current)
+        setConfirm({ kind: "push", project, branch, commit: { ...plan, statusId, trees } });
+    }, false);
   };
   const requestRollback = (items: readonly FileChange[]) => {
     if (status)

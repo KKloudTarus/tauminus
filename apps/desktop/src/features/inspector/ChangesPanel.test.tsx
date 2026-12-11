@@ -313,6 +313,26 @@ it("amends an unpushed commit, then commits and pushes after a review", async ()
     .toHaveAccessibleDescription(/already pushed; amending it needs a force push/u);
 });
 
+it("refuses Commit and Push when another client stages an unchecked file after review opens", async () => {
+  const git = await resolved();
+  const commit = vi.spyOn(git, "commit");
+  const push = vi.spyOn(git, "push");
+  const { view } = await setup(git);
+  await box("image.png").click();
+  await expect.element(box("image.png")).not.toBeChecked();
+  await view.getByRole("textbox").fill("Reviewed selection");
+  await view.getByRole("button", { name: "Commit and Push…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Commit and push to origin/main?" });
+  await expect.element(dialog).toBeVisible();
+  await git.stage("p", ["image.png"]);
+  await dialog.getByRole("button", { name: "Commit and Push" }).click();
+  await expect.element(view.getByText(/index or selected contents changed/u)).toBeVisible();
+  expect(commit).not.toHaveBeenCalled();
+  expect(push).not.toHaveBeenCalled();
+  const index = (await git.status("p", "manual")).entries.filter((entry) => entry.staged);
+  expect(index.map((entry) => entry.path)).toEqual(["image.png"]);
+});
+
 it("keeps the reviewed branch and HEAD when status refreshes behind an open rollback dialog", async () => {
   const git = await resolved();
   const original = await git.status("p", "manual");

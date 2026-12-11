@@ -5,6 +5,7 @@ import { commands } from "./bindings.ts";
 import type {
   CommandError,
   GitBranchView,
+  GitCommitTrees,
   GitCommitView,
   GitDiffScopeSpec,
   GitDiffView,
@@ -16,6 +17,7 @@ import { SessionCommandError } from "./sessions.ts";
 
 export type {
   GitBranchView,
+  GitCommitTrees,
   GitCommitView,
   GitDiffContentView,
   GitDiffHunkView,
@@ -37,12 +39,21 @@ export interface GitClient {
   diff(projectId: string, path: string, scope?: GitDiffScopeSpec): Promise<GitDiffView>;
   stage(projectId: string, paths: readonly string[], review: GitBranchView): Promise<void>;
   unstage(projectId: string, paths: readonly string[], review: GitBranchView): Promise<void>;
+  selectCommitTree(
+    projectId: string,
+    stage: readonly string[],
+    unstage: readonly string[],
+    statusId: string,
+    review: GitBranchView,
+    expected: GitCommitTrees | null,
+  ): Promise<GitCommitTrees>;
   /** With `amend`, the commit replaces the last one, which must not be pushed yet. */
   commit(
     projectId: string,
     message: string,
     amend: boolean,
     review: GitBranchView,
+    expectedTree?: string,
   ): Promise<GitCommitView>;
   /** Pushes the branch to its upstream; never forced. */
   push(projectId: string, review: GitBranchView): Promise<GitPushView>;
@@ -74,8 +85,17 @@ export const tauriGit: GitClient = {
     unwrap(commands.gitStage(projectId, [...paths], review)).then(() => {}),
   unstage: (projectId, paths, review) =>
     unwrap(commands.gitUnstage(projectId, [...paths], review)).then(() => {}),
-  commit: (projectId, message, amend, review) =>
-    unwrap(commands.gitCommit(projectId, message, amend, review)),
+  selectCommitTree: (projectId, stage, unstage, statusId, review, expected) =>
+    unwrap(
+      commands.gitSelectCommitTree(projectId, review, {
+        stage: [...stage],
+        unstage: [...unstage],
+        statusId,
+        expected,
+      }),
+    ),
+  commit: (projectId, message, amend, review, expectedTree) =>
+    unwrap(commands.gitCommit(projectId, message, amend, review, expectedTree ?? null)),
   push: (projectId, review) => unwrap(commands.gitPush(projectId, review)),
   rollback: (projectId, paths, review) =>
     unwrap(commands.gitRollback(projectId, [...paths], review)).then(() => {}),

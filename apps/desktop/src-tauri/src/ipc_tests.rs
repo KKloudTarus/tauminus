@@ -4402,6 +4402,119 @@ fn git_ipc_reports_non_repository() {
 }
 
 #[test]
+fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree() {
+    let (app, scratch) = app("git-selected-tree");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    let project = git_test_project(&app, &root);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(path), "base\n").unwrap();
+    }
+    run_test_git(&root, &["add", "a.txt", "b.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let original = run_test_git(&root, &["rev-parse", "HEAD"]);
+    let show = || {
+        call(
+            &app,
+            "git_status",
+            json!({"projectId":project,"trigger":"manual"}),
+        )
+        .unwrap()
+    };
+    let select = |shown: &Value, expected: &Value| {
+        call(
+            &app,
+            "git_select_commit_tree",
+            json!({
+                "projectId":project,"review":shown["branch"],
+                "selection":{"stage":["a.txt"],"unstage":[],"statusId":shown["reviewId"],"expected":expected}
+            }),
+        )
+    };
+    let commit = |shown: &Value, trees: &Value| {
+        call(
+            &app,
+            "git_commit",
+            json!({
+                "projectId":project,"message":"chosen","review":shown["branch"],"expectedTree":trees["after"]
+            }),
+        )
+    };
+    let stale = |err: Value| {
+        assert!(
+            err["message"].as_str().unwrap().contains("review again"),
+            "{err}"
+        )
+    };
+    std::fs::write(root.join("a.txt"), "reviewed A\n").unwrap();
+    std::fs::write(root.join("b.txt"), "external B\n").unwrap();
+    let shown = show();
+    let trees = select(&shown, &Value::Null).unwrap();
+    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    run_test_git(&root, &["add", "b.txt"]);
+    stale(select(&shown, &trees).unwrap_err());
+    assert_eq!(run_test_git(&root, &["show", ":b.txt"]), b"external B\n");
+    assert_eq!(run_test_git(&root, &["show", ":a.txt"]), b"base\n");
+    assert_eq!(run_test_git(&root, &["rev-parse", "HEAD"]), original);
+
+    // Same staged path, but another Git client changes its blob.
+    let displayed = show();
+    let second = select(&displayed, &Value::Null).unwrap();
+    std::fs::write(root.join("b.txt"), "restaged B\n").unwrap();
+    run_test_git(&root, &["add", "b.txt"]);
+    stale(select(&displayed, &second).unwrap_err());
+    assert_eq!(run_test_git(&root, &["show", ":b.txt"]), b"restaged B\n");
+    run_test_git(&root, &["reset", "-q", "HEAD", "--", "b.txt"]);
+
+    // Editing a selected file leaves its name and XY status unchanged.
+    let shown = show();
+    let trees = select(&shown, &Value::Null).unwrap();
+    std::fs::write(root.join("a.txt"), "changed after review\n").unwrap();
+    stale(select(&shown, &trees).unwrap_err());
+    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    std::fs::write(root.join("a.txt"), "reviewed A\n").unwrap();
+    assert_eq!(select(&shown, &trees).unwrap(), trees);
+    run_test_git(&root, &["add", "b.txt"]);
+    stale(commit(&shown, &trees).unwrap_err());
+    assert_eq!(run_test_git(&root, &["rev-parse", "HEAD"]), original);
+    assert_eq!(run_test_git(&root, &["show", ":b.txt"]), b"restaged B\n");
+    run_test_git(&root, &["reset", "-q", "HEAD", "--", "b.txt"]);
+
+    // A renewed confirmation leaves b untouched and commits exactly the chosen tree.
+    let shown = show();
+    let trees = select(&shown, &Value::Null).unwrap();
+    assert_eq!(select(&shown, &trees).unwrap(), trees);
+    // The pre-commit hook may change the index after its first check.
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\ngit add -- b.txt\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    stale(commit(&shown, &trees).unwrap_err());
+    assert_eq!(run_test_git(&root, &["rev-parse", "HEAD"]), original);
+    assert_eq!(run_test_git(&root, &["show", ":b.txt"]), b"restaged B\n");
+    std::fs::remove_file(hook).unwrap();
+    run_test_git(&root, &["reset", "-q", "HEAD", "--", "b.txt"]);
+    let result = commit(&shown, &trees).unwrap();
+    assert_eq!(result["fileCount"], 1);
+    assert_eq!(
+        String::from_utf8(run_test_git(&root, &["rev-parse", "HEAD^{tree}"]))
+            .unwrap()
+            .trim(),
+        trees["after"].as_str().unwrap()
+    );
+    assert_eq!(
+        run_test_git(&root, &["show", "HEAD:a.txt"]),
+        b"reviewed A\n"
+    );
+    assert_eq!(run_test_git(&root, &["show", "HEAD:b.txt"]), b"base\n");
+    assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"restaged B\n");
+}
+
+#[test]
 fn git_commit_receipt_uses_published_objects_after_external_staging() {
     let (app, scratch) = app("git-commit-receipt");
     let root = scratch.0.join("repo");

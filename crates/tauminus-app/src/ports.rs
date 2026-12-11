@@ -2964,6 +2964,29 @@ pub struct GitIndexTransaction {
     pub git_dir: String,
     pub common_dir: String,
     pub symbolic_ref: Option<String>,
+    pub selection: Option<GitIndexSelection>,
+}
+
+/// A reviewed index transaction runs its optional working-tree stage after index-info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitIndexSelection {
+    pub before: String,
+    /// Absent while preparing the review. A preview never publishes its private index.
+    pub after: Option<String>,
+    pub stage_paths: Vec<u8>,
+    pub stage_removals: bool,
+}
+
+impl GitIndexSelection {
+    /// All reviewed updates start with the same index-info operation on the private index.
+    pub const INDEX_INFO: [&'static str; 3] = ["update-index", "-z", "--index-info"];
+
+    /// Preserve the exact executable, Git options and repository arguments for every step.
+    #[must_use]
+    pub fn git_prefix_len(argv: &[String]) -> Option<usize> {
+        let end = argv.len().checked_sub(Self::INDEX_INFO.len())?;
+        (argv[end..] == Self::INDEX_INFO).then_some(end)
+    }
 }
 
 impl GitReadSnapshot {

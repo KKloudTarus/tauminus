@@ -330,6 +330,7 @@ const COMMANDS: &[&str] = &[
     "git_diff_notes_consume",
     "git_stage",
     "git_unstage",
+    "git_select_commit_tree",
     "git_commit",
     "git_push",
     "git_rollback",

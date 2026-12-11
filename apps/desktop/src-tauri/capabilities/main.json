@@ -321,6 +321,7 @@
     "allow-git-diff-notes-consume",
     "allow-git-stage",
     "allow-git-unstage",
+    "allow-git-select-commit-tree",
     "allow-git-commit",
     "allow-git-push",
     "allow-git-rollback",

@@ -4,6 +4,7 @@
 import type {
   GitClient,
   GitBranchView,
+  GitCommitTrees,
   GitCommitView,
   GitDiffScopeSpec,
   GitDiffView,
@@ -42,6 +43,17 @@ function invalid(message: string): SessionCommandError {
 
 const FAKE_IGNORED = new Set(["node_modules", "dist", "target", ".env.local"]);
 
+function stagedTree(status: GitStatusView): string {
+  return JSON.stringify(status.entries.filter(({ staged }) => staged));
+}
+
+function changedIndex(): SessionCommandError {
+  return new SessionCommandError({
+    code: "unavailable",
+    message: "The Git index or selected contents changed. Refresh Changes and review again.",
+  });
+}
+
 export class FakeGitClient implements GitClient {
   readonly #projects = new Map<string, GitStatusView>();
   readonly #tracked = new Map<string, Set<string>>();
@@ -60,6 +72,7 @@ export class FakeGitClient implements GitClient {
     if (existing) return existing;
     const status: GitStatusView = {
       repoRoot: "/demo",
+      reviewId: "",
       branch: {
         name: "main",
         // A branch that was never pushed has no upstream.
@@ -102,6 +115,7 @@ export class FakeGitClient implements GitClient {
   ): Promise<GitStatusView> {
     return Promise.resolve().then(() => {
       const status = structuredClone(this.#project(projectId));
+      status.reviewId = JSON.stringify(status.entries);
       if (withCounts)
         for (const file of status.entries) {
           if (file.state !== "conflicted" && file.path !== "large untracked.txt") {
@@ -233,31 +247,57 @@ export class FakeGitClient implements GitClient {
         throw invalid("Select between 1 and 20,000 files");
       paths.forEach(validatePath);
       const status = this.#reviewed(projectId, review);
-      const selected = new Set(paths);
-      for (const file of status.entries) {
-        if (file.staged === staged || file.origPath === null) continue;
-        if (selected.has(file.path) || selected.has(file.origPath)) selected.add(file.path);
-      }
-      const entries = status.entries.filter(
-        (file) =>
-          !selected.has(file.path) ||
-          !status.entries.some((other) => other.path === file.path && other.staged !== staged) ||
-          file.staged !== staged,
-      );
-      status.entries = entries.flatMap((file) => {
-        if (!selected.has(file.path) || file.staged === staged) return [file];
-        if (!staged && file.state === "renamed" && file.origPath !== null) {
-          return [entry(file.origPath, "deleted"), entry(file.path, "untracked")];
-        }
-        if (file.state === "untracked" || file.state === "added") {
-          file.state = staged ? "added" : "untracked";
-        } else if (file.state === "conflicted" && staged) {
-          file.state = "modified";
-        }
-        file.staged = staged;
-        return [file];
-      });
+      this.#applyIndex(status, paths, staged);
     });
+  }
+
+  #applyIndex(status: GitStatusView, paths: readonly string[], staged: boolean) {
+    const selected = new Set(paths);
+    for (const file of status.entries) {
+      if (file.staged === staged || file.origPath === null) continue;
+      if (selected.has(file.path) || selected.has(file.origPath)) selected.add(file.path);
+    }
+    const entries = status.entries.filter(
+      (file) =>
+        !selected.has(file.path) ||
+        !status.entries.some((other) => other.path === file.path && other.staged !== staged) ||
+        file.staged !== staged,
+    );
+    status.entries = entries.flatMap((file) => {
+      if (!selected.has(file.path) || file.staged === staged) return [file];
+      if (!staged && file.state === "renamed" && file.origPath !== null) {
+        return [entry(file.origPath, "deleted"), entry(file.path, "untracked")];
+      }
+      if (file.state === "untracked" || file.state === "added") {
+        file.state = staged ? "added" : "untracked";
+      } else if (file.state === "conflicted" && staged) {
+        file.state = "modified";
+      }
+      file.staged = staged;
+      return [file];
+    });
+  }
+
+  async selectCommitTree(
+    projectId: string,
+    stage: readonly string[],
+    unstage: readonly string[],
+    statusId: string,
+    review: GitBranchView,
+    expected: GitCommitTrees | null,
+  ): Promise<GitCommitTrees> {
+    const status = this.#reviewed(projectId, review);
+    const selected = structuredClone(status);
+    this.#applyIndex(selected, unstage, false);
+    this.#applyIndex(selected, stage, true);
+    const trees = { before: stagedTree(status), after: stagedTree(selected) };
+    if (
+      statusId !== JSON.stringify(status.entries) ||
+      (expected && (expected.before !== trees.before || expected.after !== trees.after))
+    )
+      throw changedIndex();
+    if (expected) Object.assign(status, selected);
+    return trees;
   }
 
   commit(
@@ -265,6 +305,7 @@ export class FakeGitClient implements GitClient {
     message: string,
     amend = false,
     review?: GitBranchView,
+    expectedTree?: string,
   ): Promise<GitCommitView> {
     return Promise.resolve().then(() => {
       const text = message.trim();
@@ -272,6 +313,7 @@ export class FakeGitClient implements GitClient {
         throw invalid("Enter a valid commit message");
       }
       const status = this.#reviewed(projectId, review);
+      if (expectedTree !== undefined && expectedTree !== stagedTree(status)) throw changedIndex();
       if (status.entries.some((e) => e.staged && !e.exactPath)) {
         throw invalid(
           "A staged filename cannot be displayed exactly. Unstage it in a terminal before committing or amending.",

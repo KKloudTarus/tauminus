@@ -148,7 +148,7 @@ it("shares the same fake Git state across independently requested clients", asyn
   );
 });
 
-it("sends amend, push, and roll back with their arguments", async () => {
+it("sends the reviewed trees to selection and commit alongside the branch", async () => {
   vi.stubGlobal("window", { crypto: globalThis.crypto });
   const review = {
     name: "main",
@@ -159,14 +159,29 @@ it("sends amend, push, and roll back with their arguments", async () => {
     behind: 0,
   };
   const calls: [string, unknown][] = [];
+  const trees = { before: "a".repeat(40), after: "b".repeat(40) };
+  const selection = { stage: ["chosen"], unstage: [], statusId: "c".repeat(64) };
   mockIPC((command, args) => {
     calls.push([command, args]);
+    if (command === "git_select_commit_tree") return trees;
     if (command === "git_commit") return { summary: "s", branch: "main", fileCount: null };
     if (command === "git_push") return { branch: "main", upstream: "origin/main", commits: 2 };
     return null;
   });
   await tauriGit.commit("p", "s", false, review);
-  await tauriGit.commit("p", "s", true, review);
+  const select = (expected: typeof trees | null) =>
+    tauriGit.selectCommitTree(
+      "p",
+      selection.stage,
+      selection.unstage,
+      selection.statusId,
+      review,
+      expected,
+    );
+  const preview = await select(null);
+  expect(preview).toEqual(trees);
+  await expect(select(preview)).resolves.toEqual(trees);
+  await tauriGit.commit("p", "s", true, review, trees.after);
   await expect(tauriGit.push("p", review)).resolves.toEqual({
     branch: "main",
     upstream: "origin/main",
@@ -174,8 +189,19 @@ it("sends amend, push, and roll back with their arguments", async () => {
   });
   await tauriGit.rollback("p", ["a", "b"], review);
   expect(calls).toEqual([
-    ["git_commit", { projectId: "p", message: "s", amend: false, review }],
-    ["git_commit", { projectId: "p", message: "s", amend: true, review }],
+    ["git_commit", { projectId: "p", message: "s", amend: false, review, expectedTree: null }],
+    [
+      "git_select_commit_tree",
+      { projectId: "p", review, selection: { ...selection, expected: null } },
+    ],
+    [
+      "git_select_commit_tree",
+      { projectId: "p", review, selection: { ...selection, expected: trees } },
+    ],
+    [
+      "git_commit",
+      { projectId: "p", message: "s", amend: true, review, expectedTree: trees.after },
+    ],
     ["git_push", { projectId: "p", review }],
     ["git_rollback", { projectId: "p", paths: ["a", "b"], review }],
   ]);

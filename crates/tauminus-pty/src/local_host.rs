@@ -481,6 +481,19 @@ async fn run_local(
             .env
             .push(("GIT_INDEX_FILE".into(), index.to_owned()));
     }
+    let selection = request
+        .git_index_transaction
+        .as_mut()
+        .and_then(|tx| tx.selection.take());
+    if let Some(selection) = &selection {
+        let output = transaction_tree(&request, deadline, cancellation.as_mut()).await?;
+        if output.code != Some(0) || output.post_pin_error.is_some() {
+            return Ok(output);
+        }
+        if output.stdout.trim_ascii() != selection.before.as_bytes() {
+            return Ok(stale_index(output));
+        }
+    }
     if transaction.is_some()
         && let Some(removed) = request.mixed_index_removal_bytes()
     {
@@ -543,8 +556,66 @@ async fn run_local(
             git_snapshot::verify_comparison_file(&request)?;
         }
     }
+    if let Some(selection) = selection {
+        let transaction = transaction.as_ref().expect("review uses private Git index");
+        let output =
+            run_local_process(request.clone(), deadline, cancellation.as_mut(), None).await?;
+        if output.code != Some(0) || output.post_pin_error.is_some() {
+            return Ok(output);
+        }
+        if !selection.stage_paths.is_empty() {
+            let mut stage = request.clone();
+            let command = selection_prefix_len(&stage)?;
+            stage.argv.truncate(command);
+            stage
+                .argv
+                .extend(["update-index", "--add"].map(str::to_owned));
+            if selection.stage_removals {
+                stage.argv.push("--remove".into());
+            }
+            stage.argv.extend(["-z", "--stdin"].map(str::to_owned));
+            stage.stdin = Some(selection.stage_paths);
+            let output = run_local_process(stage, deadline, cancellation.as_mut(), None).await?;
+            if output.code != Some(0) || output.post_pin_error.is_some() {
+                return Ok(output);
+            }
+        }
+        let output = transaction_tree(&request, deadline, cancellation.as_mut()).await?;
+        if output.code == Some(0)
+            && output.post_pin_error.is_none()
+            && let Some(expected) = selection.after
+        {
+            if output.stdout.trim_ascii() != expected.as_bytes() {
+                return Ok(stale_index(output));
+            }
+            transaction.publish(&request.pins, &request.dispatch_pins)?;
+        }
+        return Ok(output);
+    }
     let output = run_local_process(request, deadline, cancellation, transaction.as_ref()).await;
     drop(snapshot);
+    output
+}
+
+fn selection_prefix_len(request: &ExecRequest) -> Result<usize, ExecError> {
+    tauminus_app::ports::GitIndexSelection::git_prefix_len(&request.argv)
+        .ok_or_else(|| ExecError::Spawn("invalid Git selection command".into()))
+}
+
+async fn transaction_tree(
+    request: &ExecRequest,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+) -> Result<ExecOutput, ExecError> {
+    let mut cmd = request.clone();
+    cmd.argv.truncate(selection_prefix_len(request)?);
+    cmd.argv.push("write-tree".into());
+    cmd.stdin = None;
+    run_local_process(cmd, deadline, cancellation, None).await
+}
+
+fn stale_index(mut output: ExecOutput) -> ExecOutput {
+    output.code = Some(123);
     output
 }
 
@@ -5149,6 +5220,7 @@ exec git "$@"
                 git_dir: git_dir.to_str().unwrap().into(),
                 common_dir: git_dir.to_str().unwrap().into(),
                 symbolic_ref: Some("refs/heads/main".into()),
+                selection: None,
             },
             &[],
             &[],
@@ -5174,6 +5246,7 @@ exec git "$@"
                 git_dir: path.into(),
                 common_dir: path.into(),
                 symbolic_ref: None,
+                selection: None,
             },
             &[],
             &[],
