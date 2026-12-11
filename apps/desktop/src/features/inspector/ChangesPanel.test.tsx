@@ -113,6 +113,95 @@ it("drafts from staged changes, preserves edits and only commits on confirmation
   );
 });
 
+it("drafts from the current index after the staged paths change outside the panel", async () => {
+  const git = new FakeGitClient();
+  await git.stage("p", ["conflict.txt"]);
+  await git.unstage("p", ["conflict.txt"]);
+  const { view } = await setup(git);
+  const draft = view.getByRole("button", { name: "Draft commit message" });
+  await expect.element(draft).toBeEnabled();
+  await git.unstage("p", ["new name.txt"]);
+  await git.stage("p", ["new notes.txt"]);
+  await draft.click();
+  await expect
+    .element(view.getByRole("textbox"))
+    .toHaveValue("Add new notes.txt\n\n- Add new notes.txt (+1, -0)");
+  await expect.element(view.getByRole("checkbox", { name: "Unstage new notes.txt" })).toBeChecked();
+});
+
+it.each(["Preserve this wording", ""])(
+  "preserves edits while reading the index: %j",
+  async (text) => {
+    const git = new FakeGitClient();
+    await git.stage("p", ["conflict.txt"]);
+    await git.unstage("p", ["conflict.txt"]);
+    const { view } = await setup(git);
+    const draft = view.getByRole("button", { name: "Draft commit message" });
+    await expect.element(draft).toBeEnabled();
+    const next = await git.status("p", "manual", true);
+    let finish!: (value: typeof next) => void;
+    const status = vi.spyOn(git, "status").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await draft.click();
+    const field = view.getByRole("textbox");
+    await field.fill("Editing");
+    await field.fill(text);
+    finish(next);
+    await expect.element(view.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    expect(status).toHaveBeenCalledExactlyOnceWith("p", "manual", true);
+    await expect.element(field).toHaveValue(text);
+  },
+);
+
+it("finishes a requested draft from a newer status refresh", async () => {
+  const git = new FakeGitClient();
+  await git.stage("p", ["conflict.txt"]);
+  await git.unstage("p", ["conflict.txt"]);
+  const { view } = await setup(git);
+  const draft = view.getByRole("button", { name: "Draft commit message" });
+  await expect.element(draft).toBeEnabled();
+  const previous = await git.status("p", "manual", true);
+  let release!: (value: typeof previous) => void;
+  const status = vi.spyOn(git, "status").mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  await draft.click();
+  await git.unstage("p", ["new name.txt"]);
+  await git.stage("p", ["new notes.txt"]);
+  notifyGitRefresh("p", "editorSaved");
+  await vi.waitFor(() => expect(status).toHaveBeenCalledWith("p", "editorSaved", true));
+  await expect.element(view.getByRole("checkbox", { name: "Unstage new notes.txt" })).toBeChecked();
+  release(previous);
+  await expect
+    .element(view.getByRole("textbox"))
+    .toHaveValue("Add new notes.txt\n\n- Add new notes.txt (+1, -0)");
+});
+
+it("refuses a fresh snapshot with new conflicts and keeps the draft empty", async () => {
+  const git = new FakeGitClient();
+  const conflicted = await git.status("p", "manual", true);
+  await git.stage("p", ["conflict.txt"]);
+  const { view } = await setup(git);
+  const draft = view.getByRole("button", { name: "Draft commit message" });
+  await expect.element(draft).toBeEnabled();
+  vi.spyOn(git, "status").mockResolvedValueOnce(conflicted);
+  await draft.click();
+  await expect
+    .element(view.getByRole("alert"))
+    .toHaveTextContent(
+      "A complete staged change without conflicts is required to draft a commit message.",
+    );
+  await expect.element(view.getByRole("textbox")).toHaveValue("");
+  await expect.element(draft).toBeDisabled();
+});
+
 it("prepares an editable PR description from the selected base on a clean checkout", async () => {
   const git = new FakeGitClient();
   const status = await git.status("p", "manual");

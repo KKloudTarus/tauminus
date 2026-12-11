@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { displayName } from "@/features/hosts/project-dialog.ts";
-import type { GitStatusEntryView } from "@/ipc/git.ts";
+import type { GitStatusEntryView, GitStatusView } from "@/ipc/git.ts";
 
 /** Keep the draft editable even for repositories with a large index or long paths. */
 function pathLabel(path: string): string {
@@ -25,7 +25,22 @@ function describe(entry: GitStatusEntryView): string {
   }
 }
 
-/** The caller supplies the staged entries from a complete status with per-file diff counts. */
+/** Both draft controls require a fresh, complete index for the selected checkout. */
+export function draftStagedMessage(status: GitStatusView): string {
+  const staged = status.entries.filter((row) => row.staged);
+  if (
+    status.truncated ||
+    status.stale ||
+    !staged.length ||
+    staged.some((row) => !row.exactPath) ||
+    status.entries.some((row) => row.state === "conflicted")
+  )
+    throw new Error(
+      "A complete staged change without conflicts is required to draft a commit message.",
+    );
+  return stagedMessage(staged);
+}
+
 export function stagedMessage(entries: readonly GitStatusEntryView[]): string {
   const first = entries[0];
   if (!first) return "";

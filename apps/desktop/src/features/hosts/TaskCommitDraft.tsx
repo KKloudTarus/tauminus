@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import type { GitStatusView } from "@/ipc/git.ts";
-import { stagedMessage } from "@/features/inspector/staged-message.ts";
+import { draftStagedMessage } from "@/features/inspector/staged-message.ts";
 import { Button } from "@/design/Button.tsx";
 import { Field, Textarea } from "@/design/Field.tsx";
 
@@ -15,19 +15,7 @@ export function TaskCommitDraft({ read }: { read: () => Promise<GitStatusView> }
     setPending(true);
     setError("");
     try {
-      const status = await read();
-      const staged = status.entries.filter((row) => row.staged);
-      if (
-        status.truncated ||
-        status.stale ||
-        !staged.length ||
-        staged.some((row) => !row.exactPath) ||
-        status.entries.some((row) => row.state === "conflicted")
-      )
-        throw new Error(
-          "A complete staged change without conflicts is required to draft a commit message.",
-        );
-      setDraft(stagedMessage(staged));
+      setDraft(draftStagedMessage(await read()));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not read the staged changes.");
     } finally {
