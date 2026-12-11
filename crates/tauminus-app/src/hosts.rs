@@ -1571,7 +1571,7 @@ impl HostBook {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one pass that adds every imported entry and its groups"
+        reason = "main's import admission, from the folder checks to the saved inventory"
     )]
     async fn add_entries(
         &self,

@@ -53,6 +53,7 @@ import { atSecretPrompt, isPasswordPrompt } from "./screen-line.ts";
 import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
+import { TaskPortDiagnostics, type TaskPortChecker } from "./task-port-diagnostic.ts";
 import { sanitizeTitle } from "./title.ts";
 import { ForegroundWatch } from "./foreground.ts";
 import { BlockTracker, lastLine } from "./command-blocks.ts";
@@ -692,6 +693,8 @@ export class TerminalController {
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
   readonly #marks: ShellMarks;
+  readonly #taskPorts = new TaskPortDiagnostics(() => this.#notify());
+  getTaskPortConflict = this.#taskPorts.getNotice;
   /** Commands and their output, from the same marks. */
   readonly #blocks: BlockTracker;
   /** Commands the input sent and blocks read, newest last, for Up and Down. */
@@ -856,6 +859,7 @@ export class TerminalController {
       suggestions?: HistorySuggestionSource;
       paths?: PathSource;
       onCommandEnded?: () => void;
+      taskPortChecker?: (folder: string) => TaskPortChecker | undefined;
       renderer?: RendererPreference;
       hostLinks?: HostLinkClient;
       openFresh?: () => void;
@@ -1181,9 +1185,18 @@ export class TerminalController {
       }
       return false;
     });
+    const localTaskFolder = (dir: DirectoryReport | undefined) =>
+      dir &&
+      (dir.authority === "" ||
+        dir.authority === "localhost" ||
+        dir.authority === this.#initialDirectoryHost)
+        ? dir.path
+        : undefined;
     this.terminal.parser.registerOscHandler(7, (data) => {
       if (this.#config.shellIntegration && this.#parsingCurrentOutput()) {
         this.#nextDirectory = this.#directoryReportsAllowed ? directoryReport(data) : undefined;
+        if (this.#directoryReportsAllowed)
+          this.#taskPorts.prompt(localTaskFolder(this.#nextDirectory));
         this.#promptDirectory = undefined;
       }
       return false;
@@ -1192,6 +1205,16 @@ export class TerminalController {
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       if (this.#parsingCurrentOutput()) {
+        if (/^C(?:;|$)/u.test(data) && options.taskPortChecker && this.spec.kind === "local") {
+          const screen = this.terminal.buffer.active;
+          const folder =
+            screen.type === "normal" && screen.cursorX === 0
+              ? localTaskFolder(this.#promptDirectory)
+              : undefined;
+          this.#taskPorts.start(folder, folder ? options.taskPortChecker(folder) : undefined, mark);
+        } else if (/^D(?:;|$)/u.test(data)) {
+          this.#taskPorts.end(data, this.terminal.buffer.active);
+        }
         const previous = this.#marks.promptMarker;
         this.#marks.handle(data);
         if (/^[CD](?:;|$)/u.test(data)) {
@@ -1212,6 +1235,7 @@ export class TerminalController {
             this.#typingRevision === this.#directoryStartInput
           )
             this.#initialDirectoryHost = this.#nextDirectory?.authority;
+          this.#taskPorts.prompt(localTaskFolder(this.#promptDirectory));
           this.#firstDirectoryPrompt = false;
           this.#nextDirectory = undefined;
         }
@@ -3737,6 +3761,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#taskPorts.reset();
     this.#foreground?.dispose();
     this.#checkPathEcho?.();
     clearTimeout(this.#markTimer);
@@ -3832,6 +3857,7 @@ export class TerminalController {
     this.#integratedShell = undefined;
     this.#directoryReportsAllowed = true;
     this.#firstDirectoryPrompt = true;
+    this.#taskPorts.reset();
     this.#directoryStartInput = this.#typingRevision;
     this.#initialDirectoryHost = undefined;
     this.#nextDirectory = undefined;
@@ -3955,7 +3981,7 @@ export class TerminalController {
         const setAside = this.#setAsideCache;
         this.#setAsideCache = false;
         if (this.#spec.kind === "plain-agent" && opened.agentKey) {
-          const { label, hostId, hostLabel, exited, project, folder } = this.#spec;
+          const { label, hostId, hostLabel, exited, project, folder, taskCheckout } = this.#spec;
           const conversation = opened.conversation ?? this.#spec.conversation;
           this.#setSpec({
             kind: "plain-agent",
@@ -3963,6 +3989,7 @@ export class TerminalController {
             hostId,
             hostLabel,
             key: opened.agentKey,
+            ...(taskCheckout ? { taskCheckout } : {}),
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),
             ...(conversation ? { conversation } : {}),
@@ -4162,6 +4189,7 @@ export class TerminalController {
       hostLabel: this.#spec.hostLabel,
       ...(this.#spec.project === undefined ? {} : { project: this.#spec.project }),
       ...(this.#spec.folder === undefined ? {} : { folder: this.#spec.folder }),
+      ...(request.taskCheckout ? { taskCheckout: request.taskCheckout } : {}),
       takeRequest: once(request),
     });
     this.#reopen();

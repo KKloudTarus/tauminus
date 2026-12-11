@@ -168,6 +168,9 @@ export function agentRows(
 }
 
 /** The same launcher opens under the tab strip button or a project row's opener. */
+// Each reviewed picker can submit one choice, even if two activation events overlap.
+const submittedTaskLaunches = new WeakSet<TabLauncher>();
+
 interface UnattachedAgent {
   request: AgentStartView;
   label: string;
@@ -193,7 +196,7 @@ export function Launcher({
   launcher: TabLauncher;
   screen?: boolean;
 }) {
-  const { at, target, menuId } = launcher;
+  const { at, target, menuId, taskCheckout } = launcher;
   useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const { workspace } = shell;
@@ -283,7 +286,9 @@ export function Launcher({
         probe.status === "found" &&
         probe.data.some((entry) => entry.name === name),
     );
+  // Worktree and worker access starts from the project's own checkout.
   const canOrchestrate =
+    !taskCheckout &&
     target.kind === "project" &&
     target.project.id !== HOME_PROJECT &&
     hostId !== null &&
@@ -308,7 +313,8 @@ export function Launcher({
     ([, agent]) =>
       agent.request.hostId === hostId &&
       agent.request.projectId === projectId &&
-      agent.request.folder === (place.path ?? null),
+      agent.request.folder === (taskCheckout?.path ?? place.path ?? null) &&
+      agent.request.taskCheckout?.identity === taskCheckout?.identity,
   );
   const attachStarted = async (identity: string, agent: UnattachedAgent) => {
     const pending = unclaimedStarts.get(shell);
@@ -326,7 +332,7 @@ export function Launcher({
       const latest = shell.tabs.launchPlace(target);
       return (
         latest.hostId === startedHost &&
-        (latest.path ?? null) === original.folder &&
+        (latest.path ?? null) === (original.taskCheckout?.projectPath ?? original.folder) &&
         !latest.unavailable
       );
     };
@@ -401,6 +407,8 @@ export function Launcher({
       { host: startedHost, project: original.projectId ?? HOME_PROJECT, kind: "agent" },
     );
     if (!attached.ok) throw new Error(`${attached.reason}. ${retryMessage}`);
+    if (original.taskCheckout)
+      shell.runtimeTabs.rememberTaskCheckout(startedHost, key, row.witness, original.taskCheckout);
     pending.delete(identity);
     if (notice) shell.toast(`Opened ${agent.label} session ${key.runtimeId}. ${notice}`);
   };
@@ -409,6 +417,14 @@ export function Launcher({
     const store = shell.inventory;
     const current = shell.tabs.launchPlace(target);
     if (current.hostId !== hostId || current.unavailable) return;
+    if (taskCheckout && current.path !== taskCheckout.projectPath) {
+      shell.hosts.notify("The selected project changed. Reopen Task worktrees.");
+      return;
+    }
+    if (taskCheckout) {
+      if (submittedTaskLaunches.has(launcher)) return;
+      submittedTaskLaunches.add(launcher);
+    }
     const project = projectId;
     try {
       const settings = await shell.settings.client?.list(hostId ?? undefined);
@@ -433,7 +449,8 @@ export function Launcher({
       const request = {
         hostId,
         projectId: project,
-        folder: current.path ?? null,
+        folder: taskCheckout?.path ?? current.path ?? null,
+        ...(taskCheckout && { taskCheckout }),
         cli: cliId(group),
         executable: executable ?? null,
         args,
@@ -456,7 +473,8 @@ export function Launcher({
       const identity = JSON.stringify([
         hostId,
         project,
-        current.path ?? null,
+        request.folder,
+        taskCheckout?.identity ?? null,
         group,
         executable,
         args,
@@ -520,7 +538,7 @@ export function Launcher({
       return "This agent cannot enforce the run mode required for worktree and worker access.";
     return place.unavailable;
   };
-  const items = launcherEntries(place, shells, actions, [
+  const agents: MenuEntry[] = [
     ...retries.map(([identity, agent]) => {
       const item: MenuItem = {
         label: `Retry attaching ${agent.label}`,
@@ -583,11 +601,12 @@ export function Launcher({
           },
         ]
       : []),
-  ]);
+  ];
+  const items = taskCheckout ? agents : launcherEntries(place, shells, actions, agents);
   const head = (
     <>
       <strong>{place.host}</strong>
-      <span>{place.path ?? "No project"}</span>
+      <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
       {windowsProject && <span>Terminals start in the host's default folder</span>}
     </>
   );
