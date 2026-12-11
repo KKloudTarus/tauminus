@@ -192,11 +192,7 @@ export function createWorkspace(
           : {}),
         mac: app.platform === "mac",
         ...(app.zmodem ? { zmodem: app.zmodem } : {}),
-        specChanged: () => {
-          app.savedWorkspaces.paneSpecChanged?.();
-          // An agent row can arrive before the launch reply binds its key to this pane.
-          if (spec?.kind === "plain-agent") app.setState(app.getState());
-        },
+        specChanged: () => app.savedWorkspaces.paneSpecChanged?.(),
         ...(spec?.kind === "runtime"
           ? { mayReattach: () => app.runtimeTabs.mayReattach(paneId) }
           : {}),

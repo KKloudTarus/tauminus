@@ -1129,7 +1129,14 @@ describe("opening a plain agent's row", () => {
     await expect.poll(() => app.tabNames.nameOf(agentTab)).toBe("cmd");
     await expectName("claude");
 
+    await page.getByRole("button", { name: "1 need input", exact: true }).click();
+    const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await expect.element(flyout.getByText("Claude Code · claude", { exact: true })).toBeVisible();
     app.workspace.terminal(pane)!.terminal.write("\u001b]0;Review parser\u0007");
+    await flyout.getByRole("button", { name: /Claude Code · Review parser/u }).click();
+    await expect.element(flyout).not.toBeInTheDocument();
+    expect(app.workspace.activeTab?.focused).toBe(pane);
+    app.workspace.focusPane(shellPane);
     await expectName("Review parser");
     await clickRowOwnPane(app, agentTab, "Review parser");
     app.workspace.focusPane(shellPane);
@@ -1141,6 +1148,45 @@ describe("opening a plain agent's row", () => {
     await expectName("Parser task");
     app.workspace.renamePane(pane, "");
     await expectName("Review parser");
+  });
+
+  it("distinguishes plain agents with the same title and keeps their names when tabs merge", async () => {
+    const { app } = await setup({ agents: fakeAgents });
+    expect(app.tabs.openPlainAgent(startRequest, "claude", "This computer").ok).toBe(true);
+    const firstTab = app.workspace.activeTab!.id;
+    await show(app);
+    const first = await plainAgentRunning(app, firstTab);
+    expect(app.tabs.openPlainAgent(startRequest, "claude", "This computer").ok).toBe(true);
+    const secondTab = app.workspace.activeTab!.id;
+    const second = await plainAgentRunning(app, secondTab);
+    const list = region();
+    const expectBoth = () =>
+      Promise.all(
+        ["claude", "claude (2)"].map(async (name) => {
+          const row = list.getByRole("button", { name: `${name}. Claude Code,`, exact: false });
+          await expect.element(row.getByText(name, { exact: true })).toBeVisible();
+          await expect
+            .element(list.getByRole("button", { name: `Actions for ${name}`, exact: true }))
+            .toBeInTheDocument();
+        }),
+      );
+    await expectBoth();
+    await page.getByRole("button", { name: "Pane layout", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Split Right" }).click();
+    const shell = app.workspace.activeTab!.focused;
+    expect(shell).not.toBe(second);
+    app.workspace.terminal(shell)!.terminal.write("\u001b]0;cmd\u0007");
+    await expect.poll(() => app.tabNames.nameOf(secondTab)).toBe("cmd");
+    await expectBoth();
+
+    app.workspace.renameTab(firstTab, "Release work");
+    app.workspace.terminal(second)!.terminal.write("\u001b]0;Review parser\u0007");
+    await expect.element(rowButton(/^Review parser\./u)).toBeVisible();
+    expect(app.workspace.mergeTab(secondTab, firstTab, "row").ok).toBe(true);
+    await rowButton(/^Release work\./u).click();
+    expect(app.workspace.activeTab?.focused).toBe(first);
+    await rowButton(/^Review parser\./u).click();
+    expect(app.workspace.activeTab?.focused).toBe(second);
   });
 });
 
