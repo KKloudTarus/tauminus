@@ -118,13 +118,12 @@ it("keeps a record that held a copied agent token off sync in the editor", async
     const share = page.getByRole("checkbox", { name: "Share through sync" });
     await expect.element(share).toBeDisabled();
     await expect.element(share).not.toBeChecked();
+    // The reason sits in the sharing tooltip, as every other sharing note does.
     await expect
-      .element(
-        page.getByText(
-          "It held an agent token copied to a host. Agent tokens never sync, so it stays on this device.",
-        ),
-      )
-      .toBeVisible();
+      .element(page.getByRole("button", { name: "Sharing details" }))
+      .toHaveAccessibleDescription(
+        "It held an agent token copied to a host. Agent tokens never sync, so it stays on this device.",
+      );
     await page.getByRole("textbox", { name: "Name", exact: true }).fill("Codex token");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect
