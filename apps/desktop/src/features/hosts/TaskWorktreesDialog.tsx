@@ -421,8 +421,8 @@ function TaskWorktreesForm({
                 <option key={p.id} value={p.id}>
                   {p.host === null
                     ? "This computer"
-                    : (hosts.find((h) => h.id === p.host)?.label ?? p.host)}{" "}
-                  ? {p.name} · {p.path}
+                    : (hosts.find((h) => h.id === p.host)?.label ?? p.host)}
+                  : {p.name} ({p.path})
                 </option>
               ))}
             </select>
@@ -431,7 +431,7 @@ function TaskWorktreesForm({
       ) : (
         project.host !== null && (
           <p>
-            Host <strong>{hostLabel}</strong> · <code>{project.path}</code>
+            Host <strong>{hostLabel}</strong>, folder <code>{project.path}</code>
           </p>
         )
       )}
@@ -621,7 +621,7 @@ export function TaskWorktreeDetails({
                   aria-pressed={file === entry}
                   onClick={() => setFile(entry)}
                 >
-                  {entry.path} · {entry.staged ? "Staged" : "Working tree"} · {entry.state}
+                  {entry.path} ({entry.staged ? "Staged" : "Working tree"}, {entry.state})
                 </button>
                 {!entry.exactPath && <span> File name cannot be displayed exactly.</span>}
               </li>
