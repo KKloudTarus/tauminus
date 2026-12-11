@@ -1415,7 +1415,7 @@ impl Book {
 
 /// The agent sessions on every host and the send gate. See the module.
 pub struct AgentSessions {
-    recordings: std::sync::Weak<crate::recording::Recordings>,
+    recordings: Weak<crate::recording::Recordings>,
     book: Arc<Mutex<Book>>,
     changes: broadcast::Sender<AgentChange>,
     runtime: Arc<dyn AgentRuntime>,
@@ -1442,7 +1442,7 @@ impl AgentSessions {
         clock: impl Fn() -> HostTime + Send + Sync + 'static,
     ) -> Self {
         Self {
-            recordings: std::sync::Weak::new(),
+            recordings: Weak::new(),
             book: Arc::default(),
             changes: broadcast::channel(CHANGES).0,
             runtime,
