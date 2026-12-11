@@ -21,7 +21,7 @@
 //! refused, and nothing about a copy is stored anywhere.
 //!
 //! Complexity: a review is one account probe of the host (at most
-//! [`PROBE_OUTPUT`] bytes read, O(n log n) to sort on the host) and a copy
+//! [`PROBE_OUTPUT`] bytes read, O(n log n) to sort the names it lists) and a copy
 //! adds one write. At most [`MAX_REVIEWS`] reviews wait at once; finding one
 //! is O(1) and pruning the expired ones is O([`MAX_REVIEWS`]).
 
@@ -57,19 +57,27 @@ const PROBE_END: &str = "tauminus-users-end";
 /// `$0` of both scripts, so a process listing names what runs.
 const SCRIPT_NAME: &str = "tauminus-agent-token";
 
-/// Lists the login accounts other than this one: those logged in now, and
-/// those with a UID from 1000 and a login shell (from 500 on macOS).
+/// Reports what [`parse_users`] needs to name the host's other people,
+/// one tagged line each: this login (`me`), the address this command came
+/// from (`from`), the `passwd:` sources of `/etc/nsswitch.conf` (`nss`,
+/// after `nss-read` when the file could be read), `UID_MIN` from
+/// `/etc/login.defs` (`uidmin`), the login sessions (`who`), and each
+/// account with a login shell (`user <uid> <name>`). macOS says `os darwin`:
+/// its directory services are not read.
 const PROBE: &str = r#"me=$(id -un) || exit 70
-{
-  who 2>/dev/null | awk '{ print $1 }'
-  if command -v getent >/dev/null 2>&1; then getent passwd; elif test -r /etc/passwd; then cat /etc/passwd; fi |
-    awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }'
-  if test "$(uname -s)" = Darwin; then
-    dscl . -list /Users UniqueID 2>/dev/null | awk '$2 >= 500 && $1 !~ /^_/ { print $1 }'
-  fi
-} | sort -u | while IFS= read -r name; do
-  test "$name" = "$me" || printf '%s\n' "$name"
-done
+printf 'me %s\n' "$me"
+case "${SSH_CONNECTION:-}" in ?*) printf 'from %s\n' "${SSH_CONNECTION%% *}" ;; esac
+if test "$(uname -s)" = Darwin; then printf 'os darwin\n'; fi
+if test -r /etc/nsswitch.conf; then
+  printf 'nss-read\n'
+  sed -n 's/^[[:space:]]*passwd[[:space:]]*:/nss /p' /etc/nsswitch.conf
+fi
+if test -r /etc/login.defs; then
+  awk '$1 == "UID_MIN" { print "uidmin " $2 }' /etc/login.defs 2>/dev/null
+fi
+LC_ALL=C who 2>/dev/null | sed 's/^/who /'
+if command -v getent >/dev/null 2>&1; then getent passwd; elif test -r /etc/passwd; then cat /etc/passwd; fi |
+  awk -F: '$7 !~ /(nologin|false)$/ { print "user " $3 " " $1 }'
 printf '%s\n' tauminus-users-end
 "#;
 
@@ -100,18 +108,33 @@ fi
 /// The host's login accounts other than the one the copy runs as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OtherUsers {
-    /// `names` holds at most [`MAX_LISTED_USERS`] of the `count`, those
-    /// plain enough to show.
-    Known { count: usize, names: Vec<String> },
-    /// The host did not say, or said more than was read.
+    /// `names` holds at most [`MAX_LISTED_USERS`] of the `count` other
+    /// accounts, those plain enough to show. `sessions` counts the logins of
+    /// the copy's own account that come from another address or terminal.
+    Known {
+        count: usize,
+        names: Vec<String>,
+        sessions: usize,
+    },
+    /// The host did not say, said more than was read, or keeps accounts in
+    /// a directory that cannot be listed (`passwd:` names a source other than
+    /// files, compat or systemd, or macOS directory services).
     Unknown,
 }
 
 impl OtherUsers {
-    /// Whether the confirmation warns: other accounts, or none known.
+    /// Whether the confirmation warns: other accounts, other sessions of
+    /// this account, or none known.
     #[must_use]
     pub fn shared(&self) -> bool {
-        !matches!(self, Self::Known { count: 0, .. })
+        !matches!(
+            self,
+            Self::Known {
+                count: 0,
+                sessions: 0,
+                ..
+            }
+        )
     }
 }
 
@@ -131,7 +154,7 @@ pub struct CopyReview {
 
 impl CopyReview {
     /// The question the native dialog asks: the host, the file, and the
-    /// warning about the host's other accounts.
+    /// warning about the host's other accounts and sessions.
     #[must_use]
     pub fn question(&self) -> String {
         let mut text = format!(
@@ -142,22 +165,39 @@ impl CopyReview {
             self.destination,
         );
         match &self.others {
-            OtherUsers::Known { count: 0, .. } => {
-                text.push_str("\n\nNo other accounts were found on this host.");
-            }
-            OtherUsers::Known { count, names } => {
-                let _ = write!(
-                    text,
-                    "\n\nWarning: this host has {count} other {}",
-                    if *count == 1 { "account" } else { "accounts" }
-                );
-                if !names.is_empty() {
-                    let _ = write!(text, ": {}", names.join(", "));
-                    if names.len() < *count {
-                        let _ = write!(text, " and {} more", count - names.len());
+            OtherUsers::Known {
+                count,
+                names,
+                sessions,
+            } => {
+                if *count == 0 {
+                    text.push_str("\n\nTauminus found no other local accounts on this host.");
+                } else {
+                    let _ = write!(
+                        text,
+                        "\n\nWarning: this host has {count} other {}",
+                        if *count == 1 { "account" } else { "accounts" }
+                    );
+                    if !names.is_empty() {
+                        let _ = write!(text, ": {}", names.join(", "));
+                        if names.len() < *count {
+                            let _ = write!(text, " and {} more", count - names.len());
+                        }
                     }
+                    text.push_str(". An administrator of the host can read the token.");
                 }
-                text.push_str(". An administrator of the host can read the token.");
+                if *sessions > 0 {
+                    let _ = write!(
+                        text,
+                        "\n\nWarning: your account has {sessions} other login {} on this host. Anyone using {} can read the token.",
+                        if *sessions == 1 {
+                            "session"
+                        } else {
+                            "sessions"
+                        },
+                        if *sessions == 1 { "it" } else { "them" },
+                    );
+                }
             }
             OtherUsers::Unknown => text.push_str(
                 "\n\nWarning: Tauminus could not tell whether other people use this host.",
@@ -534,7 +574,35 @@ async fn probe(bound: &dyn BoundHostExec) -> Result<OtherUsers, AgentTokenError>
     }
 }
 
-/// O(n) in the output.
+/// Where `who` says a session came from, `None` for a local terminal.
+fn session_origin(line: &str) -> Option<&str> {
+    let host = line.split_once('(')?.1;
+    let host = host.strip_suffix(')').unwrap_or(host);
+    (!host.is_empty() && !host.starts_with(':')).then_some(host)
+}
+
+/// Whether the `passwd:` sources keep every account where `getent` lists
+/// it: local files, or systemd's own users. A directory such as LDAP, SSSD
+/// or NIS may list nothing even when it holds accounts.
+fn local_sources(sources: &str) -> bool {
+    let sources = sources
+        .split_once('#')
+        .map_or(sources, |(before, _)| before);
+    let mut rest = sources;
+    let mut words = Vec::new();
+    // `[NOTFOUND=return]` and the like are actions, not sources.
+    while let Some(open) = rest.find('[') {
+        words.extend(rest[..open].split_whitespace());
+        rest = rest[open..].split_once(']').map_or("", |(_, after)| after);
+    }
+    words.extend(rest.split_whitespace());
+    words
+        .iter()
+        .all(|source| matches!(*source, "files" | "compat" | "systemd"))
+}
+
+/// The other accounts and sessions in the probe's output. O(n log n) in
+/// the output, to sort and count the names once.
 fn parse_users(stdout: &[u8]) -> OtherUsers {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return OtherUsers::Unknown;
@@ -542,15 +610,69 @@ fn parse_users(stdout: &[u8]) -> OtherUsers {
     let Some(body) = text.strip_suffix(&format!("{PROBE_END}\n")) else {
         return OtherUsers::Unknown;
     };
-    let mut count = 0;
-    let mut names = Vec::new();
-    for line in body.lines().filter(|l| !l.is_empty()) {
-        count += 1;
-        if names.len() < MAX_LISTED_USERS && is_shown_user(line) {
-            names.push(line.to_owned());
+    let mut me = None;
+    let mut from = None;
+    let mut nss_read = false;
+    let mut nss_local = true;
+    let mut uid_min = None;
+    let mut sessions = Vec::new();
+    let mut accounts = Vec::new();
+    for line in body.lines() {
+        let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match tag {
+            "me" => me = Some(rest),
+            "from" => from = Some(rest),
+            "os" => return OtherUsers::Unknown,
+            "nss-read" => nss_read = true,
+            "nss" => nss_local &= local_sources(rest),
+            "uidmin" => uid_min = rest.trim().parse::<u64>().ok().or(uid_min),
+            "who" => sessions.push(rest),
+            "user" => accounts.push(rest),
+            "" => {}
+            _ => return OtherUsers::Unknown,
         }
     }
-    OtherUsers::Known { count, names }
+    let Some(me) = me.filter(|me| !me.is_empty()) else {
+        return OtherUsers::Unknown;
+    };
+    if !nss_read || !nss_local {
+        return OtherUsers::Unknown;
+    }
+    let uid_min = uid_min.unwrap_or(1000);
+    let mut others: Vec<&str> = Vec::new();
+    for account in accounts {
+        let (uid, name) = account.split_once(' ').unwrap_or((account, ""));
+        // A UID that does not parse is counted: it may belong to a person.
+        if name.is_empty() || uid.parse::<u64>().is_ok_and(|uid| uid < uid_min) {
+            continue;
+        }
+        others.push(name);
+    }
+    let mut own_sessions = 0;
+    for session in sessions {
+        let Some(user) = session.split_whitespace().next() else {
+            continue;
+        };
+        if user != me {
+            others.push(user);
+        } else if session_origin(session) != from {
+            own_sessions += 1;
+        }
+    }
+    others.retain(|name| *name != me);
+    others.sort_unstable();
+    others.dedup();
+    let names = others
+        .iter()
+        .filter(|name| is_shown_user(name))
+        .take(MAX_LISTED_USERS)
+        .map(|name| (*name).to_owned())
+        .collect();
+    OtherUsers::Known {
+        count: others.len(),
+        names,
+        sessions: own_sessions,
+    }
 }
 
 #[cfg(test)]

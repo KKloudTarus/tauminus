@@ -74,7 +74,7 @@ describe("AgentTokenCopy", () => {
     const dialog = await review();
     await expect
       .poll(() => dialog.query()?.textContent)
-      .toContain("No other accounts were found on this host.");
+      .toContain("Tauminus found no other local accounts on this host.");
     expect(dialog.query()?.querySelector('[role="alert"]')).toBeNull();
     await dialog.getByRole("button", { name: "Copy token" }).click();
     await expect
@@ -136,9 +136,36 @@ describe("AgentTokenCopy", () => {
     };
     expect(othersText(view)).toBe("Tauminus could not tell whether other people use this host.");
     expect(
-      othersText({ ...view, otherUsers: { kind: "known", count: 3, names: ["a", "b"] } }),
+      othersText({
+        ...view,
+        otherUsers: { kind: "known", count: 3, names: ["a", "b"], sessions: 0 },
+      }),
     ).toBe(
       "This host has 3 other accounts: a, b and 1 more. An administrator of the host can read the token.",
+    );
+  });
+
+  it("reports no other local accounts, and warns about other sessions of the account", () => {
+    const view: AgentTokenReviewView = {
+      review: "r",
+      host: "build",
+      hostLabel: "build",
+      agent: "codex",
+      agentName: "Codex",
+      credentialRecord: "Codex key",
+      destination: "~/.codex/auth.json",
+      otherUsers: { kind: "known", count: 0, names: [], sessions: 0 },
+      shared: false,
+    };
+    expect(othersText(view)).toBe("Tauminus found no other local accounts on this host.");
+    expect(
+      othersText({
+        ...view,
+        otherUsers: { kind: "known", count: 0, names: [], sessions: 2 },
+        shared: true,
+      }),
+    ).toBe(
+      "Tauminus found no other local accounts on this host. Your account has 2 other login sessions on this host. Anyone using them can read the token.",
     );
   });
 });

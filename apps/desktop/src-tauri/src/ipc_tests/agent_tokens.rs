@@ -69,7 +69,9 @@ fn agent_token_copy_needs_the_native_yes_and_a_cancel_writes_nothing() {
     assert!(matches!(kind, "known" | "unknown"), "{first}");
     assert_eq!(
         first["shared"],
-        kind == "unknown" || first["otherUsers"]["count"] != 0
+        kind == "unknown"
+            || first["otherUsers"]["count"] != 0
+            || first["otherUsers"]["sessions"] != 0
     );
     assert!(!file.exists());
 

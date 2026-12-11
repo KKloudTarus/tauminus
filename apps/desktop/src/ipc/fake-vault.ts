@@ -268,6 +268,7 @@ export function fakeVault(idleSetting?: () => number): FakeVault {
         kind: "known",
         count: names.length,
         names,
+        sessions: 0,
       };
       return {
         review,

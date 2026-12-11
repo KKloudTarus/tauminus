@@ -50,13 +50,7 @@ impl FakeHost {
     }
 
     fn set_users(&self, users: &[&str]) {
-        let mut text = String::new();
-        for user in users {
-            text.push_str(user);
-            text.push('\n');
-        }
-        text.push_str("tauminus-users-end\n");
-        *self.users.lock().unwrap() = text;
+        *self.users.lock().unwrap() = probe_output(users);
     }
 }
 
@@ -218,6 +212,17 @@ async fn rig() -> Rig {
     }
 }
 
+/// What the probe prints on a host whose accounts are local files, with
+/// `users` as its other accounts.
+fn probe_output(users: &[&str]) -> String {
+    let mut text = String::from("me tester\nnss-read\nnss files systemd\nuser 1000 tester\n");
+    for user in users {
+        let _ = writeln!(text, "user 1001 {user}");
+    }
+    text.push_str("tauminus-users-end\n");
+    text
+}
+
 fn no_token_in(request: &ExecRequest) {
     assert!(request.argv.iter().all(|a| !a.contains(TOKEN)));
     assert!(request.env.iter().all(|(_, v)| !v.contains(TOKEN)));
@@ -238,9 +243,11 @@ async fn a_review_names_the_host_and_file_and_writes_nothing() {
         review.others,
         OtherUsers::Known {
             count: 0,
-            names: vec![]
+            names: vec![],
+            sessions: 0,
         }
     );
+    assert!(!review.others.shared());
     assert_eq!(review.review, "07".repeat(16));
     assert!(!format!("{review:?}").contains(TOKEN));
     assert_eq!(r.host.writes(), Vec::<ExecRequest>::new());
@@ -266,7 +273,7 @@ async fn a_confirmed_copy_writes_the_token_once_through_stdin() {
     assert_eq!(asked.len(), 1);
     assert!(asked[0].contains("build-01"), "{}", asked[0]);
     assert!(asked[0].contains("~/.codex/auth.json"));
-    assert!(asked[0].contains("No other accounts"));
+    assert!(asked[0].contains("Tauminus found no other local accounts on this host."));
     assert!(!asked[0].contains(TOKEN));
     let writes = r.host.writes();
     assert_eq!(writes.len(), 1);
@@ -305,7 +312,8 @@ async fn a_shared_host_is_named_in_the_warning() {
         review.others,
         OtherUsers::Known {
             count: 3,
-            names: vec!["alice".into(), "bob".into()]
+            names: vec!["alice".into(), "bob".into()],
+            sessions: 0,
         }
     );
     assert!(review.others.shared());
@@ -329,7 +337,7 @@ async fn a_shared_host_is_named_in_the_warning() {
 #[tokio::test]
 async fn an_unreadable_account_list_warns_as_unknown() {
     let r = rig().await;
-    *r.host.users.lock().unwrap() = "alice\n".into();
+    *r.host.users.lock().unwrap() = "me tester\nnss-read\nuser 1001 alice\n".into();
     let review = r
         .tokens
         .review(r.web.clone(), AgentCli::Codex, &r.record)
@@ -630,28 +638,184 @@ async fn a_host_without_a_shell_or_connection_is_reported() {
 #[test]
 fn the_account_list_is_parsed_only_when_complete() {
     assert_eq!(
-        parse_users(b"tauminus-users-end\n"),
+        parse_users(probe_output(&[]).as_bytes()),
         OtherUsers::Known {
             count: 0,
-            names: vec![]
+            names: vec![],
+            sessions: 0,
         }
     );
-    assert_eq!(parse_users(b"alice\n"), OtherUsers::Unknown);
+    assert_eq!(parse_users(b"tauminus-users-end\n"), OtherUsers::Unknown);
     assert_eq!(
-        parse_users(b"\xff\ntauminus-users-end\n"),
+        parse_users(b"me tester\nnss-read\nuser 1001 alice\n"),
         OtherUsers::Unknown
     );
-    let many = (0..30).fold(String::new(), |mut text, n| {
-        let _ = writeln!(text, "user{n}");
-        text
-    });
-    let OtherUsers::Known { count, names } =
-        parse_users(format!("{many}tauminus-users-end\n").as_bytes())
-    else {
+    assert_eq!(
+        parse_users(b"me tester\nnss-read\n\xff\ntauminus-users-end\n"),
+        OtherUsers::Unknown
+    );
+    let many: Vec<String> = (0..30).map(|n| format!("user{n:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let OtherUsers::Known { count, names, .. } = parse_users(probe_output(&many).as_bytes()) else {
         panic!("known");
     };
     assert_eq!(count, 30);
     assert_eq!(names.len(), MAX_LISTED_USERS);
+}
+
+/// The probe's output with `lines` between the login and the end marker.
+fn probe(lines: &str) -> OtherUsers {
+    parse_users(format!("me tester\n{lines}tauminus-users-end\n").as_bytes())
+}
+
+/// Known accounts and sessions, with no names shown.
+fn known(count: usize, sessions: usize) -> OtherUsers {
+    OtherUsers::Known {
+        count,
+        names: Vec::new(),
+        sessions,
+    }
+}
+
+#[test]
+fn accounts_kept_in_a_directory_are_unknown() {
+    // Only local files and systemd's own users can all be listed.
+    for local in [
+        "nss files\n",
+        "nss compat\n",
+        "nss  files systemd # nis\n",
+        "nss files [NOTFOUND=return] systemd\n",
+        // No `passwd:` line: the C library reads the local files.
+        "",
+    ] {
+        assert_eq!(probe(&format!("nss-read\n{local}")), known(0, 0), "{local}");
+    }
+    for directory in [
+        "nss files sss\n",
+        "nss files ldap\n",
+        "nss compat nis\n",
+        "nss files [NOTFOUND=return] winbind\n",
+        "nss files\nnss sss\n",
+    ] {
+        let others = probe(&format!("nss-read\n{directory}user 1001 alice\n"));
+        assert_eq!(others, OtherUsers::Unknown, "{directory}");
+        assert!(others.shared());
+    }
+    // `/etc/nsswitch.conf` could not be read.
+    assert_eq!(probe("user 1001 alice\n"), OtherUsers::Unknown);
+    // macOS keeps accounts in directory services.
+    assert_eq!(
+        probe("os darwin\nnss-read\nnss files\n"),
+        OtherUsers::Unknown
+    );
+    // An unknown tag is an answer Tauminus does not understand.
+    assert_eq!(probe("nss-read\nextra line\n"), OtherUsers::Unknown);
+}
+
+#[test]
+fn accounts_count_from_the_hosts_uid_min_with_no_upper_bound() {
+    let accounts = "user 0 root\nuser 600 old\nuser 1000 tester\nuser 1001 alice\nuser 65000 high\nuser x odd\n";
+    // No `UID_MIN`: from 1000. A UID that does not parse is counted.
+    let OtherUsers::Known { count, names, .. } = probe(&format!("nss-read\n{accounts}")) else {
+        panic!("known");
+    };
+    assert_eq!(count, 3);
+    assert_eq!(names, ["alice", "high", "odd"]);
+    // The host's own `UID_MIN` from `/etc/login.defs`.
+    let OtherUsers::Known { count, names, .. } =
+        probe(&format!("nss-read\nuidmin 500\n{accounts}"))
+    else {
+        panic!("known");
+    };
+    assert_eq!(count, 4);
+    assert_eq!(names, ["alice", "high", "odd", "old"]);
+    // A value that is not a number keeps the default.
+    assert_eq!(probe("nss-read\nuidmin many\nuser 600 old\n"), known(0, 0));
+}
+
+#[test]
+fn other_sessions_of_the_same_login_count_as_shared() {
+    let who = |rest: &str| format!("nss-read\n{rest}");
+    // This command's own address, and no other session.
+    assert_eq!(
+        probe(&who(
+            "from 10.0.0.5\nwho tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n"
+        )),
+        known(0, 0)
+    );
+    // The same login from another address, and at the host's console.
+    let others = probe(&who(concat!(
+        "from 10.0.0.5\n",
+        "who tester   pts/0        2026-12-11 10:00 (10.0.0.5)\n",
+        "who tester   pts/1        2026-12-11 10:01 (192.0.2.7)\n",
+        "who tester   tty1         2026-12-11 09:00\n",
+    )));
+    assert_eq!(others, known(0, 2));
+    assert!(others.shared());
+    // Run from this computer: its own terminals are local, a remote login is not.
+    assert_eq!(
+        probe(&who(concat!(
+            "who tester   tty2         2026-12-11 09:00 (:0)\n",
+            "who tester   pts/3        2026-12-11 09:05\n",
+            "who tester   pts/4        2026-12-11 09:06 (tmux(812).%0)\n",
+        ))),
+        known(0, 1)
+    );
+    // Another account's session names that account.
+    let OtherUsers::Known {
+        count,
+        names,
+        sessions,
+    } = probe(&who(
+        "from 10.0.0.5\nwho bob      pts/2        2026-12-11 10:02 (10.0.0.9)\n",
+    ))
+    else {
+        panic!("known");
+    };
+    assert_eq!(
+        (count, names.as_slice(), sessions),
+        (1, ["bob".to_owned()].as_slice(), 0)
+    );
+}
+
+#[test]
+fn the_question_names_accounts_and_sessions_and_never_claims_nobody() {
+    let review = |others| CopyReview {
+        review: "r".into(),
+        host: HostRef::Local,
+        host_label: "build-01".into(),
+        cli: AgentCli::Codex,
+        record_name: "Codex key".into(),
+        destination: "~/.codex/auth.json".into(),
+        others,
+    };
+    let alone = review(known(0, 0)).question();
+    assert!(
+        alone.ends_with("\n\nTauminus found no other local accounts on this host."),
+        "{alone}"
+    );
+    assert!(!alone.contains("Warning"));
+    let sessions = review(known(0, 2)).question();
+    assert!(
+        sessions.contains("Warning: your account has 2 other login sessions on this host. Anyone using them can read the token."),
+        "{sessions}"
+    );
+    let one = review(OtherUsers::Known {
+        count: 1,
+        names: vec!["alice".into()],
+        sessions: 1,
+    })
+    .question();
+    assert!(
+        one.contains("Warning: this host has 1 other account: alice."),
+        "{one}"
+    );
+    assert!(one.contains("1 other login session on this host. Anyone using it"));
+    assert!(
+        review(OtherUsers::Unknown)
+            .question()
+            .contains("could not tell whether other people use this host")
+    );
 }
 
 /// The write script itself, under `sh` with a scratch home.

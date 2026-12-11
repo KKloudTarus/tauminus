@@ -29,19 +29,26 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** The warning the confirmation shows about the host's other accounts. */
+/** The warning the confirmation shows about the host's other accounts and sessions. */
 export function othersText(review: AgentTokenReviewView): string {
   const others = review.otherUsers;
   if (others.kind === "unknown") {
     return "Tauminus could not tell whether other people use this host.";
   }
-  if (others.count === 0) return "No other accounts were found on this host.";
   const noun = others.count === 1 ? "account" : "accounts";
   const listed = others.names.length ? `: ${others.names.join(", ")}` : "";
   const more = others.names.length < others.count && others.names.length > 0;
-  return `This host has ${others.count} other ${noun}${listed}${
-    more ? ` and ${others.count - others.names.length} more` : ""
-  }. An administrator of the host can read the token.`;
+  const accounts =
+    others.count === 0
+      ? "Tauminus found no other local accounts on this host."
+      : `This host has ${others.count} other ${noun}${listed}${
+          more ? ` and ${others.count - others.names.length} more` : ""
+        }. An administrator of the host can read the token.`;
+  if (others.sessions === 0) return accounts;
+  const one = others.sessions === 1;
+  return `${accounts} Your account has ${others.sessions} other login ${
+    one ? "session" : "sessions"
+  } on this host. Anyone using ${one ? "it" : "them"} can read the token.`;
 }
 
 /**

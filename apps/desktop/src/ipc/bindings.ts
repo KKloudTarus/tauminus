@@ -1440,7 +1440,7 @@ export type AgentTokenReviewView = {
 	credentialRecord: string,
 	destination: string,
 	otherUsers: OtherUsersView,
-	/**  The confirmation warns: other accounts, or none known. */
+	/**  The confirmation warns: other accounts or sessions, or none known. */
 	shared: boolean,
 };
 
@@ -3339,9 +3339,12 @@ export type Osc52WriteOutcomeSpec = { kind: "allowed" } | { kind: "denied"; host
 
 /**  The host's other login accounts, as the confirmation shows them. */
 export type OtherUsersView = 
-/**  `names` lists at most 20 of the `count`. */
-{ kind: "known"; count: number; names: string[] } | 
-/**  The host did not say. */
+/**
+ *  `names` lists at most 20 of the `count` other accounts; `sessions`
+ *  counts the other logins of the copy's own account.
+ */
+{ kind: "known"; count: number; names: string[]; sessions: number } | 
+/**  The host did not say, or keeps accounts in a directory Tauminus cannot list. */
 { kind: "unknown" };
 
 export type OutcomeView = {

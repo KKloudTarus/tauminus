@@ -56,9 +56,14 @@ impl<R: tauri::Runtime> CopyConsent for CopyDialog<R> {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum OtherUsersView {
-    /// `names` lists at most 20 of the `count`.
-    Known { count: u32, names: Vec<String> },
-    /// The host did not say.
+    /// `names` lists at most 20 of the `count` other accounts; `sessions`
+    /// counts the other logins of the copy's own account.
+    Known {
+        count: u32,
+        names: Vec<String>,
+        sessions: u32,
+    },
+    /// The host did not say, or keeps accounts in a directory Tauminus cannot list.
     Unknown,
 }
 
@@ -74,7 +79,7 @@ pub(crate) struct AgentTokenReviewView {
     credential_record: String,
     destination: String,
     other_users: OtherUsersView,
-    /// The confirmation warns: other accounts, or none known.
+    /// The confirmation warns: other accounts or sessions, or none known.
     shared: bool,
 }
 
@@ -93,9 +98,14 @@ impl From<CopyReview> for AgentTokenReviewView {
             credential_record: review.record_name,
             destination: review.destination,
             other_users: match review.others {
-                OtherUsers::Known { count, names } => OtherUsersView::Known {
+                OtherUsers::Known {
+                    count,
+                    names,
+                    sessions,
+                } => OtherUsersView::Known {
                     count: u32::try_from(count).unwrap_or(u32::MAX),
                     names,
+                    sessions: u32::try_from(sessions).unwrap_or(u32::MAX),
                 },
                 OtherUsers::Unknown => OtherUsersView::Unknown,
             },
