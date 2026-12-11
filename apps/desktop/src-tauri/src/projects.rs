@@ -1227,9 +1227,11 @@ pub(crate) async fn project_choose_local_folder<R: tauri::Runtime>(
     state: State<'_, ProjectsState>,
     start: Option<String>,
 ) -> Result<Option<String>, CommandError> {
-    let start = match start {
-        Some(path) => state.projects()?.local_start(&path).await,
-        None => None,
+    // Without the projects store the start is unchecked, so the system
+    // chooses; the dialog itself still opens.
+    let start = match (start, state.projects()) {
+        (Some(path), Ok(projects)) => projects.local_start(&path).await,
+        _ => None,
     };
     let picked = tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
