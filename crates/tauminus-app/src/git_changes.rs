@@ -827,6 +827,10 @@ impl GitChanges {
     ///
     /// # Errors
     /// Returns an error when the reviewed status, branch, index or selected content changed.
+    #[expect(
+        clippy::similar_names,
+        reason = "the paths to stage and the project state are different things"
+    )]
     pub async fn select_commit_tree(
         &self,
         id: &ProjectId,
@@ -3053,6 +3057,10 @@ impl<'a> GitHost<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one reviewed commit or amend, from its checks to its receipt"
+    )]
     async fn commit(
         &self,
         message: &str,

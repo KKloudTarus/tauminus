@@ -2683,6 +2683,10 @@ fn extended_remote_command(
     encode_remote_command(&script, words, request)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one POSIX script, built in the order the host runs it"
+)]
 fn extended_parts(
     mut words: Vec<String>,
     scrub_git_config: bool,
@@ -2826,6 +2830,10 @@ fn encode_remote_command(
     Ok(command)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one locked index transaction, built in the order the host runs it"
+)]
 fn append_remote_index_transaction(
     script: &mut String,
     words: &mut Vec<String>,
