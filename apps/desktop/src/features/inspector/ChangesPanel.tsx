@@ -13,7 +13,7 @@ import type {
 import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 
 import { gitRoot } from "./git-root.ts";
-import { stagedMessage } from "./staged-message.ts";
+import { draftStagedMessage } from "./staged-message.ts";
 import { PullRequestDraft } from "./PullRequestDraft.tsx";
 const groups = ["Merge conflicts", "Staged", "Changes", "Unversioned files"] as const;
 const groupOf = (entry: GitStatusEntryView) =>
@@ -63,6 +63,7 @@ export function ChangesPanel({
   const mounted = useRef(false);
   const scroller = useRef<HTMLElement>(null);
   const generation = useRef(0);
+  const draftRequested = useRef(false);
   const mutation = useRef(false);
   const refresh = useCallback(
     async (trigger: GitRefreshTriggerSpec, announce = false) => {
@@ -76,9 +77,18 @@ export function ChangesPanel({
           if (announce && !next.stale)
             notifyGitRefresh(project, trigger, { statusAlreadyRead: true });
           setError("");
+          if (draftRequested.current) {
+            draftRequested.current = false;
+            try {
+              setMessage(draftStagedMessage(next));
+            } catch (cause) {
+              setError(reason(cause));
+            }
+          }
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
+          draftRequested.current = false;
           setStatus(undefined);
           onUnavailable(reason(e));
           setError(
@@ -321,7 +331,10 @@ export function ChangesPanel({
                   staged.some((e) => !e.exactPath) ||
                   rows.some((e) => e.state === "conflicted")
                 }
-                onClick={() => setMessage(stagedMessage(staged))}
+                onClick={() => {
+                  draftRequested.current = true;
+                  void refresh("manual");
+                }}
               >
                 Draft commit message
               </button>
@@ -330,7 +343,10 @@ export function ChangesPanel({
                 placeholder="Message"
                 value={message}
                 disabled={busy}
-                onChange={(e) => setMessage(e.target.value)}
+                onChange={(e) => {
+                  draftRequested.current = false;
+                  setMessage(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
