@@ -1763,6 +1763,10 @@ impl HostBook {
         Ok((ids, group_ids))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass that adds every imported entry and its groups"
+    )]
     async fn add_entries(
         &self,
         group: &str,

@@ -4639,6 +4639,14 @@ async fn saved_git_unstage_publishes_an_index_for_unborn_and_linked_split_checko
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one preview and apply against a real repository, kept in one place"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test drives a real git repository with blocking commands"
+)]
 fn remote_reviewed_index_previews_and_applies_the_same_tree() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};

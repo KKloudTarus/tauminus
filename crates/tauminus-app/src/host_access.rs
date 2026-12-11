@@ -2715,6 +2715,10 @@ fn encode_remote_command(
     Ok(command)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the remote index transaction is one shell script, kept in one place"
+)]
 fn append_remote_index_transaction(
     script: &mut String,
     words: &mut Vec<String>,
