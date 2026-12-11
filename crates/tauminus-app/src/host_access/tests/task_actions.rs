@@ -593,10 +593,12 @@ impl Daemon {
             .local_addr()
             .unwrap()
             .port();
+        // `git daemon` runs `git-daemon` as its child, which outlives a kill of `git`: start
+        // the daemon itself, so `Drop` kills and reaps the process that listens.
+        let exec_path = git(base, &["--exec-path"]);
         let daemon = Self(
-            std::process::Command::new("git")
+            std::process::Command::new(Path::new(&exec_path).join("git-daemon"))
                 .args([
-                    "daemon",
                     "--listen=127.0.0.1",
                     &format!("--port={port}"),
                     "--export-all",
@@ -625,7 +627,7 @@ async fn ssh_task_push_refuses_a_loopback_origin_and_transports_from_a_private_d
     let head = t.commit("one");
     let remote = t.base.join("fixture.git");
     git(&t.base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
-    let (_daemon, port) = Daemon::serve(&t.base, &remote).await;
+    let (daemon, port) = Daemon::serve(&t.base, &remote).await;
     let url = format!("git://127.0.0.1:{port}/fixture.git");
     git(&t.root, &["remote", "add", "origin", &url]);
     let refs = || git(&remote, &["for-each-ref"]);
@@ -711,6 +713,9 @@ async fn ssh_task_push_refuses_a_loopback_origin_and_transports_from_a_private_d
         "only the pushed branch exists on the origin"
     );
     assert!(t.leftovers().is_empty(), "{:?}", t.leftovers());
+    // The daemon's own process is the one stopped: nothing listens on its port afterwards.
+    drop(daemon);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
 /// Reads this machine's files, as the host's file session would on the host.

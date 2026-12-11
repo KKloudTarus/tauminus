@@ -446,10 +446,19 @@ fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs()
             let _ = self.0.wait();
         }
     }
-    let _daemon = Daemon(
+    // `git daemon` runs `git-daemon` as its child, which outlives a kill of `git`: start the
+    // daemon itself, so the kill and wait in `Drop` reach it.
+    let exec_path = String::from_utf8(
         std::process::Command::new("git")
+            .arg("--exec-path")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let _daemon = Daemon(
+        std::process::Command::new(Path::new(exec_path.trim_end()).join("git-daemon"))
             .args([
-                "daemon",
                 "--listen=127.0.0.1",
                 &format!("--port={port}"),
                 "--export-all",
