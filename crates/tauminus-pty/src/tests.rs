@@ -67,7 +67,7 @@ fn queued_exit_follows_the_complete_final_read() {
     let output = tx.clone();
     let (drained, done) = std_mpsc::channel();
     let reader = thread::spawn(move || {
-        read_loop(Box::new(source), &output, drained, &PtyReadiness::default())
+        read_loop(Box::new(source), &output, drained, &PtyReadiness::default());
     });
     final_read.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(
