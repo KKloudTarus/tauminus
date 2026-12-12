@@ -12,8 +12,8 @@ its WebGL glyph atlas. Light is the default, `.dark` and `.light` force a
 theme, and with neither class the system preference decides. The dark theme
 is a neutral grey scale with no hue: the window is darkest, then the rail
 (header, sidebar, tab strip, Inspector, status bar), then panes and popovers.
-The work area sits on the window color, and each pane is a rounded card inside
-an 8 px margin.
+The work area sits on the window color, and each pane is a rounded card with an
+8 px margin at its sides and above it; on the desktop it reaches the status bar.
 
 | Token | Use |
 |---|---|

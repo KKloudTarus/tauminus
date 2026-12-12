@@ -839,6 +839,8 @@ output.inspector-note {
   overflow: auto;
   min-width: 0;
   user-select: text;
+  /* It scrolls down to the status bar, as the tree does: its end keeps 12px clear. */
+  padding-bottom: 12px;
 }
 .git-diff-head {
   display: flex;
