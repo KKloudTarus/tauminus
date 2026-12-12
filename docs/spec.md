@@ -548,13 +548,18 @@ own message and action.
   type, from the top of the view, across wrapped rows, and highlights the
   matches on screen, the current one in its own colour. Enter and F3 go
   to the next match, Shift with them to the previous, round past the ends,
-  scrolling a match into view. Match case and Regular expression narrow
-  it; an invalid expression says so. In this command searches only the
+  scrolling a match into view, clear of the bar. Match case and Regular
+  expression narrow it; an invalid expression says so, and one that takes
+  too long is stopped with "Pattern too slow". The search runs off the
+  window's thread and waits for typing to pause. In this command searches only the
   chosen block, else the one at the top of the view, else the last, and
   the whole terminal again once that block is gone; a full-screen
   program's screen is searched whole. New output is found while the bar
-  is open, keeping the current match. Escape closes it and gives the
-  terminal the focus; the term stays for the next time.
+  is open and the pane shown, keeping the current match; a screen reader
+  hears the count when the user changes the query or steps, not as output
+  changes it. Escape closes it and gives the terminal the focus; the term
+  stays for the next time. In the bar's field, copy, paste and Clear
+  scrollback keys act on the field, as in every text field.
 - The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
   Share Session…, Session Info, Cancel Agent Task, and the session's own
   actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to

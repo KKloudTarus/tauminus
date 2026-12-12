@@ -57,13 +57,11 @@ afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
 
-async function pane() {
+async function pane(size = "h-[400px] w-[700px]") {
   const sessions = new FakeSessions();
   const controller = new TerminalController(sessions, { spec: SSH });
   controllers.push(controller);
-  const screen = await render(
-    <TerminalView controller={controller} className="h-[400px] w-[700px]" />,
-  );
+  const screen = await render(<TerminalView controller={controller} className={size} />);
   await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
   const show = async (text: string) => {
     sessions.events?.onOutput(new TextEncoder().encode(text));
@@ -71,7 +69,7 @@ async function pane() {
   };
   const bar = () => screen.container.querySelector<HTMLElement>(".tm-find");
   const field = () => bar()?.querySelector<HTMLInputElement>('input[aria-label="Find"]') ?? null;
-  const count = () => bar()?.querySelector("output")?.textContent ?? "";
+  const count = () => bar()?.querySelector(".tm-find-count")?.textContent ?? "";
   const button = (name: string) =>
     bar()?.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`) ?? null;
   return { controller, screen, show, bar, field, count, button, sessions };
@@ -252,5 +250,184 @@ describe("the find bar", () => {
     await show("\u001b[?1049l");
     await vi.waitFor(() => expect(count()).toBe("1 of 1"));
     expect(controller.find.state.scoped).toBe(false);
+  });
+});
+
+describe("the find bar's keys and focus", () => {
+  it("closes on Escape and steps on F3 from its buttons, where Enter presses the button", async () => {
+    const { controller, show, bar, field, count, button } = await pane();
+    await show("hit a\r\nhit b\r\nhit c\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    button("Match case")?.focus();
+    await userEvent.keyboard("{F3}");
+    expect(count()).toBe("2 of 3");
+    // Enter presses the button, which finds again from the view: not a step to 3.
+    await userEvent.keyboard("{Enter}");
+    expect(button("Match case")?.getAttribute("aria-pressed")).toBe("true");
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(bar()).toBeNull());
+    expect(document.activeElement?.closest(".xterm")).not.toBeNull();
+  });
+
+  it("leaves Enter and Escape to an input method while it composes", async () => {
+    const { controller, show, bar, field, count } = await pane();
+    await show("hit a\r\nhit b\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    const press = (key: string, init: KeyboardEventInit = {}) =>
+      field()?.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
+      );
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      press("Enter", init);
+      press("Escape", init);
+    }
+    expect(controller.find.state).toMatchObject({ open: true, index: 0 });
+    // Once the composition ends, the same keys are the bar's.
+    press("Enter");
+    expect(controller.find.state.index).toBe(1);
+    press("Escape");
+    expect(controller.find.state.open).toBe(false);
+    await vi.waitFor(() => expect(bar()).toBeNull());
+  });
+
+  it("does not take the focus when shown again with its tab, and draws its matches again", async () => {
+    const { controller, show, field, screen } = await pane();
+    await show("hit\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(document.activeElement).toBe(field()));
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    controller.focus();
+    // The tab goes out of view and back: the pane unmounts, the controller detaches.
+    await screen.rerender(<div />);
+    expect(screen.container.querySelector(".tm-find")).toBeNull();
+    await screen.rerender(<TerminalView controller={controller} className="h-[400px] w-[700px]" />);
+    await vi.waitFor(() => expect(screen.container.querySelector(".tm-find")).not.toBeNull());
+    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    expect(document.activeElement?.closest(".tm-find")).toBeNull();
+  });
+
+  it("stops a pattern that backtracks without end, and the page goes on meanwhile", async () => {
+    const { controller, show, field, count } = await pane();
+    const words = "error while loading shared libraries libssl so cannot open shared object file";
+    await show(`${words.repeat(3)}:\r\n`);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    controller.find.setQuery({ regex: true });
+    controller.find.setQuery({ term: String.raw`(\w+\s?)+$` });
+    // The page's timers still run on time while the worker is stuck.
+    const started = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(performance.now() - started).toBeLessThan(600);
+    await vi.waitFor(() => expect(count()).toBe("Pattern too slow"), { timeout: 5000 });
+    expect(field()?.getAttribute("aria-describedby")).toBe(
+      field()?.parentElement?.querySelector(".tm-find-count")?.id,
+    );
+    // A pattern that is fine runs in a new worker.
+    controller.find.setQuery({ term: "libssl" });
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+  });
+
+  it("names the problem with a pattern from the field, and dims what cannot be used", async () => {
+    const { controller, field, count, button } = await pane();
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    button("Regular expression")?.click();
+    await userEvent.keyboard("(");
+    await vi.waitFor(() => expect(count()).toBe("Not a valid regular expression"));
+    const described = field()?.getAttribute("aria-describedby");
+    expect(described && document.getElementById(described)?.textContent).toBe(count());
+    expect(getComputedStyle(button("Next match")!).opacity).toBe("0.5");
+  });
+
+  it("finds a selection as it reads in regular-expression mode", async () => {
+    const { controller, show, field, count, button } = await pane();
+    await show("cost $5.00 (net)\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    button("Regular expression")?.click();
+    controller.closeFind();
+    controller.terminal.select(5, 0, 11);
+    controller.openFind();
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    expect(field()?.value).toBe(String.raw`\$5\.00 \(net\)`);
+  });
+
+  it("stays inside a narrow split pane", async () => {
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, { spec: SSH });
+    controllers.push(controller);
+    const screen = await render(
+      <section data-pane-id="p1" className="relative">
+        <div data-pane-controls>
+          <button type="button">Close pane</button>
+        </div>
+        <TerminalView controller={controller} className="h-[300px] w-[240px]" />
+      </section>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    controller.openFind();
+    const found = await vi.waitFor(() => {
+      const element = screen.container.querySelector<HTMLElement>(".tm-find");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    const area = screen.container.querySelector(".tm-terminal-view")!.getBoundingClientRect();
+    for (const element of [found, ...found.children]) {
+      const box = element.getBoundingClientRect();
+      if (box.width === 0) continue;
+      expect(box.left).toBeGreaterThanOrEqual(area.left);
+      expect(box.right).toBeLessThanOrEqual(area.right);
+    }
+  });
+
+  it("sits below a broadcasting pane's badge", async () => {
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, { spec: SSH });
+    controllers.push(controller);
+    const screen = await render(
+      <section data-pane-id="p1" data-broadcast="true" className="relative">
+        <span data-testid="broadcast-badge" className="absolute top-2 right-3 z-10">
+          Broadcast
+        </span>
+        <TerminalView controller={controller} className="h-[400px] w-[700px]" />
+      </section>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    controller.openFind();
+    const found = await vi.waitFor(() => {
+      const element = screen.container.querySelector<HTMLElement>(".tm-find");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    const badge = screen.container.querySelector('[data-testid="broadcast-badge"]')!;
+    expect(found.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      badge.getBoundingClientRect().bottom,
+    );
+  });
+
+  it("draws its matches again in the new theme's colours", async () => {
+    const { controller, show, field } = await pane();
+    await show("hit\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    const drawn = vi.spyOn(controller.terminal, "registerDecoration");
+    const root = document.documentElement;
+    root.style.setProperty("--terminal-find-active", "#123456");
+    try {
+      controller.refreshTheme();
+      expect(drawn.mock.calls.map(([options]) => options.backgroundColor)).toEqual(["#123456"]);
+    } finally {
+      root.style.removeProperty("--terminal-find-active");
+    }
   });
 });

@@ -21,8 +21,13 @@ export class TerminalFindPage {
     return this.bar.getByRole("textbox", { name: "Find" });
   }
 
-  /** "3 of 12", "No results", or why the pattern is not one. */
+  /** "3 of 12", "No results", or why the pattern is not one, as shown. */
   get count(): Locator {
+    return this.bar.locator(".tm-find-count");
+  }
+
+  /** What a screen reader is told. */
+  get said(): Locator {
     return this.bar.getByRole("status");
   }
 

@@ -36,6 +36,10 @@ test("finds in the terminal, steps through the matches, and gives the keys back 
   await expect(find.field).toBeFocused();
   await find.field.fill("NEEDLE");
   await expect(find.count).toHaveText("No results");
+  await expect(find.said).toHaveText("No results");
+  // The scrollback's Clear key is the field's here: the shell keeps its lines.
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+K" : "Control+Shift+K");
+  await expect(screen(page)).toContainText("needle two");
   await page.keyboard.press("Escape");
   await expect(find.bar).toHaveCount(0);
   await expect(frame(page).terminalInput).toBeFocused();

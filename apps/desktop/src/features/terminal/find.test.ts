@@ -3,39 +3,82 @@
 
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/headless";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  type FindHit,
   MAX_MATCHES,
   compileQuery,
   countLabel,
-  findMatches,
-  matchAtOrAfter,
-  matchStart,
+  escapeTerm,
+  firstEndingFrom,
+  hitAtOrAfter,
+  hitFromRow,
 } from "./find.ts";
+import { LineIndex, linePlaces, runsOf } from "./find-index.ts";
+import { type FromFinder, FinderCore, type ToFinder } from "./find-worker-core.ts";
 
-async function terminal(cols: number, rows: number, text: string, scrollback = 100) {
+const terminals: Terminal[] = [];
+afterEach(() => {
+  for (const made of terminals.splice(0)) made.dispose();
+});
+
+function terminal(cols: number, rows: number, scrollback = 100): Terminal {
   const term = new Terminal({ cols, rows, allowProposedApi: true, scrollback });
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = "11";
-  await new Promise<void>((resolve) => term.write(text, resolve));
+  terminals.push(term);
   return term;
 }
 
-function pattern(term: string, options: { matchCase?: boolean; regex?: boolean } = {}): RegExp {
+const write = (term: Terminal, text: string) =>
+  new Promise<void>((resolve) => term.write(text, resolve));
+
+function pattern(term: string, options: { matchCase?: boolean; regex?: boolean } = {}) {
   const compiled = compileQuery({
     term,
     matchCase: options.matchCase ?? false,
     regex: options.regex ?? false,
   });
-  if (!(compiled instanceof RegExp)) throw new Error(`no pattern for ${term}`);
+  if (!compiled || "error" in compiled) throw new Error(`no pattern for ${term}`);
   return compiled;
 }
 
-async function find(text: string, term: string, options = {}, cols = 20, rows = 6) {
-  const terminalNow = await terminal(cols, rows, text);
-  const buffer = terminalNow.buffer.active;
-  return findMatches(buffer, cols, pattern(term, options), 0, buffer.length - 1);
+/** What the worker finds for a search: it begins, then answers. */
+function answer(core: FinderCore, message: Extract<ToFinder, { type: "search" }>) {
+  const replies: FromFinder[] = [];
+  core.handle(message, (reply) => replies.push(reply));
+  expect(replies.map((reply) => reply.type)).toEqual(["started", "found"]);
+  const found = replies[1];
+  if (found?.type !== "found") throw new Error("no answer");
+  return found;
+}
+
+/** An index of `term` and the worker's copy of it, as the find keeps them. */
+function indexed(term: Terminal) {
+  const index = new LineIndex(term);
+  const core = new FinderCore();
+  core.handle(index.refresh(), () => {});
+  const search = (query: string, options = {}, from = 0, to = Number.MAX_SAFE_INTEGER) =>
+    answer(core, { type: "search", id: 1, ...pattern(query, options), from, to });
+  /** A hit's cells, as the page finds them for drawing. */
+  const runs = (hit: FindHit) => {
+    const line = index.line(hit.line);
+    if (!line) throw new Error(`no line at ${hit.line}`);
+    const trimmed = index.trimmed() ?? 0;
+    const places = linePlaces(term.buffer.active, hit.line - trimmed, line.rows);
+    expect(places).toHaveLength(line.length);
+    return runsOf(places, hit.start, hit.end);
+  };
+  return { index, core, search, runs };
+}
+
+async function find(text: string, query: string, options = {}, cols = 20, rows = 6) {
+  const term = terminal(cols, rows);
+  await write(term, text);
+  const { search, runs } = indexed(term);
+  const found = search(query, options);
+  return { ...found, runs: found.hits.map(runs) };
 }
 
 describe("compileQuery", () => {
@@ -43,11 +86,13 @@ describe("compileQuery", () => {
     expect(compileQuery({ term: "", matchCase: false, regex: true })).toBeUndefined();
   });
 
-  it("takes a plain term as typed, its pattern characters included", () => {
-    const literal = pattern("a.b*(c)[d]{1}|e/f\\g^$+?");
-    expect(literal.test("x a.b*(c)[d]{1}|e/f\\g^$+? y")).toBe(true);
-    literal.lastIndex = 0;
-    expect(literal.test("aXbbc")).toBe(false);
+  it("takes a plain term as typed, its pattern characters and dashes included", () => {
+    const literal = pattern("a.b*(c)[d]{1}|e/f\\g^$+?-h");
+    const regex = new RegExp(literal.source, literal.flags);
+    expect(literal.flags).toContain("u");
+    expect(regex.test("x a.b*(c)[d]{1}|e/f\\g^$+?-h y")).toBe(true);
+    regex.lastIndex = 0;
+    expect(regex.test("aXbbc")).toBe(false);
   });
 
   it("says why a regular expression is not one, without throwing", () => {
@@ -55,16 +100,28 @@ describe("compileQuery", () => {
     expect(compiled).toEqual({ error: expect.any(String) });
   });
 
+  it("takes what only the older syntax allows, such as \\- and a bare {", () => {
+    expect(pattern(String.raw`a\-b`, { regex: true }).flags).toBe("gi");
+    expect(pattern("a{", { regex: true }).flags).toBe("gi");
+    expect(pattern(String.raw`\d+`, { regex: true }).flags).toBe("giu");
+  });
+
   it("ignores case unless asked", () => {
-    expect(pattern("error").test("ERROR")).toBe(true);
-    expect(pattern("error", { matchCase: true }).test("ERROR")).toBe(false);
+    expect(pattern("error").flags).toBe("giu");
+    expect(pattern("error", { matchCase: true }).flags).toBe("gu");
+  });
+
+  it("escapes a term so it matches itself", () => {
+    const source = escapeTerm("a.b(c)");
+    expect(new RegExp(source, "u").test("a.b(c)")).toBe(true);
+    expect(new RegExp(source, "u").test("aXb(c)")).toBe(false);
   });
 });
 
-describe("findMatches", () => {
+describe("searching a terminal's lines", () => {
   it("finds each match in order, with the cells it covers", async () => {
     const found = await find("one two one\r\nthree one", "one");
-    expect(found.matches.map((m) => m.segments)).toEqual([
+    expect(found.runs).toEqual([
       [{ row: 0, x: 0, width: 3 }],
       [{ row: 0, x: 8, width: 3 }],
       [{ row: 1, x: 6, width: 3 }],
@@ -74,7 +131,8 @@ describe("findMatches", () => {
 
   it("finds a match across a wrapped row as one, in a run per row", async () => {
     const found = await find(`${"x".repeat(8)}needle`, "needle", {}, 10);
-    expect(found.matches.map((m) => m.segments)).toEqual([
+    expect(found.hits.map((hit) => [hit.row, hit.lastRow])).toEqual([[0, 1]]);
+    expect(found.runs).toEqual([
       [
         { row: 0, x: 8, width: 2 },
         { row: 1, x: 0, width: 4 },
@@ -85,57 +143,211 @@ describe("findMatches", () => {
   it("gives a wide character both its cells and counts one outside the BMP once", async () => {
     const found = await find("a漢字b 😀ok", "字b 😀o");
     // 漢 takes cells 1-2, 字 3-4, b 5, space 6, 😀 7-8, o 9.
-    expect(found.matches.map((m) => m.segments)).toEqual([[{ row: 0, x: 3, width: 7 }]]);
+    expect(found.runs).toEqual([[{ row: 0, x: 3, width: 7 }]]);
   });
 
-  it("finds a letter with a combining mark in its cell", async () => {
-    const found = await find("café au lait", "é au");
-    expect(found.matches.map((m) => m.segments)).toEqual([[{ row: 0, x: 3, width: 4 }]]);
+  it("reads a wide character that wrapped without the gap it left", async () => {
+    const found = await find(`${"x".repeat(9)}漢b`, "x漢b", {}, 10);
+    expect(found.runs).toEqual([
+      [
+        { row: 0, x: 8, width: 1 },
+        { row: 1, x: 0, width: 3 },
+      ],
+    ]);
+  });
+
+  it("finds composed and decomposed letters alike", async () => {
+    const decomposed = await find("café au lait", "café");
+    expect(decomposed.runs).toEqual([[{ row: 0, x: 0, width: 4 }]]);
+    const composed = await find("café au lait", "café");
+    expect(composed.runs).toEqual([[{ row: 0, x: 0, width: 4 }]]);
+  });
+
+  it("reads gaps in a row as spaces, and the cells after them where they are", async () => {
+    const found = await find("ab\u001b[10Gcd", "cd");
+    expect(found.runs).toEqual([[{ row: 0, x: 9, width: 2 }]]);
   });
 
   it("matches a regular expression, and skips what matches nothing", async () => {
     const found = await find("id=12 id=345 x", String.raw`\d*`, { regex: true });
-    // Empty matches between the digits are not results.
-    expect(found.matches.map((m) => m.segments)).toEqual([
-      [{ row: 0, x: 3, width: 2 }],
-      [{ row: 0, x: 9, width: 3 }],
-    ]);
+    expect(found.runs).toEqual([[{ row: 0, x: 3, width: 2 }], [{ row: 0, x: 9, width: 3 }]]);
     const anchored = await find("ab\r\nab", "^a", { regex: true });
-    expect(anchored.matches).toHaveLength(2);
+    expect(anchored.hits).toHaveLength(2);
   });
 
   it("moves past an empty match without splitting a character outside the BMP", async () => {
     const found = await find("😀a😀", "a?", { regex: true });
-    expect(found.matches.map((m) => m.segments)).toEqual([[{ row: 0, x: 2, width: 1 }]]);
+    expect(found.runs).toEqual([[{ row: 0, x: 2, width: 1 }]]);
   });
 
-  it("looks only at the rows in range", async () => {
-    const term = await terminal(20, 6, "hit 0\r\nhit 1\r\nhit 2\r\nhit 3");
-    const found = findMatches(term.buffer.active, 20, pattern("hit"), 1, 2);
-    expect(found.matches.map((m) => matchStart(m).row)).toEqual([1, 2]);
+  it("looks only at the lines starting on the rows asked", async () => {
+    const term = terminal(20, 6);
+    await write(term, "hit 0\r\nhit 1\r\nhit 2\r\nhit 3");
+    const found = indexed(term).search("hit", {}, 1, 2);
+    expect(found.hits.map((hit) => hit.row)).toEqual([1, 2]);
   });
 
   it("stops at the cap and says so", async () => {
-    const term = await terminal(100, 4, "", 200);
-    const buffer = term.buffer.active;
+    const term = terminal(100, 4, 200);
     // 120 rows of 100 matches each: 12 000 in all.
-    for (let line = 0; line < 120; line += 1) {
-      // oxlint-disable-next-line no-await-in-loop -- writes land in order
-      await new Promise<void>((resolve) => term.write(`${"a".repeat(100)}\r\n`, resolve));
-    }
-    const found = findMatches(buffer, 100, pattern("a"), 0, buffer.length - 1);
-    expect(found.matches).toHaveLength(MAX_MATCHES);
+    await write(term, `${"a".repeat(100)}\r\n`.repeat(120));
+    const found = indexed(term).search("a");
+    expect(found.hits).toHaveLength(MAX_MATCHES);
     expect(found.capped).toBe(true);
   });
 });
 
-describe("matchAtOrAfter", () => {
-  it("finds the first match from a place, round to the first past the end", async () => {
-    const found = await find("x\r\nhit\r\nx\r\nhit hit", "hit");
-    expect(matchAtOrAfter(found.matches, 0, 0)).toBe(0);
-    expect(matchAtOrAfter(found.matches, 3, 1)).toBe(2);
-    expect(matchAtOrAfter(found.matches, 4, 0)).toBe(0);
-    expect(matchAtOrAfter([], 0, 0)).toBe(-1);
+/** Every line by its first row and length, as the worker holds it. */
+function lines(core: FinderCore): string[] {
+  const found = answer(core, {
+    type: "search",
+    id: 1,
+    source: "[^]+",
+    flags: "gu",
+    from: 0,
+    to: Number.MAX_SAFE_INTEGER,
+  });
+  return found.hits.map((hit) => `${hit.line}:${hit.end}`);
+}
+
+/**
+ * Writes `steps` one by one, keeping an index up as the find does, and
+ * says where it differs from one read from scratch, or read more than the
+ * rows from the last screen's top again.
+ */
+async function follows(term: Terminal, steps: readonly string[]): Promise<string[]> {
+  const problems: string[] = [];
+  const { index, core } = indexed(term);
+  for (const [at, step] of steps.entries()) {
+    // oxlint-disable-next-line no-await-in-loop -- output lands in order
+    await write(term, step);
+    const sync = index.refresh();
+    core.handle(sync, () => {});
+    const fresh = indexed(term);
+    const shift = (index.trimmed() ?? 0) - (fresh.index.trimmed() ?? 0);
+    const kept = lines(core).join(" ");
+    const read = lines(fresh.core)
+      .map((entry) => {
+        const [line, end] = entry.split(":");
+        return `${Number(line) + shift}:${end}`;
+      })
+      .join(" ");
+    if (kept !== read) problems.push(`step ${at}: kept ${kept}, read ${read}`);
+    const most = term.rows + step.split("\n").length + 1;
+    if (!sync.reset && sync.lines.length > most) {
+      problems.push(`step ${at}: read ${sync.lines.length} lines again`);
+    }
+  }
+  return problems;
+}
+
+describe("the index", () => {
+  it("reads only the rows from the last screen's top again as output comes", async () => {
+    const term = terminal(20, 5, 1000);
+    const problems = await follows(term, [
+      "one\r\ntwo\r\n",
+      Array.from({ length: 30 }, (_, n) => `line ${n}`).join("\r\n"),
+      "\r\nmore\r\n",
+    ]);
+    expect(problems).toEqual([]);
+  });
+
+  it("follows the scrollback as it trims, a wrapped line across the screen's top included", async () => {
+    const term = terminal(10, 4, 6);
+    const problems = await follows(term, [
+      Array.from({ length: 12 }, (_, n) => `row ${n}`).join("\r\n"),
+      `\r\n${"w".repeat(25)}`,
+      "\r\nmore\r\nand more\r\n",
+      Array.from({ length: 9 }, (_, n) => `late ${n}`).join("\r\n"),
+    ]);
+    expect(problems).toEqual([]);
+  });
+
+  it("follows lines rewritten on the screen", async () => {
+    const term = terminal(20, 5, 100);
+    const problems = await follows(term, [
+      "alpha\r\nbeta\r\ngamma",
+      "\u001b[2A\rBETA!\u001b[2B",
+      "\u001b[H\u001b[2Jfresh",
+    ]);
+    expect(problems).toEqual([]);
+  });
+
+  it("reads everything again after the scrollback is cleared, by escape or by clear()", async () => {
+    for (const clear of [
+      (term: Terminal) => write(term, "\u001b[3J"),
+      // Keeps the markers where they were, in a shorter buffer.
+      async (term: Terminal) => term.clear(),
+    ]) {
+      for (const written of [20, 6]) {
+        const term = terminal(20, 4, 100);
+        const { index, core } = indexed(term);
+        // oxlint-disable-next-line no-await-in-loop -- one terminal at a time
+        await write(term, Array.from({ length: written }, (_, n) => `row ${n}`).join("\r\n"));
+        core.handle(index.refresh(), () => {});
+        // oxlint-disable-next-line no-await-in-loop -- one terminal at a time
+        await clear(term);
+        const sync = index.refresh();
+        expect(sync.reset).toBe(true);
+        core.handle(sync, () => {});
+        expect(lines(core)).toEqual(lines(indexed(term).core));
+      }
+    }
+  });
+
+  it("reads everything again once invalidated, as after a reset", async () => {
+    const term = terminal(20, 4, 100);
+    const { index } = indexed(term);
+    index.invalidate();
+    const sync = index.refresh();
+    expect(sync.reset).toBe(true);
+  });
+
+  it("reads everything again after a resize", async () => {
+    const term = terminal(20, 4, 100);
+    await write(term, "x".repeat(30));
+    const { index } = indexed(term);
+    term.resize(15, 4);
+    const sync = index.refresh();
+    expect(sync.reset).toBe(true);
+  });
+
+  it("lets the worker drop trimmed lines and keep the rest", () => {
+    const core = new FinderCore();
+    const many = Array.from({ length: 10_000 }, (_, n) => ({ start: n, breaks: [], text: "x" }));
+    core.handle({ type: "sync", reset: true, dropBefore: 0, dropFrom: 0, lines: many }, () => {});
+    core.handle(
+      { type: "sync", reset: false, dropBefore: 9000, dropFrom: 9990, lines: [] },
+      () => {},
+    );
+    expect(core.size).toBe(990);
+    expect(lines(core).at(0)).toBe("9000:1");
+  });
+});
+
+const hit = (line: number, start: number, row = line, lastRow = row): FindHit => ({
+  line,
+  start,
+  end: start + 1,
+  row,
+  lastRow,
+});
+
+describe("hits in order", () => {
+  const hits = [hit(1, 0), hit(3, 0), hit(3, 5), hit(5, 0, 5, 7), hit(9, 2)];
+
+  it("finds the first at or after a place, round to the first past the end", () => {
+    expect(hitAtOrAfter(hits, { line: 0, start: 0 })).toBe(0);
+    expect(hitAtOrAfter(hits, { line: 3, start: 1 })).toBe(2);
+    expect(hitAtOrAfter(hits, { line: 10, start: 0 })).toBe(0);
+    expect(hitAtOrAfter([], { line: 0, start: 0 })).toBe(-1);
+  });
+
+  it("finds the first starting on a row or below, and the first ending there", () => {
+    expect(hitFromRow(hits, 4)).toBe(3);
+    expect(hitFromRow(hits, 10)).toBe(0);
+    expect(firstEndingFrom(hits, 6)).toBe(3);
+    expect(firstEndingFrom(hits, 8)).toBe(4);
   });
 });
 

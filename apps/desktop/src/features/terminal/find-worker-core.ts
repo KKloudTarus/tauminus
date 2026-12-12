@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * The find worker's state and its messages: a copy of the terminal's
+ * logical lines, kept in step by `sync`, and the searches run over it. In
+ * the worker a pattern that backtracks for minutes stalls only the worker,
+ * which the page stops at its deadline.
+ */
+
+import { type FindHit, type IndexedLine, MAX_MATCHES, lineAtOrAfter, searchLines } from "./find.ts";
+
+export type ToFinder =
+  | {
+      readonly type: "sync";
+      /** Drop every line first: the index was read again from the start. */
+      readonly reset: boolean;
+      /** Drop the lines that start before this row: the scrollback trimmed them. */
+      readonly dropBefore: number;
+      /** Drop the lines that start at this row or after: they are read again. */
+      readonly dropFrom: number;
+      /** Lines to add at the end, in order. */
+      readonly lines: readonly IndexedLine[];
+    }
+  | {
+      readonly type: "search";
+      readonly id: number;
+      readonly source: string;
+      readonly flags: string;
+      /** Absolute rows: only lines starting on them are searched. */
+      readonly from: number;
+      readonly to: number;
+    };
+
+export type FinderSync = Extract<ToFinder, { type: "sync" }>;
+
+export type FromFinder =
+  /** The search begins: its deadline starts now, not while the worker loaded or read lines. */
+  | { readonly type: "started"; readonly id: number }
+  | {
+      readonly type: "found";
+      readonly id: number;
+      readonly hits: readonly FindHit[];
+      readonly capped: boolean;
+    };
+
+/** Dropped lines are let go of once there are this many and they are half the list. */
+const COMPACT_AT = 4096;
+
+export class FinderCore {
+  #lines: IndexedLine[] = [];
+  /** Lines before this index are dropped. */
+  #first = 0;
+
+  /** Lines held, for tests. */
+  get size(): number {
+    return this.#lines.length - this.#first;
+  }
+
+  /** Takes a message, posting what it answers. */
+  handle(message: ToFinder, post: (reply: FromFinder) => void): void {
+    if (message.type === "sync") {
+      this.#sync(message);
+      return;
+    }
+    post({ type: "started", id: message.id });
+    const pattern = new RegExp(message.source, message.flags);
+    const { hits, capped } = searchLines(
+      this.#lines,
+      this.#first,
+      pattern,
+      message.from,
+      message.to,
+      MAX_MATCHES,
+    );
+    post({ type: "found", id: message.id, hits, capped });
+  }
+
+  /** O(lines added + log lines), and O(lines) now and then to let dropped ones go. */
+  #sync(message: FinderSync): void {
+    if (message.reset) {
+      this.#lines = [];
+      this.#first = 0;
+    }
+    const lines = this.#lines;
+    while (this.#first < lines.length && (lines[this.#first]?.start ?? 0) < message.dropBefore) {
+      this.#first += 1;
+    }
+    lines.length = Math.max(this.#first, lineAtOrAfter(lines, this.#first, message.dropFrom));
+    for (const line of message.lines) lines.push(line);
+    if (this.#first >= COMPACT_AT && this.#first * 2 >= lines.length) {
+      this.#lines = lines.slice(this.#first);
+      this.#first = 0;
+    }
+  }
+}

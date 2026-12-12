@@ -1,12 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type KeyboardEvent, useEffect, useRef, useSyncExternalStore } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 
+import { composing } from "@/design/focus.ts";
 import { ArrowDown, ArrowUp, Close, TerminalMark } from "@/design/icons.tsx";
 
 import type { TerminalController } from "./controller.ts";
 import { countLabel } from "./find.ts";
+import { NOT_A_PATTERN, TOO_SLOW } from "./find-session.ts";
 import "./find.css";
 
 /** Buttons keep the focus in the field, so typing goes on after a click. */
@@ -23,37 +32,61 @@ function keep(event: { preventDefault(): void }): void {
 export function FindBar({ controller }: { controller: TerminalController }) {
   const { find } = controller;
   const state = useSyncExternalStore(find.subscribe, find.getState);
+  const bar = useRef<HTMLElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const focused = useRef(0);
+  const countId = useId();
 
-  // Each open, and each Find again while open, selects the term to type over.
+  // Each open, and each Find again while open, selects the term to type
+  // over; a bar shown again with its tab does not take the focus.
   useEffect(() => {
-    if (!state.open || focused.current === state.focusRequest) return;
-    focused.current = state.focusRequest;
+    if (!state.open || !find.takeFocus(state.focusRequest)) return;
     input.current?.focus();
     input.current?.select();
-  }, [state.open, state.focusRequest]);
+  }, [find, state.open, state.focusRequest]);
+
+  // The screen rows and columns the bar covers, so a match under it is scrolled clear.
+  useLayoutEffect(() => {
+    if (!state.open) return undefined;
+    find.setCover(() => {
+      const element = bar.current;
+      const screen = controller.terminal.element?.querySelector(".xterm-screen");
+      if (!element || !screen) return undefined;
+      const cell = controller.cellSize();
+      if (cell.width <= 0 || cell.height <= 0) return undefined;
+      const box = element.getBoundingClientRect();
+      const area = screen.getBoundingClientRect();
+      return {
+        rows: Math.max(0, Math.ceil((box.bottom - area.top) / cell.height)),
+        fromCol: Math.max(0, Math.floor((box.left - area.left) / cell.width)),
+      };
+    });
+    return () => find.setCover(undefined);
+  }, [find, controller, state.open]);
 
   if (!state.open) return null;
 
-  const keyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+  // Escape and F3 work from each of the bar's controls; Enter steps from the field only.
+  const keyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (composing(event.nativeEvent)) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       controller.closeFind();
-    } else if (event.key === "Enter" || event.key === "F3") {
+    } else if (event.key === "F3" || (event.key === "Enter" && event.target === input.current)) {
       event.preventDefault();
       find.step(event.shiftKey ? -1 : 1);
     }
   };
-  const said =
-    state.error !== undefined
-      ? "Not a valid regular expression"
-      : state.term === ""
-        ? ""
-        : countLabel(state.index, state.count, state.capped);
+  const problem = state.error === undefined ? (state.slow ? TOO_SLOW : undefined) : NOT_A_PATTERN;
+  const shown =
+    problem ?? (state.term === "" ? "" : countLabel(state.index, state.count, state.capped));
   const none = state.count === 0;
   return (
     <search
+      ref={bar}
+      // Said for WebKitGTK before 2.42, which does not know the element.
+      // oxlint-disable-next-line jsx-a11y/no-redundant-roles -- older WebKitGTK
+      role="search"
       className="tm-find"
       aria-label="Find in terminal"
       // The press is the bar's, not a click on the pane that focuses the terminal.
@@ -68,14 +101,17 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         placeholder="Find"
         aria-label="Find"
         aria-invalid={state.error !== undefined}
+        {...(problem === undefined ? {} : { "aria-describedby": countId })}
         {...(state.error === undefined ? {} : { "data-tip": state.error })}
         value={state.term}
         onChange={(event) => find.setQuery({ term: event.target.value })}
         onKeyDown={keyDown}
       />
-      <output className="tm-find-count" aria-live="polite" data-invalid={state.error !== undefined}>
-        {said}
-      </output>
+      <span id={countId} className="tm-find-count" data-problem={problem !== undefined}>
+        {shown}
+      </span>
+      {/* Said when the user changes the query or steps, not as output changes the count. */}
+      <output className="sr-only">{state.spoken}</output>
       <button
         type="button"
         className="tm-icon-btn tm-icon-btn-sm tm-find-toggle"
@@ -83,6 +119,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         data-tip="Match case"
         aria-pressed={state.matchCase}
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => find.setQuery({ matchCase: !state.matchCase })}
       >
         <span aria-hidden>Aa</span>
@@ -94,6 +131,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         data-tip="Regular expression"
         aria-pressed={state.regex}
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => find.setQuery({ regex: !state.regex })}
       >
         <span aria-hidden>.*</span>
@@ -106,6 +144,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         aria-pressed={state.scoped}
         aria-disabled={!state.canScope}
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => {
           if (state.canScope) find.setScoped(!state.scoped);
         }}
@@ -119,6 +158,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         data-tip="Previous match (Shift+Enter)"
         aria-disabled={none}
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => find.step(-1)}
       >
         <ArrowUp aria-hidden />
@@ -130,6 +170,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         data-tip="Next match (Enter)"
         aria-disabled={none}
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => find.step(1)}
       >
         <ArrowDown aria-hidden />
@@ -140,6 +181,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         aria-label="Close find"
         data-tip="Close (Escape)"
         onMouseDown={keep}
+        onKeyDown={keyDown}
         onClick={() => controller.closeFind()}
       >
         <Close aria-hidden />

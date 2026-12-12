@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * Finding text in a terminal's buffer: the whole of it, or the rows of one
- * command's block. Lines are read as the user reads them, wrapped rows
- * joined, so a match across a wrap is found; each match comes back as the
- * runs of cells it covers on each row. Pure: the caller draws and scrolls.
+ * Finding text in a terminal's lines: the query, the pattern made of it,
+ * and the search of logical lines (wrapped rows joined) that the find
+ * worker runs. Pure, with no DOM and no xterm.js, so the worker can load
+ * it. Rows are absolute: a buffer row plus the rows trimmed off the top of
+ * the scrollback since the index began, so they stay put as the scrollback
+ * moves.
  */
-
-import { type GridBuffer, type Place, readLine } from "./highlight-lines.ts";
 
 export interface FindQuery {
   readonly term: string;
@@ -16,69 +16,108 @@ export interface FindQuery {
   readonly regex: boolean;
 }
 
-/** Cells a match covers on one row. */
-export interface FindSegment {
+/** One logical line: its first row, where each next row starts in its text, and the text. */
+export interface IndexedLine {
+  /** Absolute row of the line's first row. */
+  readonly start: number;
+  /** UTF-16 offsets in `text` where its second, third, … rows begin. */
+  readonly breaks: readonly number[];
+  readonly text: string;
+}
+
+/** One match: the line it is in, its UTF-16 range there, and the rows it starts and ends on. */
+export interface FindHit {
+  /** Absolute row of the line's first row. */
+  readonly line: number;
+  readonly start: number;
+  readonly end: number;
+  /** Absolute rows of the match's first and last characters. */
   readonly row: number;
-  readonly x: number;
-  readonly width: number;
-}
-
-/** One match: its runs of cells, first row first. Never empty. */
-export interface FindMatch {
-  readonly segments: readonly FindSegment[];
-}
-
-export interface FindResult {
-  readonly matches: readonly FindMatch[];
-  /** More than [`MAX_MATCHES`] matched; only the first are kept. */
-  readonly capped: boolean;
+  readonly lastRow: number;
 }
 
 /** Matches kept at most: past it the count reads "10000+". */
 export const MAX_MATCHES = 10_000;
-/** A logical line read at most, in UTF-8 bytes: a whole screen of a wide terminal many times. */
-const MAX_LINE_BYTES = 1024 * 1024;
 
-/** Characters a pattern gives a meaning to; escaped, the term matches as typed. */
-const SYNTAX = /[\\^$.*+?()[\]{}|/]/gu;
-
-/**
- * The pattern for `query`: `undefined` for an empty term, a message for a
- * regular expression the browser does not take. Unicode-aware, so a
- * character outside the BMP is one character, and case-insensitive unless
- * asked otherwise.
- */
-export function compileQuery(query: FindQuery): RegExp | { error: string } | undefined {
-  if (query.term === "") return undefined;
-  const source = query.regex ? query.term : query.term.replace(SYNTAX, "\\$&");
-  try {
-    return new RegExp(source, query.matchCase ? "gu" : "giu");
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
-  }
+/** A compiled query, in the form a worker message can carry. */
+export interface FindPattern {
+  readonly source: string;
+  readonly flags: string;
 }
 
 /**
- * Every match of `pattern` in buffer rows `from` to `to`, in order. A line
- * wrapped onto `from` from above is read from `from`; one running past `to`
- * stops there. Empty matches are skipped. Stops after [`MAX_MATCHES`].
- * O(rows × cols) for the rows in range, plus the text the pattern reads.
+ * Characters a pattern gives a meaning to outside a class; escaped, the
+ * term matches as typed. Only these: the unicode syntax refuses any other
+ * escaped punctuation, such as `\-`.
  */
-export function findMatches(
-  buffer: GridBuffer,
-  cols: number,
+const SYNTAX = /[\\^$.*+?()[\]{}|/]/gu;
+
+/** `text` escaped, so as a regular expression it matches itself. */
+export function escapeTerm(text: string): string {
+  return text.replace(SYNTAX, "\\$&");
+}
+
+/**
+ * The pattern for `query`: `undefined` for an empty term, a message for a
+ * regular expression the browser does not take. The term is NFC, as the
+ * lines are. Unicode-aware where the pattern allows, so a character outside
+ * the BMP is one character; a pattern only the older syntax takes, such as
+ * `\-` or a bare `{`, is taken in it, and still never splits a character's
+ * cells, since cells are found per UTF-16 unit. Case-insensitive unless
+ * asked otherwise.
+ */
+export function compileQuery(query: FindQuery): FindPattern | { error: string } | undefined {
+  if (query.term === "") return undefined;
+  const term = query.term.normalize("NFC");
+  const source = query.regex ? term : escapeTerm(term);
+  const base = query.matchCase ? "g" : "gi";
+  let unicodeError: unknown;
+  for (const flags of [`${base}u`, base]) {
+    try {
+      // The worker builds its own from the same source and flags.
+      return { source, flags: new RegExp(source, flags).flags };
+    } catch (error) {
+      unicodeError ??= error;
+    }
+  }
+  return { error: unicodeError instanceof Error ? unicodeError.message : String(unicodeError) };
+}
+
+/** The absolute row of UTF-16 offset `at` in `line`. O(log rows). */
+export function rowAt(line: IndexedLine, at: number): number {
+  let low = 0;
+  let high = line.breaks.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((line.breaks[middle] ?? 0) <= at) low = middle + 1;
+    else high = middle;
+  }
+  return line.start + low;
+}
+
+/**
+ * Every match of `pattern` in `lines` whose line starts on rows `from` to
+ * `to`, in order. Empty matches are skipped. Stops after `max`. O(text
+ * searched) plus what the pattern costs, which for a pattern that
+ * backtracks may be far more: the worker runs it, under a deadline.
+ */
+export function searchLines(
+  lines: readonly IndexedLine[],
+  first: number,
   pattern: RegExp,
   from: number,
   to: number,
-): FindResult {
-  const matches: FindMatch[] = [];
-  const last = Math.min(to, buffer.length - 1);
-  let row = Math.max(0, from);
-  while (row <= last) {
-    const line = readLine(buffer, row, cols, { lastRow: last, maxBytes: MAX_LINE_BYTES });
-    row = line.next;
+  max: number = MAX_MATCHES,
+): { hits: FindHit[]; capped: boolean } {
+  const hits: FindHit[] = [];
+  for (
+    let index = Math.max(first, lineAtOrAfter(lines, first, from));
+    index < lines.length;
+    index += 1
+  ) {
+    const line = lines[index];
+    if (!line || line.start > to) break;
     if (line.text === "") continue;
-    const units = unitPlaces(line.text, line.places);
     pattern.lastIndex = 0;
     for (let found = pattern.exec(line.text); found; found = pattern.exec(line.text)) {
       const start = found.index;
@@ -88,64 +127,78 @@ export function findMatches(
         pattern.lastIndex = start + ((line.text.codePointAt(start) ?? 0) > 0xffff ? 2 : 1);
         continue;
       }
-      if (matches.length === MAX_MATCHES) return { matches, capped: true };
-      const segments = cellsOf(units, start, end);
-      if (segments.length > 0) matches.push({ segments });
+      if (hits.length === max) return { hits, capped: true };
+      hits.push({
+        line: line.start,
+        start,
+        end,
+        row: rowAt(line, start),
+        lastRow: rowAt(line, end - 1),
+      });
     }
   }
-  return { matches, capped: false };
+  return { hits, capped: false };
 }
 
-/** Per UTF-16 unit of `text`, the place of the code point it belongs to. O(n). */
-function unitPlaces(text: string, places: readonly Place[]): (Place | undefined)[] {
-  const out: (Place | undefined)[] = [];
-  let point = 0;
-  for (const char of text) {
-    const place = places[point];
-    for (let unit = 0; unit < char.length; unit += 1) out.push(place);
-    point += 1;
-  }
-  return out;
-}
-
-/** The runs of cells units `start` to `end` cover, one per row. O(end − start). */
-function cellsOf(units: readonly (Place | undefined)[], start: number, end: number): FindSegment[] {
-  const out: { row: number; x: number; width: number }[] = [];
-  for (let unit = start; unit < end; unit += 1) {
-    const place = units[unit];
-    if (!place) continue;
-    const last = out.at(-1);
-    const right = place.col + place.width;
-    if (last && last.row === place.row && place.col <= last.x + last.width) {
-      last.width = Math.max(last.width, right - last.x);
-    } else {
-      out.push({ row: place.row, x: place.col, width: place.width });
-    }
-  }
-  return out;
-}
-
-/** Where a match starts, to compare and keep it across searches; no match starts after all. */
-export function matchStart(match: FindMatch | undefined): { row: number; x: number } {
-  const first = match?.segments[0];
-  return first ? { row: first.row, x: first.x } : { row: Number.POSITIVE_INFINITY, x: 0 };
-}
-
-/** The index of the first match at or after (`row`, `x`), else 0; -1 without matches. O(log n). */
-export function matchAtOrAfter(matches: readonly FindMatch[], row: number, x: number): number {
-  if (matches.length === 0) return -1;
-  let low = 0;
-  let high = matches.length;
+/** The index of the first line from `first` on that starts at or after `row`. O(log n). */
+export function lineAtOrAfter(lines: readonly IndexedLine[], first: number, row: number): number {
+  let low = first;
+  let high = lines.length;
   while (low < high) {
     const middle = (low + high) >> 1;
-    const start = matchStart(matches[middle]);
-    if (start.row < row || (start.row === row && start.x < x)) low = middle + 1;
+    if ((lines[middle]?.start ?? 0) < row) low = middle + 1;
     else high = middle;
   }
-  return low === matches.length ? 0 : low;
+  return low;
 }
 
-/** The count as the find bar says it. */
+/** The first hit at or after the place a key names, round to the first; -1 without hits. O(log n). */
+export function hitAtOrAfter(
+  hits: readonly FindHit[],
+  key: { line: number; start: number },
+): number {
+  if (hits.length === 0) return -1;
+  let low = 0;
+  let high = hits.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    const hit = hits[middle];
+    if (hit && (hit.line < key.line || (hit.line === key.line && hit.start < key.start))) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low === hits.length ? 0 : low;
+}
+
+/** The first hit that starts on `row` or below, round to the first; -1 without hits. O(log n). */
+export function hitFromRow(hits: readonly FindHit[], row: number): number {
+  if (hits.length === 0) return -1;
+  // Hits start in order, so their first rows do too.
+  let low = 0;
+  let high = hits.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((hits[middle]?.row ?? 0) < row) low = middle + 1;
+    else high = middle;
+  }
+  return low === hits.length ? 0 : low;
+}
+
+/** The first hit whose last row is `row` or below. Hits end in order: they never overlap. O(log n). */
+export function firstEndingFrom(hits: readonly FindHit[], row: number): number {
+  let low = 0;
+  let high = hits.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((hits[middle]?.lastRow ?? 0) < row) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/** The count as the find bar shows it. */
 export function countLabel(index: number, count: number, capped: boolean): string {
   if (count === 0) return "No results";
   const total = capped ? `${count}+` : String(count);

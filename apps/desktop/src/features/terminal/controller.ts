@@ -56,6 +56,7 @@ import { TaskPortDiagnostics, type TaskPortChecker } from "./task-port-diagnosti
 import { sanitizeTitle } from "./title.ts";
 import { ForegroundWatch } from "./foreground.ts";
 import { BlockTracker, type CommandBlock, lastLine, placeOf, runTime } from "./command-blocks.ts";
+import { escapeTerm } from "./find.ts";
 import { type FindColours, TerminalFind } from "./find-session.ts";
 
 import { ShellMarks } from "./shell-marks.ts";
@@ -1145,6 +1146,7 @@ export class TerminalController {
     // were: the blocks would frame what is written there next.
     this.terminal.parser.registerEscHandler({ final: "c" }, () => {
       this.#forgetBlocks();
+      this.find.reset();
       return false;
     });
     // Blocks and completions are offered on the normal screen only.
@@ -3426,11 +3428,12 @@ export class TerminalController {
    */
   openFind(): void {
     const selected = this.terminal.getSelection();
-    const term =
+    const taken =
       selected && !/[\r\n]/u.test(selected) && selected.length <= MAX_FIND_SELECTION
         ? selected
         : undefined;
-    this.find.open(term);
+    // In regular-expression mode the selection is found as it reads.
+    this.find.open(taken && this.find.state.regex ? escapeTerm(taken) : taken);
   }
 
   /** Closes the find bar and gives the terminal the focus again. */
@@ -3679,6 +3682,7 @@ export class TerminalController {
   refreshTheme(): void {
     if (this.#host) {
       this.terminal.options.theme = themeFrom(this.#host);
+      this.find.redraw();
     }
   }
 
@@ -3740,6 +3744,7 @@ export class TerminalController {
       this.#started = true;
       this.#open();
     }
+    this.find.setAttached(true);
   }
 
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.
@@ -3780,6 +3785,7 @@ export class TerminalController {
 
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
+    this.find.setAttached(false);
     this.#observer?.disconnect();
     this.#observer = undefined;
     cancelAnimationFrame(this.#frame);
