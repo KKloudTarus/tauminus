@@ -78,6 +78,10 @@ pub(super) async fn read(pid: u32) -> Option<Process> {
     unsafe_code,
     reason = "proc_pidinfo fills the caller's proc_bsdinfo for an exact PID"
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "callers await one signature; the Linux version reads /proc asynchronously"
+)]
 pub(super) async fn read(pid: u32) -> Option<Process> {
     use nix::libc;
     use std::mem::{MaybeUninit, size_of};
