@@ -55,10 +55,12 @@ jobs:
           echo "TAUMINUS_BUSYBOX=/bin/busybox" >> "$GITHUB_ENV"
           echo "TAUMINUS_REQUIRE_SHELLS=1" >> "$GITHUB_ENV"
 
-      # Mosh is for macOS and Linux; the macOS job runs its test too.
-      - name: Install Mosh on macOS
+      # Mosh is for macOS and Linux; the macOS job runs its test too. A bash
+      # of 4.4 or later runs the tests of command marks, which macOS's own
+      # bash 3.2 cannot send.
+      - name: Install Mosh and bash on macOS
         if: runner.os == 'macOS'
-        run: brew install mosh
+        run: brew install mosh bash
 
       # The password and keyboard-interactive tests need an sshd that checks
       # passwords, which only root can run. The runner is thrown away after.

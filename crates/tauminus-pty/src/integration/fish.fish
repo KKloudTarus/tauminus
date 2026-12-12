@@ -32,7 +32,9 @@ if status is-interactive; and not set -q __tauminus_marks; and string match -qr 
             string match -qr '^[A-Za-z]:/' -- "$__tauminus_win"; or return 0
             set folder /$__tauminus_win
         end
-        printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $folder)
+        set -l host $hostname
+        string match -qr '^[-A-Za-z0-9.]*$' -- $host; or set host ''
+        printf '\e]7;file://%s%s\a' $host (string escape --style=url -- $folder)
     end
 
     function __tauminus_start --on-event fish_preexec
@@ -44,14 +46,20 @@ if status is-interactive; and not set -q __tauminus_marks; and string match -qr 
         set -g __tauminus_status $status
     end
 
-    # Once per prompt, before it is drawn: ends the command and reports the
-    # folder. A redraw of the same prompt does neither again.
+    # Once per prompt, before it is drawn: ends the command. A redraw of the
+    # same prompt does not end it again. A prompt the user defines after this
+    # file, which has no marks of ours, still gets the folder's report, after
+    # the command's end, where the app takes it.
+    set -g __tauminus_file (status current-filename)
     function __tauminus_prompt --on-event fish_prompt
         if test $__tauminus_ran = 1
             printf '\e]133;D;%s\a' $__tauminus_status
             set -g __tauminus_ran 0
         end
-        __tauminus_folder
+        set -l where (functions --details fish_prompt)
+        if test "$where" != "$__tauminus_file"
+            __tauminus_folder
+        end
     end
 
     function __tauminus_with_status
@@ -59,12 +67,14 @@ if status is-interactive; and not set -q __tauminus_marks; and string match -qr 
     end
 
     # Marks where the prompt and the input start, around the user's prompt,
-    # which still sees the command's status.
+    # which still sees the command's status, and reports the folder between
+    # them, where the app takes it even after a line that ran nothing.
     if functions -q fish_prompt
         functions -c fish_prompt __tauminus_user_prompt
         function fish_prompt
             set -l last $status
             printf '\e]133;A\a'
+            __tauminus_folder
             __tauminus_with_status $last
             __tauminus_user_prompt
             printf '\e]133;B\a'

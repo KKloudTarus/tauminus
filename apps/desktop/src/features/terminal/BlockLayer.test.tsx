@@ -163,6 +163,18 @@ describe("a command's block", () => {
     expect(first()?.id).toBe(kept);
   });
 
+  it("takes the folder a prompt reports after a line that ran nothing, and without command marks", async () => {
+    const { show, controller } = await pane();
+    await show(prompt("/srv/app"));
+    expect(controller.folder).toBe("/srv/app");
+    // A line that ran nothing ends no command.
+    await show(`\r\n${prompt("/srv/app")}`);
+    expect(controller.folder).toBe("/srv/app");
+    // A shell that marks only its prompts (bash 3.2) changes folder.
+    await show(`cd /tmp\r\n${prompt("/tmp")}`);
+    expect(controller.folder).toBe("/tmp");
+  });
+
   it("forgets a block that began in the scrollback when the screen is erased", async () => {
     const { show, controller } = await pane();
     const lines = Array.from({ length: controller.terminal.rows + 5 }, (_, i) => `line ${i}`);
@@ -181,6 +193,51 @@ describe("a command's block", () => {
     // `clear` where the terminal description has no E3: the history stays.
     await show(`clear\r\n\u001b]133;C\u0007\u001b[H\u001b[2J`);
     expect(atTop()).toBeUndefined();
+    // A long command that clears the screen before it ends: no block spans the clear.
+    await show(
+      `${PROMPT}watch\r\n\u001b]133;C\u0007${lines.join("\r\n")}\u001b[H\u001b[2Jafter\r\n\u001b]133;D;0\u0007${PROMPT}`,
+    );
+    const buffer = controller.terminal.buffer.active;
+    const row = Array.from({ length: buffer.length }, (_, y) => y).findLast((y) =>
+      buffer.getLine(y)?.translateToString(true).endsWith("$ watch"),
+    );
+    expect(row).toBeDefined();
+    controller.terminal.scrollToLine(row!);
+    expect(
+      controller.blockAtPoint(rect.left + 5, rect.top + controller.cellSize().height / 2),
+    ).toBeUndefined();
+  });
+
+  it("takes an erase from the top-left corner for a clear, and keeps a command that redraws below it", async () => {
+    const { show, controller } = await pane();
+    const rect = controller.terminal
+      .element!.querySelector(".xterm-screen")!
+      .getBoundingClientRect();
+    const buffer = controller.terminal.buffer.active;
+    const blockOf = (command: string) => {
+      const row = Array.from({ length: buffer.length }, (_, y) => y).findLast((y) =>
+        buffer.getLine(y)?.translateToString(true).endsWith(`$ ${command}`),
+      );
+      expect(row).toBeDefined();
+      controller.terminal.scrollToLine(row!);
+      const { height } = controller.cellSize();
+      return controller.blockAtPoint(
+        rect.left + 5,
+        rect.top + (row! - buffer.viewportY + 0.5) * height,
+      );
+    };
+    // Node's console.clear(), the cursor home then ED 0, once the command
+    // line is in the history.
+    const lines = Array.from({ length: controller.terminal.rows + 2 }, (_, i) => `line ${i}`);
+    await show(
+      `${PROMPT}node\r\n\u001b]133;C\u0007${lines.join("\r\n")}\u001b[1;1H\u001b[Jafter\r\n\u001b]133;D;0\u0007${PROMPT}`,
+    );
+    expect(blockOf("node")).toBeUndefined();
+    // A progress display that goes back up over its own lines and erases from there.
+    await show(
+      `pull\r\n\u001b]133;C\u0007a 10%\r\nb 10%\r\n\u001b[2A\r\u001b[Ja done\r\nb done\r\n\u001b]133;D;0\u0007${PROMPT}`,
+    );
+    expect(blockOf("pull")).toMatchObject({ rows: 3, hasOutput: true });
   });
 });
 
@@ -330,3 +387,8 @@ describe("moving between commands", () => {
     expect(controller.canJump).toBe(true);
   });
 });
+
+/** A prompt as the scripts mark it, its folder reported between its start and its input's. */
+function prompt(dir: string): string {
+  return `\u001b]133;A\u0007\u001b]7;file://db.example${dir}\u0007$ \u001b]133;B\u0007`;
+}

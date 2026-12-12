@@ -128,13 +128,13 @@ export class BlockTracker {
    * The terminal blanked lines in place: a blanked line keeps its markers,
    * and a block there would frame what replaced it. `gone(first, last)`
    * says, from a block's first and last lines, whether it went; a command
-   * still running is judged by its command's line. Says whether blocks
-   * went. O(b).
+   * still running ends, so far, at `openEnd`, the cursor's line. Says
+   * whether blocks went. O(b).
    */
-  erased(gone: (first: number, last: number) => boolean): boolean {
+  erased(gone: (first: number, last: number) => boolean, openEnd: number): boolean {
     let changed = false;
     const open = this.#open;
-    if (open && gone(open.command.line, open.command.line)) {
+    if (open && gone(open.command.line, Math.max(open.command.line, openEnd))) {
       this.#drop(open);
       this.#open = undefined;
       changed = true;

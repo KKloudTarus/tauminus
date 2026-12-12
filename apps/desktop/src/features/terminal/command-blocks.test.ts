@@ -110,13 +110,26 @@ describe("BlockTracker", () => {
     tracker.handle("B", undefined);
     state.typed = "clear";
     tracker.handle("C", undefined);
-    expect(tracker.erased((_first, last) => last >= 1)).toBe(true);
+    expect(tracker.erased((_first, last) => last >= 1, 2)).toBe(true);
     expect(tracker.blocks.map((b) => b.command.line)).toEqual([0]);
     state.line = 3;
     expect(tracker.handle("D;0", undefined)).toBe(false);
     expect(tracker.blocks).toHaveLength(1);
     expect(markers.filter((m) => !m.isDisposed).map((m) => m.line)).toEqual([0, 0, 1]);
-    expect(tracker.erased((_first, last) => last >= 5)).toBe(false);
+    expect(tracker.erased((_first, last) => last >= 5, 3)).toBe(false);
+  });
+
+  it("drops a running command whose output, not its command, is on the erased screen", () => {
+    const { state, tracker } = screen();
+    state.typed = "seq";
+    tracker.handle("A", undefined);
+    tracker.handle("B", undefined);
+    tracker.handle("C", undefined);
+    // Its command line went up into the history; its output reaches line 40.
+    expect(tracker.erased(fromLine30, 40)).toBe(true);
+    state.line = 41;
+    expect(tracker.handle("D;0", undefined)).toBe(false);
+    expect(tracker.blocks).toHaveLength(0);
   });
 
   it("ends a command at the next prompt for a shell that sends no D", () => {
@@ -159,3 +172,8 @@ describe("a block's header", () => {
     expect(placeOf("/C:/work/app")).toBe("C:\\work\\app");
   });
 });
+
+/** An erase of the screen that shows lines 30 on. */
+function fromLine30(_first: number, last: number): boolean {
+  return last >= 30;
+}
