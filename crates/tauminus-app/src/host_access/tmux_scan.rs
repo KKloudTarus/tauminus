@@ -1030,6 +1030,28 @@ fn task_checkout_guard(
 /// A link to a saved host that is open and authorized already, with what an
 /// action on it is raced against: the host being disabled or its sign-in
 /// changing.
+/// Why no open link to a host could be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveLinkMiss {
+    /// The host is this computer, not a saved host.
+    NotSaved,
+    /// The login or its authorization refused, with the reason.
+    Refused(String),
+    /// No connection to the host is open.
+    NotConnected,
+}
+
+impl LiveLinkMiss {
+    /// The miss as a command that needed the link reports it.
+    pub(crate) fn into_reason(self) -> String {
+        match self {
+            Self::NotSaved => "This computer is not a saved host".to_owned(),
+            Self::Refused(reason) => reason,
+            Self::NotConnected => "not connected".to_owned(),
+        }
+    }
+}
+
 pub(crate) struct AgentLink {
     task_checkout: Option<crate::ports::TaskAgentPin>,
     pub(crate) host: HostId,
@@ -1640,21 +1662,32 @@ impl SshHosts {
     /// already. It never logs in and never prompts, so starting an agent
     /// cannot open a connection of its own.
     pub(super) async fn agent_link(&self, host: &HostRef) -> Result<AgentLink, AgentRuntimeError> {
-        let unavailable = |reason: String| AgentRuntimeError::Unavailable(reason);
+        self.live_link(host).await.map_err(|miss| {
+            AgentRuntimeError::Unavailable(match miss {
+                LiveLinkMiss::NotSaved => {
+                    "agent sessions run in tmux on a saved host: This computer has no tmux runtime yet"
+                        .into()
+                }
+                LiveLinkMiss::Refused(reason) => reason,
+                LiveLinkMiss::NotConnected => "the host is not connected: connect to it first".into(),
+            })
+        })
+    }
+
+    /// The open, authorized link to a saved host, without logging in or
+    /// prompting. Each caller words a miss for what it was asked to do.
+    pub(super) async fn live_link(&self, host: &HostRef) -> Result<AgentLink, LiveLinkMiss> {
         let HostRef::Saved(id) = host else {
-            return Err(unavailable(
-                "agent sessions run in tmux on a saved host: This computer has no tmux runtime yet"
-                    .into(),
-            ));
+            return Err(LiveLinkMiss::NotSaved);
         };
         let mode = self.connections.gate(id).mode.subscribe();
         let admitted = *mode.borrow();
-        let key = self.logins.live_key(id).await.map_err(unavailable)?;
+        let key = self.logins.live_key(id).await.map_err(LiveLinkMiss::Refused)?;
         let (key, live) = self
             .connections
             .authorized_saved_target_by(&key, admitted)
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| unavailable("the host is not connected: connect to it first".into()))?;
+            .map_err(|e| LiveLinkMiss::Refused(e.to_string()))?
+            .ok_or(LiveLinkMiss::NotConnected)?;
         Ok(AgentLink {
             task_checkout: None,
             host: id.clone(),
