@@ -16,6 +16,7 @@ import type {
   TerminalStatus,
 } from "./controller.ts";
 import { BlockLayer } from "./BlockLayer.tsx";
+import { FindBar } from "./FindBar.tsx";
 import { HerdrWaiting } from "./HerdrWaiting.tsx";
 import { PasteConfirmDialog } from "./PasteConfirmDialog.tsx";
 import { type ZmodemState, SETTLE, formatBytes } from "./zmodem.ts";
@@ -136,6 +137,7 @@ export function TerminalView({
         {...{ [PRESS_FOCUS_ATTR]: "" }}
       />
       <BlockLayer controller={controller} area={rootRef} />
+      <FindBar controller={controller} />
       {conversation && controller.resumeConversation && (
         <button
           type="button"

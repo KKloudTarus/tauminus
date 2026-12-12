@@ -1,0 +1,53 @@
+/* SPDX-FileCopyrightText: 2026 Tauminus contributors */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+/* The find bar over a terminal's top right. Colours come from tokens.css only. */
+.tm-find {
+  position: absolute;
+  top: 6px;
+  /* Clear of xterm's scrollbar. */
+  right: 18px;
+  /* Over a command's sticky header and the REC badge. */
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 36px);
+  padding: 3px;
+  border: 1px solid var(--tm-line);
+  border-radius: 8px;
+  background: var(--tm-elev);
+  box-shadow: var(--tm-shadow-lg);
+  font-family: var(--tm-font-ui);
+  font-size: 12px;
+}
+.tm-find-input {
+  flex: 0 1 180px;
+  min-width: 80px;
+  height: var(--tm-ctl-h-sm);
+  font-size: 12px;
+}
+.tm-find-count {
+  flex: none;
+  min-width: 64px;
+  padding: 0 4px;
+  color: var(--tm-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tm-find-count[data-invalid="true"] {
+  color: var(--tm-red);
+}
+.tm-find .tm-icon-btn > svg {
+  width: 14px;
+  height: 14px;
+}
+.tm-find-toggle > span {
+  font-family: var(--tm-font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+/* Left of a split pane's Maximize and Close, which show in the same corner. */
+[data-pane-id]:has([data-pane-controls] button) .tm-find {
+  right: 64px;
+}

@@ -491,6 +491,14 @@ export function registerCommands(shell: Workbench): void {
       },
     });
   }
+  add(
+    "terminal.find",
+    "Find in terminal",
+    "Terminal & agents",
+    ["search", "find", "match"],
+    () => shell.activeController()?.openFind(),
+    needTerminal,
+  );
   for (const [id, label, step] of [
     ["terminal.zoomIn", "Increase terminal font size", 1],
     ["terminal.zoomOut", "Decrease terminal font size", -1],

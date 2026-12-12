@@ -528,8 +528,8 @@ own message and action.
 - A terminal pane shows what the shell or CLI prints. There is no pane title
   bar. The actions a pane header would hold (maximise, close pane, share,
   cancel the agent's task, connection state) live in the tab's menu, in the
-  pane's corner, in shortcuts and in the status bar. The only addition is
-  the command blocks of a shell pane, below.
+  pane's corner, in shortcuts and in the status bar. The only additions are
+  the command blocks of a shell pane and the find bar, below.
 - **Command blocks.** A shell pane is a plain terminal: commands are typed
   at the shell's own prompt, and the app adds no input of its own. When the
   shell marks its prompts (OSC 133), each finished command and its output
@@ -543,6 +543,18 @@ own message and action.
   output take the chosen block, else the last, and say what they copied.
   Clearing the screen drops the blocks it erased. A shell without OSC 133
   has no blocks. Serial, runtime and agent panes have none.
+- **Find in terminal.** Ctrl+Shift+F (⌘F) opens a small bar at the pane's
+  top right; a selection on one line becomes the term. It finds as you
+  type, from the top of the view, across wrapped rows, and highlights the
+  matches on screen, the current one in its own colour. Enter and F3 go
+  to the next match, Shift with them to the previous, round past the ends,
+  scrolling a match into view. Match case and Regular expression narrow
+  it; an invalid expression says so. In this command searches only the
+  chosen block, else the one at the top of the view, else the last, and
+  the whole terminal again once that block is gone; a full-screen
+  program's screen is searched whole. New output is found while the bar
+  is open, keeping the current match. Escape closes it and gives the
+  terminal the focus; the term stays for the next time.
 - The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
   Share Session…, Session Info, Cancel Agent Task, and the session's own
   actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to

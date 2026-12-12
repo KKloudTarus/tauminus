@@ -6,7 +6,6 @@ import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import type { WebglAddon } from "@xterm/addon-webgl";
@@ -57,6 +56,7 @@ import { TaskPortDiagnostics, type TaskPortChecker } from "./task-port-diagnosti
 import { sanitizeTitle } from "./title.ts";
 import { ForegroundWatch } from "./foreground.ts";
 import { BlockTracker, type CommandBlock, lastLine, placeOf, runTime } from "./command-blocks.ts";
+import { type FindColours, TerminalFind } from "./find-session.ts";
 
 import { ShellMarks } from "./shell-marks.ts";
 import {
@@ -556,7 +556,6 @@ export class TerminalController {
   #linkError: string | undefined;
 
   readonly #fit = new FitAddon();
-  readonly #search = new SearchAddon();
   readonly #acks = new AckBatcher(ACK_THRESHOLD_BYTES);
   /** Output on its way to xterm.js, parsed in turns shared with other panes. */
   readonly #output: Lane;
@@ -997,7 +996,6 @@ export class TerminalController {
       () => this.#mac && this.rendererKind === "dom",
     );
     this.terminal.loadAddon(this.#fit);
-    this.terminal.loadAddon(this.#search);
     this.terminal.loadAddon(new Unicode11Addon());
     // Plain URLs in the output, and OSC 8 hyperlinks a program declares.
     const hint = this.#mac ? "Cmd+click to open" : "Ctrl+click to open";
@@ -1102,6 +1100,15 @@ export class TerminalController {
       now: () => Date.now(),
       commandText: (command, x, until) =>
         this.#bufferText(command.line, x, until ? until.line : command.line + 1),
+    });
+    this.find = new TerminalFind(this.terminal, {
+      pickBlock: () => this.#findBlock(),
+      blockRows: (id) => {
+        if (this.terminal.buffer.active.type !== "normal") return undefined;
+        const block = this.#blocks.blocks.find((b) => b.id === id);
+        return block && { from: block.command.line, to: lastLine(block) };
+      },
+      colours: () => findColours(this.terminal.element),
     });
     // Clearing the screen takes the blocks it blanked. ED 2 blanks the shown
     // lines and xterm drops their markers after this handler, which would
@@ -3243,10 +3250,6 @@ export class TerminalController {
     );
   }
 
-  get search(): SearchAddon {
-    return this.#search;
-  }
-
   get rendererKind(): "webgl" | "dom" {
     return this.#webgl ? "webgl" : "dom";
   }
@@ -3412,6 +3415,39 @@ export class TerminalController {
     const blocks = this.#blocks.blocks;
     const block = blocks.find((b) => b.id === this.#chosen) ?? blocks.at(-1);
     return SHELL_KINDS.has(this.#spec.kind) && block ? this.#view(block) : undefined;
+  }
+
+  /** The pane's find: what the find bar shows and does. */
+  readonly find: TerminalFind;
+
+  /**
+   * Opens the find bar, or takes the focus back to it. A selection on one
+   * line becomes the term; otherwise the last term stays.
+   */
+  openFind(): void {
+    const selected = this.terminal.getSelection();
+    const term =
+      selected && !/[\r\n]/u.test(selected) && selected.length <= MAX_FIND_SELECTION
+        ? selected
+        : undefined;
+    this.find.open(term);
+  }
+
+  /** Closes the find bar and gives the terminal the focus again. */
+  closeFind(): void {
+    this.find.close();
+    this.focus();
+  }
+
+  /** The block "In this command" searches: the chosen one, else the one at the top of the view, else the last. */
+  #findBlock(): number | undefined {
+    if (!this.canJump) return undefined;
+    const blocks = this.#blocks.blocks;
+    const block =
+      blocks.find((b) => b.id === this.#chosen) ??
+      this.#blocks.at(this.terminal.buffer.active.viewportY) ??
+      blocks.at(-1);
+    return block?.id;
   }
 
   /** Copies a block's command or output: `blank` when it has no text, `failed` without a clipboard. */
@@ -3776,6 +3812,7 @@ export class TerminalController {
     this.#stopLink?.();
     this.#marks.dispose();
     this.#blocks.dispose();
+    this.find.dispose();
     this.#stopZmodem?.();
     this.detach();
     clearTimeout(this.#ackRetry);
@@ -4418,6 +4455,24 @@ export class TerminalController {
       listener();
     }
   }
+}
+
+/** A selection longer than this is not taken as the term to find. */
+const MAX_FIND_SELECTION = 200;
+const HEX_COLOUR = /^#[0-9a-f]{6}$/iu;
+
+/** The find's colours from the pane's tokens; `undefined` while it has none to read. */
+function findColours(element: HTMLElement | undefined): FindColours | undefined {
+  if (!element) return undefined;
+  const style = getComputedStyle(element);
+  const read = (name: string) => {
+    const value = style.getPropertyValue(name).trim();
+    return HEX_COLOUR.test(value) ? value : undefined;
+  };
+  const match = read("--terminal-find-match");
+  const active = read("--terminal-find-active");
+  const text = read("--terminal-foreground");
+  return match && active && text ? { match, active, text } : undefined;
 }
 
 function themeFrom(element: HTMLElement): ITheme {
