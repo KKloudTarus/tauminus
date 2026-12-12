@@ -19,7 +19,8 @@ on:
 permissions: {}
 
 # One run per branch at a time: runs on the same runner pool would skew each
-# other's measurements.
+# other's measurements. GitHub keeps one waiting run per group, so a newer
+# push replaces a run that has not started yet.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false

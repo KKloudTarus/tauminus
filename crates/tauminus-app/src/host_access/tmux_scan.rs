@@ -1027,9 +1027,6 @@ fn task_checkout_guard(
     Ok(guard)
 }
 
-/// A link to a saved host that is open and authorized already, with what an
-/// action on it is raced against: the host being disabled or its sign-in
-/// changing.
 /// Why no open link to a host could be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveLinkMiss {
@@ -1052,6 +1049,9 @@ impl LiveLinkMiss {
     }
 }
 
+/// A link to a saved host that is open and authorized already, with what an
+/// action on it is raced against: the host being disabled or its sign-in
+/// changing.
 pub(crate) struct AgentLink {
     task_checkout: Option<crate::ports::TaskAgentPin>,
     pub(crate) host: HostId,
@@ -1682,7 +1682,11 @@ impl SshHosts {
         };
         let mode = self.connections.gate(id).mode.subscribe();
         let admitted = *mode.borrow();
-        let key = self.logins.live_key(id).await.map_err(LiveLinkMiss::Refused)?;
+        let key = self
+            .logins
+            .live_key(id)
+            .await
+            .map_err(LiveLinkMiss::Refused)?;
         let (key, live) = self
             .connections
             .authorized_saved_target_by(&key, admitted)
