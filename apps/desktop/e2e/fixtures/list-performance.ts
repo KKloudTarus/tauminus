@@ -52,7 +52,7 @@ export async function hosts() {
   const projects = await (await fakeSeededProjects()).list();
   if (projects.filter((p) => !p.home).length !== 2000) throw new Error("Expected 2,000 projects");
   const tree = element('[aria-label="Hosts and projects"][role=tree]');
-  const field = element("input[type=search]");
+  const field = element('input[type=search][aria-label="Search hosts"]');
   const samples: number[] = [];
   for (let i = 0; i < 24; i++) {
     const label = "host-" + String(9999 - i * 397).padStart(5, "0");
@@ -232,15 +232,18 @@ export async function changes() {
     );
     if (!tab) throw new Error("Missing Changes tab");
     tab.click();
-    const first = 'button[title="file-0000.txt"]';
+    const fileRow = "[role=tree][aria-label=Changes] [role=treeitem]";
+    const first = fileRow + '[title="file-0000.txt"]';
     await until(() => !!document.querySelector(first), "first change");
     element(first).getBoundingClientRect();
     const opened = performance.now() - received;
     const panel = element('[aria-label="Git changes"]');
     if (!panel.textContent?.includes("5000 changed files"))
       throw new Error("Incomplete Changes status");
-    panel.scrollTop = panel.scrollHeight;
-    await until(() => !!panel.querySelector('button[title="file-4999.txt"]'), "last change");
+    const scroller = element(".changes-list", panel);
+    scroller.scrollTop = scroller.scrollHeight;
+    const last = fileRow + '[title="file-4999.txt"]';
+    await until(() => scroller.scrollTop > 0 && !!scroller.querySelector(last), "last change");
     return [metric("5,000-file Changes open (ms)", opened, 100)];
   } finally {
     git.status = original;
