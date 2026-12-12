@@ -334,6 +334,7 @@ export function TerminalView({
       {recording && (
         <output
           data-testid="recording-status"
+          data-recording
           // Below the Broadcast badge when the pane has one, so both show; above a
           // command's header.
           className="inline-flex items-center rounded-full px-1.5 text-xs bg-prod-fill font-bold text-on-primary absolute top-2 right-3 z-[4] in-data-[broadcast=true]:top-9"

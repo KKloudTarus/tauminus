@@ -9,7 +9,7 @@
   position: absolute;
   top: var(--tm-find-top);
   right: var(--tm-find-right);
-  /* Over a command's sticky header and the REC badge. */
+  /* Over a command's sticky header; below the badges in its corner, not over them. */
   z-index: 5;
   display: flex;
   flex-wrap: wrap;
@@ -68,4 +68,11 @@
 }
 .tm-terminal-view:has([data-connecting]) .tm-find {
   --tm-find-top: 40px;
+}
+/* REC shows at 8 px, or below the Broadcast badge at 36 px; 16 px tall. */
+.tm-terminal-view:has([data-recording]) .tm-find {
+  --tm-find-top: 30px;
+}
+[data-pane-id][data-broadcast="true"] .tm-terminal-view:has([data-recording]) .tm-find {
+  --tm-find-top: 58px;
 }

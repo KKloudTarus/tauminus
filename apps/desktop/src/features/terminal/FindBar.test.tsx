@@ -449,4 +449,49 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     expect(controller.find.state.term).toBe("hit");
   });
+
+  it("sits below the REC badge, and below both badges on a broadcasting pane", async () => {
+    const recording = {
+      id: "r1",
+      title: "db.example",
+      host: null,
+      project: null,
+      session: null,
+      startedMs: null,
+      durationMs: null,
+      bytes: null,
+      truncated: false,
+      complete: false,
+    };
+    for (const broadcasting of [false, true]) {
+      const sessions = new FakeSessions();
+      const controller = new TerminalController(sessions, { spec: SSH });
+      controllers.push(controller);
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      const screen = await render(
+        <section data-pane-id="p1" data-broadcast={broadcasting} className="relative">
+          <TerminalView controller={controller} className="h-[400px] w-[700px]" />
+        </section>,
+      );
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      controller.setRecording(recording);
+      controller.openFind();
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      const [found, rec] = await vi.waitFor(() => {
+        const bar = screen.container.querySelector<HTMLElement>(".tm-find");
+        const badge = screen.container.querySelector<HTMLElement>(
+          '[data-testid="recording-status"]',
+        );
+        expect(bar).not.toBeNull();
+        expect(badge).not.toBeNull();
+        return [bar!, badge!];
+      });
+      expect(found.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        rec.getBoundingClientRect().bottom,
+      );
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      await screen.unmount();
+    }
+  });
 });
