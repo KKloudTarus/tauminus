@@ -39,23 +39,29 @@ function unitWidth(unit: string): CSSProperties & Record<`--${string}`, string> 
   return { "--tm-unit-w": `${unit.length}ch` };
 }
 
+/** Match the whitespace the picker displays, including nonbreaking spaces. */
+function displayedIdentityText(text: string): string {
+  return text.replace(/[ \t\n\r]+/gu, " ").replace(/^ | $/gu, "");
+}
+
 function identityOptions(identities: readonly IdentityView[], value: string): SelectOption[] {
   const none = "No default identity";
   const unavailable = "Saved identity unavailable";
   const labels = new Set([none, unavailable]);
   const duplicates = new Set<string>();
   for (const { name } of identities) {
-    if (labels.has(name)) duplicates.add(name);
-    labels.add(name);
+    const label = displayedIdentityText(name);
+    if (labels.has(label)) duplicates.add(label);
+    labels.add(label);
   }
   const options: SelectOption[] = [{ value: "", label: none }];
   for (const { id, name, user } of identities) {
-    let label = name;
-    if (duplicates.has(name)) {
+    let label = displayedIdentityText(name);
+    if (duplicates.has(label)) {
       const detail = user ? `${user}, ${id}` : id;
       // A literal name can already include another identity's qualifier.
       do {
-        label += ` [${detail}]`;
+        label = displayedIdentityText(`${label} [${detail}]`);
       } while (labels.has(label));
       labels.add(label);
     }

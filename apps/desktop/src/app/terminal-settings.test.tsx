@@ -302,11 +302,17 @@ describe("Terminal settings in the dialog", () => {
       generate: "ed25519",
     });
     const other = await app.vault.saveIdentity({
-      name: "Release key",
+      name: "Release  key",
       user: "backup",
       generate: "ed25519",
     });
-    const namedNone = await app.vault.saveIdentity({ name: "No default identity", user: "ops" });
+    const namedNone = await app.vault.saveIdentity({
+      name: "No  default identity",
+      user: "ops",
+      generate: "ed25519",
+    });
+    const namedUnavailable = await app.vault.saveIdentity({ name: "Saved  identity unavailable" });
+    await app.vault.saveIdentity({ name: "Release\u00a0key" });
     const dialog = page.getByRole("dialog", { name: "Settings" });
     const identity = dialog.getByRole("button", { name: "Identity", exact: true });
     const open = () => app.settings.open({ group: "connections" });
@@ -321,20 +327,36 @@ describe("Terminal settings in the dialog", () => {
     open();
     await expect.element(identity).toHaveTextContent("No default identity");
     await identity.click();
+    await expect.element(page.getByRole("listbox")).toBeVisible();
+    const labels = page
+      .getByRole("option")
+      .elements()
+      .filter((option) => option instanceof HTMLElement)
+      .map((option) => option.innerText);
+    expect(labels.filter((label) => label === "No default identity")).toHaveLength(1);
+    expect(labels).toContain("Release\u00a0key");
+    expect(labels).toContain(`Saved identity unavailable [${namedUnavailable}]`);
     await expect
       .element(page.getByRole("option", { name: `Release key [backup, ${other}]`, exact: true }))
       .toBeVisible();
-    await expect
-      .element(
-        page.getByRole("option", { name: `No default identity [ops, ${namedNone}]`, exact: true }),
-      )
-      .toBeVisible();
+    const namedNoneLabel = `No default identity [ops, ${namedNone}]`;
+    const namedNoneOption = page.getByRole("option", { name: namedNoneLabel, exact: true });
+    await expect.element(namedNoneOption).toBeVisible();
     const keyLabel = `Release key [deploy, ${id}]`;
     await page.getByRole("option", { name: keyLabel, exact: true }).click();
     await applyAndReopen();
     await expect.element(identity).toHaveTextContent(keyLabel);
     await expect.element(identity).toHaveAccessibleDescription(/Release key/);
     await expect.element(identity).toHaveAttribute("data-value", id);
+
+    await identity.click();
+    await namedNoneOption.click();
+    await applyAndReopen();
+    await expect.element(identity).toHaveAttribute("data-value", namedNone);
+    await expect.element(identity).toHaveTextContent(namedNoneLabel);
+    expect(app.vault.getSnapshot().identities.find((item) => item.id === namedNone)?.name).toBe(
+      "No  default identity",
+    );
 
     await identity.click();
     await expect
