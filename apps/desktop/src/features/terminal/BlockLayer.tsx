@@ -93,7 +93,8 @@ export function BlockLayer({
         style={{ top: top + first * cell, height: (last - first + 1) * cell }}
       />
       {block.firstRow >= 0 && (
-        <section
+        <div
+          role="toolbar"
           className="tm-block-bar"
           aria-label={`Command${block.place ? ` in ${block.place}` : ""}${block.time ? `, ran in ${block.time}` : ""}`}
           style={{ top: top + block.firstRow * cell }}
@@ -125,7 +126,7 @@ export function BlockLayer({
               {done === "output" ? <Check aria-hidden /> : <ScrollMark aria-hidden />}
             </button>
           )}
-        </section>
+        </div>
       )}
     </>
   );

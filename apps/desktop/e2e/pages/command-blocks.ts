@@ -13,9 +13,14 @@ export class CommandBlocksPage {
     this.pane = pane;
   }
 
+  /** The terminal's host, whose padding lies outside the terminal's cells. */
+  get host(): Locator {
+    return this.pane.getByTestId("terminal-host");
+  }
+
   /** The actions of the command block under the pointer. */
   get block(): Locator {
-    return this.pane.getByRole("region", { name: /^Command/u });
+    return this.pane.getByRole("toolbar", { name: /^Command/u });
   }
 
   /** Moves the pointer over the last terminal row that shows `text`. */

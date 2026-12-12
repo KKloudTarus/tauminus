@@ -43,4 +43,13 @@ test("commands typed at marked prompts form blocks with their folder, time and c
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("one");
   await blocks.block.getByRole("button", { name: "Copy command" }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("echo one");
+  // Copying leaves the keys with the terminal.
+  await expect(frame(page).terminalInput).toBeFocused();
+});
+
+test("a click in the pane's padding keeps the keys in the terminal", async ({ page }) => {
+  const box = await commandBlocks(page).host.boundingBox();
+  if (!box) throw new Error("no terminal on screen");
+  await page.mouse.click(box.x + 2, box.y + 2);
+  await expect(frame(page).terminalInput).toBeFocused();
 });
