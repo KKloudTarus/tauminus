@@ -1404,8 +1404,18 @@ mod integrated {
                     // Its deactivate puts back the PS1 it kept in another folder.
                     ("PS1=$S\r", home_name, None),
                     // Text like a mark but for its case, which nocasematch
-                    // matches in [[ ]]: the prompt is still drawn.
-                    ("PS1=\"\\[\\e]133;a\\a\\]$PS1\"\r", home_name, None),
+                    // matches in [[ ]] and ${x//...}: the prompt is still
+                    // drawn, and the text stays in it.
+                    (
+                        "PS1=\"\\[\\e]133;a\\a\\]\\[\\e]133;b\\a\\]$PS1\"\r",
+                        home_name,
+                        None,
+                    ),
+                    (
+                        "echo \"kept=$(printf %s \"$PS1\" | grep -o '133;[ab]' | tr -d '\\n')\"\r",
+                        home_name,
+                        Some("kept=133;a133;b"),
+                    ),
                 ]);
             }
             for (line, name, first) in lines {

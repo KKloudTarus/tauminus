@@ -99,7 +99,12 @@ if [[ $- == *i* && -z ${__tauminus_marks-} ]]; then
             fi
             PS1=${PS1%%"$head"*}$rest
         done
-        PS1=$head$__tauminus_here${PS1//"$__tauminus_end"/}$__tauminus_end
+        # Under nocasematch ${PS1//...} would also take text that is the
+        # end mark but for its case; the cut never does.
+        while rest=${PS1#*"$__tauminus_end"}; [[ $rest != "$PS1" ]]; do
+            PS1=${PS1%%"$__tauminus_end"*}$rest
+        done
+        PS1=$head$__tauminus_here$PS1$__tauminus_end
         export -n PS1
         if [[ -n ${__tauminus_err-} ]]; then
             eval "$__tauminus_err"
