@@ -807,7 +807,7 @@ export class TerminalController {
   #config: TerminalConfig;
   readonly #feed: ConfigFeed;
   readonly #stopConfig: () => void;
-  readonly #copy: ((text: string) => void) | undefined;
+  readonly #copy: ((text: string) => Promise<void>) | undefined;
   readonly #ring: (() => void) | undefined;
   /**
    * The grid size the session last heard. Compared with the terminal's own
@@ -881,8 +881,8 @@ export class TerminalController {
       zmodem?: ZmodemHub;
       /** The Terminal settings for this pane's host; the shipped values without it. */
       config?: ConfigFeed;
-      /** Puts text on the system clipboard, for Copy on select. */
-      copy?: (text: string) => void;
+      /** Writes a selection or command block to the system clipboard. */
+      copy?: (text: string) => Promise<void>;
       /** Plays the bell sound, for a host whose Bell setting is Sound. */
       ring?: () => void;
       /** Backend-enforced OSC 52 clipboard policy gate. */
@@ -1261,7 +1261,9 @@ export class TerminalController {
     this.terminal.onSelectionChange(() => {
       if (!this.#config.copyOnSelect) return;
       const text = this.terminal.getSelection();
-      if (text !== "") this.#copy?.(text);
+      if (text !== "") {
+        this.#copy?.(text).catch((error: unknown) => console.warn("copy failed", error));
+      }
     });
     this.terminal.parser.registerOscHandler(52, (data) => {
       this.#handleOsc52(data);
@@ -3414,16 +3416,13 @@ export class TerminalController {
     return SHELL_KINDS.has(this.#spec.kind) && block ? this.#view(block) : undefined;
   }
 
-  /** Copies a block's command or output: `blank` when it has no text, `failed` without a clipboard. */
+  /** Copies a block's command or output, reporting whether the clipboard accepted the text. */
   async copyBlock(id: number, part: "command" | "output"): Promise<"copied" | "blank" | "failed"> {
     const text = this.#blockText(id, part);
     if (!text?.trim()) return "blank";
-    if (this.#copy) {
-      this.#copy(text);
-      return "copied";
-    }
     try {
-      await navigator.clipboard.writeText(text);
+      if (this.#copy) await this.#copy(text);
+      else await navigator.clipboard.writeText(text);
       return "copied";
     } catch {
       return "failed";

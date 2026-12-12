@@ -451,6 +451,8 @@ export function registerCommands(shell: Workbench): void {
     blank: "Nothing to copy: it is blank",
     failed: "Could not copy to the clipboard",
   };
+  let copyAttempt = 0;
+  let copyNotice: string | undefined;
   for (const [id, label, step] of [
     ["terminal.previousCommand", "Go to previous command", -1],
     ["terminal.nextCommand", "Go to next command", 1],
@@ -486,8 +488,14 @@ export function registerCommands(shell: Workbench): void {
         const controller = shell.activeController();
         const block = controller?.copyTarget;
         if (!controller || !block) return;
+        const attempt = ++copyAttempt;
+        if (copyNotice && shell.hosts.getSnapshot().notice === copyNotice)
+          shell.hosts.dismissNotice();
         const result = await controller.copyBlock(block.id, part);
-        shell.hosts.notify(COPY_SAID[result] ?? done);
+        if (attempt === copyAttempt) {
+          copyNotice = COPY_SAID[result] ?? done;
+          shell.hosts.notify(copyNotice);
+        }
       },
     });
   }

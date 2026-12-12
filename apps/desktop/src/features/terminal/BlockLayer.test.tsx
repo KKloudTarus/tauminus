@@ -56,7 +56,9 @@ async function pane(spec: SessionSpec = SSH) {
   const copied: string[] = [];
   const controller = new TerminalController(sessions, {
     spec,
-    copy: (text) => copied.push(text),
+    copy: async (text) => {
+      copied.push(text);
+    },
   });
   controllers.push(controller);
   const screen = await render(

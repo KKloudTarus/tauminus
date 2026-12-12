@@ -30,6 +30,7 @@ export function BlockLayer({
   const [copied, setCopied] = useState<{ id: number; part: "command" | "output" }>();
   // Each message has its own count, so the same copy again is said again.
   const [said, setSaid] = useState<{ text: string; count: number }>({ text: "", count: 0 });
+  const copyAttempt = useRef(0);
   const wheelRest = useRef(0);
   const pointer = useRef<{ x: number; y: number } | undefined>(undefined);
 
@@ -105,7 +106,11 @@ export function BlockLayer({
 
   const { block, sticky, top = 0, cell = 0 } = shown;
   const copy = (id: number, part: "command" | "output") => {
+    const attempt = ++copyAttempt.current;
+    setCopied(undefined);
+    setSaid((last) => (last.text ? { ...last, text: "" } : last));
     void controller.copyBlock(id, part).then((result) => {
+      if (attempt !== copyAttempt.current) return;
       setCopied(result === "copied" ? { id, part } : undefined);
       const text =
         result === "copied"
