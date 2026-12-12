@@ -90,3 +90,12 @@ profile stay in the folder the pane opened in.
   can change the file, and such a program can change the profile as well.
 - Clearing the screen drops the blocks it blanked, including the command that
   cleared it: `clear && make` shows `make`'s output without a block.
+- PowerShell does not say which part of a failed command failed, so its exit
+  code is a guess from `$LASTEXITCODE` and the error records. Two rare cases
+  are wrong: a cmdlet failing with `-ErrorAction Ignore` after a program
+  failed shows that program's code, and `Get-Item x; cmd /c exit 5` after the
+  same program failed with 5 shows 1.
+- A child shell no longer inherits a `PS1` or `PROMPT_COMMAND` the user
+  exported, and a failing entry of the user's own `PROMPT_COMMAND` does not
+  fire their `ERR` trap right after a failed command. Both are the cost of
+  keeping the hooks to the pane's own shell.
