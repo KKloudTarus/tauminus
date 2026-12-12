@@ -265,7 +265,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libudev-dev \
-            libayatana-appindicator3-dev librsvg2-dev libfuse2 rpm
+            libayatana-appindicator3-dev librsvg2-dev libfuse2 rpm libarchive-tools
 
       # rustup reads rust-toolchain.toml and installs the pinned compiler.
       - name: Install Rust toolchain
@@ -410,7 +410,9 @@ jobs:
             fi
             verify "$stage/deb/$resource" deb
             mkdir "$stage/rpm"
-            if ! (cd "$stage/rpm" && rpm2cpio "$bundle"/rpm/*.rpm | cpio -idm --quiet); then
+            # Ubuntu 22.04's rpm2cpio fails on Tauri's rpm with a shell
+            # arithmetic error; libarchive reads the payload and keeps modes.
+            if ! bsdtar -xpf "$bundle"/rpm/*.rpm -C "$stage/rpm"; then
               echo "rpm: could not unpack $(ls "$bundle"/rpm/*.rpm)" >&2
               exit 1
             fi
