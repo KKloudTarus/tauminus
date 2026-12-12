@@ -430,4 +430,23 @@ describe("the find bar's keys and focus", () => {
       root.style.removeProperty("--terminal-find-active");
     }
   });
+
+  it("keeps what was typed when finding again from the bar, and takes a selection from the terminal", async () => {
+    const { controller, show, field } = await pane();
+    await show("hit other\r\n");
+    controller.terminal.select(0, 0, 3);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    expect(controller.find.state.term).toBe("hit");
+    await vi.waitFor(() => expect(document.activeElement).toBe(field()));
+    await userEvent.keyboard("{Control>}a{/Control}zzz");
+    expect(controller.find.state.term).toBe("zzz");
+    // Find again, from the bar: what was typed stays.
+    controller.openFind();
+    expect(controller.find.state.term).toBe("zzz");
+    // From the terminal, its selection is the term again.
+    controller.terminal.focus();
+    controller.openFind();
+    expect(controller.find.state.term).toBe("hit");
+  });
 });

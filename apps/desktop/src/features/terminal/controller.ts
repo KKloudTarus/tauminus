@@ -3424,10 +3424,14 @@ export class TerminalController {
 
   /**
    * Opens the find bar, or takes the focus back to it. A selection on one
-   * line becomes the term; otherwise the last term stays.
+   * line becomes the term when the bar opens or the terminal has the focus;
+   * otherwise the term stays, so finding again from the bar keeps what was
+   * typed there.
    */
   openFind(): void {
-    const selected = this.terminal.getSelection();
+    const fromTerminal =
+      !this.find.state.open || this.terminal.element?.contains(document.activeElement) === true;
+    const selected = fromTerminal ? this.terminal.getSelection() : "";
     const taken =
       selected && !/[\r\n]/u.test(selected) && selected.length <= MAX_FIND_SELECTION
         ? selected
