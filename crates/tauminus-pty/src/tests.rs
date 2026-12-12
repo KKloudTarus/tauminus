@@ -1342,12 +1342,13 @@ mod integrated {
     /// one still has it, and a cd there is seen. A host name the app would
     /// not take is left out, and a virtualenv's PS1, which keeps a copy of
     /// the marks and exports it, leaves no old report and passes none on.
+    /// Text that is a mark but for its case is left alone.
     #[tokio::test]
     async fn a_prompt_reports_its_folder_after_a_line_that_ran_nothing() {
         // Each shell, its arguments, and the .bashrc its home has.
         let mut shells: Vec<(String, &[&str], &str)> = Vec::new();
         if let Some(bash) = bash() {
-            shells.push((bash, &["-i"], "HOSTNAME=my_box\n"));
+            shells.push((bash, &["-i"], "HOSTNAME=my_box\nshopt -s nocasematch\n"));
         }
         let plain = if cfg!(windows) { GIT_BASH } else { "/bin/bash" };
         if Path::new(plain).exists() {
@@ -1398,6 +1399,9 @@ mod integrated {
                     ),
                     // Its deactivate puts back the PS1 it kept in another folder.
                     ("PS1=$S\r", home_name, None),
+                    // Text like a mark but for its case, which nocasematch
+                    // matches in [[ ]]: the prompt is still drawn.
+                    ("PS1=\"\\[\\e]133;a\\a\\]$PS1\"\r", home_name, None),
                 ]);
             }
             for (line, name, first) in lines {
