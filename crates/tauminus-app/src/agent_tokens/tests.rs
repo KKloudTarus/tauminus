@@ -1291,7 +1291,7 @@ async fn confirmed_question(probed: ExecOutput) -> (OtherUsers, String) {
 }
 
 /// One login from the same address twice, as `who` lists it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SHARED_LOGIN: &[(&str, &str)] = &[
     (
         "who",
