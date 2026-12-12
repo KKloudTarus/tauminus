@@ -914,7 +914,7 @@ export class SavedWorkspaces {
 
   #switchingNamed = false;
 
-  async openNamedWorkspace(id: string): Promise<void> {
+  async openNamedWorkspace(id: string): Promise<boolean> {
     if (this.#switchingNamed) throw new Error("Another workspace is opening.");
     this.#switchingNamed = true;
     try {
@@ -923,7 +923,7 @@ export class SavedWorkspaces {
       const loaded = await client.loadNamed(id);
       if (loaded.failedTabs.length) throw new Error(loaded.failedTabs[0]!.why);
       await this.#drainWorkspace?.();
-      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return false;
       this.#planNamedSwitch(loaded);
       const opening: Promise<void>[] = [];
       this.#app.workspace.forEachTerminal((terminal) =>
@@ -947,7 +947,7 @@ export class SavedWorkspaces {
             this.#app.tabs.showTab(tab.id);
             this.#app.workspace.focusPane(pending);
             this.#app.toast("Answer the SSH prompt, then open the workspace again.");
-            return;
+            return false;
           }
         }
         throw error;
@@ -961,7 +961,7 @@ export class SavedWorkspaces {
       const failure = outcomes.find((outcome) => outcome.status === "rejected");
       if (failure)
         throw new Error(`Could not detach the current session: ${messageOf(failure.reason)}`);
-      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return false;
       // A process can exit or a tab can change while the backend detaches its client.
       for (
         let pending = this.#app.terminalInput.broadcast.clearForLayoutChange();
@@ -970,7 +970,8 @@ export class SavedWorkspaces {
       ) {
         // oxlint-disable-next-line no-await-in-loop -- a pane may rejoin while a previous removal is pending.
         await pending;
-        if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+        if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open")
+          return false;
       }
       const reuse = this.#planNamedSwitch(loaded);
       this.#stopSaving?.();
@@ -980,9 +981,7 @@ export class SavedWorkspaces {
       if (result.saving) this.#startSaving(client);
       this.#app.start.setRestore({ kind: "open" });
       this.closeStart(false);
-      // The dialog's opener belonged to the outgoing layout. Focus the new
-      // terminal after the dialog closes and its view mounts.
-      this.#app.focusActivePane();
+      return true;
     } finally {
       this.#switchingNamed = false;
     }
