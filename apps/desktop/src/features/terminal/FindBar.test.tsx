@@ -494,4 +494,21 @@ describe("the find bar's keys and focus", () => {
       await screen.unmount();
     }
   });
+
+  it("stops finding while its pane is out of sight, and finds again when it shows", async () => {
+    const { controller, show, field, count } = await pane();
+    await show("hit\r\n");
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    controller.setUnseen(true);
+    expect(controller.find.held).toBe(0);
+    await show("hit again\r\n");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(controller.find.state.count).toBe(1);
+    controller.setUnseen(false);
+    await vi.waitFor(() => expect(controller.find.state.count).toBe(2));
+    expect(controller.find.held).toBe(2);
+  });
 });

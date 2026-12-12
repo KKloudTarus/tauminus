@@ -335,15 +335,16 @@ export class TerminalFind {
     this.#draw();
   }
 
-  /** The pane is shown (true) or hidden: a hidden pane's find waits, and draws again when shown. */
+  /**
+   * The pane is shown (true) or out of sight: a hidden pane's find waits,
+   * holding no decorations, and draws again when shown.
+   */
   setAttached(attached: boolean): void {
     if (attached === this.#attached) return;
     this.#attached = attached;
     this.#syncListening();
-    if (attached && this.#state.open) {
-      this.#clear();
-      this.#search("keep", false);
-    }
+    this.#clear();
+    if (attached && this.#state.open) this.#search("keep", false);
   }
 
   /** Whether the bar should take the focus for `request`; true once per request. */

@@ -115,6 +115,7 @@ const IMPORTS = {
 
 const NO_TAB = "No tab is open";
 const NO_TERMINAL = "No terminal is open";
+const COVERED = "The open file covers the terminal";
 
 /** `undefined` when `have` is there, else the reason a command that needs it cannot run. */
 const missing = (have: unknown, what: string) =>
@@ -495,7 +496,8 @@ export function registerCommands(shell: Workbench): void {
     "Terminal & agents",
     ["search", "find", "match"],
     () => shell.activeController()?.openFind(),
-    needTerminal,
+    // Not into a pane out of sight under the editor.
+    () => (shell.workAreaCovered() ? COVERED : needTerminal()),
   );
   for (const [id, label, step] of [
     ["terminal.zoomIn", "Increase terminal font size", 1],

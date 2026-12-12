@@ -676,6 +676,26 @@ describe("maximise and restore", () => {
     expect(document.querySelector("[data-hidden-mark]")).toBeNull();
   });
 
+  it("stops the find of a hidden pane until the panes show again", async () => {
+    const { app, left, right } = await maximisedSplit();
+    const hidden = app.workspace.terminal(left)!;
+    const write = (text: string) => new Promise<void>((done) => hidden.terminal.write(text, done));
+    await write("hit\r\n");
+    hidden.find.open("hit");
+    await expect.poll(() => hidden.find.state.count).toBe(1);
+    // The bar took the focus to its pane: the other one is the one to fill the tab.
+    app.workspace.focusPane(right);
+    app.tabs.toggleMaximize();
+    await expect.poll(() => section(left).hasAttribute("inert")).toBe(true);
+    // Its highlights go with it, and output finds nothing new.
+    expect(hidden.find.held).toBe(0);
+    await write("hit again\r\n");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(hidden.find.state.count).toBe(1);
+    app.tabs.toggleMaximize();
+    await expect.poll(() => hidden.find.state.count).toBe(2);
+  });
+
   it("counts new output in hidden panes apart from what needs the user", () => {
     expect(hiddenLabel("unread", 2)).toBe("New output in 2 hidden panes");
     expect(hiddenLabel("error", 2)).toBe("2 hidden panes need you");
@@ -936,5 +956,35 @@ describe("a project with no tab", () => {
     await userEvent.keyboard(" ");
     await expect.element(page.getByRole("menu", { name: /new tab/i })).toBeVisible();
     expect(app.workspace.getSnapshot().tabs).toHaveLength(0);
+  });
+});
+
+describe("panes under a view", () => {
+  it("stop their find while covered, and find again when shown", async () => {
+    const { app } = setup();
+    await app.projects.load();
+    const home = app.projects.getSnapshot().projects.find((p) => p.id === "home")!;
+    expect(app.tabs.newTerminalIn(home).ok).toBe(true);
+    const shown = (covered: boolean) => (
+      <div style={{ width: 900, height: 500 }}>
+        <PaneTree workspace={app.workspace} tab={tab(app)} shell={app} covered={covered} />
+      </div>
+    );
+    const view = await render(shown(false));
+    await running(app);
+    const controller = app.workspace.terminal(tab(app).focused)!;
+    const write = (text: string) =>
+      new Promise<void>((done) => controller.terminal.write(text, done));
+    await write("hit\r\n");
+    controller.find.open("hit");
+    await expect.poll(() => controller.find.state.count).toBe(1);
+    await expect.poll(() => controller.find.held).toBe(1);
+    await view.rerender(shown(true));
+    expect(controller.find.held).toBe(0);
+    await write("hit again\r\n");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(controller.find.state.count).toBe(1);
+    await view.rerender(shown(false));
+    await expect.poll(() => controller.find.state.count).toBe(2);
   });
 });

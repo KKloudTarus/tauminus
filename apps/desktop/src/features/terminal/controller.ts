@@ -3748,7 +3748,21 @@ export class TerminalController {
       this.#started = true;
       this.#open();
     }
-    this.find.setAttached(true);
+    this.#syncFind();
+  }
+
+  /** The pane is out of sight (true), as a maximised tab's other pane or under the editor. */
+  setUnseen(unseen: boolean): void {
+    if (unseen === this.#unseen) return;
+    this.#unseen = unseen;
+    this.#syncFind();
+  }
+
+  #unseen = false;
+
+  /** The find runs while the terminal is in the page and in sight. */
+  #syncFind(): void {
+    this.find.setAttached(this.#host !== undefined && !this.#unseen);
   }
 
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.

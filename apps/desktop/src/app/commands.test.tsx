@@ -297,6 +297,18 @@ describe("the shell's commands", () => {
     expect(app.commands.run("pane.splitRight")).toEqual({ status: "ran" });
   });
 
+  it("finds in no terminal while the open file covers it", () => {
+    const app = bare();
+    app.commands.run("tab.new");
+    expect(app.commands.unavailableReason("terminal.find")).toBeUndefined();
+    const uncover = app.coverWorkArea(() => true);
+    expect(app.commands.unavailableReason("terminal.find")).toBe(
+      "The open file covers the terminal",
+    );
+    uncover();
+    expect(app.commands.unavailableReason("terminal.find")).toBeUndefined();
+  });
+
   it("requires a split tab to switch between maximised and restored panes", () => {
     const app = bare();
     const id = "pane.maximize";
