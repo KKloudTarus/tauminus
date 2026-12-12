@@ -330,6 +330,10 @@ esac
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one reservation from launch through shutdown ack to confirmed termination"
+)]
 async fn a_shutdown_ack_keeps_an_expired_reservation_until_ec2_confirms_termination() {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
@@ -564,6 +568,10 @@ fn console_pin_is_immutable_and_the_config_requires_it() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
 fn openssh_resolves_the_generated_config_and_finds_the_console_key() {
     let dir = Scratch::new();
     let m = Receipt {
@@ -1168,6 +1176,10 @@ message: A n2-standard-2 VM instance is currently unavailable in the us-central1
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one refused, lost and recovered create against the same ledger"
+)]
 async fn a_lost_google_create_response_recovers_the_owned_vm_without_a_second_paid_request() {
     let dir = Scratch::new();
     let start = google_launch_fixture(&dir.0);
@@ -1184,7 +1196,7 @@ async fn a_lost_google_create_response_recovers_the_owned_vm_without_a_second_pa
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(ledger.join("reservations.json")).unwrap())
                 .unwrap();
-        assert!(saved["reservations"].as_array().unwrap().is_empty());
+        assert_eq!(saved["reservations"], serde_json::json!([]));
     }
     std::fs::remove_file(dir.0.join("deny")).unwrap();
     let denied_labels = std::fs::read_to_string(dir.0.join("labels")).unwrap();

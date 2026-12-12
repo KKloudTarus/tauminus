@@ -153,13 +153,8 @@ async fn owner(pid: u32, server: SocketAddr, client: SocketAddr) -> bool {
         match a.ip() {
             IpAddr::V4(ip) => write!(s, "{:08X}", u32::from_ne_bytes(ip.octets())).unwrap(),
             IpAddr::V6(ip) => {
-                for word in ip.octets().chunks_exact(4) {
-                    write!(
-                        s,
-                        "{:08X}",
-                        u32::from_ne_bytes(word.try_into().expect("IPv6 word"))
-                    )
-                    .unwrap();
+                for word in ip.octets().as_chunks::<4>().0 {
+                    write!(s, "{:08X}", u32::from_ne_bytes(*word)).unwrap();
                 }
             }
         }

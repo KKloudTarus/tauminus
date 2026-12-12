@@ -759,6 +759,10 @@ fn launch_postponed_installer(manifest: &StagedManifest, bytes: &[u8]) -> Result
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "shares the Windows signature, where launching the installer can fail"
+)]
 fn launch_postponed_installer(_manifest: &StagedManifest, _bytes: &[u8]) -> Result<(), String> {
     // macOS and Linux install directly to disk during `update_install` without
     // restarting, so postponed updates take effect automatically on next start.

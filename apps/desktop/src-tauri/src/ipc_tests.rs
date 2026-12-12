@@ -1370,7 +1370,12 @@ fn chosen_ssh_alias_reaches_the_saved_book_without_the_vault_credentials() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one hook through install, refused removals and a final removal"
+)]
 fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
+    use std::os::unix::fs::PermissionsExt as _;
     use tauminus_agents::config_entry::{Answer, Change, ConfigEntry, Consent};
     use tauminus_domain::{HostRef, agent_launch::AgentCli};
     let Some((app, dir)) = app_with_saved_credentials(
@@ -1420,7 +1425,6 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), ambiguous);
     assert_eq!(list().as_array().unwrap().len(), 1);
     std::fs::write(&file, format!("{original}later = user")).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
     let held = file.with_extension("held");
     std::fs::rename(&file, &held).unwrap();
