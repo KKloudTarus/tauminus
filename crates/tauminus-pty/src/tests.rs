@@ -108,6 +108,7 @@ fn shell(program: &str, args: &[&str]) -> LocalShell {
         args: args.iter().map(ToString::to_string).collect(),
         cwd: None,
         env: Vec::new(),
+        integration: false,
     }
 }
 
@@ -433,6 +434,29 @@ mod windows {
     use super::*;
     use tauminus_app::ports::TestOutcome;
 
+    /// MSYS2's and Cygwin's profile stay in the folder asked for only when
+    /// told to; other shells are not told anything.
+    #[test]
+    fn a_posix_shell_port_is_told_to_stay_in_its_folder() {
+        let at = |program: &str, cwd: Option<&str>| {
+            let mut spec = shell(program, &["-l"]);
+            spec.cwd = cwd.map(Into::into);
+            command_for(&spec)
+                .get_env("CHERE_INVOKING")
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            at(r"C:\msys64\usr\bin\bash.exe", Some(r"C:\work")),
+            Some("1".into())
+        );
+        assert_eq!(
+            at(r"C:\cygwin64\bin\ZSH.EXE", Some(r"C:\work")),
+            Some("1".into())
+        );
+        assert_eq!(at(r"C:\msys64\usr\bin\bash.exe", None), None);
+        assert_eq!(at("powershell.exe", Some(r"C:\work")), None);
+    }
+
     /// What a command typed in the shell runs shows as its foreground,
     /// which is how a plain shell running `claude` gets Claude Code's mark.
     #[tokio::test]
@@ -468,6 +492,60 @@ mod windows {
         .expect("ping shows in front of the shell");
         assert_eq!(seen, Foreground::Running);
         terminator.kill();
+    }
+
+    /// A launcher can start the app ignoring Ctrl+C, which its shells would
+    /// inherit. Ctrl+C typed in the terminal still stops the running program.
+    #[tokio::test]
+    #[expect(
+        unsafe_code,
+        reason = "the test starts ignoring Ctrl+C, as the app's launcher can"
+    )]
+    async fn ctrl_c_stops_a_program_even_when_the_app_was_started_ignoring_it() {
+        // SAFETY: a null handler with TRUE only sets this process's
+        // ignore-Ctrl+C flag; no callback is registered.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1) };
+        let mut handle = NativePtyLauncher
+            .launch(&shell("cmd.exe", &["/D", "/Q"]), TerminalSize::default())
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut started = false;
+        let mut interrupted_at = None;
+        let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let Some(TerminalEvent::Output(chunk)) = handle.events.recv().await else {
+                    panic!("the shell ended: {}", String::from_utf8_lossy(&seen));
+                };
+                if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = handle
+                        .input
+                        .send(TerminalInput::Data(b"\x1b[1;1R".to_vec()))
+                        .await;
+                }
+                seen.extend(chunk);
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                if !started && text.contains('>') {
+                    started = true;
+                    let ping = b"ping -n 30 127.0.0.1\r".to_vec();
+                    handle.input.send(TerminalInput::Data(ping)).await.unwrap();
+                } else if interrupted_at.is_none() && text.matches("Reply from").count() >= 2 {
+                    interrupted_at = Some(seen.len());
+                    let ctrl_c = TerminalInput::Data(vec![3]);
+                    handle.input.send(ctrl_c).await.unwrap();
+                } else if let Some(at) = interrupted_at
+                    && String::from_utf8_lossy(&seen[at..]).contains("Control-C")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        handle.terminator.kill();
+        assert!(
+            stopped.is_ok(),
+            "ping went on after Ctrl+C: {}",
+            String::from_utf8_lossy(&seen)
+        );
     }
 
     #[tokio::test]
@@ -737,4 +815,480 @@ fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input(
     assert_eq!(&final_bytes, b"end");
     drop(sender);
     worker.join().unwrap();
+}
+
+/// Shells started with [`IntegratedPtyLauncher`] mark their prompts and
+/// commands on a real PTY, after the user's own startup files.
+mod integrated {
+    use std::path::Path;
+
+    use super::*;
+
+    const START: Duration = Duration::from_secs(30);
+    const PROMPT_END: &[u8] = b"\x1b]133;B\x07";
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Reads output into `seen` until `needle` arrives, answering the cursor
+    /// queries `ConPTY` sends before it draws.
+    async fn read_to(handle: &mut TerminalStream, needle: &[u8], seen: &mut Vec<u8>) {
+        let found = tokio::time::timeout(START, async {
+            while find(seen, needle).is_none() {
+                match handle.events.recv().await {
+                    Some(TerminalEvent::Output(chunk)) => {
+                        if find(&chunk, b"\x1b[6n").is_some() {
+                            let _ = handle
+                                .input
+                                .send(TerminalInput::Data(b"\x1b[1;1R".to_vec()))
+                                .await;
+                        }
+                        seen.extend(chunk);
+                    }
+                    other => panic!("expected {needle:?}, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(
+            found.is_ok(),
+            "timed out waiting for {:?}; got {:?}",
+            String::from_utf8_lossy(needle),
+            String::from_utf8_lossy(seen)
+        );
+    }
+
+    /// Runs `line` at the prompt and returns what it printed through the
+    /// end of its command, which must carry `status`.
+    async fn run(handle: &mut TerminalStream, line: &str, status: i32) -> Vec<u8> {
+        handle
+            .input
+            .send(TerminalInput::Data(format!("{line}\r").into_bytes()))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let end = format!("\x1b]133;D;{status}\x07");
+        read_to(handle, end.as_bytes(), &mut seen).await;
+        let started = find(&seen, b"\x1b]133;C\x07").expect("the command start is marked");
+        assert!(started < find(&seen, end.as_bytes()).unwrap());
+        read_to(handle, PROMPT_END, &mut seen).await;
+        seen
+    }
+
+    fn launcher(dir: &Path) -> IntegratedPtyLauncher {
+        IntegratedPtyLauncher::new(ShellIntegration::new(dir.join("shell-integration")))
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_does_not_ask_starts_as_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let args: &[&str] = if cfg!(windows) {
+            &["/D", "/C", "exit 0"]
+        } else {
+            &["-c", "exit 0"]
+        };
+        let handle = launcher(dir.path())
+            .launch(&shell(program, args), TerminalSize::default())
+            .unwrap();
+        drop(handle);
+        assert!(!dir.path().join("shell-integration").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_marks_its_prompts_and_commands_through_conpty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let program = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut spec = shell(&program, &["-NoLogo", "-NoProfile"]);
+        spec.integration = true;
+        spec.cwd = Some(dir.path().to_owned());
+        let mut handle = launcher(dir.path())
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let mut seen = Vec::new();
+        read_to(&mut handle, PROMPT_END, &mut seen).await;
+        assert!(find(&seen, b"\x1b]133;A\x07").is_some());
+        assert!(find(&seen, b"\x1b]7;file://").is_some());
+        assert!(
+            find(
+                &seen,
+                b"\x1b]1337;ShellIntegrationVersion=1;shell=powershell\x07"
+            )
+            .is_some()
+        );
+        run(&mut handle, "cmd /c exit 3", 3).await;
+        run(&mut handle, "Write-Output ok", 0).await;
+        handle.terminator.kill();
+    }
+
+    /// Git Bash as the app starts it (`-l`): its own programs on PATH, its
+    /// folders by their Windows names, even /tmp, and still running after a
+    /// failed list under set -e. Skipped where Git is not installed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn git_bash_reports_windows_folders_and_keeps_running() {
+        let program = r"C:\Program Files\Git\bin\bash.exe";
+        if !Path::new(program).exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = shell(program, &["-l"]);
+        spec.integration = true;
+        spec.cwd = Some(dir.path().to_owned());
+        let mut handle = launcher(dir.path())
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        read_to(&mut handle, PROMPT_END, &mut Vec::new()).await;
+        let out = run(&mut handle, "type -p tr", 0).await;
+        assert!(
+            find(&out, b"/usr/bin/tr").is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let out = run(&mut handle, "cd /tmp", 0).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("\x1b]7;file://") && text.contains("/C:/"),
+            "{text}"
+        );
+        let out = run(&mut handle, "cd /c/Windows", 0).await;
+        assert!(String::from_utf8_lossy(&out).contains("/C:/Windows\x07"));
+        run(&mut handle, "set -e; [ -f /nope ] && echo y", 1).await;
+        let out = run(&mut handle, "echo alive", 0).await;
+        assert!(find(&out, b"alive").is_some());
+        handle.terminator.kill();
+    }
+
+    /// A profile that turns strict mode on and has its own prompt, which
+    /// reads the command's `$?` and `$LASTEXITCODE`: the script still marks
+    /// every command, a program that fails with the same code twice has it
+    /// both times, and a cmdlet that fails after it is a failure of its
+    /// own, not the program's code again.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_keeps_a_strict_profile_and_its_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("it\u{2019}s.ps1");
+        std::fs::write(&script, include_str!("integration/powershell.ps1")).unwrap();
+        let path = script
+            .to_str()
+            .unwrap()
+            .replace('\u{2019}', "\u{2019}\u{2019}");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let program = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let profile = format!(
+            "Set-StrictMode -Version Latest; \
+             function prompt {{ \"[ok=$? code=$(Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore)] \" }}; \
+             . ([scriptblock]::Create([IO.File]::ReadAllText('{path}')))"
+        );
+        let spec = shell(
+            &program,
+            &["-NoLogo", "-NoProfile", "-NoExit", "-Command", &profile],
+        );
+        let mut handle = NativePtyLauncher
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let mut seen = Vec::new();
+        read_to(&mut handle, PROMPT_END, &mut seen).await;
+        let text = String::from_utf8_lossy(&seen);
+        assert!(!text.contains("cannot be retrieved"), "{text}");
+        assert!(text.contains("[ok=True code=] "), "{text}");
+        let after = run(&mut handle, "cmd /c exit 5", 5).await;
+        assert!(String::from_utf8_lossy(&after).contains("[ok=False code=5] "));
+        run(&mut handle, "cmd /c exit 5", 5).await;
+        let after = run(&mut handle, "Get-Item C:\\no-such-folder-here", 1).await;
+        assert!(String::from_utf8_lossy(&after).contains("[ok=False code=5] "));
+        // Windows PowerShell keeps a redirected program's errors as records.
+        run(&mut handle, "cmd /c \"echo e 1>&2 & exit 5\" 2>$null", 5).await;
+        run(&mut handle, "Write-Output ok", 0).await;
+        handle.terminator.kill();
+    }
+
+    fn home_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = home.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        home
+    }
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped shell test says which shell is missing"
+    )]
+    fn installed(candidates: &[&str]) -> Option<String> {
+        let found = candidates
+            .iter()
+            .find(|p| Path::new(p).exists())
+            .map(ToString::to_string);
+        if found.is_none() {
+            // CI installs them: a missing one there is a failure, not a skip.
+            assert!(
+                std::env::var_os("TAUMINUS_REQUIRE_SHELLS").is_none(),
+                "none of {candidates:?} is installed"
+            );
+            eprintln!("skipped: none of {candidates:?} is installed");
+        }
+        found
+    }
+
+    /// Starts `program` with integration in `home`, at its first prompt.
+    async fn start(
+        program: &str,
+        args: &[&str],
+        home: &Path,
+        extra: &[(&str, &str)],
+    ) -> TerminalStream {
+        let mut spec = shell(program, args);
+        spec.integration = true;
+        spec.cwd = Some(home.to_owned());
+        spec.env = [("HOME", home.to_str().unwrap())]
+            .iter()
+            .chain(extra)
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let mut handle = launcher(home)
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        read_to(&mut handle, PROMPT_END, &mut Vec::new()).await;
+        handle
+    }
+
+    /// Starts `program` with `args` in `home` and checks that the user's
+    /// files ran, that commands are marked with their status, and that
+    /// `line` prints `expected`.
+    #[cfg(unix)]
+    async fn check(
+        program: &str,
+        args: &[&str],
+        home: &Path,
+        extra: &[(&str, &str)],
+        (line, expected): (&str, &str),
+    ) {
+        let mut spec = shell(program, args);
+        spec.integration = true;
+        spec.cwd = Some(home.to_owned());
+        spec.env = [("HOME", home.to_str().unwrap())]
+            .iter()
+            .chain(extra)
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let mut handle = launcher(home)
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let mut seen = Vec::new();
+        read_to(&mut handle, PROMPT_END, &mut seen).await;
+        assert!(find(&seen, b"\x1b]133;A\x07").is_some());
+        assert!(find(&seen, b"\x1b]7;file://").is_some());
+        let name = Path::new(program).file_name().unwrap().to_str().unwrap();
+        let named = format!("\x1b]1337;ShellIntegrationVersion=1;shell={name}\x07");
+        assert!(find(&seen, named.as_bytes()).is_some());
+        let out = run(&mut handle, "echo rc=$FROM_RC", 0).await;
+        assert!(
+            find(&out, b"rc=yes").is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        run(&mut handle, "false", 1).await;
+        let out = run(&mut handle, line, 0).await;
+        assert!(
+            find(&out, expected.as_bytes()).is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        handle.terminator.kill();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_reads_the_users_login_files_and_marks_commands() {
+        // Only a login shell reads .bash_profile; the user's prompt command
+        // still runs.
+        let home = home_with(&[
+            (
+                ".bash_profile",
+                "export FROM_RC=yes\nPROMPT_COMMAND='mine=1;'\n",
+            ),
+            (".bashrc", "export FROM_RC=no\n"),
+        ]);
+        let line = "echo \"pc=$PROMPT_COMMAND\"";
+        check("/bin/bash", &["-l"], home.path(), &[], (line, "mine=1;")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_reads_the_users_files_and_hands_zdotdir_back() {
+        let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) else {
+            return;
+        };
+        let home = home_with(&[
+            (".zshenv", "export ZDOTDIR=$HOME/conf\n"),
+            ("conf/.zshrc", "export FROM_RC=yes\nPS1='me%# '\n"),
+        ]);
+        // The user's ZDOTDIR, where their .zshenv put it, and a login shell.
+        let conf = format!("zd={}/conf:on", home.path().display());
+        let line = "echo zd=$ZDOTDIR:${options[login]}";
+        check(&zsh, &["-l"], home.path(), &[], (line, &conf)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fish_3_reads_the_users_config_and_marks_commands() {
+        let Some(fish) = installed(&["/usr/bin/fish", "/bin/fish"]) else {
+            return;
+        };
+        let home = home_with(&[(".config/fish/config.fish", "set -gx FROM_RC yes\n")]);
+        let line = "status is-login; and echo login=yes";
+        check(
+            &fish,
+            &["-l"],
+            home.path(),
+            &[("XDG_CONFIG_HOME", "")],
+            (line, "login=yes"),
+        )
+        .await;
+    }
+
+    /// A failed `&&` list leaves a failed status without ending a shell
+    /// under set -e; the hooks that keep that status must not end it
+    /// either. zsh also has nounset on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_that_exits_on_errors_keeps_running() {
+        let home = home_with(&[
+            (".bashrc", "set -eu\n"),
+            (".zshrc", "setopt err_exit nounset\n"),
+        ]);
+        let mut shells = vec![("/bin/bash".to_owned(), "[ -f /nope ] && echo y")];
+        if let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) {
+            shells.push((zsh, "[[ -f /nope ]] && echo y"));
+        }
+        for (program, failing) in shells {
+            let mut handle = start(&program, &["-i"], home.path(), &[]).await;
+            run(&mut handle, failing, 1).await;
+            let out = run(&mut handle, "echo alive", 0).await;
+            assert!(find(&out, b"alive").is_some(), "{program}");
+            handle.terminator.kill();
+        }
+    }
+
+    /// Without promptvars, bash would print PS0 as written: it is left
+    /// alone, and the prompts are still marked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_without_promptvars_prints_nothing_of_the_script() {
+        let home = home_with(&[(".bashrc", "shopt -u promptvars\nPS1='$ '\n")]);
+        let mut handle = start("/bin/bash", &["-i"], home.path(), &[]).await;
+        handle
+            .input
+            .send(TerminalInput::Data(b"echo hi\r".to_vec()))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        read_to(&mut handle, PROMPT_END, &mut seen).await;
+        let text = String::from_utf8_lossy(&seen);
+        assert!(text.contains("hi") && !text.contains("tauminus"), "{text}");
+        handle.terminator.kill();
+    }
+
+    /// A system file read while ZDOTDIR is the app's folder (macOS
+    /// /etc/zshrc) puts the history there; it goes back to the user's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_keeps_the_history_in_the_users_folder() {
+        let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) else {
+            return;
+        };
+        let home = home_with(&[(".zshrc", "export FROM_RC=yes\n")]);
+        let ours = home.path().join("shell-integration/zsh/.zsh_history");
+        let expected = format!("hf={}/.zsh_history", home.path().display());
+        check(
+            &zsh,
+            &["-l"],
+            home.path(),
+            &[("HISTFILE", ours.to_str().unwrap())],
+            ("echo hf=$HISTFILE", &expected),
+        )
+        .await;
+    }
+
+    /// zsh gives each precmd hook the command's status itself: a user's
+    /// ZERR trap fires once for a failed command, and a shell started from
+    /// the pane does not inherit the marked prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_leaves_the_users_trap_and_children_alone() {
+        let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) else {
+            return;
+        };
+        let home = home_with(&[(
+            ".zshrc",
+            "TRAPZERR() { echo ZERR-TRAP }\nexport PS1='[rc=%?] %# '\n",
+        )]);
+        let mut handle = start(&zsh, &["-i"], home.path(), &[]).await;
+        let out = run(&mut handle, "false", 1).await;
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.matches("ZERR-TRAP").count(), 1, "{text}");
+        assert!(text.contains("[rc=1] "), "{text}");
+        let out = run(&mut handle, "printenv PS1; echo kid=$?", 0).await;
+        assert!(
+            find(&out, b"kid=1").is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        handle.terminator.kill();
+    }
+
+    /// bash where every platform has one: Git Bash on Windows, when Git is
+    /// installed.
+    fn bash() -> Option<&'static str> {
+        let program = if cfg!(windows) {
+            r"C:\Program Files\Git\bin\bash.exe"
+        } else {
+            "/bin/bash"
+        };
+        Path::new(program).exists().then_some(program)
+    }
+
+    /// A user's ERR trap fires once for a failed command, and their prompt
+    /// command and PS1 still see its status; a bash started from the pane
+    /// inherits none of the hooks, which it would run without having them.
+    #[tokio::test]
+    async fn bash_leaves_the_users_trap_prompt_and_children_alone() {
+        let Some(bash) = bash() else {
+            return;
+        };
+        let home = home_with(&[(
+            ".bash_profile",
+            "export PROMPT_COMMAND='seen=$?'\nexport PS1='[rc=$?] $ '\ntrap 'echo ERR-TRAP' ERR\n",
+        )]);
+        let mut handle = start(bash, &["-l"], home.path(), &[]).await;
+        // Twice: the trap set aside for the first prompt is back for the next.
+        for _ in 0..2 {
+            let out = run(&mut handle, "false", 1).await;
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(text.matches("ERR-TRAP").count(), 1, "{text}");
+            assert!(text.contains("[rc=1] $ "), "{text}");
+        }
+        let out = run(&mut handle, "echo \"seen=$seen\"", 0).await;
+        assert!(
+            find(&out, b"seen=1").is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let kid = "bash -c 'echo \"kid=[${PROMPT_COMMAND-}|${PS0-}|${PS1-}]\"'";
+        let out = run(&mut handle, kid, 0).await;
+        assert!(
+            find(&out, b"kid=[||]").is_some(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        handle.terminator.kill();
+    }
 }
