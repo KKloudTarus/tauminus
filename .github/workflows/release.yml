@@ -417,7 +417,9 @@ jobs:
               cp target/release/bundle/msi/*.msi target/release/bundle/nsis/*-setup.exe "$out/" ;;
             macOS)
               COPYFILE_DISABLE=1 tar -czf "$out/Tauminus_${version}_universal.app.tar.gz" \
-                -C target/universal-apple-darwin/release/bundle/macos Tauminus.app ;;
+                -C target/universal-apple-darwin/release/bundle/macos Tauminus.app
+              # Not an update bundle: the signer leaves it, and people install from it.
+              cp target/universal-apple-darwin/release/bundle/dmg/*.dmg "$out/" ;;
           esac
           ls -l "$out"
 
@@ -437,6 +439,9 @@ jobs:
     name: Sign updates
     needs: build
     runs-on: ubuntu-24.04
+    env:
+      DOWNLOAD_HOST: download.kkloudtarus.net
+      DOWNLOAD_BUCKET: tauminus-releases
     environment: ${{ github.ref_type == 'tag' && 'release' || 'updates-dry-run' }}
     permissions:
       contents: write # attaches the signatures and latest.json to the draft release
@@ -467,23 +472,49 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           target/debug/xtask updater-sign "$RUNNER_TEMP/updates" --version "${TAG#v}" \
-            --base-url "https://github.com/$REPO/releases/download/$TAG" \
+            --base-url "https://$DOWNLOAD_HOST/tauminus/$TAG" \
             --notes "$RUNNER_TEMP/notes.txt"
 
       - name: Sign with a key made for this run
         if: github.ref_type != 'tag'
-        env:
-          REPO: ${{ github.repository }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           target/debug/xtask updater-sign "$RUNNER_TEMP/updates" --version "$version" \
-            --base-url "https://github.com/$REPO/releases/download/v$version" --dry-run
+            --base-url "https://$DOWNLOAD_HOST/tauminus/v$version" --dry-run
           cat "$RUNNER_TEMP/updates/latest.json"
+
+      # The bundles go to the download host (Cloudflare R2), which serves
+      # them faster than GitHub in the region most users are in; latest.json
+      # names them there. latest.json itself is read from the release, so
+      # the app sees nothing until the maintainer publishes the draft.
+      - name: Upload to the download host
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          # A tag's files never change once uploaded: refuse to overwrite them.
+          # A rerun after a failed upload needs the folder emptied by hand.
+          if aws s3 ls "s3://$DOWNLOAD_BUCKET/tauminus/$TAG/" | grep -q .; then
+            echo "s3://$DOWNLOAD_BUCKET/tauminus/$TAG/ already holds files;" \
+              "empty it before running again" >&2
+            exit 1
+          fi
+          aws s3 cp "$RUNNER_TEMP/updates" "s3://$DOWNLOAD_BUCKET/tauminus/$TAG/" \
+            --recursive --only-show-errors \
+            --cache-control "public, max-age=31536000, immutable"
+          # Each file must be readable where latest.json says it is.
+          for file in "$RUNNER_TEMP"/updates/*; do
+            url="https://$DOWNLOAD_HOST/tauminus/$TAG/$(basename "$file")"
+            curl --fail --silent --show-error --head --retry 5 --retry-all-errors "$url" > /dev/null
+          done
 
       - name: Attach to the draft release
         if: github.ref_type == 'tag'
