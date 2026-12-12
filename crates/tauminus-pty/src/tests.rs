@@ -738,6 +738,10 @@ mod windows {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
 fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input() {
     use std::fs::OpenOptions;
     use std::process::Command;
