@@ -138,6 +138,41 @@ async fn os_probe_reads_only_the_literal_linux_id_and_keeps_uname_facts() {
     }
 }
 
+#[test]
+fn windows_agent_probe_accepts_both_drive_root_separators() {
+    for path in [
+        r"D:/tools/2.1.345\claude.exe",
+        "D:/tools/2.1.345/claude.exe",
+        r"D:\tools\2.1.345\claude.exe",
+    ] {
+        let record = format!(
+            "found\tclaude\t{path}\t2.1.345 (Claude Code)\u{1e} \u{1f}0\u{1f}\tunknown\tno\r\n"
+        );
+        let (status, _, facts) = parse("claude", record.as_bytes()).unwrap();
+        assert_eq!(status, CheckStatus::Found);
+        assert_eq!(facts[0].path, path);
+        assert_eq!(facts[0].version.as_deref(), Some("2.1.345"));
+    }
+}
+
+#[test]
+fn windows_tool_paths_require_a_root_and_at_most_512_visible_characters() {
+    let longest = format!("D:/{}", "é".repeat(509));
+    assert_eq!(outcome::tool_path(&longest), Some(longest));
+    for path in [
+        "D:claude.exe",
+        "D:tools/claude.exe",
+        "tools/claude.exe",
+        "1:/tools/claude.exe",
+        "D:/tools/\u{7}claude.exe",
+        "D:/tools/\u{202e}claude.exe",
+        "D:/tools/\u{200b}claude.exe",
+        &format!("D:/{}", "a".repeat(510)),
+    ] {
+        assert!(outcome::tool_path(path).is_none(), "{path:?}");
+    }
+}
+
 #[tokio::test]
 async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readiness() {
     // Real banners of each platform, with the version a person reads off each one.
@@ -209,6 +244,78 @@ async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readines
     }
 }
 #[tokio::test]
+async fn system_default_clears_only_the_local_preference() {
+    let (preflight, _) = setup(round("found\tfish\t/bin/fish\tfish 4\tunknown\tyes\n"));
+    preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+        .await
+        .unwrap();
+    preflight
+        .set_default_shell(&HostRef::Local, Some("/bin/fish"), 2)
+        .await
+        .unwrap();
+    let cleared = preflight
+        .set_default_shell(&HostRef::Local, None, 3)
+        .await
+        .unwrap();
+    assert!(cleared.default_shell.is_none());
+    assert!(
+        preflight
+            .inventory_get(&HostRef::Local)
+            .await
+            .unwrap()
+            .default_shell
+            .is_none()
+    );
+    assert!(
+        preflight
+            .set_default_shell(&saved(), None, 4)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_rescan_keeps_the_observed_spelling_of_the_chosen_windows_shell() {
+    let back = r"D:\Git\bin\bash.exe";
+    let mixed = r"D:/Git/bin\bash.exe";
+    for (family, first, second, expected) in [
+        (OsFamily::Windows, back, mixed, Some(mixed)),
+        (OsFamily::Windows, mixed, back, Some(back)),
+        (OsFamily::Windows, back, r"D:\Other\bash.exe", None),
+        (
+            OsFamily::Posix,
+            r"/opt/git\bin/bash",
+            "/opt/git/bin/bash",
+            None,
+        ),
+    ] {
+        let shells = |path| {
+            format!(
+                "found\tbash\t{path}\tGNU bash, version 5.2.37(1)-release (x86_64)\tunknown\tno\n"
+            )
+        };
+        let mut responses = round(&shells(first));
+        responses.extend(round(&shells(second)));
+        let (preflight, _) = setup(responses);
+        let host = HostRef::Local;
+        preflight.preflight_run(&host, family, 1).await.unwrap();
+        preflight
+            .set_default_shell(&host, Some(first), 2)
+            .await
+            .unwrap();
+        preflight.preflight_run(&host, family, 3).await.unwrap();
+        let saved = preflight.inventory_get(&host).await.unwrap();
+        assert_eq!(
+            saved.default_shell.as_deref(),
+            expected,
+            "{first} → {second}"
+        );
+        assert_eq!(saved.probe("shells").unwrap().data[0].path, second);
+    }
+}
+
+#[tokio::test]
 async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice() {
     let fixture = "found\tfish\t/bin/fish\tfish 4\tunknown\tyes\n";
     let mut responses = round(fixture);
@@ -221,7 +328,7 @@ async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice
         .await
         .unwrap();
     let selected = preflight
-        .set_default_shell(&HostRef::Local, "/bin/fish", 2)
+        .set_default_shell(&HostRef::Local, Some("/bin/fish"), 2)
         .await
         .unwrap();
     let result = preflight
@@ -241,7 +348,7 @@ async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice
     assert_eq!(result.default_shell.as_deref(), Some("/bin/fish"));
     assert!(
         preflight
-            .set_default_shell(&HostRef::Local, "/bin/fish", 4)
+            .set_default_shell(&HostRef::Local, Some("/bin/fish"), 4)
             .await
             .is_err()
     );
@@ -697,7 +804,7 @@ async fn rebinding_an_inventory_clears_previous_account_shell_preference() {
         .await
         .unwrap();
     preflight
-        .set_default_shell(&HostRef::Local, "/bin/fish", 2)
+        .set_default_shell(&HostRef::Local, Some("/bin/fish"), 2)
         .await
         .unwrap();
     bind.set("account-b");
@@ -721,7 +828,7 @@ async fn transport_failure_is_persisted_without_erasing_last_success_or_preferen
         .await
         .unwrap();
     preflight
-        .set_default_shell(&HostRef::Local, "/bin/fish", 11)
+        .set_default_shell(&HostRef::Local, Some("/bin/fish"), 11)
         .await
         .unwrap();
     let failed = preflight
@@ -852,7 +959,7 @@ async fn a_repointed_host_returns_no_facts_from_its_previous_endpoint() {
     bind.set("endpoint-a");
     checked_under(&preflight, "endpoint-a", 1).await;
     preflight
-        .set_default_shell(&saved(), "/bin/fish", 2)
+        .set_default_shell(&saved(), Some("/bin/fish"), 2)
         .await
         .unwrap();
     assert_eq!(
@@ -874,7 +981,7 @@ async fn a_repointed_host_returns_no_facts_from_its_previous_endpoint() {
     assert!(cached.default_shell.is_none());
     assert!(
         preflight
-            .set_default_shell(&saved(), "/bin/fish", 3)
+            .set_default_shell(&saved(), Some("/bin/fish"), 3)
             .await
             .is_err(),
         "a shell from endpoint A cannot be chosen for endpoint B"
@@ -923,7 +1030,7 @@ async fn a_lease_that_finishes_after_the_endpoint_was_edited_writes_nothing() {
     bind.set("endpoint-b");
     checked_under(&preflight, "endpoint-b", 2).await;
     let chosen = preflight
-        .set_default_shell(&saved(), "/bin/zsh", 3)
+        .set_default_shell(&saved(), Some("/bin/zsh"), 3)
         .await
         .unwrap();
     let late = preflight
@@ -1096,7 +1203,7 @@ async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
     bind.set("endpoint-b");
     checked_under(&preflight, "endpoint-b", 2).await;
     let chosen = preflight
-        .set_default_shell(&saved(), "/bin/fish", 3)
+        .set_default_shell(&saved(), Some("/bin/fish"), 3)
         .await
         .unwrap();
     // A's connection then fails.
@@ -1110,7 +1217,7 @@ async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
     assert_eq!(now.probe("shells").unwrap().observed_ms, Some(2));
     // A new default is still allowed without a recheck.
     preflight
-        .set_default_shell(&saved(), "/bin/fish", 10)
+        .set_default_shell(&saved(), Some("/bin/fish"), 10)
         .await
         .unwrap();
 }
@@ -1121,7 +1228,7 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
     bind.set("endpoint-a");
     checked_under(&preflight, "endpoint-a", 1).await;
     let chosen = preflight
-        .set_default_shell(&saved(), "/bin/fish", 2)
+        .set_default_shell(&saved(), Some("/bin/fish"), 2)
         .await
         .unwrap();
     // The acquisition resolved endpoint B and failed; the host is back at A when the
@@ -1139,7 +1246,7 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
     assert_eq!(now, chosen);
     assert!(now.probes.iter().all(|p| p.status != CheckStatus::Failed));
     preflight
-        .set_default_shell(&saved(), "/bin/fish", 10)
+        .set_default_shell(&saved(), Some("/bin/fish"), 10)
         .await
         .unwrap();
 }
@@ -1270,14 +1377,54 @@ fn fixture_shells_match_the_raw_inputs_and_fail_when_the_probe_drops_data() {
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_probe_filters_aliases_and_marks_comspec_with_forward_slashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let aliases = dir.path().join("AppData/Local/Microsoft/WindowsApps");
+    let wsl = dir.path().join("System32");
+    for (folder, name) in [(&aliases, "cmd.exe"), (&wsl, "bash.exe")] {
+        std::fs::create_dir_all(folder).unwrap();
+        // Get-Command sees these entries, but the shell probe must never execute them.
+        std::fs::write(folder.join(name), []).unwrap();
+    }
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let path = std::env::join_paths([&aliases, &wsl, &system]).unwrap();
+    let argv = scripts::argv(OsFamily::Windows, "shells");
+    let output = tokio::process::Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+        .args(&argv[1..])
+        .env("PATH", path.to_string_lossy().replace('\\', "/"))
+        .env("ComSpec", system.join("cmd.exe"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, _, shells) = parse("shells", &output.stdout).unwrap();
+    let cmd = shells.iter().find(|s| s.name == "cmd.exe").unwrap();
+    assert_eq!(
+        cmd.path,
+        format!(
+            "{}\\cmd.exe",
+            system.display().to_string().replace('\\', "/")
+        )
+    );
+    assert!(cmd.login);
+    assert!(!shells.iter().any(|s| s.name == "bash.exe"));
+}
+
 /// Windows: the expected shells come from `where.exe` and each shell's own version
 /// command run here, with the exclusions of the probe (the `WindowsApps` stubs and the
-/// WSL launcher) written out again. Paths compare without case. Not run on this
+/// WSL launcher) written out again. Paths compare without case or separator spelling. Not run on this
 /// machine's CI lane unless it is a Windows one.
 #[cfg(windows)]
 #[tokio::test]
 async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_versions() {
     let mut expected = Shells::new();
+    let compare_path = |path: &str| path.replace('/', "\\").to_ascii_lowercase();
     for name in [
         "cmd.exe",
         "powershell.exe",
@@ -1293,7 +1440,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
             .unwrap();
         let listing = String::from_utf8_lossy(&listed.stdout).into_owned();
         let Some(path) = listing.lines().map(str::trim).find(|path| {
-            let lower = path.to_ascii_lowercase();
+            let lower = compare_path(path);
             let store_stub = lower.contains("\\appdata\\local\\microsoft\\windowsapps\\");
             let wsl_launcher = name == "bash.exe" && lower.ends_with("\\system32\\bash.exe");
             !path.is_empty() && !store_stub && !wsl_launcher
@@ -1320,10 +1467,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         let out = command.output().await.unwrap();
         let both = [out.stdout, out.stderr].concat();
         let version = String::from_utf8_lossy(&both).replace('\r', "");
-        expected.insert(
-            path.to_ascii_lowercase(),
-            independent_version(name, &version),
-        );
+        expected.insert(compare_path(path), independent_version(name, &version));
     }
     assert!(!expected.is_empty(), "this machine has no shell at all");
     let argv = scripts::argv(OsFamily::Windows, "shells");
@@ -1343,7 +1487,7 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         .into_iter()
         .map(|s| {
             (
-                s.path.to_ascii_lowercase(),
+                compare_path(&s.path),
                 s.version.map(|v| v.trim().to_owned()),
             )
         })
@@ -1815,7 +1959,7 @@ async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
         .unwrap();
     for path in ["/bin/false", "/usr/sbin/nologin"] {
         let error = preflight
-            .set_default_shell(&HostRef::Local, path, 3)
+            .set_default_shell(&HostRef::Local, Some(path), 3)
             .await
             .unwrap_err();
         assert!(
@@ -1833,7 +1977,7 @@ async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
     );
     assert!(
         preflight
-            .set_default_shell(&HostRef::Local, "/bin/bash", 4)
+            .set_default_shell(&HostRef::Local, Some("/bin/bash"), 4)
             .await
             .is_ok()
     );
@@ -2300,7 +2444,7 @@ async fn two_rounds(second: &str) -> (HostInventory, HostInventory, Arc<Fake>) {
         .await
         .unwrap();
     let before = preflight
-        .set_default_shell(&HostRef::Local, "/opt/x/zsh", 2)
+        .set_default_shell(&HostRef::Local, Some("/opt/x/zsh"), 2)
         .await
         .unwrap();
     let after = preflight
@@ -2596,7 +2740,7 @@ async fn an_unreadable_row_is_reported_by_reads_only_and_a_refresh_replaces_it()
     // A default change on an unreadable row finds no previous inventory and refuses cleanly.
     assert!(
         preflight
-            .set_default_shell(&HostRef::Local, "/bin/bash", 1)
+            .set_default_shell(&HostRef::Local, Some("/bin/bash"), 1)
             .await
             .is_err()
     );
@@ -2611,7 +2755,7 @@ async fn an_unreadable_row_is_reported_by_reads_only_and_a_refresh_replaces_it()
         refreshed
     );
     preflight
-        .set_default_shell(&HostRef::Local, "/bin/bash", 3)
+        .set_default_shell(&HostRef::Local, Some("/bin/bash"), 3)
         .await
         .unwrap();
 }
@@ -2651,7 +2795,7 @@ async fn a_transient_read_failure_writes_nothing_and_a_repairable_row_is_replace
             .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
             .await
             .unwrap();
-        p.set_default_shell(&HostRef::Local, "/opt/x/zsh", 2)
+        p.set_default_shell(&HostRef::Local, Some("/opt/x/zsh"), 2)
             .await
             .unwrap();
         let _ = first;
@@ -2690,7 +2834,7 @@ async fn a_transient_read_failure_writes_nothing_and_a_repairable_row_is_replace
         );
         assert!(
             preflight
-                .set_default_shell(&HostRef::Local, "/bin/bash", 7)
+                .set_default_shell(&HostRef::Local, Some("/bin/bash"), 7)
                 .await
                 .is_err()
         );
@@ -2989,6 +3133,7 @@ fn agent_cli_versions_read_in_the_forms_the_tools_print() {
         ("gemini", "gemini 9.9", Some("9.9")),
         ("gemini", "9.9", Some("9.9")),
         ("gemini", "gemini 0.1.5", Some("0.1.5")),
+        ("gemini", "gemini v2.4.1", None),
         ("gemini", "gemini 1ghp_abcSECRET", None),
         ("gemini", "gemini 9.9 token=abc", None),
         ("gemini", "warning 1ghp_abc\u{1e}9.9", None),
@@ -2998,6 +3143,9 @@ fn agent_cli_versions_read_in_the_forms_the_tools_print() {
         ("codex", "codex-cli 1ghp_abc", None),
         ("opencode", "opencode 0.15.3", Some("0.15.3")),
         ("opencode", "0.15.3", Some("0.15.3")),
+        ("opencode", "opencode v2.4.1", Some("2.4.1")),
+        ("opencode", "opencode v2.4.1 unexpected", None),
+        ("opencode", "v2.4.1", None),
         ("opencode", "opencode 1ghp_abc", None),
     ] {
         assert_eq!(

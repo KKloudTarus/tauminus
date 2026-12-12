@@ -148,6 +148,87 @@ test("the sidebar footer opens Settings", async ({ page }) => {
   await expect(settings(page).search).toBeFocused();
 });
 
+test("host labels update on the collapsed rail and keep their setting after reload (#863)", async ({
+  page,
+}) => {
+  const ui = frame(page);
+  const prefs = settings(page);
+  const host = ui.railHost("This computer");
+  const label = host.getByText("This computer", { exact: true });
+  const toggle = prefs.dialog.getByRole("switch", { name: "Host names under rail icons" });
+  const changeLabels = async (enabled: boolean) => {
+    await prefs.openWithShortcut();
+    await prefs.group("Workspace & navigation");
+    await expect(toggle).toBeChecked({ checked: !enabled });
+    await toggle.press("Space");
+    await expect(toggle).toBeChecked({ checked: enabled });
+    await page.keyboard.press("Escape");
+    await expect(prefs.dialog).toBeHidden();
+  };
+
+  await page.goto("/");
+  await expect(ui.hostTree).toBeVisible();
+  await ui.sidebarToggle.click();
+  await expect(label).toBeVisible();
+  await changeLabels(false);
+  await expect(label).toBeHidden();
+  await expect(host).toHaveAccessibleName(/^This computer, .+/u);
+  await host.press("Enter");
+  await expect(ui.flyout("This computer")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(host).toBeFocused();
+
+  await page.reload();
+  await expect(host).toBeVisible();
+  await expect(label).toBeHidden();
+  await changeLabels(true);
+  await expect(label).toBeVisible();
+  await page.reload();
+  await expect(label).toBeVisible();
+});
+
+test("the Agents sidebar region follows its setting in both directions after reload (#853)", async ({
+  page,
+}) => {
+  const sidebar = frame(page);
+  const prefs = settings(page);
+  const region = page.getByRole("region", { name: "Agents", exact: true });
+  const empty = region.getByText("No agent sessions", { exact: true });
+  const divider = page.getByRole("separator", { name: "Resize Agents" });
+  const toggle = prefs.dialog.getByRole("switch", { name: "Agents region in sidebar" });
+  const openPreference = async () => {
+    await prefs.footerButton.click();
+    await prefs.group("Workspace & navigation");
+  };
+
+  await page.goto("/");
+  await expect(empty).toBeVisible();
+  await openPreference();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(sidebar.hostTree).toBeVisible();
+  await expect(region).toBeHidden();
+  await expect(divider).toBeHidden();
+
+  await page.reload();
+  await expect(sidebar.hostTree).toBeVisible();
+  await expect(region).toBeHidden();
+  await openPreference();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(empty).toBeVisible();
+  await expect(divider).toBeVisible();
+
+  await page.reload();
+  await expect(empty).toBeVisible();
+  await openPreference();
+  await expect(toggle).toBeChecked();
+});
+
 test("a shortcut recorded in Settings runs the action, shows in the palette and survives a reload", async ({
   page,
 }) => {
@@ -263,6 +344,12 @@ test.describe("Environment help", () => {
     await check.click();
     const missing = dialog.getByText("2 agents not installed", { exact: true });
     const tip = page.getByRole("tooltip");
+    // The panel follows the settings rows: scroll to it first, as a person
+    // would, since a scroll hides an open tooltip.
+    await missing.scrollIntoViewIfNeeded();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
     await missing.hover();
     await expect(tip).toHaveText("Claude Code, Gemini CLI");
     await page.keyboard.press("Escape");

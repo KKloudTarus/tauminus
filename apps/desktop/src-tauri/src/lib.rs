@@ -55,6 +55,7 @@ mod telnet;
 mod triggers;
 mod update;
 mod vault;
+mod windows_shells;
 mod workspaces;
 mod zmodem;
 
@@ -188,6 +189,7 @@ macro_rules! registered_commands {
             projects::project_forge,
             projects::forge_avatar,
             projects::project_browse,
+            projects::project_choose_local_folder::<tauri::Wry>,
             projects::project_check_path,
             projects::project_connect,
             agents::agent_capabilities,
@@ -571,6 +573,12 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
     ));
     let registry = tauminus_domain::settings::Registry::builtin();
     let device = store.clone();
+    let inventories = store.as_ref().ok().map(|state| {
+        Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
+            state,
+        ))) as Arc<dyn tauminus_app::preflight::InventoryStore>
+    });
+    app.manage(preflight::InventoryCache(inventories));
     app.manage(settings::StateDb { store, notice });
     let opened = tauri::async_runtime::block_on(async {
         match device {
@@ -922,13 +930,12 @@ fn manage_host_discovery<R: tauri::Runtime>(
 ) {
     let state_db = app.state::<settings::StateDb>();
     let state_store = state_db.store.as_ref().ok();
-    let preflight = state_store.map(|state| {
+    let cache = app.state::<preflight::InventoryCache>();
+    let preflight = cache.0.as_ref().map(|inventory| {
         (
             Arc::new(tauminus_app::preflight::Preflight::new(
                 Arc::clone(access) as Arc<dyn tauminus_app::ports::HostExec>,
-                Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
-                    state,
-                ))),
+                Arc::clone(inventory),
                 Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
             )),
             Arc::clone(access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -1188,6 +1195,9 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
             .unwrap_or_else(|| config_dir.join("received"))
             .join("Tauminus"),
     ));
+    app.manage(windows_shells::WindowsShells::new(Arc::new(
+        NativeShellFinder,
+    )));
     app.manage(
         LocalShells::new(Arc::new(NativePtyLauncher), Arc::clone(&sessions))
             .with_finder(Arc::new(NativeShellFinder)),
@@ -1434,7 +1444,6 @@ fn manage_sync<R: tauri::Runtime>(
     };
     let state = sync::SyncState::new(service);
     sync::schedule(&state);
-    app.manage(lifecycle::LifecycleState::default());
     app.manage(state);
     saved
 }
@@ -1500,7 +1509,14 @@ pub fn run() -> anyhow::Result<()> {
 
     let recovery = profile_backup::requested_profile()?;
     let recovering = recovery.is_some();
-    let app = ipc_bounds::configure(tauri::Builder::default());
+    let builder = tauri::Builder::default();
+    // A recovery launch reports a duplicate to its parent through the profile lock.
+    let builder = if recovering {
+        builder.manage(lifecycle::LifecycleState::default())
+    } else {
+        lifecycle::single_instance(builder)
+    };
+    let app = ipc_bounds::configure(builder);
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
@@ -1522,6 +1538,14 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 app.manage(profile_backup::RecoveryWindow::claim(&paths.config_dir)?);
             }
+            // Before anything in the data folder is opened: another desktop
+            // session of this account can run a Tauminus the single-instance
+            // plugin cannot reach.
+            if !lifecycle::take_data_folder(app.handle(), &paths.config_dir) {
+                return Ok(());
+            }
+            // Vault setup uses this window as the parent for Windows Hello.
+            lifecycle::open_main_window(app)?;
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());

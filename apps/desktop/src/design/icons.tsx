@@ -18,6 +18,7 @@ import {
   ArrowClockwise as PhArrowClockwise,
   ArrowLeft as PhArrowLeft,
   ArrowUp as PhArrowUp,
+  ArrowUpRight as PhArrowUpRight,
   ArrowsIn as PhArrowsIn,
   ArrowsOut as PhArrowsOut,
   ArrowsInLineVertical as PhArrowsInLineVertical,
@@ -31,6 +32,7 @@ import {
   Check as PhCheck,
   CheckCircle as PhCheckCircle,
   Circle as PhCircle,
+  CircleDashed as PhCircleDashed,
   ClockCounterClockwise as PhClockCounterClockwise,
   Columns as PhColumns,
   Wrench as PhWrench,
@@ -97,9 +99,6 @@ import {
   Terminal as PhTerminal,
   Trash as PhTrash,
   User as PhUser,
-  Bell as PhBell,
-  Keyboard as PhKeyboard,
-  Palette as PhPalette,
   UserCircleDashed as PhUserCircleDashed,
   Warning as PhWarning,
   WarningCircle as PhWarningCircle,
@@ -137,6 +136,10 @@ export const ChevronDown = adapt(PhCaretDown);
 export const ChevronRight = adapt(PhCaretRight);
 export const Check = adapt(PhCheck);
 export const CheckCircle = adapt(PhCheckCircle);
+/** A dependency that is not installed, or not known yet. */
+export const NotInstalled = adapt(PhCircleDashed);
+/** A newer version is available. */
+export const UpdateAvailable = adapt(PhArrowUpRight);
 export const CommandKey = adapt(PhCommand);
 export const Copy = adapt(PhCopy);
 export const Play = adapt(PhPlay);
@@ -174,10 +177,6 @@ export const Unconfirmed = adapt(PhSealQuestion);
 export const Unknown = adapt(PhUserCircleDashed);
 /** A person: the account a host signs in as. */
 export const UserMark = adapt(PhUser);
-/** Settings groups: how the app looks, what notifies, the keyboard. */
-export const PaletteMark = adapt(PhPalette);
-export const BellMark = adapt(PhBell);
-export const KeyboardMark = adapt(PhKeyboard);
 export const Search = adapt(PhMagnifyingGlass);
 export const Settings = adapt(PhGearSix);
 /** The app's own Settings in the sidebar and rail, as the reference draws it. */

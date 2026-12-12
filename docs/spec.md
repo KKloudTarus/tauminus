@@ -840,6 +840,9 @@ runtime reports):
   the connection or session was lost and why, and offers a new session or
   **Resume conversation** when a reference exists. The process is shown as
   Unverifiable until its host confirms what happened.
+- The exception is a plain local terminal restored after a quit. The table
+  says its process always ends there, so the tab opens a new shell in the
+  same folder and shows no notice.
 - A tab whose folder no longer exists when restored stays in place with an
   error; it never moves to the home folder by itself.
 - **Agent sleep** (optional, off by default): stops an agent session that
@@ -853,6 +856,13 @@ runtime reports):
   - **Quit** exits for good, as its own action.
 - In the tray, connections, agents, transfers and forwarding keep running.
   Restoring the window keeps tabs and panes.
+- **One app at a time:** launching Tauminus while it runs, from a shortcut or
+  another build that shares its data, opens nothing new. The running window
+  comes forward, out of the tray or the taskbar, and the second launch exits
+  before it touches the workspace file. A launch from another desktop session
+  of the same account, which cannot reach that window, finds the data folder
+  locked. It opens no window, says Tauminus is open in another session, and
+  exits.
 - **Quit** lists what it affects: local terminals and agents, forwarding,
   transfers, plain SSH sessions. Hosts with tmux or Herdr are listed as keeping
   their sessions only when connected and confirmed; a host that is offline is
@@ -926,9 +936,10 @@ runtime reports):
   once the host confirms it.
 - An open file covers the project's work area and shows as a **file tab**
   after the project's terminal tabs, one tab per file. A file opened from the
-  tree is the **preview** tab, its name in italics: the next file opened takes
-  its place. Editing or saving it, or a double click on its tab, keeps it as
-  a tab of its own. Picking a terminal tab sends the file behind it, and
+  tree with a single click is the **preview** tab. Its name is in italics, and
+  the next single click on another file reuses it. A double click or Enter
+  on a file row keeps its tab. Editing or saving the file, or double-clicking
+  its tab, also keeps it. Picking a terminal tab sends the file behind it, and
   picking a file tab brings that file back; each project keeps which of them
   was in front. One file is open in the editor at a time: picking another
   file tab opens that file, asking first when the open one has unsaved

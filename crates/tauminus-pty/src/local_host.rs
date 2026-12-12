@@ -635,20 +635,7 @@ async fn run_local(
         () = &mut cancellation => return Err(ExecError::Cancelled),
         () = std::future::ready(()) => (),
     }
-    let transaction = request
-        .git_index_transaction
-        .as_ref()
-        .map(|metadata| IndexTransaction::begin(metadata, &request.pins, &request.dispatch_pins))
-        .transpose()?;
-    if let Some(transaction) = &transaction {
-        let index = transaction.temporary_index();
-        let index = index
-            .to_str()
-            .ok_or_else(|| ExecError::Spawn("invalid temporary Git index path".into()))?;
-        request
-            .env
-            .push(("GIT_INDEX_FILE".into(), index.to_owned()));
-    }
+    let transaction = prepare_index_transaction(&mut request)?;
     let selection = request
         .git_index_transaction
         .as_mut()
@@ -736,6 +723,23 @@ async fn run_local(
     .await;
     drop(snapshot);
     output
+}
+
+fn prepare_index_transaction(
+    request: &mut ExecRequest,
+) -> Result<Option<IndexTransaction>, ExecError> {
+    let Some(metadata) = &request.git_index_transaction else {
+        return Ok(None);
+    };
+    let transaction = IndexTransaction::begin(metadata, &request.pins, &request.dispatch_pins)?;
+    let index = transaction.temporary_index();
+    let index = index
+        .to_str()
+        .ok_or_else(|| ExecError::Spawn("invalid temporary Git index path".into()))?;
+    request
+        .env
+        .push(("GIT_INDEX_FILE".into(), index.to_owned()));
+    Ok(Some(transaction))
 }
 
 async fn prepare_git_snapshot(
@@ -3364,7 +3368,7 @@ mod cancellation_tests {
                     .to_string()
                     .contains("branch, HEAD or upstream changed"),
                 "{error}"
-            )
+            );
         };
         refused(first.push(&id, &scope).await.unwrap_err());
         branch.oid = Some(commit.oid);
@@ -5148,6 +5152,68 @@ exec git "$@"
             );
             assert!(matches!(head, Err(GitError::Unavailable(_))), "{head:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn changes_reads_ignore_user_config_and_preserve_the_index() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffLineKind, DiffScope, GitFileState, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("changes-modified-file").await;
+        let file = repo.0.join("README.md");
+        std::fs::write(&file, "before\n").unwrap();
+        repo.git(&["add", "README.md"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(&file, "after\n").unwrap();
+        let index = repo.0.join(".git/index");
+        let original_index = std::fs::read(&index).unwrap();
+
+        // This order file would make the diff fail if it inherited the user's config.
+        let home = repo.0.join(".git");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[diff]\n orderFile = missing-order-file\n",
+        )
+        .unwrap();
+        let mut host = ObserveGit::new("", || {});
+        host.home = Some(home);
+        let git = GitChanges::new(Arc::new(host));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        let status = git
+            .status_with_counts(&id, &scope, RefreshTrigger::Manual, true)
+            .await
+            .unwrap();
+        let [entry] = &status.status.entries[..] else {
+            panic!("expected one modified file: {:?}", status.status.entries);
+        };
+        assert_eq!(entry.path, "README.md");
+        assert_eq!(entry.state, GitFileState::Modified);
+        assert!(!entry.staged);
+
+        let diff = git
+            .diff(&id, &scope, &entry.path, DiffScope::Unstaged)
+            .await
+            .unwrap();
+        let DiffContent::Patch { hunks, .. } = diff.content else {
+            panic!("expected a patch for README.md");
+        };
+        let lines: Vec<_> = hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (DiffLineKind::Deletion, "before"),
+                (DiffLineKind::Addition, "after")
+            ]
+        );
+        assert_eq!(std::fs::read(index).unwrap(), original_index);
     }
 
     #[tokio::test]
