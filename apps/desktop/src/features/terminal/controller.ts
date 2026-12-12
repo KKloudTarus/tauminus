@@ -1103,20 +1103,32 @@ export class TerminalController {
     // Clearing the screen takes the blocks it blanked. ED 2 blanks the shown
     // lines and xterm drops their markers after this handler, which would
     // leave a block begun in the scrollback ending nowhere: every block that
-    // reaches the screen goes. ED 3 drops the scrollback, whose blocks go
+    // reaches the screen goes, and so does a command still running, whose
+    // output so far ends at the cursor. ED 0 from the top-left corner, as
+    // Node's console.clear() sends, blanks the same lines. ED 0 lower down
+    // blanks the lines below the cursor, and the cursor's own line when it
+    // stands at its start: a block reaching them goes, but a command still
+    // running goes only with its command line, since a progress display
+    // redraws its output that way. ED 3 drops the scrollback, whose blocks go
     // with their markers; ConPTY's `cls` first blanks each shown line with
     // EL, which keeps markers, so a shown block whose command line is blank
     // goes too. A full-screen program clears its own screen, not this one.
     this.terminal.parser.registerCsiHandler({ final: "J" }, (params) => {
       const screen = this.terminal.buffer.active;
       if (screen.type !== "normal" || !SHELL_KINDS.has(this.#spec.kind)) return false;
-      const gone =
-        params[0] === 2
-          ? (_first: number, last: number) => last >= screen.baseY
+      const cursor = screen.baseY + screen.cursorY;
+      const below = cursor + (screen.cursorX > 0 ? 1 : 0);
+      const whole = params[0] === 2 || (params[0] === 0 && below === screen.baseY);
+      const gone = whole
+        ? (_first: number, last: number) => last >= screen.baseY
+        : params[0] === 0
+          ? (_first: number, last: number) => last >= below
           : params[0] === 3
             ? (first: number) => !screen.getLine(first)?.translateToString(true).trim()
             : undefined;
-      if (gone && this.#blocks.erased(gone)) this.#notify();
+      // Past ED 2's and ED 0's whole screen, a running command is judged by its command line.
+      const openEnd = whole ? cursor : -1;
+      if (gone && this.#blocks.erased(gone, openEnd)) this.#notify();
       return false;
     });
     // Blocks and completions are offered on the normal screen only.
