@@ -31,12 +31,15 @@ if [[ $- == *i* && -z ${__tauminus_marks-} ]]; then
     __tauminus_status=0
     __tauminus_end='\[\e]133;B\a\]'
 
-    # file://host/path, each byte outside a safe set percent-encoded. On
-    # Windows (Git Bash, MSYS2, Cygwin) the folder goes by its Windows name,
-    # C:/x for /c/x and for /tmp, asked of cygpath once per folder; one with
-    # none (a network share) is not reported.
+    # The folder's report (OSC 7) as prompt text: file://host/path, each
+    # byte outside a safe set percent-encoded, so that neither the prompt's
+    # escapes nor promptvars can read anything into it. On Windows (Git
+    # Bash, MSYS2, Cygwin) the folder goes by its Windows name, C:/x for /c/x
+    # and for /tmp, asked of cygpath once per folder; one with none (a
+    # network share) is not reported.
     __tauminus_folder() {
-        local LC_ALL=C path=$PWD out= ch n i
+        local LC_ALL=C path=$PWD out= ch n i host=${HOSTNAME-}
+        __tauminus_here=
         if [[ ${OSTYPE-} == msys* || ${OSTYPE-} == cygwin* ]]; then
             if [[ $PWD != "${__tauminus_pwd-}" ]]; then
                 __tauminus_pwd=$PWD
@@ -56,7 +59,8 @@ if [[ $- == *i* && -z ${__tauminus_marks-} ]]; then
                     ;;
             esac
         done
-        printf '\e]7;file://%s%s\a' "${HOSTNAME-}" "$out"
+        if [[ $host == *[!-A-Za-z0-9.]* ]]; then host=; fi
+        __tauminus_here='\[\e]7;file://'$host$out'\a\]'
     }
 
     # First in PROMPT_COMMAND, after the status is kept and a user's ERR
@@ -69,19 +73,28 @@ if [[ $- == *i* && -z ${__tauminus_marks-} ]]; then
     }
 
     # Last in PROMPT_COMMAND, after a theme has set PS1: ends the command,
-    # reports the folder, marks where the prompt and the input start, and
-    # puts back the user's ERR trap. Bash gives PS1 the command's $? itself.
+    # and marks where the prompt and the input start with the folder's
+    # report between them, where the app takes it even after a line that ran
+    # nothing. Every mark and report already in PS1 comes off first,
+    # wherever a tool such as a virtualenv put its own text, and whatever
+    # copy of PS1 it put back. A tool may export PS1 again, so it is kept to
+    # this shell again. Then it puts back the user's ERR trap. Bash gives PS1
+    # the command's $? itself.
     __tauminus_prompt() {
-        local status=$__tauminus_status
+        local status=$__tauminus_status head='\[\e]133;A\a\]' rest
         if [[ -n $__tauminus_ran ]]; then
             printf '\e]133;D;%s\a' "$status"
             __tauminus_ran=
         fi
         __tauminus_folder
-        case $PS1 in
-            *"$__tauminus_end") ;;
-            *) PS1='\[\e]133;A\a\]'$PS1$__tauminus_end ;;
-        esac
+        while [[ $PS1 == *"$head"* ]]; do
+            rest=${PS1#*"$head"}
+            # A report is percent-encoded, so its first BEL ends it.
+            if [[ $rest == '\[\e]7;'* ]]; then rest=${rest#*'\a\]'}; fi
+            PS1=${PS1%%"$head"*}$rest
+        done
+        PS1=$head$__tauminus_here${PS1//"$__tauminus_end"/}$__tauminus_end
+        export -n PS1
         if [[ -n ${__tauminus_err-} ]]; then
             eval "$__tauminus_err"
             __tauminus_err=

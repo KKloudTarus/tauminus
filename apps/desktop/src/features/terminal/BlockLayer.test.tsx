@@ -163,6 +163,18 @@ describe("a command's block", () => {
     expect(first()?.id).toBe(kept);
   });
 
+  it("takes the folder a prompt reports after a line that ran nothing, and without command marks", async () => {
+    const { show, controller } = await pane();
+    await show(prompt("/srv/app"));
+    expect(controller.folder).toBe("/srv/app");
+    // A line that ran nothing ends no command.
+    await show(`\r\n${prompt("/srv/app")}`);
+    expect(controller.folder).toBe("/srv/app");
+    // A shell that marks only its prompts (bash 3.2) changes folder.
+    await show(`cd /tmp\r\n${prompt("/tmp")}`);
+    expect(controller.folder).toBe("/tmp");
+  });
+
   it("forgets a block that began in the scrollback when the screen is erased", async () => {
     const { show, controller } = await pane();
     const lines = Array.from({ length: controller.terminal.rows + 5 }, (_, i) => `line ${i}`);
@@ -183,3 +195,8 @@ describe("a command's block", () => {
     expect(top()).toBeUndefined();
   });
 });
+
+/** A prompt as the scripts mark it, its folder reported between its start and its input's. */
+function prompt(dir: string): string {
+  return `\u001b]133;A\u0007\u001b]7;file://db.example${dir}\u0007$ \u001b]133;B\u0007`;
+}

@@ -13,16 +13,19 @@ if [[ ${HISTFILE-} == "$__tauminus_zdotdir"/* ]]; then HISTFILE=${ZDOTDIR:-$HOME
 if (( ${+ZDOTDIR} )); then __tauminus_user_zdotdir=$ZDOTDIR; else unset __tauminus_user_zdotdir; fi
 
 if [[ -o interactive && -z ${__tauminus_marks-} ]]; then
-    typeset -g __tauminus_marks=1 __tauminus_ran= __tauminus_status=0
+    typeset -g __tauminus_marks=1 __tauminus_ran= __tauminus_status=0 __tauminus_here=
 
-    # file://host/path, each byte outside a safe set percent-encoded. On
+    # The folder's report (OSC 7) as prompt text: file://host/path, each byte
+    # outside a safe set percent-encoded, and each % doubled for the prompt,
+    # so that neither its escapes nor prompt_subst read anything into it. On
     # Windows (MSYS2, Cygwin) the folder goes by its Windows name, asked of
     # cygpath once per folder; one with none is not reported.
     __tauminus_folder() {
         emulate -L zsh
         setopt extendedglob
         unsetopt multibyte
-        local folder=$PWD
+        local folder=$PWD host=$HOST
+        typeset -g __tauminus_here=
         if [[ $OSTYPE == (msys|cygwin)* ]]; then
             if [[ $PWD != "${__tauminus_pwd-}" ]]; then
                 typeset -g __tauminus_pwd=$PWD
@@ -31,8 +34,9 @@ if [[ -o interactive && -z ${__tauminus_marks-} ]]; then
             [[ $__tauminus_win == [A-Za-z]:/* ]] || return 0
             folder=/$__tauminus_win
         fi
-        printf '\e]7;file://%s%s\a' "$HOST" \
-            "${folder//(#m)[^-\/._~:A-Za-z0-9]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
+        if [[ $host == *[^-A-Za-z0-9.]* ]]; then host=; fi
+        local url=file://$host${folder//(#m)[^-\/._~:A-Za-z0-9]/%${(l:2::0:)$(( [##16] #MATCH ))}}
+        __tauminus_here=$'%{\e]7;'${url//\%/%%}$'\a%}'
     }
 
     # First of the precmd hooks: keeps the command's status. zsh gives each
@@ -43,16 +47,30 @@ if [[ -o interactive && -z ${__tauminus_marks-} ]]; then
     }
 
     # Last of the precmd hooks, after a theme has set PS1: ends the command,
-    # reports the folder, and marks where the prompt and the input start.
+    # and marks where the prompt and the input start with the folder's
+    # report between them, where the app takes it even after a line that ran
+    # nothing. Every mark and report already in PS1 comes off first,
+    # wherever a tool such as a virtualenv put its own text, and whatever
+    # copy of PS1 it put back. A tool may export PS1 again, so it is kept to
+    # this shell again.
     __tauminus_prompt() {
+        # Without glob_subst, which a user may set, the marks are matched as
+        # they are written.
+        emulate -L zsh
+        local head=$'%{\e]133;A\a%}' end=$'%{\e]133;B\a%}' rest
         if [[ -n $__tauminus_ran ]]; then
             printf '\e]133;D;%s\a' "$__tauminus_status"
             __tauminus_ran=
         fi
         __tauminus_folder
-        if [[ $PS1 != *$'%{\e]133;B\a%}' ]]; then
-            PS1=$'%{\e]133;A\a%}'$PS1$'%{\e]133;B\a%}'
-        fi
+        while [[ $PS1 == *$head* ]]; do
+            rest=${PS1#*$head}
+            # A report is percent-encoded, so its first BEL ends it.
+            if [[ $rest == $'%{\e]7;'* ]]; then rest=${rest#*$'\a%}'}; fi
+            PS1=${PS1%%$head*}$rest
+        done
+        PS1=$head$__tauminus_here${PS1//$end/}$end
+        typeset -g +x PS1
     }
 
     __tauminus_start() {

@@ -40,12 +40,15 @@ if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage' -and
         } else {
             $path = @($full -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
         }
-        __TauminusOsc ('7;file://' + [Environment]::MachineName + $path)
+        $machine = [Environment]::MachineName
+        if ($machine -notmatch '^[-A-Za-z0-9.]*$') { $machine = '' }
+        __TauminusOsc ('7;file://' + $machine + $path)
     }
 
-    # Ends the command, reports the folder and marks where the prompt and the
-    # input start. The user's prompt still sees the command's $? and
-    # $LASTEXITCODE.
+    # Ends the command and marks where the prompt and the input start, with
+    # the folder's report between them, where the app takes it even after a
+    # line that ran nothing. The user's prompt still sees the command's $?
+    # and $LASTEXITCODE.
     function Global:prompt {
         $ok = $?
         Set-StrictMode -Off
@@ -67,8 +70,8 @@ if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage' -and
             __TauminusOsc "133;D;$status"
             $Global:__TauminusRan = $false
         }
-        __TauminusFolder
         __TauminusOsc '133;A'
+        __TauminusFolder
         $Global:__TauminusOk = $ok
         if ($null -ne $code) { $Global:LASTEXITCODE = $code }
         if (-not $ok) { Write-Error 'failed' -ErrorAction Ignore }

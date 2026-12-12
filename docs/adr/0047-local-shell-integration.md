@@ -35,7 +35,17 @@ name, how to load them:
 Each script then marks the prompt start (A), the input start (B), the command
 start (C) and its end with the status (D;n), reports the folder (OSC 7), and
 names the shell once (OSC 1337 `ShellIntegrationVersion`). The user's prompt
-still sees the command's status.
+still sees the command's status. The folder is reported between A and B, as
+part of the prompt: the app takes a report only after D or A, so that one a
+running program prints is not taken for the shell's, and a line that ran
+nothing, or a bash without PS0, sends no D. bash and zsh put the report in
+`PS1` as text, percent-encoded so that the prompt's own expansions find
+nothing in it, with a host name the app would not take left out. Before
+the next prompt they take every mark and report off again, wherever a tool
+such as a virtualenv put its own text and whatever copy of `PS1` it put
+back, and keep `PS1` from the environment again, since such a tool exports
+it. fish reports the folder from its prompt event too when the user
+defines a prompt after the script, which then has no marks.
 
 A shell started with arguments the app does not give (a command, a script,
 `--rcfile`) starts exactly as asked. So do WSL's `bash.exe`, `sh`, `cmd.exe`

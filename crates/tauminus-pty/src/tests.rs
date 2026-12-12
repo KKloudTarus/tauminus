@@ -1266,6 +1266,54 @@ mod integrated {
         installed(&["/bin/bash"])
     }
 
+    /// Where `needle` last starts in `haystack`.
+    fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).rposition(|w| w == needle)
+    }
+
+    /// Reads until the folder `name` is reported and the prompt it is part
+    /// of is drawn, and checks that the prompt, from its start (A) to its
+    /// input's (B), reports that folder and no other, where the app takes it.
+    /// zsh draws the line it accepts again first, which does not count.
+    async fn read_folder(handle: &mut TerminalStream, name: &str, shell: &str) {
+        let report = format!("/{name}\x07");
+        let mut seen = Vec::new();
+        read_to(handle, report.as_bytes(), &mut seen).await;
+        let at = find(&seen, report.as_bytes()).unwrap();
+        let mut rest = seen.split_off(at);
+        read_to(handle, PROMPT_END, &mut rest).await;
+        seen.extend(rest);
+        let end = at + find(&seen[at..], PROMPT_END).unwrap();
+        let text = String::from_utf8_lossy(&seen[..end]).into_owned();
+        let start = rfind(&seen[..end], b"\x1b]133;A\x07")
+            .unwrap_or_else(|| panic!("{shell}: no prompt start in {text}"));
+        let prompt = &seen[start..end];
+        // Each report it has, up to its BEL, and the folder each names.
+        let reports: Vec<&[u8]> = (0..prompt.len())
+            .filter(|&i| prompt[i..].starts_with(b"\x1b]7;"))
+            .map(|i| {
+                let rest = &prompt[i..];
+                &rest[..rest.iter().position(|&b| b == 0x07).unwrap_or(rest.len())]
+            })
+            .collect();
+        let tail = format!("/{name}");
+        // A host name of letters, digits, dots and dashes, or none.
+        let host_ok = |r: &&[u8]| {
+            r.strip_prefix(b"\x1b]7;file://").is_some_and(|url| {
+                url.iter()
+                    .take_while(|&&b| b != b'/')
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(b))
+            })
+        };
+        assert!(
+            !reports.is_empty()
+                && reports.iter().all(|r| r.ends_with(tail.as_bytes()))
+                && reports.iter().all(host_ok),
+            "{shell} {name}: {}",
+            String::from_utf8_lossy(prompt)
+        );
+    }
+
     /// macOS's own bash is 3.2, without PS0: its prompts are marked and its
     /// commands run, with no marks of a command.
     #[cfg(target_os = "macos")]
@@ -1285,6 +1333,102 @@ mod integrated {
         assert!(find(&seen, b"\x1b]133;A\x07").is_some(), "{text}");
         assert!(find(&seen, b"\x1b]133;C\x07").is_none(), "{text}");
         handle.terminator.kill();
+    }
+
+    /// The app takes a folder report only after a command's end (D) or a
+    /// prompt's start (A). A line that runs nothing ends no command, nor does
+    /// any line in a bash without PS0 (here, without promptvars, as macOS's
+    /// 3.2 is): every shell reports its folder inside its prompt, so the next
+    /// one still has it, and a cd there is seen. A host name the app would
+    /// not take is left out, and a virtualenv's PS1, which keeps a copy of
+    /// the marks and exports it, leaves no old report and passes none on.
+    #[tokio::test]
+    async fn a_prompt_reports_its_folder_after_a_line_that_ran_nothing() {
+        // Each shell, its arguments, and the .bashrc its home has.
+        let mut shells: Vec<(String, &[&str], &str)> = Vec::new();
+        if let Some(bash) = bash() {
+            shells.push((bash, &["-i"], "HOSTNAME=my_box\n"));
+        }
+        let plain = if cfg!(windows) { GIT_BASH } else { "/bin/bash" };
+        if Path::new(plain).exists() {
+            shells.push((plain.to_owned(), &["-i"], "shopt -u promptvars\nPS1='$ '\n"));
+        }
+        if cfg!(unix) {
+            if let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) {
+                shells.push((zsh, &["-i"], ""));
+            }
+            if let Some(fish) = installed(&["/usr/bin/fish", "/bin/fish"]) {
+                shells.push((fish, &["-i"], ""));
+            }
+        }
+        if cfg!(windows) {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let program = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+            shells.push((program, &["-NoLogo", "-NoProfile"], ""));
+        }
+        for (program, args, rc) in shells {
+            // glob_subst would read zsh's marks as a pattern.
+            let zshrc = "setopt glob_subst\nHOST=my_box\n";
+            let home = home_with(&[(".bashrc", rc), (".zshrc", zshrc)]);
+            std::fs::create_dir(home.path().join("sub")).unwrap();
+            let mut handle = start(&program, args, home.path(), &[]).await;
+            let home_name = home
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let home_name = home_name.as_str();
+            // Each line, the folder its prompt reports, and what it prints first.
+            let mut lines = vec![("\r", home_name, None), ("cd sub\r", "sub", None)];
+            if program.contains("bash") || program.contains("zsh") {
+                lines.extend([
+                    // A virtualenv puts its name before the prompt the hooks
+                    // marked, keeping the PS1 it had, and exports it.
+                    (
+                        "S=$PS1; PS1=\"(venv) $PS1\"; export PS1; cd ..\r",
+                        home_name,
+                        None,
+                    ),
+                    (
+                        "echo \"exported=$(env | grep -c '^PS1=')\"\r",
+                        home_name,
+                        Some("exported=0"),
+                    ),
+                    // Its deactivate puts back the PS1 it kept in another folder.
+                    ("PS1=$S\r", home_name, None),
+                ]);
+            }
+            for (line, name, first) in lines {
+                handle
+                    .input
+                    .send(TerminalInput::Data(line.as_bytes().to_vec()))
+                    .await
+                    .unwrap();
+                if let Some(first) = first {
+                    read_to(&mut handle, first.as_bytes(), &mut Vec::new()).await;
+                }
+                read_folder(&mut handle, name, &program).await;
+            }
+            // A prompt fish's user defines later has none of the marks, but
+            // the folder is still reported, after the command's end.
+            if program.contains("fish") {
+                let line = "function fish_prompt; echo -n '> '; end; cd ..\r";
+                handle
+                    .input
+                    .send(TerminalInput::Data(line.as_bytes().to_vec()))
+                    .await
+                    .unwrap();
+                let report = format!("/{home_name}\x07");
+                let mut seen = Vec::new();
+                read_to(&mut handle, report.as_bytes(), &mut seen).await;
+                let at = find(&seen, report.as_bytes()).unwrap();
+                let end = rfind(&seen[..at], b"\x1b]133;D;").expect("no command end");
+                assert!(find(&seen[end..at], b"\x1b]133;A").is_none());
+            }
+            handle.terminator.kill();
+        }
     }
 
     /// A user's ERR trap fires once for a failed command, and their prompt
