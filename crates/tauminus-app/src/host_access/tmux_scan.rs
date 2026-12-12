@@ -5430,7 +5430,24 @@ mod tests {
         let (identity, named) = real
             .launch_unread(&second, &launch, "11111111111111111111111111111111")
             .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pane = named.id.to_string();
+        let mut dead = String::new();
+        for _ in 0..200 {
+            dead = real
+                .tmux(&["display-message", "-p", "-t", &pane, "#{pane_dead}"])
+                .1;
+            if dead == "1\n" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(dead, "1\n", "the pane ended and was kept");
+        // A tmux built with libutempter removes the pane's login record through
+        // a helper it runs with SIGCHLD at its default, so the signal of a pane
+        // that ends meanwhile is lost: the pane stays dead with no status until
+        // another child of the server ends and the server reaps them all. A
+        // job's end is one.
+        real.tmux(&["run-shell", "true"]);
         let targets = [ProcessTarget {
             key: identity.key,
             pane: named,
