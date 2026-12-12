@@ -227,7 +227,8 @@ describe("moving between commands", () => {
 
   it("keeps a command whose output fills the view in a header that scrolls back to it", async () => {
     const { controller, screen } = await three();
-    const header = () => screen.container.querySelector<HTMLButtonElement>(".tm-block-sticky");
+    const header = () =>
+      screen.container.querySelector<HTMLButtonElement>(".tm-block-sticky-command");
     // At the end the command line of the long output is above the view.
     await vi.waitFor(() => expect(header()?.textContent).toContain("seq"));
     header()!.click();
@@ -238,9 +239,8 @@ describe("moving between commands", () => {
 
   it("copies the chosen command's output from the keyboard, else the last one's, and says so", async () => {
     const { controller, screen, copied } = await three();
-    const output =
-      (await controller.copyBlock(controller.copyTarget!.id, "output")) && copied.at(-1);
-    expect(output).toMatch(/^row 0\nrow 1\n/u);
+    expect(await controller.copyBlock(controller.copyTarget!.id, "output")).toBe("copied");
+    expect(copied.at(-1)).toMatch(/^row 0\nrow 1\n/u);
     controller.jumpToCommand(-1);
     controller.jumpToCommand(-1);
     expect(controller.copyTarget?.id).toBe(controller.chosenBlock?.id);
@@ -255,7 +255,15 @@ describe("moving between commands", () => {
     const said = () => screen.container.querySelector('[aria-live="polite"]')?.textContent;
     await vi.waitFor(() => expect(said()).toBe("Copied output"));
     expect(button().innerHTML).not.toBe(icon);
+    // The same copy again is a new message, so it is said again.
+    const message = screen.container.querySelector('[aria-live="polite"] > span');
+    button().click();
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector('[aria-live="polite"] > span')).not.toBe(message),
+    );
+    expect(said()).toBe("Copied output");
     await vi.waitFor(() => expect(button().innerHTML).toBe(icon), { timeout: 3000 });
+    expect(said()).toBe("");
   });
 
   it("chooses the last command first, even when every command is on screen", async () => {
@@ -266,6 +274,48 @@ describe("moving between commands", () => {
     expect(controller.chosenBlock).toMatchObject({ firstRow: 2 });
     controller.jumpToCommand(-1);
     expect(controller.chosenBlock).toMatchObject({ firstRow: 0 });
+  });
+
+  it("leaves a blank output uncopied, and says why", async () => {
+    const { controller, show, copied } = await pane();
+    await show(`${PROMPT}echo\r\n\u001b]133;C\u0007\r\n\u001b]133;D;0\u0007${PROMPT}`);
+    expect(await controller.copyBlock(controller.copyTarget!.id, "output")).toBe("blank");
+    expect(copied).toEqual([]);
+  });
+
+  it("offers no block to copy or choose while a full-screen program has the screen", async () => {
+    const { controller, show } = await three();
+    controller.jumpToCommand(-1);
+    expect(controller.chosenBlock).toBeDefined();
+    await show("\u001b[?1049hFILE CONTENT");
+    expect(controller.chosenBlock).toBeUndefined();
+    expect(controller.copyTarget).toBeUndefined();
+    await show("\u001b[?1049l");
+    expect(controller.copyTarget).toBeDefined();
+  });
+
+  it("forgets its blocks on a reset, whose lines the next output takes", async () => {
+    const { controller, show } = await three();
+    await show("\u001bc");
+    expect(controller.canJump).toBe(false);
+    expect(controller.copyTarget).toBeUndefined();
+    expect(controller.stickyBlock()).toBeUndefined();
+  });
+
+  it("counts from the view once a scroll takes the chosen block away, and stays at the end going on", async () => {
+    const { controller } = await three();
+    // Following the output, there is no next command.
+    controller.jumpToCommand(1);
+    expect(controller.chosenBlock).toBeUndefined();
+    controller.jumpToCommand(-1);
+    controller.jumpToCommand(-1);
+    controller.jumpToCommand(-1);
+    expect(top(controller)).toBe("$ one");
+    // The wheel takes the view to the end: the choice ends with it.
+    controller.terminal.scrollToBottom();
+    expect(controller.chosenBlock).toBeUndefined();
+    controller.jumpToCommand(-1);
+    expect(top(controller)).toBe("$ seq");
   });
 
   it("does not move on a full-screen program's screen or without commands", async () => {

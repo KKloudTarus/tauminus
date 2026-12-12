@@ -73,6 +73,8 @@ test("Ctrl+Up goes on to a shell that marks no commands", async ({ page }) => {
   await frame(page).run("echo plain");
   await expect(screen(page)).toContainText("plain");
   await page.keyboard.press("ControlOrMeta+ArrowUp");
+  // The fake shell prints what follows the escape of Ctrl+Up (ESC [1;5A).
+  await expect(screen(page)).toContainText("[1;5A");
   await expect(page.getByText("This pane has no finished command to move to")).toHaveCount(0);
   await expect(frame(page).terminalInput).toBeFocused();
 });

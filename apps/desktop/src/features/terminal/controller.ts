@@ -1122,8 +1122,15 @@ export class TerminalController {
       if (gone && this.#blocks.erased(gone)) this.#notify();
       return false;
     });
+    // A reset (RIS) replaces the buffers but keeps their markers where they
+    // were: the blocks would frame what is written there next.
+    this.terminal.parser.registerEscHandler({ final: "c" }, () => {
+      this.#forgetBlocks();
+      return false;
+    });
     // Blocks and completions are offered on the normal screen only.
     this.terminal.buffer.onBufferChange(() => this.#notify());
+    this.terminal.onScroll(() => this.#keepChoiceInView());
     // The completion list's keys, until the app adds its own shortcuts.
     this.setKeyHandler(() => false);
     // Its place is a cell, which a resize moves.
@@ -3301,7 +3308,9 @@ export class TerminalController {
     const following = buffer.viewportY >= buffer.baseY;
     let from = buffer.viewportY;
     if (chosen) from = chosen.command.line;
-    else if (following && step < 0) from = Number.POSITIVE_INFINITY;
+    // Following the output, there is nothing after it; back is the last command.
+    else if (following && step > 0) return true;
+    else if (following) from = Number.POSITIVE_INFINITY;
     const target =
       step < 0
         ? blocks.findLast((block) => block.command.line < from)
@@ -3325,6 +3334,25 @@ export class TerminalController {
     this.#choose(id);
   }
 
+  /** After a reset: the buffer's lines hold new text, so no mark stands where it was. */
+  #forgetBlocks(): void {
+    this.#blocks.dispose();
+    // The line being typed is marked again at the next prompt.
+    this.#marks.dispose();
+    this.#stickyText = undefined;
+    this.#choose(undefined);
+    this.#notify();
+  }
+
+  /** A scroll that takes the chosen block out of view ends the choice. */
+  #keepChoiceInView(): void {
+    const block = this.#blocks.blocks.find((b) => b.id === this.#chosen);
+    if (!block) return;
+    const buffer = this.terminal.buffer.active;
+    const bottom = buffer.viewportY + this.terminal.rows - 1;
+    if (lastLine(block) < buffer.viewportY || block.command.line > bottom) this.#choose(undefined);
+  }
+
   #choose(id: number | undefined): void {
     if (this.#chosen === id) return;
     this.#chosen = id;
@@ -3339,6 +3367,7 @@ export class TerminalController {
 
   /** The block a jump chose, until a key goes to the shell or the block goes. */
   get chosenBlock(): BlockView | undefined {
+    if (this.terminal.buffer.active.type !== "normal") return undefined;
     const block = this.#blocks.blocks.find((b) => b.id === this.#chosen);
     return block && this.#view(block);
   }
@@ -3352,30 +3381,40 @@ export class TerminalController {
     const top = this.terminal.buffer.active.viewportY;
     const block = this.#blocks.at(top);
     if (!block || block.command.line >= top) return undefined;
-    const command = this.#blockText(block.id, "command")?.split("\n")[0];
+    // Read once per block: this runs on every write while the header shows.
+    if (this.#stickyText?.id !== block.id) {
+      const lines = this.#blockText(block.id, "command")?.split("\n") ?? [];
+      const first = lines[0] ?? "";
+      this.#stickyText = { id: block.id, text: lines.length > 1 && first ? `${first} …` : first };
+    }
+    const command = this.#stickyText.text;
     return command ? { block: this.#view(block), command } : undefined;
   }
 
+  /** The header's command line, by block. */
+  #stickyText: { id: number; text: string } | undefined;
+
   /** The block a keyboard copy takes: the chosen one, else the last. */
   get copyTarget(): BlockView | undefined {
+    if (this.terminal.buffer.active.type !== "normal") return undefined;
     const blocks = this.#blocks.blocks;
     const block = blocks.find((b) => b.id === this.#chosen) ?? blocks.at(-1);
     return SHELL_KINDS.has(this.#spec.kind) && block ? this.#view(block) : undefined;
   }
 
-  /** Copies a block's command or output; `false` when there is none or no clipboard. */
-  async copyBlock(id: number, part: "command" | "output"): Promise<boolean> {
+  /** Copies a block's command or output: `blank` when it has no text, `failed` without a clipboard. */
+  async copyBlock(id: number, part: "command" | "output"): Promise<"copied" | "blank" | "failed"> {
     const text = this.#blockText(id, part);
-    if (!text) return false;
+    if (!text?.trim()) return "blank";
     if (this.#copy) {
       this.#copy(text);
-      return true;
+      return "copied";
     }
     try {
       await navigator.clipboard.writeText(text);
-      return true;
+      return "copied";
     } catch {
-      return false;
+      return "failed";
     }
   }
 
@@ -3393,7 +3432,8 @@ export class TerminalController {
 
   /** Text of buffer lines `from` (at column `fromX`) up to `to` (to its column `toX`), wrapped rows joined. */
   #bufferText(from: number, fromX: number, to: number, toX = 0): string {
-    const buffer = this.terminal.buffer.active;
+    // Blocks live on the normal screen, also while a full-screen program has the other.
+    const buffer = this.terminal.buffer.normal;
     const lines: string[] = [];
     const lastY = toX > 0 ? to : to - 1;
     for (let y = Math.max(0, from); y <= lastY; y += 1) {
@@ -3493,7 +3533,10 @@ export class TerminalController {
     // After a lost connection the screen is the user's work: keep it,
     // through as many retries as it takes.
     this.#afterLoss = this.#status.afterLoss === true;
-    if (!this.#afterLoss) this.terminal.reset();
+    if (!this.#afterLoss) {
+      this.terminal.reset();
+      this.#forgetBlocks();
+    }
     this.#setStatus({ kind: "starting" });
     this.#open();
     if (options?.focus !== false) this.focus();

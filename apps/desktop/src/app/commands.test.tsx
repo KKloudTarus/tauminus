@@ -98,6 +98,20 @@ describe("CommandRegistry", () => {
     expect(registry.passesKey("jump")).toBe(false);
   });
 
+  it("leaves a key to a text field outside the terminal for a command that asks to", () => {
+    const registry = new CommandRegistry();
+    registry.register({ ...stub("jump"), keyLeftToFields: true });
+    registry.register(stub("other"));
+    const field = document.createElement("textarea");
+    const terminal = document.createElement("div");
+    terminal.className = "xterm";
+    const input = terminal.appendChild(document.createElement("textarea"));
+    expect(registry.passesKey("jump", field)).toBe(true);
+    expect(registry.passesKey("other", field)).toBe(false);
+    expect(registry.passesKey("jump", input)).toBe(false);
+    expect(registry.passesKey("jump", document.createElement("button"))).toBe(false);
+  });
+
   it("logs a failing async handler and still reports ran", async () => {
     const registry = new CommandRegistry();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

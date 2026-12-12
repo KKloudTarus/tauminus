@@ -32,6 +32,8 @@ export interface Command {
    * full-screen program or the shell may use the key.
    */
   keyPassesWhenUnavailable?: boolean;
+  /** A key bound to it is left to a text field outside the terminal, which moves its caret with it. */
+  keyLeftToFields?: boolean;
   run: () => void | Promise<void>;
 }
 
@@ -73,9 +75,13 @@ export class CommandRegistry {
     return this.#commands.get(id)?.available?.();
   }
 
-  /** Whether a key bound to `id` should go on to the terminal now. */
-  passesKey(id: string): boolean {
+  /**
+   * Whether a key bound to `id` should go on now: to the terminal while the
+   * command cannot run, or to the text field outside a terminal it came from.
+   */
+  passesKey(id: string, target?: EventTarget | null): boolean {
     const command = this.#commands.get(id);
+    if (command?.keyLeftToFields && isTextField(target)) return true;
     return Boolean(command?.keyPassesWhenUnavailable && command.available?.() !== undefined);
   }
 
@@ -441,6 +447,10 @@ export function registerCommands(shell: Workbench): void {
     needTerminal,
   );
   const NO_COMMANDS = "This pane has no finished command to move to";
+  const COPY_SAID: Partial<Record<"copied" | "blank" | "failed", string>> = {
+    blank: "Nothing to copy: it is blank",
+    failed: "Could not copy to the clipboard",
+  };
   for (const [id, label, step] of [
     ["terminal.previousCommand", "Go to previous command", -1],
     ["terminal.nextCommand", "Go to next command", 1],
@@ -451,6 +461,7 @@ export function registerCommands(shell: Workbench): void {
       group: "Terminal & agents",
       keywords: ["jump", "scroll", "block", "mark"],
       keyPassesWhenUnavailable: true,
+      keyLeftToFields: true,
       available: () => (shell.activeController()?.canJump ? undefined : NO_COMMANDS),
       run: () => {
         shell.activeController()?.jumpToCommand(step);
@@ -475,8 +486,8 @@ export function registerCommands(shell: Workbench): void {
         const controller = shell.activeController();
         const block = controller?.copyTarget;
         if (!controller || !block) return;
-        const ok = await controller.copyBlock(block.id, part);
-        shell.hosts.notify(ok ? done : "Could not copy to the clipboard");
+        const result = await controller.copyBlock(block.id, part);
+        shell.hosts.notify(COPY_SAID[result] ?? done);
       },
     });
   }
@@ -771,5 +782,16 @@ export function registerCommands(shell: Workbench): void {
       );
     },
     () => missing(shell.updates, "Updates"),
+  );
+}
+
+/** A field that edits text, other than the terminal's own input. */
+function isTextField(target: EventTarget | null | undefined): boolean {
+  if (!(target instanceof HTMLElement) || target.closest(".xterm")) return false;
+  return (
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement &&
+      !["button", "checkbox", "radio"].includes(target.type)) ||
+    target.isContentEditable
   );
 }

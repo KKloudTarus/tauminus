@@ -28,19 +28,22 @@ export function BlockLayer({
 }) {
   const [shown, setShown] = useState<Shown>({});
   const [copied, setCopied] = useState<{ id: number; part: "command" | "output" }>();
-  const [said, setSaid] = useState("");
+  // Each message has its own count, so the same copy again is said again.
+  const [said, setSaid] = useState<{ text: string; count: number }>({ text: "", count: 0 });
+  const wheelRest = useRef(0);
   const pointer = useRef<{ x: number; y: number } | undefined>(undefined);
 
   useEffect(() => {
     const root = area.current;
     if (!root) return undefined;
-    const update = () => {
+    const measure = () => {
       const at = pointer.current;
+      const block = (at && controller.blockAtPoint(at.x, at.y)) || controller.chosenBlock;
+      const sticky = controller.stickyBlock();
       const screen = controller.terminal.element?.querySelector(".xterm-screen");
       let next: Shown = {};
-      if (screen) {
-        const block = (at && controller.blockAtPoint(at.x, at.y)) || controller.chosenBlock;
-        const sticky = controller.stickyBlock();
+      // Layout is read only when there is something to place.
+      if (screen && (block || sticky)) {
         next = {
           ...(block ? { block } : {}),
           ...(sticky ? { sticky } : {}),
@@ -48,8 +51,18 @@ export function BlockLayer({
           cell: controller.cellSize().height,
         };
       }
-      // The same view keeps the same state: the controller notifies often.
+      // The same view keeps the same state: writes come often.
       setShown((last) => (same(last, next) ? last : next));
+    };
+    // One measure per frame, however many writes and scrolls it had.
+    let frame = 0;
+    const update = () => {
+      if (frame === 0) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          measure();
+        });
+      }
     };
     const move = (event: PointerEvent) => {
       pointer.current = { x: event.clientX, y: event.clientY };
@@ -59,12 +72,19 @@ export function BlockLayer({
       pointer.current = undefined;
       update();
     };
+    // A jump shows its block even under a resting pointer, until it moves.
+    const chosenNow = () => {
+      if (controller.chosenBlock) pointer.current = undefined;
+      update();
+    };
+    update();
     root.addEventListener("pointermove", move);
     root.addEventListener("pointerleave", leave);
     const scrolled = controller.terminal.onScroll(update);
     const written = controller.terminal.onWriteParsed(update);
-    const chosen = controller.onChosen(update);
+    const chosen = controller.onChosen(chosenNow);
     return () => {
+      cancelAnimationFrame(frame);
       root.removeEventListener("pointermove", move);
       root.removeEventListener("pointerleave", leave);
       scrolled.dispose();
@@ -73,18 +93,27 @@ export function BlockLayer({
     };
   }, [area, controller]);
 
-  // The tick goes back to the copy icon, as a copy button's does elsewhere.
+  // The tick goes back to the copy icon, and the message goes.
   useEffect(() => {
-    if (!copied) return undefined;
-    const timer = setTimeout(() => setCopied(undefined), 1500);
+    if (!copied && !said.text) return undefined;
+    const timer = setTimeout(() => {
+      setCopied(undefined);
+      setSaid((last) => ({ text: "", count: last.count }));
+    }, 1500);
     return () => clearTimeout(timer);
-  }, [copied]);
+  }, [copied, said]);
 
   const { block, sticky, top = 0, cell = 0 } = shown;
   const copy = (id: number, part: "command" | "output") => {
-    void controller.copyBlock(id, part).then((ok) => {
-      setCopied(ok ? { id, part } : undefined);
-      setSaid(ok ? `Copied ${part}` : "Could not copy to the clipboard");
+    void controller.copyBlock(id, part).then((result) => {
+      setCopied(result === "copied" ? { id, part } : undefined);
+      const text =
+        result === "copied"
+          ? `Copied ${part}`
+          : result === "blank"
+            ? "Nothing to copy: it is blank"
+            : "Could not copy to the clipboard";
+      setSaid((last) => ({ text, count: last.count + 1 }));
     });
   };
   const first = block ? Math.max(0, block.firstRow) : 0;
@@ -94,7 +123,7 @@ export function BlockLayer({
     <>
       {/* Says what a click copied; not a status landmark, so a pane per tab adds none. */}
       <span className="sr-only" aria-live="polite">
-        {said}
+        <span key={said.count}>{said.text}</span>
       </span>
       {block && last >= first && (
         <div
@@ -134,23 +163,44 @@ export function BlockLayer({
         </div>
       )}
       {sticky && (
-        <button
-          type="button"
+        // The strip lets the wheel and a selection through to the terminal;
+        // only its command line takes a click.
+        <div
           className="tm-block-sticky"
-          aria-label={`Scroll to ${sticky.command}`}
-          title="Scroll to the command"
           style={{
             top,
             height: cell,
             fontFamily: controller.terminal.options.fontFamily,
             fontSize: controller.terminal.options.fontSize,
           }}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => controller.showBlock(sticky.block.id)}
         >
-          <span className="tm-block-sticky-command">{sticky.command}</span>
+          <button
+            type="button"
+            tabIndex={-1}
+            className="tm-block-sticky-command"
+            aria-label={`Scroll to ${sticky.command}: ${label(sticky.block)}${failed(sticky.block)}`}
+            title="Scroll to the command"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => controller.showBlock(sticky.block.id)}
+            onWheel={(event) => {
+              // The wheel over the command scrolls the terminal, as it does elsewhere.
+              const rows =
+                event.deltaMode === WheelEvent.DOM_DELTA_LINE
+                  ? event.deltaY
+                  : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+                    ? event.deltaY * controller.terminal.rows
+                    : event.deltaY / (cell || 1);
+              // Small steps (a touchpad's) add up to a line, as they do in the terminal.
+              const total = rows + wheelRest.current;
+              const whole = Math.trunc(total);
+              wheelRest.current = total - whole;
+              if (whole !== 0) controller.terminal.scrollLines(whole);
+            }}
+          >
+            {sticky.command}
+          </button>
           <Head block={sticky.block} />
-        </button>
+        </div>
       )}
     </>
   );
@@ -183,6 +233,10 @@ function sameBlock(a: BlockView | undefined, b: BlockView | undefined): boolean 
     a.exit === b.exit &&
     a.hasOutput === b.hasOutput
   );
+}
+
+function failed(block: BlockView): string {
+  return block.exit !== undefined && block.exit !== 0 ? `, exit ${block.exit}` : "";
 }
 
 function label(block: BlockView): string {

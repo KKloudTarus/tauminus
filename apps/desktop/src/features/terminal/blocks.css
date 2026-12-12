@@ -57,8 +57,10 @@
   width: 13px;
   height: 13px;
 }
-/* A block whose command scrolled above the view: its command line, kept at the top. */
+/* A block whose command scrolled above the view: its command line, kept at the top.
+   Only the command takes the pointer; the wheel and a selection reach the terminal. */
 .tm-block-sticky {
+  pointer-events: none;
   position: absolute;
   left: 0;
   right: 0;
@@ -67,25 +69,39 @@
   align-items: center;
   gap: 12px;
   padding: 0 12px;
-  border: 0;
   border-bottom: 1px solid var(--tm-line);
-  background: var(--tm-pane);
+  background: var(--terminal-background);
   color: var(--tm-text);
-  text-align: left;
-  cursor: pointer;
 }
-.tm-block-sticky:hover {
-  background: color-mix(in oklch, var(--tm-text) 3%, var(--tm-pane));
-}
+/* Only the command's own text: a selection may start beside it. */
 .tm-block-sticky-command {
-  flex: 1;
-  min-width: 0;
+  pointer-events: auto;
+  flex: 0 1 auto;
+  min-width: 3ch;
   overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
 }
+.tm-block-sticky-command:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--tm-line-strong);
+}
+/* The command keeps priority: the folder and time give way in a narrow pane. */
 .tm-block-sticky > .tm-block-head {
+  flex: 0 1 auto;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 40%;
   margin-right: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--tm-font-ui);
   font-size: 12px;
   color: var(--tm-dim);
