@@ -166,7 +166,8 @@ export function createWorkspace(
         ...(options.renderer ? { renderer: options.renderer } : {}),
         // The Terminal settings for this pane's host, and what they act through.
         config: app.settings.terminalFeed(savedHostId(spec) ?? null),
-        copy: (text: string) => app.terminalTools.writeClipboardText(text),
+        copy: (text: string) => app.terminalTools.copyText(text),
+        writeBlockText: (text) => app.terminalTools.writeBlockClipboardText(text),
         ring: ringBell,
         ...(options.clipboardGate
           ? {

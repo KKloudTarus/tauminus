@@ -69,10 +69,7 @@ afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
 
-function setup(
-  feed: Feed,
-  extra: { copy?: (text: string) => Promise<void>; ring?: () => void } = {},
-) {
+function setup(feed: Feed, extra: { copy?: (text: string) => void; ring?: () => void } = {}) {
   const sessions = new FakeSessions();
   const controller = new TerminalController(sessions, { config: feed, ...extra });
   controllers.push(controller);
@@ -177,7 +174,7 @@ describe("the terminal follows its settings", () => {
 
   it("copies a selection only while Copy on select is on", async () => {
     const feed = new Feed();
-    const copy = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    const copy = vi.fn<(text: string) => void>();
     const { controller } = await start(feed, { copy });
     await write(controller, "copy me");
     controller.terminal.selectAll();

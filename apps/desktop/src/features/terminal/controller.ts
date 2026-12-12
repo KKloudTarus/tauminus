@@ -167,6 +167,13 @@ export interface BlockView {
   readonly hasOutput: boolean;
 }
 
+interface BlockCopyFeedback {
+  readonly attempt: number;
+  readonly id: number;
+  readonly part: "command" | "output";
+  readonly result: "copied" | "blank" | "failed";
+}
+
 /** Pane kinds that run a shell, whose marked commands form blocks. */
 const SHELL_KINDS: ReadonlySet<SessionSpec["kind"]> = new Set(["local", "host", "mosh", "telnet"]);
 
@@ -807,7 +814,10 @@ export class TerminalController {
   #config: TerminalConfig;
   readonly #feed: ConfigFeed;
   readonly #stopConfig: () => void;
-  readonly #copy: ((text: string) => Promise<void>) | undefined;
+  readonly #copy: ((text: string) => void) | undefined;
+  readonly #writeBlockText: (text: string) => Promise<void>;
+  #blockCopyAttempt = 0;
+  #blockCopy: BlockCopyFeedback | undefined;
   readonly #ring: (() => void) | undefined;
   /**
    * The grid size the session last heard. Compared with the terminal's own
@@ -881,8 +891,10 @@ export class TerminalController {
       zmodem?: ZmodemHub;
       /** The Terminal settings for this pane's host; the shipped values without it. */
       config?: ConfigFeed;
-      /** Writes a selection or command block to the system clipboard. */
-      copy?: (text: string) => Promise<void>;
+      /** Puts text on the system clipboard, for Copy on select. */
+      copy?: (text: string) => void;
+      /** Copies a block through the clipboard writer shared by the workspace's panes. */
+      writeBlockText?: (text: string) => Promise<void>;
       /** Plays the bell sound, for a host whose Bell setting is Sound. */
       ring?: () => void;
       /** Backend-enforced OSC 52 clipboard policy gate. */
@@ -944,6 +956,8 @@ export class TerminalController {
     // Only the DOM renderer draws ligatures.
     if (this.#config.ligatures) this.#webglRetired = true;
     this.#copy = options.copy;
+    this.#writeBlockText =
+      options.writeBlockText ?? ((text) => navigator.clipboard.writeText(text));
     this.#ring = options.ring;
     this.#clipboardGate = options.clipboardGate;
     this.#onClipboardHostAllowed = options.onClipboardHostAllowed;
@@ -1261,9 +1275,7 @@ export class TerminalController {
     this.terminal.onSelectionChange(() => {
       if (!this.#config.copyOnSelect) return;
       const text = this.terminal.getSelection();
-      if (text !== "") {
-        this.#copy?.(text).catch((error: unknown) => console.warn("copy failed", error));
-      }
+      if (text !== "") this.#copy?.(text);
     });
     this.terminal.parser.registerOscHandler(52, (data) => {
       this.#handleOsc52(data);
@@ -3416,17 +3428,34 @@ export class TerminalController {
     return SHELL_KINDS.has(this.#spec.kind) && block ? this.#view(block) : undefined;
   }
 
-  /** Copies a block's command or output, reporting whether the clipboard accepted the text. */
-  async copyBlock(id: number, part: "command" | "output"): Promise<"copied" | "blank" | "failed"> {
-    const text = this.#blockText(id, part);
-    if (!text?.trim()) return "blank";
-    try {
-      if (this.#copy) await this.#copy(text);
-      else await navigator.clipboard.writeText(text);
-      return "copied";
-    } catch {
-      return "failed";
+  getBlockCopy = (): BlockCopyFeedback | undefined => this.#blockCopy;
+
+  clearBlockCopy(feedback: BlockCopyFeedback): void {
+    if (this.#blockCopy === feedback) {
+      this.#blockCopy = undefined;
+      this.#notify();
     }
+  }
+
+  /** Both controls report their latest copy in the pane that owns the block. */
+  async copyBlock(id: number, part: "command" | "output"): Promise<BlockCopyFeedback["result"]> {
+    const attempt = ++this.#blockCopyAttempt;
+    if (this.#blockCopy) this.clearBlockCopy(this.#blockCopy);
+    const text = this.#blockText(id, part);
+    let result: BlockCopyFeedback["result"] = "blank";
+    if (text?.trim()) {
+      try {
+        await this.#writeBlockText(text);
+        result = "copied";
+      } catch {
+        result = "failed";
+      }
+    }
+    if (attempt === this.#blockCopyAttempt && !this.#disposed) {
+      this.#blockCopy = { attempt, id, part, result };
+      this.#notify();
+    }
+    return result;
   }
 
   /** A block's command as typed, or its output, from the buffer. */
