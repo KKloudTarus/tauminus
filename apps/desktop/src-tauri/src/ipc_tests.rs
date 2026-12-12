@@ -37,6 +37,11 @@ mod s3_sync;
 mod saved_host_status;
 #[cfg(target_os = "linux")]
 mod session_discovery;
+// The owned loopback sshd and key generator the M3/M4 transport tests use,
+// loaded once for every command test that needs a real server.
+#[cfg(target_os = "linux")]
+#[path = "../../../../crates/tauminus-ssh/tests/support/mod.rs"]
+mod sshd;
 mod status_subscriptions;
 mod task_worktrees;
 mod transfer_recovery;
