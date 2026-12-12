@@ -334,6 +334,7 @@ const ADAPTERS: &[&str] = &[
     "tauminus-cloud",
     "tauminus-fido",
     "tauminus-forge",
+    "tauminus-hub",
     "tauminus-import",
     "tauminus-managed",
     "tauminus-mosh",

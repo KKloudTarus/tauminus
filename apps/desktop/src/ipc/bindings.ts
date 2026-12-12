@@ -691,7 +691,7 @@ export const commands = {
 	preview: SshConfigPreview,
 	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
-	/**  Imports a picked PuTTY registry export or SecureCRT folder. */
+	/**  Older clients used this command to save without a reviewed selection. */
 	hostsImportFrom: (kind: ImportKind) => typedError<{
 	added: number,
 	/**
@@ -712,22 +712,33 @@ export const commands = {
 	csvPreview: () => typedError<{
 	previewId: number,
 	columns: CsvColumn[],
-	rows: CsvRow[],
+	rows: CsvRow_Serialize[],
 	changedIdentities?: string[],
 	omittedRows: number,
 	omittedColumns: number,
+	depthWarning?: string | null,
 } | null, CommandError>(__TAURI_INVOKE("csv_preview")),
 	mobaPreview: () => typedError<{
 	previewId: number,
 	columns: CsvColumn[],
-	rows: CsvRow[],
+	rows: CsvRow_Serialize[],
 	changedIdentities?: string[],
 	omittedRows: number,
 	omittedColumns: number,
+	depthWarning?: string | null,
 } | null, CommandError>(__TAURI_INVOKE("moba_preview")),
+	sessionsPreview: (kind: ImportKind) => typedError<{
+	previewId: number,
+	columns: CsvColumn[],
+	rows: CsvRow_Serialize[],
+	changedIdentities?: string[],
+	omittedRows: number,
+	omittedColumns: number,
+	depthWarning?: string | null,
+} | null, CommandError>(__TAURI_INVOKE("sessions_preview", { kind })),
 	puttyPreview: () => typedError<CsvPreview_Serialize, CommandError>(__TAURI_INVOKE("putty_preview")),
 	csvRemap: (token: number, fields: (CsvField | null)[]) => typedError<CsvPreview_Serialize, CommandError>(__TAURI_INVOKE("csv_remap", { token, fields })),
-	csvImportChosen: (token: number, chosen: number[]) => typedError<CsvImported, CommandError>(__TAURI_INVOKE("csv_import_chosen", { token, chosen })),
+	csvImportChosen: (token: number, chosen: number[]) => typedError<CsvImported_Serialize, CommandError>(__TAURI_INVOKE("csv_import_chosen", { token, chosen })),
 	csvDiscard: (token: number) => typedError<null, CommandError>(__TAURI_INVOKE("csv_discard", { token })),
 	/**
 	 *  Lists a cloud account through its CLI and shows what an import would
@@ -946,7 +957,7 @@ export const commands = {
 	clipboardAllowSession: (sessionId: SessionHandle, access: ClipboardAccessSpec) => typedError<null, CommandError>(__TAURI_INVOKE("clipboard_allow_session", { sessionId, access })),
 	/**  Persists OSC 52 clipboard access for this session's saved host in settings. */
 	clipboardAllowHost: (sessionId: SessionHandle, access: ClipboardAccessSpec) => typedError<ClipboardHostAllowView_Serialize, CommandError>(__TAURI_INVOKE("clipboard_allow_host", { sessionId, access })),
-	vaultStatus: () => typedError<VaultStatusSpec, CommandError>(__TAURI_INVOKE("vault_status")),
+	vaultStatus: () => typedError<VaultStatusSpec_Serialize, CommandError>(__TAURI_INVOKE("vault_status")),
 	/**  Creates the vault with a master password of at least 8 characters. */
 	vaultCreate: (password: string) => typedError<null, CommandError>(__TAURI_INVOKE("vault_create", { password })),
 	vaultUnlock: (password: string) => typedError<null, CommandError>(__TAURI_INVOKE("vault_unlock", { password })),
@@ -978,6 +989,7 @@ export const commands = {
 	/**  Adds or edits an identity. Returns its id. */
 	identitySave: (identity: IdentityEdit) => typedError<string, CommandError>(__TAURI_INVOKE("identity_save", { identity })),
 	identityDelete: (id: string, expectedHosts: ([string, string])[]) => typedError<null, CommandError>(__TAURI_INVOKE("identity_delete", { id, expectedHosts })),
+	identityExportPrivateKey: (id: string, name: string, publicKey: string | null, password: string) => typedError<boolean, CommandError>(__TAURI_INVOKE("identity_export_private_key", { id, name, publicKey, password })),
 	/**
 	 *  Adds an identity's public key to `~/.ssh/authorized_keys` on a saved
 	 *  host, signing in as a connect to that host would, prompts included.
@@ -1078,6 +1090,23 @@ export const commands = {
 	 *  in `delete`, after this returns.
 	 */
 	settingsImportLegacy: (entries: LegacyEntryInput[]) => typedError<LegacyReportView, CommandError>(__TAURI_INVOKE("settings_import_legacy", { entries })),
+	profileBackupSave: (passphrase: string) => typedError<{
+	flushConfirmed: boolean,
+} | null, CommandError>(__TAURI_INVOKE("profile_backup_save", { passphrase })),
+	profileBackupRestore: (passphrase: string, masterPassword: string) => typedError<{
+	id: string,
+	receiptSaved: boolean,
+	flushConfirmed: boolean,
+	unmatchedHostCount?: number,
+} | null, CommandError>(__TAURI_INVOKE("profile_backup_restore", { passphrase, masterPassword })),
+	profileBackupOpen: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("profile_backup_open", { id })),
+	profileBackupReady: () => __TAURI_INVOKE<void>("profile_backup_ready"),
+	profileBackupRecent: () => typedError<{
+	id: string,
+	receiptSaved: boolean,
+	flushConfirmed: boolean,
+	unmatchedHostCount?: number,
+} | null, CommandError>(__TAURI_INVOKE("profile_backup_recent")),
 	/**
 	 *  Waits up to 30 s for the change that was still being saved when its
 	 *  command answered Busy, then returns whether one is still pending and the
@@ -1530,6 +1559,10 @@ export type AzureSsh = {
 	hostKey: string,
 };
 
+export type BackupReceipt = {
+	flushConfirmed: boolean,
+};
+
 /**
  *  A file's identity as a save compares it: size, modification time (seconds
  *  since the epoch) and the SHA-256 of its bytes.
@@ -1833,13 +1866,26 @@ export type CsvColumn = {
 /**  CSV field names exposed by desktop IPC. */
 export type CsvField = "name" | "host" | "port" | "user" | "group" | "protocol" | "id" | "parent" | "nodeType";
 
-export type CsvImported = {
+export type CsvImported = CsvImported_Serialize | CsvImported_Deserialize;
+
+export type CsvImported_Deserialize = {
 	folderChangeCount: number,
 	folderChanges: string[],
 	result: ImportResult,
 	ignoredFields: string[],
 	omittedColumns: number,
 	omittedRows: number,
+	depthWarning: string | null,
+};
+
+export type CsvImported_Serialize = {
+	folderChangeCount: number,
+	folderChanges: string[],
+	result: ImportResult,
+	ignoredFields: string[],
+	omittedColumns: number,
+	omittedRows: number,
+	depthWarning?: string | null,
 };
 
 export type CsvPreview = CsvPreview_Serialize | CsvPreview_Deserialize;
@@ -1847,22 +1893,26 @@ export type CsvPreview = CsvPreview_Serialize | CsvPreview_Deserialize;
 export type CsvPreview_Deserialize = {
 	previewId: number,
 	columns: CsvColumn[],
-	rows: CsvRow[],
+	rows: CsvRow_Deserialize[],
 	changedIdentities?: string[],
 	omittedRows: number,
 	omittedColumns: number,
+	depthWarning: string | null,
 };
 
 export type CsvPreview_Serialize = {
 	previewId: number,
 	columns: CsvColumn[],
-	rows: CsvRow[],
+	rows: CsvRow_Serialize[],
 	changedIdentities?: string[],
 	omittedRows: number,
 	omittedColumns: number,
+	depthWarning?: string | null,
 };
 
-export type CsvRow = {
+export type CsvRow = CsvRow_Serialize | CsvRow_Deserialize;
+
+export type CsvRow_Deserialize = {
 	sourceItem: number,
 	name: string,
 	address: string,
@@ -1875,6 +1925,27 @@ export type CsvRow = {
 	folderAvailable: boolean,
 	folderShortened: boolean,
 	keyOmitted: boolean,
+	jumpRoute: string | null,
+	keyReference: number | null,
+	proxyPasswordOmitted: boolean,
+	problem: string | null,
+};
+
+export type CsvRow_Serialize = {
+	sourceItem: number,
+	name: string,
+	address: string,
+	user: string | null,
+	identity: string | null,
+	port: number,
+	jumps: string[],
+	transport: string | null,
+	group: string[],
+	folderAvailable: boolean,
+	folderShortened: boolean,
+	keyOmitted: boolean,
+	jumpRoute?: string | null,
+	keyReference?: number | null,
 	proxyPasswordOmitted: boolean,
 	problem: string | null,
 };
@@ -3792,6 +3863,13 @@ export type RecordingView = {
 	complete: boolean,
 };
 
+export type RecoveredProfile = {
+	id: string,
+	receiptSaved: boolean,
+	flushConfirmed: boolean,
+	unmatchedHostCount?: number,
+};
+
 export type RefusalView = {
 	id: string,
 	message: string,
@@ -4734,13 +4812,28 @@ export type VariableView = {
 	default: string | null,
 };
 
-export type VaultStatusSpec = {
+export type VaultStatusSpec = VaultStatusSpec_Serialize | VaultStatusSpec_Deserialize;
+
+export type VaultStatusSpec_Deserialize = {
 	exists: boolean,
 	unlocked: boolean,
 	keychain: KeychainSpec,
 	presence: PresenceSpec,
 	/**  Minutes unused before the vault locks itself. */
 	idleMinutes: number,
+	/**  Maximum idle minutes allowed by the system administrator. */
+	idleLimitMinutes: number | null,
+};
+
+export type VaultStatusSpec_Serialize = {
+	exists: boolean,
+	unlocked: boolean,
+	keychain: KeychainSpec,
+	presence: PresenceSpec,
+	/**  Minutes unused before the vault locks itself. */
+	idleMinutes: number,
+	/**  Maximum idle minutes allowed by the system administrator. */
+	idleLimitMinutes?: number | null,
 };
 
 /**  One page of the windows of an attached session, for the overflow list. */

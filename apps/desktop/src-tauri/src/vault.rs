@@ -5,6 +5,10 @@
 //! sends a password or a key to store, and gets back only whether one is
 //! stored. Every secret is moved into a wiped buffer as soon as it arrives.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod idle_policy;
+pub(crate) mod key_export;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +81,9 @@ pub(crate) struct VaultStatusSpec {
     pub(crate) presence: PresenceSpec,
     /// Minutes unused before the vault locks itself.
     pub(crate) idle_minutes: u32,
+    /// Maximum idle minutes allowed by the system administrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) idle_limit_minutes: Option<u32>,
 }
 
 impl From<VaultStatus> for VaultStatusSpec {
@@ -94,6 +101,9 @@ impl From<VaultStatus> for VaultStatusSpec {
                 unavailable: status.presence.available.err(),
             },
             idle_minutes: u32::try_from(status.idle.as_secs() / 60).unwrap_or(u32::MAX),
+            idle_limit_minutes: status
+                .idle_limit
+                .map(|limit| u32::try_from(limit.as_secs() / 60).unwrap_or(u32::MAX)),
         }
     }
 }

@@ -753,11 +753,21 @@ function Settings({
         Settings
       </summary>
       <div className="tm-keys-form">
+        {status.idleLimitMinutes && (
+          <p>System policy limits vault inactivity to {status.idleLimitMinutes} minutes.</p>
+        )}
         <Field label="Lock after this long unused" labelId={idleId}>
           <Select
             aria-labelledby={idleId}
             value={String(status.idleMinutes)}
-            options={Array.from(new Set([...IDLE_CHOICES, status.idleMinutes]))
+            options={Array.from(
+              new Set([
+                ...IDLE_CHOICES,
+                status.idleMinutes,
+                ...(status.idleLimitMinutes ? [status.idleLimitMinutes] : []),
+              ]),
+            )
+              .filter((minutes) => !status.idleLimitMinutes || minutes <= status.idleLimitMinutes)
               .toSorted((a, b) => a - b)
               .map((minutes) => ({
                 value: String(minutes),

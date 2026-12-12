@@ -16,7 +16,6 @@ import type {
   HostsClient,
   HostsView,
   ImportKind,
-  PreviewImportKind,
   ImportResult,
   KeyReplacementSpec,
   LinkLimitsSpec,
@@ -423,39 +422,15 @@ export class HostsStore {
       this.#set({ ...this.#state, sshImport: undefined });
   }
 
-  /**
-   * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing and gives `null`. A `detached`
-   * import keeps its progress and result here, as `backgroundImport`, so
-   * Add host can close while it runs: a file on a stalled mount must not
-   * keep the dialog open, and the backend ends the import by its deadline.
-   */
-  async importFrom(
-    kind: Exclude<ImportKind, PreviewImportKind>,
-    detached = false,
-  ): Promise<ImportResult | null> {
-    const from = IMPORT_SOURCES[kind] ?? kind;
-    return this.#importOther(
-      from,
-      async () => {
-        const result = await this.#client.importFrom(kind);
-        return result && { result, notice: importNotice(result, from) };
-      },
-      detached,
-    );
-  }
-
-  async filePreview(kind: PreviewImportKind): Promise<CsvPreview | null> {
+  async filePreview(kind: ImportKind): Promise<CsvPreview | null> {
     let preview: CsvPreview | null = null;
     await this.#importOther(
       IMPORT_SOURCES[kind],
       async () => {
-        const method = {
-          csv: "csvPreview",
-          mobaXterm: "mobaPreview",
-          putty: "puttyPreview",
-        } as const;
-        preview = await this.#client[method[kind]]();
+        if (kind === "csv") preview = await this.#client.csvPreview();
+        else if (kind === "mobaXterm") preview = await this.#client.mobaPreview();
+        else if (kind === "putty") preview = await this.#client.puttyPreview();
+        else preview = await this.#client.sessionsPreview(kind);
         return null;
       },
       true,
@@ -471,11 +446,7 @@ export class HostsStore {
     return this.#client.csvDiscard(token);
   }
 
-  async importSelectedFile(
-    kind: PreviewImportKind,
-    token: number,
-    chosen: number[],
-  ): Promise<void> {
+  async importSelectedFile(kind: ImportKind, token: number, chosen: number[]): Promise<void> {
     await this.#importOther(
       IMPORT_SOURCES[kind],
       async () => {
@@ -499,6 +470,7 @@ export class HostsStore {
                   : `${done.omittedRows} further rows omitted`,
               ]
             : []),
+          ...(done.depthWarning ? [done.depthWarning] : []),
         ];
         return {
           result: done.result,
@@ -508,7 +480,8 @@ export class HostsStore {
             done.folderChangeCount > 0 ||
             done.ignoredFields.length > 0 ||
             done.omittedColumns > 0 ||
-            done.omittedRows > 0,
+            done.omittedRows > 0 ||
+            Boolean(done.depthWarning),
         };
       },
       true,

@@ -5,7 +5,7 @@ import { type Ref, useEffect, useImperativeHandle, useRef, useState } from "reac
 
 import { Button } from "@/design/Button.tsx";
 import type { VaultStore } from "@/features/vault/vault-store.ts";
-import type { CsvField, CsvPreview, IdentityView, PreviewImportKind } from "@/ipc/index.ts";
+import type { CsvField, CsvPreview, IdentityView, ImportKind } from "@/ipc/index.ts";
 
 import { type HostsStore, IMPORT_SOURCES, messageOf, puttyScanLimit } from "./hosts-store.ts";
 
@@ -25,11 +25,18 @@ function isField(value: string): value is CsvField {
 }
 
 const PAGE = 50;
+const SOURCE_NAMES: Record<ImportKind, string> = {
+  csv: "CSV",
+  mobaXterm: "MobaXterm",
+  putty: IMPORT_SOURCES.putty,
+  puttyExport: "PuTTY",
+  secureCrt: "SecureCRT",
+};
 
 type ReviewedPreview = CsvPreview & { identities: Map<string, IdentityView> };
 
 /** Opens the host review for a source chosen by the caller. */
-export type FileImportHandle = { open: (kind: PreviewImportKind) => void };
+export type FileImportHandle = { open: (kind: ImportKind) => void };
 
 export function FileImportForm({
   store,
@@ -43,7 +50,7 @@ export function FileImportForm({
   /** Given, the caller draws the source picker and opens a preview with `open`. */
   ref?: Ref<FileImportHandle>;
 }) {
-  const [kind, setKind] = useState<PreviewImportKind>("csv");
+  const [kind, setKind] = useState<ImportKind>("csv");
   const [preview, setPreview] = useState<ReviewedPreview>();
   const [chosen, setChosen] = useState(new Map<string, number>());
   const [page, setPage] = useState(0);
@@ -131,7 +138,7 @@ export function FileImportForm({
     delete owner.current.token;
     if (owner.current.alive) setPreview(undefined);
   };
-  const choose = async (source: PreviewImportKind) => {
+  const choose = async (source: ImportKind) => {
     const previous = source === "putty" && kind === source ? preview : undefined;
     if (!previous) selectionStarted.current = false;
     await discard();
@@ -149,8 +156,17 @@ export function FileImportForm({
   };
   const apply = async () => {
     if (!preview) return;
-    await store.importSelectedFile(kind, preview.previewId, [...chosen.values()]);
+    const token = preview.previewId;
+    // A confirmed save may finish after the dialog closes. It owns the token
+    // until it settles, so unmounting must not discard its selection.
     delete owner.current.token;
+    try {
+      await store.importSelectedFile(kind, token, [...chosen.values()]);
+    } catch (failure) {
+      if (owner.current.alive) owner.current.token = token;
+      else await store.csvDiscard(token).catch(() => {});
+      throw failure;
+    }
     if (owner.current.alive) setPreview(undefined);
   };
   useImperativeHandle(ref, () => ({ open: (source) => void run(() => choose(source)) }));
@@ -159,6 +175,16 @@ export function FileImportForm({
     <div className="mt-2 space-y-2">
       {ref ? null : (
         <div className="flex flex-wrap gap-1">
+          <Button
+            size="sm"
+            disabled={disabled}
+            onClick={() => void run(() => choose("puttyExport"))}
+          >
+            A PuTTY .reg export…
+          </Button>
+          <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("secureCrt"))}>
+            SecureCRT's session folder…
+          </Button>
           <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("putty"))}>
             PuTTY on this computer
           </Button>
@@ -172,10 +198,7 @@ export function FileImportForm({
       )}
       {error && <p role="alert">{error}</p>}
       {preview && (
-        <section
-          aria-label={(kind === "csv" ? "CSV" : IMPORT_SOURCES[kind]) + " import preview"}
-          className="space-y-2 text-sm"
-        >
+        <section aria-label={`${SOURCE_NAMES[kind]} import preview`} className="space-y-2 text-sm">
           {kind === "csv" && (
             <fieldset className="grid gap-1">
               <legend>Map CSV columns</legend>
@@ -231,6 +254,7 @@ export function FileImportForm({
               .
             </p>
           )}
+          {preview.depthWarning && <p>{preview.depthWarning}</p>}
           <fieldset>
             <legend>Choose hosts ({chosen.size} selected)</legend>
             {preview.rows.length === 0 && (
@@ -279,6 +303,8 @@ export function FileImportForm({
                       `, SSH route: ${[row.transport, ...row.jumps].filter(Boolean).join(" → ") || "direct"}`}
                     {row.group.length > 0 && `, folder ${row.group.join("/")}`}
                     {row.folderShortened && " (source folder shortened)"}
+                    {kind !== "putty" && row.jumpRoute && ", via " + row.jumpRoute}
+                    {kind !== "putty" && row.keyReference && ", key reference " + row.keyReference}
                     {row.keyOmitted && " (private key omitted: unsupported format)"}
                     {row.proxyPasswordOmitted && " (ProxyPassword omitted)"}
                     {!row.folderAvailable && " (requested folder cannot be created)"}

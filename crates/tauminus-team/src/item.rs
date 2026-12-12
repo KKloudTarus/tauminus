@@ -15,6 +15,11 @@ use crate::seal::{self, KeyKind};
 use crate::{Hash, TeamError};
 
 const ITEM: &[u8] = b"tauminus-team/item/1";
+const SIGNED_ITEM: &[u8] = b"tauminus-team/item-signed/1";
+const TEAM_LOG: &[u8] = b"tauminus-team/session-log/1";
+const SIGNED_LOG: &[u8] = b"tauminus-team/session-log-signed/1";
+
+mod decode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemHeader {
@@ -33,8 +38,8 @@ pub struct ItemHeader {
 }
 
 impl ItemHeader {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Encoder::new(ITEM);
+    fn encode(&self, domain: &[u8]) -> Vec<u8> {
+        let mut out = Encoder::new(domain);
         out.fixed(&self.vault.0)
             .fixed(&self.item)
             .u8(self.kind.tag())
@@ -48,16 +53,74 @@ impl ItemHeader {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedItem {
+pub struct SealedRecord<const IS_LOG: bool> {
     pub header: ItemHeader,
     pub nonce: [u8; 24],
     pub sealed: Vec<u8>,
     pub signature: [u8; 64],
 }
 
-impl SealedItem {
+pub type SealedItem = SealedRecord<false>;
+/// A bounded session log, encrypted on the writing device. Its domain is
+/// bound into both the encryption and the writer's signature.
+pub type SealedTeamLog = SealedRecord<true>;
+
+impl<const IS_LOG: bool> SealedRecord<IS_LOG> {
+    const DOMAIN: &'static [u8] = if IS_LOG { TEAM_LOG } else { ITEM };
+    const SIGNED_DOMAIN: &'static [u8] = if IS_LOG { SIGNED_LOG } else { SIGNED_ITEM };
+    /// Verifies a new write against the receiver's current membership. The
+    /// receiver needs no decryption key. A valid historical version can still
+    /// be read by a client after an epoch change, but cannot be submitted as
+    /// a fresh write.
+    pub fn verify_new_write(&self, log: &Log) -> Result<(), TeamError> {
+        if (self.header.seq, self.header.head) != log.head() {
+            return Err(TeamError::NotAllowed(
+                "the writer has a stale membership log",
+            ));
+        }
+        if self.sealed.len() < 16 {
+            return Err(TeamError::BadEntry(
+                "the sealed item has no authentication tag",
+            ));
+        }
+        self.verify_writer(log)
+    }
+
+    fn verify_writer(&self, log: &Log) -> Result<(), TeamError> {
+        let header = &self.header;
+        if header.vault != log.vault() || !log.knows(header.seq, &header.head) {
+            return Err(TeamError::Fork(header.seq));
+        }
+        if header.epoch != log.epoch_at(header.seq) {
+            return Err(TeamError::NotAllowed(
+                "the item is not sealed under the epoch of its log entry",
+            ));
+        }
+        may_write(log, header.writer, header.seq, header.kind)?
+            .verify(&self.signed_bytes(), &self.signature)
+    }
+
+    /// Checks that this stored version can still be released or opened. If
+    /// its writer lost the grant, an admin must have kept this exact version.
+    pub fn verify_stored_version(&self, log: &Log) -> Result<(), TeamError> {
+        self.verify_writer(log)?;
+        let header = &self.header;
+        if let Some(loss) = log.first_write_loss(header.writer, header.seq, header.kind)?
+            && !log.kept_at(&self.digest(), loss)
+        {
+            return Err(TeamError::NotAllowed(
+                "the writer may no longer write, and no admin kept this version",
+            ));
+        }
+        Ok(())
+    }
+
     fn signed_bytes(&self) -> Vec<u8> {
-        signed_bytes(&self.header, &self.nonce, &self.sealed)
+        let mut out = Encoder::new(Self::SIGNED_DOMAIN);
+        out.bytes(&self.header.encode(Self::DOMAIN))
+            .fixed(&self.nonce)
+            .bytes(&self.sealed);
+        out.finish()
     }
 
     /// What the Hub stores.
@@ -71,12 +134,37 @@ impl SealedItem {
     pub fn digest(&self) -> Hash {
         sha256(&[&self.to_bytes()])
     }
-}
 
-fn signed_bytes(header: &ItemHeader, nonce: &[u8; 24], sealed: &[u8]) -> Vec<u8> {
-    let mut out = Encoder::new(b"tauminus-team/item-signed/1");
-    out.bytes(&header.encode()).fixed(nonce).bytes(sealed);
-    out.finish()
+    fn seal(
+        header: ItemHeader,
+        ring: &Keyring,
+        me: &DeviceKeys,
+        plain: &[u8],
+    ) -> Result<Self, TeamError> {
+        let (nonce, sealed) = seal::seal(
+            ring.key(header.kind, header.epoch)?,
+            &header.encode(Self::DOMAIN),
+            plain,
+        )?;
+        let mut record = Self {
+            header,
+            nonce,
+            sealed,
+            signature: [0; 64],
+        };
+        record.signature = me.sign(&record.signed_bytes());
+        Ok(record)
+    }
+
+    pub fn open(&self, log: &Log, ring: &Keyring) -> Result<Zeroizing<Vec<u8>>, TeamError> {
+        self.verify_stored_version(log)?;
+        seal::open(
+            ring.key(self.header.kind, self.header.epoch)?,
+            &self.header.encode(Self::DOMAIN),
+            &self.nonce,
+            &self.sealed,
+        )
+    }
 }
 
 /// Seals `plain` as this device's write of `item`, against the newest
@@ -90,26 +178,43 @@ pub fn seal_item(
     counter: u64,
     plain: &[u8],
 ) -> Result<SealedItem, TeamError> {
+    SealedItem::seal(write_header(log, me, item, kind, counter)?, ring, me, plain)
+}
+
+pub fn seal_team_log(
+    log: &Log,
+    ring: &Keyring,
+    me: &DeviceKeys,
+    id: [u8; 16],
+    counter: u64,
+    plain: &[u8],
+) -> Result<SealedTeamLog, TeamError> {
+    SealedTeamLog::seal(
+        write_header(log, me, id, KeyKind::Data, counter)?,
+        ring,
+        me,
+        plain,
+    )
+}
+
+fn write_header(
+    log: &Log,
+    me: &DeviceKeys,
+    item: [u8; 16],
+    kind: KeyKind,
+    counter: u64,
+) -> Result<ItemHeader, TeamError> {
     let (seq, head) = log.head();
     may_write(log, me.id(), seq, kind)?;
-    let epoch = log.epoch();
-    let header = ItemHeader {
+    Ok(ItemHeader {
         vault: log.vault(),
         item,
         kind,
-        epoch,
+        epoch: log.epoch(),
         seq,
         head,
         writer: me.id(),
         counter,
-    };
-    let (nonce, sealed) = seal::seal(ring.key(kind, epoch)?, &header.encode(), plain)?;
-    let signature = me.sign(&signed_bytes(&header, &nonce, &sealed));
-    Ok(SealedItem {
-        header,
-        nonce,
-        sealed,
-        signature,
     })
 }
 
@@ -123,31 +228,7 @@ pub fn open_item(
     ring: &Keyring,
     item: &SealedItem,
 ) -> Result<Zeroizing<Vec<u8>>, TeamError> {
-    let header = &item.header;
-    if header.vault != log.vault() || !log.knows(header.seq, &header.head) {
-        return Err(TeamError::Fork(header.seq));
-    }
-    if header.epoch != log.epoch_at(header.seq) {
-        return Err(TeamError::NotAllowed(
-            "the item is not sealed under the epoch of its log entry",
-        ));
-    }
-    let writer = may_write(log, header.writer, header.seq, header.kind)?;
-    writer.verify(&item.signed_bytes(), &item.signature)?;
-    let (now, _) = log.head();
-    if may_write(log, header.writer, now, header.kind).is_err()
-        && !log.kept_after(&item.digest(), header.seq)
-    {
-        return Err(TeamError::NotAllowed(
-            "the writer may no longer write, and no admin kept this version",
-        ));
-    }
-    seal::open(
-        ring.key(header.kind, header.epoch)?,
-        &header.encode(),
-        &item.nonce,
-        &item.sealed,
-    )
+    item.open(log, ring)
 }
 
 /// The writer's card when it was in the vault at `seq` as a member who
@@ -164,8 +245,10 @@ pub(crate) fn may_write(
     let (role, credentials) = log
         .role_at(&card.user, seq)
         .ok_or(TeamError::NotAllowed("the writer was not a member"))?;
-    if role < Role::Edit {
-        return Err(TeamError::NotAllowed("the writer could only view"));
+    match role {
+        Role::View => return Err(TeamError::NotAllowed("the writer could only view")),
+        Role::Use => return Err(TeamError::NotAllowed("the writer has no edit grant")),
+        Role::Edit | Role::Admin => {}
     }
     if kind == KeyKind::Secrets && !credentials {
         return Err(TeamError::NotAllowed("the writer held no credentials"));
@@ -175,7 +258,7 @@ pub(crate) fn may_write(
 
 #[cfg(test)]
 pub(crate) fn header_bytes(header: &ItemHeader) -> Vec<u8> {
-    header.encode()
+    header.encode(ITEM)
 }
 
 #[cfg(test)]

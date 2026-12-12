@@ -188,7 +188,14 @@ fn proxy_method(number: &impl Fn(&str) -> Option<u32>) -> u32 {
 /// [`decode`] first. O(n).
 #[must_use]
 pub fn registry_export(text: &str) -> Vec<ConfigHost> {
+    registry_export_with_omissions(text).0
+}
+
+/// Returns the preview candidates and the number beyond the session limit.
+#[must_use]
+pub fn registry_export_with_omissions(text: &str) -> (Vec<ConfigHost>, usize) {
     let mut sessions: Vec<(String, HashMap<String, Value>)> = Vec::new();
+    let mut omitted = 0;
     // Whether the key read now is a session; another key's values are not
     // one's.
     let mut in_session = false;
@@ -201,12 +208,14 @@ pub fn registry_export(text: &str) -> Vec<ConfigHost> {
                 .rfind("\\sessions\\")
                 .map(|at| &key[at + "\\sessions\\".len()..])
                 .filter(|name| !name.is_empty() && !name.contains('\\'));
-            in_session = session.is_some();
-            if let Some(name) = session {
+            in_session = false;
+            if let Some(name) = session.map(unescape).filter(|n| n != "Default Settings") {
                 if sessions.len() >= MAX_SESSIONS {
-                    break;
+                    omitted += 1;
+                } else {
+                    in_session = true;
+                    sessions.push((name, HashMap::new()));
                 }
-                sessions.push((unescape(name), HashMap::new()));
             }
             continue;
         }
@@ -228,14 +237,25 @@ pub fn registry_export(text: &str) -> Vec<ConfigHost> {
                 value.push_str(lines.next().unwrap_or_default().trim());
             }
         }
-        if let Some(parsed) = reg_value(&value) {
-            values.insert(name, parsed);
+        if let Some(&field) = LOCAL_FIELDS
+            .iter()
+            .find(|field| field.eq_ignore_ascii_case(&name))
+        {
+            if value == "-" {
+                values.remove(field);
+            } else {
+                values.insert(
+                    field.to_owned(),
+                    reg_value(&value).unwrap_or(Value::Unreadable),
+                );
+            }
         }
     }
-    sessions
+    let hosts = sessions
         .into_iter()
         .filter_map(|(name, values)| session(&name, &values))
-        .collect()
+        .collect();
+    (hosts, omitted)
 }
 
 /// `Name"=value` after the opening quote, with `\\` and `\"` read.
@@ -268,16 +288,18 @@ fn reg_value(value: &str) -> Option<Value> {
     if let Some(hex) = value.strip_prefix("hex(2):") {
         let bytes: Vec<u8> = hex
             .split(',')
-            .filter_map(|b| u8::from_str_radix(b.trim(), 16).ok())
-            .collect();
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
+            .map(|b| u8::from_str_radix(b.trim(), 16).ok())
+            .collect::<Option<_>>()?;
+        let (pairs, trailing) = bytes.as_chunks::<2>();
+        if !trailing.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = pairs
             .iter()
             .map(|&p| u16::from_le_bytes(p))
             .take_while(|&u| u != 0)
             .collect();
-        return Some(Value::Text(String::from_utf16_lossy(&units)));
+        return String::from_utf16(&units).ok().map(Value::Text);
     }
     None
 }

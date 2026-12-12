@@ -34,6 +34,7 @@ test("the project keeps its tmux session through a commit, transfer, preview and
 
   const host = "dev-box";
   const readme = "# Demo\n";
+  const commitMessage = "Record session check";
   const sessionNote = "Checked the project session.";
   const repository = await demoRepository(page, info.outputPath("repository"), readme);
   repository.finishSave();
@@ -110,13 +111,11 @@ test("the project keeps its tmux session through a commit, transfer, preview and
     await expect(
       inspector.getByRole("checkbox", { name: "Include README.md in the commit", exact: true }),
     ).toBeChecked();
-    await inspector
-      .getByRole("textbox", { name: "Commit message for main" })
-      .fill("Record session check");
+    await inspector.getByRole("textbox", { name: "Commit message for main" }).fill(commitMessage);
     await inspector.getByRole("button", { name: "Commit", exact: true }).click();
     await expect(inspector.getByText("Working tree clean")).toBeVisible();
     expect(await repository.git("show", "HEAD:README.md")).toBe(readme + sessionNote + "\n");
-    expect(await repository.git("log", "-1", "--format=%s")).toBe("Record session check\n");
+    expect(await repository.git("log", "-1", "--format=%s")).toBe(commitMessage + "\n");
     await expectWorkspace();
     await expect.poll(attached).toEqual(expected);
   });
@@ -423,5 +422,6 @@ test("the project keeps its tmux session through a commit, transfer, preview and
     ),
   ).toEqual(["attach $0"]);
   await expectCleanBrowserStorage(page, sessionNote);
+  await expectCleanBrowserStorage(page, commitMessage);
   expect(external).toEqual([]);
 });

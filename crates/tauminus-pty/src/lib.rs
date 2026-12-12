@@ -59,10 +59,10 @@ const INPUT_QUEUE: usize = 64;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
 pub use local_fs::{
-    LocalCopyStage, LocalProjectFs, TransferDirectory, create_download_stage,
-    local_replacement_supported, move_local_exclusive, publish_download_replacement,
-    publish_local_replacement, publish_new_local_file, publish_recorded_local_replacement,
-    transfer_recovery,
+    LocalCopyStage, LocalProjectFs, PrivateFileDestination, PrivateFileError, TransferDirectory,
+    create_download_stage, local_replacement_supported, move_local_exclusive,
+    publish_download_replacement, publish_local_replacement, publish_new_local_file,
+    publish_recorded_local_replacement, transfer_recovery,
 };
 #[cfg(windows)]
 pub use local_host::hold_task_agent_directory;

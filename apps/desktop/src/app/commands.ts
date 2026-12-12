@@ -4,7 +4,7 @@
 import type { Action } from "@/features/keymap/keymap.ts";
 import { LAYOUT_CHOICES, layoutReason, paneIds } from "@/features/workspace/layout.ts";
 import { splitReason } from "@/features/workspace/workspace.ts";
-import type { ImportKind, RuntimeClient } from "@/ipc/index.ts";
+import type { RuntimeClient } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 
 import type { Workbench } from "@/app/workbench.ts";
@@ -89,12 +89,6 @@ export function runCommand(command: Command, beforeRun?: () => void): CommandRes
   if (done) done.catch((error: unknown) => console.warn(`command ${command.id} failed`, error));
   return { status: "ran" };
 }
-
-/** The palette's import commands, and the source each reads. */
-const IMPORTS = {
-  "hosts.importPuttyExport": "puttyExport",
-  "hosts.importSecureCrt": "secureCrt",
-} as const satisfies Record<string, ImportKind>;
 
 const NO_TAB = "No tab is open";
 const NO_TERMINAL = "No terminal is open";
@@ -568,22 +562,12 @@ export function registerCommands(shell: Workbench): void {
     ["hosts.importCsv", "Import hosts from a CSV file"],
     ["hosts.importMobaXterm", "Import hosts from MobaXterm"],
     ["hosts.importPutty", "Import hosts from PuTTY on this computer"],
-  ] as const) {
-    add(id, label, "Host tools", ["import", "migrate"], () => {
-      shell.windowLayout.showTree();
-      shell.hostActions.addHost("fileOrCloud");
-    });
-  }
-  for (const [id, label] of [
     ["hosts.importPuttyExport", "Import hosts from a PuTTY .reg export"],
     ["hosts.importSecureCrt", "Import hosts from SecureCRT"],
   ] as const) {
     add(id, label, "Host tools", ["import", "migrate"], () => {
       shell.windowLayout.showTree();
-      return shell.hosts.importFrom(IMPORTS[id]).then(
-        () => undefined,
-        (error: unknown) => shell.hosts.notify(`Import failed: ${messageOf(error)}`),
-      );
+      shell.hostActions.addHost("fileOrCloud");
     });
   }
 

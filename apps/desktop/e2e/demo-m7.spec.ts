@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, test } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { Seed } from "../src/ipc/fake-seed.ts";
 import { GROUPS, HOSTS } from "./fixtures/index.ts";
 import { demoRepository } from "./fixtures/demo-repository.ts";
@@ -157,4 +159,42 @@ test("M7 saves README, includes it, sends its line note to the chosen agent, and
   await expect(inspector.getByText("Working tree clean")).toBeVisible();
   expect((await repository.git("log", "-1", "--format=%B")).trimEnd()).toBe(message);
   expect(await repository.git("show", "HEAD:README.md")).toBe(original + added + "\n");
+});
+
+test("the commit draft reads its selected Git tree and refuses a moved parent", async ({
+  page,
+}, info) => {
+  const root = info.outputPath("draft-repo");
+  const repo = await demoRepository(page, root, "# Demo\n");
+  const parent = (await repo.git("rev-parse", "HEAD")).trim();
+  const originalIndex = await repo.git("write-tree");
+  await writeFile(join(root, "README.md"), "# Demo\nReviewed change\n");
+  await page.goto("/");
+  const tree = await page.evaluate(async () => {
+    const fixture = window.tauminusGitFixture!;
+    const status = await fixture.status("project-1", "manual");
+    const selection = await fixture.selectCommitTree(
+      "project-1",
+      ["README.md"],
+      [],
+      status.reviewId,
+      status.branch,
+      null,
+    );
+    return selection.after;
+  });
+  const changes = () =>
+    page.evaluate(
+      ([selected, reviewed]) =>
+        window.tauminusGitFixture!.commitTreeChanges("project-1", selected, reviewed),
+      [tree, parent] as const,
+    );
+  await writeFile(join(root, "README.md"), "# Demo\n");
+  expect(await changes()).toEqual([
+    { path: "README.md", origPath: null, staged: true, exactPath: true, state: "modified" },
+  ]);
+  expect(await repo.git("write-tree")).toBe(originalIndex);
+  await repo.git("commit", "--quiet", "--allow-empty", "-m", "Advance the reviewed branch");
+  await expect(changes()).rejects.toThrow(/branch moved/u);
+  expect(await repo.git("write-tree")).toBe(originalIndex);
 });

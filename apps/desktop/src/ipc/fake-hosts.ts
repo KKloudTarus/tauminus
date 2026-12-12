@@ -79,8 +79,6 @@ const DEFAULT_KEYS = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ed25519"];
 /** The address of each fake host, for the fake sessions. */
 const addresses = new Map<string, string>();
 
-/** What another client's file holds, for the fake: one host per kind. */
-const FROM_FILE = [{ label: "moba-web", address: "web.moba.internal" }] as const;
 const IMPORT_GROUPS = {
   csv: "CSV import",
   putty: "PuTTY",
@@ -156,10 +154,12 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
   const id = () => `id${next++}`;
   let csvToken = 0;
   let fileGroup = "CSV import";
+  let reviewLocalRoute = false;
   let csvList: CsvPreview | null = null;
   let fileEntries: { settings: SettingsSpec; proxyCommand: string | undefined }[] = [];
   const observeCsv = (fields: (CsvField | null)[]): CsvPreview => {
     fileGroup = "CSV import";
+    reviewLocalRoute = false;
     const credentials = [
       "Password",
       "Gateway PIN",
@@ -227,6 +227,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
     }[],
   ): CsvPreview {
     fileGroup = group;
+    reviewLocalRoute = group === "PuTTY";
     fileEntries = [];
     const rows = sessions.map((session, at) => {
       const folder = session.folder ?? [];
@@ -599,32 +600,42 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       return view();
     },
     configAliases: async () => CONFIG.length,
-    importFrom: async (kind) => {
-      const name = IMPORT_GROUPS[kind];
-      let group = groups.find((g) => g.name === name);
-      if (!group) {
-        group = { id: id(), name, parent: null, settings: {} };
-        groups = [...groups, group];
-      }
-      let added = 0;
-      const skipped = [{ alias: "desk", reason: "a RDP session, not SSH" }];
-      for (const entry of FROM_FILE) {
-        if (hosts.some((h) => h.label === entry.label)) {
-          skipped.push({ alias: entry.label, reason: "already saved" });
-          continue;
-        }
-        saveHost({ ...entry, group: group.id, settings: {}, forwards: [] }, false);
-        added += 1;
-      }
-      return {
-        added,
-        skipped,
-        skippedCount: skipped.length,
-        view: view(),
-        durabilityWarning: null,
-      };
-    },
     csvPreview: async () => observeCsv(["name", null, "user", "port", "group", null]),
+    sessionsPreview: async (kind) => {
+      fileGroup = IMPORT_GROUPS[kind];
+      reviewLocalRoute = false;
+      fileEntries = [];
+      const sessions = [
+        ["web", "web.example", "east.example", 1],
+        ["db", "db.example", "east.example", 1],
+        ["web", "web.example", "west.example", 1],
+        ["web", "web.example", "west.example", 2],
+      ] as const;
+      const rows = sessions.map(([name, address, jumpRoute, keyReference], at) => {
+        const settings = { jumps: [jumpRoute], identityFiles: ["/fixture/key-" + keyReference] };
+        const { user, identity, port, jumps, transport } = previewLogin([], settings);
+        return {
+          sourceItem: at + 1,
+          name,
+          address,
+          user,
+          identity,
+          port,
+          jumps,
+          transport,
+          proxyPasswordOmitted: false,
+          group: [],
+          folderAvailable: true,
+          folderShortened: false,
+          keyOmitted: false,
+          jumpRoute,
+          keyReference,
+          problem: hosts.some((h) => h.label === name) ? "already saved" : null,
+        };
+      });
+      csvList = { previewId: ++csvToken, columns: [], rows, omittedColumns: 0, omittedRows: 0 };
+      return csvList;
+    },
     mobaPreview: async () =>
       sessionPreview("MobaXterm", [
         { name: "moba-web", address: "web.moba.internal" },
@@ -688,7 +699,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
           const entry = fileEntries[i];
           const login = fileLogin(row.group, entry?.settings);
           if (
-            fileGroup === "PuTTY" &&
+            reviewLocalRoute &&
             (login.transport !== row.transport ||
               login.proxyCommand !== entry?.proxyCommand ||
               login.jumps.length !== row.jumps.length ||
@@ -730,7 +741,6 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         }
         saveHost(
           {
-            ...FROM_FILE[0],
             label: row.name,
             address: row.address,
             group: parent,

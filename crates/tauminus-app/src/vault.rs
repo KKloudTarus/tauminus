@@ -7,7 +7,8 @@
 //!
 //! While locked, nothing decrypted is held. Unlocking keeps the opened vault
 //! in memory until [`Vault::lock`], or until it goes unused for the idle
-//! time. Secrets leave only through [`Vault::credentials`], for a connect;
+//! time. Explicit export writes a stored private key after fresh authentication.
+//! For connections, secrets leave through [`Vault::credentials`], for a connect;
 //! the view sees [`IdentitySummary`] values, which hold none.
 
 use std::collections::HashMap;
@@ -414,6 +415,12 @@ pub trait OpenVault: Send {
     /// One identity, decoding only its record. O(log n).
     fn identity(&self, id: &str) -> Result<Option<Identity>, VaultError>;
     fn identity_count(&self) -> usize;
+    /// Refuses a stale open snapshot and excludes other vault writers while
+    /// publishing an authenticated export.
+    fn while_current(
+        &self,
+        publish: Box<dyn FnOnce() -> Result<(), VaultError> + '_>,
+    ) -> Result<(), VaultError>;
     fn put_identity(&mut self, identity: &Identity) -> Result<(), VaultError>;
     fn remove_identity(&mut self, id: &str) -> bool;
     fn change_password(&mut self, password: &Secret) -> Result<(), VaultError>;
@@ -526,6 +533,8 @@ pub struct VaultStatus {
     pub keychain: KeychainState,
     pub presence: PresenceState,
     pub idle: Duration,
+    /// Maximum inactivity allowed by the system administrator, when configured.
+    pub idle_limit: Option<Duration>,
 }
 
 struct Open {
@@ -585,6 +594,7 @@ impl IdentityRevisions {
 /// on the open vault are serialized by one async mutex; each costs O(i) in
 /// the identities, i ≤ 1000.
 pub struct Vault {
+    idle_limit: Option<Duration>,
     backend: Arc<dyn VaultBackend>,
     presence: Arc<dyn Presence>,
     /// One presence prompt at a time.
@@ -592,7 +602,7 @@ pub struct Vault {
     state: Arc<Mutex<State>>,
     /// One Argon2id run at a time: each takes the file's memory cost (64 MiB
     /// by default), so parallel unlocks must not add up.
-    kdf: Mutex<()>,
+    kdf: Arc<Mutex<()>>,
     /// Failed master-password unlocks and the end of their cooldown, shared by all windows.
     attempts: StdMutex<(u8, Option<Instant>)>,
     secrets: std::sync::OnceLock<Arc<dyn SecretSource>>,
@@ -620,9 +630,21 @@ impl Vault {
         idle: Duration,
         presence: Arc<dyn Presence>,
     ) -> Arc<Self> {
+        Self::with_idle_policy(backend, idle, presence, None)
+    }
+
+    /// Applies the administrator's idle ceiling on startup and on every later preference change.
+    pub fn with_idle_policy(
+        backend: Arc<dyn VaultBackend>,
+        idle: Duration,
+        presence: Arc<dyn Presence>,
+        idle_limit: Option<Duration>,
+    ) -> Arc<Self> {
+        let idle_limit = idle_limit.map(|limit| limit.clamp(MIN_IDLE, MAX_IDLE));
         let authorization = watch::Sender::new(0);
         let availability = watch::Sender::new(0);
         let vault = Arc::new(Self {
+            idle_limit,
             backend,
             presence,
             asking: Mutex::new(()),
@@ -631,11 +653,11 @@ impl Vault {
                 unlocked: watch::Sender::new(false),
                 authorization: authorization.clone(),
                 availability: availability.clone(),
-                idle: idle.clamp(MIN_IDLE, MAX_IDLE),
+                idle: idle.clamp(MIN_IDLE, idle_limit.unwrap_or(MAX_IDLE)),
                 locks: 0,
                 sessions: 0,
             })),
-            kdf: Mutex::new(()),
+            kdf: Arc::default(),
             attempts: StdMutex::new((0, None)),
             secrets: std::sync::OnceLock::new(),
             authorization,
@@ -650,6 +672,13 @@ impl Vault {
     /// a lock, an idle lock, or a save that locked it.
     pub async fn watch(&self) -> watch::Receiver<bool> {
         self.state.lock().await.unlocked.subscribe()
+    }
+
+    /// Admits one password derivation across this vault's callers, including
+    /// protected backups. Move the guard into blocking work so cancelling its
+    /// async caller cannot admit another derivation before the worker exits.
+    pub async fn admit_derivation(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.kdf).lock_owned().await
     }
 
     pub fn sign_in_changes(&self) -> watch::Receiver<u64> {
@@ -706,23 +735,42 @@ impl Vault {
                 available,
             },
             idle: state.idle,
+            idle_limit: self.idle_limit,
         }
     }
 
     pub async fn create(&self, password: Secret) -> Result<(), VaultError> {
         check_password(&password)?;
         let backend = Arc::clone(&self.backend);
-        let _kdf = self.kdf.lock().await;
         let locks = self.state.lock().await.locks;
-        let opened = blocking(move || backend.create(&password)).await?;
+        let admission = Arc::new(self.admit_derivation().await);
+        let worker = Arc::clone(&admission);
+        let opened = blocking(move || {
+            let _admission = worker;
+            backend.create(&password)
+        })
+        .await?;
         self.keep(opened, locks).await;
         Ok(())
     }
 
     pub async fn unlock(&self, password: Secret) -> Result<(), VaultError> {
-        let backend = Arc::clone(&self.backend);
-        let _kdf = self.kdf.lock().await;
+        // A later explicit lock also supersedes requests still queued for Argon2.
         let locks = self.state.lock().await.locks;
+        let admission = Arc::new(self.admit_derivation().await);
+        let opened = self.open_with_password(password, &admission).await?;
+        self.keep(opened, locks).await;
+        Ok(())
+    }
+
+    // Unlock and export share the retry limit. The blocking worker retains
+    // admission if its async caller is cancelled during password derivation.
+    async fn open_with_password(
+        &self,
+        password: Secret,
+        admission: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Box<dyn OpenVault>, VaultError> {
+        let backend = Arc::clone(&self.backend);
         {
             let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(until) = attempts.1 {
@@ -732,7 +780,13 @@ impl Vault {
                 *attempts = (0, None);
             }
         }
-        let opened = match blocking(move || backend.unlock(&password)).await {
+        let worker = Arc::clone(admission);
+        let opened = match blocking(move || {
+            let _admission = worker;
+            backend.unlock(&password)
+        })
+        .await
+        {
             Ok(opened) => opened,
             Err(VaultError::WrongKey) => {
                 let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -746,8 +800,7 @@ impl Vault {
             Err(error) => return Err(error),
         };
         *self.attempts.lock().unwrap_or_else(PoisonError::into_inner) = (0, None);
-        self.keep(opened, locks).await;
-        Ok(())
+        Ok(opened)
     }
 
     /// Unlocks with the keychain's key, after the OS confirms the user is
@@ -825,7 +878,11 @@ impl Vault {
                 "the idle time must be between 1 minute and 24 hours".into(),
             ));
         }
-        self.state.lock().await.idle = idle;
+        let mut state = self.state.lock().await;
+        // Extending a preference cannot revive a session already past its old deadline.
+        state.expire();
+        state.idle = idle.min(self.idle_limit.unwrap_or(MAX_IDLE));
+        state.expire();
         Ok(())
     }
 
@@ -993,12 +1050,19 @@ impl Vault {
     ) -> Result<Option<String>, VaultError> {
         check_password(&next)?;
         let backend = Arc::clone(&self.backend);
-        let _kdf = self.kdf.lock().await;
+        let admission = Arc::new(self.admit_derivation().await);
         // Proves the user knows the current password, not only that the
         // vault was left unlocked.
-        blocking(move || backend.unlock(&current).map(drop)).await?;
+        let worker = Arc::clone(&admission);
+        blocking(move || {
+            let _admission = worker;
+            backend.unlock(&current).map(drop)
+        })
+        .await?;
+        let worker = Arc::clone(&admission);
         let changed = self
             .with_open(move |vault| {
+                let _admission = worker;
                 // A step that fails partway leaves the open copy half changed.
                 vault.change_password(&next).map_err(|error| Failed {
                     error,
@@ -1032,8 +1096,12 @@ impl Vault {
                 VaultError::Invalid("the master password is needed to turn this on".into())
             })?;
             let backend = Arc::clone(&self.backend);
-            let _kdf = self.kdf.lock().await;
-            blocking(move || backend.unlock(&current).map(drop)).await?;
+            let admission = self.admit_derivation().await;
+            blocking(move || {
+                let _admission = admission;
+                backend.unlock(&current).map(drop)
+            })
+            .await?;
         }
         self.with_open(move |vault| {
             vault.set_keychain(on)?;
@@ -1532,6 +1600,8 @@ fn check_identity(input: &IdentityInput) -> Result<(), VaultError> {
     Ok(())
 }
 
+mod key_export;
+pub use key_export::PrivateKeyExport;
 mod shared;
 pub use shared::Applied;
 

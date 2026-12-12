@@ -112,14 +112,19 @@ test.describe("saved hosts", () => {
     await expect(dialog).toHaveCount(0);
     await expect(frame(page).host("moba-web")).toBeVisible();
 
-    // Again from the palette: the host is already saved.
-    await page.keyboard.press("Control+Shift+P");
-    const input = palettePage(page).input;
-    await input.fill("Import hosts from SecureCRT");
-    await input.press("Enter");
-    await expect(sidebar(page).getByRole("status")).toHaveText(
-      /skipped 2: .*moba-web \(already saved\)/,
-    );
+    await palettePage(page).runFromHeader("Import hosts from SecureCRT");
+    const source = dialog.getByRole("button", { name: /SecureCRT.s session folder/ });
+    await source.click();
+    const crt = dialog.getByRole("region", { name: "SecureCRT import preview" });
+    await crt.getByRole("button", { name: "Cancel preview" }).click();
+    await expect(frame(page).host("web")).toHaveCount(0);
+    await source.click();
+    await crt.getByRole("checkbox", { name: /web.example.*west.example, key reference 2/ }).check();
+    await crt.getByRole("checkbox", { name: /db.example/ }).uncheck();
+    await crt.getByRole("button", { name: "Import selected hosts" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("Imported 1 host from SecureCRT");
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(frame(page).host("web")).toBeVisible();
   });
 
   test("reviews local PuTTY sessions and imports a host through its group's SOCKS5 proxy", async ({

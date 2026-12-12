@@ -64,6 +64,11 @@ into would otherwise add keys.
 
 ### The membership log
 
+A member with the use role may use a shared resource. The separate
+credentials grant is required when that use needs a shared credential.
+Use grants confer neither item writes nor membership changes. The
+original wire values for view, edit and admin remain 1, 2 and 3; use is 4.
+
 Each vault has an append-only log. An entry names its sequence number,
 the hash of the entry before it, the device that signed it, and one
 operation: create the vault, add a member, add a device, change a
@@ -118,6 +123,36 @@ admin's device never received is lost with the right to write.
 Which of two valid versions of an item is newer is the sync layer's to
 say, from the stamps sealed inside each record (ADR 0030); the counter
 in the header only keeps two writes of one device apart.
+
+### Extending a persisted history
+
+The operator submits the signed creation history once. Later submissions may
+start at the next sequence or include a matching overlap. Each upload retains
+the byte and entry limits of the stream decoder. PostgreSQL keeps the first
+batch and each appended suffix as separate bounded rows. The receiver verifies
+the signed chain, then locks the vault to check the accepted prefix and commit
+the new entries and checkpoint together. Retrying the latest batch does not
+duplicate its records. A signed revocation uses the same extension path as a
+grant. Readers verify the ordered batches up to the checkpoint they observed.
+Running `init-db` upgrades the previous table in place and preserves its
+original signed history and encrypted item versions.
+
+### Reading the membership audit
+
+A trusted local operator can run
+`tauminus-hub audit-vault VAULT_ID DEVICE_ID [--event EVENT]` against the Hub's
+PostgreSQL database. The operator supplies the reader's device ID. The receiver
+verifies the stored signed history against the accepted checkpoint and checks
+that the device currently belongs to an admin of this vault. It rechecks that
+checkpoint under the vault lock before releasing any rows. Each row contains
+the sequence, operation name and signing device ID. Account labels, keys and
+credential details stay out of the output. The optional event filter uses the
+same operation names as the offline stream audit. To search recording rights,
+pass `--event recording-access`, optionally followed by `--after ORDINAL`.
+This returns up to 100 rows with the vault-local ordinal, event name, actor
+device, target device, resulting grant and signed membership sequence.
+Network clients can search the same recording events through the
+[authenticated member API](0002-hub-server.md#member-facing-api).
 
 ### What a revoke covers
 

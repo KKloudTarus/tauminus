@@ -14,7 +14,15 @@ import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import type { Workbench } from "@/app/workbench.ts";
 import { HookEntries } from "./HookEntries.tsx";
 import type { AgentsClient } from "@/ipc/agents.ts";
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { Button, Dialog, Select, TextInput } from "@/design/index.ts";
 import { Search, Undo } from "@/design/icons.tsx";
@@ -41,6 +49,9 @@ import { HostDependenciesSection } from "@/features/updates/HostDependenciesSect
 import { AppUpdateSection } from "@/features/updates/AppUpdateSection.tsx";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ConnectionActions } from "./ConnectionActions.tsx";
+import { HostInventoryExport } from "./HostInventoryExport.tsx";
+import { ProfileBackup, UnmatchedHostSettings } from "./ProfileBackup.tsx";
+import { SavedItemExport } from "./SavedItemExport.tsx";
 import { AgentInventory } from "./AgentInventory.tsx";
 import { tmuxUnavailable, useAgentInventory } from "./use-agent-inventory.ts";
 import { LocalAgentDefault } from "./LocalAgentDefault.tsx";
@@ -164,6 +175,16 @@ function shown(view: SettingView, value: SettingValue, host: string | undefined)
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function VaultIdlePolicy({ shell }: { shell: Workbench }) {
+  const { status } = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
+  const limit = status?.idleLimitMinutes;
+  return limit ? (
+    <p>
+      System policy limits vault inactivity to {limit} minutes. A shorter preference still applies.
+    </p>
+  ) : null;
 }
 
 /**
@@ -890,13 +911,18 @@ export function SettingsDialog({
         )}
         {/* As the reference: the settings first, then the vault, keys and sync. */}
         {group === "security" && historyShell && (
-          <SecurityCards
-            vault={historyShell.vault}
-            openVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
-            openKnownHosts={() =>
-              leave.current?.(() => historyShell.hostActions.openVault("Known hosts"))
-            }
-          />
+          <>
+            <SecurityCards
+              vault={historyShell.vault}
+              openVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
+              openKnownHosts={() =>
+                leave.current?.(() => historyShell.hostActions.openVault("Known hosts"))
+              }
+            />
+            <VaultIdlePolicy shell={historyShell} />
+            <ProfileBackup />
+            <UnmatchedHostSettings client={client} hosts={hosts} />
+          </>
         )}
         {group === "security" && historyShell?.sync && (
           <SyncSettings
@@ -963,6 +989,12 @@ export function SettingsDialog({
               else then();
             }}
           />
+        )}
+        {group === "workspace" && hostId === undefined && historyShell && (
+          <SavedItemExport shell={historyShell} />
+        )}
+        {group === "connections" && hostId === undefined && historyShell && (
+          <HostInventoryExport hosts={historyShell.hosts} />
         )}
         {/* After the settings, as the reference orders them: location, export, deletion. */}
         {group === "history" && historyShell && (

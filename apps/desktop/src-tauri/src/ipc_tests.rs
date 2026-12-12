@@ -27,11 +27,13 @@ mod git_sync;
 mod herdr_attach;
 mod identity_delete;
 mod identity_install;
+mod identity_key_export;
 mod inspector_reads;
 mod local_transfer;
 pub(crate) mod oversized_inputs;
 mod password_fill;
 mod path_confinement;
+mod profile_backup;
 mod recording_playback;
 mod s3_sync;
 mod saved_host_status;
@@ -78,6 +80,20 @@ pub(crate) fn app_with_builder(
 ) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = app_with_builder_in(&dir, seed, builder);
+    let history = app
+        .try_state::<Arc<tauminus_app::history::History>>()
+        .map(|history| Arc::clone(history.inner()));
+    (app, Scratch(dir, history))
+}
+
+fn app_with_builder_in(
+    root: &std::path::Path,
+    seed: impl FnOnce(&std::path::Path),
+    builder: tauri::Builder<tauri::test::MockRuntime>,
+) -> App<tauri::test::MockRuntime> {
+    let dir = root.to_path_buf();
     // Each mock desktop gets its own SSH configuration.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     // Git and SQLite need the same physical directory when TMPDIR is a POSIX alias.
@@ -112,10 +128,7 @@ pub(crate) fn app_with_builder(
             downloads: Some(dir.join("downloads")),
         },
     );
-    let history = app
-        .try_state::<Arc<tauminus_app::history::History>>()
-        .map(|history| Arc::clone(history.inner()));
-    (app, Scratch(dir, history))
+    app
 }
 
 #[test]
