@@ -1017,7 +1017,6 @@ mod integrated {
         home
     }
 
-    #[cfg(unix)]
     #[expect(
         clippy::print_stderr,
         reason = "a skipped shell test says which shell is missing"
@@ -1108,6 +1107,9 @@ mod integrated {
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_reads_the_users_login_files_and_marks_commands() {
+        let Some(bash) = bash() else {
+            return;
+        };
         // Only a login shell reads .bash_profile; the user's prompt command
         // still runs.
         let home = home_with(&[
@@ -1118,7 +1120,7 @@ mod integrated {
             (".bashrc", "export FROM_RC=no\n"),
         ]);
         let line = "echo \"pc=$PROMPT_COMMAND\"";
-        check("/bin/bash", &["-l"], home.path(), &[], (line, "mine=1;")).await;
+        check(&bash, &["-l"], home.path(), &[], (line, "mine=1;")).await;
     }
 
     #[cfg(unix)]
@@ -1165,7 +1167,10 @@ mod integrated {
             (".bashrc", "set -eu\n"),
             (".zshrc", "setopt err_exit nounset\n"),
         ]);
-        let mut shells = vec![("/bin/bash".to_owned(), "[ -f /nope ] && echo y")];
+        let mut shells = Vec::new();
+        if let Some(bash) = bash() {
+            shells.push((bash, "[ -f /nope ] && echo y"));
+        }
         if let Some(zsh) = installed(&["/usr/bin/zsh", "/bin/zsh"]) {
             shells.push((zsh, "[[ -f /nope ]] && echo y"));
         }
@@ -1245,15 +1250,41 @@ mod integrated {
         handle.terminator.kill();
     }
 
-    /// bash where every platform has one: Git Bash on Windows, when Git is
-    /// installed.
-    fn bash() -> Option<&'static str> {
-        let program = if cfg!(windows) {
-            r"C:\Program Files\Git\bin\bash.exe"
-        } else {
-            "/bin/bash"
-        };
-        Path::new(program).exists().then_some(program)
+    /// Git Bash, where Git is installed.
+    const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+
+    /// A bash that marks its commands, which takes PS0 (4.4): Git Bash on
+    /// Windows, when Git is installed, and Homebrew's on macOS, whose own
+    /// /bin/bash is 3.2.
+    fn bash() -> Option<String> {
+        if cfg!(windows) {
+            return Path::new(GIT_BASH).exists().then(|| GIT_BASH.to_owned());
+        }
+        if cfg!(target_os = "macos") {
+            return installed(&["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]);
+        }
+        installed(&["/bin/bash"])
+    }
+
+    /// macOS's own bash is 3.2, without PS0: its prompts are marked and its
+    /// commands run, with no marks of a command.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_system_bash_of_macos_marks_its_prompts() {
+        let home = home_with(&[]);
+        let mut handle = start("/bin/bash", &["-l"], home.path(), &[]).await;
+        handle
+            .input
+            .send(TerminalInput::Data(b"echo hi-$((40 + 2))\r".to_vec()))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        read_to(&mut handle, b"hi-42", &mut seen).await;
+        read_to(&mut handle, PROMPT_END, &mut seen).await;
+        let text = String::from_utf8_lossy(&seen);
+        assert!(find(&seen, b"\x1b]133;A\x07").is_some(), "{text}");
+        assert!(find(&seen, b"\x1b]133;C\x07").is_none(), "{text}");
+        handle.terminator.kill();
     }
 
     /// A user's ERR trap fires once for a failed command, and their prompt
@@ -1264,6 +1295,7 @@ mod integrated {
         let Some(bash) = bash() else {
             return;
         };
+        let bash = bash.as_str();
         let home = home_with(&[(
             ".bash_profile",
             "export PROMPT_COMMAND='seen=$?'\nexport PS1='[rc=$?] $ '\ntrap 'echo ERR-TRAP' ERR\n",
