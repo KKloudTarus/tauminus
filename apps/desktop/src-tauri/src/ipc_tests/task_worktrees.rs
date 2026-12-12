@@ -2084,7 +2084,15 @@ impl BoundHostExec for PausedCheckout {
             {
                 self.gate.pause(PauseAt::ComparisonRead).await;
             }
-            self.gate.pause(PauseAt::GitDispatch).await;
+            // A task checkout's registration. Creation asks Git about the branch
+            // first, and a gate is released only once.
+            if request
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["worktree", "add"])
+            {
+                self.gate.pause(PauseAt::GitDispatch).await;
+            }
             self.inner.run_cancellable(request, cancel).await
         })
     }
