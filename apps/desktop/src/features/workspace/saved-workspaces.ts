@@ -67,6 +67,18 @@ function paneCountOf(tree: PaneTreeSpec): number {
   return tree.kind === "pane" ? 1 : tree.children.reduce((sum, c) => sum + paneCountOf(c), 0);
 }
 
+/** Leaf order survives template normalization and the assignment of fresh pane IDs. */
+function focusedPaneIndex(tree: PaneTreeSpec): number {
+  if (tree.kind === "pane") return 0;
+  const index = tree.focusedChild ?? 0;
+  const child = tree.children[index];
+  if (!child) return 0;
+  return (
+    tree.children.slice(0, index).reduce((sum, c) => sum + paneCountOf(c), 0) +
+    focusedPaneIndex(child)
+  );
+}
+
 /** A restored pane that opens nothing and says why. */
 function unavailablePane(label: string, message: string, saved: PaneLaunchSpec): SessionSpec {
   return { kind: "unavailable", label, message, saved };
@@ -759,6 +771,7 @@ export class SavedWorkspaces {
             restored: true,
             savedId: tab.id,
             ...(tab.folder != null ? { folder: tab.folder } : {}),
+            focusedPaneIndex: focusedPaneIndex(tab.tree),
           },
           serialPanes
             ? (spec) =>
@@ -966,7 +979,10 @@ export class SavedWorkspaces {
       const result = this.#openSaved(loaded, undefined, reuse);
       if (result.saving) this.#startSaving(client);
       this.#app.start.setRestore({ kind: "open" });
-      this.closeStart();
+      this.closeStart(false);
+      // The dialog's opener belonged to the outgoing layout. Focus the new
+      // terminal after the dialog closes and its view mounts.
+      this.#app.focusActivePane();
     } finally {
       this.#switchingNamed = false;
     }
