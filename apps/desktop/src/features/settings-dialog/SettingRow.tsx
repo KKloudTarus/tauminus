@@ -39,9 +39,9 @@ function unitWidth(unit: string): CSSProperties & Record<`--${string}`, string> 
   return { "--tm-unit-w": `${unit.length}ch` };
 }
 
-/** Match the whitespace the picker displays, including nonbreaking spaces. */
-function displayedIdentityText(text: string): string {
-  return text.replace(/[ \t\n\r]+/gu, " ").replace(/^ | $/gu, "");
+/** Spaces and nonbreaking spaces look alike in the single-line picker. */
+function identityLabelKey(text: string): string {
+  return text.trim().replace(/\s+/gu, " ");
 }
 
 function identityOptions(identities: readonly IdentityView[], value: string): SelectOption[] {
@@ -50,20 +50,22 @@ function identityOptions(identities: readonly IdentityView[], value: string): Se
   const labels = new Set([none, unavailable]);
   const duplicates = new Set<string>();
   for (const { name } of identities) {
-    const label = displayedIdentityText(name);
-    if (labels.has(label)) duplicates.add(label);
-    labels.add(label);
+    const key = identityLabelKey(name);
+    if (labels.has(key)) duplicates.add(key);
+    labels.add(key);
   }
   const options: SelectOption[] = [{ value: "", label: none }];
   for (const { id, name, user } of identities) {
-    let label = displayedIdentityText(name);
-    if (duplicates.has(label)) {
+    let label = name;
+    let key = identityLabelKey(name);
+    if (duplicates.has(key)) {
       const detail = user ? `${user}, ${id}` : id;
       // A literal name can already include another identity's qualifier.
       do {
-        label = displayedIdentityText(`${label} [${detail}]`);
-      } while (labels.has(label));
-      labels.add(label);
+        label += ` [${detail}]`;
+        key = identityLabelKey(label);
+      } while (labels.has(key));
+      labels.add(key);
     }
     options.push({ value: id, label });
   }

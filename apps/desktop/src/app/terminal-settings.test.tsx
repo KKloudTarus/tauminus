@@ -306,13 +306,15 @@ describe("Terminal settings in the dialog", () => {
       user: "backup",
       generate: "ed25519",
     });
-    const namedNone = await app.vault.saveIdentity({
-      name: "No  default identity",
-      user: "ops",
-      generate: "ed25519",
+    const clearLookalikes = [];
+    for (const name of ["No  default identity", "No\u00a0default identity"]) {
+      const key = await app.vault.saveIdentity({ name, user: "ops", generate: "ed25519" });
+      clearLookalikes.push({ name, key });
+    }
+    const namedUnavailable = await app.vault.saveIdentity({
+      name: "Saved\u00a0identity unavailable",
     });
-    const namedUnavailable = await app.vault.saveIdentity({ name: "Saved  identity unavailable" });
-    await app.vault.saveIdentity({ name: "Release\u00a0key" });
+    const nonbreaking = await app.vault.saveIdentity({ name: "Release\u00a0key" });
     const dialog = page.getByRole("dialog", { name: "Settings" });
     const identity = dialog.getByRole("button", { name: "Identity", exact: true });
     const open = () => app.settings.open({ group: "connections" });
@@ -332,16 +334,13 @@ describe("Terminal settings in the dialog", () => {
       .getByRole("option")
       .elements()
       .filter((option) => option instanceof HTMLElement)
-      .map((option) => option.innerText);
+      .map((option) => option.innerText.replaceAll("\u00a0", " "));
     expect(labels.filter((label) => label === "No default identity")).toHaveLength(1);
-    expect(labels).toContain("Release\u00a0key");
+    expect(labels).toContain(`Release key [${nonbreaking}]`);
     expect(labels).toContain(`Saved identity unavailable [${namedUnavailable}]`);
     await expect
       .element(page.getByRole("option", { name: `Release key [backup, ${other}]`, exact: true }))
       .toBeVisible();
-    const namedNoneLabel = `No default identity [ops, ${namedNone}]`;
-    const namedNoneOption = page.getByRole("option", { name: namedNoneLabel, exact: true });
-    await expect.element(namedNoneOption).toBeVisible();
     const keyLabel = `Release key [deploy, ${id}]`;
     await page.getByRole("option", { name: keyLabel, exact: true }).click();
     await applyAndReopen();
@@ -349,14 +348,15 @@ describe("Terminal settings in the dialog", () => {
     await expect.element(identity).toHaveAccessibleDescription(/Release key/);
     await expect.element(identity).toHaveAttribute("data-value", id);
 
-    await identity.click();
-    await namedNoneOption.click();
-    await applyAndReopen();
-    await expect.element(identity).toHaveAttribute("data-value", namedNone);
-    await expect.element(identity).toHaveTextContent(namedNoneLabel);
-    expect(app.vault.getSnapshot().identities.find((item) => item.id === namedNone)?.name).toBe(
-      "No  default identity",
-    );
+    for (const { name, key } of clearLookalikes) {
+      const label = `No default identity [ops, ${key}]`;
+      await identity.click();
+      await page.getByRole("option", { name: label, exact: true }).click();
+      await applyAndReopen();
+      await expect.element(identity).toHaveAttribute("data-value", key);
+      await expect.element(identity).toHaveTextContent(label);
+      expect(app.vault.getSnapshot().identities.find((item) => item.id === key)?.name).toBe(name);
+    }
 
     await identity.click();
     await expect
