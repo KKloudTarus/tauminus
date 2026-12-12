@@ -2215,6 +2215,14 @@ fn new_local_terminal_starts_in_the_committed_folder_or_home_after_removal() {
             }),
         )
         .unwrap();
+        // ConPTY waits for the cursor report that xterm.js sends on startup.
+        #[cfg(windows)]
+        call(
+            &app,
+            "session_write",
+            json!({"id": handle, "data": "\u{1b}[1;1R"}),
+        )
+        .unwrap();
         let write = call(
             &app,
             "session_write",
