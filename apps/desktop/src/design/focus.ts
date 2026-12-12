@@ -158,8 +158,11 @@ export function useModalFocus(
   const [opener] = useState(captureOpener);
   const escape = useEffectEvent(onEscape);
   const restoreFocus = useEffectEvent(() => {
-    if (returnFocusRef?.current) returnFocusRef.current();
-    else (opener?.isConnected ? opener : fallbackTarget())?.focus();
+    if (returnFocusRef?.current) {
+      returnFocusRef.current();
+      if (!focusFellBack()) return;
+    }
+    (opener?.isConnected ? opener : fallbackTarget())?.focus();
   });
   useKeepFocusOnCaptionPress();
   useEffect(() => {

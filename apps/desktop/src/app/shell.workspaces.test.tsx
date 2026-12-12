@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -115,6 +115,65 @@ function row(id: string, kind: string | null) {
 const attaches = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach"));
 
 describe("named workspaces", () => {
+  it.each([
+    ["diff", "connected"],
+    ["diff", "retired"],
+    ["preview", "connected"],
+    ["preview", "retired"],
+  ] as const)(
+    "returns focus after opening a %s with a %s Search commands opener",
+    async (kind, openerState) => {
+      const app = shell(undefined, undefined, undefined, fakeProjects({ home: "/demo" }));
+      await app.projects.load();
+      await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
+      if (kind === "diff") {
+        app.workspace.openDiff({ id: "home", host: null, path: "/demo" }, "file.ts", "unstaged");
+      } else {
+        app.workspace.openPreview(HOME_TERMINAL, "service");
+      }
+      await app.savedWorkspaces.saveNamedWorkspace("Work");
+      const inspector = new InspectorStore(
+        { ...tauriInspector, context: async () => "test" },
+        new FakeGitClient(),
+      );
+      const view = await render(<Root shell={app} inspector={inspector} />);
+      const search = view.getByRole("button", { name: "Search commands", exact: true });
+      const opener = search.element();
+      opener.focus();
+      await userEvent.keyboard("{Enter}");
+      const query = view.getByRole("combobox", { name: "Search commands" });
+      await query.fill("Open workspace");
+      await userEvent.keyboard("{Enter}");
+      const dialog = view.getByRole("dialog", { name: "Open workspace" });
+      const open = dialog.getByRole("button", { name: "Open", exact: true });
+      await expect.element(open).toBeEnabled();
+      const retired = openerState === "retired";
+      if (retired) {
+        const { innerWidth, innerHeight } = window;
+        try {
+          await page.viewport(390, 844);
+          await vi.waitUntil(() => !opener.isConnected);
+        } finally {
+          await page.viewport(innerWidth, innerHeight);
+        }
+      }
+      await expect.element(search).toBeVisible();
+      expect(opener.isConnected).toBe(!retired);
+      open.element().focus();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      expect(app.workspace.activeTab?.kind).toBe(kind);
+      expect(app.activeController()).toBeUndefined();
+      const target = retired ? view.getByRole("main").element() : opener;
+      expect(document.activeElement, `Focus landed on ${document.activeElement?.tagName}`).toBe(
+        target,
+      );
+      await userEvent.keyboard(retired ? "{Tab}" : "{Enter}");
+      const next = retired ? view.getByRole("main").getByRole("tab", { selected: true }) : query;
+      await expect.element(next).toHaveFocus();
+    },
+  );
+
   it.each([0, 1])(
     "restores keyboard writes to saved serial port %i across an open from its sibling",
     async (saved) => {
