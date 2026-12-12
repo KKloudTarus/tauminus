@@ -39,7 +39,7 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
         phone_unseen: false,
         cancel_report: 0,
         conversation: None,
-        tracking: Default::default(),
+        tracking: tauminus_app::agents::Tracking::default(),
         pane: None,
         order: String::new(),
     };
@@ -849,11 +849,9 @@ pub(super) mod runtime {
             }
         }
         assert!(tmux.starts.lock().unwrap().is_empty());
-        assert!(
-            tauri::Manager::state::<AgentsState>(&app)
-                .sessions
-                .rows()
-                .is_empty()
+        assert_eq!(
+            tauri::Manager::state::<AgentsState>(&app).sessions.rows(),
+            Vec::<AgentRow>::new()
         );
     }
 
@@ -1252,7 +1250,7 @@ pub(super) mod runtime {
         );
         let (app, _scratch, tmux, _) = app_over("detached-rescan", &remote);
         let state = tauri::Manager::state::<AgentsState>(&app);
-        assert!(state.sessions.rows().is_empty());
+        assert_eq!(state.sessions.rows(), Vec::<AgentRow>::new());
         for _ in 0..2 {
             let scan = call(&app, "inventory_scan", json!({"hostId": "web"})).unwrap();
             assert_eq!(scan["failure"], Value::Null);

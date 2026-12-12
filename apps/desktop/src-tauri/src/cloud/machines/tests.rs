@@ -23,6 +23,7 @@ pub(super) fn ledger_checkout(ledger: &Path, folder: &Path) -> Checkout {
 
 impl Machines {
     // Provider-only fixtures exercise the ledger after the checkout has been approved.
+    #[cfg(unix)]
     async fn create(
         &self,
         ask: &CloudMachineAsk,
@@ -454,6 +455,7 @@ esac
 
 #[tokio::test]
 async fn an_ambiguous_or_untagged_live_launch_keeps_its_slot_until_ec2_confirms_cleanup() {
+    use std::future::ready;
     use tauminus_cloud::machines::Ec2LaunchState::{Absent, Active, Terminated};
 
     let dir = Scratch::new();
@@ -461,7 +463,6 @@ async fn an_ambiguous_or_untagged_live_launch_keeps_its_slot_until_ec2_confirms_
     let request = ask("project-a");
     let folder = Path::new("/work/a");
     let (launch, _) = book.reserve_fixture(&request, folder, &[], 10).unwrap();
-    use std::future::ready;
     book.reconcile(&request, folder, None, &[], 20, |scope, token, _| {
         assert_eq!(scope, launch.scope);
         assert_eq!(token, launch.client_token);
@@ -903,7 +904,7 @@ async fn forgetting_a_checked_empty_scope_at_capacity_preserves_unresolved_alias
     assert_eq!(book.scopes().len(), 32);
     book.forget(&scope, 101, |s, token, _| {
         assert_eq!(s, scope);
-        assert!(!token.is_empty());
+        assert_ne!(token, "");
         ready(Ok(Terminated))
     })
     .await
