@@ -506,15 +506,7 @@ pub(super) mod runtime {
                 assert_eq!(checked.host_binding(), expected);
             }
             #[cfg(unix)]
-            if let Some(received) = self.received_arguments.lock().unwrap().as_mut() {
-                let output = std::process::Command::new("/usr/bin/printf")
-                    .arg("%s\\n")
-                    .args(&start.argv[1..])
-                    .output()
-                    .unwrap();
-                assert!(output.status.success());
-                received.push(String::from_utf8(output.stdout).unwrap());
-            }
+            let records = self.received_arguments.lock().unwrap().is_some();
             self.starts
                 .lock()
                 .unwrap()
@@ -523,6 +515,20 @@ pub(super) mod runtime {
             let lost = self.lose_replies.load(Ordering::Relaxed);
             let wait = self.start_reply.lock().unwrap().take();
             Box::pin(async move {
+                #[cfg(unix)]
+                if records {
+                    let output = tokio::process::Command::new("/usr/bin/printf")
+                        .arg("%s\\n")
+                        .args(&start.argv[1..])
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(output.status.success());
+                    let printed = String::from_utf8(output.stdout).unwrap();
+                    if let Some(received) = self.received_arguments.lock().unwrap().as_mut() {
+                        received.push(printed);
+                    }
+                }
                 if let Some((queued, reply)) = wait {
                     queued.send(()).unwrap();
                     reply.await.unwrap();
