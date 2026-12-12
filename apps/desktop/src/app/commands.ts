@@ -422,30 +422,28 @@ export function registerCommands(shell: Workbench): void {
     });
   }
 
-  add(
-    "terminal.copy",
-    "Copy selection",
-    "Terminal & agents",
-    ["clipboard"],
-    () => shell.terminalTools.copySelection(),
-    needTerminal,
-  );
-  add(
-    "terminal.paste",
-    "Paste",
-    "Terminal & agents",
-    ["clipboard"],
-    () => shell.terminalTools.pasteClipboard(),
-    needTerminal,
-  );
-  add(
-    "terminal.clear",
-    "Clear scrollback",
-    "Terminal & agents",
-    ["reset"],
-    () => shell.activeController()?.terminal.clear(),
-    needTerminal,
-  );
+  // In a text field outside the terminal, such as the find bar's, these keys
+  // are the field's: copy and paste its text, and never wipe the scrollback.
+  for (const [id, label, keywords, run] of [
+    ["terminal.copy", "Copy selection", ["clipboard"], () => shell.terminalTools.copySelection()],
+    ["terminal.paste", "Paste", ["clipboard"], () => shell.terminalTools.pasteClipboard()],
+    [
+      "terminal.clear",
+      "Clear scrollback",
+      ["reset"],
+      () => shell.activeController()?.terminal.clear(),
+    ],
+  ] as const) {
+    registry.register({
+      id,
+      label,
+      group: "Terminal & agents",
+      keywords,
+      run,
+      available: needTerminal,
+      keyLeftToFields: true,
+    });
+  }
   const NO_COMMANDS = "This pane has no finished command to move to";
   const COPY_SAID: Partial<Record<"copied" | "blank" | "failed", string>> = {
     blank: "Nothing to copy: it is blank",
