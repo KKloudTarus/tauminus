@@ -3044,7 +3044,7 @@ fn agent_create_stamp(reply: &str) -> (&str, u64) {
     (&reply[..=line.len()], millis)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn created_tmux_command<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<String, ExecError> {
     tmux_command(Wire::Starting, args)
 }
@@ -3542,6 +3542,7 @@ mod tests {
             )
     }
 
+    #[cfg(unix)]
     struct RealTmux {
         dir: std::path::PathBuf,
     }
@@ -6907,6 +6908,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     fn launch_words() -> Vec<String> {
         [
             "/home/dev/.local/bin/claude",
@@ -7298,10 +7300,12 @@ mod tests {
     }
 
     /// Runs the real wire script with tmux's own socket folder under `tmp`.
+    #[cfg(unix)]
     async fn run_listing(tmp: &std::path::Path) -> (Option<i32>, String) {
         run_wire(Wire::Listing, tmp).await
     }
 
+    #[cfg(unix)]
     async fn run_wire(wire: Wire, tmp: &std::path::Path) -> (Option<i32>, String) {
         let command = tmux_command(wire, ["list-sessions"]).unwrap();
         let out = tokio::process::Command::new("sh")
