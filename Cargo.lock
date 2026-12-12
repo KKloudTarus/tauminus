@@ -5644,6 +5644,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "vte",
  "zeroize",
  "zmodem2",
 ]

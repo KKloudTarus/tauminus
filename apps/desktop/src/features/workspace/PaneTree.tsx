@@ -20,6 +20,7 @@ import {
 import type { SessionSpec } from "@/ipc/index.ts";
 
 import { IconButton } from "@/design/Button.tsx";
+import { AgentPaneView } from "@/app/AgentPaneView.tsx";
 import { cx } from "@/design/cx.ts";
 import { Close, Maximize, Restore } from "@/design/icons.tsx";
 import { type PaneAttention, mostUrgent } from "@/features/terminal/activity.ts";
@@ -552,23 +553,25 @@ function TerminalPane({
           {fills ? "Broadcast paused" : "Broadcast"}
         </span>
       )}
-      <TerminalView
-        controller={controller}
-        className="min-h-0 flex-1"
-        {...(onUnlockVault ? { onUnlockVault } : {})}
-        {...(onReview ? { onReview } : {})}
-        {...(onFixRuntime ? { onFixRuntime } : {})}
-        project={projectOf?.(paneId)}
-        branch={branchOf?.(paneId)}
-        tab={tabName ?? (title || controller.defaultTitle || "Terminal")}
-        onZoom={
-          shell
-            ? (direction) =>
-                shell.commands.run(direction > 0 ? "terminal.zoomIn" : "terminal.zoomOut")
-            : undefined
-        }
-      />
-      <PaneSize terminal={controller.terminal} />
+      <AgentPaneView paneId={paneId} controller={controller}>
+        <TerminalView
+          controller={controller}
+          className="min-h-0 flex-1"
+          {...(onUnlockVault ? { onUnlockVault } : {})}
+          {...(onReview ? { onReview } : {})}
+          {...(onFixRuntime ? { onFixRuntime } : {})}
+          project={projectOf?.(paneId)}
+          branch={branchOf?.(paneId)}
+          tab={tabName ?? (title || controller.defaultTitle || "Terminal")}
+          onZoom={
+            shell
+              ? (direction) =>
+                  shell.commands.run(direction > 0 ? "terminal.zoomIn" : "terminal.zoomOut")
+              : undefined
+          }
+        />
+        <PaneSize terminal={controller.terminal} />
+      </AgentPaneView>
       {split && !hidden && (onMaximize || onClosePane) && (
         <PaneControls
           sharePreview={sharePreview}

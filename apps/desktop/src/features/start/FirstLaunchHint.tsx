@@ -24,7 +24,9 @@ export function FirstLaunchHint({ shell }: { shell: Workbench }) {
   // Changing focus inside a mixed tab must not move its controls mid-click.
   const local = useSyncExternalStore(shell.workspace.subscribe, () => {
     const tab = shell.workspace.activeTab;
-    return !!tab && paneIds(tab.root).every((id) => shell.workspace.specOf(id)?.kind === "local");
+    return (
+      !!tab && paneIds(tab.root).every((id) => shell.workspace.terminal(id)?.spec.kind === "local")
+    );
   });
   const { configAliases } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   if (!firstLaunch || hintHidden || !local) return null;

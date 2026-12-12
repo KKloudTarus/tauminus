@@ -23,7 +23,7 @@ mod windows;
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlainAgentOpened {
-    session: SessionHandle,
+    pub(super) session: SessionHandle,
     key: AgentKeyView,
     conversation: Option<String>,
 }
@@ -279,52 +279,179 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     }
     // Local command planning uses the selected folder to classify network batch
     // launchers. The wrapper inherits the cwd opened under the registration handles.
-    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
+    let mut launch = start_of(plan, &host, family, request.folder.as_deref())?;
+    let conversation = conversation.reference();
+    let prepared = match &mut launch {
+        Start::Local(process, None) => {
+            super::chat::Prepared::capture(&request, process, conversation.as_ref())
+        }
+        _ => None,
+    };
+    let proof = match (&mut launch, &prepared) {
+        (Start::Local(raw, None), Some(context)) => {
+            super::chat::RawProof::install(raw, context, conversation.as_ref())
+        }
+        _ => None,
+    };
     let session_slot = sessions.reserve()?;
-    let (stream, mut meta) = launch
+    let (stream, meta) = launch
         .open(&shells, &preflight, &host, link.as_ref(), pin, size)
         .await?;
     drop(selected);
-    meta.agent = true;
-    let (sink, handle) = agents.sessions.sink(ChannelSink {
-        output: on_output,
-        exit: on_exit,
-    });
-    let session = sessions.attach(session_slot, stream, sink, meta);
-    handle.set(session).expect("new stream handle");
-    let conversation = conversation.reference();
-    let opened = PlainAgentOpened {
-        session: SessionHandle::try_from(session)?,
-        key: (&key).into(),
-        conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
-    };
-    if let Err(error) =
-        agents
-            .sessions
-            .record_plain(request, key.clone(), token, conversation, launch_mode)
-    {
-        let _ = sessions.close(session);
-        return Err(error.into());
-    }
-    if let Err(error) = agents.sessions.stream_started_replaying(
+    Foreground {
+        session_slot,
         agent_slot,
-        session,
-        &handle,
-        &*agents.screens,
+        request,
+        key,
+        token,
+        conversation,
+        launch_mode,
         size,
-        None,
-    ) {
-        // The PTY opened and has delivered its exit (or lost link) before
-        // enrolment finished. The caller needs its identity to apply that
-        // event, even when the agent row has already left the list.
-        if matches!(error, AgentError::NotFound) && handle.has_ended() {
+        prepared,
+        from_chat: None,
+        proof,
+    }
+    .attach(
+        &agents,
+        &sessions,
+        stream,
+        meta,
+        ChannelSink {
+            output: on_output,
+            exit: on_exit,
+        },
+    )
+}
+
+pub(super) struct Foreground {
+    pub(super) session_slot: tauminus_app::SessionSlot,
+    pub(super) agent_slot: tauminus_app::agents::AttachSlot,
+    pub(super) request: StartRequest,
+    pub(super) key: tauminus_domain::SessionKey,
+    pub(super) token: tauminus_domain::agent_launch::LaunchToken,
+    pub(super) conversation: Option<tauminus_domain::AgentRef>,
+    pub(super) launch_mode: Option<tauminus_domain::agent_launch::AgentMode>,
+    pub(super) size: TerminalSize,
+    pub(super) prepared: Option<Arc<super::chat::Prepared>>,
+    pub(super) from_chat: Option<tauminus_domain::SessionKey>,
+    pub(super) proof: Option<Arc<super::chat::RawProof>>,
+}
+
+impl Foreground {
+    pub(super) fn attach(
+        self,
+        agents: &AgentsState,
+        sessions: &SessionManager,
+        stream: tauminus_app::ports::TerminalStream,
+        mut meta: SessionMeta,
+        sink: ChannelSink,
+    ) -> Result<PlainAgentOpened, CommandError> {
+        let Self {
+            session_slot,
+            agent_slot,
+            request,
+            key,
+            token,
+            conversation,
+            launch_mode,
+            size,
+            prepared,
+            from_chat,
+            proof,
+        } = self;
+        let reaped = prepared
+            .as_ref()
+            .and_then(|_| stream.terminator.child_reaped());
+        let child = prepared
+            .as_ref()
+            .and_then(|_| stream.terminator.handoff_child());
+        // Enrollment records a candidate; the stopped child must match both held
+        // descriptors at the destructive handoff. Do not permanently exclude a
+        // process if an early /proc observation races the startup/exit transition.
+        meta.agent = true;
+        let (sink, handle) = agents.sessions.sink(sink);
+        let session = sessions.attach_with_chat_input(
+            session_slot,
+            stream,
+            sink,
+            meta,
+            proof.as_ref().map(|p| p.input()),
+        );
+        handle.set(session).expect("new stream handle");
+        let opened = PlainAgentOpened {
+            session: SessionHandle::try_from(session)?,
+            key: (&key).into(),
+            conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
+        };
+        if let Err(error) =
+            agents
+                .sessions
+                .record_plain(request, key.clone(), token, conversation, launch_mode)
+        {
+            let _ = sessions.close(session);
+            return Err(error.into());
+        }
+        if let Err(error) = agents.sessions.stream_started_replaying(
+            agent_slot,
+            session,
+            &handle,
+            &*agents.screens,
+            size,
+            None,
+        ) {
+            // The PTY opened and has delivered its exit (or lost link) before
+            // enrolment finished. The caller needs its identity to apply that
+            // event, even when the agent row has already left the list.
+            if matches!(error, AgentError::NotFound) && handle.has_ended() {
+                if let Some(previous) = &from_chat {
+                    agents.chats.forget(previous);
+                }
+                return Ok(opened);
+            }
+            let _ = sessions.close(session);
+            let _ = agents.sessions.remove(&key);
+            return Err(error.into());
+        }
+        if let Some(previous) = &from_chat
+            && reaped.as_ref().is_some_and(|exit| *exit.borrow())
+        {
+            agents.chats.forget(previous);
             return Ok(opened);
         }
-        let _ = sessions.close(session);
-        let _ = agents.sessions.remove(&key);
-        return Err(error.into());
+        let admission = match (prepared, reaped, child, proof) {
+            (Some(context), Some(reaped), Some(child), Some(proof)) => agents
+                .chats
+                .register(
+                    key.clone(),
+                    session,
+                    context,
+                    reaped,
+                    from_chat.as_ref(),
+                    child,
+                    proof,
+                )
+                .then_some(())
+                .ok_or("The previous chat owner closed before the returned CLI could attach."),
+            (Some(_), Some(_), Some(_), None) => from_chat
+                .as_ref()
+                .filter(|old| agents.chats.release_to_raw(old))
+                .map(|_| ())
+                .ok_or("The chat owner closed before the returned CLI could attach."),
+            (None, _, _, _) => {
+                Err("The returned CLI did not match its held executable and project.")
+            }
+            (_, None, _, _) => Err("The returned CLI could not confirm process exit."),
+            (_, _, None, _) => Err("The returned CLI did not provide a native process handle."),
+        };
+        if from_chat.is_some()
+            && let Err(reason) = admission
+        {
+            let _ = sessions.close(session);
+            let _ = agents.sessions.remove(&key);
+            return Err(launch_error(reason));
+        }
+        Ok(opened)
     }
-    Ok(opened)
 }
 
 #[cfg(test)]

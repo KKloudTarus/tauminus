@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { ChatReceiver } from "@/ipc/agent-chat.ts";
 import { type PaneAttention, ACTIVITY_RANK } from "./activity.ts";
 import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
@@ -108,6 +109,16 @@ import { type HighlightSource, Highlighter } from "./highlighter.ts";
 const TERMINAL_REPLY =
   // oxlint-disable-next-line no-control-regex -- terminal replies are control sequences
   /^(?:\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\|\u001b\[\??\d+;\d+R|\u001b\[[?>]?[\d;]*c|\u001b\[\??\d+;\d+\$y|\u001b\[0n)$/u;
+
+// The plain agent's native input recorder recognizes these four xterm queries.
+// oxlint-disable no-control-regex -- xterm device attributes and cursor reports
+const AGENT_QUERIES = [
+  { id: { final: "c" }, param: 0, reply: /^\x1b\[\?1;2c$/u },
+  { id: { prefix: ">", final: "c" }, param: 0, reply: /^\x1b\[>0;276;0c$/u },
+  { id: { final: "n" }, param: 6, reply: /^\x1b\[\d+;\d+R$/u },
+  { id: { prefix: "?", final: "n" }, param: 6, reply: /^\x1b\[\?\d+;\d+R$/u },
+] as const;
+// oxlint-enable no-control-regex
 
 /**
  * How many cursor position queries `data` holds, as `ESC [ 6 n` or
@@ -986,6 +997,7 @@ export class TerminalController {
     this.#onClipboardHostAllowed = options.onClipboardHostAllowed;
     this.terminal = new Terminal({ allowProposedApi: true, ...startOptions(this.#config) });
     this.#stopConfig = this.#feed.subscribe(() => this.#configChanged());
+    let agentQuery: { epoch: number; reply: RegExp } | undefined;
     this.#output = (options.output ?? outputScheduler).lane(
       (chunk, parsed) => {
         const source = this.#submissionEpochs[0];
@@ -1007,6 +1019,7 @@ export class TerminalController {
         } else this.terminal.write(chunk, parsed);
       },
       (bytes) => {
+        agentQuery = undefined;
         const first = this.#outputEpochs[0];
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
@@ -1056,13 +1069,26 @@ export class TerminalController {
       {
         writeText: async (data) => {
           const session = await this.#writable();
-          if (session !== this.#session) return;
-          await session?.write(data);
+          if (!session || session !== this.#session || this.#screenLocked) return;
+          await session.write(data);
           if (data.includes("\r")) this.#foreground?.poke();
+        },
+        writeReply: async (data, epoch) => {
+          if (epoch !== this.#openEpoch) return;
+          const session = await this.#writable();
+          if (
+            session &&
+            epoch === this.#openEpoch &&
+            session === this.#session &&
+            !this.#screenLocked
+          ) {
+            if (session.writeReply) await session.writeReply(data);
+            else await session.write(data);
+          }
         },
         writeBytes: async (data) => {
           const session = await this.#writable();
-          if (session === this.#session) await session?.writeBytes(data);
+          if (session === this.#session && !this.#screenLocked) await session?.writeBytes(data);
         },
         fillPassword: async (seen) => {
           const session = await this.#writable();
@@ -1279,9 +1305,36 @@ export class TerminalController {
     const tracksUserInput = observeUserInput(this.terminal, () => {
       userInput = true;
     });
+    if (this.#spec.kind === "plain-agent" && tracksUserInput) {
+      for (const { id, param, reply } of AGENT_QUERIES) {
+        this.terminal.parser.registerCsiHandler(id, (params) => {
+          const epoch = this.#outputEpochs[0]?.epoch;
+          if (epoch !== undefined && params.length === 1 && params[0] === param)
+            agentQuery = { epoch, reply };
+          // xterm's built-in handler emits onData synchronously with the actual reply.
+          return false;
+        });
+      }
+    }
     this.terminal.onData((raw) => {
       const fromUser = userInput;
       userInput = false;
+      const query = agentQuery;
+      agentQuery = undefined;
+      // Retired output can still make xterm reply after its replacement opens.
+      // This also covers emulator replies outside the native recorder's four queries.
+      if (
+        this.#spec.kind === "plain-agent" &&
+        tracksUserInput &&
+        !fromUser &&
+        !this.#parsingCurrentOutput()
+      )
+        return;
+      if (query && !fromUser && query.reply.test(raw)) {
+        if (!this.#screenLocked && !this.#transferring() && query.epoch === this.#openEpoch)
+          this.#input.push({ kind: "reply", data: raw, epoch: query.epoch });
+        return;
+      }
       // Keys typed into the terminal itself at a prompt choose it over the
       // command input for this pane; keys for a running command do not.
       if (
@@ -1718,6 +1771,7 @@ export class TerminalController {
   };
 
   get lostConversation(): ConversationSpec | undefined {
+    if (this.#chatLocked) return undefined;
     const spec = this.#spec;
     const status = this.#status;
     if (
@@ -1882,8 +1936,35 @@ export class TerminalController {
     );
   }
 
+  #chatLocked = false;
+
+  /** Prevent queued keys and delayed confirmations crossing a process handoff. */
+  async setChatInputLocked(locked: boolean): Promise<void> {
+    if (this.#chatLocked === locked || this.#disposed) return;
+    if (
+      locked &&
+      (!this.#input.idle ||
+        this.#pasteQueue.length > 0 ||
+        this.#accepting ||
+        this.#prompts.length > 0)
+    ) {
+      throw new Error(
+        "Raw input is pending. Finish typing or resolve the confirmation before opening Chat.",
+      );
+    }
+    this.#chatLocked = locked;
+    this.#input.clear();
+    this.#clearPasteQueue();
+    this.#accepting = undefined;
+    this.terminal.options.disableStdin = this.#screenLocked;
+    this.#notify();
+    if (locked) await this.invalidateInput();
+  }
+
   get #screenLocked(): boolean {
-    return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
+    return (
+      this.#chatLocked || this.#afterLoss || this.#staleScreen || this.#status.kind === "cached"
+    );
   }
 
   /** Hears what the user types here, for broadcast input. */
@@ -3702,6 +3783,7 @@ export class TerminalController {
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.
    * Runtime clients attach to persistent sessions and may release that attachment. */
   get keepsProcessOnSwitch(): boolean {
+    if (this.#chatLocked) return true;
     return (
       this.#started &&
       this.#spec.kind !== "runtime" &&
@@ -3746,6 +3828,7 @@ export class TerminalController {
 
   /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
   focus(): void {
+    if (this.#chatLocked) return;
     if (this.#prompts.length > 0 || this.#pasteQueue.length > 0) return;
     // A shell at its prompt takes commands in the input under it.
     if (this.#composerFocus && this.#composerChosen && this.getComposer().active) {
@@ -3821,7 +3904,34 @@ export class TerminalController {
       : undefined;
   }
 
-  #open(): void {
+  /** Resume the native chat owner through the usual PTY callbacks and session epoch. */
+  async resumeFromChat(receiver: ChatReceiver): Promise<void> {
+    const spec = this.#spec;
+    if (
+      this.#disposed ||
+      this.#opening ||
+      spec.kind !== "plain-agent" ||
+      spec.key?.hostId !== receiver.key.hostId ||
+      spec.key.instance !== receiver.key.instance ||
+      spec.key.runtimeId !== receiver.key.runtimeId ||
+      !spec.conversation
+    )
+      throw new Error("The selected agent session changed.");
+    // Native has already reaped this PTY. Its exit notification can still be in flight.
+    this.#session = undefined;
+    this.#input.clear();
+    this.terminal.reset();
+    this.#setStatus({ kind: "starting" });
+    this.#open(receiver);
+    await this.#inflight;
+    if (this.#status.kind !== "running" && this.#status.kind !== "exited") {
+      throw new Error(
+        this.#status.kind === "failed" ? this.#status.message : "The raw CLI did not resume.",
+      );
+    }
+  }
+
+  #open(fromChat?: ChatReceiver): void {
     // Restored from a tab the person had detached: nothing attaches, and the
     // pane shows it so, as it did when they detached it. The explicit attach
     // replaces this pane with one that opens the key.
@@ -3922,8 +4032,12 @@ export class TerminalController {
             },
           }
         : this.#sessions;
+    const spec =
+      fromChat && this.spec.kind === "plain-agent"
+        ? { ...this.spec, fromChat }
+        : this.#withAgentRequest(trial?.spec ?? this.spec);
     this.#inflight = sessions
-      .open(this.#withAgentRequest(trial?.spec ?? this.spec), this.#sentSize, {
+      .open(spec, this.#sentSize, {
         runtime: {
           attached: (info) => this.#attached(info),
           created: (info) => this.#created(info),
@@ -3993,7 +4107,7 @@ export class TerminalController {
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),
             ...(conversation ? { conversation } : {}),
-            ...(exited ? { exited } : {}),
+            ...(exited && (!fromChat || ended) ? { exited } : {}),
           });
           this.#specChanged?.();
           if (ended) this.#notify();

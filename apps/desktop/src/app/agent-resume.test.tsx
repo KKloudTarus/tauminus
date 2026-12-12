@@ -13,6 +13,7 @@ import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeRuntimeClient, fakeRuntimeControls } from "@/ipc/fake-runtime.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
+import type { AgentChatClient } from "@/ipc/agent-chat.ts";
 import { SessionCommandError, type SessionClient } from "@/ipc/sessions.ts";
 
 const ID = "00112233-4455-4677-8899-aabbccddeeff";
@@ -45,16 +46,18 @@ async function restored({
   earlyExit = false,
   launchGate,
   plainRemote,
+  chat,
   id: conversationId = ID,
 }: {
   local?: boolean;
-  cli?: "claude-code" | "codex";
+  cli?: "claude-code" | "codex" | "opencode";
   reject?: boolean;
   transient?: boolean;
   retained?: boolean;
   earlyExit?: boolean;
   launchGate?: Promise<void>;
   plainRemote?: "plainAgent" | "plainAgentExited";
+  chat?: AgentChatClient;
   id?: string;
 } = {}) {
   const hosts = fakeHosts();
@@ -87,6 +90,7 @@ async function restored({
   });
   app = new Workbench({
     sessions: { ...sessions, open },
+    ...(chat ? { chat } : {}),
     agentSessions: fakeAgents,
     hosts,
     projects,
@@ -139,6 +143,7 @@ async function restored({
   await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("failed"));
   const tab = app.workspace.activeTab!.id;
   return {
+    view,
     resume: view.getByRole("button", { name: "Resume conversation" }),
     opened: () => open.mock.calls.map(([spec]) => spec.kind),
     host,
@@ -155,6 +160,23 @@ async function restored({
     },
   };
 }
+
+it("resumes the saved local OpenCode session by its exact ID", async () => {
+  const id = "ses_00000000000000000000000002";
+  const { resume, project } = await restored({ local: true, cli: "opencode", id });
+  expect(fakeAgents.starts).toEqual([]);
+  await resume.click();
+  await vi.waitFor(() =>
+    expect(fakeAgents.starts).toContainEqual({
+      cli: "opencode",
+      args: ["--session", id],
+      hostId: null,
+      projectId: project.id,
+      folder: FOLDER,
+      executable: null,
+    }),
+  );
+});
 
 it("reattaches only the saved runtime on restore, then sends Claude's argv to a plain agent on click", async () => {
   const { resume, opened, host, project, tab } = await restored();
@@ -183,6 +205,55 @@ it("reattaches only the saved runtime on restore, then sends Claude's argv to a 
   expect(opened()).toEqual(["runtime", "plain-agent"]);
   expect(app.workspace.activeTab!.id).toBe(tab);
   expect(app.workspace.paneCount).toBe(1);
+});
+
+it("keeps the resumed CLI usable when chat cannot verify its conversation and retries in the same pane", async () => {
+  const generation = "resumed-chat";
+  const chat = {
+    state: vi.fn<AgentChatClient["state"]>().mockResolvedValue({ available: true, reason: null }),
+    open: vi
+      .fn<AgentChatClient["open"]>()
+      .mockRejectedValueOnce(new Error("No resumable transcript.")),
+    send: vi.fn<AgentChatClient["send"]>().mockResolvedValue(undefined),
+    close: vi.fn<AgentChatClient["close"]>().mockResolvedValue(undefined),
+  };
+  const { view, resume, project, exitAgent } = await restored({ local: true, chat });
+  await resume.click();
+  await vi.waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
+  const original = terminal();
+  const spec = original.spec;
+  if (spec.kind !== "plain-agent" || !spec.key) throw new Error("Expected a resumed local agent");
+  expect(fakeAgents.starts).toEqual([
+    {
+      cli: "claude-code",
+      args: ["--resume", ID],
+      projectId: project.id,
+      hostId: null,
+      folder: FOLDER,
+      executable: null,
+    },
+  ]);
+  await view.getByRole("button", { name: "Chat", exact: true }).click();
+  await expect.element(view.getByText("No resumable transcript.")).toBeVisible();
+  expect(terminal()).toBe(original);
+  original.terminal.input("echo raw-still-usable\r", true);
+  await vi.waitFor(() => expect(screenText()).toMatch(/(?:^|\n)raw-still-usable(?:\n|$)/u));
+
+  chat.open.mockImplementationOnce(async (_key, receive) => {
+    exitAgent(0);
+    receive({ generation, kind: "assistant", text: "Resumed conversation ready." });
+    return { generation, conversation: ID, cli: "claude-code", history: null };
+  });
+  await view.getByRole("button", { name: "Retry chat" }).click();
+  const region = view.getByRole("region", { name: "Agent chat" });
+  await expect.element(region.getByText("Resumed conversation ready.")).toBeVisible();
+  await region.getByRole("textbox", { name: "Message" }).fill("continue");
+  await region.getByRole("button", { name: "Send", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(chat.send).toHaveBeenCalledExactlyOnceWith({ key: spec.key, generation }, "continue"),
+  );
+  expect(chat.open.mock.calls.map(([key]) => key)).toEqual([spec.key, spec.key]);
+  expect(fakeAgents.starts).toHaveLength(1);
 });
 
 it("retains the conversation from a live plain SSH pane after the row disappears and saves the confirmed exit", async () => {

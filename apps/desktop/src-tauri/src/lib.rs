@@ -104,6 +104,7 @@ macro_rules! registered_commands {
             runtime_install::runtime_install_dismiss,
             runtime_install::runtime_install_recheck,
             commands::session_write,
+            commands::session_write_reply,
             fill::session_fill_offer,
             fill::session_fill_password,
             migration_notice::migration_notice_get,
@@ -204,6 +205,11 @@ macro_rules! registered_commands {
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
             agents::plain::agent_open_plain::<tauri::Wry>,
+            agents::chat::agent_chat_state,
+            agents::chat::agent_chat_open,
+            agents::chat::agent_chat_send,
+            agents::chat::agent_chat_close,
+            agents::chat::agent_chat_resume_raw,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,
@@ -422,6 +428,7 @@ macro_rules! registered_commands {
             diff_notes::git_diff_notes_save,
             diff_notes::git_diff_notes_delete,
             diff_notes::git_diff_notes_prepare_send,
+            diff_notes::git_diff_notes_set_pending,
             diff_notes::git_diff_notes_consume,
             git::git_stage,
             git::git_unstage,
@@ -1120,6 +1127,15 @@ fn manage_agents<R: tauri::Runtime>(
                     .inner(),
             ),
     );
+    if app
+        .try_state::<Arc<dyn agents::chat::ChatTrust>>()
+        .is_none()
+    {
+        app.manage(
+            Arc::new(agents::chat::NativeChatTrust(app.handle().clone()))
+                as Arc<dyn agents::chat::ChatTrust>,
+        );
+    }
     let consent: Arc<dyn agents::AgentConsent> =
         Arc::new(agents::DialogAgentConsent(app.handle().clone()));
     #[cfg(test)]

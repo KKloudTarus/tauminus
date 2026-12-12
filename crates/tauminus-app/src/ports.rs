@@ -533,6 +533,12 @@ pub enum ForegroundAgent {
     Cursor,
 }
 
+/// A local child whose process identity can be held for a conditional handoff.
+pub trait HandoffChild: Send + Sync + 'static {
+    /// End the suspended child only if the verifier accepts it. On refusal, resume it.
+    fn end_if(&self, verify: &mut dyn FnMut(u32) -> bool) -> bool;
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -540,6 +546,21 @@ pub enum ForegroundAgent {
 /// on the process or channel directly, and both methods must be idempotent and
 /// safe to call after the stream has ended.
 pub trait Terminator: Send + Sync + 'static {
+    fn handoff_child(&self) -> Option<Arc<dyn HandoffChild>> {
+        None
+    }
+
+    /// Whether this exact live process is running the given executable in the given directory.
+    fn child_uses(&self, _executable: &std::fs::File, _folder: &std::fs::File) -> bool {
+        false
+    }
+
+    /// Resolves only after the adapter has successfully waited for its own child.
+    /// Closing a transport or exhausting its grace period is insufficient.
+    fn child_reaped(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
 
@@ -580,12 +601,14 @@ pub enum LaunchError {
         #[source]
         source: std::io::Error,
     },
+    /// The local PTY either started no candidate or confirmed that it was reaped.
     #[error("failed to start {program}: {source}")]
     Spawn {
         program: String,
         #[source]
         source: std::io::Error,
     },
+    /// For a local PTY launch, the candidate's exit could not be confirmed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

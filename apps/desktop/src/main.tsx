@@ -15,6 +15,7 @@ import { openSettingsStorage } from "@/app/settings-storage.ts";
 import { startupNotices } from "@/app/startup-notices.ts";
 import { importLegacyWorkspaces } from "@/features/workspace/persist.ts";
 import { Workbench } from "@/app/workbench.ts";
+import { tauriAgentChat } from "@/ipc/agent-chat.ts";
 import {
   type ForwardSpec,
   agentsClient,
@@ -83,6 +84,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 const inspector = new InspectorStore(await inspectorClient(), await gitClient());
 const shell: Workbench = new Workbench({
   sessions: await sessionClient(),
+  ...(import.meta.env.MODE !== "e2e" && { chat: tauriAgentChat }),
   listCompletionDirectory: inspector.client.list,
   gateInput: (await agentsClient()).gateInput,
   diffNotes: await diffNotesClient(),

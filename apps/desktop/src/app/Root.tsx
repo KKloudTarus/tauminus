@@ -78,6 +78,7 @@ import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateStatusMark } from "@/features/updates/UpdateStatusMark.tsx";
 import type { HostView, ProjectView } from "@/ipc/index.ts";
 
+import { AgentPaneContext } from "./AgentPaneView.tsx";
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
@@ -652,9 +653,9 @@ export function Root({
                         text,
                       )
                     }
-                    agentTargets={() => shell.diffNotes.targets(active.project, agentSnapshot)}
-                    sendNotes={(paneId, payload, sentNotes) =>
-                      shell.diffNotes.send(active.project, paneId, payload, sentNotes)
+                    agentTargets={() => shell.diffNotes.noteTargets(active.project, agentSnapshot)}
+                    sendNotes={(target, payload, sentNotes) =>
+                      shell.diffNotes.sendNotes(active.project, target, payload, sentNotes)
                     }
                     location={
                       (diffProject.host === null
@@ -722,40 +723,42 @@ export function Root({
                   <SplitBanner shell={shell} tabId={active.id} />
                   <WindowBar shell={shell} tabId={active.id} />
                   <div className="min-h-0 flex-1">
-                    <PaneTree
-                      key={active.id}
-                      workspace={workspace}
-                      broadcast={shell.terminalInput.broadcast}
-                      tab={active}
-                      shell={shell}
-                      maximized={phone || maximized === active.id}
-                      onRestore={phone ? undefined : () => shell.tabs.toggleMaximize(active.id)}
-                      {...(phone
-                        ? {}
-                        : {
-                            // The corner buttons act on their own pane, focused first.
-                            onMaximize: (paneId: string) => {
-                              if (maximized !== active.id)
+                    <AgentPaneContext value={shell}>
+                      <PaneTree
+                        key={active.id}
+                        workspace={workspace}
+                        broadcast={shell.terminalInput.broadcast}
+                        tab={active}
+                        shell={shell}
+                        maximized={phone || maximized === active.id}
+                        onRestore={phone ? undefined : () => shell.tabs.toggleMaximize(active.id)}
+                        {...(phone
+                          ? {}
+                          : {
+                              // The corner buttons act on their own pane, focused first.
+                              onMaximize: (paneId: string) => {
+                                if (maximized !== active.id)
+                                  workspace.focusPane(paneId, { focusTerminal: false });
+                                shell.tabs.toggleMaximize(active.id);
+                              },
+                              onClosePane: (paneId: string) => {
                                 workspace.focusPane(paneId, { focusTerminal: false });
-                              shell.tabs.toggleMaximize(active.id);
-                            },
-                            onClosePane: (paneId: string) => {
-                              workspace.focusPane(paneId, { focusTerminal: false });
-                              shell.tabs.requestClosePane();
-                            },
-                          })}
-                      onSpace={shell.tabs.setWorkArea}
-                      projectOf={projectOf}
-                      branchOf={branchOf}
-                      onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
-                      onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
-                      {...(shell.sync
-                        ? {
-                            onReview: (retry: () => void, host: string | undefined) =>
-                              shell.hostActions.reviewSyncThen(retry, host),
-                          }
-                        : {})}
-                    />
+                                shell.tabs.requestClosePane();
+                              },
+                            })}
+                        onSpace={shell.tabs.setWorkArea}
+                        projectOf={projectOf}
+                        branchOf={branchOf}
+                        onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
+                        onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
+                        {...(shell.sync
+                          ? {
+                              onReview: (retry: () => void, host: string | undefined) =>
+                                shell.hostActions.reviewSyncThen(retry, host),
+                            }
+                          : {})}
+                      />
+                    </AgentPaneContext>
                   </div>
                 </div>
               ) : picked ? (

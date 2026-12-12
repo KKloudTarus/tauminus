@@ -15,7 +15,7 @@ import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import type { SessionSpec } from "@/ipc/sessions.ts";
 
 /** The persisted reference is data. Only a user's resume action turns it into argv. */
-function resumeArguments({ cli, id }: ConversationSpec): string[] {
+function resumeArguments({ cli, id, hostId }: ConversationSpec): string[] {
   if (
     !id ||
     id.startsWith("-") ||
@@ -24,6 +24,11 @@ function resumeArguments({ cli, id }: ConversationSpec): string[] {
   )
     throw new Error("The saved conversation ID is invalid.");
   if (cli === "codex") return ["resume", id];
+  if (cli === "opencode" && hostId === null) {
+    if (!/^ses_[a-zA-Z0-9]{1,64}$/u.test(id))
+      throw new Error("The saved OpenCode session ID is invalid.");
+    return ["--session", id];
+  }
   if (cli !== "claude-code")
     throw new Error("This agent does not support resuming a conversation.");
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id))
@@ -65,7 +70,7 @@ export function rememberPaneConversation(
 ): void {
   // A failed reattachment can share its key with a replacement. Only a live
   // attachment may supply new metadata for an existing saved runtime.
-  if (terminal.getStatus().kind !== "running") return;
+  if (terminal.getStatus().kind !== "running" || shell.chat.snapshot(pane)?.view === "chat") return;
   const row = paneAgent(shell, pane);
   if (
     row &&
