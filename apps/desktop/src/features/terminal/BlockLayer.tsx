@@ -6,6 +6,7 @@ import { type RefObject, useEffect, useRef, useState } from "react";
 import { Check, Copy, ScrollMark } from "@/design/icons.tsx";
 
 import type { BlockView, TerminalController } from "./controller.ts";
+import "./blocks.css";
 
 /**
  * Hovering a finished command shows it as one block: a quiet tint over its

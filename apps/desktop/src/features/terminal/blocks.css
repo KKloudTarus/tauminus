@@ -1,0 +1,59 @@
+/* SPDX-FileCopyrightText: 2026 Tauminus contributors */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+/* The hover actions of a command's block (the reference's .td-blk-*). Colours
+   come from tokens.css only. */
+
+/* A finished command under the pointer: a quiet tint over its rows, actions on its first. */
+.tm-block-tint {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  z-index: 1;
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--tm-text) 3%, transparent);
+  pointer-events: none;
+}
+/* Only its buttons take the pointer: a click on its label reaches the terminal under it. */
+.tm-block-bar {
+  pointer-events: none;
+  position: absolute;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  padding: 0 2px 0 8px;
+  border-radius: 6px;
+  background: var(--tm-elev);
+  font-size: 12px;
+  color: var(--tm-dim);
+}
+.tm-block-head {
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.tm-block-failed {
+  color: var(--tm-red);
+}
+.tm-block-bar > button {
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--tm-muted);
+}
+.tm-block-bar > button:hover {
+  background: var(--tm-hover);
+  color: var(--tm-text);
+}
+.tm-block-bar > button > svg {
+  width: 13px;
+  height: 13px;
+}

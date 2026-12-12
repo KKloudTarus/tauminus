@@ -528,25 +528,15 @@ own message and action.
 - A terminal pane shows what the shell or CLI prints. There is no pane title
   bar. The actions a pane header would hold (maximise, close pane, share,
   cancel the agent's task, connection state) live in the tab's menu, in the
-  pane's corner, in shortcuts and in the status bar. The only additions are
-  the command input and command blocks of a shell pane, below.
-- **Command input and blocks.** When a shell pane's shell marks its prompts
-  (OSC 133), a command input sits under the terminal, with chips for the
-  shell, the folder (OSC 7) and the branch. Enter runs it. Shift+Enter,
-  Alt+Enter or a trailing backslash adds a line. Several lines run as one
-  bracketed paste where the shell enabled it, otherwise line by line. A
-  pasted command keeps its lines and never runs by itself. ↑/↓ browse this
-  pane's history from the first and last line; Escape restores the draft.
-  Ctrl+C clears the input, or interrupts the shell when it is empty. The
-  input steps aside, and keys go straight to the terminal, while a command
-  runs, while a full-screen program has the screen, at a password prompt, or
-  when the shell's own line has text. Escape in an empty input, or typing in
-  the terminal at a prompt, keeps that pane on the terminal until the user
-  comes back to the input. Each finished command and its output form a
-  block: hovering it tints its rows and shows its folder, run time and a
-  non-zero exit, with Copy command and Copy output. A shell without OSC 133
-  keeps the plain terminal. Serial, runtime and agent panes never show the
-  input.
+  pane's corner, in shortcuts and in the status bar. The only addition is
+  the command blocks of a shell pane, below.
+- **Command blocks.** A shell pane is a plain terminal: commands are typed
+  at the shell's own prompt, and the app adds no input of its own. When the
+  shell marks its prompts (OSC 133), each finished command and its output
+  form a block: hovering it tints its rows and shows its folder, run time
+  and a non-zero exit, with Copy command and Copy output. Clearing the
+  screen drops the blocks it erased. A shell without OSC 133 has no blocks.
+  Serial, runtime and agent panes have none.
 - The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
   Share Session…, Session Info, Cancel Agent Task, and the session's own
   actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to

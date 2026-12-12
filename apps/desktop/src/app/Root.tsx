@@ -413,9 +413,6 @@ export function Root({
   // hold panes of other projects. O(P) per pane that renders.
   const projectOf = (pane: PaneId) =>
     active ? paneProjectPath(workspace.terminal(pane)?.spec, active, projects.projects) : undefined;
-  // The focused pane's project branch, for every pane in that project.
-  const branchOf = (pane: PaneId) =>
-    statusProject && projectOf(pane) === statusProject.path ? statusBranch : undefined;
   const retained = useSyncExternalStore(workspace.subscribe, workspace.getRetainedTerminals);
   const shutdownImpact = computeQuitImpact({
     tabs,
@@ -746,7 +743,6 @@ export function Root({
                           })}
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
-                      branchOf={branchOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
                       onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
                       {...(shell.sync
