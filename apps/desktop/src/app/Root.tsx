@@ -620,8 +620,9 @@ export function Root({
           <FirstLaunchHint shell={shell} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
-          {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does. */}
-          <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden px-2 pb-2">
+          {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does.
+              The card reaches the status bar, as the Inspector's tree does. */}
+          <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden px-2">
             {/* Under an open file the sessions keep running, out of reach of focus. */}
             <div className="contents" inert={editing && !suspended}>
               {tabs

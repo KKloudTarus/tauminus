@@ -275,11 +275,14 @@
 .inspector-search input::placeholder {
   color: var(--tm-dim);
 }
+/* It scrolls down to the status bar; its last row ends 12px above it, as the
+   reference's tree does. */
 .inspector-tree {
   position: relative;
   overflow: auto;
   min-height: 0;
   flex: 1;
+  padding-bottom: 12px;
 }
 /* The virtualizer supplies the row height for the current frame. */
 .inspector-row {
