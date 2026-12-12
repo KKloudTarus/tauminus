@@ -708,7 +708,10 @@ rebound.
   it. Open terminals resize at once, and the page itself never zooms.
 - The terminal scrollbar is the app's thin scrollbar, not xterm's grey track.
 - Shell integration where supported: working directory, command boundaries,
-  completion time, exit code.
+  completion time, exit code. A local bash, zsh, fish or PowerShell starts
+  with the app's integration script while Shell integration is on (ADR 0047);
+  the script reads the user's own startup files first. Other shells and SSH
+  hosts mark prompts only if the user sets that up.
 - New output, errors and interaction requests are marked.
 - Pasting several lines, or sending input to another session, always shows the
   target. On a production host a multi-line paste asks first (deferred to
