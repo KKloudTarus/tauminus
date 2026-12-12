@@ -61,6 +61,12 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 
 const decoder = new TextDecoder();
 
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__: { unregisterCallback(id: number): void };
+  }
+}
+
 /** A command may return before the WebView fetches its queued binary messages. */
 async function receiveRecording<T>(
   request: (channel: Channel<ArrayBuffer>) => Promise<T>,
@@ -89,6 +95,12 @@ async function receiveRecording<T>(
       await Promise.race([delivered, deadline]);
     }
     return reply;
+  } catch (error) {
+    // Tauri normally unregisters an ordered channel on end. A lost message
+    // leaves end waiting behind its index, so release the callback ourselves.
+    const { __TAURI_INTERNALS__: runtime } = window;
+    runtime.unregisterCallback(channel.id);
+    throw error;
   } finally {
     clearTimeout(timer);
     channel.onmessage = () => {};

@@ -63,9 +63,12 @@ it.each(["before", "after", "across"] as const)(
 
 it("detaches a stalled read and reports a channel error before the caller can use partial data", async () => {
   mockIPC(() => undefined);
-  let deliver: ((bytes: ArrayBuffer) => void) | undefined;
+  let stale!: Channel<ArrayBuffer>;
+  const { __TAURI_INTERNALS__: runtime } = window;
+  const callbacks: unknown = Reflect.get(runtime, "callbacks");
+  if (!(callbacks instanceof Map)) throw new Error("Missing Tauri test callback registry");
   vi.spyOn(commands, "recordingRead").mockImplementationOnce(async (_id, channel) => {
-    deliver = (bytes) => channel.onmessage(bytes);
+    stale = channel;
     return { status: "ok", data: { complete: false } };
   });
   const onChunk = vi.fn<(bytes: Uint8Array) => void>();
@@ -73,8 +76,17 @@ it("detaches a stalled read and reports a channel error before the caller can us
     expect(tauriRecordings.read("stalled", onChunk)).rejects.toThrow(/timed out/i),
     vi.runAllTimersAsync(),
   ]);
-  deliver?.(new Uint8Array([65]).buffer);
+  expect(callbacks.has(stale.id)).toBe(false);
+  stale.onmessage(new Uint8Array([65]).buffer);
   expect(onChunk).not.toHaveBeenCalled();
+  vi.spyOn(commands, "recordingRead").mockImplementationOnce(async (_id, channel) => {
+    expect(channel.id).not.toBe(stale.id);
+    channel.onmessage(Uint8Array.of(66).buffer);
+    channel.onmessage(new ArrayBuffer(0));
+    return { status: "ok", data: { complete: true } };
+  });
+  await expect(tauriRecordings.read("stalled", onChunk)).resolves.toBe(true);
+  expect(onChunk).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(66));
 });
 
 it("returns a delayed saved checkpoint and treats an absent checkpoint as an empty result", async () => {
