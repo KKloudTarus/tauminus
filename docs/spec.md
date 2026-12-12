@@ -534,9 +534,15 @@ own message and action.
   at the shell's own prompt, and the app adds no input of its own. When the
   shell marks its prompts (OSC 133), each finished command and its output
   form a block: hovering it tints its rows and shows its folder, run time
-  and a non-zero exit, with Copy command and Copy output. Clearing the
-  screen drops the blocks it erased. A shell without OSC 133 has no blocks.
-  Serial, runtime and agent panes have none.
+  and a non-zero exit, with Copy command and Copy output. Ctrl+Up and
+  Ctrl+Down (⌘↑, ⌘↓) scroll the previous or next command to the top and
+  show its block until a key goes to the shell; past the last command the
+  view returns to the end. While a command's output fills the view, a
+  header at the top shows its command line, folder and run time, and a
+  click scrolls back to it. The palette's Copy command and Copy command
+  output take the chosen block, else the last, and say what they copied.
+  Clearing the screen drops the blocks it erased. A shell without OSC 133
+  has no blocks. Serial, runtime and agent panes have none.
 - The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
   Share Session…, Session Info, Cancel Agent Task, and the session's own
   actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to

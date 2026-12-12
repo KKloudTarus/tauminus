@@ -18,7 +18,7 @@ export interface LineMarker {
   dispose(): void;
 }
 
-interface CommandBlock {
+export interface CommandBlock {
   readonly id: number;
   /** Where the typed command starts: its line and column. */
   readonly command: LineMarker;

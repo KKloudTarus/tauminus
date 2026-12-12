@@ -57,3 +57,36 @@
   width: 13px;
   height: 13px;
 }
+/* A block whose command scrolled above the view: its command line, kept at the top. */
+.tm-block-sticky {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--tm-line);
+  background: var(--tm-pane);
+  color: var(--tm-text);
+  text-align: left;
+  cursor: pointer;
+}
+.tm-block-sticky:hover {
+  background: color-mix(in oklch, var(--tm-text) 3%, var(--tm-pane));
+}
+.tm-block-sticky-command {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tm-block-sticky > .tm-block-head {
+  margin-right: 0;
+  font-family: var(--tm-font-ui);
+  font-size: 12px;
+  color: var(--tm-dim);
+}

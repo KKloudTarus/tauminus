@@ -173,13 +173,110 @@ describe("a command's block", () => {
       .element!.querySelector(".xterm-screen")!
       .getBoundingClientRect();
     // The block's command line, at the top of the history.
-    const top = () => {
+    const atTop = () => {
       controller.terminal.scrollToTop();
       return controller.blockAtPoint(rect.left + 5, rect.top + controller.cellSize().height / 2);
     };
-    expect(top()).toMatchObject({ rows: lines.length + 1, hasOutput: true });
+    expect(atTop()).toMatchObject({ rows: lines.length + 1, hasOutput: true });
     // `clear` where the terminal description has no E3: the history stays.
     await show(`clear\r\n\u001b]133;C\u0007\u001b[H\u001b[2J`);
-    expect(top()).toBeUndefined();
+    expect(atTop()).toBeUndefined();
+  });
+});
+
+/** Three finished commands, the last with more output than the screen shows. */
+async function three() {
+  const opened = await pane();
+  const long = Array.from({ length: opened.controller.terminal.rows + 5 }, (_, i) => `row ${i}`);
+  const run = (command: string, output: string) =>
+    `${PROMPT}${command}\r\n\u001b]133;C\u0007${output}\r\n\u001b]133;D;0\u0007`;
+  await opened.show(run("one", "1") + run("two", "2") + run("seq", long.join("\r\n")) + PROMPT);
+  return opened;
+}
+
+/** The text of the view's top row. */
+function top(controller: TerminalController): string | undefined {
+  const buffer = controller.terminal.buffer.active;
+  return buffer.getLine(buffer.viewportY)?.translateToString(true);
+}
+
+describe("moving between commands", () => {
+  it("scrolls each command to the top, shows its block, and goes back to the end", async () => {
+    const { controller, screen } = await three();
+    expect(controller.canJump).toBe(true);
+    expect(controller.jumpToCommand(-1)).toBe(true);
+    expect(top(controller)).toBe("$ seq");
+    const bar = () => screen.container.querySelector(".tm-block-bar");
+    await vi.waitFor(() => expect(bar()).not.toBeNull());
+    controller.jumpToCommand(-1);
+    expect(top(controller)).toBe("$ two");
+    controller.jumpToCommand(-1);
+    expect(top(controller)).toBe("$ one");
+    // The first command is as far as it goes.
+    controller.jumpToCommand(-1);
+    expect(top(controller)).toBe("$ one");
+    controller.jumpToCommand(1);
+    expect(top(controller)).toBe("$ two");
+    controller.jumpToCommand(1);
+    controller.jumpToCommand(1);
+    const buffer = controller.terminal.buffer.active;
+    expect(buffer.viewportY).toBe(buffer.baseY);
+    expect(controller.chosenBlock).toBeUndefined();
+    await vi.waitFor(() => expect(bar()).toBeNull());
+  });
+
+  it("keeps a command whose output fills the view in a header that scrolls back to it", async () => {
+    const { controller, screen } = await three();
+    const header = () => screen.container.querySelector<HTMLButtonElement>(".tm-block-sticky");
+    // At the end the command line of the long output is above the view.
+    await vi.waitFor(() => expect(header()?.textContent).toContain("seq"));
+    header()!.click();
+    expect(top(controller)).toBe("$ seq");
+    await vi.waitFor(() => expect(header()).toBeNull());
+    expect(controller.chosenBlock).toMatchObject({ firstRow: 0, hasOutput: true });
+  });
+
+  it("copies the chosen command's output from the keyboard, else the last one's, and says so", async () => {
+    const { controller, screen, copied } = await three();
+    const output =
+      (await controller.copyBlock(controller.copyTarget!.id, "output")) && copied.at(-1);
+    expect(output).toMatch(/^row 0\nrow 1\n/u);
+    controller.jumpToCommand(-1);
+    controller.jumpToCommand(-1);
+    expect(controller.copyTarget?.id).toBe(controller.chosenBlock?.id);
+    await controller.copyBlock(controller.copyTarget!.id, "output");
+    expect(copied.at(-1)).toBe("2");
+    // A click on the bar's button says it copied, and its tick goes back.
+    await vi.waitFor(() => expect(screen.container.querySelector(".tm-block-bar")).not.toBeNull());
+    const button = () =>
+      screen.container.querySelector<HTMLButtonElement>('[aria-label="Copy output"]')!;
+    const icon = button().innerHTML;
+    button().click();
+    const said = () => screen.container.querySelector('[aria-live="polite"]')?.textContent;
+    await vi.waitFor(() => expect(said()).toBe("Copied output"));
+    expect(button().innerHTML).not.toBe(icon);
+    await vi.waitFor(() => expect(button().innerHTML).toBe(icon), { timeout: 3000 });
+  });
+
+  it("chooses the last command first, even when every command is on screen", async () => {
+    const { controller, show } = await pane();
+    await show(`${PROMPT}one\r\n\u001b]133;C\u00071\r\n\u001b]133;D;0\u0007`);
+    await show(`${PROMPT}two\r\n\u001b]133;C\u00072\r\n\u001b]133;D;0\u0007${PROMPT}`);
+    controller.jumpToCommand(-1);
+    expect(controller.chosenBlock).toMatchObject({ firstRow: 2 });
+    controller.jumpToCommand(-1);
+    expect(controller.chosenBlock).toMatchObject({ firstRow: 0 });
+  });
+
+  it("does not move on a full-screen program's screen or without commands", async () => {
+    const empty = await pane();
+    await empty.show(PROMPT);
+    expect(empty.controller.canJump).toBe(false);
+    expect(empty.controller.jumpToCommand(-1)).toBe(false);
+    const { controller, show } = await three();
+    await show("\u001b[?1049h");
+    expect(controller.canJump).toBe(false);
+    await show("\u001b[?1049l");
+    expect(controller.canJump).toBe(true);
   });
 });

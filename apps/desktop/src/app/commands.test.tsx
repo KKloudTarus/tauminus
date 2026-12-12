@@ -87,6 +87,17 @@ describe("CommandRegistry", () => {
     expect(() => registry.register(stub("a"))).toThrow(/registered twice/u);
   });
 
+  it("lets a key go on to the terminal only for a command that asks to, while it cannot run", () => {
+    const registry = new CommandRegistry();
+    let reason: string | undefined = "No command to move to";
+    registry.register({ ...stub("jump", () => reason), keyPassesWhenUnavailable: true });
+    registry.register(stub("other", () => "never"));
+    expect(registry.passesKey("jump")).toBe(true);
+    expect(registry.passesKey("other")).toBe(false);
+    reason = undefined;
+    expect(registry.passesKey("jump")).toBe(false);
+  });
+
   it("logs a failing async handler and still reports ran", async () => {
     const registry = new CommandRegistry();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
