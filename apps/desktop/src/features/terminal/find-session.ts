@@ -14,9 +14,15 @@
  * scrollback moves.
  *
  * Only matches on screen are decorated, as the highlighter does: every
- * marker costs each scrolled line a call. While the bar is open and its
- * pane shown, output runs the search again at most every 100 ms (longer
- * when a search takes long), and the current match stays the one it was.
+ * marker costs each scrolled line a call. Matches side by side on a row
+ * share one decoration, so a screen dense with them is drawn whole. While
+ * the bar is open and its pane shown, output runs the search again at most
+ * every 100 ms (longer when reading and searching take long), a resize
+ * once the size settles, and the current match stays the one it was: a
+ * marker on its line follows trims and the rows a resize rewraps.
+ *
+ * The worker is let go of when the bar closes; one that fails to load or
+ * breaks makes the bar say find is unavailable.
  */
 
 import type { IDecorationOptions, IDisposable, IMarker } from "@xterm/xterm";
@@ -76,7 +82,8 @@ export interface FindRunner {
   terminate(): void;
 }
 
-export type MakeRunner = (reply: (message: FromFinder) => void) => FindRunner;
+/** Makes a runner that answers through `reply`, and calls `fail` when it cannot go on. */
+export type MakeRunner = (reply: (message: FromFinder) => void, fail: () => void) => FindRunner;
 
 /** The screen rows from the top, and the columns from `fromCol` on, the bar covers. */
 export interface FindCover {
@@ -90,6 +97,10 @@ export interface FindOptions {
   readonly deadlineMs?: number;
   /** How long typing must pause before the search, in ms. */
   readonly typingMs?: number;
+  /** How long the size must stay the same before a resize reads everything again, in ms. */
+  readonly resizeMs?: number;
+  /** How long a worker may take to begin a search before it counts as failed to load, in ms. */
+  readonly startupMs?: number;
 }
 
 export interface FindState extends FindQuery {
@@ -106,6 +117,8 @@ export interface FindState extends FindQuery {
   readonly error: string | undefined;
   /** The search ran past its deadline and was stopped. */
   readonly slow: boolean;
+  /** The worker failed to load, or broke: nothing can be found until the query changes. */
+  readonly unavailable: boolean;
   /** What a screen reader says: changed by the user's own changes and steps, not by output. */
   readonly spoken: string;
   /** Goes up each time the bar should take the focus and select its text. */
@@ -114,15 +127,16 @@ export interface FindState extends FindQuery {
 
 /** The least time between two searches while output runs, in ms. */
 const EVERY_MS = 100;
-/** Decorations on screen at most; the current match is always one of them. */
-const MAX_DECORATIONS = 128;
 /** A search stopped past this, in ms: far past what a plain one takes on a full scrollback. */
 export const DEADLINE_MS = 1500;
 /** A worker that has not begun the search by this, in ms, failed to load or read. */
 const STARTUP_MS = 15_000;
 /** Typing pauses this long before the search: an input method sends a backspace and a letter per mark. */
 export const TYPING_MS = 75;
+/** A resize reads every row again: once, this long after a drag's last step. */
+export const RESIZE_MS = 250;
 export const TOO_SLOW = "Pattern too slow";
+export const UNAVAILABLE = "Find unavailable";
 export const NOT_A_PATTERN = "Not a valid regular expression";
 
 type Mode = "view" | "keep";
@@ -143,7 +157,10 @@ interface Inflight {
   readonly mode: Mode;
   readonly announce: boolean;
   readonly epoch: number;
+  /** When the search began on this side: reading the rows counts in its cost. */
   readonly posted: number;
+  /** The worker has begun it: a worker that never begins failed to load. */
+  started: boolean;
 }
 
 const CLOSED: FindState = {
@@ -158,14 +175,18 @@ const CLOSED: FindState = {
   capped: false,
   error: undefined,
   slow: false,
+  unavailable: false,
   spoken: "",
   focusRequest: 0,
 };
 
 /** The worker the app searches in. */
-export const workerRunner: MakeRunner = (reply) => {
+export const workerRunner: MakeRunner = (reply, fail) => {
   const worker = new Worker(new URL("./find.worker.ts", import.meta.url), { type: "module" });
   worker.addEventListener("message", (event: MessageEvent<FromFinder>) => reply(event.data));
+  // A script that does not load, an error thrown in it, or a reply that cannot be read.
+  worker.addEventListener("error", fail);
+  worker.addEventListener("messageerror", fail);
   return {
     post: (message) => worker.postMessage(message, []),
     terminate: () => worker.terminate(),
@@ -178,14 +199,16 @@ export class TerminalFind {
   readonly #makeRunner: MakeRunner;
   readonly #deadlineMs: number;
   readonly #typingMs: number;
+  readonly #resizeMs: number;
+  readonly #startupMs: number;
   #state: FindState = CLOSED;
   readonly #listeners = new Set<() => void>();
   readonly #index: LineIndex;
   #runner: FindRunner | undefined;
   #hits: readonly FindHit[] = [];
   #hitsEpoch = -1;
-  /** The current match, by its line's absolute row and its offset there. */
-  #anchor: { line: number; start: number; epoch: number } | undefined;
+  /** The current match: a marker on its line's first row, and its offset in the line. */
+  #anchor: { marker: IMarker; start: number } | undefined;
   /** The block "In this command" took. */
   #block: number | undefined;
   #drawn: Drawn[] = [];
@@ -200,6 +223,7 @@ export class TerminalFind {
   #typingTimer: ReturnType<typeof setTimeout> | undefined;
   #searchTimer: ReturnType<typeof setTimeout> | undefined;
   #drawTimer: ReturnType<typeof setTimeout> | undefined;
+  #resizeTimer: ReturnType<typeof setTimeout> | undefined;
   #lastSearch = 0;
   #searchCost = 0;
   #subscriptions: IDisposable[] = [];
@@ -215,6 +239,8 @@ export class TerminalFind {
     this.#makeRunner = options.runner ?? workerRunner;
     this.#deadlineMs = options.deadlineMs ?? DEADLINE_MS;
     this.#typingMs = options.typingMs ?? TYPING_MS;
+    this.#resizeMs = options.resizeMs ?? RESIZE_MS;
+    this.#startupMs = options.startupMs ?? STARTUP_MS;
   }
 
   get state(): FindState {
@@ -258,17 +284,19 @@ export class TerminalFind {
       capped: false,
       scoped: false,
       slow: false,
+      unavailable: false,
       spoken: "",
     });
     this.#syncListening();
     clearTimeout(this.#typingTimer);
     this.#typingTimer = undefined;
     this.#queued = undefined;
-    // A search still running is for nothing now.
-    if (this.#inflight) this.#dropRunner();
+    // The worker's copy of the lines, and the page's index of them, go: the next open reads again.
+    this.#dropRunner();
+    this.#index.release();
     this.#clear();
     this.#hits = [];
-    this.#anchor = undefined;
+    this.#dropAnchor();
     this.#block = undefined;
   }
 
@@ -370,7 +398,7 @@ export class TerminalFind {
     this.#index.invalidate();
     this.#clear();
     this.#hits = [];
-    this.#anchor = undefined;
+    this.#dropAnchor();
     this.#block = undefined;
     if (this.#state.open) this.#later();
   }
@@ -381,6 +409,7 @@ export class TerminalFind {
     clearTimeout(this.#typingTimer);
     this.#dropRunner();
     this.#clear();
+    this.#dropAnchor();
     this.#index.dispose();
     this.#listeners.clear();
   }
@@ -399,17 +428,20 @@ export class TerminalFind {
       this.#subscriptions = [];
       clearTimeout(this.#searchTimer);
       clearTimeout(this.#drawTimer);
+      clearTimeout(this.#resizeTimer);
       this.#searchTimer = undefined;
       this.#drawTimer = undefined;
+      this.#resizeTimer = undefined;
       return;
     }
     const term = this.#term;
     this.#subscriptions = [
       term.onWriteParsed(() => this.#later()),
-      term.onResize(() => this.#later()),
+      term.onResize(() => this.#resized()),
       term.buffer.onBufferChange(() => {
         // The other screen has its own rows, markers and no blocks.
         this.#clear();
+        this.#dropAnchor();
         this.#block = undefined;
         this.#set({ scoped: false });
         this.#gen += 1;
@@ -419,9 +451,26 @@ export class TerminalFind {
     ];
   }
 
-  /** A search after output, no sooner than the last one allows. */
+  /**
+   * The size changed: every row is read again, once the size settles. The
+   * decorations go now, as the rows they were on rewrap.
+   */
+  #resized(): void {
+    this.#clear();
+    clearTimeout(this.#searchTimer);
+    this.#searchTimer = undefined;
+    clearTimeout(this.#resizeTimer);
+    this.#resizeTimer = setTimeout(() => {
+      this.#resizeTimer = undefined;
+      this.#search("keep", false);
+    }, this.#resizeMs);
+  }
+
+  /** A search after output, no sooner than the last one allows; after a resize, when it settles. */
   #later(): void {
-    if (this.#searchTimer !== undefined || !this.#state.open) return;
+    if (this.#searchTimer !== undefined || this.#resizeTimer !== undefined || !this.#state.open) {
+      return;
+    }
     const wait = Math.max(EVERY_MS, this.#searchCost * 4) - (performance.now() - this.#lastSearch);
     this.#searchTimer = setTimeout(
       () => {
@@ -459,7 +508,7 @@ export class TerminalFind {
     const pattern = compileQuery(this.#state);
     if (!pattern || "error" in pattern) {
       this.#hits = [];
-      this.#anchor = undefined;
+      this.#dropAnchor();
       const error = pattern?.error;
       this.#set({
         count: 0,
@@ -467,28 +516,28 @@ export class TerminalFind {
         capped: false,
         error,
         slow: false,
+        unavailable: false,
         ...(announce ? { spoken: error === undefined ? "" : NOT_A_PATTERN } : {}),
       });
       this.#clear();
       return;
     }
-    // A pattern too slow is not run again for output: only when the query changes.
-    if (!announce && mode === "keep" && this.#state.slow) return;
-    const before = this.#index.trimmed();
-    const anchorRow =
-      this.#anchor && before !== undefined && this.#anchor.epoch === this.#index.epoch
-        ? this.#anchor.line - before
-        : undefined;
+    // A pattern too slow, or a worker that failed, is not tried again for output: only
+    // when the query changes.
+    if (!announce && mode === "keep" && (this.#state.slow || this.#state.unavailable)) return;
+    const posted = performance.now();
     const fresh = this.#runner === undefined;
-    const runner = this.#runner ?? this.#makeRunner((reply) => this.#reply(reply));
+    const runner =
+      this.#runner ??
+      this.#makeRunner(
+        (reply) => this.#reply(reply),
+        () => this.#failed(runner),
+      );
     this.#runner = runner;
     runner.post(this.#index.refresh(fresh));
+    if (this.#runner !== runner) return;
     const trimmed = this.#index.trimmed() ?? 0;
     const epoch = this.#index.epoch;
-    // The current match's line, where it is after the read.
-    if (this.#anchor && anchorRow !== undefined) {
-      this.#anchor = { ...this.#anchor, line: anchorRow + trimmed, epoch };
-    }
     let range = this.#block === undefined ? undefined : this.#pane.blockRows(this.#block);
     if (this.#block !== undefined && !range) {
       // The block went: trimmed, erased or reset.
@@ -498,7 +547,7 @@ export class TerminalFind {
     }
     const buffer = this.#term.buffer.active;
     const id = ++this.#nextId;
-    this.#inflight = { id, gen: this.#gen, mode, announce, epoch, posted: performance.now() };
+    this.#inflight = { id, gen: this.#gen, mode, announce, epoch, posted, started: false };
     runner.post({
       type: "search",
       id,
@@ -507,13 +556,17 @@ export class TerminalFind {
       from: (range?.from ?? 0) + trimmed,
       to: (range?.to ?? buffer.length - 1) + trimmed,
     });
-    this.#deadline = setTimeout(() => this.#timeout(id), Math.max(STARTUP_MS, this.#deadlineMs));
+    this.#deadline = setTimeout(
+      () => this.#timeout(id),
+      Math.max(this.#startupMs, this.#deadlineMs),
+    );
   }
 
   #reply(reply: FromFinder): void {
     const inflight = this.#inflight;
     if (!inflight || reply.id !== inflight.id) return;
     if (reply.type === "started") {
+      inflight.started = true;
       clearTimeout(this.#deadline);
       this.#deadline = setTimeout(() => this.#timeout(reply.id), this.#deadlineMs);
       return;
@@ -526,22 +579,38 @@ export class TerminalFind {
     this.#next();
   }
 
-  /** The search ran past its deadline: the worker goes, and a new one reads everything again. */
+  /**
+   * The search ran past its deadline: the worker goes, and a new one reads
+   * everything again. One that never began it did not load.
+   */
   #timeout(id: number): void {
     const inflight = this.#inflight;
     if (!inflight || inflight.id !== id) return;
-    this.#inflight = undefined;
+    this.#stopped(inflight.started ? "slow" : "unavailable", inflight);
+  }
+
+  /** The worker failed to load, threw, or sent what cannot be read. */
+  #failed(runner: FindRunner): void {
+    if (this.#runner !== runner) return;
+    const inflight = this.#inflight;
+    this.#stopped("unavailable", inflight);
+  }
+
+  #stopped(why: "slow" | "unavailable", inflight: Inflight | undefined): void {
     this.#dropRunner();
-    if (inflight.gen === this.#gen && this.#state.open) {
+    // A step waits for a search that has ended: it is not one for the next.
+    this.#pendingStep = undefined;
+    if (this.#state.open && (inflight === undefined || inflight.gen === this.#gen)) {
       this.#hits = [];
-      this.#anchor = undefined;
+      this.#dropAnchor();
       this.#set({
         count: 0,
         index: -1,
         capped: false,
         error: undefined,
-        slow: true,
-        ...(inflight.announce ? { spoken: TOO_SLOW } : {}),
+        slow: why === "slow",
+        unavailable: why === "unavailable",
+        ...(inflight?.announce === true ? { spoken: why === "slow" ? TOO_SLOW : UNAVAILABLE } : {}),
       });
       this.#clear();
     }
@@ -557,9 +626,8 @@ export class TerminalFind {
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
     this.#hits = reply.hits;
     this.#hitsEpoch = inflight.epoch;
-    const anchor =
-      inflight.mode === "keep" && this.#anchor?.epoch === inflight.epoch ? this.#anchor : undefined;
     const trimmed = this.#index.trimmed() ?? 0;
+    const anchor = inflight.mode === "keep" ? this.#anchorAt(trimmed) : undefined;
     const index = anchor
       ? hitAtOrAfter(reply.hits, anchor)
       : hitFromRow(reply.hits, this.#term.buffer.active.viewportY + trimmed);
@@ -569,10 +637,11 @@ export class TerminalFind {
       capped: reply.capped,
       error: undefined,
       slow: false,
+      unavailable: false,
       ...(inflight.announce ? { spoken: countLabel(index, count, reply.capped) } : {}),
     });
     if (index < 0) {
-      this.#anchor = undefined;
+      this.#dropAnchor();
       this.#set({ index: -1 });
     } else {
       this.#makeCurrent(index);
@@ -587,8 +656,28 @@ export class TerminalFind {
   #makeCurrent(index: number): void {
     const hit = this.#hits[index];
     if (!hit) return;
-    this.#anchor = { line: hit.line, start: hit.start, epoch: this.#hitsEpoch };
+    this.#dropAnchor();
+    const trimmed = this.#index.trimmed();
+    if (trimmed !== undefined && this.#hitsEpoch === this.#index.epoch) {
+      const buffer = this.#term.buffer.active;
+      const marker = this.#term.registerMarker(
+        hit.line - trimmed - (buffer.baseY + buffer.cursorY),
+      );
+      if (marker) this.#anchor = { marker, start: hit.start };
+    }
     this.#set({ index });
+  }
+
+  /** The current match's line in absolute rows now, and its offset there. */
+  #anchorAt(trimmed: number): { line: number; start: number } | undefined {
+    const anchor = this.#anchor;
+    if (!anchor || anchor.marker.isDisposed) return undefined;
+    return { line: anchor.marker.line + trimmed, start: anchor.start };
+  }
+
+  #dropAnchor(): void {
+    this.#anchor?.marker.dispose();
+    this.#anchor = undefined;
   }
 
   /** Scrolls the current match into view, a third down, unless it shows already, clear of the bar. */
@@ -635,7 +724,11 @@ export class TerminalFind {
     return places && runsOf(places, hit.start, hit.end);
   }
 
-  /** Draws the matches on screen, keeping decorations that stay the same. O(M log + D). */
+  /**
+   * Draws every match on screen, keeping decorations that stay the same.
+   * Runs that touch on a row in one colour are one decoration, so there
+   * are at most rows × cols / 2 of them. O(M log + D).
+   */
   #draw(): void {
     const colours = this.#state.open && this.#attached ? this.#pane.colours() : undefined;
     const trimmed = this.#index.trimmed();
@@ -643,8 +736,9 @@ export class TerminalFind {
       this.#clear();
       return;
     }
-    if (trimmed === undefined) {
-      // Cleared or reset under the matches: they show again after the next search.
+    if (trimmed === undefined || !this.#index.fits()) {
+      // Cleared, reset or resized under the matches: they show again after the next search,
+      // which after a resize waits for the size to settle.
       this.#clear();
       this.#later();
       return;
@@ -653,12 +747,10 @@ export class TerminalFind {
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
     const cache = new Map<number, CellPlace[] | undefined>();
-    const wanted = new Map<string, { run: CellRun; colour: string }>();
+    const runs: { run: CellRun; colour: string }[] = [];
     const add = (hit: FindHit, colour: string) => {
       for (const run of this.#runsFor(hit, trimmed, cache) ?? []) {
-        if (run.row < top || run.row > bottom) continue;
-        if (wanted.size >= MAX_DECORATIONS) return;
-        wanted.set(`${run.row}:${run.x}:${run.width}:${colour}:${colours.text}`, { run, colour });
+        if (run.row >= top && run.row <= bottom) runs.push({ run, colour });
       }
     };
     const current = this.#hits[this.#state.index];
@@ -669,8 +761,12 @@ export class TerminalFind {
       index += 1
     ) {
       const hit = this.#hits[index];
-      if (!hit || hit.row - trimmed > bottom || wanted.size >= MAX_DECORATIONS) break;
+      if (!hit || hit.row - trimmed > bottom) break;
       if (hit !== current) add(hit, colours.match);
+    }
+    const wanted = new Map<string, { run: CellRun; colour: string }>();
+    for (const { run, colour } of mergeRuns(runs)) {
+      wanted.set(`${run.row}:${run.x}:${run.width}:${colour}:${colours.text}`, { run, colour });
     }
     const kept: Drawn[] = [];
     for (const drawn of this.#drawn) {
@@ -729,6 +825,30 @@ export class TerminalFind {
   }
 }
 
+/** Runs that touch or overlap on one row in one colour, as one run. O(R log R). */
+export function mergeRuns(
+  runs: readonly { run: CellRun; colour: string }[],
+): { run: CellRun; colour: string }[] {
+  const sorted = runs.toSorted(
+    (a, b) => a.run.row - b.run.row || a.run.x - b.run.x || a.colour.localeCompare(b.colour),
+  );
+  const out: { run: { row: number; x: number; width: number }; colour: string }[] = [];
+  for (const { run, colour } of sorted) {
+    const last = out.at(-1);
+    if (
+      last &&
+      last.run.row === run.row &&
+      last.colour === colour &&
+      run.x <= last.run.x + last.run.width
+    ) {
+      last.run.width = Math.max(last.run.width, run.x + run.width - last.run.x);
+    } else {
+      out.push({ run: { ...run }, colour });
+    }
+  }
+  return out;
+}
+
 function sameState(a: FindState, b: FindState): boolean {
   return (
     a.open === b.open &&
@@ -742,6 +862,7 @@ function sameState(a: FindState, b: FindState): boolean {
     a.capped === b.capped &&
     a.error === b.error &&
     a.slow === b.slow &&
+    a.unavailable === b.unavailable &&
     a.spoken === b.spoken &&
     a.focusRequest === b.focusRequest
   );

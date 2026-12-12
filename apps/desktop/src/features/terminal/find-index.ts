@@ -112,8 +112,28 @@ export class LineIndex {
     this.#sentinel = undefined;
   }
 
-  dispose(): void {
+  /** Lets go of what the index holds, as when the find closes; the next read starts over. */
+  release(): void {
     this.invalidate();
+    this.#starts = [];
+    this.#rowCounts = [];
+    this.#lengths = [];
+    this.#first = 0;
+  }
+
+  dispose(): void {
+    this.release();
+  }
+
+  /** Whether the index was read at the terminal's size and screen now: rows mean what they meant. */
+  fits(): boolean {
+    const term = this.#term;
+    return (
+      this.#valid &&
+      term.cols === this.#cols &&
+      term.rows === this.#rows &&
+      term.buffer.active.type === this.#type
+    );
   }
 
   /**

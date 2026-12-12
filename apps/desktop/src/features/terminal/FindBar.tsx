@@ -15,7 +15,7 @@ import { ArrowDown, ArrowUp, Close, TerminalMark } from "@/design/icons.tsx";
 
 import type { TerminalController } from "./controller.ts";
 import { countLabel } from "./find.ts";
-import { NOT_A_PATTERN, TOO_SLOW } from "./find-session.ts";
+import { NOT_A_PATTERN, TOO_SLOW, UNAVAILABLE } from "./find-session.ts";
 import "./find.css";
 
 /** Buttons keep the focus in the field, so typing goes on after a click. */
@@ -77,7 +77,14 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       find.step(event.shiftKey ? -1 : 1);
     }
   };
-  const problem = state.error === undefined ? (state.slow ? TOO_SLOW : undefined) : NOT_A_PATTERN;
+  const problem =
+    state.error !== undefined
+      ? NOT_A_PATTERN
+      : state.unavailable
+        ? UNAVAILABLE
+        : state.slow
+          ? TOO_SLOW
+          : undefined;
   const shown =
     problem ?? (state.term === "" ? "" : countLabel(state.index, state.count, state.capped));
   const none = state.count === 0;

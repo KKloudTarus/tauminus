@@ -11,8 +11,12 @@ import {
   type MakeRunner,
   TerminalFind,
   TOO_SLOW,
+  UNAVAILABLE,
+  mergeRuns,
 } from "./find-session.ts";
 import { FinderCore, type ToFinder } from "./find-worker-core.ts";
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const COLOURS = { match: "#111111", active: "#222222", text: "#ffffff" };
 
@@ -20,28 +24,43 @@ interface Drawn extends IDecorationOptions {
   disposed: boolean;
 }
 
+/** How the in-thread worker misbehaves; changed as a test goes on. */
+interface Behaviour {
+  /** Begins a search and never ends it, as one stuck in a pattern. */
+  silent?: boolean;
+  /** Begins each search this late, as a worker still loading or reading. */
+  startMs?: number;
+  /** Never begins: as a worker whose script did not load, without the error. */
+  neverStarts?: boolean;
+  /** Fails as its script loads, as a worker that cannot be made. */
+  broken?: boolean;
+}
+
 /** The worker's code in this thread, answering after the current task as a worker would. */
-function inThread(options: { silent?: boolean; startMs?: number } = {}) {
+function inThread(behaviour: Behaviour = {}) {
   const posted: ToFinder[] = [];
   let made = 0;
   let terminated = 0;
   /** While set, answers wait until `release`. */
   let holding = false;
   const held: (() => void)[] = [];
-  const make: MakeRunner = (reply) => {
+  const make: MakeRunner = (reply, fail) => {
     made += 1;
     const core = new FinderCore();
     let alive = true;
+    if (behaviour.broken) {
+      setTimeout(() => alive && fail(), 0);
+    }
     return {
       post(message) {
         posted.push(message);
-        // A worker still loading, or reading a full scrollback, begins late.
-        const wait = message.type === "search" ? (options.startMs ?? 0) : 0;
+        if (behaviour.broken) return;
+        const wait = message.type === "search" ? (behaviour.startMs ?? 0) : 0;
         setTimeout(() => {
           if (!alive) return;
           core.handle(message, (answer) => {
-            // A silent worker begins and never ends, as one stuck in a pattern.
-            if (options.silent && answer.type === "found") return;
+            if (behaviour.neverStarts) return;
+            if (behaviour.silent && answer.type === "found") return;
             if (holding && answer.type === "found") held.push(() => alive && reply(answer));
             else reply(answer);
           });
@@ -55,6 +74,7 @@ function inThread(options: { silent?: boolean; startMs?: number } = {}) {
   };
   return {
     make,
+    behaviour,
     posted,
     searches: () => posted.filter((message) => message.type === "search").length,
     syncs: () => posted.filter((message) => message.type === "sync"),
@@ -72,6 +92,7 @@ function inThread(options: { silent?: boolean; startMs?: number } = {}) {
 
 const finds: { find: TerminalFind; term: Terminal }[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const { find, term } of finds.splice(0)) {
     find.dispose();
     term.dispose();
@@ -86,6 +107,8 @@ function setup(
     runner?: ReturnType<typeof inThread>;
     deadlineMs?: number;
     cover?: FindCover;
+    /** Each row read costs this long on the page's clock, which then only reads move. */
+    readMs?: number;
   } = {},
 ) {
   const term = new Terminal({
@@ -95,9 +118,25 @@ function setup(
     allowProposedApi: true,
   });
   const decorations: Drawn[] = [];
+  let clock = 0;
+  if (options.readMs !== undefined) vi.spyOn(performance, "now").mockImplementation(() => clock);
+  const readMs = options.readMs ?? 0;
   const view: FindTerminal = {
     get buffer() {
-      return term.buffer;
+      if (readMs === 0) return term.buffer;
+      const active = term.buffer.active;
+      return {
+        onBufferChange: (listener: () => void) => term.buffer.onBufferChange(listener),
+        active: new Proxy(active, {
+          get(target, key) {
+            if (key !== "getLine") return Reflect.get(target, key);
+            return (y: number) => {
+              clock += readMs;
+              return target.getLine(y);
+            };
+          },
+        }),
+      };
     },
     get cols() {
       return term.cols;
@@ -132,7 +171,13 @@ function setup(
       blockRows: () => undefined,
       colours: () => colours,
     },
-    { runner: runner.make, deadlineMs: options.deadlineMs ?? 1000, typingMs: 20 },
+    {
+      runner: runner.make,
+      deadlineMs: options.deadlineMs ?? 1000,
+      typingMs: 20,
+      resizeMs: 60,
+      startupMs: 300,
+    },
   );
   if (options.cover) {
     const cover = options.cover;
@@ -361,5 +406,175 @@ describe("a terminal's find", () => {
     await vi.waitFor(() => expect(find.state.count).toBe(2));
     const next = runner.syncs()[before];
     expect(next?.type === "sync" && next.reset).toBe(true);
+  });
+
+  it("reads everything again once after a resize, when the size settles", async () => {
+    const { term, find, runner, write, live } = setup({ cols: 40, rows: 10 });
+    await write(
+      Array.from({ length: 100 }, (_, n) => `hit ${n} ${"x".repeat(n % 30)}`).join("\r\n"),
+    );
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(100));
+    expect(live().length).toBeGreaterThan(0);
+    const reads = runner.syncs().filter((sync) => sync.reset).length;
+    // A drag: a step every 20 ms, with output between.
+    for (const cols of [38, 36, 34, 32, 30]) {
+      term.resize(cols, 10);
+      // The rows rewrapped under the highlights: they go at once.
+      expect(live()).toHaveLength(0);
+      // oxlint-disable-next-line no-await-in-loop -- one step of the drag at a time
+      await write("more\r\n");
+      // oxlint-disable-next-line no-await-in-loop -- one step of the drag at a time
+      await pause(20);
+    }
+    expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads);
+    await vi.waitFor(() =>
+      expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1),
+    );
+    await vi.waitFor(() => expect(live().length).toBeGreaterThan(0));
+    await pause(120);
+    expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1);
+  });
+
+  it("counts reading the rows in what a search costs, and waits for output after a dear one", async () => {
+    // 300 rows at 2 ms each: a first read of 600 ms on the page's clock.
+    const { find, runner, write } = setup({ rows: 10, readMs: 2 });
+    await write(Array.from({ length: 300 }, (_, n) => `hit ${n}`).join("\r\n"));
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(300));
+    const searches = runner.searches();
+    await write("\r\nhit 300");
+    // A search for output waits four times what the last one cost.
+    await pause(400);
+    expect(runner.searches()).toBe(searches);
+  });
+
+  it("keeps the current match when a narrower pane rewraps the lines", async () => {
+    const { term, find, write } = setup({ cols: 40, rows: 10 });
+    await write(
+      Array.from({ length: 30 }, (_, n) => `hit ${n} ${"x".repeat(n % 3 === 0 ? 30 : 4)}`).join(
+        "\r\n",
+      ),
+    );
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(30));
+    // The current match by its text: "hit 7".
+    while (find.state.index !== 7) find.step(1);
+    const current = () => {
+      const buffer = term.buffer.active;
+      for (let row = 0; row < buffer.length; row += 1) {
+        const text = buffer.getLine(row)?.translateToString(true) ?? "";
+        if (text.startsWith(`hit ${find.state.index} `))
+          return text.split(" ").slice(0, 2).join(" ");
+      }
+      return undefined;
+    };
+    expect(current()).toBe("hit 7");
+    term.scrollToBottom();
+    for (const cols of [30, 20, 50]) {
+      term.resize(cols, 10);
+      // oxlint-disable-next-line no-await-in-loop -- one size at a time
+      await pause(150);
+      expect(find.state.index).toBe(7);
+    }
+  });
+
+  it("says find is unavailable when its worker fails, and tries again when the query changes", async () => {
+    const runner = inThread({ broken: true });
+    const { find, write } = setup({ runner });
+    await write("hit\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.unavailable).toBe(true));
+    expect(find.state.slow).toBe(false);
+    expect(find.state.spoken).toBe(UNAVAILABLE);
+    expect(runner.terminated()).toBe(1);
+    const searches = runner.searches();
+    await write("hit again\r\n");
+    await pause(250);
+    expect(runner.searches()).toBe(searches);
+    runner.behaviour.broken = false;
+    find.setQuery({ matchCase: true });
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(find.state.unavailable).toBe(false);
+  });
+
+  it("says find is unavailable, not too slow, when its worker never begins", async () => {
+    const runner = inThread({ neverStarts: true });
+    const { find, write } = setup({ runner, deadlineMs: 50 });
+    await write("hit\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.unavailable).toBe(true));
+    expect(find.state.slow).toBe(false);
+  });
+
+  it("drops a step that waited for a search stopped past its deadline", async () => {
+    const runner = inThread({ silent: true });
+    const { find, write } = setup({ runner, deadlineMs: 50 });
+    await write("hit a\r\nhit b\r\n");
+    find.open("x");
+    await vi.waitFor(() => expect(find.state.slow).toBe(true));
+    // Enter before the pause: the step waits for this search, which is stopped.
+    find.setQuery({ term: "hit" });
+    find.step(1);
+    await vi.waitFor(() => expect(runner.terminated()).toBe(2));
+    runner.behaviour.silent = false;
+    // Find again, as with a selection: the first match from the view's top, no step.
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(find.state.index).toBe(0);
+  });
+
+  it("lets its worker and its copy of the lines go when the bar closes", async () => {
+    const { find, runner, write } = setup();
+    await write("hit\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(1));
+    expect(runner.terminated()).toBe(0);
+    find.close();
+    expect(runner.terminated()).toBe(1);
+    const syncs = runner.syncs().length;
+    find.open();
+    await vi.waitFor(() => expect(find.state.count).toBe(1));
+    expect(runner.made()).toBe(2);
+    expect(runner.syncs()[syncs]?.reset).toBe(true);
+  });
+
+  it("highlights every match on screen, however many", async () => {
+    const { term, find, write, live } = setup({ cols: 40, rows: 10 });
+    // Twenty matches a row, apart; then rows of matches side by side.
+    await write(Array.from({ length: 5 }, () => "a ".repeat(20).trimEnd()).join("\r\n"));
+    await write(`\r\n${Array.from({ length: 5 }, () => "a".repeat(40)).join("\r\n")}`);
+    find.open("a");
+    await vi.waitFor(() => expect(find.state.count).toBe(300));
+    await vi.waitFor(() => expect(live().length).toBeGreaterThan(0));
+    const buffer = term.buffer.active;
+    const lit = new Set<string>();
+    for (const drawn of live()) {
+      for (let x = drawn.x ?? 0; x < (drawn.x ?? 0) + (drawn.width ?? 1); x += 1) {
+        lit.add(`${drawn.marker.line}:${x}`);
+      }
+    }
+    const want = new Set<string>();
+    for (let row = buffer.viewportY; row < buffer.viewportY + term.rows; row += 1) {
+      const text = buffer.getLine(row)?.translateToString(true) ?? "";
+      for (let x = 0; x < text.length; x += 1) if (text[x] === "a") want.add(`${row}:${x}`);
+    }
+    expect(want.size).toBe(300);
+    expect([...want].filter((cell) => !lit.has(cell))).toEqual([]);
+    // Side by side, one decoration a row, but for the current match's own.
+    expect(live().length).toBeLessThanOrEqual(5 * 20 + 5 + 2);
+  });
+});
+
+const run = (row: number, x: number, width: number, colour = "m") => ({
+  run: { row, x, width },
+  colour,
+});
+
+describe("runs merged for drawing", () => {
+  it("joins runs that touch on a row in one colour, and only those", () => {
+    expect(
+      mergeRuns([run(0, 2, 1), run(0, 0, 2), run(0, 4, 1), run(1, 3, 1), run(0, 5, 2, "c")]),
+    ).toEqual([run(0, 0, 3), run(0, 4, 1), run(0, 5, 2, "c"), run(1, 3, 1)]);
   });
 });
