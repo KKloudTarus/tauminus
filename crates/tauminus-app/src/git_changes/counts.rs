@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{
-    BTreeSet, DIFF_ATTRIBUTES, DiffAttributePolicy, GitError, GitFileState, GitHost, GitStatus,
-    HashMap, MAX_BATCH_BYTES, MAX_PINNED_FILE_BYTES, MAX_STATUS_BYTES, SMALL_OUTPUT,
-    invalid_attributes, next_batch, nul_records, validate_repo_path,
+    BTreeSet, DIFF_ATTRIBUTES, DiffAttributePolicy, ExecOutput, ExecRequest, GitError,
+    GitFileState, GitHost, GitStatus, HashMap, MAX_BATCH_BYTES, MAX_PINNED_FILE_BYTES,
+    MAX_STATUS_BYTES, SMALL_OUTPUT, invalid_attributes, next_batch, nul_records,
+    validate_repo_path,
 };
 use tauminus_domain::git_status::visit_numstat_z;
 
@@ -18,17 +19,6 @@ const NUMSTAT: &[&str] = &[
     "--no-relative",
     "--ignore-submodules=dirty",
 ];
-
-/// A line-ending conversion of a working-tree file (`core.autocrlf`, which Git
-/// for Windows sets at install, or an `eol` attribute) makes Git warn on stderr,
-/// which the counts below take as a failed read. These reads write only private,
-/// content-free state (an intent-to-add index and its empty blob), so the check
-/// that warns has nothing to protect, and turning it off changes no number.
-fn without_crlf_warning(request: &mut super::ExecRequest) {
-    request
-        .argv
-        .splice(1..1, ["-c".into(), "core.safecrlf=false".into()]);
-}
 
 impl GitHost<'_> {
     pub(super) async fn populate_counts(&self, status: &mut GitStatus) -> Result<(), GitError> {
@@ -213,20 +203,14 @@ impl GitHost<'_> {
                 args.push("--cached");
             }
             args.push("--");
-            let mut request = self.diff_request(&args, policy);
+            let mut request = self.numstat_request(&args, policy);
             let overrides = match &rename_config {
                 Some(config) => config,
                 None => rename_config.insert(self.status_rename_config().await?),
             };
             request.argv.splice(1..1, overrides.iter().cloned());
-            without_crlf_warning(&mut request);
-            request.max_output = MAX_STATUS_BYTES;
             let out = self.runner.read_request(request).await?;
-            if out.code != Some(0)
-                || out.truncated
-                || out.stopped_at_cap
-                || !valid_rename_diagnostics(&out.stderr)
-            {
+            if !complete_numstat(&out, true) {
                 continue;
             }
             let mut counts = HashMap::new();
@@ -266,16 +250,14 @@ impl GitHost<'_> {
             let mut args = NUMSTAT.to_vec();
             args.extend(["--no-renames", "--ita-invisible-in-index", "--"]);
             args.extend(batch.iter().copied().filter(|p| !filtered.contains(p)));
-            let mut request = self.diff_request(&args, policy);
-            without_crlf_warning(&mut request);
-            request.max_output = MAX_STATUS_BYTES;
+            let mut request = self.numstat_request(&args, policy);
             request
                 .git_snapshot
                 .as_mut()
                 .ok_or_else(invalid_attributes)?
                 .untracked_comparison = true;
             let out = self.runner.read_request(request).await?;
-            if out.code != Some(0) || !out.stderr.is_empty() || out.truncated {
+            if !complete_numstat(&out, false) {
                 continue;
             }
             let mut counts = Vec::new();
@@ -292,6 +274,14 @@ impl GitHost<'_> {
         }
         Ok(())
     }
+
+    fn numstat_request(&self, args: &[&str], policy: &DiffAttributePolicy) -> ExecRequest {
+        let mut request = self.diff_request(args, policy);
+        request.max_output = MAX_STATUS_BYTES;
+        // Git can emit one conversion warning per path in the same comparison.
+        request.max_stderr = MAX_STATUS_BYTES;
+        request
+    }
 }
 
 fn attribute_value<'a>(
@@ -305,9 +295,16 @@ fn attribute_value<'a>(
     fields.next().ok_or_else(invalid_attributes)
 }
 
-// A successful diff can omit expensive rename matching while still returning
-// complete numstat records. Only accept Git's exact C-locale diagnostic lines.
-fn valid_rename_diagnostics(stderr: &[u8]) -> bool {
+fn complete_numstat(out: &ExecOutput, detect_renames: bool) -> bool {
+    // The adapters cap stderr separately. A full buffer may hide another diagnostic.
+    if out.code != Some(0)
+        || out.truncated
+        || out.stopped_at_cap
+        || out.stderr.len() >= MAX_STATUS_BYTES
+    {
+        return false;
+    }
+    let stderr = out.stderr.as_slice();
     if stderr.is_empty() {
         return true;
     }
@@ -316,11 +313,14 @@ fn valid_rename_diagnostics(stderr: &[u8]) -> bool {
     };
     let mut lines = stderr
         .split(|&byte| byte == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-    if lines.next()
-        != Some(
-            b"warning: exhaustive rename detection was skipped due to too many files.".as_slice(),
-        )
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !conversion_warning(line));
+    let Some(warning) = lines.next() else {
+        return true;
+    };
+    // Even when exhaustive matching is skipped, Git returns complete numstat records.
+    if !detect_renames
+        || warning != b"warning: exhaustive rename detection was skipped due to too many files."
     {
         return false;
     }
@@ -336,4 +336,16 @@ fn valid_rename_diagnostics(stderr: &[u8]) -> bool {
                 && digits.iter().all(u8::is_ascii_digit)
                 && std::str::from_utf8(digits).is_ok_and(|s| s.parse::<i32>().is_ok())
         })
+}
+
+// Git reports a future working-copy conversion while counting the current contents.
+fn conversion_warning(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"warning: in the working copy of '") else {
+        return false;
+    };
+    rest.strip_suffix(b"', LF will be replaced by CRLF the next time Git touches it")
+        .or_else(|| {
+            rest.strip_suffix(b"', CRLF will be replaced by LF the next time Git touches it")
+        })
+        .is_some_and(|path| !path.is_empty() && !path.contains(&0))
 }
