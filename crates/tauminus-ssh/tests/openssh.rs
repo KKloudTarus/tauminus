@@ -2162,9 +2162,12 @@ impl PrivateTmux {
             inner.push(' ');
             inner.push_str(arg);
         }
+        // The terminal `script` gives is named here: a test run may have no
+        // TERM, as in a CI step, and tmux attaches to no unknown terminal.
         std::process::Command::new("script")
             .args(["-qec", &inner, "/dev/null"])
             .env_remove("TMUX")
+            .env("TERM", "xterm-256color")
             .env("TMUX_TMPDIR", &self.sockets)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
