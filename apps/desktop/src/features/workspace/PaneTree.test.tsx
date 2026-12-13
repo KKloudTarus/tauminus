@@ -195,6 +195,95 @@ async function hoverCopy(toolbar: Locator, name: string) {
 }
 
 describe("the look of a split", () => {
+  it.each(["Maximize pane", "Close pane", "Broadcast"])(
+    "reveals a match under %s when Find opens and on F3 (#910)",
+    async (name) => {
+      const { app } = await opened();
+      await split(app, "row");
+      const ids = paneIds(tab(app).root);
+      const left = ids[0]!;
+      app.workspace.focusPane(left);
+      if (name === "Broadcast") app.terminalInput.broadcast.set(ids);
+      const pane = section(left);
+      const controller = app.workspace.terminal(left)!;
+      const term = controller.terminal;
+      const controls = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
+      const buttons = Array.from(controls.querySelectorAll("button"));
+      const visible = () => {
+        expect(getComputedStyle(controls).opacity).toBe("1");
+        expect(buttons).toHaveLength(2);
+        for (const button of buttons) expect(buttonAtCenter(button)).toBe(button);
+        expect(pane.querySelector(".tm-block-sticky")).toBeNull();
+      };
+      await document.fonts.ready;
+      await vi.waitFor(visible);
+      const target = pane.querySelector(
+        name === "Broadcast"
+          ? '[data-testid="broadcast-badge"]'
+          : 'button[aria-label="' + name + '"]',
+      )!;
+      const grid = pane.querySelector(".xterm-screen")!.getBoundingClientRect();
+      const cell = controller.cellSize();
+      const box = target.getBoundingClientRect();
+      // Use the left edge of Broadcast, outside both buttons.
+      const x = box.left + (name === "Broadcast" ? cell.width : box.width / 2);
+      const col = Math.min(term.cols - 1, Math.floor((x - grid.left) / cell.width));
+      const row = term.rows;
+      const buffer = term.buffer.active;
+      const intersects = (element: Element) => {
+        const rect = element.getBoundingClientRect();
+        const leftEdge = grid.left + col * cell.width;
+        const y = grid.top + (row - buffer.viewportY) * cell.height;
+        return (
+          leftEdge < rect.right &&
+          leftEdge + cell.width > rect.left &&
+          y < rect.bottom &&
+          y + cell.height > rect.top
+        );
+      };
+      await new Promise<void>((done) =>
+        term.write(
+          "\u001bc" + "\r\n".repeat(row) + " ".repeat(col) + "Q" + "\r\n".repeat(row),
+          done,
+        ),
+      );
+      const drawn = vi.spyOn(term, "registerDecoration");
+      const active = getComputedStyle(term.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const cover = () => {
+        term.scrollToLine(row);
+        visible();
+        expect(buffer.viewportY).toBe(row);
+        expect(buffer.getLine(row)?.getCell(col)?.getChars()).toBe("Q");
+        expect(intersects(target)).toBe(true);
+        expect(intersects(controls)).toBe(name !== "Broadcast");
+      };
+      const covered = async () =>
+        vi.waitFor(() => {
+          visible();
+          expect(document.activeElement).toBe(pane.querySelector(".tm-find-input"));
+          const hit = drawn.mock.calls.find(
+            ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
+          )?.[0];
+          expect(hit).toMatchObject({ x: col, width: 1, marker: { line: row } });
+          expect(row - buffer.viewportY).toBeGreaterThanOrEqual(0);
+          expect(row - buffer.viewportY).toBeLessThan(term.rows);
+          return (
+            intersects(target) ||
+            intersects(controls) ||
+            intersects(pane.querySelector(".tm-find")!)
+          );
+        });
+      cover();
+      controller.find.open("Q");
+      const onOpen = await covered();
+      cover();
+      await userEvent.keyboard("{F3}");
+      expect({ onOpen, onF3: await covered() }).toEqual({ onOpen: false, onF3: false });
+    },
+  );
+
   it.each(["short", "dense"])(
     "keeps copy targets clear of pane controls with %s output (#899)",
     async (kind) => {

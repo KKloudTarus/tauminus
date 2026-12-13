@@ -52,6 +52,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     const host = pane?.querySelector(".terminal-host");
     if (!state.open || !element || !pane || !host) return undefined;
     const feedback = pane.querySelector("[data-block-feedback]");
+    const section = pane.closest("[data-pane-id]");
     const layout = () => {
       // The terminal ends above the exit, retry and transfer strips. Copy
       // feedback floats over it and can wrap in a narrow pane.
@@ -96,7 +97,26 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const top = root.top + Number.parseFloat(style.getPropertyValue("--tm-find-top")) - area.top;
       const bottom =
         root.bottom - Number.parseFloat(style.getPropertyValue("--tm-find-bottom")) - area.top;
+      // Pane controls and Broadcast are siblings of the terminal view.
+      // Measure them on reveal, including after a split or a badge change.
+      const fixed = () =>
+        [
+          ...(section?.querySelectorAll(":scope > [data-block-obstacle]") ?? []),
+          ...pane.querySelectorAll(":scope > [data-recording], :scope > [data-connecting]"),
+        ].flatMap((overlay) => {
+          const rect = overlay.getBoundingClientRect();
+          if (!rect.width || !rect.height) return [];
+          return [
+            {
+              fromRow: Math.floor((rect.top - area.top) / cell.height),
+              rows: Math.ceil((rect.bottom - area.top) / cell.height),
+              fromCol: Math.floor((rect.left - area.left) / cell.width),
+              toCol: Math.ceil((rect.right - area.left) / cell.width),
+            },
+          ];
+        });
       return {
+        fixed,
         fromRow: Math.floor(top / cell.height),
         rows: Math.ceil((top + box.height) / cell.height),
         bottomRow: Math.floor((bottom - box.height) / cell.height),
@@ -115,7 +135,6 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     // changing the dimensions of the bar or the grid.
     const badges = new MutationObserver(layout);
     badges.observe(pane, { childList: true });
-    const section = pane.closest("[data-pane-id]");
     if (section) badges.observe(section, { attributes: true, attributeFilter: ["data-broadcast"] });
     return () => {
       sizes.disconnect();

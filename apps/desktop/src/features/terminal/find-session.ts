@@ -99,12 +99,17 @@ interface FindRunner {
 /** Makes a runner that answers through `reply`, and calls `fail` when it cannot go on. */
 export type MakeRunner = (reply: (message: FromFinder) => void, fail: () => void) => FindRunner;
 
-/** Half-open screen cell ranges for the bar's two positions. */
-export interface FindCover {
+/** Half-open screen cell bounds. */
+interface CellBounds {
   readonly fromRow?: number;
   readonly rows: number;
   readonly fromCol: number;
   readonly toCol?: number;
+}
+
+/** Both positions of the bar and any pane controls or badges that stay put. */
+export interface FindCover extends CellBounds {
+  readonly fixed?: () => readonly CellBounds[];
   readonly bottomRow?: number;
   readonly bottomEnd?: number;
 }
@@ -239,6 +244,8 @@ export class TerminalFind {
   #runner: FindRunner | undefined;
   /** The matches held, in order, and how many come before the first. */
   #hits: readonly FindHit[] = [];
+  /** The screen the accepted hits describe, even while the next reply is pending. */
+  #screen: ReadonlyMap<number, string> = new Map();
   #visible: FoundPage["visible"];
   #before = 0;
   /** The absolute rows whose every match is held, and the row they were held around. */
@@ -259,6 +266,7 @@ export class TerminalFind {
         start: number;
         row: IMarker | undefined;
         at: number;
+        cols: number;
         tail: { after: IMarker; units: number } | undefined;
       }
     | undefined;
@@ -788,6 +796,7 @@ export class TerminalFind {
 
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
     this.#hits = reply.hits;
+    this.#screen = this.#index.screen;
     this.#visible = reply.visible;
     this.#before = reply.before;
     this.#covers = { from: reply.coversFrom, to: reply.coversTo, around: inflight.around };
@@ -837,7 +846,7 @@ export class TerminalFind {
         const after =
           line && next < buffer.length ? this.#term.registerMarker(next - cursor) : undefined;
         const tail = after && line ? { after, units: line.length - hit.start } : undefined;
-        this.#anchor = { marker, start: hit.start, row, at: hit.at, tail };
+        this.#anchor = { marker, start: hit.start, row, at: hit.at, cols: this.#term.cols, tail };
       } else row?.dispose();
     }
     this.#set({ index });
@@ -846,6 +855,7 @@ export class TerminalFind {
   /** Lets go of the matches and the current one. */
   #forget(): void {
     this.#hits = [];
+    this.#screen = new Map();
     this.#visible = undefined;
     this.#before = 0;
     this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
@@ -866,6 +876,13 @@ export class TerminalFind {
     if (!anchor) return undefined;
     if (!anchor.marker.isDisposed)
       return { line: anchor.marker.line + trimmed, start: anchor.start };
+    // Output can extend the line in the same write that trims its prefix.
+    // Without reflow the surviving row is exact, even when its end moved.
+    const row =
+      anchor.row && !anchor.row.isDisposed
+        ? { row: anchor.row.line + trimmed, at: anchor.at }
+        : undefined;
+    if (row && anchor.cols === this.#term.cols) return row;
     // A narrower grid can trim a prefix and move the hit off its old row
     // in one resize. The next hard break still bounds the surviving text.
     const tail = anchor.tail;
@@ -875,9 +892,7 @@ export class TerminalFind {
         return { line: trimmed, start: first.length - tail.units };
       }
     }
-    if (anchor.row && !anchor.row.isDisposed)
-      return { row: anchor.row.line + trimmed, at: anchor.at };
-    return undefined;
+    return row;
   }
 
   #dropAnchor(): void {
@@ -902,13 +917,23 @@ export class TerminalFind {
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
     const underHeader = first === top && this.#pane.hasStickyHeader?.();
+    const cover = this.#cover?.();
+    const fixed = cover?.fixed?.() ?? [];
     if (!underHeader && first >= top && last <= bottom) {
-      const cover = this.#cover?.();
-      if (!cover || first - top >= cover.rows) return;
+      if (!cover || (first - top >= cover.rows && fixed.every((box) => first - top >= box.rows)))
+        return;
       const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
-      if (!coveredCells(runs, top, cover, false)) return;
+      if (
+        !coveredCells(runs, top, cover, false) &&
+        !fixed.some((box) => coveredCells(runs, top, box, false))
+      )
+        return;
     }
-    const inset = Math.min(this.#term.rows - 1, Math.max(1, Math.floor(this.#term.rows / 3)));
+    // A short split can have several rows of badges above the usual landing row.
+    const inset = Math.min(
+      this.#term.rows - 1,
+      Math.max(1, Math.floor(this.#term.rows / 3), ...fixed.map((box) => box.rows)),
+    );
     this.#term.scrollToLine(Math.max(0, first - inset));
   }
 
@@ -935,11 +960,17 @@ export class TerminalFind {
       if (line && row >= 0) {
         const first = Math.max(0, buffer.viewportY - row);
         const after = Math.min(line.rows, buffer.viewportY + this.#term.rows - row);
-        if (first < after) {
+        if (
+          first < after &&
+          this.#unchanged(hit.line, first, after, trimmed) &&
+          // An exact-width line can grow without changing the last row's
+          // text. A new soft wrap invalidates regex end anchors too.
+          !(this.#state.regex && after === line.rows && buffer.getLine(row + after)?.isWrapped)
+        ) {
           const offset = line.breaks?.[first - 1] ?? 0;
           const end = line.breaks?.[after - 1] ?? line.length;
           const places = linePlaces(buffer, row + first, after - first);
-          if (places.length === end - offset) cells = { places, offset };
+          if (places.length >= end - offset) cells = { places, offset };
         }
       }
       cache.set(hit.line, cells);
@@ -949,6 +980,23 @@ export class TerminalFind {
     const start = Math.max(0, hit.start - cells.offset);
     const end = Math.min(cells.places.length, hit.end - cells.offset);
     return runsOf(cells.places, start, end);
+  }
+
+  /** A literal remains true when output only extends its last row. A
+   * pattern may depend on the following text, so wait for the worker. */
+  #unchanged(line: number, first: number, after: number, trimmed: number): boolean {
+    const buffer = this.#term.buffer.active;
+    for (let row = line + first; row < line + after; row += 1) {
+      const prior = this.#screen.get(row);
+      if (prior === undefined) continue;
+      const text = buffer
+        .getLine(row - trimmed)
+        ?.translateToString(true)
+        .normalize("NFC");
+      if (text === prior) continue;
+      if (this.#state.regex || row !== line + after - 1 || !text?.startsWith(prior)) return false;
+    }
+    return true;
   }
 
   /**
@@ -1022,7 +1070,8 @@ export class TerminalFind {
       const covers = this.#covers;
       if (
         (top + trimmed < covers.from || bottom + trimmed > covers.to) &&
-        covers.around !== top + trimmed
+        covers.around !== top + trimmed &&
+        this.#inflight?.around !== top + trimmed
       ) {
         this.#later();
       }

@@ -131,7 +131,7 @@ function selectedRow(controller: TerminalController): number | undefined {
 }
 
 /** Register before Find so a real worker reply can be delivered after the next user action. */
-function delayResult() {
+function delayResult(timeout = 1000) {
   let holding = false;
   let release: (() => void) | undefined;
   class DelayedWorker extends Worker {
@@ -150,7 +150,7 @@ function delayResult() {
     release = undefined;
     holding = true;
     await trigger();
-    await vi.waitFor(() => expect(release).toBeDefined());
+    await vi.waitFor(() => expect(release).toBeDefined(), { timeout });
     return release!;
   };
 }
@@ -250,6 +250,40 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     },
   );
 
+  it.each(["", "!"])(
+    "keeps the active cell through a trim with %j appended in the same write",
+    async (suffix) => {
+      const holdResult = delayResult();
+      const { controller, count, field } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 1000;
+      terminal.resize(40, 10);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write("x".repeat(40) + "hit hit");
+      const drawn = vi.spyOn(terminal, "registerDecoration");
+      const active = getComputedStyle(terminal.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const current = () =>
+        drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0];
+      find.open("hit");
+      await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+      expect(current()).toMatchObject({ x: 0, width: 3, marker: { line: 1 } });
+      const release = await holdResult(() => write(suffix + "\r\n".repeat(1009)));
+      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe("hit hit" + suffix);
+      terminal.scrollToTop();
+      release();
+      expect(document.activeElement).toBe(field());
+      const columns = [current()?.x];
+      await userEvent.keyboard("{F3}");
+      columns.push(current()?.x);
+      await userEvent.keyboard("{Enter}");
+      expect([...columns, current()?.x]).toEqual([0, 4, 0]);
+      expect(current()).toMatchObject({ width: 3, marker: { line: 0 } });
+    },
+  );
+
   it("keeps the surviving half of a wrapped line searchable after a one-row trim", async () => {
     const { controller, show, count } = await pane();
     await settled(controller);
@@ -335,6 +369,46 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await userEvent.keyboard("{F3}");
       expect(count()).toBe(first + 1 + " of 12000");
       expect(widths()).toEqual(Array<number>(rows - 1).fill(100));
+    },
+  );
+
+  it.each([52, 102])(
+    "retains the verified prefix of a %i-row wrapped view through the worker reply",
+    async (rows) => {
+      // The output debounce includes four times the cost of the first worker search.
+      const holdResult = delayResult(5000);
+      const { controller } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 200;
+      terminal.resize(100, rows);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write("a".repeat(11_999));
+      const drawn = vi.spyOn(terminal, "registerDecoration");
+      find.open("a");
+      await vi.waitFor(() => expect(find.state.count).toBe(11_999));
+      const buffer = terminal.buffer.active;
+      const widths = () => {
+        const lit = Array<number>(rows).fill(0);
+        for (const [d] of drawn.mock.calls) {
+          if (d.marker.isDisposed) continue;
+          const row = d.marker.line - buffer.viewportY;
+          lit[row] = (lit[row] ?? 0) + (d.width ?? 1);
+        }
+        return lit;
+      };
+      const expected = [...Array<number>(rows - 2).fill(100), 99, 0];
+      const release = await holdResult(async () => {
+        await write("b\r\n");
+        // Paint immediately, even if the worker would normally win the race.
+        find.redraw();
+        expect(widths()).toEqual(expected);
+      });
+      expect(widths()).toEqual(expected);
+      release();
+      expect(widths()).toEqual(expected);
+      await userEvent.keyboard("{F3}");
+      expect(find.state.index).toBe((120 - rows) * 100 + 1);
     },
   );
 

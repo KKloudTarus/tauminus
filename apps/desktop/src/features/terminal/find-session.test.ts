@@ -722,6 +722,28 @@ describe("a terminal's find", () => {
     }
   });
 
+  it.each(["", "!"])(
+    "keeps the first hit when one write appends %j and trims its wrapped prefix (#910)",
+    async (suffix) => {
+      const { term, find, runner, write, live } = setup();
+      const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+      await write("x".repeat(40) + "hit hit");
+      find.open("hit");
+      await vi.waitFor(() => expect(current()).toBe(0));
+      runner.hold();
+      await write(suffix + "\r\n".repeat(1009));
+      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("hit hit" + suffix);
+      term.scrollToTop();
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      runner.release();
+      const columns = [current()];
+      find.step(1);
+      columns.push(current());
+      find.step(1);
+      expect([...columns, current()]).toEqual([0, 4, 0]);
+    },
+  );
+
   it("keeps the current match when the scrollback trims the first row of its line", async () => {
     const { term, find, write } = setup({ cols: 10, rows: 3, scrollback: 3 });
     // One line on three rows, a match on each.
@@ -842,6 +864,87 @@ const unlit = (term: Terminal, live: () => Drawn[]) => {
 };
 
 describe("a terminal's find past the matches it holds", () => {
+  it.each(
+    [52, 102].flatMap((rows) =>
+      [11_999, 12_003].flatMap((length) =>
+        [true, false].map((newlineFirst) => ({ rows, length, newlineFirst })),
+      ),
+    ),
+  )(
+    "keeps the unchanged part of a wrapped line lit ($rows rows, $length cells, newline first $newlineFirst)",
+    async ({ rows, length, newlineFirst }) => {
+      const { term, find, write, live, runner } = setup({ cols: 100, rows, scrollback: 200 });
+      const check = () => {
+        const { want, unlit: missed } = unlit(term, live);
+        expect(want).toBe((rows - 2) * 100 + (length % 100));
+        expect(missed).toHaveLength(0);
+        expect(live().reduce((sum, d) => sum + (d.width ?? 1), 0)).toBe(want);
+      };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        const initial = write("a".repeat(length));
+        await vi.runAllTimersAsync();
+        await initial;
+        find.open("a");
+        await vi.runAllTimersAsync();
+        expect(find.state.count).toBe(length);
+        const first = find.state.index;
+        runner.hold();
+        // Let the scroll paint at 16 ms, before the 100 ms output refresh.
+        const written = write(newlineFirst ? "\r\nb" : "b\r\n");
+        await vi.advanceTimersByTimeAsync(35);
+        await written;
+        expect(runner.searches()).toBe(1);
+        check();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(runner.waiting()).toBe(1);
+        // A paint after the search starts must not queue a third search
+        // for a viewport already covered by the pending reply.
+        find.redraw();
+        check();
+        await vi.advanceTimersByTimeAsync(100);
+        runner.release();
+        check();
+        expect(runner.searches()).toBe(2);
+        find.step(1);
+        expect(find.state.index).toBe(first + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    { term: "a", regex: false, change: "\rbbbbb" },
+    { term: "a$", regex: true, change: "b" },
+    { term: "a", regex: false, change: "\rbbbbbb" },
+  ])(
+    "does not reuse stale highlights after a rewrite or extension (%j)",
+    async ({ term, regex, change }) => {
+      const { find, write, live } = setup();
+      await write("aaaaa");
+      find.open("a");
+      find.setQuery({ term, regex });
+      await vi.waitFor(() => expect(find.state.count).toBe(regex ? 1 : 5));
+      await write(change + "\r\n");
+      find.redraw();
+      expect(live()).toHaveLength(0);
+      await vi.waitFor(() => expect(find.state.count).toBe(0));
+    },
+  );
+
+  it("discards an end anchor when an append wraps to the next row", async () => {
+    const { find, write, live } = setup({ cols: 5 });
+    await write("aaaaa");
+    find.open();
+    find.setQuery({ term: "a$", regex: true });
+    await vi.waitFor(() => expect(live()).toHaveLength(1));
+    await write("b\r\n");
+    find.redraw();
+    expect(live()).toHaveLength(0);
+    await vi.waitFor(() => expect(find.state.count).toBe(0));
+  });
+
   it.each([51, 52, 102])(
     "keeps overlapping hits lit while output scrolls a dense %i-row view",
     async (rows) => {

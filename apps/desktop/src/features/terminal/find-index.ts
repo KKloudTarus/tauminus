@@ -82,6 +82,8 @@ export class LineIndex {
   #sentinelRow = 0;
   /** The absolute row from which rows could still change at the last read: the screen's top then. */
   #mutableFrom = 0;
+  // Only the rows still open to writes need their text checked before painting.
+  #screen = new Map<number, string>();
   // Keep the worker's row offsets for wrapped lines so a redraw can skip offscreen text.
   #starts: number[] = [];
   #breaks: (number[] | undefined)[] = [];
@@ -94,6 +96,11 @@ export class LineIndex {
 
   get epoch(): number {
     return this.#epoch;
+  }
+
+  /** Mutable rows at the last read, by absolute row. A new read takes a new snapshot. */
+  get screen(): ReadonlyMap<number, string> {
+    return this.#screen;
   }
 
   /** Lines held, for tests. */
@@ -111,6 +118,7 @@ export class LineIndex {
   /** Lets go of what the index holds, as when the find closes; the next read starts over. */
   release(): void {
     this.invalidate();
+    this.#screen.clear();
     this.#starts = [];
     this.#breaks = [];
     this.#lengths = [];
@@ -264,15 +272,21 @@ export class LineIndex {
   /** Reads the lines from buffer row `row` to the end. O(rows × cols). */
   #read(buffer: IndexBuffer, row: number, trimmed: number): IndexedLine[] {
     const lines: IndexedLine[] = [];
+    this.#screen = new Map();
+    const read = (at: number) => {
+      const text = rowText(buffer.getLine(at));
+      if (at >= buffer.baseY) this.#screen.set(at + trimmed, text);
+      return text;
+    };
     let at = Math.max(0, row);
     while (at < buffer.length) {
       const first = at;
       const breaks: number[] = [];
-      let text = rowText(buffer.getLine(at));
+      let text = read(at);
       at += 1;
       while (at < buffer.length && buffer.getLine(at)?.isWrapped) {
         breaks.push(text.length);
-        text += rowText(buffer.getLine(at));
+        text += read(at);
         at += 1;
       }
       lines.push({ start: first + trimmed, breaks, text });
