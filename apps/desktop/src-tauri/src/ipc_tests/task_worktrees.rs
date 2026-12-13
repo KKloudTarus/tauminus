@@ -492,6 +492,7 @@ fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs()
     // `git daemon` runs `git-daemon` as its child, which outlives a kill of `git`: start the
     // daemon itself, so the kill and wait in `Drop` reach it.
     let exec_path = String::from_utf8(run_test_git(checkout, &["--exec-path"])).unwrap();
+    let base = f.scratch.0.display().to_string();
     let _daemon = Daemon(
         std::process::Command::new(Path::new(exec_path.trim_end()).join("git-daemon"))
             .args([
@@ -499,8 +500,11 @@ fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs()
                 &format!("--port={port}"),
                 "--export-all",
                 "--enable=receive-pack",
-                &format!("--base-path={}", f.scratch.0.display()),
-                remote.to_str().unwrap(),
+                &format!("--base-path={base}"),
+                // The daemon joins the base path and the URL's path with `/` and
+                // serves a repository whose path, so spelled, starts with a listed
+                // one. On Windows the `\` spelling of the same folder never does.
+                &format!("{base}/fixture.git"),
             ])
             .spawn()
             .unwrap(),
@@ -517,9 +521,16 @@ fn reviewed_task_branch_actions_update_only_the_selected_local_and_remote_refs()
     run_test_git(checkout, &["remote", "set-url", "origin", &url]);
     let preview = action(None, None).unwrap();
     assert!(preview.as_str().unwrap().contains("(new branch)"));
+    // Git for Windows' daemon stalls a push over side-band-64k.
     run_test_git(
         checkout,
-        &["push", "origin", "earlier:refs/heads/task/review"],
+        &[
+            "-c",
+            "sendpack.sideband=false",
+            "push",
+            "origin",
+            "earlier:refs/heads/task/review",
+        ],
     );
     assert!(action(None, preview.as_str()).is_err());
     let fresh = action(None, None).unwrap();
