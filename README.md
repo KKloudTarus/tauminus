@@ -101,10 +101,12 @@ certificate by [SignPath Foundation](https://signpath.org/).
   runners, and SignPath checks that origin before it signs. The signing
   rules are in [.signpath](.signpath/artifact-configurations/) and
   [ADR 0033](docs/adr/0033-updates.md).
-- **Committers and reviewers:** [nghiadaulau](https://github.com/nghiadaulau).
-  A change from anyone else is reviewed by a committer before it is merged.
-- **Approvers:** [nghiadaulau](https://github.com/nghiadaulau) approves
-  each signing request.
+- **Committers and reviewers:** [nghiadaulau](https://github.com/nghiadaulau)
+  and [pho-veteran](https://github.com/pho-veteran), the code owners. A
+  change from anyone else is reviewed by one of them before it is merged.
+- **Approvers:** [nghiadaulau](https://github.com/nghiadaulau) and
+  [pho-veteran](https://github.com/pho-veteran) approve each signing
+  request.
 
 ### Privacy
 
