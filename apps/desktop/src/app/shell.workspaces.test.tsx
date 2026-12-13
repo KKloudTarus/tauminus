@@ -219,8 +219,37 @@ async function sessionWorkspace(delayed: string, selection: string) {
     await vi.waitFor(() =>
       expect(app.activeController()?.screenSnapshot()).toContain("x: command not found"),
     );
+    expect(app.activeController()?.tmuxPane).toBe(expected);
   };
-  return { app, ws, store, view, pane, received, delayNext, openLatest, checkInput, host, other };
+  const checkAndClearInput = async (expected: number) => {
+    await checkInput(expected);
+    received.length = 0;
+  };
+  const reopenWithPeerLast = async (peer: string) => {
+    const resume = delayNext(peer);
+    try {
+      await openLatest();
+      await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(peer === "$0" ? 3 : 2));
+    } finally {
+      resume();
+    }
+    await vi.waitFor(() => expect(pane(2).getStatus().kind).toBe("running"));
+  };
+  return {
+    app,
+    ws,
+    store,
+    view,
+    pane,
+    received,
+    delayNext,
+    openLatest,
+    checkInput,
+    checkAndClearInput,
+    reopenWithPeerLast,
+    host,
+    other,
+  };
 }
 
 async function twoSessions(delayed: string, selection: string, historyControl = false) {
@@ -261,7 +290,7 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
   ws.setLayoutClass("phone");
   ws.resize(tab.id, tab.root.id, phone);
   ws.setLayoutClass("desktop");
-  ws.focusPane(paneIds(tab.root)[1]!);
+  ws.focusPane(paneIds(tab.root)[selection === "initial first" ? 0 : 1]!);
   await app.savedWorkspaces.saveNamedWorkspace("Two sessions");
   return { ...fixture, release: fixture.delayNext(), desktop, phone };
 }
@@ -1337,8 +1366,16 @@ describe("named workspaces", () => {
   ] as const)(
     "reopens a copy of one %s placeholder on the chosen window (#916)",
     async (action, expected) => {
-      const { app, ws, view, host, pane, delayNext, openLatest, checkInput } =
-        await sessionWorkspace("$0", "saved");
+      const {
+        app,
+        ws,
+        view,
+        host,
+        pane,
+        delayNext,
+        openLatest,
+        checkAndClearInput: checkInput,
+      } = await sessionWorkspace("$0", "saved");
       const key = { instance: fakeRuntimeControls.instance(host), runtimeId: "$0" };
       app.tabs.attachRuntimeSession(host, key, 1_700_000_100);
       await vi.waitFor(() => expect(pane(1).getStatus().kind).toBe("running"));
@@ -1363,12 +1400,251 @@ describe("named workspaces", () => {
         expect(widths(app)).toEqual([37, 63]);
         expect(app.activeController()?.tmuxPane).toBe(expected);
       });
+      await checkInput(expected);
       await openLatest();
       await vi.waitFor(() => expect(widths(app)).toEqual([37, 63]));
       await checkInput(expected);
       ws.setLayoutClass("phone");
       expect(widths(app)).toEqual([72, 28]);
-      expect(attaches()).toEqual(["attach $0", "attach $0", "attach $0"]);
+      ws.setLayoutClass("desktop");
+      await app.savedWorkspaces.saveNamedWorkspace("After attach");
+      await openLatest();
+      await vi.waitFor(() => expect(widths(app)).toEqual([37, 63]));
+      await checkInput(expected);
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual([72, 28]);
+      expect(attaches()).toEqual(["attach $0", "attach $0", "attach $0", "attach $0"]);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["$0", "move only"],
+    ["$1", "move only"],
+    ["$0", "resize"],
+    ["$1", "resize"],
+    ["$1", "unrelated split"],
+  ] as const)(
+    "retains both stacked shares after an inner move with %s last, %s (#916)",
+    async (delayed, action) => {
+      const {
+        app,
+        ws,
+        store,
+        pane,
+        view,
+        release,
+        openLatest,
+        checkAndClearInput,
+        reopenWithPeerLast,
+      } = await twoSessions("$1", "stacked");
+      const resize = action === "resize";
+      const desktop = [expect.closeTo(200 / 7), expect.closeTo(500 / 7)];
+      const phone = [expect.closeTo(300 / 7), expect.closeTo(400 / 7)];
+      const inner = resize ? [35, 65] : [50, 50];
+      const checkLayout = async () => {
+        await checkAndClearInput(2);
+        expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([2, 1, 3]);
+        for (const device of ["desktop", "phone"] as const) {
+          ws.setLayoutClass(device);
+          expect.soft(ws.activeTab!.root).toMatchObject({
+            direction: "column",
+            sizes: device === "desktop" ? desktop : phone,
+            children: [
+              { direction: "row", sizes: device === "desktop" ? inner : [50, 50] },
+              { kind: "pane" },
+            ],
+          });
+        }
+        ws.setLayoutClass("desktop");
+      };
+      try {
+        if (action === "unrelated split") {
+          // A saved A1/B row occupies the same split index as the new A1/A0
+          // row. Neither device's A1/B sizes belong to that new row.
+          const { workspace } = await store.loadNamed((await store.listNamed())[0]!.id);
+          const ratios = workspace.tabs.at(-1)!.windowRatios!;
+          const hash = Object.keys(ratios)[0]!.split(":")[0];
+          const key = `${hash}:[1,["column",0,["row",1,2]]]`;
+          for (const old of Object.keys(ratios)) delete ratios[old];
+          ratios[`${key}:desktop:0`] = [63, 37];
+          ratios[`${key}:phone:0`] = [71, 29];
+          ratios[`${key}:desktop:1`] = [200 / 7, 500 / 7];
+          ratios[`${key}:phone:1`] = [300 / 7, 400 / 7];
+          await store.saveNamed("Different group", workspace);
+        }
+        await openLatest();
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+        await view.getByTestId("terminal-host").nth(1).click();
+        ws.movePane("left");
+        const tab = ws.activeTab!;
+        if (tab.root.kind !== "split") throw new Error("Expected stacked sessions");
+        if (resize) ws.resize(tab.id, tab.root.children[0]!.id, inner);
+        expect(pane(2).getStatus().kind).toBe("starting");
+        await app.savedWorkspaces.saveNamedWorkspace("Inner move");
+        const copy = await store.loadNamed((await store.listNamed()).at(-1)!.id);
+        expect(copy.workspace.tabs.at(-1)!.tree).toMatchObject({
+          direction: "column",
+          desktopSizes: desktop,
+          phoneSizes: phone,
+        });
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => expect(pane(2).tmuxPane).toBe(3));
+      await checkLayout();
+      await reopenWithPeerLast(delayed);
+      await checkLayout();
+      await app.savedWorkspaces.saveNamedWorkspace("Settled move");
+      await openLatest();
+      await vi.waitFor(() => expect(pane(2).tmuxPane).toBe(3));
+      await checkLayout();
+      expect(attaches()).toHaveLength(8);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["flip", "$0"],
+    ["flip", "$1"],
+    ["arrange", "$1"],
+    ["move", "$0"],
+    ["resize", "$1"],
+    ["flip after desktop drags", "$1"],
+    ["flip after phone drags", "$0"],
+  ] as const)(
+    "keeps provisional input locked after %s without a pane choice, %s last (#916)",
+    async (action, delayed) => {
+      const {
+        app,
+        ws,
+        pane,
+        received,
+        release,
+        openLatest,
+        checkInput,
+        reopenWithPeerLast,
+        desktop,
+        phone,
+      } = await twoSessions("$1", action.startsWith("flip after") ? "stacked" : "saved");
+      const sizes = [25, 35, 40];
+      const equal = [100 / 3, 100 / 3, 100 / 3];
+      const collapsed = [21, 39, 40].map((n) => expect.closeTo(n));
+      const expectedDesktop = action === "flip after desktop drags" ? collapsed : desktop;
+      const expectedPhone = action === "flip after phone drags" ? collapsed : phone;
+      const checkLayout = () => {
+        expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual(
+          action === "move" ? [2, 1, 3] : [1, 2, 3],
+        );
+        expect(ws.activeTab!.root).toMatchObject({
+          direction: action.startsWith("flip") || action === "arrange" ? "column" : "row",
+          sizes: action === "arrange" ? equal : action === "resize" ? sizes : expectedDesktop,
+        });
+        ws.setLayoutClass("phone");
+        expect(widths(app)).toEqual(action === "arrange" ? equal : expectedPhone);
+        ws.setLayoutClass("desktop");
+      };
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+        expect(pane(2).getStatus().kind).toBe("starting");
+        if (action.startsWith("flip after")) {
+          const tab = ws.activeTab!;
+          if (tab.root.kind !== "split") throw new Error("Expected stacked sessions");
+          if (action === "flip after phone drags") ws.setLayoutClass("phone");
+          ws.resize(tab.id, tab.root.id, [60, 40]);
+          ws.resize(tab.id, tab.root.children[0]!.id, [35, 65]);
+          ws.setLayoutClass("desktop");
+        }
+        if (action.startsWith("flip")) ws.flipLayout();
+        if (action === "arrange") ws.arrange("rows");
+        if (action === "move") ws.movePane("right");
+        if (action === "resize") ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, sizes);
+        await app.savedWorkspaces.saveNamedWorkspace("Layout only");
+        await vi.waitFor(() =>
+          expect(document.activeElement).toBe(app.activeController()?.terminal.textarea),
+        );
+        await userEvent.keyboard("x");
+        expect.soft(app.activeController()?.inputLocked).toBe(true);
+        expect.soft(received).toEqual([]);
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => {
+        expect(pane(2).tmuxPane).toBe(3);
+        expect(app.activeController()?.inputLocked).toBe(false);
+        expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
+      });
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => expect(received.at(-1)?.[1]).toBe("\r"));
+      expect.soft(received).toEqual([[2, "\r"]]);
+      received.length = 0;
+      checkLayout();
+      await reopenWithPeerLast(delayed);
+      await checkInput(2);
+      checkLayout();
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["$0", "malformed"],
+    ["$1", "malformed"],
+    ["$1", "clean"],
+    ["$0", "repeated flip"],
+    ["$1", "repeated flip"],
+  ] as const)(
+    "preserves a pending choice across resize with %s last, %s (#916)",
+    async (delayed, variant) => {
+      const {
+        app,
+        ws,
+        store,
+        view,
+        pane,
+        release,
+        delayNext,
+        openLatest,
+        reopenWithPeerLast,
+        checkAndClearInput,
+        phone,
+      } = await twoSessions("$1", "initial first");
+      const saveResize = async (resume: () => void, choose: boolean, sizes: number[]) => {
+        try {
+          await openLatest();
+          await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+          expect(pane(2).getStatus().kind).toBe("starting");
+          if (choose) await view.getByTestId("terminal-host").nth(1).click();
+          if (variant === "repeated flip") ws.flipLayout();
+          ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, sizes);
+          await app.savedWorkspaces.saveNamedWorkspace(choose ? "Choice" : "Resize only");
+        } finally {
+          resume();
+        }
+        await vi.waitFor(() => expect(pane(2).tmuxPane).toBe(3));
+        await checkAndClearInput(2);
+        expect(widths(app)).toEqual(sizes);
+      };
+      await saveResize(release, true, [25, 35, 40]);
+      if (variant === "malformed") {
+        const { workspace } = await store.loadNamed((await store.listNamed()).at(-1)!.id);
+        const ratios = workspace.tabs.at(-1)!.windowRatios!;
+        const hash = Object.keys(ratios)
+          .find((key) => key.includes(":[["))!
+          .split(":")[0];
+        ratios[`${hash}:[[1],1,[],2,["row",1,1,0]]:desktop:0`] = [40, 60];
+        await store.saveNamed("Bad tree", workspace);
+      }
+      const final = [32, 41, 27];
+      await saveResize(delayNext(), false, final);
+      await reopenWithPeerLast(delayed);
+      await checkAndClearInput(2);
+      expect(ws.activeTab!.root).toMatchObject({
+        direction: variant === "repeated flip" ? "column" : "row",
+      });
+      expect(widths(app)).toEqual(final);
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual(phone);
       await ws.drainPaneRatios();
     },
   );
