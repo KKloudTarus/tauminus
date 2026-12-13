@@ -338,11 +338,12 @@ export function PaneRenameDialog({
   onSave: (name: string) => void;
   onClose: () => void;
 }) {
-  // The initial value may be a title supplied by the running program.
+  // The shell may change its title while the dialog is open. Editing and
+  // returning to the opening title must leave the pane following the shell.
   const [opened] = useState(initial);
-  const [value, setValue] = useState<string>();
+  const [value, setValue] = useState(initial);
   const save = () => {
-    if (value !== undefined) onSave(value);
+    if (value.trim() !== opened.trim()) onSave(value);
     onClose();
   };
   return (
@@ -372,7 +373,7 @@ export function PaneRenameDialog({
             // oxlint-disable-next-line jsx-a11y/no-autofocus -- the dialog opens to type a name
             autoFocus
             className="tm-input"
-            value={value ?? opened}
+            value={value}
             maxLength={MAX_TAB_NAME_BYTES}
             spellCheck={false}
             onFocus={(event) => event.currentTarget.select()}

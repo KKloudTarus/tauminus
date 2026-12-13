@@ -1760,6 +1760,38 @@ describe("Workbench restore outcome", () => {
 });
 
 describe("Workbench workspaces", () => {
+  it("warns when the current layout is too large to save and retries after a shorter name", async () => {
+    const app = shell();
+    const store = fakeWorkspace();
+    const save = store.save.bind(store);
+    store.save = async (workspace) => {
+      const tree = workspace.tabs[0]?.tree;
+      if (tree?.kind === "pane" && tree.name === "Long name") {
+        throw new SessionCommandError({
+          code: "limit_reached",
+          message: "pane tree is over its limit of 65536",
+        });
+      }
+      await save(workspace);
+    };
+    await app.savedWorkspaces.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    const { focused, id } = app.workspace.activeTab!;
+    app.workspace.renamePane(focused, "Old");
+    await store.close();
+    app.workspace.renamePane(focused, "Long name");
+    await store.close();
+    const warning = page.getByText(/workspace is too large to save.*Shorten a pane name/iu);
+    await expect.element(warning).toBeVisible();
+    expect(store.saved!.tabs[0]!.tree).toMatchObject({ name: "Old" });
+    app.workspace.renameTab(id, "Review");
+    await store.close();
+    expect(warning.elements()).toHaveLength(1);
+    app.workspace.renamePane(focused, "New");
+    await store.close();
+    expect(store.saved!.tabs[0]).toMatchObject({ title: "Review", tree: { name: "New" } });
+  });
+
   it("restores the tabs it saved", async () => {
     const hosts = fakeHosts();
     await hosts.saveHost({ label: "db", address: "prompt.test" });

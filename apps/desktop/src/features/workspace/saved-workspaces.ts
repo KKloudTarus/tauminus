@@ -13,6 +13,7 @@ import {
   type Placement,
 } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { SessionCommandError } from "@/ipc/index.ts";
 import type {
   LoadedWorkspaceView,
   PaneLaunchSpec,
@@ -876,8 +877,20 @@ export class SavedWorkspaces {
   #startSaving(client: WorkspacesClient): void {
     this.#stopSaving?.();
     this.#stopSaving = undefined;
-    const saver = new WorkspaceSaver(client, () => this.#workspaceSpec());
-    this.#drainWorkspace = () => saver.drain();
+    const saver = new WorkspaceSaver(
+      client,
+      () => this.#workspaceSpec(),
+      (error) => {
+        if (this.#drainWorkspace !== drain) return;
+        this.#app.toast(
+          error instanceof SessionCommandError && error.code === "limit_reached"
+            ? "The workspace is too large to save. Shorten a pane name or close a pane to retry."
+            : "Workspace changes could not be saved. The next change will retry the save.",
+        );
+      },
+    );
+    const drain = () => saver.drain();
+    this.#drainWorkspace = drain;
     const stop = this.#app.workspace.subscribe(() => saver.changed());
     this.paneSpecChanged = () => saver.changed();
     this.#app.runtimeTabs.onKeptChange = this.paneSpecChanged;

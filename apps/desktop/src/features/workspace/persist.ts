@@ -222,12 +222,19 @@ export function templateOf(
 export class WorkspaceSaver {
   readonly #client: WorkspacesClient;
   readonly #current: () => WorkspaceSpec;
+  readonly #onFailure: (error: unknown) => void;
+  #failed = false;
   #queued = false;
   #sending: Promise<void> = Promise.resolve();
 
-  constructor(client: WorkspacesClient, current: () => WorkspaceSpec) {
+  constructor(
+    client: WorkspacesClient,
+    current: () => WorkspaceSpec,
+    onFailure: (error: unknown) => void,
+  ) {
     this.#client = client;
     this.#current = current;
+    this.#onFailure = onFailure;
   }
 
   changed(): void {
@@ -252,11 +259,17 @@ export class WorkspaceSaver {
   #send(): void {
     this.#queued = false;
     const workspace = this.#current();
-    this.#sending = this.#sending
-      .then(() => this.#client.save(workspace))
-      .catch((error: unknown) => {
+    this.#sending = this.#sending.then(async () => {
+      try {
+        await this.#client.save(workspace);
+        this.#failed = false;
+      } catch (error) {
         console.warn("could not save the workspace", error);
-      });
+        // Focus and layout changes can retry the same rejected tree many times.
+        if (!this.#failed) this.#onFailure(error);
+        this.#failed = true;
+      }
+    });
   }
 }
 
