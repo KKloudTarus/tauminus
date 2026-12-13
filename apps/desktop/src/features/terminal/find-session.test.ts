@@ -107,6 +107,8 @@ function setup(
     runner?: ReturnType<typeof inThread>;
     deadlineMs?: number;
     cover?: FindCover;
+    /** The one block "In this command" can take, by its cells. */
+    block?: { from: number; fromX: number; to: number; toX: number | undefined };
     /** Each row read costs this long on the page's clock, which then only reads move. */
     readMs?: number;
   } = {},
@@ -167,8 +169,8 @@ function setup(
   const find = new TerminalFind(
     view,
     {
-      pickBlock: () => undefined,
-      blockRange: () => undefined,
+      pickBlock: () => (options.block ? 1 : undefined),
+      blockRange: () => options.block,
       colours: () => colours,
     },
     {
@@ -362,6 +364,56 @@ describe("a terminal's find", () => {
     runner.release();
     await vi.waitFor(() => expect(find.state.spoken).toBe("2 of 2"));
     expect(find.state.term).toBe("zz");
+  });
+
+  it("waits for the other screen's search before a step", async () => {
+    const runner = inThread();
+    const { find, write } = setup({ runner, deadlineMs: 5000 });
+    await write("hit a\r\nhit b\r\nhit c");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.index).toBe(0));
+    // A full-screen program's screen: its search, for output, is held.
+    runner.hold();
+    const searches = runner.searches();
+    await write("\u001b[?1049h\u001b[Hhit z");
+    await vi.waitFor(() => expect(runner.searches()).toBeGreaterThan(searches));
+    find.step(1);
+    // Not a step through the other screen's matches.
+    expect(find.state.index).toBe(0);
+    runner.release();
+    await vi.waitFor(() => expect(find.state.count).toBe(1));
+    expect(find.state.index).toBe(0);
+  });
+
+  it("does not step through an older query's matches while its pane is hidden", async () => {
+    const { term, find, write } = setup({ rows: 10 });
+    await write(
+      `${Array.from({ length: 40 }, (_, n) => (n % 10 === 5 ? "Hit" : `line ${n}`)).join("\r\n")}\r\n`,
+    );
+    term.scrollToLine(0);
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(4));
+    expect(term.buffer.active.viewportY).toBe(0);
+    find.setAttached(false);
+    // A new query while out of sight: its search waits for the pane, and so does a step.
+    find.setQuery({ matchCase: true });
+    find.step(1);
+    expect(find.state.index).toBe(0);
+    expect(term.buffer.active.viewportY).toBe(0);
+    find.setAttached(true);
+    await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
+  });
+
+  it("searches a block from its command's cell to the cell where it ended", async () => {
+    // The prompt before the command and the next prompt after it share its rows.
+    const block = { from: 0, fromX: 6, to: 1, toX: 2 };
+    const { find, write } = setup({ block });
+    await write("hit $ echo hit\r\nok$ hit\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(3));
+    find.setScoped(true);
+    await vi.waitFor(() => expect(find.state.count).toBe(1));
+    expect(find.state.scoped).toBe(true);
   });
 
   it("waits while its pane is hidden, and draws again when shown", async () => {
