@@ -1035,6 +1035,166 @@ describe("named workspaces", () => {
     },
   );
 
+  it.each([
+    ["$1", "saved", 2],
+    ["$0", "saved", 2],
+    ["$1", "unchanged PTY", 2],
+    ["$1", "first", 1],
+    ["$1", "second", 2],
+    ["$0", "other session", 3],
+    ["$1", "failed", 1],
+    ["$0", "failed", 3],
+    ["$1", "changed", 1],
+  ] as const)(
+    "keeps input together with delayed tmux session %s (%s, #916)",
+    async (delayed, selection, expected) => {
+      fakeRuntimeControls.reset();
+      const hosts = fakeHosts();
+      const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const pty = selection === "unchanged PTY";
+      const other = {
+        id: "$1",
+        name: "other",
+        witness: 1_700_000_101,
+        windows: [{ index: 0, name: "other", panes: pty ? 2 : 1, pane: 3 }],
+      };
+      fakeRuntimeControls.add(host, other);
+      const received: [number, string][] = [];
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reopening = false;
+      const app = shell(
+        hosts,
+        {
+          ...fakeSessions,
+          async open(spec, size, events) {
+            if (
+              reopening &&
+              spec.kind === "runtime" &&
+              spec.control === undefined &&
+              spec.key.runtimeId === delayed
+            ) {
+              await hold;
+              if (selection === "failed") fakeRuntimeControls.end(host, delayed);
+              if (selection === "changed")
+                fakeRuntimeControls.add(host, {
+                  ...other,
+                  windows: [{ index: 7, name: "new", panes: 1, pane: 4 }],
+                });
+            }
+            const session = await fakeSessions.open(spec, size, events);
+            const write = session.write.bind(session);
+            vi.spyOn(session, "write").mockImplementation(async (data) => {
+              await write(data);
+              received.push([session.tmuxPane ?? 0, data]);
+            });
+            return session;
+          },
+        },
+        fakeRuntimeClient,
+      );
+      const ws = app.workspace;
+      ws.usePaneRatios(fakeLayout(), (message) => {
+        throw new Error(message);
+      });
+      await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
+      const view = await render(<Root shell={app} />);
+      const runtime = (runtimeId: string, witness: number) => ({
+        kind: "runtime" as const,
+        hostId: host,
+        label: "work",
+        key: { instance: fakeRuntimeControls.instance(host), runtimeId },
+        witness,
+      });
+      ws.openTemplate(
+        {
+          kind: "split",
+          direction: "row",
+          sizes: [50, 50],
+          children: [
+            { kind: "pane", spec: runtime("$0", 1_700_000_100) },
+            { kind: "pane", spec: runtime(other.id, other.witness) },
+          ],
+        },
+        HOME_TERMINAL,
+      );
+      const pane = (index: number) => ws.terminal(paneIds(ws.activeTab!.root)[index]!)!;
+      await vi.waitFor(() => {
+        expect(pane(2).getStatus().kind).toBe("running");
+        expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([1, 2, pty ? undefined : 3]);
+      });
+      const tab = ws.activeTab!;
+      ws.resize(tab.id, tab.root.id, [20, 30, 50]);
+      ws.focusPane(paneIds(tab.root)[1]!);
+      await app.savedWorkspaces.saveNamedWorkspace("Two sessions");
+      reopening = true;
+      const explicit =
+        selection === "first" || selection === "second" || selection === "other session";
+      const early = explicit ? [[expected, "x"]] : [];
+      try {
+        app.savedWorkspaces.setWorkspaceAction("open");
+        await view.getByRole("dialog").getByRole("button", { name: "Open", exact: true }).click();
+        await vi.waitFor(() => expect(app.getState().workspaceAction).toBeUndefined());
+        // With $0 held only its placeholder and the other session are present.
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(delayed === "$0" ? 3 : 2));
+        expect(document.activeElement).toBe(pane(0).terminal.textarea);
+        if (explicit) {
+          await view
+            .getByTestId("terminal-host")
+            .nth(selection === "first" ? 0 : 1)
+            .click();
+        }
+        await vi.waitFor(() => expect(app.activeController()?.inputLocked).toBe(!explicit));
+        await userEvent.keyboard("x");
+        await vi.waitFor(() => expect(received).toEqual(early));
+      } finally {
+        release();
+      }
+      const fallback = selection === "failed" || selection === "changed";
+      const savedFailed = delayed === "$0" && selection === "failed";
+      // A failed saved session stays read-only. Choosing the survivor must work.
+      const last = savedFailed ? 1 : 2;
+      // Without the saved projection, A and B keep their collapsed 20:50
+      // shares. A's two windows divide its share equally if it attaches.
+      const shares = savedFailed
+        ? [200 / 7, 500 / 7]
+        : fallback
+          ? [100 / 7, 100 / 7, 500 / 7]
+          : [20, 30, 50];
+      await vi.waitFor(() => {
+        expect(pane(0).getStatus().kind).toBe(savedFailed ? "failed" : "running");
+        expect(pane(last).getStatus().kind).toBe(
+          selection === "failed" && !savedFailed ? "failed" : "running",
+        );
+        expect(pane(0).inputLocked).toBe(savedFailed);
+        const approximate = shares.map((size) => expect.closeTo(size));
+        expect(widths(app)).toEqual(fallback ? approximate : shares);
+      });
+      if (savedFailed) await view.getByTestId("terminal-host").nth(last).click();
+      await vi.waitFor(() => expect(app.activeController()?.tmuxPane).toBe(expected));
+      expect(attaches().toSorted()).toEqual(["attach $0", "attach $0", "attach $1", "attach $1"]);
+      const chosen = app.activeController()!;
+      expect(document.activeElement).toBe(chosen.terminal.textarea);
+      expect(received).toEqual(early);
+      if (!explicit) await userEvent.keyboard("y");
+      await userEvent.keyboard("{Enter}");
+      const command = explicit ? "x" : "y";
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          [expected, command],
+          [expected, "\r"],
+        ]),
+      );
+      await vi.waitFor(() =>
+        expect(chosen.screenSnapshot()).toContain(command + ": command not found"),
+      );
+      await ws.drainPaneRatios();
+    },
+  );
+
   it("waits for the old tmux client to end before the incoming snapshot attaches", async () => {
     fakeRuntimeControls.reset();
     const hosts = fakeHosts();

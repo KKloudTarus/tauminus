@@ -556,12 +556,11 @@ export class RuntimeTabs {
       attached: (info) => {
         control = info.path === "control" ? info.control : undefined;
         owned = this.#attached(paneId, spec, info);
-        restoringFocus =
-          info.path === "control"
-            ? this.#host.workspace
-                .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
-                .catch((error: unknown) => this.#host.notify(String(error)))
-            : undefined;
+        // A PTY contributes no window key, but can be the last session to
+        // confirm the set of windows in a mixed named tab.
+        restoringFocus = this.#host.workspace
+          .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
+          .catch((error: unknown) => this.#host.notify(String(error)));
       },
       // The opening pane keeps the identity itself, for its retry.
       created: () => undefined,

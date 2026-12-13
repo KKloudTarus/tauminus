@@ -180,13 +180,18 @@ interface ClassState {
   pending?: ((tabs: ClassRatios) => void)[];
 }
 
+interface PendingLayout {
+  sizes: TabRatios;
+  edited: Map<string, Resize>;
+  selectedPane?: string;
+  opening?: Set<string>;
+  releaseFocus?: () => void;
+}
+
 export class PaneRatios {
   device: LayoutClass = "desktop";
   readonly #classes = new Map<LayoutClass, ClassState>();
-  readonly #waiting = new Map<
-    string,
-    { sizes: TabRatios; edited: Map<string, Resize>; selectedPane?: string }
-  >();
+  readonly #waiting = new Map<string, PendingLayout>();
   readonly #client: LayoutClient;
   readonly #changed: () => void;
   readonly #failed: (message: string) => void;
@@ -330,9 +335,9 @@ export class PaneRatios {
 
   /** Seed the newly opened tab IDs before their first projection. */
   restoreNamed(tabs: readonly SavedTabSpec[]): void {
-    this.#waiting.clear();
+    this.cancelRestores();
     for (const tab of tabs) {
-      if (tab.windowRatios)
+      if (tab.windowRatios && Object.keys(tab.windowRatios).length)
         this.#waiting.set(tab.id, { sizes: tab.windowRatios, edited: new Map() });
       if (tab.tree.kind === "pane") continue;
       const shared = namedSizes(tab.tree);
@@ -351,27 +356,69 @@ export class PaneRatios {
   /** A choice since Open wins even if the user returns to the initial pane. */
   noteFocus(tabId: string, paneId: string): void {
     const waiting = this.#waiting.get(tabId);
-    if (waiting) waiting.selectedPane = paneId;
+    if (!waiting) return;
+    waiting.selectedPane = paneId;
+    waiting.releaseFocus?.();
+  }
+
+  #finish(tabId: string): void {
+    this.#waiting.get(tabId)?.releaseFocus?.();
+    this.#waiting.delete(tabId);
+  }
+
+  cancelRestores(): void {
+    for (const id of this.#waiting.keys()) this.#finish(id);
+  }
+
+  /** An open that failed before attachment supplies no window list. Keep the
+   * fallback focus even if that session is retried after typing starts. */
+  settled(paneId: string): void {
+    for (const [id, waiting] of this.#waiting) {
+      if (waiting.opening?.has(paneId)) this.#finish(id);
+    }
   }
 
   /** Only a newly attached session can consume its pending window sizes. */
   async attached(
     tab: Tab,
+    paneId: string,
     windowKey: WindowKey,
+    opening: (id: string) => boolean,
     current: () => boolean,
     makeId: () => string,
     apply: (root: LayoutNode, focused: string) => void,
   ): Promise<void> {
     const waiting = this.#waiting.get(tab.id);
     if (!waiting) return;
-    const { hash, ids, layout: live } = await projectionOf(tab, windowKey);
-    if (!current() || this.#waiting.get(tab.id) !== waiting) return;
-    // Another session in the same tab may still be attaching.
+    // The saved focus indexes the sorted keys of the entire tab. Until
+    // every session has reported, only the focused placeholder must wait.
+    // Count each primary once. A PTY can still be starting when the next
+    // attachment reports, and secondary windows already have keys.
+    waiting.opening ??= new Set(paneIds(tab.root).filter((id) => opening(id) && !windowKey(id)));
+    waiting.opening.delete(paneId);
+    if (waiting.opening.size) {
+      if (tab.focused === paneId && !waiting.selectedPane) {
+        await new Promise<void>((resolve) => {
+          waiting.releaseFocus = resolve;
+        });
+      }
+      return;
+    }
+    const {
+      hash,
+      ids,
+      layout: live,
+    } = await projectionOf(tab, windowKey).catch((error: unknown) => {
+      if (this.#waiting.get(tab.id) === waiting) this.#finish(tab.id);
+      throw error;
+    });
+    if (this.#waiting.get(tab.id) !== waiting) return;
+    this.#finish(tab.id);
+    if (!current()) return;
     const saved = Object.keys(waiting.sizes)
       .find((key) => key.startsWith(`${hash}:`))
       ?.split(":")[1];
     if (!saved) return;
-    this.#waiting.delete(tab.id);
     const restored = saved === live ? tab : arranged(saved, ids, makeId);
     if (!restored) return;
     // A focus-only difference must not replace split IDs or a resize made
@@ -396,7 +443,7 @@ export class PaneRatios {
   }
 
   reconcile(before: Tab, after: Tab | undefined, expandedPane?: string): void {
-    if (before.root !== after?.root && !expandedPane) this.#waiting.delete(before.id);
+    if (before.root !== after?.root && !expandedPane) this.#finish(before.id);
     if (before.root.kind === "pane" || before.root === after?.root) return;
     const oldSplits = splits(before.root);
     const newSplits = after ? splits(after.root) : new Map<string, KeyedSplit>();

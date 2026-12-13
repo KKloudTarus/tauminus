@@ -328,6 +328,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     failed: (message: string) => void,
     device: LayoutClass = "desktop",
   ): void {
+    this.#ratios?.cancelRestores();
     this.#ratios = new PaneRatios(client, () => this.#update(this.#snapshot), failed);
     this.#ratios.select(device);
   }
@@ -356,7 +357,11 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (tab)
       await this.#ratios?.attached(
         tab,
+        paneId,
         windowKey,
+        (id) =>
+          kindOf(this.specOf(id))?.kind === "runtime" &&
+          this.terminal(id)?.getStatus().kind === "starting",
         () => !this.#disposed && this.#byId.get(tab.id)?.root === tab.root,
         () => this.#id("split"),
         (root, focused) => {
@@ -1045,6 +1050,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   dispose(): void {
     this.#disposed = true;
+    this.#ratios?.cancelRestores();
     for (const id of this.#background.keys()) this.#releaseBackground(id);
     // Deleting the current entry while iterating a Map is safe in JavaScript.
     for (const paneId of this.#terminals.keys()) {
@@ -1060,8 +1066,13 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   }
 
   #watchPane(paneId: PaneId, terminal: T, spec: S | undefined): void {
+    let opening = kindOf(spec)?.kind === "runtime";
     const unsubscribe = terminal.subscribe(() => {
       const status = terminal.getStatus();
+      if (opening && status.kind !== "starting") {
+        opening = false;
+        this.#ratios?.settled(paneId);
+      }
       if (status.kind === "exited" && status.code === 0 && !terminal.keepAfterExit) {
         // Close after the current notification finishes.
         queueMicrotask(() => this.closePane(paneId));
