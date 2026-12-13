@@ -123,8 +123,8 @@ it("opens one preview from the launcher, offers Add forward, and disables splitt
     )
     .toBeVisible();
   const first = f.app.workspace.activeTab!;
-  await expect.element(button("Split pane")).toBeDisabled();
-  await expect.element(button("Split pane")).toHaveAttribute("data-reason", PREVIEW_SPLIT_REASON);
+  await expect.element(button("Pane layout")).toBeDisabled();
+  await expect.element(button("Pane layout")).toHaveAttribute("data-reason", PREVIEW_SPLIT_REASON);
   await button("Add forward").click();
   await expect.element(page.getByRole("form", { name: "New tunnel" })).toBeVisible();
   expect(f.app.getState().hostTools?.tunnelProject).toBe(f.project.id);
@@ -212,9 +212,7 @@ it("starts only on request, loads the checked view, navigates, copies and opens 
   await expect.poll(() => view.bounds.width).toBeGreaterThan(0);
   expect(f.preview.views()).toHaveLength(1);
   await button("Close Web preview").click();
-  await expect
-    .element(page.getByText("Preview closed. The tunnel is still running."))
-    .toBeVisible();
+  await expect.element(page.getByText("Preview closed without stopping the tunnel.")).toBeVisible();
   await expect.poll(() => f.preview.views()).toHaveLength(0);
   expect((await f.forwards.status())[0]?.phase).toBe("active");
   expect(stop).not.toHaveBeenCalled();

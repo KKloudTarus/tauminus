@@ -5,17 +5,20 @@ machine, and the exact command, so it can be repeated.
 
 ## Four-pane mixed load
 
-The opt-in Linux `Mixed-load bench` workflow builds the release desktop with
-`VITE_TAUMINUS_BENCH=1 pnpm exec vite build --mode bench-mixed`. Three panes run
-`xtask flood yes 60` while the fourth measures input-to-paint latency. One local
+The opt-in `Mixed-load bench` workflow builds the release desktop on Linux,
+macOS and Windows with `VITE_TAUMINUS_BENCH=1 pnpm exec vite build --mode bench-mixed`.
+Three panes run `xtask flood yes 60` while the fourth measures input-to-paint latency. One local
 fixture process reports Working through its agent PTY once a second. The Files
 queue copies a selected remote file into an empty local folder using the Files
 page's copy command. The read-only loopback SFTP server paces the 32 MiB download at 256 KiB/s.
-The measured desktop has only the loopback network interface.
+Linux runs the desktop in a network namespace with only the loopback interface.
+Windows restricts outbound traffic from the benchmark processes and checks the
+firewall log. macOS checks a packet capture for traffic outside loopback.
 
-The runner samples the backend and its WebKit descendants about once per second.
-The RSS budget applies to the sum of WebKit RSS. Every in-flood sample must be
-within 50,000,000 bytes of the four-pane idle median taken before starting the
+The runner samples the backend and the desktop's webview processes about once
+per second. The RSS budget applies to the combined resident memory of the
+webview processes (WebKit on Linux and macOS, WebView2 on Windows). Every
+in-flood sample must be within 50,000,000 bytes of the four-pane idle median taken before starting the
 agent and download. The process identities must match throughout both windows.
 Dropped frames must stay below 5% using per-gap drops, lost frames relative to
 60 Hz, and the fraction of completed 60 Hz deadlines with no matching callback.
@@ -31,7 +34,9 @@ reach within 2.5 s of both ends of the flood (one sample plus scheduling). The r
 the actual values, terminal session IDs, agent key, transfer ID and timed progress
 samples. It also checks that all three flood commands finish and verifies the
 published download against the source. Run the workflow manually or push a
-`measure/mixed-load/**` branch. Its artifact contains `mixed.json` and the logs.
+`measure/mixed-load/**` branch. Look for the logs in `mixed-load-linux`,
+`mixed-load-macos` or `mixed-load-windows`. When the collector writes a report,
+the same artifact contains `mixed.json`.
 
 ## Large-list budgets
 
@@ -569,6 +574,17 @@ loads the search extensions. In #528 this brought the editor from 114,218 B
 to 109,673 B. That build measured 12,495 B for the automatic preview and
 962,826 B for startup, editor and Markdown combined, counting each file
 once. [Production build and Chromium search tests](https://github.com/hofang42/tauminus/actions/runs/48041503447)
+
+At `538d9aa3` the cold editor measured 110,001 B on Linux, in the Ubuntu
+Frontend job and in a `node:24-bookworm` container, and 109,998 B on Windows.
+The CodeMirror core arrived as three files: view and state, language with its
+Lezer support, and the editor theme. The bundler split them by which lazy
+chunks reach each module, although the editor, Compare and the inspector diff
+each load all three. `vite.config.ts` now groups them into one chunk, and the
+same measurement gives 109,126 B on Linux and 109,125 B on Windows. Each
+language download changed by 30 B or less. The editor chunk names the
+language files it imports, and the hashes in those names differ between
+machines, so the editor total varies by a few bytes across platforms.
 
 Before #573, a Windows production build based on `7d7bbf30` delayed loading
 JavaScript until the HTML parser encountered a script or event handler. The

@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Picked files stay in this process. CSV mappings and fixed-format MobaXterm
-//! bookmarks share one selection and one inventory-checked save.
+//! CSV, MobaXterm and local PuTTY sessions share one selection and one inventory-checked save.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -85,6 +84,7 @@ struct Session {
 enum Source {
     Csv(Arc<str>),
     MobaXterm,
+    Putty,
 }
 
 impl Source {
@@ -92,6 +92,7 @@ impl Source {
         match self {
             Self::Csv(_) => GROUP,
             Self::MobaXterm => "MobaXterm",
+            Self::Putty => "PuTTY",
         }
     }
 }
@@ -115,6 +116,10 @@ pub(crate) struct CsvColumn {
 
 #[derive(Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the preview shows about one row, not a state machine"
+)]
 pub(crate) struct CsvRow {
     source_item: u32,
     name: String,
@@ -122,10 +127,13 @@ pub(crate) struct CsvRow {
     user: Option<String>,
     identity: Option<String>,
     port: u16,
+    jumps: Vec<String>,
+    transport: Option<String>,
     group: Vec<String>,
     folder_available: bool,
     folder_shortened: bool,
     key_omitted: bool,
+    proxy_password_omitted: bool,
     problem: Option<String>,
 }
 
@@ -240,7 +248,7 @@ pub(crate) async fn csv_remap(
 }
 
 impl CsvImport {
-    /// Vault metadata is served by identities_list, separately from the picked file.
+    /// Vault metadata is served by `identities_list`, separately from the picked file.
     pub(crate) async fn identities(
         &self,
         token: u32,
@@ -257,7 +265,11 @@ impl CsvImport {
             .entries
             .iter()
             .filter(|(_, row)| !row.identity_changed())
-            .filter_map(|(_, row)| row.identity.as_ref().map(|id| id.as_str()))
+            .filter_map(|(_, row)| {
+                row.identity
+                    .as_ref()
+                    .map(tauminus_domain::IdentityId::as_str)
+            })
             .collect();
         identities.retain(|identity| reviewed.contains(identity.id.as_str()));
         Ok(identities)
@@ -331,20 +343,48 @@ pub(crate) async fn moba_preview<R: tauri::Runtime>(
         return Ok(None);
     };
     let home = home.0.clone().unwrap_or_default();
+    fixed_preview(
+        &import,
+        hosts.book()?,
+        Source::MobaXterm,
+        Some(&vault),
+        move || moba_rows(&path, &home),
+    )
+    .await
+    .map(Some)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn putty_preview(
+    hosts: State<'_, Hosts>,
+    home: State<'_, Home>,
+    vault: State<'_, Arc<Vault>>,
+    import: State<'_, CsvImport>,
+) -> Result<CsvPreview, CommandError> {
+    let home = home.0.clone().unwrap_or_default();
+    fixed_preview(
+        &import,
+        hosts.book()?,
+        Source::Putty,
+        Some(&vault),
+        move || super::putty_here(&home).map(session_rows),
+    )
+    .await
+}
+
+async fn fixed_preview(
+    import: &CsvImport,
+    book: &HostBook,
+    source: Source,
+    vault: Option<&Vault>,
+    read: impl FnOnce() -> Result<csv::Mapped, CommandError> + Send + 'static,
+) -> Result<CsvPreview, CommandError> {
     timeout_at(Instant::now() + IMPORT_LIMIT, async {
         let mut session = import.0.lock().await;
         session.pending = None;
-        let parsed = blocking(move || moba_rows(&path, &home)).await??;
-        preview_rows(
-            &mut session,
-            hosts.book()?,
-            Source::MobaXterm,
-            vec![],
-            parsed,
-            Some(&vault),
-        )
-        .await
-        .map(Some)
+        let parsed = blocking(read).await??;
+        preview_rows(&mut session, book, source, vec![], parsed, vault).await
     })
     .await
     .map_err(|_| timed_out())?
@@ -352,14 +392,18 @@ pub(crate) async fn moba_preview<R: tauri::Runtime>(
 
 fn moba_rows(path: &Path, home: &Path) -> Result<csv::Mapped, CommandError> {
     let bytes = read_capped(path, MAX_FILE)?;
-    let (hosts, omitted_rows) =
-        tauminus_import::mobaxterm::bookmarks_with_omissions(&decode(&bytes), home);
-    Ok(csv::Mapped {
+    Ok(session_rows(
+        tauminus_import::mobaxterm::bookmarks_with_omissions(&decode(&bytes), home),
+    ))
+}
+
+fn session_rows((hosts, omitted_rows): (Vec<ConfigHost>, usize)) -> csv::Mapped {
+    csv::Mapped {
         source_items: (1..=hosts.len()).collect(),
         hosts,
         omitted_rows,
         omitted_columns: 0,
-    })
+    }
 }
 
 fn display_user(row: &FileImportRow, local_user: Option<&str>) -> Option<String> {
@@ -381,9 +425,12 @@ async fn preview_rows(
     let omitted_columns = parsed.omitted_columns;
     let omitted_rows = parsed.omitted_rows;
     let mut states = book.file_import_rows(source.group(), &parsed.hosts).await?;
-    if let Some(vault) = vault {
-        for row in &mut states {
+    for row in &mut states {
+        if let Some(vault) = vault {
             row.watch_identity(vault);
+        }
+        if matches!(source, Source::Putty) {
+            row.require_reviewed_path();
         }
     }
     let local_user = crate::ssh::local_user().ok();
@@ -402,10 +449,13 @@ async fn preview_rows(
                 display_user(state, local_user.as_deref())
             },
             port: state.port,
+            jumps: state.jumps().iter().map(ToString::to_string).collect(),
+            transport: state.transport_label(),
             identity: state.identity.as_ref().map(|id| id.as_str().to_owned()),
             folder_available: state.folder_available,
             folder_shortened: entry.folder_truncated,
             key_omitted: entry.key_omitted,
+            proxy_password_omitted: entry.proxy_password_omitted,
             group: entry.folder.iter().map(|s| shown(s.trim())).collect(),
             problem: match &state.state {
                 ConfigState::New => None,
@@ -470,6 +520,10 @@ pub(crate) async fn csv_import_chosen(
     apply(&import, hosts.book()?, token, chosen).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one import under the preview lock: check the choice, recheck the rows, save, report"
+)]
 async fn apply(
     import: &CsvImport,
     book: &HostBook,
@@ -518,7 +572,9 @@ async fn apply(
         }
     }
     let group = pending.source.group();
-    let checked_version = if matches!(pending.source, Source::MobaXterm) {
+    let checked_version = if matches!(pending.source, Source::Csv(_)) {
+        None
+    } else {
         let (live, version) = timeout_at(
             deadline,
             book.versioned_file_import_rows(group, picked.iter().map(|(entry, _)| entry)),
@@ -526,6 +582,11 @@ async fn apply(
         .await
         .map_err(|_| timed_out())??;
         for ((entry, expected), current) in picked.iter_mut().zip(live) {
+            if expected.reviewed_path_changed(&current) {
+                return Err(invalid(
+                    "the SSH jump route changed since preview; review the selected hosts again",
+                ));
+            }
             if current.state != ConfigState::New {
                 continue;
             }
@@ -538,8 +599,6 @@ async fn apply(
             }
         }
         Some(version)
-    } else {
-        None
     };
     let (mut report, inventory) = book
         .import_file_rows_by(group, picked, checked_version, deadline)
@@ -558,6 +617,7 @@ async fn apply(
     let mut folder_change_count = 0;
     let mut ignored_fields = pending.ignored.clone();
     let mut unlisted_keys = 0;
+    let mut unlisted_proxy_passwords = 0;
     let remaining_details = crate::hosts::MAX_SKIPPED.saturating_sub(report.skipped.len());
     for id in &report.added {
         let Some(host) = inventory.host(id) else {
@@ -566,14 +626,24 @@ async fn apply(
         let Some(row) = selected_rows.get(host.label.as_str()) else {
             continue;
         };
-        if row.key_omitted {
+        for (omitted, field, unlisted) in [
+            (row.key_omitted, "private key", &mut unlisted_keys),
+            (
+                row.proxy_password_omitted,
+                "ProxyPassword",
+                &mut unlisted_proxy_passwords,
+            ),
+        ] {
+            if !omitted {
+                continue;
+            }
             if ignored_fields.len() < crate::hosts::MAX_SKIPPED {
                 ignored_fields.push(format!(
-                    "private key for item {} ({})",
+                    "{field} for item {} ({})",
                     row.source_item, row.name
                 ));
             } else {
-                unlisted_keys += 1;
+                *unlisted += 1;
             }
         }
         let mut saved = Vec::new();
@@ -594,7 +664,7 @@ async fn apply(
                     .collect::<Vec<_>>()
                     .join("/");
                 let actual = match pending.source {
-                    Source::MobaXterm => shown(&actual),
+                    Source::MobaXterm | Source::Putty => shown(&actual),
                     Source::Csv(_) => actual,
                 };
                 let requested = if row.folder_shortened {
@@ -612,6 +682,11 @@ async fn apply(
     if unlisted_keys > 0 {
         ignored_fields.push(format!("private keys for {unlisted_keys} more items"));
     }
+    if unlisted_proxy_passwords > 0 {
+        ignored_fields.push(format!(
+            "ProxyPassword for {unlisted_proxy_passwords} more items"
+        ));
+    }
     let result = CsvImported {
         folder_change_count,
         folder_changes,
@@ -627,6 +702,7 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     mod identity;
+    mod putty;
 
     use super::*;
     use crate::import::tests::{book_in, scratch};
@@ -1170,6 +1246,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moba_invalid_types_are_disabled_in_preview_and_counted_in_the_saved_report() {
+        let dir = scratch("moba-invalid-type");
+        let path = dir.join("sessions.mxtsessions");
+        std::fs::write(
+            &path,
+            "[Bookmarks]\napp=#109#0%app.example%22\n;retired=#109#bad\nbad=;  logout#109#wrong%private-payload\n",
+        )
+        .unwrap();
+        let book = book_in(&dir).await;
+        let import = CsvImport::default();
+        let preview = {
+            let mut session = import.0.lock().await;
+            preview_rows(
+                &mut session,
+                &book,
+                Source::MobaXterm,
+                vec![],
+                moba_rows(&path, &dir).unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(preview.rows.len(), 2);
+        assert_eq!(
+            preview.rows[1].problem.as_deref(),
+            Some("the bookmark has an invalid session type")
+        );
+        assert!(
+            !serde_json::to_string(&preview)
+                .unwrap()
+                .contains("private-payload")
+        );
+        assert!(apply(&import, &book, preview.token, vec![1]).await.is_err());
+        let saved = apply(&import, &book, preview.token, vec![0]).await.unwrap();
+        assert_eq!(saved.result.added, 1);
+        assert_eq!(saved.result.skipped_count, 1);
+        assert_eq!(saved.result.skipped[0].alias, "bad");
+        assert_eq!(
+            saved.result.skipped[0].reason,
+            "item 2: the bookmark has an invalid session type"
+        );
+        assert_eq!(book_in(&dir).await.snapshot().await.hosts().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn moba_jump_ports_report_the_skipped_bookmark_and_save_the_reviewed_route() {
+        let dir = scratch("moba-jump-ports");
+        let path = dir.join("sessions.mxtsessions");
+        std::fs::write(
+            &path,
+            "[Bookmarks]\n\
+             app=#109#0%app.example%22%operator%%%%%edge.example__PIPE__relay.example%__PIPE__2222%__PIPE__ops\n\
+             batch=#109#0%batch.example%22%operator%%%%%edge.example__PIPE__relay.example%22__PIPE__99999\n",
+        )
+        .unwrap();
+        let book = book_in(&dir).await;
+        let import = CsvImport::default();
+        let preview = {
+            let mut session = import.0.lock().await;
+            preview_rows(
+                &mut session,
+                &book,
+                Source::MobaXterm,
+                vec![],
+                moba_rows(&path, &dir).unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let reason = "the port for jump host 2 must be between 1 and 65535";
+        assert_eq!(preview.rows.len(), 2);
+        assert_eq!(preview.rows[0].problem, None);
+        assert_eq!(preview.rows[1].problem.as_deref(), Some(reason));
+        assert!(apply(&import, &book, preview.token, vec![1]).await.is_err());
+        assert!(!dir.join("hosts.json").exists());
+        let done = apply(&import, &book, preview.token, vec![0]).await.unwrap();
+        assert_eq!(done.result.added, 1);
+        assert_eq!(done.result.skipped_count, 1);
+        assert_eq!(done.result.skipped[0].alias, "batch");
+        assert_eq!(done.result.skipped[0].reason, format!("item 2: {reason}"));
+        let inventory = book_in(&dir).await.snapshot().await;
+        let hosts: Vec<_> = inventory.hosts().collect();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].label.as_str(), "app");
+        let hops = hosts[0].settings.jumps.as_deref().unwrap();
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].to_string(), "edge.example");
+        assert_eq!(hops[1].to_string(), "ops@relay.example:2222");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn moba_confirmation_saves_only_chosen_bookmarks_and_rechecks_other_writes() {
         let dir = scratch("moba-confirm");
         let path = dir.join("sessions.mxtsessions");
@@ -1269,6 +1440,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one preview, its concurrent edits and the save that rechecks them"
+    )]
     async fn moba_rechecks_the_selected_duplicate_and_inherited_login_before_saving() {
         let dir = scratch("moba-reviewed-login");
         let path = dir.join("sessions.ini");
@@ -1379,6 +1554,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one preview, its concurrent edits and the save that rechecks them"
+    )]
     async fn file_import_requires_the_reviewed_identity_even_with_the_same_user_and_port() {
         use tauminus_app::settings::{MemorySettingsStore, SettingsBook};
         use tauminus_app::state::MemoryStateStore;
@@ -1628,7 +1807,7 @@ mod tests {
         assert_eq!(web.address.as_str(), "web.example");
         assert_eq!(web.settings.port, Some(2222));
         assert_eq!(
-            web.settings.user.as_ref().map(|u| u.as_str()),
+            web.settings.user.as_ref().map(UserName::as_str),
             Some("deployer")
         );
         assert_eq!(

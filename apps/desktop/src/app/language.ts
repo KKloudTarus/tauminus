@@ -15,7 +15,7 @@ const vietnamese: Readonly<Record<string, string>> = {
   "Interface language": "Ngôn ngữ giao diện",
   "Settings, navigation and common actions are available in Vietnamese. Other screens use English.":
     "Tiếng Việt có trong phần cài đặt, điều hướng và các thao tác thường dùng. Các màn hình khác dùng tiếng Anh.",
-  Appearance: "Giao diện",
+  "Appearance & preferences": "Giao diện",
   "Workspace & navigation": "Không gian làm việc và điều hướng",
   Terminal: "Dòng lệnh",
   "Connections & hosts": "Kết nối và máy chủ",
@@ -33,7 +33,7 @@ const vietnamese: Readonly<Record<string, string>> = {
   "Search settings": "Tìm cài đặt",
   "Search all settings": "Tìm trong tất cả cài đặt",
   Scope: "Phạm vi",
-  "App: this computer and synced devices": "Ứng dụng: máy tính này và các thiết bị đồng bộ",
+  "App: This computer and synced devices": "Ứng dụng: máy tính này và các thiết bị đồng bộ",
   "App scope. Hosts inherit these values unless they override them.":
     "Các giá trị này áp dụng cho ứng dụng. Máy chủ dùng giá trị riêng nếu đã được thiết lập.",
   Theme: "Chủ đề",

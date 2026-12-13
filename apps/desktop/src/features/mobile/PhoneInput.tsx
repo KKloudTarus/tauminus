@@ -3,6 +3,7 @@
 
 import {
   type CompositionEvent,
+  type FocusEvent,
   type FormEvent,
   useLayoutEffect,
   useRef,
@@ -18,6 +19,10 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import { PhoneDictation } from "./PhoneDictation.tsx";
 
 const noSubscribe = () => () => {};
+
+function revealFocusedKey(event: FocusEvent<HTMLDivElement>) {
+  event.target.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 
 type Latch = "off" | "once" | "locked";
 type DraftField = HTMLInputElement | HTMLTextAreaElement;
@@ -80,7 +85,6 @@ function questionFor(rows: readonly ListedAgent[] | undefined, session: number |
       row.attached &&
       !row.stale &&
       !row.cancelling &&
-      !row.guardHeld &&
       row.activity === "needsInput" &&
       row.inputKind === "question" &&
       (row.source === "osc7501" || row.source === "hook") &&
@@ -405,7 +409,7 @@ export function PhoneInput({
             {visibleText(row.question)}
           </p>
         )}
-        <div className="tm-phone-key-scroll">
+        <div className="tm-phone-key-scroll" onFocus={revealFocusedKey}>
           {answers.keys.map(([hotkey, label]) => {
             const shownLabel = visibleText(label);
             return (
@@ -442,14 +446,9 @@ export function PhoneInput({
     );
   }
   return (
-    <>
+    <div className="tm-phone-input">
       <div className="tm-phone-keys" role="toolbar" aria-label="Terminal keys">
-        <div
-          className="tm-phone-key-scroll"
-          onFocus={(event) => {
-            event.target.scrollIntoView({ block: "nearest", inline: "nearest" });
-          }}
-        >
+        <div className="tm-phone-key-scroll" onFocus={revealFocusedKey}>
           <button type="button" disabled={disabled} onClick={() => key("\u001b")}>
             Esc
           </button>
@@ -562,6 +561,6 @@ export function PhoneInput({
           <ArrowUp size={18} />
         </button>
       </form>
-    </>
+    </div>
   );
 }

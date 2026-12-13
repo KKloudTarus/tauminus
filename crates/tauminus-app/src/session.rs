@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::Refusal;
@@ -18,8 +18,8 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::ports::{
-    InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput,
-    TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent,
+    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -185,6 +185,9 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    /// The pump owns the terminator; this only reads what runs in front of
+    /// the shell, and never keeps a session's stream from ending.
+    terminator: Weak<dyn Terminator>,
 }
 
 /// A managed desktop send may wait for the agent gate after it reserves space.
@@ -542,6 +545,7 @@ impl SessionManager {
             terminator,
         } = stream;
         let id = SessionId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let terminator: Arc<dyn Terminator> = Arc::from(terminator);
         let agent = meta.agent;
         let control = Arc::new(SessionControl {
             screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
@@ -601,6 +605,7 @@ impl SessionManager {
                 input,
                 control: Arc::clone(&control),
                 meta,
+                terminator: Arc::downgrade(&terminator),
             },
         );
 
@@ -944,6 +949,21 @@ impl SessionManager {
         self.send(id, source, TerminalInput::Resize(size)).await
     }
 
+    /// The session's foreground activity (see [`Terminator::foreground`]).
+    /// The local probe runs on a blocking thread.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] for a session that has ended.
+    pub async fn foreground(&self, id: SessionId) -> Result<Foreground, SessionError> {
+        let terminator = lock(&self.sessions)
+            .get(&id)
+            .and_then(|entry| entry.terminator.upgrade())
+            .ok_or(SessionError::NotFound(id))?;
+        Ok(tokio::task::spawn_blocking(move || terminator.foreground())
+            .await
+            .unwrap_or_default())
+    }
+
     /// Records that the view has processed `bytes` of output.
     pub fn acknowledge(&self, id: SessionId, bytes: usize) -> Result<(), SessionError> {
         let control = self.control(id)?;
@@ -1183,7 +1203,7 @@ struct Pump<S> {
     desktop_gapped: bool,
     desktop_marks: Vec<(usize, Option<TerminalSize>)>,
     control: Arc<SessionControl>,
-    terminator: Box<dyn Terminator>,
+    terminator: Arc<dyn Terminator>,
     batcher: OutputBatcher,
     flow: FlowControl,
     flush_interval: Duration,

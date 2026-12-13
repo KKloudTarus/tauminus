@@ -51,7 +51,7 @@ base64 = "0.23"
 # Existing RustCrypto dependencies, MIT OR Apache-2.0.
 hmac = "=0.13.0"
 minisign-verify = "0.3"
-open.workspace = true
+open = { workspace = true, features = ["shellexecute-on-windows"] }
 rand = "0.10"
 semver = "1"
 # Stable worktree identifiers and authenticated IPC fallback descriptors.
@@ -86,6 +86,7 @@ tauri = { workspace = true, features = ["specta", "tray-icon", "unstable"] }
 wry = { version = "=0.58.2", default-features = false }
 tauri-specta.workspace = true
 tauri-plugin-dialog.workspace = true
+tauri-plugin-single-instance.workspace = true
 tauri-plugin-notification.workspace = true
 tauri-plugin-updater.workspace = true
 # Already used for private atomic writes in tauminus-pty.
@@ -96,6 +97,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tauminus-guard = { path = "../../../crates/tauminus-guard" }
 # Already locked through the native adapters. GetProcessTimes binds a
 # credential-free emulator selection to the owner process's creation time.
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
@@ -123,6 +125,8 @@ nix = { version = "0.28", default-features = false, features = ["inotify"] }
 nix = { version = "0.28", default-features = false, features = ["feature", "time"] }
 arboard = { workspace = true, features = ["wayland-data-control"] }
 x11rb = { version = "0.13.2", default-features = false }
+# Keep the native resize margin outside the main WebKit view.
+gtk = "=0.19.0"
 # Configure popup reporting on the child and enable a mock capture device in its engine test.
 webkit2gtk = { version = "3", features = ["v2_40"] }
 javascriptcore-rs = "2"
