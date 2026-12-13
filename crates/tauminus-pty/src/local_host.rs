@@ -4536,7 +4536,10 @@ mod cancellation_tests {
                 format!("[filter \"missing\"]\n required = {required}\n"),
             )
             .unwrap();
-            std::fs::File::open(&file)
+            // Windows sets a time only through a handle that may write attributes.
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
                 .unwrap()
                 .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
                 .unwrap();
@@ -4593,7 +4596,10 @@ mod cancellation_tests {
         repo.git(&["add", "norm.txt"]).await;
         repo.git(&["commit", "-qm", "base"]).await;
         assert_eq!(repo.git(&["show", "HEAD:norm.txt"]).await, b"before\n");
-        std::fs::File::open(&file)
+        // Windows sets a time only through a handle that may write attributes.
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
             .unwrap()
             .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
