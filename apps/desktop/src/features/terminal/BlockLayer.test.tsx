@@ -164,6 +164,26 @@ describe("a command's block", () => {
     command: "echo report",
     dense: true,
   };
+  const report = {
+    width: 320,
+    length: "long",
+    promptText: "QA_PS_PROFILE> ",
+    command: "echo report",
+  };
+  function expectReportPlacement(
+    placement: "command" | "output" | undefined,
+    remaining: number,
+    barRow: number,
+    bounds: DOMRect,
+    cells: DOMRect,
+  ) {
+    const rows = placement === "command" ? [0] : placement === "output" ? [1] : [0, 1];
+    expect(remaining).toBeGreaterThan(placement === "command" ? 120 : 0);
+    expect(remaining).toBeLessThan(placement === "output" ? 104 : report.width);
+    expect(rows).toContain(barRow);
+    expect(bounds.left).toBeLessThan(cells.right);
+  }
+
   const cases: Array<{
     width: number;
     length: string;
@@ -173,6 +193,7 @@ describe("a command's block", () => {
     typing?: string;
     following?: string;
     sticky?: boolean;
+    placement?: "command" | "output";
   }> = [
     { ...history, following: "git status", sticky: false },
     { ...history, following: "git status", sticky: true },
@@ -213,7 +234,9 @@ describe("a command's block", () => {
     { width: 240, length: "long", promptText: "PS_profile> ", command: "echo report", dense: true },
     { width: 240, length: "long", promptText: "C:\\workspace> ", command: "qaf", dense: true },
     { width: 240, length: "long", promptText: "$ ", command: "echo report" },
-    { width: 320, length: "long", promptText: "QA_PS_PROFILE> ", command: "echo report" },
+    report,
+    { ...report, placement: "command" },
+    { ...report, placement: "output" },
     {
       width: 704,
       length: "long",
@@ -261,13 +284,24 @@ describe("a command's block", () => {
       typing = "",
       following = "",
       sticky = false,
+      placement,
     }) => {
       const folder = length === "long" ? longFolder : "/srv";
       const { screen, controller, show, copied } = await pane();
       const view = screen.getByTestId("terminal-host").element().parentElement!;
       const grid = view.querySelector(".xterm-screen")!;
-      view.style.width = width + "px";
       await document.fonts.ready;
+      // Exercise both sides of the fit boundary in the same 320 px pane.
+      // xterm rounds letter spacing in device pixels. Round away from the
+      // boundary so fractional font metrics still give distinct layouts.
+      if (placement) {
+        const current = controller.cellSize().width;
+        controller.terminal.options.letterSpacing =
+          placement === "command"
+            ? Math.floor((7 - current) * window.devicePixelRatio)
+            : Math.ceil((8 - current) * window.devicePixelRatio);
+      }
+      view.style.width = width + "px";
       await vi.waitFor(() =>
         expect(Math.abs(width - grid.getBoundingClientRect().width)).toBeLessThan(55),
       );
@@ -315,9 +349,15 @@ describe("a command's block", () => {
       const bounds = bar.element().getBoundingClientRect();
       const barRow = Math.round((bounds.top - cells.top) / cell.height);
       expect(barRow).toBeGreaterThanOrEqual(sticky ? 1 : 0);
-      const roomOnCommandRow =
-        width === 320 && promptText === "QA_PS_PROFILE> " && command === "echo report";
-      expect(barRow).toBeLessThanOrEqual(roomOnCommandRow ? 0 : controller.terminal.rows - 1);
+      if (
+        width === report.width &&
+        promptText === report.promptText &&
+        command === report.command
+      ) {
+        const end = cells.left + (promptText.length + command.length) * cell.width;
+        const remaining = view.getBoundingClientRect().right - end;
+        expectReportPlacement(placement, remaining, barRow, bounds, cells);
+      }
       expect(bounds.left).toBeGreaterThanOrEqual(view.getBoundingClientRect().left);
       expect(bounds.right).toBeLessThanOrEqual(view.getBoundingClientRect().right);
       expectClearActions(bar, controller, cells, bounds, folder);
