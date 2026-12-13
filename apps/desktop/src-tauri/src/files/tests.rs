@@ -100,6 +100,9 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
 
     let (app, _scratch) = crate::ipc_tests::app("listing-transfer");
     let root = std::env::temp_dir().join(format!("pane-copy-listing-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // As the native dialog spells it, which is how listings spell it too.
+    let root = crate::ipc_tests::physical(&root);
     let from = root.join("Work");
     let into = root.join("Backup");
     std::fs::create_dir_all(&from).unwrap();

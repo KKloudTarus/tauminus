@@ -2535,11 +2535,13 @@ mod tests {
         assert!(!path.join("received-head").exists());
     }
 
+    /// A folder with a `work` folder in it, spelled as `PowerShell` and node
+    /// report the folder a launch runs in.
     #[cfg(windows)]
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("work")).unwrap();
-        dir
+        crate::ipc_tests::physical(&dir)
     }
 
     #[cfg(windows)]

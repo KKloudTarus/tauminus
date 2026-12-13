@@ -65,6 +65,27 @@ impl Drop for Scratch {
     }
 }
 
+/// The spelling the system reports for the existing folder `dir`, which Git
+/// and the app's own canonical paths use. A temporary folder can have another
+/// one: a POSIX `TMPDIR` alias that SQLite and Git resolve, or a Windows
+/// `TEMP` with 8.3 short names (`C:\Users\RUNNER~1\...` on CI runners) that Git,
+/// `PowerShell` and file listings report long. Tests that compare a path the
+/// app reports with the one they made start from this one.
+pub(crate) fn physical(dir: &std::path::Path) -> std::path::PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let text = canonical.to_str().unwrap();
+        if let Some(local) = text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            return std::path::PathBuf::from(local);
+        }
+    }
+    canonical
+}
+
 pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
     app_with_config(name, |_| {})
 }
@@ -85,9 +106,7 @@ pub(crate) fn app_with_builder(
     let _ = std::fs::remove_dir_all(&dir);
     // Each mock desktop gets its own SSH configuration.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
-    // Git and SQLite need the same physical directory when TMPDIR is a POSIX alias.
-    #[cfg(unix)]
-    let dir = dir.canonicalize().unwrap();
+    let dir = physical(&dir);
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     // The app puts it on the builder, with the single-instance plugin.
