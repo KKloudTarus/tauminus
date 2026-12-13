@@ -3,7 +3,7 @@
 
 import { type RefObject, useEffect, useRef, useState } from "react";
 
-import { Check, Copy, ScrollMark } from "@/design/icons.tsx";
+import { Check, Copy, FileText, ScrollMark } from "@/design/icons.tsx";
 
 import type { BlockView, TerminalController } from "./controller.ts";
 import "./blocks.css";
@@ -11,7 +11,8 @@ import "./blocks.css";
 /**
  * Hovering a finished command shows it as one block: a quiet tint over its
  * rows and, at the right of its first row, its folder, run time and status
- * with Copy command and Copy output. A block chosen by a jump between
+ * with Copy command and Copy output, and Open output when the command's
+ * full output was kept with its history. A block chosen by a jump between
  * commands shows the same way until the pointer moves over another. When a
  * block's command line has scrolled above the view while its output still
  * fills it, a header at the top keeps the command in sight; a click scrolls
@@ -160,6 +161,17 @@ export function BlockLayer({
               {done === "output" ? <Check aria-hidden /> : <ScrollMark aria-hidden />}
             </button>
           )}
+          {block.fullOutput && (
+            <button
+              type="button"
+              aria-label="Open output"
+              title="Open output"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => controller.openBlockOutput(block.id)}
+            >
+              <FileText aria-hidden />
+            </button>
+          )}
         </div>
       )}
       {sticky && (
@@ -231,7 +243,8 @@ function sameBlock(a: BlockView | undefined, b: BlockView | undefined): boolean 
     a.firstRow === b.firstRow &&
     a.rows === b.rows &&
     a.exit === b.exit &&
-    a.hasOutput === b.hasOutput
+    a.hasOutput === b.hasOutput &&
+    a.fullOutput?.id === b.fullOutput?.id
   );
 }
 

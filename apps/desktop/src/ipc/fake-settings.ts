@@ -654,6 +654,12 @@ export function fakeHistoryEnabled(storage: Storage): boolean {
   return load(storage).app["history.enabled"] !== false;
 }
 
+/** Full output is kept with the history, and only while both are on. */
+export function fakeFullOutputEnabled(storage: Storage): boolean {
+  const app = load(storage).app;
+  return app["history.enabled"] !== false && app["history.keepFullOutput"] !== false;
+}
+
 /** A promise for the outcome of `work`, rejected when it throws. */
 function run<T>(work: () => T): Promise<T> {
   try {

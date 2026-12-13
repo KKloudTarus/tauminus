@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
+
+import "@/app/styles.css";
+import {
+  type CommandOutputsClient,
+  type FullOutputSpec,
+  SessionCommandError,
+} from "@/ipc/index.ts";
+
+import { OutputViewer } from "./OutputViewer.tsx";
+
+const encoded = (text: string) => [...new TextEncoder().encode(text)];
+
+/** What the viewer said last, to a screen reader. */
+const said = () => document.querySelector("output")?.textContent;
+
+const OUTPUT: FullOutputSpec = { id: "b".repeat(32), bytes: 21, cut: false, kept: true };
+
+function frame(tag: number, payload: number[]): Uint8Array {
+  const len = payload.length;
+  return Uint8Array.from([tag, len & 0xff, len >> 8, 0, 0, ...payload]);
+}
+
+const RECORDS = [
+  frame(1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 10, 0]),
+  frame(2, [...new TextEncoder().encode("\u001b[31mred\u001b[0m\r\nneedle\r\n")]),
+  frame(4, [1, 0, 8, 0, 0, 0, 0, 0, 0]),
+  frame(5, [0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0]),
+];
+
+function client(overrides: Partial<CommandOutputsClient> = {}): CommandOutputsClient {
+  return {
+    watch: async () => ({ on: true, why: null }),
+    read: async (_id, format, onChunk) => {
+      if (format === "records") {
+        // Split mid-record, as a channel may deliver it.
+        const all = new Uint8Array(RECORDS.reduce((n, part) => n + part.length, 0));
+        let at = 0;
+        for (const part of RECORDS) {
+          all.set(part, at);
+          at += part.length;
+        }
+        onChunk(all.subarray(0, 9));
+        onChunk(all.subarray(9));
+      } else onChunk(new TextEncoder().encode("red\nneedle\n"));
+      return true;
+    },
+    usage: async () => ({ files: 1, bytes: 21 }),
+    clear: async () => 1,
+    ...overrides,
+  };
+}
+
+it("draws the output at its width, says what was left out, and finds and copies", async () => {
+  const copy = vi.fn<(text: string) => Promise<void>>(async () => {});
+  const screen = await render(
+    <OutputViewer
+      client={client()}
+      output={OUTPUT}
+      title="make test"
+      copy={copy}
+      onUnlock={() => {}}
+      onClose={() => {}}
+    />,
+  );
+  const dialog = page.getByRole("dialog", { name: "Command output" });
+  await expect.element(dialog).toBeVisible();
+  await expect.element(page.getByText("21 B · exit 3")).toBeVisible();
+  // Ready, the keys go to Find.
+  await expect.element(page.getByRole("searchbox", { name: "Find in output" })).toHaveFocus();
+  const rows = () => screen.container.ownerDocument.querySelector(".xterm-rows")?.textContent ?? "";
+  await expect.poll(rows).toContain("needle");
+  expect(rows()).toContain("2.0 KiB of full-screen output not kept");
+  await page.getByRole("searchbox", { name: "Find in output" }).fill("needle");
+  await page.getByRole("button", { name: "Next match" }).click();
+  expect(said()).toBe("");
+  await page.getByRole("searchbox", { name: "Find in output" }).fill("absent");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(said).toBe("No match");
+  await expect.element(dialog.getByText("No match", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Copy output" }).click();
+  await expect.poll(() => copy.mock.calls[0]?.[0]).toBe("red\nneedle\n");
+  await expect.poll(said).toBe("Copied output");
+  // Copied again, it is said again: the text clears before it returns.
+  const region = document.querySelector("output");
+  let announced = 0;
+  const watcher = new MutationObserver(() => {
+    if (region?.textContent === "Copied output") announced += 1;
+  });
+  if (region) watcher.observe(region, { childList: true, characterData: true, subtree: true });
+  await page.getByRole("button", { name: "Copy output" }).click();
+  await expect.poll(() => announced).toBe(1);
+  watcher.disconnect();
+});
+
+it("says when the clipboard refused the output", async () => {
+  await render(
+    <OutputViewer
+      client={client()}
+      output={OUTPUT}
+      title="make"
+      copy={async () => {
+        throw new Error("Clipboard unavailable");
+      }}
+      onUnlock={() => {}}
+      onClose={() => {}}
+    />,
+  );
+  await expect.element(page.getByText("21 B · exit 3")).toBeVisible();
+  await page.getByRole("button", { name: "Copy output" }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Clipboard unavailable");
+  expect(said()).not.toBe("Copied output");
+});
+
+it("asks for the vault; opened again, it reads", async () => {
+  let locked = true;
+  const base = client();
+  const reading = client({
+    read: async (...args) => {
+      if (locked)
+        throw new SessionCommandError({ code: "vault_locked", message: "vault is locked" });
+      return base.read(...args);
+    },
+  });
+  const unlock = vi.fn<() => void>(() => {
+    locked = false;
+  });
+  const viewer = (key: number) => (
+    <OutputViewer
+      key={key}
+      client={reading}
+      output={OUTPUT}
+      title="make"
+      copy={async () => {}}
+      onUnlock={unlock}
+      onClose={() => {}}
+    />
+  );
+  const screen = await render(viewer(1));
+  // Locked, the keys go to Unlock.
+  await expect.element(page.getByRole("button", { name: "Unlock the vault" })).toHaveFocus();
+  await page.getByRole("button", { name: "Unlock the vault" }).click();
+  expect(unlock).toHaveBeenCalledOnce();
+  // The window opens it again once the vault is open.
+  await screen.rerender(viewer(2));
+  await expect.element(page.getByText("21 B · exit 3")).toBeVisible();
+});
+
+it("says when the output is gone", async () => {
+  await render(
+    <OutputViewer
+      client={client({
+        read: async () => {
+          throw new SessionCommandError({ code: "not_found", message: "no such output" });
+        },
+      })}
+      output={OUTPUT}
+      title="make"
+      copy={async () => {}}
+      onUnlock={() => {}}
+      onClose={() => {}}
+    />,
+  );
+  await expect.element(page.getByText("Full output no longer kept.")).toBeVisible();
+});
+
+it("draws output before a resize at the width it ran at", async () => {
+  const records = [
+    frame(1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 10, 0]),
+    // Column 50 exists only at the first width.
+    frame(2, encoded("\u001b[1;50HX")),
+    frame(3, [20, 0, 10, 0]),
+    frame(2, encoded("\r\nafter")),
+    frame(5, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+  ];
+  const screen = await render(
+    <OutputViewer
+      client={client({
+        read: async (_id, _format, onChunk) => {
+          for (const record of records) onChunk(Uint8Array.from(record));
+          return true;
+        },
+      })}
+      output={OUTPUT}
+      title="make"
+      copy={async () => {}}
+      onUnlock={() => {}}
+      onClose={() => {}}
+    />,
+  );
+  const rows = () => [
+    ...(screen.container.ownerDocument.querySelector(".xterm-rows")?.children ?? []),
+  ];
+  await expect.poll(() => rows().some((row) => row.textContent?.includes("after"))).toBe(true);
+  // Drawn at 100 columns, the X lies past the 20 the pane narrowed to;
+  // drawn at 20, it would sit at the end of the first row.
+  expect(rows()[0]?.textContent).not.toContain("X");
+});

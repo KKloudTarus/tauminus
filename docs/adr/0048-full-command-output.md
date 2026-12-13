@@ -123,6 +123,53 @@ open, until the next unlock imports it. "Delete all full
 output" unlinks them from the history first, then deletes the files, so a
 failure leaves files for that sweep rather than entries naming nothing.
 
+### In the desktop and the view
+
+The desktop shell builds the keep input itself: keeping full output on
+(`history.keepFullOutput`), the history on, shell integration on for the
+pane's host (`terminal.shellIntegration`), and the saved host's choices,
+with a host the hosts store cannot read, or one the host gate refuses,
+keeping none. A Telnet session does not carry its host, so `telnet_connect`
+notes it. A change to the settings or the hosts, and each unlock of the
+vault, watches every watched pane again and sets the retention from the
+settings, never longer than the history's; working out a pane's rules and
+applying them is one step, so rules read before a change never land after
+it. The view asks once per session, after it opens (`command_output_watch`);
+the backend decides.
+
+`history_record` takes the session and the mark beside the entry. It claims
+only when the history keeps the entry, after checking the policy again, under
+the rules as they are now, and that the pane is the entry's host: from its
+session while it runs, else as it was when watched, so a claim just after the
+session ended is checked the same way. Otherwise, and whenever the record
+fails or drops the entry, it discards the output. The record answers
+with the output it linked, which the command's block then offers. The search
+says for each hit whether its output is still on disk, from one listing.
+
+The view's counter lives in the pane's controller, outside React, and starts
+again only with a new session; a view that closes and opens again goes on
+counting. A recorded command claims only when its own C and end were seen,
+and none when a second command was numbered while it ran. When a session
+ends, its last command is recorded once xterm.js has read all its output, so
+an end mark still queued is not mistaken for none.
+`command_output_read` streams a kept output over a channel as its records,
+as text with the escapes taken out, or as the raw bytes, each with what was
+left out said in place. The search checks the files of its own hits, one
+look each, not the folder. The viewer draws the records in a read-only
+xterm.js at the width the command ran at, writing at most 2 MiB ahead of the
+parser and resizing only once the output before a size is drawn; Find, Copy
+(up to 32 MiB of text) and Save as text or terminal log work from there.
+Settings show how much is kept and delete all of it.
+
+Not in this change: a link from the sticky header, Copy output taking the full
+output when the block's top has left the scrollback, and a throughput bench
+for the tap. Nor is the case where a session's exit reaches the view before
+its last output batch: Tauri sends a large batch and the small exit on
+separate channels, so the exit can come first. The view then ends the last
+command without its end mark, the backend's status differs, and that
+command's output is deleted, failing closed. Ordering them needs the exit to say
+how many bytes the session sent, a change to every transport's exit.
+
 ## Consequences
 
 - A shell without OSC 133 keeps no full output. Integration ships for local

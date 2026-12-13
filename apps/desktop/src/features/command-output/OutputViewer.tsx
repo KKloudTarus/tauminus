@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { Terminal } from "@xterm/xterm";
+import { useEffect, useRef, useState } from "react";
+
+import { Spinner } from "@/design/Button.tsx";
+import { Button, Dialog, IconButton } from "@/design/index.ts";
+import { ArrowDown, ArrowUp, Copy, Download, KeyMark, Locked, Search } from "@/design/icons.tsx";
+import { messageOf } from "@/features/hosts/hosts-store.ts";
+import {
+  DEFAULT_TERMINAL_CONFIG,
+  type TerminalConfig,
+  fontStack,
+} from "@/features/terminal/config.ts";
+import { themeFrom } from "@/features/terminal/controller.ts";
+import { hardenParser } from "@/features/terminal/repeat-guard.ts";
+import "@/features/snippets/term-tools.css";
+import {
+  type CommandOutputsClient,
+  type FullOutputSpec,
+  type OutputFormatSpec,
+  SessionCommandError,
+} from "@/ipc/index.ts";
+
+import { type OutputRecord, RecordReader, omissionText, sizeText } from "./records.ts";
+import "./output-viewer.css";
+
+/** Lines the viewer keeps; Save has the rest. */
+const VIEW_LINES = 50_000;
+/** Most text Copy puts on the clipboard. */
+const MAX_COPY = 32 * 1024 * 1024;
+/**
+ * Most bytes handed to xterm.js and not yet parsed: it drops writes past
+ * 50 MB queued, and a long parse would hold up the live panes.
+ */
+const MAX_UNPARSED = 2 * 1024 * 1024;
+/** A row's height in pixels, about, at the viewer's font: for fitting the dialog. */
+const ROW_PX = 18;
+
+/** What is running: one Copy or Save at a time. */
+type Busy = "copy" | "text" | "raw" | undefined;
+
+type Shown =
+  | { kind: "loading" }
+  | { kind: "locked" }
+  | { kind: "gone" }
+  | { kind: "failed"; text: string }
+  | { kind: "ready"; complete: boolean; exit: number | null | undefined; clipped: boolean };
+
+interface Props {
+  client: CommandOutputsClient;
+  output: FullOutputSpec;
+  /** The command, as its block or history entry shows it. */
+  title: string;
+  /** The window's terminal settings, for the font. */
+  config?: TerminalConfig;
+  /** Puts text on the clipboard; rejects when it could not. */
+  copy: (text: string) => Promise<void>;
+  /** Opens the vault, then shows the output again. */
+  onUnlock: () => void;
+  onClose: () => void;
+}
+
+/**
+ * A command's full output, drawn as the terminal drew it, at the width it
+ * ran at. Find, Copy (up to 32 MiB of text), and Save as text or as a
+ * terminal log. Reading needs the vault open.
+ */
+export function OutputViewer({
+  client,
+  output,
+  title,
+  config = DEFAULT_TERMINAL_CONFIG,
+  copy,
+  onUnlock,
+  onClose,
+}: Props) {
+  const host = useRef<HTMLDivElement>(null);
+  const screen = useRef<HTMLElement>(null);
+  const lockedState = useRef<HTMLDivElement>(null);
+  const findField = useRef<HTMLInputElement>(null);
+  const search = useRef<SearchAddon | undefined>(undefined);
+  const terminal = useRef<Terminal | undefined>(undefined);
+  const [shown, setShown] = useState<Shown>({ kind: "loading" });
+  const [find, setFind] = useState("");
+  const [noMatch, setNoMatch] = useState(false);
+  const [said, setSaid] = useState("");
+  const [busy, setBusy] = useState<Busy>(undefined);
+  const [error, setError] = useState("");
+  const fontFamily = fontStack(config.font);
+  const fontSize = config.size;
+
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return undefined;
+    const term = new Terminal({
+      cols: 80,
+      rows: 24,
+      scrollback: VIEW_LINES,
+      disableStdin: true,
+      cursorBlink: false,
+      cursorInactiveStyle: "none",
+      allowProposedApi: true,
+      fontFamily,
+      fontSize,
+      theme: themeFrom(element),
+      // Kept output is a record, not a session: its links open nothing.
+      linkHandler: { activate: () => {}, allowNonHttpProtocols: false },
+    });
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = "11";
+    hardenParser(term);
+    const finder = new SearchAddon();
+    term.loadAddon(finder);
+    search.current = finder;
+    terminal.current = term;
+    term.open(element);
+    // As many rows as the dialog has room for; the lines above scroll.
+    const fit = (rows: number) =>
+      Math.max(4, Math.min(rows, Math.floor((window.innerHeight * 0.55) / ROW_PX)));
+    let alive = true;
+    const reader = new RecordReader();
+    /**
+     * Records read and not yet given to the terminal, in order, from
+     * `head`: taking one is O(1), where `shift` would copy the rest.
+     */
+    let queue: OutputRecord[] = [];
+    let head = 0;
+    const take = () => {
+      head += 1;
+      // Drops what was taken once it is most of the array.
+      if (head >= 1024 && head * 2 >= queue.length) {
+        queue = queue.slice(head);
+        head = 0;
+      }
+    };
+    let unparsed = 0;
+    let exit: number | null | undefined;
+    /** Whether the read ended whole; unset until it ends. */
+    let ended: boolean | undefined;
+    const fail = (failure: unknown) => {
+      if (!alive) return;
+      alive = false;
+      queue = [];
+      head = 0;
+      if (failure instanceof SessionCommandError && failure.code === "vault_locked")
+        setShown({ kind: "locked" });
+      else if (failure instanceof SessionCommandError && failure.code === "not_found")
+        setShown({ kind: "gone" });
+      else setShown({ kind: "failed", text: messageOf(failure) });
+    };
+    const finish = () => {
+      alive = false;
+      setShown({
+        kind: "ready",
+        complete: ended === true,
+        exit,
+        clipped: term.buffer.active.length >= VIEW_LINES + term.rows,
+      });
+      term.scrollToTop();
+    };
+    const written = (length: number) => () => {
+      unparsed -= length;
+      pump();
+    };
+    /**
+     * Gives the terminal what it may take: output while under the bound,
+     * and a size only once the output before it is parsed, so each part
+     * is drawn at the width it ran at.
+     */
+    const pump = () => {
+      if (!alive) return;
+      for (let record = queue[head]; record; record = queue[head]) {
+        if (record.kind === "bytes") {
+          if (unparsed > 0 && unparsed + record.bytes.length > MAX_UNPARSED) return;
+          take();
+          unparsed += record.bytes.length;
+          term.write(record.bytes, written(record.bytes.length));
+          continue;
+        }
+        if ((record.kind === "begin" || record.kind === "resize") && unparsed > 0) return;
+        take();
+        switch (record.kind) {
+          case "begin":
+            term.resize(Math.max(2, record.cols), fit(record.rows));
+            break;
+          case "resize":
+            // Of sizes with no output between them, only the last is drawn at.
+            if (queue[head]?.kind !== "resize") term.resize(Math.max(2, record.cols), term.rows);
+            break;
+          case "omitted": {
+            const note = `\u001b[0m\r\n\u001b[2m${omissionText(record.why, record.bytes)}\u001b[0m\r\n`;
+            unparsed += note.length;
+            term.write(note, written(note.length));
+            break;
+          }
+          case "end":
+            exit = record.exit;
+            break;
+        }
+      }
+      if (unparsed === 0 && ended !== undefined) finish();
+    };
+    setShown({ kind: "loading" });
+    client
+      .read(output.id, "records", (chunk) => {
+        if (!alive) return;
+        try {
+          reader.push(chunk, queue);
+        } catch (failure) {
+          fail(failure);
+          return;
+        }
+        pump();
+      })
+      .then((complete) => {
+        if (!alive) return;
+        ended = complete;
+        pump();
+      }, fail);
+    return () => {
+      alive = false;
+      queue = [];
+      head = 0;
+      search.current = undefined;
+      terminal.current = undefined;
+      term.dispose();
+    };
+  }, [client, output.id, fontFamily, fontSize]);
+
+  const ready = shown.kind === "ready";
+  const locked = shown.kind === "locked";
+  useEffect(() => {
+    // The keys go where there is something to do: Find once drawn, Unlock when locked.
+    if (ready) findField.current?.focus();
+    if (locked) lockedState.current?.querySelector("button")?.focus();
+  }, [ready, locked]);
+
+  /** Says `text` to a screen reader, again even when it is what was said last. */
+  const say = (text: string) => {
+    setSaid("");
+    // After the clear has rendered: an update batched with it would not
+    // change the text, and nothing would be announced.
+    setTimeout(() => setSaid(text), 60);
+  };
+
+  const readAll = async (
+    format: OutputFormatSpec,
+  ): Promise<{ chunks: Uint8Array<ArrayBuffer>[]; complete: boolean }> => {
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    const complete = await client.read(output.id, format, (chunk) => chunks.push(chunk));
+    return { chunks, complete };
+  };
+
+  /** Runs one Copy or Save at a time, and says what went wrong. */
+  const act = async (what: Exclude<Busy, undefined>, work: () => Promise<string>) => {
+    if (busy) return;
+    setBusy(what);
+    setError("");
+    try {
+      say(await work());
+    } catch (failure) {
+      if (failure instanceof SessionCommandError && failure.code === "vault_locked") onUnlock();
+      else setError(messageOf(failure));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const copyText = () =>
+    act("copy", async () => {
+      const { chunks, complete } = await readAll("text");
+      const decoder = new TextDecoder();
+      await copy(
+        chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("") + decoder.decode(),
+      );
+      return complete ? "Copied output" : "Copied output; it ends early";
+    });
+
+  const save = (format: "text" | "raw") =>
+    act(format, async () => {
+      const { chunks, complete } = await readAll(format);
+      const url = URL.createObjectURL(
+        new Blob(chunks, { type: format === "text" ? "text/plain" : "application/octet-stream" }),
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${fileName(title)}-${output.id.slice(0, 8)}.${format === "text" ? "txt" : "log"}`;
+      link.click();
+      // The download reads the blob after the click returns.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return complete ? "Saved output" : "Saved output; it ends early";
+    });
+
+  const findNext = (back: boolean) => {
+    if (!find) return;
+    const options = { caseSensitive: false };
+    const found = back
+      ? search.current?.findPrevious(find, options)
+      : search.current?.findNext(find, options);
+    setNoMatch(!found);
+    if (!found) say("No match");
+    else showSelection();
+  };
+
+  /** Scrolls a wide output sideways to the match Find selected. */
+  const showSelection = () => {
+    const term = terminal.current;
+    const box = screen.current;
+    const at = term?.getSelectionPosition();
+    if (!term || !box || !at || !host.current) return;
+    const cell = host.current.scrollWidth / term.cols;
+    const left = at.start.x * cell;
+    const right = (at.end.y === at.start.y ? at.end.x : term.cols) * cell;
+    if (left >= box.scrollLeft && right <= box.scrollLeft + box.clientWidth) return;
+    box.scrollLeft = Math.max(0, left - box.clientWidth / 3);
+  };
+
+  // A float on the wire, which specta allows to be null.
+  const bytes = output.bytes ?? 0;
+  const meta = [sizeText(bytes)];
+  if (ready && shown.exit !== undefined && shown.exit !== null) meta.push(`exit ${shown.exit}`);
+  if (output.cut) meta.push("some left out");
+  if (ready && !shown.complete) meta.push("ended early");
+  if (ready && shown.clipped) meta.push(`last ${VIEW_LINES.toLocaleString()} lines shown`);
+  return (
+    <Dialog
+      size="lg"
+      title={<code className="tm-ov-title">{title || "Command output"}</code>}
+      label="Command output"
+      onClose={onClose}
+    >
+      <div className="tm-tt-bar">
+        <span className="tm-tt-search">
+          <Search />
+          <input
+            ref={findField}
+            type="search"
+            aria-label="Find in output"
+            placeholder="Find"
+            className="tm-input"
+            spellCheck={false}
+            value={find}
+            disabled={!ready}
+            onChange={(event) => {
+              setFind(event.target.value);
+              setNoMatch(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+              findNext(event.shiftKey);
+            }}
+          />
+        </span>
+        <IconButton
+          size="sm"
+          label="Previous match"
+          icon={<ArrowUp />}
+          disabled={!ready || !find}
+          onClick={() => findNext(true)}
+        />
+        <IconButton
+          size="sm"
+          label="Next match"
+          icon={<ArrowDown />}
+          disabled={!ready || !find}
+          onClick={() => findNext(false)}
+        />
+        {noMatch && <span className="tm-ov-nomatch">No match</span>}
+        <span className="tm-tt-push" />
+        <IconButton
+          size="sm"
+          label="Copy output"
+          icon={busy === "copy" ? <Spinner /> : <Copy />}
+          aria-busy={busy === "copy" || undefined}
+          disabled={!ready || busy !== undefined || bytes > MAX_COPY}
+          {...(bytes > MAX_COPY ? { reason: "Too large to copy; save it instead" } : {})}
+          onClick={() => void copyText()}
+        />
+        <Button
+          size="sm"
+          icon={<Download />}
+          busy={busy === "text"}
+          disabled={!ready || (busy !== undefined && busy !== "text")}
+          onClick={() => void save("text")}
+        >
+          Save text
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          busy={busy === "raw"}
+          disabled={!ready || (busy !== undefined && busy !== "raw")}
+          onClick={() => void save("raw")}
+        >
+          Save log
+        </Button>
+      </div>
+      {(ready || shown.kind === "loading") && <p className="tm-ov-meta">{meta.join(" · ")}</p>}
+      {error && (
+        <p role="alert" className="tm-tt-error">
+          {error}
+        </p>
+      )}
+      <section
+        ref={screen}
+        className="tm-ov-screen"
+        aria-label="Output"
+        // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- the keys scroll an output wider than the dialog
+        tabIndex={0}
+        hidden={!ready && shown.kind !== "loading"}
+      >
+        <div ref={host} />
+      </section>
+      {shown.kind === "loading" && <p className="tm-tt-hint">Loading…</p>}
+      {shown.kind === "locked" && (
+        <div ref={lockedState} className="tm-tt-empty">
+          <Locked />
+          <p>Full output is encrypted with the vault.</p>
+          <Button variant="primary" icon={<KeyMark />} onClick={onUnlock}>
+            Unlock the vault
+          </Button>
+        </div>
+      )}
+      {shown.kind === "gone" && <p className="tm-tt-hint">Full output no longer kept.</p>}
+      {shown.kind === "failed" && (
+        <p role="alert" className="tm-tt-error">
+          {shown.text}
+        </p>
+      )}
+      <output aria-live="polite" className="sr-only">
+        {said}
+      </output>
+    </Dialog>
+  );
+}
+
+/** A file name from the command: letters, digits, dots and dashes. */
+function fileName(title: string): string {
+  return title.replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 60) || "output";
+}

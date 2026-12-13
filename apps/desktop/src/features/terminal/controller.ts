@@ -58,7 +58,8 @@ import { sanitizeTitle } from "./title.ts";
 import { ForegroundWatch } from "./foreground.ts";
 import { BlockTracker, type CommandBlock, lastLine, placeOf, runTime } from "./command-blocks.ts";
 
-import { ShellMarks } from "./shell-marks.ts";
+import { MarkCounter, ShellMarks } from "./shell-marks.ts";
+import type { FullOutputSpec } from "@/ipc/command-outputs.ts";
 import {
   historySuffix,
   suggestionWord,
@@ -165,10 +166,16 @@ export interface BlockView {
   readonly time: string | undefined;
   readonly exit: number | undefined;
   readonly hasOutput: boolean;
+  /** The command's whole output, kept with its history entry. */
+  readonly fullOutput?: FullOutputSpec;
 }
 
 /** Pane kinds that run a shell, whose marked commands form blocks. */
 const SHELL_KINDS: ReadonlySet<SessionSpec["kind"]> = new Set(["local", "host", "mosh", "telnet"]);
+/** Pane kinds whose commands' full output may be kept (ADR 0048); the backend decides. */
+const OUTPUT_KINDS: ReadonlySet<SessionSpec["kind"]> = new Set(["local", "host", "telnet"]);
+/** Kept outputs a pane remembers for its blocks, as many as it keeps blocks. */
+const MAX_KEPT_OUTPUTS = 500;
 
 export interface CompletionState {
   items: Suggestion[];
@@ -676,6 +683,18 @@ export class TerminalController {
   getTaskPortConflict = this.#taskPorts.getNotice;
   /** Commands and their output, from the same marks. */
   readonly #blocks: BlockTracker;
+  /**
+   * Numbers the session's commands from its first byte, whatever the
+   * settings, as the backend does: a recorded command claims its full
+   * output by this number (ADR 0048). Made anew with each session.
+   */
+  #outputCounter = new MarkCounter();
+  /** The open whose session ended with output xterm had not read: the recorder flushes once it has. */
+  #flushWaits: number | undefined;
+  /** Each kept full output, by the open it came from and its command's number. */
+  readonly #keptOutputs = new Map<string, FullOutputSpec>();
+  readonly #watchOutputs: ((session: number, size: GridSize) => void) | undefined;
+  readonly #openOutput: ((output: FullOutputSpec, title: string) => void) | undefined;
   /** The id of the block a jump chose. */
   #chosen: number | undefined;
   readonly #chosenListeners = new Set<() => void>();
@@ -838,8 +857,17 @@ export class TerminalController {
       output?: OutputScheduler;
       /** Whether the saved host behind this terminal is tagged `prod`. */
       prod?: ProdMark;
-      /** Where the commands this terminal runs are recorded. */
-      beginRecord?: () => ((entry: RecordedCommand) => void) | undefined;
+      /**
+       * Where the commands this terminal runs are recorded; a record answers
+       * with the command's full output when it was kept.
+       */
+      beginRecord?: () =>
+        | ((entry: RecordedCommand) => Promise<FullOutputSpec | null> | void)
+        | undefined;
+      /** Asks the backend to keep this session's commands' full output. */
+      watchOutputs?: (session: number, size: GridSize) => void;
+      /** Shows a command's full output. */
+      openOutput?: (output: FullOutputSpec, title: string) => void;
       /** The highlight rules for this pane's host, or the defaults. */
       highlights?: HighlightSource;
       /** The trigger rules for this pane's host, and what to do when one fires. */
@@ -928,6 +956,8 @@ export class TerminalController {
       ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
       : undefined;
     this.#reattach = options.reattach;
+    this.#watchOutputs = options.watchOutputs;
+    this.#openOutput = options.openOutput;
     this.#retryByKey = options.retryByKey;
     this.#mayReattach = options.mayReattach;
     this.#specChanged = options.specChanged;
@@ -974,6 +1004,10 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          if (this.#flushWaits === this.#openEpoch && this.outputSettled) {
+            this.#flushWaits = undefined;
+            this.#recorder?.flush();
+          }
           // A short-lived process can report exit before xterm finishes its diagnostic.
           if (
             this.#status.kind === "exited" &&
@@ -1087,7 +1121,7 @@ export class TerminalController {
       ? new CommandRecorder({
           screen: () => this.terminal.buffer.active,
           mark: () => this.terminal.registerMarker(0),
-          beginRecord,
+          beginRecord: () => this.#beginRecord(beginRecord),
           now: () => Date.now(),
         })
       : undefined;
@@ -1201,6 +1235,9 @@ export class TerminalController {
       return false;
     });
     this.terminal.parser.registerOscHandler(133, (data) => {
+      // Counted whatever the settings, from the session's first byte, as the
+      // backend counts them; output from an earlier session is not this one's.
+      const segment = this.#parsingCurrentOutput() ? this.#outputCounter.handle(data) : undefined;
       // Shell integration off for this session: its marks mean nothing here.
       if (!this.#config.shellIntegration) return false;
       if (this.#parsingCurrentOutput()) {
@@ -1239,11 +1276,13 @@ export class TerminalController {
           this.#nextDirectory = undefined;
         }
         if (SHELL_KINDS.has(this.#spec.kind)) {
-          this.#blocks.handle(data, this.#promptDirectory?.path);
+          const outputKey =
+            segment?.kind === "begin" ? `${this.#openEpoch}:${segment.ordinal}` : undefined;
+          this.#blocks.handle(data, this.#promptDirectory?.path, outputKey);
           this.#notify();
         }
       }
-      this.#recorder?.shellMark(data);
+      this.#recorder?.shellMark(data, segment);
       // A new prompt waits for input; a command that ended with a
       // non-zero status failed.
       if (data === "A" || data.startsWith("A;")) this.#mark("waiting");
@@ -3280,9 +3319,66 @@ export class TerminalController {
     return block && this.#view(block);
   }
 
+  /**
+   * The record a command goes to, which learns the command's full output
+   * when it was kept: blocks of this open offer it.
+   */
+  #beginRecord(
+    begin: () => ((entry: RecordedCommand) => Promise<FullOutputSpec | null> | void) | undefined,
+  ): ((entry: RecordedCommand) => void) | undefined {
+    const record = begin();
+    if (!record) return undefined;
+    const epoch = this.#openEpoch;
+    return (entry) => {
+      const kept = record(entry);
+      const ordinal = entry.mark?.ordinal;
+      if (ordinal === undefined || !kept) return;
+      void kept.then(
+        (output) => {
+          if (output && !this.#disposed) this.#keepOutput(`${epoch}:${ordinal}`, output);
+        },
+        () => {},
+      );
+    };
+  }
+
+  #keepOutput(key: string, output: FullOutputSpec): void {
+    this.#keptOutputs.set(key, output);
+    for (const old of this.#keptOutputs.keys()) {
+      if (this.#keptOutputs.size <= MAX_KEPT_OUTPUTS) break;
+      this.#keptOutputs.delete(old);
+    }
+    this.#notify();
+  }
+
+  /** Shows block `id`'s full output, when it was kept. */
+  openBlockOutput(id: number): void {
+    const block = this.#blocks.blocks.find((b) => b.id === id);
+    const output = block?.outputKey && this.#keptOutputs.get(block.outputKey);
+    if (!block || !output) return;
+    const title = this.#blockText(id, "command")?.split("\n")[0] ?? "";
+    this.#openOutput?.(output, title);
+  }
+
+  /**
+   * The command a keyboard copy would take, when its full output was kept;
+   * else the last one whose was.
+   */
+  get outputTarget(): BlockView | undefined {
+    const target = this.copyTarget;
+    if (target?.fullOutput) return target;
+    if (!SHELL_KINDS.has(this.#spec.kind)) return undefined;
+    const block = this.#blocks.blocks.findLast(
+      (b) => b.outputKey !== undefined && this.#keptOutputs.has(b.outputKey),
+    );
+    return block && this.#view(block);
+  }
+
   #view(block: CommandBlock): BlockView {
     const first = block.command.line;
+    const fullOutput = block.outputKey ? this.#keptOutputs.get(block.outputKey) : undefined;
     return {
+      ...(fullOutput ? { fullOutput } : {}),
       id: block.id,
       firstRow: first - this.terminal.buffer.active.viewportY,
       rows: lastLine(block) - first + 1,
@@ -3789,7 +3885,7 @@ export class TerminalController {
     this.#highlighter?.dispose();
     this.#watcher?.dispose();
     // A tab closed with a command running keeps what it printed so far.
-    this.#recorder?.flush();
+    this.#recorder?.flush({ parsed: this.#flushWaits === undefined && this.outputSettled });
     this.#recorder?.dispose();
     this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
@@ -3864,6 +3960,9 @@ export class TerminalController {
     this.#initialDirectoryHost = undefined;
     this.#nextDirectory = undefined;
     this.#promptDirectory = undefined;
+    // A session that ended with output unread: its last command claims nothing.
+    if (this.#flushWaits !== undefined) this.#recorder?.flush({ parsed: false });
+    this.#flushWaits = undefined;
     const epoch = ++this.#openEpoch;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
     /** This session already ended, perhaps before `open` returned. */
@@ -3874,8 +3973,9 @@ export class TerminalController {
     });
     this.#sentSize = { cols: this.terminal.cols, rows: this.terminal.rows };
     // The backend counts output per session, from its first byte, which
-    // may be parsed before `open` returns.
+    // may be parsed before `open` returns; and numbers its commands so.
     this.#parsedBytes = 0;
+    this.#outputCounter = new MarkCounter();
     this.agentReady = false;
     this.agentResponded = false;
     this.#awaitingAgentResponse = false;
@@ -3947,7 +4047,10 @@ export class TerminalController {
           this.#session = undefined;
           this.#foreground?.reset();
           this.#clipboardSkipped = undefined;
-          this.#recorder?.flush();
+          // The last command ends where the session's output does, once
+          // xterm has read it all: its end mark may still be queued.
+          if (this.outputSettled) this.#recorder?.flush();
+          else this.#flushWaits = epoch;
           if (
             lost &&
             (this.#savedLinkHost ||
@@ -4016,6 +4119,10 @@ export class TerminalController {
         }
         this.#lastAttachedTmuxPane = opened.tmuxPane;
         this.#session = opened;
+        if (OUTPUT_KINDS.has(this.#spec.kind)) {
+          const size = this.#sentSize ?? { cols: this.terminal.cols, rows: this.terminal.rows };
+          this.#watchOutputs?.(opened.id, size);
+        }
         void this.#drainClipboard(opened.id);
         this.#settleOpened?.(opened);
         // A new client: the link counts as down only from here on.
@@ -4420,7 +4527,8 @@ export class TerminalController {
   }
 }
 
-function themeFrom(element: HTMLElement): ITheme {
+/** The terminal colours the page's tokens set, as `element` inherits them. */
+export function themeFrom(element: HTMLElement): ITheme {
   const style = getComputedStyle(element);
   const read = (name: string) => style.getPropertyValue(name).trim() || undefined;
   const theme: ITheme = {};

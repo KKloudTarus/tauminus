@@ -46,6 +46,7 @@ export type Action =
   | "terminal.nextCommand"
   | "terminal.copyCommand"
   | "terminal.copyOutput"
+  | "terminal.openOutput"
   | "terminal.zoomIn"
   | "terminal.zoomOut"
   | "terminal.zoomReset"
@@ -112,6 +113,7 @@ export const ACTIONS: readonly Action[] = [
   "terminal.nextCommand",
   "terminal.copyCommand",
   "terminal.copyOutput",
+  "terminal.openOutput",
   "terminal.zoomIn",
   "terminal.zoomOut",
   "terminal.zoomReset",
@@ -186,6 +188,7 @@ const OTHER: Bindings = {
   "terminal.nextCommand": ["ctrl+arrowdown"],
   "terminal.copyCommand": [],
   "terminal.copyOutput": [],
+  "terminal.openOutput": [],
   "terminal.zoomIn": ["ctrl+equal"],
   "terminal.zoomOut": ["ctrl+minus"],
   "terminal.zoomReset": ["ctrl+0"],
@@ -256,6 +259,7 @@ const MAC: Bindings = {
   "terminal.nextCommand": ["meta+arrowdown"],
   "terminal.copyCommand": [],
   "terminal.copyOutput": [],
+  "terminal.openOutput": [],
   "terminal.zoomIn": ["meta+equal"],
   "terminal.zoomOut": ["meta+minus"],
   "terminal.zoomReset": ["meta+0"],

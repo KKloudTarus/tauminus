@@ -4,6 +4,7 @@
 // The history in memory for end-to-end tests, following the shared fake
 // vault: searching needs it open, as the real one does.
 
+import { fakeClaimOutput, fakeDiscardOutput, fakeOutputKept } from "./fake-command-outputs.ts";
 import { sharedFakeVault } from "./fake-vault.ts";
 import type { HistoryClient, HistoryHitSpec } from "./history.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -44,7 +45,16 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
         .map((r) => r.command);
     },
     async record(entry) {
-      if (!enabled() || !entry.command.trim()) return { recorded: "dropped", fullOutput: null };
+      const terminal = entry.terminal ?? null;
+      const marked = terminal !== null && entry.mark ? entry.mark : null;
+      if (!enabled() || !entry.command.trim()) {
+        if (terminal !== null && marked) fakeDiscardOutput(terminal, marked.ordinal);
+        return { recorded: "dropped", fullOutput: null };
+      }
+      const fullOutput =
+        terminal !== null && marked
+          ? fakeClaimOutput(terminal, marked.ordinal, marked.exit ?? null)
+          : null;
       rows.push({
         id: next++,
         host: entry.host ?? null,
@@ -56,9 +66,9 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
         command: entry.command.trim(),
         output: entry.output ?? "",
         snippet: "",
-        fullOutput: null,
+        fullOutput,
       });
-      return { recorded: sharedFakeVault().unlocked() ? "stored" : "sealed", fullOutput: null };
+      return { recorded: sharedFakeVault().unlocked() ? "stored" : "sealed", fullOutput };
     },
     async search(query) {
       open();
@@ -88,7 +98,10 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
           exit: row.exit,
           command: row.command,
           snippet: mark(row.output, words),
-          fullOutput: row.fullOutput,
+          fullOutput: row.fullOutput && {
+            ...row.fullOutput,
+            kept: fakeOutputKept(row.fullOutput.id),
+          },
         }));
     },
     async output(id) {
