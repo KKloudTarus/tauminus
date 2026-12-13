@@ -3130,6 +3130,28 @@ mod cancellation_tests {
             ] {
                 repo.git(args).await;
             }
+            // The machine's filter drivers, such as the one git-lfs puts in
+            // CI's system config, are off here as in a repository that
+            // turns them off: an active one changes what Git changes check.
+            let machine = Command::new("git")
+                .arg("-C")
+                .arg(&repo.0)
+                .args(["config", "--name-only", "--get-regexp", r"^filter\."])
+                .output()
+                .await
+                .unwrap();
+            let names = String::from_utf8(machine.stdout).unwrap();
+            let drivers = names
+                .lines()
+                .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+                .map(|(driver, _)| driver.to_owned())
+                .collect::<std::collections::BTreeSet<_>>();
+            for driver in drivers {
+                for (key, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+                    let key = format!("filter.{driver}.{key}");
+                    repo.git(&["config", &key, value]).await;
+                }
+            }
             repo
         }
 
