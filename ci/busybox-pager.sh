@@ -4,11 +4,17 @@
 
 # Run the same host-side pager on the applets supplied by BusyBox.
 set -eu
+# What this script makes must be closed to the group and to others, as the
+# pager requires of a reader's directory. Under `sudo -u` Ubuntu's PAM sets
+# the umask to 002 (pam_umask, one private group per user), which leaves them
+# group-writable, and the pager rightly refuses them.
+umask 022
+fail() { printf 'busybox-pager: %s\n' "$1" >&2; exit 1; }
 src=$(cd "$(dirname "$0")/../apps/desktop/src/app" && pwd)
 # BusyBox's own shell (as in the chroot of busybox-pager-symlink.sh) answers
 # `command -v busybox` with the bare applet name, so the path can be given.
 box=${TAUMINUS_BUSYBOX:-$(command -v busybox)}
-case "$box" in /*) ;; *) echo 'Set TAUMINUS_BUSYBOX to the path of busybox' >&2; exit 1 ;; esac
+case "$box" in /*) ;; *) fail "set TAUMINUS_BUSYBOX to the path of busybox (found '$box')" ;; esac
 scratch=$(mktemp -d)
 home="$scratch/home"
 if [ "${1:-}" = --noexec-home ]; then home=$(mktemp -d /var/tmp/tauminus-test.XXXXXXXX); fi
@@ -25,7 +31,7 @@ case "$(uname -m)" in
     i[3-6]86) arch=x86 ;;
     armv7l|armv8l) arch=armv7 ;;
     armv6l) arch=armhf ;;
-    *) echo 'Unsupported test architecture' >&2; exit 1 ;;
+    *) fail "unsupported test architecture $(uname -m)" ;;
 esac
 asset="$src/pager-native/linux-$arch.bin"
 digest=$(sha256sum < "$asset")
@@ -33,33 +39,36 @@ digest=${digest%% *}
 cat "$src/pager-location.sh" "$src/../../src-tauri/src/inspector/pager-install.sh" > "$scratch/install.sh"
 size=$(wc -c < "$asset")
 install_reader() {
-    PATH="$scratch/bin" HOME="$home" "$box" sh "$scratch/install.sh" "$digest" "$size" < "$asset"
+    PATH="$scratch/bin" HOME="$home" "$box" sh "$scratch/install.sh" "$digest" "$size" < "$asset" ||
+        fail "installing the reader failed ($1)"
 }
 if [ "${1:-}" = --noexec-home ]; then
     cached="/tmp/.tauminus-pager-$(id -u)/.tauminus-pager-$digest"
     # This variant runs on fresh private mounts and removes only its own cache.
-    test ! -e "$cached" && test ! -L "$cached" || exit 1
-    install_reader
-    cmp "$asset" "$cached"
-    test ! -e "$home/.tauminus-pager-$digest"
+    if test -e "$cached" || test -L "$cached"; then fail "$cached exists before the test"; fi
+    install_reader 'noexec home'
+    cmp -s "$asset" "$cached" || fail "the reader is not at $cached"
+    test ! -e "$home/.tauminus-pager-$digest" || fail 'the reader was installed in the noexec home'
     # Also prepare with a valid reader cached before the home became noexec.
     cp "$asset" "$home/.tauminus-pager-$digest"
     chmod 700 "$home/.tauminus-pager-$digest"
     rm "$cached"
-    install_reader
-    cmp "$asset" "$cached"
+    install_reader 'noexec home holding a reader'
+    cmp -s "$asset" "$cached" || fail "the reader is not at $cached after a cached one in the home"
 else
-    install_reader
-    cmp "$asset" "$home/.tauminus-pager-$digest"
+    install_reader home
+    cmp -s "$asset" "$home/.tauminus-pager-$digest" || fail 'the reader is not in the home'
 fi
 mkdir -p "$scratch/shared/child"
 chmod 0777 "$scratch/shared"
-PATH="$scratch/bin" "$box" sh -ec '
-    . "$1"
-    if reader_dir "$2" >/dev/null; then exit 1; fi
-    chmod 1777 "$3"
-    reader_dir "$2" >/dev/null
-' sh "$src/pager-location.sh" "$scratch/shared/child" "$scratch/shared"
+reader_dir_ok() {
+    PATH="$scratch/bin" "$box" sh -c '. "$1"; reader_dir "$2" >/dev/null' sh "$src/pager-location.sh" "$1"
+}
+if reader_dir_ok "$scratch/shared/child"; then
+    fail 'a reader directory below a directory anyone can write was accepted'
+fi
+chmod 1777 "$scratch/shared"
+reader_dir_ok "$scratch/shared/child" || fail 'a reader directory below a sticky directory was refused'
 dd if=/dev/zero of="$scratch/project/data" bs=65536 count=1 2>/dev/null
 printf 'end of fixture' >> "$scratch/project/data"
 ln -s data "$scratch/project/alias"
@@ -89,11 +98,11 @@ page() {
         printf %s "$1" | awk "$2" | sh -c '\''printf %b "$(cat)"'\'' | gzip -dc | sh -s -- "$3" "$4" "$5"
     ' sh "$program" "$decoder" "$root" "$file" "$digest"
 }
-page alias > "$scratch/output"
-cmp "$scratch/project/data" "$scratch/output"
+page alias > "$scratch/output" || fail 'paging the fixture through a link failed'
+cmp -s "$scratch/project/data" "$scratch/output" || fail 'the paged fixture differs from the file'
 printf '# test fixture\nAGE-SECRET-KEY-FIXTURE\n' > "$scratch/project/header"
-if page header > "$scratch/output"; then exit 1; fi
-test ! -s "$scratch/output"
+if page header > "$scratch/output"; then fail 'a file with a private key header was paged'; fi
+test ! -s "$scratch/output" || fail 'a file with a private key header wrote output'
 ln -s "$scratch/output" "$scratch/project/outside"
-if page outside > "$scratch/output"; then exit 1; fi
-test ! -s "$scratch/output"
+if page outside > "$scratch/output"; then fail 'a link out of the project was paged'; fi
+test ! -s "$scratch/output" || fail 'a link out of the project wrote output'

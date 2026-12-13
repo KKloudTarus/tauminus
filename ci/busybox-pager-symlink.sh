@@ -21,4 +21,5 @@ cp ci/busybox-pager.sh "$root/ci/"
 cp apps/desktop/src/app/pager-location.sh apps/desktop/src/app/file-pager.sh "$root/apps/desktop/src/app/"
 cp apps/desktop/src/app/pager-native/linux-*.bin "$root/apps/desktop/src/app/pager-native/"
 cp apps/desktop/src-tauri/src/inspector/pager-install.sh "$root/apps/desktop/src-tauri/src/inspector/"
-chroot --userspec=65534:65534 "$root" /bin/sh -c 'TAUMINUS_BUSYBOX=/bin/busybox exec /bin/sh /ci/busybox-pager.sh'
+chroot --userspec=65534:65534 "$root" /bin/sh -c 'TAUMINUS_BUSYBOX=/bin/busybox exec /bin/sh /ci/busybox-pager.sh' ||
+    { echo 'busybox-pager-symlink: the pager run with /tmp as a link failed' >&2; exit 1; }
