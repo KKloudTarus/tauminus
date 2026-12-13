@@ -77,6 +77,12 @@ interface Cut {
   to: Marker | undefined;
 }
 
+interface Excerpt {
+  text: string;
+  /** Tab close still excludes the unfinished cursor line, even after D. */
+  beforeCursor: number | undefined;
+}
+
 interface Running {
   record: (entry: RecordedCommand) => void;
   command: string;
@@ -87,8 +93,8 @@ interface Running {
   startedMs: number;
   /** Where the shell said the output starts (OSC 133;C), when it says. */
   outputMarker: Marker | undefined;
-  /** Output through a final line without a newline, used only on session exit. */
-  exitOutput?: string;
+  /** The first D fixes the excerpt before a prompt or more output can redraw it. */
+  completed?: Excerpt;
   /** Text typed into the running program, kept out of its output. */
   cuts: Cut[];
 }
@@ -145,7 +151,14 @@ export class CommandRecorder {
     if (data === INTERRUPT) {
       // At a prompt, Ctrl+C drops the line, and the command before it is
       // done; while a command runs, it stops it, and its output goes on.
-      if (this.#atShellPrompt(screen)) this.#finish(screen, lineStart(screen));
+      if (this.#running && this.#atShellPrompt(screen)) {
+        this.#finish(screen);
+      } else if (this.#anchor && this.#running) {
+        // The echo can arrive even after Ctrl+C. Give its marker to the cut
+        // before forgetting the draft, just as on Enter in a running program.
+        this.#cut(this.#anchor);
+        this.#anchor = undefined;
+      }
       this.#forget();
       return;
     }
@@ -195,7 +208,7 @@ export class CommandRecorder {
         }
         this.#atPrompt = false;
         // A new prompt: what ran before has finished printing.
-        if (screen.type === "normal") this.#finish(screen, lineStart(screen));
+        if (screen.type === "normal") this.#finish(screen);
         this.#forget();
         break;
       case "B":
@@ -213,18 +226,25 @@ export class CommandRecorder {
       case "D": {
         // C and D alone prove no prompt marks: only A and B switch over.
         const running = this.#running;
-        if (!running || !/^D(?:;|$)/u.test(data)) break;
+        if (!running || running.completed || !/^D(?:;|$)/u.test(data)) break;
         const code = /^D;(-?\d{1,9})/u.exec(data)?.[1];
         if (code !== undefined) running.exit = Number(code);
-        // A prompt can overwrite this row before exit. Keep only the cells
-        // before D, with the usual cuts, and never an unsubmitted answer.
-        if (screen.type === "normal" && screen.cursorX > 0 && !this.#anchor) {
-          running.exitOutput ??= this.#output(
-            running,
-            screen,
-            screen.baseY + screen.cursorY + 1,
-            screen.cursorX,
-          );
+        if (screen.type === "normal") {
+          const row = screen.baseY + screen.cursorY;
+          // A shell sending only status can already be back at its prompt.
+          const prompt =
+            !running.outputMarker &&
+            !this.#integrated &&
+            !this.#anchor &&
+            screen.cursorX > 0 &&
+            screen.getLine(row)?.translateToString(true, 0, screen.cursorX) ===
+              this.#lastPrompt?.trimEnd();
+          running.completed =
+            screen.cursorX > 0 && !this.#anchor && !prompt
+              ? this.#output(running, screen, row + 1, screen.cursorX)
+              : this.#output(running, screen, row);
+          // An unanswered question belongs to this command, not the next prompt.
+          this.#forget();
         }
         break;
       }
@@ -238,15 +258,19 @@ export class CommandRecorder {
     if (this.#disposed) return;
     const screen = this.#host.screen();
     if (screen.type === "normal") {
-      if (reason === "exit" && this.#running?.exitOutput !== undefined) {
-        this.#record(this.#running.exitOutput);
-      } else {
-        this.#finish(screen, lineStart(screen));
-      }
+      const completed = this.#running?.completed;
+      if (reason === "dispose" && completed) {
+        this.#record(completed.text.slice(0, completed.beforeCursor).trimEnd());
+      } else this.#finish(screen);
     } else {
       this.#drop(this.#running);
     }
     this.#running = undefined;
+    // A retry can open a shell without integration or a different prompt.
+    this.#forget();
+    this.#integrated = false;
+    this.#atPrompt = false;
+    this.#lastPrompt = undefined;
   }
 
   dispose(): void {
@@ -288,7 +312,8 @@ export class CommandRecorder {
   #atShellPrompt(screen: Screen): boolean {
     if (this.#integrated) return this.#atPrompt;
     const at = this.#usableAnchor(screen);
-    return isShellPrompt(promptOf(readLine(screen, at), at !== undefined));
+    const prompt = promptOf(readLine(screen, at), at !== undefined);
+    return !SECRET_PROMPT.test(prompt) && isShellPrompt(prompt) && this.#samePrompt(prompt);
   }
 
   #submit(screen: Screen): void {
@@ -316,6 +341,7 @@ export class CommandRecorder {
     // since the Enter; a REPL's prompt never goes on with a command.
     const continuation =
       running !== undefined &&
+      !running.completed &&
       !running.outputMarker &&
       !REPL_PROMPT.test(prompt.trim()) &&
       ((this.#integrated && this.#atPrompt) ||
@@ -368,10 +394,10 @@ export class CommandRecorder {
   }
 
   /** Keeps what was just typed out of the running program's output. */
-  #cut(anchor: { marker: Marker | undefined; x: number } | undefined, whole: string): void {
+  #cut(anchor: { marker: Marker | undefined; x: number } | undefined, whole = ""): void {
     const running = this.#running;
     const from = anchor?.marker;
-    if (!running) {
+    if (!running || running.completed) {
       from?.dispose();
       return;
     }
@@ -451,7 +477,7 @@ export class CommandRecorder {
     anchor?.marker?.dispose();
     this.#lastPrompt = prompt;
     const before = at ? line.anchored : "";
-    this.#finish(screen, lineStart(screen));
+    this.#finish(screen);
     lines.forEach((text, n) => {
       const raw = n === 0 ? before + text : text;
       const command = clean(raw);
@@ -478,25 +504,35 @@ export class CommandRecorder {
     });
   }
 
-  /** Records the running command with the rows before `untilRow` as output. */
-  #finish(screen: Screen, untilRow: number): void {
-    if (this.#running) this.#record(this.#output(this.#running, screen, untilRow));
+  /** Without D, the next prompt or the cursor line bounds the output. */
+  #finish(screen: Screen, untilRow?: number): void {
+    const running = this.#running;
+    if (!running) return;
+    const excerpt =
+      running.completed ?? this.#output(running, screen, untilRow ?? lineStart(screen));
+    this.#record(excerpt.text);
   }
 
-  #output(running: Running, screen: Screen, untilRow: number, endX?: number): string {
+  #output(running: Running, screen: Screen, untilRow: number, endX?: number): Excerpt {
     const from = outputStart(running);
     const cuts = running.cuts.map((cut) => ({
       from: cut.from?.line ?? -1,
       x: cut.x,
       to: cut.to?.line ?? -1,
     }));
-    const to = Math.min(untilRow, from + MAX_OUTPUT_ROWS, screen.length);
+    // The cursor can move past an unsubmitted answer before D or exit.
+    // If its marker has gone, no remaining row is known to precede it.
+    const pending = this.#anchor ? (this.#anchor.marker?.line ?? 0) : untilRow;
+    const to = Math.min(untilRow, pending, from + MAX_OUTPUT_ROWS, screen.length);
+    const cursorStart = endX === undefined ? undefined : Math.max(from, lineStart(screen));
+    let beforeCursor: number | undefined;
     const rows: string[] = [];
     let size = 0;
     // Inside a cut: its rows, and every row wrapped onto them (after a
     // resize, or with the cursor short of the end at Enter), go.
     let cutting = false;
     for (let y = from; y < to && size < MAX_OUTPUT_CHARS; y += 1) {
+      if (y === cursorStart) beforeCursor = size + rows.length;
       const row = screen.getLine(y);
       if (!row) continue;
       // A cut whose first row left the buffer covers the rows from the top.
@@ -514,15 +550,16 @@ export class CommandRecorder {
       if (cut !== undefined && y !== cut.from) continue;
       // On a cut's first row the program's prompt stays and what was typed
       // after it does not; the rest of the cut's rows go.
+      const end = y === untilRow - 1 ? endX : undefined;
       const text =
-        cut === undefined
-          ? row.translateToString(true, 0, y === untilRow - 1 ? endX : undefined)
+        cut === undefined || (end !== undefined && end < cut.x)
+          ? row.translateToString(true, 0, end)
           : `${row.translateToString(true, 0, cut.x).trimEnd()} •••`.trimStart();
       size += text.length;
       if (row.isWrapped && rows.length > 0 && cut === undefined) rows[rows.length - 1] += text;
       else rows.push(text);
     }
-    return rows.join("\n").trimEnd().slice(0, MAX_OUTPUT_CHARS);
+    return { text: rows.join("\n").trimEnd().slice(0, MAX_OUTPUT_CHARS), beforeCursor };
   }
 
   /** Frees a command's markers. */

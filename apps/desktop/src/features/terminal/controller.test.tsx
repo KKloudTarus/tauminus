@@ -132,14 +132,14 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  const recordingSessions = [
+    { kind: "local", project: "work" },
+    sshTo("box"),
+    { kind: "telnet", hostId: "box", label: "box" },
+  ] satisfies SessionSpec[];
+
   it.each(
-    (
-      [
-        { kind: "local", project: "work" },
-        sshTo("box"),
-        { kind: "telnet", hostId: "box", label: "box" },
-      ] satisfies SessionSpec[]
-    ).flatMap((spec) => [
+    recordingSessions.flatMap((spec) => [
       { spec, newline: true },
       { spec, newline: false },
     ]),
@@ -206,7 +206,56 @@ describe("TerminalController with TerminalView", () => {
     );
   });
 
-  it("drains the disconnected Telnet command before retry starts a new one", async () => {
+  it.each(
+    recordingSessions.flatMap((spec) => [
+      { spec, interrupt: true, newline: false, exit: true },
+      { spec, interrupt: true, newline: true, exit: false },
+      { spec, interrupt: false, newline: true, exit: false },
+    ]),
+  )(
+    "protects a pending $spec.kind answer at D (interrupt $interrupt, newline $newline, exit $exit)",
+    async ({ spec, interrupt, newline, exit }) => {
+      const record = vi.fn<(entry: RecordedCommand) => void>();
+      const { sessions, controller } = setup({ spec, beginRecord: () => record });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      const prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+      let total = 0;
+      const show = async (text: string) => {
+        const data = bytesOf(text);
+        total += data.length;
+        sessions.events.onOutput(data);
+        await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      };
+      await show(prompt);
+      controller.type("login\r");
+      await show("login\r\n\x1b]133;C\x07ready\r\nAPI key: ");
+      controller.type("synthetic-answer");
+      await show("synthetic-answer");
+      if (interrupt) controller.type("\x03");
+      await show((interrupt ? "^C" : "") + (newline ? "\r\n" : "") + "\x1b]133;D;130\x07");
+      expect(record).not.toHaveBeenCalled();
+      if (exit) sessions.events.onExit(130, false, total);
+      else await show("later output\r\n" + prompt);
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          command: "login",
+          output: interrupt ? "ready\nAPI key: •••" : "ready",
+          exit: 130,
+        }),
+      );
+      if (exit) return;
+      controller.type("pwd\r");
+      await show("pwd\r\n\x1b]133;C\x07/work\x1b]133;D;0\x07" + prompt);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(record).toHaveBeenLastCalledWith(
+        expect.objectContaining({ command: "pwd", output: "/work", exit: 0 }),
+      );
+    },
+  );
+
+  it.each([true, false])("drains before Telnet retry (new shell marked %s)", async (hasMarks) => {
     const entries: RecordedCommand[] = [];
     const { sessions, controller } = setup({
       spec: { kind: "telnet", hostId: "box", label: "box" },
@@ -236,18 +285,21 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     old.onOutput(bytesOf("stale data"));
     const next = sessions.events;
-    next.onOutput(prompt);
+    const nextPrompt = hasMarks ? prompt : bytesOf("$ ");
+    next.onOutput(nextPrompt);
     await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
     controller.type("date\r");
-    const result = bytesOf("date\r\n\x1b]133;C\x07new result\x1b]133;D;0\x07");
+    const result = bytesOf(
+      hasMarks ? "date\r\n\x1b]133;C\x07new result\x1b]133;D;0\x07" : "date\r\nnew result\r\n",
+    );
     next.onOutput(result);
     await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
     expect(entries).toHaveLength(1);
-    next.onExit(0, false, prompt.length + result.length);
+    next.onExit(0, false, nextPrompt.length + result.length);
     await vi.waitFor(() =>
       expect(entries).toMatchObject([
         { command: "build", output: "old result", exit: 4 },
-        { command: "date", output: "new result", exit: 0 },
+        { command: "date", output: "new result", exit: hasMarks ? 0 : null },
       ]),
     );
   });

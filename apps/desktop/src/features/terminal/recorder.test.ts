@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Marker, Screen, ScreenLine } from "./screen-line.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
@@ -398,6 +398,152 @@ describe("CommandRecorder", () => {
     recorder.shellMark("D;1");
     recorder.flush("exit");
     expect(recorded).toMatchObject([{ command: "login", output: "ready", exit: 1 }]);
+  });
+
+  it.each([
+    { newline: false, after: "", finish: "prompt" },
+    { newline: true, after: "later output\n", finish: "prompt" },
+    { newline: true, after: "later output\n", finish: "exit" },
+    { newline: true, after: "later output\n", finish: "dispose" },
+    { newline: false, after: "\n", finish: "cancel" },
+  ] as const)("ends at D before $finish (newline $newline)", ({ newline, after, finish }) => {
+    const { screen, recorder, recorded, type } = setup();
+    type("check");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("first\nlast" + (newline ? "\n" : ""));
+    recorder.shellMark("D;3");
+    screen.print(after);
+    expect(recorded).toHaveLength(0);
+    if (finish === "prompt") recorder.shellMark("A");
+    else if (finish === "cancel") {
+      screen.print(PROMPT);
+      type("cancelled");
+      recorder.input("\u0003");
+      recorder.shellMark("D;130");
+    } else recorder.flush(finish);
+    expect(recorded).toMatchObject([{ command: "check", output: "first\nlast", exit: 3 }]);
+  });
+
+  it.each([true, false])("cuts a wrapped interrupted answer (marks %s)", (marks) => {
+    const { screen, recorder, recorded, type } = setup();
+    if (marks) recorder.shellMark("B");
+    type("login");
+    recorder.input("\r");
+    screen.print("\n");
+    if (marks) recorder.shellMark("C");
+    screen.print("ready\nAPI key: ");
+    type("synthetic-answer");
+    screen.wrap(12);
+    recorder.input("\u0003");
+    screen.print("^C");
+    if (marks) recorder.shellMark("D;130");
+    else screen.print("\n");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([
+      { command: "login", output: "ready\nAPI key: •••", exit: marks ? 130 : null },
+    ]);
+  });
+
+  it("keeps the first completion and drops all rows of a pending answer", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("ready\nAPI key: ");
+    type("synthetic-answer");
+    screen.print("\n");
+    recorder.shellMark("D;1");
+    screen.print("later output\n");
+    recorder.shellMark("D;0");
+    recorder.shellMark("A");
+    expect(recorded).toMatchObject([{ command: "login", output: "ready", exit: 1 }]);
+  });
+
+  it("does not carry an unfinished answer into the next unmarked prompt", () => {
+    const { screen, recorder, recorded, type, run } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\nready\nAPI key: ");
+    type("synthetic-answer");
+    recorder.shellMark("D;1");
+    screen.print("\n" + PROMPT);
+    type("pwd");
+    run("/work");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([
+      { command: "login", output: "ready", exit: 1 },
+      { command: "pwd", output: "/work", exit: null },
+    ]);
+  });
+
+  it("forgets a frozen excerpt when recording is disabled before the next prompt", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("private");
+    recorder.input("\r");
+    screen.print("\nprivate output");
+    recorder.shellMark("D;1");
+    recorder.discard();
+    recorder.shellMark("A");
+    screen.print("\n" + PROMPT);
+    type("public");
+    recorder.input("\r");
+    screen.print("\nvisible");
+    recorder.shellMark("D;0");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([{ command: "public", output: "visible", exit: 0 }]);
+  });
+
+  it("does not read an excerpt for a command that history declined", () => {
+    const screen = new FakeScreen();
+    const getLine = vi.fn<Screen["getLine"]>((row) => screen.screen().getLine(row));
+    const recorder = new CommandRecorder({
+      screen: () => ({ ...screen.screen(), getLine }),
+      mark: () => screen.mark(),
+      beginRecord: () => undefined,
+      now: () => 0,
+    });
+    screen.print(PROMPT);
+    recorder.input("private\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("private output");
+    const markers = screen.markers.length;
+    getLine.mockClear();
+    recorder.shellMark("D;0");
+    recorder.shellMark("A");
+    recorder.flush("exit");
+    expect(getLine).not.toHaveBeenCalled();
+    expect(screen.markers).toHaveLength(markers);
+  });
+
+  it("keeps the cut when a secret prompt resembles a shell and echo follows Ctrl+C", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\nAPI key> ");
+    recorder.input("synthetic-answer");
+    recorder.input("\u0003");
+    screen.print("synthetic-answer^C");
+    recorder.shellMark("D;130");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([{ command: "login", output: "API key> •••", exit: 130 }]);
+  });
+
+  it("clips a cut to D when the program rewinds over its prompt", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\nPassword: ");
+    type("synthetic-answer");
+    recorder.input("\u0003");
+    screen.cursorX = 0;
+    screen.print("done");
+    recorder.shellMark("D;1");
+    recorder.shellMark("A");
+    expect(recorded).toMatchObject([{ command: "login", output: "done", exit: 1 }]);
   });
 
   it.each([
