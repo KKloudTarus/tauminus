@@ -528,10 +528,24 @@ jobs:
           aws s3 cp "$RUNNER_TEMP/updates" "s3://$DOWNLOAD_BUCKET/tauminus/$TAG/" \
             --recursive --only-show-errors \
             --cache-control "public, max-age=31536000, immutable"
-          # Each file must be readable where latest.json says it is.
+          # Each file must be in the bucket, whole, where latest.json says.
+          # The bucket's API is the proof: Cloudflare may refuse a hosted
+          # runner's address at the public host (403 for v0.1.0), while
+          # people's downloads are served.
           for file in "$RUNNER_TEMP"/updates/*; do
-            url="https://$DOWNLOAD_HOST/tauminus/$TAG/$(basename "$file")"
-            curl --fail --silent --show-error --head --retry 5 --retry-all-errors "$url" > /dev/null
+            name=$(basename "$file")
+            stored=$(aws s3api head-object --bucket "$DOWNLOAD_BUCKET" \
+              --key "tauminus/$TAG/$name" --query ContentLength --output text)
+            if [ "$stored" != "$(stat -c %s "$file")" ]; then
+              echo "$name: the bucket holds $stored bytes, not $(stat -c %s "$file")" >&2
+              exit 1
+            fi
+            url="https://$DOWNLOAD_HOST/tauminus/$TAG/$name"
+            if ! code=$(curl --silent --output /dev/null --head --write-out '%{http_code}' \
+                --retry 3 --retry-all-errors "$url") || [ "$code" != 200 ]; then
+              echo "::warning::$url answered ${code:-no response} to this runner;" \
+                "open it from another network before publishing"
+            fi
           done
 
       - name: Attach to the draft release
