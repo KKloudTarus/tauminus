@@ -2392,8 +2392,10 @@ pub(super) mod runtime {
             // Still the old stream the record shows.
             let shown = state.sessions.rows().remove(0);
             assert_eq!(shown.attached, Some(old), "{n}");
-            drop(feed);
+            // Closed before its feed ends: an ended feed ends the pump, which
+            // removes the session on its own and races the close.
             manager.close(stray).unwrap();
+            drop(feed);
         }
 
         // The pane the tag names: its stream joins the original record.
