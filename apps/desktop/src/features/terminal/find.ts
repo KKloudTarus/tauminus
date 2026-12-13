@@ -40,7 +40,7 @@ export interface FindHit {
 export const MAX_MATCHES = 10_000;
 
 /** A compiled query, in the form a worker message can carry. */
-export interface FindPattern {
+interface FindPattern {
   readonly source: string;
   readonly flags: string;
 }
@@ -84,7 +84,7 @@ export function compileQuery(query: FindQuery): FindPattern | { error: string } 
 }
 
 /** The absolute row of UTF-16 offset `at` in `line`. O(log rows). */
-export function rowAt(line: IndexedLine, at: number): number {
+function rowAt(line: IndexedLine, at: number): number {
   let low = 0;
   let high = line.breaks.length;
   while (low < high) {

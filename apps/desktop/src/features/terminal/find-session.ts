@@ -61,7 +61,7 @@ export interface FindTerminal extends IndexTerminal {
 }
 
 /** What a find needs from its pane besides the terminal. */
-export interface FindPane {
+interface FindPane {
   /** The block "In this command" takes now, by id: none on the alternate screen. */
   pickBlock(): number | undefined;
   /** Block `id`'s first and last buffer rows, or `undefined` once it has gone. */
@@ -77,7 +77,7 @@ export interface FindColours {
 }
 
 /** Where the search runs; the worker in the app, the same code in this thread in tests. */
-export interface FindRunner {
+interface FindRunner {
   post(message: ToFinder): void;
   terminate(): void;
 }
@@ -91,7 +91,7 @@ export interface FindCover {
   readonly fromCol: number;
 }
 
-export interface FindOptions {
+interface FindOptions {
   readonly runner?: MakeRunner;
   /** How long a search may take before it is stopped, in ms. */
   readonly deadlineMs?: number;
@@ -103,7 +103,7 @@ export interface FindOptions {
   readonly startupMs?: number;
 }
 
-export interface FindState extends FindQuery {
+interface FindState extends FindQuery {
   readonly open: boolean;
   /** Search only the command's block. */
   readonly scoped: boolean;
@@ -128,13 +128,13 @@ export interface FindState extends FindQuery {
 /** The least time between two searches while output runs, in ms. */
 const EVERY_MS = 100;
 /** A search stopped past this, in ms: far past what a plain one takes on a full scrollback. */
-export const DEADLINE_MS = 1500;
+const DEADLINE_MS = 1500;
 /** A worker that has not begun the search by this, in ms, failed to load or read. */
 const STARTUP_MS = 15_000;
 /** Typing pauses this long before the search: an input method sends a backspace and a letter per mark. */
-export const TYPING_MS = 75;
+const TYPING_MS = 75;
 /** A resize reads every row again: once, this long after a drag's last step. */
-export const RESIZE_MS = 250;
+const RESIZE_MS = 250;
 export const TOO_SLOW = "Pattern too slow";
 export const UNAVAILABLE = "Find unavailable";
 export const NOT_A_PATTERN = "Not a valid regular expression";
@@ -181,7 +181,7 @@ const CLOSED: FindState = {
 };
 
 /** The worker the app searches in. */
-export const workerRunner: MakeRunner = (reply, fail) => {
+const workerRunner: MakeRunner = (reply, fail) => {
   const worker = new Worker(new URL("./find.worker.ts", import.meta.url), { type: "module" });
   worker.addEventListener("message", (event: MessageEvent<FromFinder>) => reply(event.data));
   // A script that does not load, an error thrown in it, or a reply that cannot be read.

@@ -26,7 +26,7 @@ interface GridCell {
 }
 
 /** Where one code point of a line sits: buffer row, column, cell width. */
-export interface Place {
+interface Place {
   readonly row: number;
   readonly col: number;
   readonly width: number;
@@ -59,7 +59,7 @@ function utf8Length(point: string): number {
 }
 
 /** One logical line: its text, where each code point sits, and the row after it. */
-export interface LogicalLine {
+interface LogicalLine {
   readonly text: string;
   readonly places: Place[];
   /** UTF-8 bytes of `text`. */
@@ -76,7 +76,7 @@ export interface LogicalLine {
  * gap there. The text stops at `maxBytes` UTF-8 bytes and a cell at its
  * first few code points. O(rows × cols) for the rows read.
  */
-export function readLine(
+function readLine(
   buffer: GridBuffer,
   row: number,
   cols: number,

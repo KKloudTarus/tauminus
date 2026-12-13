@@ -19,7 +19,7 @@ import type { IMarker } from "@xterm/xterm";
 import type { IndexedLine } from "./find.ts";
 import type { FinderSync } from "./find-worker-core.ts";
 
-export interface IndexRow {
+interface IndexRow {
   readonly isWrapped: boolean;
   /** Cells in the row. */
   readonly length: number;
@@ -60,7 +60,7 @@ export interface CellRun {
  * A logical line is cut after this many UTF-16 units and goes on as a new
  * one: a match across the cut is missed, a megabyte of one line is not.
  */
-export const MAX_LINE_UNITS = 1024 * 1024;
+const MAX_LINE_UNITS = 1024 * 1024;
 /** Dropped lines are let go of once there are this many and they are half the list. */
 const COMPACT_AT = 4096;
 /** Anything past printable ASCII, which is NFC already. */
