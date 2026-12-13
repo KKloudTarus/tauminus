@@ -34,6 +34,7 @@ export function BlockLayer({
   useEffect(() => {
     const root = area.current;
     if (!root) return undefined;
+    let obstacles: Element[] = [];
     const measure = () => {
       const at = pointer.current;
       const selected = controller.chosenBlock;
@@ -67,9 +68,7 @@ export function BlockLayer({
                   grid,
                   pane,
                   cell,
-                  root.parentElement
-                    ?.querySelector(":scope > [data-pane-controls]")
-                    ?.getBoundingClientRect(),
+                  obstacles.map((element) => element.getBoundingClientRect()),
                 ),
               }
             : {}),
@@ -101,9 +100,31 @@ export function BlockLayer({
       if (controller.chosenBlock) pointer.current = undefined;
       update();
     };
-    update();
     root.addEventListener("pointermove", move);
     root.addEventListener("pointerleave", leave);
+    // A badge can appear, move or change its label under a resting pointer.
+    // Watch direct overlays only, never the renderer inside the xterm host.
+    const containers = [root, root.parentElement, root.closest("[data-split-root]")].filter(
+      (container): container is Element => container !== null,
+    );
+    const sizes = new ResizeObserver(update);
+    const refresh = () => {
+      sizes.disconnect();
+      obstacles = containers.flatMap((container) =>
+        Array.from(container.children).filter((child) => child.hasAttribute("data-block-obstacle")),
+      );
+      for (const obstacle of obstacles) sizes.observe(obstacle);
+      update();
+    };
+    const overlays = new MutationObserver(refresh);
+    for (const container of containers) {
+      overlays.observe(container, {
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-broadcast", "data-share-preview"],
+      });
+    }
+    refresh();
     const scrolled = controller.terminal.onScroll(update);
     const written = controller.terminal.onWriteParsed(update);
     const resized = controller.terminal.onResize(update);
@@ -112,6 +133,8 @@ export function BlockLayer({
       cancelAnimationFrame(frame);
       root.removeEventListener("pointermove", move);
       root.removeEventListener("pointerleave", leave);
+      overlays.disconnect();
+      sizes.disconnect();
       scrolled.dispose();
       written.dispose();
       resized.dispose();
@@ -278,7 +301,7 @@ function placeActions(
   grid: DOMRect,
   pane: DOMRect,
   size: { width: number; height: number },
-  corner: DOMRect | undefined,
+  obstacles: readonly DOMRect[],
 ): NonNullable<Shown["bar"]> {
   const { terminal } = controller;
   const buffer = terminal.buffer.active;
@@ -286,13 +309,17 @@ function placeActions(
   // 22 px per copy button, 2 px gaps, padding and room for a failed exit code.
   const minimum = (block.hasOutput ? 62 : 38) + (block.exit ? 7 * `exit ${block.exit}`.length : 0);
   const gutter = Math.max(0, pane.right - grid.right);
-  // The split pane's Maximize and Close buttons float above the grid.
-  // Reserve their actual bounds only on rows that intersect them.
+  // A recording badge and the pane controls can sit on different rows.
   const reserved = (row: number, rows = 1) => {
     const top = grid.top + row * size.height;
-    return corner && top < corner.bottom && top + rows * size.height > corner.top
-      ? Math.max(0, pane.right - corner.left)
-      : 0;
+    let inset = 0;
+    for (const box of obstacles) {
+      if (top < box.bottom && top + rows * size.height > box.top) {
+        inset = Math.max(inset, pane.right - box.left);
+      }
+    }
+    // Centered badges can start between CSS pixels after translation.
+    return Math.ceil(inset);
   };
   const last = Math.min(terminal.rows - 1, block.firstRow + block.rows - 1);
   const cursor = buffer.baseY + buffer.cursorY - buffer.viewportY;

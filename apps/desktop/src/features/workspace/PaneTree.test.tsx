@@ -177,6 +177,23 @@ async function prodSplit() {
 
 const prodLine = () => document.querySelector<HTMLElement>('[data-testid="prod-line"]');
 
+function buttonAtCenter(button: Element) {
+  const box = button.getBoundingClientRect();
+  return button.ownerDocument
+    .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    ?.closest("button");
+}
+
+async function hoverCopy(toolbar: Locator, name: string) {
+  const button = toolbar.getByRole("button", { name });
+  await userEvent.hover(button);
+  await new Promise<void>((done) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done())),
+  );
+  await expect.element(button).toBeVisible();
+  expect(buttonAtCenter(button.element())).toBe(button.element());
+}
+
 describe("the look of a split", () => {
   it.each(["short", "dense"])(
     "keeps copy targets clear of pane controls with %s output (#899)",
@@ -226,32 +243,17 @@ describe("the look of a split", () => {
       );
       const toolbar = page.getByRole("toolbar", { name: /^Command/u });
       await expect.element(toolbar).toBeVisible();
-      const target = (button: Element) => {
-        const box = button.getBoundingClientRect();
-        return pane.ownerDocument
-          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-          ?.closest("button");
-      };
-      const hoverCopy = async (name: string) => {
-        const button = toolbar.getByRole("button", { name });
-        await userEvent.hover(button);
-        await new Promise<void>((done) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => done())),
-        );
-        await expect.element(button).toBeVisible();
-        expect(target(button.element())).toBe(button.element());
-      };
       for (const name of ["Copy command", "Copy output", "Maximize pane", "Close pane"]) {
         const button = pane.querySelector("button[aria-label='" + name + "']")!;
-        expect(target(button)).toBe(button);
+        expect(buttonAtCenter(button)).toBe(button);
       }
       const box = toolbar.element().getBoundingClientRect();
       const controls = corner.getBoundingClientRect();
       expect(
         box.right <= controls.left || box.top >= controls.bottom || box.bottom <= controls.top,
       ).toBe(true);
-      await hoverCopy("Copy command");
-      await hoverCopy("Copy output");
+      await hoverCopy(toolbar, "Copy command");
+      await hoverCopy(toolbar, "Copy output");
     },
   );
 
@@ -751,6 +753,57 @@ describe("maximise and restore", () => {
     expect(app.getState().maximized).toBeUndefined();
     await expect.poll(() => hidden.getActivity()).toBe("idle");
     expect(document.querySelector("[data-hidden-mark]")).toBeNull();
+  });
+
+  it("keeps both copy targets clear when a hidden pane rings during paused broadcast (#899)", async () => {
+    const { app, left, right } = await maximisedSplit();
+    app.terminalInput.broadcast.set([left, right]);
+    app.tabs.toggleMaximize();
+    const pane = section(right);
+    const grid = pane.querySelector(".xterm-screen")!;
+    const controller = app.workspace.terminal(right)!;
+    await document.fonts.ready;
+    container().style.width = "404px";
+    await expect
+      .poll(() => pane.querySelector('[data-testid="broadcast-badge"]')?.textContent)
+      .toBe("Broadcast paused");
+    await vi.waitFor(() =>
+      expect(Math.abs(404 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+    );
+    const prompt = "\u001b]133;A\u0007$ \u001b]133;B\u0007";
+    await new Promise<void>((done) =>
+      controller.terminal.write(
+        "\u001bc" +
+          prompt +
+          "echo report\r\n\u001b]133;C\u0007report\r\n\u001b]133;D;0\u0007" +
+          prompt,
+        done,
+      ),
+    );
+    const cells = grid.getBoundingClientRect();
+    grid.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: cells.left + 5,
+        clientY: cells.top + controller.cellSize().height / 2,
+      }),
+    );
+    const toolbar = page.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(toolbar).toBeVisible();
+    app.workspace.terminal(left)!.terminal.write("\u0007");
+    const mark = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
+    await expect.element(mark).toBeVisible();
+    const badge = mark.element().getBoundingClientRect();
+    await vi.waitFor(() => {
+      const box = toolbar.element().getBoundingClientRect();
+      expect(box.right <= badge.left || box.left >= badge.right || box.top >= badge.bottom).toBe(
+        true,
+      );
+    });
+    await hoverCopy(toolbar, "Copy command");
+    await hoverCopy(toolbar, "Copy output");
+    await mark.click();
+    expect(app.getState().maximized).toBeUndefined();
   });
 
   it("counts new output in hidden panes apart from what needs the user", () => {

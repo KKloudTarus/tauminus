@@ -468,6 +468,81 @@ describe("a command's block", () => {
     },
   );
 
+  it("keeps both copy targets clear when the recording badge appears on the first row (#899)", async () => {
+    const { screen, controller, show, copied } = await pane({ kind: "local", project: "home" });
+    const view = screen.getByTestId("terminal-host").element().parentElement!;
+    const grid = view.querySelector(".xterm-screen")!;
+    const command = "echo report";
+    const output = "report";
+    await document.fonts.ready;
+    view.style.width = "420px";
+    await vi.waitFor(() =>
+      expect(Math.abs(420 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+    );
+    await show(
+      PROMPT + command + "\r\n\u001b]133;C\u0007" + output + "\r\n\u001b]133;D;0\u0007" + PROMPT,
+    );
+    const cells = grid.getBoundingClientRect();
+    grid.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: cells.left + 5,
+        clientY: cells.top + controller.cellSize().height / 2,
+      }),
+    );
+    const bar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(bar).toBeVisible();
+    const before = bar.element().getBoundingClientRect();
+    const copyCommand = bar.getByRole("button", { name: "Copy command" });
+    const copyOutput = bar.getByRole("button", { name: "Copy output" });
+    // Change only the synthetic session's UI state while the pointer rests.
+    controller.setRecording({
+      id: "fixture",
+      title: "Local shell",
+      host: null,
+      project: "home",
+      session: null,
+      startedMs: 0,
+      durationMs: null,
+      bytes: null,
+      truncated: false,
+      complete: false,
+    });
+    const badge = screen.getByTestId("recording-status");
+    await expect.element(badge).toBeVisible();
+    const rec = badge.element().getBoundingClientRect();
+    expect(before.right).toBeGreaterThan(rec.left);
+    expect(before.top).toBeLessThan(rec.bottom);
+    await vi.waitFor(() =>
+      expect(bar.element().getBoundingClientRect().right).toBeLessThanOrEqual(rec.left),
+    );
+    const click = async (button: Locator) => {
+      await userEvent.hover(button);
+      const box = button.element().getBoundingClientRect();
+      expect(
+        view.ownerDocument
+          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          ?.closest("button"),
+      ).toBe(button.element());
+      await button.click();
+    };
+    await click(copyCommand);
+    await click(copyOutput);
+    const next = document.createElement("button");
+    view.after(next);
+    next.focus();
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await expect.element(copyOutput).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await expect.element(copyCommand).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(copied).toEqual([command, output, output, command]));
+    expect(grid.getBoundingClientRect().toJSON()).toEqual(cells.toJSON());
+    controller.setRecording(undefined);
+    await vi.waitFor(() => expect(bar.element().getBoundingClientRect().right).toBe(before.right));
+  });
+
   it("shows a dense block's exit code on hover and keyboard focus (#899)", async () => {
     const { screen, controller, show, copied } = await pane();
     await render(<TooltipLayer />);
