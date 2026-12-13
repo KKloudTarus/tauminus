@@ -1,0 +1,143 @@
+# ADR 0048: Full command output, kept with history
+
+- Status: accepted
+- Date: 2026-12-13
+
+## Context
+
+The history ([ADR 0008](0008-history.md)) keeps 64 KiB of each command's
+output, redacted, as the text the view read from the screen. That is enough
+to find a command, not to read what a long build or a log dump printed. Output
+that scrolled out of the pane's scrollback is gone. Users want the whole of
+it, linked from the command's block and from its history entry.
+
+That output holds whatever the host printed, secrets included, so it needs
+the care recordings get ([ADR 0019](0019-session-recording.md)). It must not
+cost the terminal pump anything a user can feel, and the view must never
+wait on the disk. It is part of the history, not another kind of log: a
+command the history does not record keeps no full output, and forgetting a
+command forgets its output.
+
+## Decision
+
+### Captured by the backend, between a command's C and D marks
+
+The pump gets a third tap, `TapKind::Outputs`, beside the recording and agent
+taps. It hears the batches the view gets, resizes, and the session's end, as
+they do. The pump loop is unchanged. Every pane that may keep full output gets
+its tap as its session attaches, before the pump starts (`TapMaker`), so the
+tap counts commands from the session's first byte, as the view does. Watching
+a pane only turns keeping on and off: its commands keep their numbers.
+
+The tap reads OSC 133 marks with `MarkScanner` (`tauminus-domain`
+`shell_marks`), which follows xterm.js 6.0.0's parser: OSC and ST in their
+7-bit and C1 forms, any ESC ending an OSC, CAN and SUB abandoning one, C0
+controls dropped from the payload, and DCS, SOS, PM and APC skipped. The ST
+right after the ESC that ends a mark belongs to the mark, not the output. It finds
+alternate-screen switches (`CSI ? 47/1047/1049 h|l`, and RIS). A run of text
+costs one `memchr2` for ESC and the C1 lead byte. `CommandCounter` numbers
+commands by the rules the view's blocks follow: a prompt (A, not a
+continuation) lets a B follow, a B lets one C follow, each such C starts the
+next command, and its D, or the next prompt, ends it. The view runs the same
+counter (`MarkCounter` in `shell-marks.ts`); shared cases in
+`crates/tauminus-domain/tests/shell_marks/vectors.json` keep the two in step,
+and the view's test plays each case into xterm.js itself.
+
+A command's output is the bytes between its C and its D, as the view got
+them. Output on the alternate screen, a full-screen program's, is left out and
+counted. Past 63 MiB, only the last 1 MiB is kept, and the file says how much
+was cut between them. Records other than output go in the head only while
+there is room for them, so a file never outgrows the bound its reader sets.
+
+### One writer thread, never waited on
+
+The tap copies each batch's share of a command's output once, as records,
+into a job for one writer thread (`outputs-writer`) that every pane shares.
+It never waits: past 8 MiB queued for one session, 32 MiB for all of them, or
+4096 jobs, the command's output stops being kept there, and its end says how
+much was lost. The end of a file always gets to the writer: when the queue is
+full it is set aside, and the writer takes it once the file's earlier jobs are
+written. The writer seals 64 KiB at a time, flushes within a second, and
+finishes the file at the command's end. Plaintext buffers are wiped; none is
+grown in place, so no copy is freed unwiped.
+
+### Sealed to the recordings key, in a file of its own
+
+Each command's output is a sealed stream (ADR 0019) of kind `command-output`
+at `outputs/<id>.out.sealed` in the app's local data folder: folder 0700,
+files 0600. The id is 32 random hex digits; an id from the view is checked
+before it names a path. Nothing about an output is kept in the clear but the
+file's name, size and age. Keeping works with the vault locked, since writing
+needs only the recordings public key; reading needs the vault open. With no
+vault, or a vault whose recordings key was never made (it needs one unlock),
+nothing is kept, and the pane is told why.
+
+The records are versioned: a begin with the terminal size, output, resizes,
+what was left out and why (alternate screen, the size cap, the disk falling
+behind), and an end with the exit status and whether anything was cut. A read
+is bounded, as for any input: a file of more than 64 MiB and 64 KiB, a record
+over 64 KiB, or an empty output record, does not read. The use case decodes
+the records and hands them out one at a time; it never gives out the raw
+file.
+
+### Linked from the history by the command's number and status
+
+The backend keeps a table per pane of its last 64 finished outputs. When the
+view records a command in the history, it claims the output by the command's
+number and the exit status it read from the D. The id comes from the backend,
+never from the view. The history entry then names the output: `history.db`
+(schema version 3) gains `full_output`, `full_bytes` and `full_cut`, and
+`history.pending` entries carry the same, so a command recorded while the
+vault is locked keeps its link. An output not claimed within a minute, or one
+whose command the history does not keep (claimed or not), is deleted.
+
+A status that differs from the backend's means the two counts parted. The
+pane then keeps no more full output for the rest of its session. An
+unreadable mark, one too long to buffer, does the same: the view's count may
+differ after it. A pane opened before full output was kept was not counted
+from its start and keeps none.
+
+### Which panes keep it
+
+Local shells, SSH and Telnet panes, where the shell sends OSC 133. Not serial
+lines, Mosh, tmux clients, or agent panes. Only where the history records the
+command: keeping full output on, the saved host's history on, and a host
+tagged prod only when its own history choice is on, not one it inherits. A
+Telnet pane always comes from a saved host, though its session does not carry
+it, so its host's choices apply. The caller works these out from the settings
+and the hosts store, never from the view, and watches the pane again when
+any of them changes.
+
+### Retention
+
+At most 30 days, 2 GiB and 20,000 files, oldest first; settings may lower
+them, but not the age below an hour. A prune runs on a thread of its own, off
+the writer: when the writer starts, after every 200 files or an eighth of the
+size cap written, at least hourly while it runs, and on request. Forgetting
+history deletes the outputs its commands name: the deleting statement itself
+returns them (`DELETE … RETURNING`), so none is missed, and they are deleted
+on the forget's blocking thread, not the writer. After each history prune, a
+file no command names and over an hour old is deleted; no such sweep runs
+while a command naming an output waits in `history.pending` with the vault
+open, until the next unlock imports it. "Delete all full
+output" unlinks them from the history first, then deletes the files, so a
+failure leaves files for that sweep rather than entries naming nothing.
+
+## Consequences
+
+- A shell without OSC 133 keeps no full output. Integration ships for local
+  shells ([ADR 0047](0047-local-shell-integration.md)); an SSH host needs its
+  own.
+- A full output is the host's raw bytes, unredacted, as a recording is. It is
+  never synced or exported (ADR 0030) and never in the clear index or logs.
+- A D mark split across two batches leaves its first bytes at the end of
+  the output, as an unfinished sequence; replaying the output into a terminal
+  shows nothing for it. An ST split from its ESC across batches is kept as
+  output the same way.
+- The view's counter must also count from the session's first byte, and
+  reopening a view must not restart it. The exit check catches most slips,
+  not all.
+- On the alternate screen past the head, what was left out is counted with
+  the size cut rather than on its own.
+- Pane output under heavy load costs one extra copy per batch inside a
+  command and one scan outside, on the pump task.
