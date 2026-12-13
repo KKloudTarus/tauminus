@@ -108,18 +108,17 @@ async fn project_shell_starts_in_its_saved_folder() {
     assert_eq!(code, Some(0), "{output}");
     assert!(output.lines().any(|line| line == folder), "{output}");
 
+    // A missing folder is refused at connect, before the interactive shell runs.
     let missing = client.scratch.path("missing project");
     target.session.folder = Some(HostPath::parse_stored(missing.to_str().unwrap()).unwrap());
-    let mut stream = client
+    let result = client
         .connector
         .connect(&target, SIZE(), prompter(&ScriptedPrompter::new(vec![])))
         .await
-        .unwrap();
-    let (output, code) = collect(&mut stream).await;
-    assert_eq!(code, Some(1), "{output}");
+        .map(|_| ());
     assert!(
-        output.contains("Could not open the project folder"),
-        "{output}"
+        matches!(result, Err(ConnectError::FolderUnavailable(_))),
+        "{result:?}"
     );
 }
 
