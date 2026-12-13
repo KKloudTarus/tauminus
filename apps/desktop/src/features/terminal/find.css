@@ -84,6 +84,9 @@
 [data-pane-id]:has([data-pane-controls] button) .tm-find {
   --tm-find-right: 64px;
 }
+[data-pane-id]:has(.tm-find[data-dodge-controls="true"]) > [data-pane-controls] {
+  translate: 0 var(--tm-find-shift);
+}
 /* Below the badges that show in the same corner. */
 [data-pane-id][data-broadcast="true"] .tm-find {
   --tm-find-top: 34px;

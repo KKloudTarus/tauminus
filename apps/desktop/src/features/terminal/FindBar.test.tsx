@@ -138,7 +138,8 @@ function delayResult(timeout = 1000) {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
       this.addEventListener("message", (event: MessageEvent<FromFinder>) => {
-        if (!holding || event.data.type !== "found") return;
+        // A release can itself trigger the next search. Only hold real replies.
+        if (!event.isTrusted || !holding || event.data.type !== "found") return;
         event.stopImmediatePropagation();
         holding = false;
         release = () => this.dispatchEvent(new MessageEvent("message", { data: event.data }));
@@ -250,17 +251,23 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     },
   );
 
-  it.each(["", "!"])(
-    "keeps the active cell through a trim with %j appended in the same write",
-    async (suffix) => {
-      const holdResult = delayResult();
+  it.each([
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "", pending: false, start: 0 },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: false, start: 0 },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0 },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 4 },
+    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4 },
+  ])(
+    "keeps the active cell at $start through a trim ($cols columns, append '$suffix', refresh pending $pending)",
+    async ({ cols, rows, scrollback, suffix, pending, start }) => {
+      const holdResult = delayResult(5000);
       const { controller, count, field } = await pane();
       await settled(controller);
       const { terminal, find } = controller;
-      terminal.options.scrollback = 1000;
-      terminal.resize(40, 10);
+      terminal.options.scrollback = scrollback;
+      terminal.resize(cols, rows);
       const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
-      await write("x".repeat(40) + "hit hit");
+      await write("x".repeat(cols) + "hit hit");
       const drawn = vi.spyOn(terminal, "registerDecoration");
       const active = getComputedStyle(terminal.element!)
         .getPropertyValue("--terminal-find-active")
@@ -269,9 +276,18 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
         drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0];
       find.open("hit");
       await vi.waitFor(() => expect(count()).toBe("1 of 2"));
-      expect(current()).toMatchObject({ x: 0, width: 3, marker: { line: 1 } });
-      const release = await holdResult(() => write(suffix + "\r\n".repeat(1009)));
-      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe("hit hit" + suffix);
+      if (start === 4) await userEvent.keyboard("{F3}");
+      expect(current()).toMatchObject({ x: start, width: 3, marker: { line: 1 } });
+      const older = pending ? await holdResult(() => write("?")) : undefined;
+      const trim = () => write(suffix + "\r\n".repeat(scrollback + rows - 1));
+      if (older) {
+        await trim();
+        terminal.scrollToTop();
+      }
+      const release = await holdResult(older ?? trim);
+      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+        "hit hit" + (pending ? "?" : "") + suffix,
+      );
       terminal.scrollToTop();
       release();
       expect(document.activeElement).toBe(field());
@@ -279,7 +295,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await userEvent.keyboard("{F3}");
       columns.push(current()?.x);
       await userEvent.keyboard("{Enter}");
-      expect([...columns, current()?.x]).toEqual([0, 4, 0]);
+      expect([...columns, current()?.x]).toEqual([start, 4 - start, start]);
       expect(current()).toMatchObject({ width: 3, marker: { line: 0 } });
     },
   );

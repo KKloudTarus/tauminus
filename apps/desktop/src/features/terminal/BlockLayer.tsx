@@ -120,7 +120,7 @@ export function BlockLayer({
         if (obstacle.hasAttribute("data-dodge")) {
           positions.observe(obstacle, {
             attributes: true,
-            attributeFilter: ["data-dodge", "style"],
+            attributeFilter: ["data-dodge", "data-dodge-controls", "style"],
           });
         }
       }

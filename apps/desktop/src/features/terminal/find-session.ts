@@ -107,11 +107,15 @@ interface CellBounds {
   readonly toCol?: number;
 }
 
-/** Both positions of the bar and any pane controls or badges that stay put. */
-export interface FindCover extends CellBounds {
-  readonly fixed?: () => readonly CellBounds[];
+/** The same columns at the top and at the bottom of the pane. */
+interface Sites extends CellBounds {
   readonly bottomRow?: number;
   readonly bottomEnd?: number;
+}
+
+export interface FindCover extends Sites {
+  readonly controls?: Sites;
+  readonly fixed?: () => readonly CellBounds[];
 }
 
 interface FindOptions {
@@ -145,6 +149,8 @@ interface FindState extends FindQuery {
   readonly spoken: string;
   /** The bar moves to the bottom: the current match lies under it at the top, past any scroll. */
   readonly dodge: boolean;
+  /** The split pane's buttons can cover a different cell beside the bar. */
+  readonly dodgeControls: boolean;
   /** Goes up each time the bar should take the focus and select its text. */
   readonly focusRequest: number;
 }
@@ -214,6 +220,7 @@ const CLOSED: FindState = {
   unavailable: false,
   spoken: "",
   dodge: false,
+  dodgeControls: false,
   focusRequest: 0,
 };
 
@@ -354,6 +361,7 @@ export class TerminalFind {
       unavailable: false,
       spoken: "",
       dodge: false,
+      dodgeControls: false,
     });
     this.#syncListening();
     clearTimeout(this.#typingTimer);
@@ -723,9 +731,14 @@ export class TerminalFind {
     this.#lastSearch = performance.now();
     this.#searchCost = this.#lastSearch - inflight.posted;
     if (inflight.gen === this.#gen && this.#state.open && !inflight.resized) {
-      if (inflight.mode === "keep" && inflight.steps !== this.#steps) {
-        // A step came after it was asked for, from the current match then: it runs again
-        // from the one the step reached.
+      if (
+        inflight.mode === "keep" &&
+        (inflight.steps !== this.#steps || (this.#anchor && this.#index.trimmed() === undefined))
+      ) {
+        // A step changed the current hit, or a trim took the index marker
+        // while the worker searched. Keep the live anchor for the next
+        // search instead of replacing it with the reply's old coordinates.
+        // A screen without markers has no anchor to preserve.
         this.#queued ??= { mode: "keep", announce: false };
       } else {
         this.#take(reply, inflight);
@@ -814,7 +827,7 @@ export class TerminalFind {
     if (index < 0 || !reply.currentHit) {
       this.#current = undefined;
       this.#dropAnchor();
-      this.#set({ index: -1, dodge: false });
+      this.#set({ index: -1, dodge: false, dodgeControls: false });
     } else {
       this.#makeCurrent(index, reply.currentHit);
       if (inflight.mode !== "keep") this.#reveal();
@@ -861,7 +874,7 @@ export class TerminalFind {
     this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
     this.#current = undefined;
     this.#dropAnchor();
-    this.#set({ dodge: false });
+    this.#set({ dodge: false, dodgeControls: false });
   }
 
   /**
@@ -918,7 +931,10 @@ export class TerminalFind {
     const bottom = top + this.#term.rows - 1;
     const underHeader = first === top && this.#pane.hasStickyHeader?.();
     const cover = this.#cover?.();
-    const fixed = cover?.fixed?.() ?? [];
+    // Use the controls' resting position. Their temporary location at the
+    // bottom shouldn't push the next hit to the last row of the screen.
+    const badges = cover?.fixed?.() ?? [];
+    const fixed = cover?.controls ? [...badges, cover.controls] : badges;
     if (!underHeader && first >= top && last <= bottom) {
       if (!cover || (first - top >= cover.rows && fixed.every((box) => first - top >= box.rows)))
         return;
@@ -941,9 +957,12 @@ export class TerminalFind {
   #place(runs: readonly CellRun[]): void {
     const cover = runs.length ? this.#cover?.() : undefined;
     const top = this.#term.buffer.active.viewportY;
-    const dodge =
-      !!cover && coveredCells(runs, top, cover, false) > coveredCells(runs, top, cover, true);
-    if (this.#state.dodge !== dodge) this.#set({ dodge });
+    const move = (sites: Sites | undefined) =>
+      !!sites && coveredCells(runs, top, sites, false) > coveredCells(runs, top, sites, true);
+    const dodge = move(cover);
+    const dodgeControls = move(cover?.controls);
+    if (this.#state.dodge !== dodge || this.#state.dodgeControls !== dodgeControls)
+      this.#set({ dodge, dodgeControls });
   }
 
   /** A hit's cells, by buffer row; `undefined` when its line changed since the search. */
@@ -1141,7 +1160,7 @@ export class TerminalFind {
 function coveredCells(
   runs: readonly CellRun[],
   top: number,
-  cover: FindCover,
+  cover: Sites,
   bottom: boolean,
 ): number {
   const start = bottom ? (cover.bottomRow ?? Infinity) : (cover.fromRow ?? 0);
@@ -1196,6 +1215,7 @@ function sameState(a: FindState, b: FindState): boolean {
     a.unavailable === b.unavailable &&
     a.spoken === b.spoken &&
     a.dodge === b.dodge &&
+    a.dodgeControls === b.dodgeControls &&
     a.focusRequest === b.focusRequest
   );
 }

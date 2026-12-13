@@ -53,7 +53,18 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     if (!state.open || !element || !pane || !host) return undefined;
     const feedback = pane.querySelector("[data-block-feedback]");
     const section = pane.closest("[data-pane-id]");
+    let controls: HTMLElement | null = null;
+    // A translation leaves offsetTop at the original site even after the
+    // buttons move. Measure that site on every step to avoid alternating.
+    const controlsTop = () =>
+      section && controls ? section.getBoundingClientRect().top + controls.offsetTop : 0;
     const layout = () => {
+      const buttons = section?.querySelector<HTMLElement>(":scope > [data-pane-controls]") ?? null;
+      if (buttons !== controls) {
+        if (controls) sizes.unobserve(controls);
+        controls = buttons;
+        if (controls) sizes.observe(controls);
+      }
       // The terminal ends above the exit, retry and transfer strips. Copy
       // feedback floats over it and can wrap in a narrow pane.
       const edge = host.getBoundingClientRect().bottom;
@@ -83,6 +94,10 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
       element.style.setProperty("--tm-find-left", getComputedStyle(host).paddingLeft);
       element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
+      if (controls) {
+        const shift = Math.max(0, end - controlsTop() - controls.offsetHeight);
+        controls.style.setProperty("--tm-find-shift", shift + "px");
+      }
       find.reposition();
     };
     find.setCover(() => {
@@ -97,11 +112,21 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const top = root.top + Number.parseFloat(style.getPropertyValue("--tm-find-top")) - area.top;
       const bottom =
         root.bottom - Number.parseFloat(style.getPropertyValue("--tm-find-bottom")) - area.top;
+      const sites = (rect: DOMRect, start: number) => ({
+        fromRow: Math.floor(start / cell.height),
+        rows: Math.ceil((start + rect.height) / cell.height),
+        bottomRow: Math.floor((bottom - rect.height) / cell.height),
+        bottomEnd: Math.ceil(bottom / cell.height),
+        fromCol: Math.floor((rect.left - area.left) / cell.width),
+        toCol: Math.ceil((rect.right - area.left) / cell.width),
+      });
       // Pane controls and Broadcast are siblings of the terminal view.
       // Measure them on reveal, including after a split or a badge change.
       const fixed = () =>
         [
-          ...(section?.querySelectorAll(":scope > [data-block-obstacle]") ?? []),
+          ...(section?.querySelectorAll(
+            ":scope > [data-block-obstacle]:not([data-pane-controls])",
+          ) ?? []),
           ...pane.querySelectorAll(":scope > [data-recording], :scope > [data-connecting]"),
         ].flatMap((overlay) => {
           const rect = overlay.getBoundingClientRect();
@@ -117,16 +142,14 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         });
       return {
         fixed,
-        fromRow: Math.floor(top / cell.height),
-        rows: Math.ceil((top + box.height) / cell.height),
-        bottomRow: Math.floor((bottom - box.height) / cell.height),
-        bottomEnd: Math.ceil(bottom / cell.height),
-        fromCol: Math.floor((box.left - area.left) / cell.width),
-        toCol: Math.ceil((box.right - area.left) / cell.width),
+        ...(controls && {
+          controls: sites(controls.getBoundingClientRect(), controlsTop() - area.top),
+        }),
+        ...sites(box, top),
       };
     });
-    layout();
     const sizes = new ResizeObserver(layout);
+    layout();
     sizes.observe(pane);
     sizes.observe(host);
     sizes.observe(element);
@@ -135,10 +158,16 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     // changing the dimensions of the bar or the grid.
     const badges = new MutationObserver(layout);
     badges.observe(pane, { childList: true });
-    if (section) badges.observe(section, { attributes: true, attributeFilter: ["data-broadcast"] });
+    if (section)
+      badges.observe(section, {
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-broadcast", "data-share-preview"],
+      });
     return () => {
       sizes.disconnect();
       badges.disconnect();
+      controls?.style.removeProperty("--tm-find-shift");
       find.setCover(undefined);
     };
   }, [find, controller, state.open]);
@@ -176,6 +205,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       className="tm-find"
       data-block-obstacle
       data-dodge={state.dodge}
+      data-dodge-controls={state.dodgeControls}
       aria-label="Find in terminal"
       // The press is the bar's, not a click on the pane that focuses the terminal.
       onPointerDown={(event) => event.stopPropagation()}

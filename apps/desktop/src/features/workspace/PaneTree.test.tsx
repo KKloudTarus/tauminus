@@ -195,9 +195,15 @@ async function hoverCopy(toolbar: Locator, name: string) {
 }
 
 describe("the look of a split", () => {
-  it.each(["Maximize pane", "Close pane", "Broadcast"])(
-    "reveals a match under %s when Find opens and on F3 (#910)",
-    async (name) => {
+  it.each([
+    { name: "Maximize pane", atStart: false },
+    { name: "Close pane", atStart: false },
+    { name: "Broadcast", atStart: false },
+    { name: "Maximize pane", atStart: true },
+    { name: "Close pane", atStart: true },
+  ])(
+    "reveals a match under $name when Find opens and on F3 (at buffer start $atStart, #910)",
+    async ({ name, atStart }) => {
       const { app } = await opened();
       await split(app, "row");
       const ids = paneIds(tab(app).root);
@@ -228,12 +234,12 @@ describe("the look of a split", () => {
       // Use the left edge of Broadcast, outside both buttons.
       const x = box.left + (name === "Broadcast" ? cell.width : box.width / 2);
       const col = Math.min(term.cols - 1, Math.floor((x - grid.left) / cell.width));
-      const row = term.rows;
+      const row = atStart ? 0 : term.rows;
       const buffer = term.buffer.active;
-      const intersects = (element: Element) => {
+      const intersects = (element: Element, line = row) => {
         const rect = element.getBoundingClientRect();
         const leftEdge = grid.left + col * cell.width;
-        const y = grid.top + (row - buffer.viewportY) * cell.height;
+        const y = grid.top + (line - buffer.viewportY) * cell.height;
         return (
           leftEdge < rect.right &&
           leftEdge + cell.width > rect.left &&
@@ -259,28 +265,50 @@ describe("the look of a split", () => {
         expect(intersects(target)).toBe(true);
         expect(intersects(controls)).toBe(name !== "Broadcast");
       };
-      const covered = async () =>
+      const covered = async (line = row) =>
         vi.waitFor(() => {
           visible();
           expect(document.activeElement).toBe(pane.querySelector(".tm-find-input"));
           const hit = drawn.mock.calls.find(
             ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
           )?.[0];
-          expect(hit).toMatchObject({ x: col, width: 1, marker: { line: row } });
-          expect(row - buffer.viewportY).toBeGreaterThanOrEqual(0);
-          expect(row - buffer.viewportY).toBeLessThan(term.rows);
-          return (
-            intersects(target) ||
-            intersects(controls) ||
-            intersects(pane.querySelector(".tm-find")!)
+          expect(hit).toMatchObject({ x: col, width: 1, marker: { line } });
+          expect(line - buffer.viewportY).toBeGreaterThanOrEqual(0);
+          expect(line - buffer.viewportY).toBeLessThan(term.rows);
+          const bar = pane.querySelector(".tm-find")!;
+          expect(bar.getBoundingClientRect().right).toBeLessThanOrEqual(
+            controls.getBoundingClientRect().left,
           );
+          return intersects(target, line) || intersects(controls, line) || intersects(bar, line);
         });
       cover();
       controller.find.open("Q");
       const onOpen = await covered();
-      cover();
+      if (!atStart) cover();
       await userEvent.keyboard("{F3}");
       expect({ onOpen, onF3: await covered() }).toEqual({ onOpen: false, onF3: false });
+      if (!atStart) return;
+      // Put a second hit under the displaced controls, then step there and back.
+      const moved = target.getBoundingClientRect();
+      const next = Math.min(
+        term.rows - 1,
+        Math.floor((moved.top + moved.height / 2 - grid.top) / cell.height),
+      );
+      expect(next).toBeGreaterThan(0);
+      expect(intersects(target, next)).toBe(true);
+      await new Promise<void>((done) =>
+        term.write("\u001b[" + (next + 1) + ";" + (col + 1) + "HQ", done),
+      );
+      await vi.waitFor(() => expect(controller.find.state.count).toBe(2));
+      await userEvent.keyboard("{F3}");
+      expect(await covered(next)).toBe(false);
+      await userEvent.keyboard("{F3}");
+      expect(await covered()).toBe(false);
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(pane.querySelector(".tm-find")).toBeNull());
+      visible();
+      expect(target.getBoundingClientRect().top).toBe(box.top);
+      expect(intersects(target)).toBe(true);
     },
   );
 
