@@ -173,6 +173,10 @@ pub enum PaneTree {
         focused_child: u8,
         /// One share per child. Only their ratio counts.
         sizes: Vec<f64>,
+        /// Named snapshots carry each device class's overrides with the
+        /// split. An empty override uses the shared shares above.
+        desktop_sizes: Vec<f64>,
+        phone_sizes: Vec<f64>,
         children: Vec<PaneTree>,
     },
 }
@@ -438,6 +442,8 @@ impl PaneTree {
                 direction,
                 focused_child,
                 sizes,
+                mut desktop_sizes,
+                mut phone_sizes,
                 children,
             } => {
                 if children.is_empty() {
@@ -453,6 +459,14 @@ impl PaneTree {
                 } else {
                     vec![1.0; children.len()]
                 };
+                for ratios in [&mut desktop_sizes, &mut phone_sizes] {
+                    if ratios.len() != children.len()
+                        || !ratios.iter().all(|s| *s > 0.0 && *s <= 100.0)
+                        || (ratios.iter().sum::<f64>() - 100.0).abs() >= 0.001
+                    {
+                        ratios.clear();
+                    }
+                }
                 let focused_child = if usize::from(focused_child) < children.len() {
                     focused_child
                 } else {
@@ -466,6 +480,8 @@ impl PaneTree {
                     direction,
                     focused_child,
                     sizes,
+                    desktop_sizes,
+                    phone_sizes,
                     children,
                 })
             }

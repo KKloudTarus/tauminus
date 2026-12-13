@@ -49,9 +49,30 @@ enum Node {
             skip_serializing_if = "is_first_child"
         )]
         focused_child: u8,
+        #[serde(default, deserialize_with = "split_sizes")]
         sizes: Vec<f64>,
+        #[serde(
+            default,
+            rename = "desktopSizes",
+            deserialize_with = "split_sizes",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        desktop_sizes: Vec<f64>,
+        #[serde(
+            default,
+            rename = "phoneSizes",
+            deserialize_with = "split_sizes",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        phone_sizes: Vec<f64>,
         children: Vec<Node>,
     },
+}
+
+// A bad share is a layout fallback, never a reason to lose the tab's panes.
+// The domain repairs empty shares and checks each class independently.
+fn split_sizes<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<f64>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(input)?).unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -202,6 +223,8 @@ fn node_of(tree: &PaneTree) -> Node {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => Node::Split {
             direction: match direction {
@@ -209,6 +232,8 @@ fn node_of(tree: &PaneTree) -> Node {
                 Direction::Column => DirectionRecord::Column,
             },
             focused_child: *focused_child,
+            desktop_sizes: desktop_sizes.clone(),
+            phone_sizes: phone_sizes.clone(),
             // A size that is not finite is written as an equal share; the
             // tree's check repairs the rest.
             sizes: sizes
@@ -304,6 +329,8 @@ fn tree_of(node: Node) -> Result<PaneTree, String> {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => PaneTree::Split {
             direction: match direction {
@@ -312,6 +339,8 @@ fn tree_of(node: Node) -> Result<PaneTree, String> {
             },
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children: children
                 .into_iter()
                 .map(tree_of)

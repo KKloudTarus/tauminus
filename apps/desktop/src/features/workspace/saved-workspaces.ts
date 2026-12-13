@@ -4,6 +4,7 @@
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
+import type { NamedSplits } from "@/features/workspace/pane-ratios.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import {
   HOME_PROJECT,
@@ -901,15 +902,17 @@ export class SavedWorkspaces {
   }
 
   async saveNamedWorkspace(name: string): Promise<void> {
-    if (!this.#workspaceClient) throw new Error("Workspace storage is unavailable.");
-    await this.#workspaceClient.saveNamed(
-      name,
-      workspaceSpecOf(
-        this.#app.workspace.getSharedSnapshot(),
-        (pane) => this.#app.workspace.terminal(pane)?.spec,
-        (pane) => this.#app.runtimeTabs.isDetached(pane),
-      ),
+    const client = this.#workspaceClient;
+    if (!client) throw new Error("Workspace storage is unavailable.");
+    const splits: NamedSplits = new Map();
+    const snapshot = workspaceSpecOf(
+      this.#app.workspace.getSharedSnapshot(),
+      (pane) => this.#app.workspace.terminal(pane)?.spec,
+      (pane) => this.#app.runtimeTabs.isDetached(pane),
+      splits,
     );
+    await this.#app.workspace.captureNamedRatios(splits);
+    await client.saveNamed(name, snapshot);
   }
 
   #switchingNamed = false;
@@ -977,6 +980,7 @@ export class SavedWorkspaces {
       this.#stopSaving?.();
       this.#heldWorkspace = undefined;
       this.#app.workspace.leaveLayout(keepTerminalOnSwitch);
+      this.#app.workspace.restoreNamedRatios(loaded.workspace.tabs);
       const result = this.#openSaved(loaded, undefined, reuse);
       if (result.saving) this.#startSaving(client);
       this.#app.start.setRestore({ kind: "open" });

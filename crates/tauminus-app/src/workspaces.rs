@@ -872,6 +872,8 @@ fn tree_of(
             sizes,
             children,
         } => PaneTree::Split {
+            desktop_sizes: Vec::new(),
+            phone_sizes: Vec::new(),
             focused_child: 0,
             direction: *direction,
             sizes: sizes.clone(),

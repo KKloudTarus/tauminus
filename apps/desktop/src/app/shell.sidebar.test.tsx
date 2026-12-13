@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
+import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { InspectorSpec, LayoutClient, SidebarSpec } from "@/ipc/layout.ts";
 import { hostKey } from "@/features/hosts/tree-state.ts";
@@ -413,6 +414,129 @@ function createSplitTab(target: Workbench, savedId: string) {
   );
   return target.workspace.activeTab!;
 }
+
+function resizeActiveSplit(target: Workbench, width: number): void {
+  const active = target.workspace.activeTab!;
+  if (active.root.kind !== "split") throw new Error("expected a split");
+  target.workspace.resize(active.id, active.root.id, [width, 100 - width]);
+}
+
+async function openNamedSplit(target: Workbench, id: string): Promise<void> {
+  target.savedWorkspaces.setWorkspaceAction("open");
+  expect(await target.savedWorkspaces.openNamedWorkspace(id)).toBe(true);
+  target.savedWorkspaces.setWorkspaceAction(undefined);
+}
+
+it("restores each named split's device sizes after later edits and restart (#916)", async () => {
+  const storage = sessionStorage;
+  storage.clear();
+  const store = fakeWorkspace({ storage });
+  const app = shell(fakeLayout({ storage }));
+  await app.savedWorkspaces.restoreWorkspace(store);
+  createSplitTab(app, "build");
+  const sizes = (target: Workbench) => splitSizes(target.workspace.activeTab!.root);
+  resizeActiveSplit(app, 37);
+  const saving = app.savedWorkspaces.saveNamedWorkspace("Left");
+  resizeActiveSplit(app, 63);
+  await saving;
+  app.windowLayout.setFrameMode("narrow");
+  expect(sizes(app)).toEqual([[40, 60]]);
+  resizeActiveSplit(app, 72);
+  await app.savedWorkspaces.saveNamedWorkspace("Right");
+  const [left, right] = await store.listNamed();
+  resizeActiveSplit(app, 80);
+  await openNamedSplit(app, left!.id);
+  expect(sizes(app)).toEqual([[40, 60]]);
+  app.windowLayout.setFrameMode("wide");
+  expect(sizes(app)).toEqual([[37, 63]]);
+  await openNamedSplit(app, right!.id);
+  expect(sizes(app)).toEqual([[63, 37]]);
+  expect(splitSizes(app.workspace.getSharedSnapshot().tabs[1]!.root)).toEqual([[40, 60]]);
+  app.windowLayout.setFrameMode("narrow");
+  expect(sizes(app)).toEqual([[72, 28]]);
+  resizeActiveSplit(app, 85);
+  await store.close();
+  app.dispose();
+
+  const fresh = shell(fakeLayout({ storage }));
+  await fresh.savedWorkspaces.restoreWorkspace(fakeWorkspace({ storage }));
+  await expect.poll(() => sizes(fresh)).toEqual([[63, 37]]);
+  fresh.windowLayout.setFrameMode("narrow");
+  await expect.poll(() => sizes(fresh)).toEqual([[85, 15]]);
+  await openNamedSplit(fresh, right!.id);
+  expect(sizes(fresh)).toEqual([[72, 28]]);
+  fresh.windowLayout.setFrameMode("wide");
+  expect(sizes(fresh)).toEqual([[63, 37]]);
+  await openNamedSplit(fresh, left!.id);
+  expect(sizes(fresh)).toEqual([[37, 63]]);
+  await fresh.workspace.drainPaneRatios();
+  storage.clear();
+});
+
+const tmuxSession = {
+  kind: "runtime",
+  hostId: "web",
+  label: "web",
+  key: { instance: "tmux:4242:1700000000", runtimeId: "$3" },
+  witness: 1700000005,
+} as const;
+
+it.each([
+  ["column", [37, 63], [37, 63], [37, 63]],
+  ["row", [20, 30, 50], [40, 60], [40, 30, 30]],
+] as const)(
+  "keeps the %s shares when a named layout saves one attachment per session",
+  async (direction, live, saved, expanded) => {
+    const store = fakeWorkspace();
+    const app = shell(fakeLayout());
+    await app.savedWorkspaces.restoreWorkspace(store);
+    const ws = app.workspace;
+    ws.split(direction, tmuxSession);
+    const tab = ws.activeTab!;
+    ws.splitIn(tab.id, tab.focused, "row", { ...tmuxSession, window: 1 });
+    ws.resize(tab.id, tab.root.id, live);
+    await app.savedWorkspaces.saveNamedWorkspace("Mixed");
+    const [copy] = await store.listNamed();
+    await openNamedSplit(app, copy!.id);
+    const restored = ws.activeTab!;
+    expect(restored.focused).not.toBe(tab.focused);
+    expect(splitSizes(restored.root)).toEqual([saved]);
+    expect(restored.focused).toBe(paneIds(restored.root)[1]);
+    ws.splitIn(restored.id, restored.focused, "row", { ...tmuxSession, window: 1 });
+    expect(splitSizes(ws.activeTab!.root)[0]).toEqual(expanded);
+    await ws.drainPaneRatios();
+  },
+);
+
+it("combines nested row shares when reopening a named layout collapses a session window", async () => {
+  const store = fakeWorkspace();
+  const app = shell(fakeLayout());
+  await app.savedWorkspaces.restoreWorkspace(store);
+  const ws = app.workspace;
+  ws.newTab(HOME_TERMINAL, tmuxSession);
+  const first = ws.activeTab!;
+  ws.split("row", { kind: "local", project: "home" });
+  ws.splitIn(first.id, first.focused, "row", { ...tmuxSession, window: 1 });
+  ws.arrange("main");
+  ws.split("row");
+  const root = ws.activeTab!.root;
+  const side = root.kind === "split" && root.children[1];
+  if (!side || side.kind !== "split") throw new Error("expected stacked side panes");
+  ws.resize(first.id, root.id, [37, 63]);
+  ws.resize(first.id, side.children[1]!.id, [40, 60]);
+  await app.savedWorkspaces.saveNamedWorkspace("Main and side");
+  const [copy] = await store.listNamed();
+  await openNamedSplit(app, copy!.id);
+  const restored = ws.activeTab!;
+  expect(splitSizes(restored.root)).toEqual([[37, 25.2, 37.8]]);
+  app.windowLayout.setFrameMode("narrow");
+  expect(splitSizes(ws.activeTab!.root)).toEqual([[60, 20, 20]]);
+  ws.splitIn(restored.id, paneIds(restored.root)[0]!, "row", { ...tmuxSession, window: 1 });
+  expect(splitSizes(ws.activeTab!.root)).toEqual([[30, 30, 20, 20]]);
+  app.windowLayout.setFrameMode("wide");
+  expect(splitSizes(ws.activeTab!.root)).toEqual([[18.5, 18.5, 25.2, 37.8]]);
+  await ws.drainPaneRatios();
+});
 
 it("isolates both tabs' split sizes by device class through a pending save and restart", async () => {
   const storage = sessionStorage;

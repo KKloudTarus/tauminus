@@ -126,6 +126,8 @@ fn select(project: &str, tab: &str) -> ProjectSelection {
 
 fn split(children: Vec<PaneTree>) -> PaneTree {
     PaneTree::Split {
+        desktop_sizes: Vec::new(),
+        phone_sizes: Vec::new(),
         focused_child: 0,
         direction: Direction::Row,
         sizes: vec![1.0; children.len()],

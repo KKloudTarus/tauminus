@@ -302,6 +302,8 @@ fn demo_workspace(first: &tauminus_domain::Project) -> WorkspaceDoc {
                 kind: TabKind::Terminal,
                 folder: Some(first.path.as_str().into()),
                 tree: PaneTree::Split {
+                    desktop_sizes: Vec::new(),
+                    phone_sizes: Vec::new(),
                     focused_child: 1,
                     direction: Direction::Row,
                     sizes: vec![40.0, 60.0],

@@ -215,6 +215,14 @@ pub(crate) enum PaneTreeSpec {
         #[serde(default, rename = "focusedChild")]
         focused_child: u8,
         sizes: Vec<f64>,
+        #[serde(
+            default,
+            rename = "desktopSizes",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        desktop_sizes: Vec<f64>,
+        #[serde(default, rename = "phoneSizes", skip_serializing_if = "Vec::is_empty")]
+        phone_sizes: Vec<f64>,
         children: Vec<PaneTreeSpec>,
     },
 }
@@ -404,6 +412,8 @@ fn tree_of(spec: PaneTreeSpec) -> Result<PaneTree, CommandError> {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => PaneTree::Split {
             direction: match direction {
@@ -412,6 +422,8 @@ fn tree_of(spec: PaneTreeSpec) -> Result<PaneTree, CommandError> {
             },
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children: children
                 .into_iter()
                 .map(tree_of)
@@ -552,6 +564,8 @@ fn tree_spec(tree: PaneTree) -> PaneTreeSpec {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => PaneTreeSpec::Split {
             direction: match direction {
@@ -560,6 +574,8 @@ fn tree_spec(tree: PaneTree) -> PaneTreeSpec {
             },
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children: children.into_iter().map(tree_spec).collect(),
         },
     }

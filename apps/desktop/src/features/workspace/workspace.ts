@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { GitDiffScopeSpec } from "@/ipc/git.ts";
-import { PaneRatios } from "./pane-ratios.ts";
+import { type NamedSplits, PaneRatios } from "./pane-ratios.ts";
 import type { LayoutClass, LayoutClient } from "@/ipc/layout.ts";
+import type { SavedTabSpec } from "@/ipc/workspaces.ts";
 
 import {
   type Direction,
@@ -340,6 +341,14 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   async drainPaneRatios(): Promise<void> {
     await this.#ratios?.drain();
+  }
+
+  async captureNamedRatios(splits: NamedSplits): Promise<void> {
+    await this.#ratios?.captureNamed(this.#snapshot.tabs, splits);
+  }
+
+  restoreNamedRatios(tabs: readonly SavedTabSpec[]): void {
+    this.#ratios?.restoreNamed(tabs);
   }
 
   getSharedSnapshot = (): WorkspaceSnapshot => this.#snapshot;
@@ -708,7 +717,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec);
     const root = splitPane(tab.root, target, direction, paneId, this.#id("split"));
-    this.#replaceTab({ ...tab, root });
+    this.#replaceTab({ ...tab, root }, target);
     return { ok: true, pane: paneId };
   }
 
@@ -1100,19 +1109,23 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return this.#snapshot.tabs.find((tab) => paneIds(tab.root).includes(paneId));
   }
 
-  #replaceTab(next: Tab): void {
-    this.#update({
-      ...this.#snapshot,
-      tabs: this.#snapshot.tabs.map((tab) => (tab.id === next.id ? next : tab)),
-    });
+  #replaceTab(next: Tab, expandedPane?: PaneId): void {
+    this.#update(
+      {
+        ...this.#snapshot,
+        tabs: this.#snapshot.tabs.map((tab) => (tab.id === next.id ? next : tab)),
+      },
+      expandedPane,
+    );
   }
 
-  #update(snapshot: WorkspaceSnapshot): void {
+  #update(snapshot: WorkspaceSnapshot, expandedPane?: PaneId): void {
     if (!this.#disposed && this.#ratios && this.#snapshot.tabs !== snapshot.tabs) {
       for (const previous of this.#snapshot.tabs) {
         this.#ratios.reconcile(
           previous,
           snapshot.tabs.find((tab) => tab.id === previous.id),
+          expandedPane,
         );
       }
     }

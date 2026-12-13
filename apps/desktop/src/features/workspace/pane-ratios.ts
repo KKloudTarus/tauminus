@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { ClassRatios, LayoutClass, LayoutClient, TabRatios } from "@/ipc/layout.ts";
-import { type LayoutNode, paneIds } from "./layout.ts";
+import type { PaneTreeSpec, SavedTabSpec } from "@/ipc/workspaces.ts";
+import { type LayoutNode, type Template, fromTemplate, paneIds } from "./layout.ts";
 import type { Tab } from "./workspace.ts";
 
 type Split = Extract<LayoutNode, { kind: "split" }>;
+type SavedSplit = Extract<PaneTreeSpec, { kind: "split" }>;
+/** A named copy can omit extra windows of the same session. Keep the live
+ * split and the child indices that survived until both classes have loaded. */
+export type NamedSplits = Map<Split, { tree: SavedSplit; indices: number[] }>;
 type KeyedSplit = { node: Split; key: string };
+const classes = ["desktop", "phone"] as const;
 
 // Paths locate a split after hydration (runtime node IDs are remapped). Its
 // subtree signature prevents an obsolete override from changing a different shape.
@@ -23,7 +29,7 @@ function splits(root: LayoutNode): Map<string, KeyedSplit> {
   return found;
 }
 
-function valid(sizes: (number | null)[] | undefined, node: Split): sizes is number[] {
+function valid(sizes: (number | null)[] | undefined, node: Split | SavedSplit): sizes is number[] {
   return (
     Array.isArray(sizes) &&
     sizes.length === node.children.length &&
@@ -32,9 +38,33 @@ function valid(sizes: (number | null)[] | undefined, node: Split): sizes is numb
   );
 }
 
+// Dropping a duplicate window can leave adjacent rows or columns. Apply the
+// class shares before openTemplate folds them into one split, using its exact
+// normalization and the same resulting paths for the ratio records.
+function namedSizes(tree: PaneTreeSpec, device?: LayoutClass): TabRatios {
+  const template = (node: PaneTreeSpec): Template<null> => {
+    if (node.kind === "pane") return { kind: "pane", spec: null };
+    const sizes = device && (device === "desktop" ? node.desktopSizes : node.phoneSizes);
+    return {
+      kind: "split",
+      direction: node.direction,
+      sizes: valid(sizes, node) ? sizes : node.sizes.map((size) => size ?? 1),
+      children: node.children.map(template),
+    };
+  };
+  let id = 0;
+  const next = () => String(id++);
+  const root = fromTemplate(template(tree), next, next);
+  const ratios: TabRatios = {};
+  if (root) {
+    for (const { node, key } of splits(root).values()) ratios[key] = [...node.sizes];
+  }
+  return ratios;
+}
+
 interface ClassState {
   tabs: ClassRatios;
-  loaded?: Promise<void>;
+  loaded?: Promise<ClassRatios>;
   queued: Promise<void>;
   pending?: ((tabs: ClassRatios) => void)[];
 }
@@ -60,15 +90,16 @@ export class PaneRatios {
     return state;
   }
 
-  #load(device: LayoutClass, state: ClassState): Promise<void> {
+  #load(device: LayoutClass, state: ClassState): Promise<ClassRatios> {
     if (state.loaded) return state.loaded;
     state.loaded = this.#client
       .paneRatios(device)
       .then((stored) => {
-        state.tabs = stored;
+        state.tabs = { ...stored };
         for (const apply of state.pending ?? []) apply(state.tabs);
         delete state.pending;
         if (this.device === device) this.#changed();
+        return stored;
       })
       .catch((error: unknown) => {
         // Keep the pending edits: the next write retries the read before merging.
@@ -123,16 +154,77 @@ export class PaneRatios {
     return Promise.all([...this.#classes.values()].map((state) => state.queued));
   }
 
-  reconcile(before: Tab, after: Tab | undefined): void {
+  /** Freeze both classes at Save, before the backend assigns the copy fresh tab IDs. */
+  async captureNamed(tabs: readonly Tab[], saved: NamedSplits): Promise<void> {
+    if (!saved.size) return;
+    await Promise.all(
+      classes.map(async (device) => {
+        const state = this.#state(device);
+        // A class may still be loading. Replay only edits made before Save
+        // over the original read, even if the live layout changes meanwhile.
+        const pending = state.pending?.slice();
+        const captured = pending ? { ...(await this.#load(device, state)) } : state.tabs;
+        for (const apply of pending ?? []) apply(captured);
+        const field = device === "desktop" ? "desktopSizes" : "phoneSizes";
+        for (const tab of tabs) {
+          const ratios = captured[tab.id];
+          if (!ratios) continue;
+          for (const { node, key } of splits(tab.root).values()) {
+            const kept = saved.get(node);
+            const sizes = ratios[key];
+            if (!kept || !valid(sizes, node)) continue;
+            const shares = kept.indices.map((i) => sizes[i]!);
+            const sum = shares.reduce((a, b) => a + b, 0);
+            kept.tree[field] =
+              shares.length === sizes.length ? shares : shares.map((size) => (size * 100) / sum);
+          }
+        }
+      }),
+    );
+  }
+
+  /** Seed the newly opened tab IDs before their first projection. */
+  restoreNamed(tabs: readonly SavedTabSpec[]): void {
+    for (const tab of tabs) {
+      if (tab.tree.kind === "pane") continue;
+      const shared = namedSizes(tab.tree);
+      for (const device of classes) {
+        const ratios = namedSizes(tab.tree, device);
+        for (const [key, sizes] of Object.entries(ratios)) {
+          if (sizes.every((size, i) => size === shared[key]?.[i])) delete ratios[key];
+        }
+        if (Object.keys(ratios).length) {
+          void this.#edit(device, tab.id, () => ratios).catch(() => {});
+        }
+      }
+    }
+  }
+
+  reconcile(before: Tab, after: Tab | undefined, expandedPane?: string): void {
     if (before.root.kind === "pane" || before.root === after?.root) return;
     const oldSplits = splits(before.root);
     const newSplits = after ? splits(after.root) : new Map<string, KeyedSplit>();
-    for (const device of ["desktop", "phone"] as const) {
+    for (const device of classes) {
       void this.#edit(device, before.id, (records) => {
         const kept: TabRatios = {};
         for (const [id, previous] of oldSplits) {
           const current = newSplits.get(id);
           const sizes = records[previous.key];
+          // When a session reveals another window in the same row, split
+          // its own share just as splitPane does for the shared layout.
+          if (
+            expandedPane &&
+            current &&
+            current.node.children.length === previous.node.children.length + 1 &&
+            valid(sizes, previous.node)
+          ) {
+            const i = previous.node.children.findIndex((child) => child.id === expandedPane);
+            if (i >= 0) {
+              const half = sizes[i]! / 2;
+              kept[current.key] = sizes.toSpliced(i, 1, half, half);
+              continue;
+            }
+          }
           if (
             current &&
             valid(sizes, current.node) &&
