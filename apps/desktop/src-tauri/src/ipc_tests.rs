@@ -654,10 +654,7 @@ fn attach_terminal(
             events,
             terminator: Box::new(NoProcess),
         },
-        crate::ipc::ChannelSink {
-            output,
-            exit: tauri::ipc::Channel::new(|_| Ok(())),
-        },
+        crate::ipc::ChannelSink::new(output, tauri::ipc::Channel::new(|_| Ok(()))),
         meta,
     );
     (session, send, writer)
@@ -705,10 +702,7 @@ fn foreground_ipc_reports_only_activity_and_a_known_badge() {
                     events,
                     terminator: Box::new(Fixture(state)),
                 },
-                crate::ipc::ChannelSink {
-                    output: Channel::new(|_| Ok(())),
-                    exit: Channel::new(|_| Ok(())),
-                },
+                crate::ipc::ChannelSink::new(Channel::new(|_| Ok(())), Channel::new(|_| Ok(()))),
                 SessionMeta::local(),
             )
         });

@@ -132,6 +132,91 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  it.each([
+    { kind: "local", project: "work" },
+    sshTo("box"),
+    { kind: "telnet", hostId: "box", label: "box" },
+  ] satisfies SessionSpec[])(
+    "keeps the last $kind command when exit overtakes its output",
+    async (spec) => {
+      const record = vi.fn<(entry: RecordedCommand) => void>();
+      const { sessions, controller } = setup({ spec, beginRecord: () => record });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+
+      const prompt = bytesOf("\x1b]133;A\x07$ \x1b]133;B\x07");
+      sessions.events.onOutput(prompt);
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      controller.type("make\r");
+      const start = bytesOf("make\r\n\x1b]133;C\x07first\r\n");
+      sessions.events.onOutput(start);
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      const last = bytesOf("last 行\r\n\x1b]133;D;3\x07");
+      sessions.events.onExit(3, false, prompt.length + start.length + last.length);
+      expect(record).not.toHaveBeenCalled();
+      expect(controller.inputLocked).toBe(true);
+      sessions.events.onOutput(last.subarray(0, last.length - 1));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      expect(record).not.toHaveBeenCalled();
+      sessions.events.onOutput(last.subarray(-1));
+      expect(record).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(record).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            command: "make",
+            output: "first\nlast 行",
+            exit: 3,
+          }),
+        ),
+      );
+    },
+  );
+
+  it("drains the disconnected Telnet command before retry starts a new one", async () => {
+    const entries: RecordedCommand[] = [];
+    const { sessions, controller } = setup({
+      spec: { kind: "telnet", hostId: "box", label: "box" },
+      beginRecord: () => (entry) => {
+        entries.push(entry);
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const prompt = bytesOf("\x1b]133;A\x07$ \x1b]133;B\x07");
+    const start = bytesOf("build\r\n\x1b]133;C\x07");
+    const last = bytesOf("old result\r\n\x1b]133;D;4\x07");
+    const old = sessions.events;
+    old.onOutput(prompt);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    controller.type("build\r");
+    old.onOutput(start);
+    old.onExit(null, true, prompt.length + start.length + last.length);
+    controller.retry();
+    expect(sessions.opened).toHaveLength(1);
+    old.onOutput(last);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("failed"));
+    expect(entries).toMatchObject([{ command: "build", output: "old result", exit: 4 }]);
+    controller.retry();
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    old.onOutput(bytesOf("stale data"));
+    const next = sessions.events;
+    next.onOutput(prompt);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    controller.type("date\r");
+    const result = bytesOf("date\r\n\x1b]133;C\x07new result\r\n\x1b]133;D;0\x07");
+    next.onOutput(result);
+    next.onExit(0, false, prompt.length + result.length);
+    await vi.waitFor(() =>
+      expect(entries).toMatchObject([
+        { command: "build", output: "old result", exit: 4 },
+        { command: "date", output: "new result", exit: 0 },
+      ]),
+    );
+  });
+
   it("keeps the manually typed line when an automatic Enter is refused", async () => {
     const { controller } = await running("web");
     controller.type("manual");
