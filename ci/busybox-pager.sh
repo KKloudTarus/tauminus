@@ -5,13 +5,19 @@
 # Run the same host-side pager on the applets supplied by BusyBox.
 set -eu
 src=$(cd "$(dirname "$0")/../apps/desktop/src/app" && pwd)
-box=$(command -v busybox)
+# BusyBox's own shell (as in the chroot of busybox-pager-symlink.sh) answers
+# `command -v busybox` with the bare applet name, so the path can be given.
+box=${TAUMINUS_BUSYBOX:-$(command -v busybox)}
+case "$box" in /*) ;; *) echo 'Set TAUMINUS_BUSYBOX to the path of busybox' >&2; exit 1 ;; esac
 scratch=$(mktemp -d)
 home="$scratch/home"
 if [ "${1:-}" = --noexec-home ]; then home=$(mktemp -d /var/tmp/tauminus-test.XXXXXXXX); fi
 trap 'rm -rf "$home" "$scratch"' EXIT
 mkdir -p "$scratch/bin" "$scratch/project" "$home"
-for applet in sh realpath uname base64 sha256sum dd od awk tr less cat mktemp rm rmdir stat id mkdir head chmod ln; do
+# No base64: the pager decodes its words in awk, and some BusyBox builds
+# (Ubuntu 22.04's 1.30) have no base64 applet. This script encodes them
+# with od and awk for the same reason: it also runs in a BusyBox chroot.
+for applet in sh realpath uname sha256sum dd od awk tr less cat mktemp rm rmdir stat id mkdir head chmod ln gzip; do
     ln -s "$box" "$scratch/bin/$applet"
 done
 case "$(uname -m)" in
@@ -57,11 +63,31 @@ PATH="$scratch/bin" "$box" sh -ec '
 dd if=/dev/zero of="$scratch/project/data" bs=65536 count=1 2>/dev/null
 printf 'end of fixture' >> "$scratch/project/data"
 ln -s data "$scratch/project/alias"
-root=$(printf %s "$scratch/project" | base64)
-cat "$src/pager-location.sh" "$src/file-pager.sh" > "$scratch/pager.sh"
+encode() {
+    od -A n -t u1 -v | awk '
+        BEGIN { a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            for (i = 0; i < n; i += 3) {
+                x = b[i] * 65536 + b[i + 1] * 256 + b[i + 2]
+                c = i + 1 < n ? substr(a, int(x / 64) % 64 + 1, 1) : "="
+                d = i + 2 < n ? substr(a, x % 64 + 1, 1) : "="
+                printf "%s%s%s%s", substr(a, int(x / 262144) + 1, 1), substr(a, int(x / 4096) % 64 + 1, 1), c, d
+            }
+        }'
+}
+root=$(printf %s "$scratch/project" | encode)
+# The command the app types (file-pager.ts): the program as gzip in base64,
+# decoded by the awk program file-pager.sh keeps, then the pager's words.
+while IFS= read -r line; do
+    case "$line" in "b64='"*) decoder=${line#"b64='"}; decoder=${decoder%"'"} ;; esac
+done < "$src/file-pager.sh"
+program=$(cat "$src/pager-location.sh" "$src/file-pager.sh" | gzip -c | encode)
 page() {
-    file=$(printf %s "$1" | base64)
-    PATH="$scratch/bin" HOME="$home" "$box" sh "$scratch/pager.sh" "$root" "$file" "$digest"
+    file=$(printf %s "$1" | encode)
+    PATH="$scratch/bin" HOME="$home" "$box" sh -c '
+        printf %s "$1" | awk "$2" | sh -c '\''printf %b "$(cat)"'\'' | gzip -dc | sh -s -- "$3" "$4" "$5"
+    ' sh "$program" "$decoder" "$root" "$file" "$digest"
 }
 page alias > "$scratch/output"
 cmp "$scratch/project/data" "$scratch/output"
