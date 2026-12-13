@@ -738,6 +738,22 @@ describe("a terminal's find past the matches it holds", () => {
     await vi.waitFor(() => expect(unlit(term, live)).toEqual({ want: 400, unlit: [] }));
     expect(find.state.index).toBe(0);
   });
+
+  it("takes every step pressed while the worker finds the matches past those held", async () => {
+    const runner = inThread();
+    const { find, write } = setup({ cols: 100, rows: 4, scrollback: 200, runner });
+    await write(`${"a".repeat(100)}\r\n`.repeat(120));
+    find.open("a");
+    await vi.waitFor(() => expect(find.state.index).toBe(11_700));
+    for (let step = 0; step < 299; step += 1) find.step(1);
+    runner.hold();
+    // Past the last, round to the first, which is not held; two more while it is found.
+    find.step(1);
+    find.step(1);
+    find.step(1);
+    runner.release();
+    await vi.waitFor(() => expect(find.state.spoken).toBe("3 of 12000"));
+  });
 });
 
 const run = (row: number, x: number, width: number, colour = "m") => ({

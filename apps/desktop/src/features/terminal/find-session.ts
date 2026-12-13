@@ -252,8 +252,11 @@ export class TerminalFind {
   #queued: { mode: Mode; announce: boolean } | undefined;
   /** Goes up with each step among the matches held. */
   #steps = 0;
-  /** A step asked for before the search for its query came back, and that query's generation. */
-  #pendingStep: { direction: -1 | 1; gen: number } | undefined;
+  /**
+   * Steps asked for before the search they wait on came back, net: forward
+   * above zero, back below; and their query's generation.
+   */
+  #pendingStep: { steps: number; gen: number } | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
   #typingTimer: ReturnType<typeof setTimeout> | undefined;
   #searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -381,7 +384,8 @@ export class TerminalFind {
       (searching?.announce === true && searching.gen === this.#gen) ||
       this.#queued?.announce === true
     ) {
-      this.#pendingStep = { direction, gen: this.#gen };
+      const waiting = this.#pendingStep?.gen === this.#gen ? this.#pendingStep.steps : 0;
+      this.#pendingStep = { steps: waiting + direction, gen: this.#gen };
       if (this.#typingTimer !== undefined) {
         clearTimeout(this.#typingTimer);
         this.#typingTimer = undefined;
@@ -754,9 +758,14 @@ export class TerminalFind {
       if (inflight.mode !== "keep") this.#reveal();
     }
     this.#draw();
-    const step = this.#pendingStep;
+    const pending = this.#pendingStep;
     this.#pendingStep = undefined;
-    if (step?.gen === this.#gen) this.step(step.direction);
+    if (pending?.gen === this.#gen) {
+      // One at a time: a step past the matches held waits again, and the rest with it.
+      for (let left = Math.abs(pending.steps); left > 0; left -= 1) {
+        this.step(pending.steps > 0 ? 1 : -1);
+      }
+    }
   }
 
   #makeCurrent(index: number, hit: FindHit): void {
