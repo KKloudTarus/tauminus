@@ -88,7 +88,7 @@ export class ShellMarks {
 }
 
 /** One OSC 133 mark, as `MarkCounter` reads it. */
-export type Mark =
+type Mark =
   | { kind: "prompt"; secondary: boolean }
   | { kind: "input" }
   | { kind: "output" }

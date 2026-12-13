@@ -165,6 +165,15 @@ impl OutputFileStore for MemoryStore {
         Ok(removed)
     }
 
+    fn present(&self, ids: &[OutputId]) -> Result<Vec<OutputId>, String> {
+        let files = lock(&self.files);
+        Ok(ids
+            .iter()
+            .filter(|id| files.contains_key(id))
+            .cloned()
+            .collect())
+    }
+
     fn list(&self) -> Result<Vec<OutputFile>, String> {
         Ok(lock(&self.files)
             .iter()
@@ -599,6 +608,76 @@ async fn stopping_deletes_the_running_and_unclaimed_and_keeps_the_numbers() {
     send(&events, &done(0)).await;
     wait_for(|| h.finished(id) == 1).await;
     assert_eq!(h.id_of(id, 4), h.outputs.claim(id, 4, Some(0)).unwrap().id);
+}
+
+#[tokio::test]
+async fn watching_again_never_undoes_a_resize() {
+    let h = harness(quick()).await;
+    let (id, events, _) = h.watched().await;
+    let wide = TerminalSize::new(150, 40).unwrap();
+    h.sessions.resize(id, wide).await.unwrap();
+    // A later watch, as after a setting changed, says an older size.
+    assert_eq!(
+        h.outputs.watch(id, size(), keep()).await.unwrap(),
+        Watching::On
+    );
+    send(&events, &command("ls")).await;
+    send(&events, &done(0)).await;
+    wait_for(|| h.finished(id) == 1).await;
+    let output = h.outputs.claim(id, 1, Some(0)).unwrap();
+    wait_for(|| h.store.finished(&output.id)).await;
+    let (records, _) = h.store.records(&output.id);
+    assert!(matches!(records[0], OutputRecord::Begin { size: s, .. } if s == wide));
+}
+
+#[tokio::test]
+async fn a_size_the_pane_already_has_is_not_recorded() {
+    let h = harness(quick()).await;
+    let (id, events, _) = h.watched().await;
+    let wide = TerminalSize::new(150, 40).unwrap();
+    send(&events, &command("ls")).await;
+    // The command's file is open before the pane is resized.
+    wait_for(|| h.store.ids().len() == 1).await;
+    for to in [size(), wide, wide] {
+        h.sessions.resize(id, to).await.unwrap();
+    }
+    send(&events, &done(0)).await;
+    wait_for(|| h.finished(id) == 1).await;
+    let output = h.outputs.claim(id, 1, Some(0)).unwrap();
+    wait_for(|| h.store.finished(&output.id)).await;
+    let (records, _) = h.store.records(&output.id);
+    let resizes: Vec<_> = records
+        .iter()
+        .filter_map(|r| {
+            if let OutputRecord::Resize(to) = r {
+                Some(*to)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(resizes, [wide]);
+}
+
+#[tokio::test]
+async fn present_says_which_outputs_are_still_on_disk() {
+    let h = harness(quick()).await;
+    let (id, events, _) = h.watched().await;
+    send(&events, &command("ls")).await;
+    send(&events, b"x").await;
+    send(&events, &done(0)).await;
+    wait_for(|| h.finished(id) == 1).await;
+    let kept = h.outputs.claim(id, 1, Some(0)).unwrap().id;
+    wait_for(|| h.store.finished(&kept)).await;
+    let gone = OutputId::from_random([7; 16]);
+    let present = h
+        .outputs
+        .present(vec![kept.clone(), gone.clone()])
+        .await
+        .unwrap();
+    assert!(present.contains(&kept));
+    assert!(!present.contains(&gone));
+    assert!(h.outputs.present(Vec::new()).await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -186,6 +186,10 @@ fn outputs_are_listed_and_deleted_by_id() {
             .iter()
             .all(|f| f.bytes > 0 && f.modified_ms > 0)
     );
+    // Asked by id, a folder of that name is not an output either.
+    let folder = OutputId::from_random([1; 16]);
+    let asked = [ids[0].clone(), folder, OutputId::from_random([3; 16])];
+    assert_eq!(store.present(&asked), Ok(vec![ids[0].clone()]));
 
     assert_eq!(store.delete(&ids[..2]), Ok(2));
     assert_eq!(store.delete(&ids[..2]), Ok(0));
@@ -241,6 +245,7 @@ fn a_link_is_not_listed() {
     write(&store, &id, &public, &records(b"x"));
     let link = OutputId::from_random([2; 16]);
     std::os::unix::fs::symlink(store.path(&id), store.path(&link)).unwrap();
+    assert_eq!(store.present(&[link]), Ok(Vec::new()));
     assert_eq!(
         store
             .list()

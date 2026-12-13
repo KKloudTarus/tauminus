@@ -44,7 +44,7 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
         .map((r) => r.command);
     },
     async record(entry) {
-      if (!enabled() || !entry.command.trim()) return "dropped";
+      if (!enabled() || !entry.command.trim()) return { recorded: "dropped", fullOutput: null };
       rows.push({
         id: next++,
         host: entry.host ?? null,
@@ -56,8 +56,9 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
         command: entry.command.trim(),
         output: entry.output ?? "",
         snippet: "",
+        fullOutput: null,
       });
-      return sharedFakeVault().unlocked() ? "stored" : "sealed";
+      return { recorded: sharedFakeVault().unlocked() ? "stored" : "sealed", fullOutput: null };
     },
     async search(query) {
       open();
@@ -87,6 +88,7 @@ export function fakeHistory(enabled: () => boolean = () => true): HistoryClient 
           exit: row.exit,
           command: row.command,
           snippet: mark(row.output, words),
+          fullOutput: row.fullOutput,
         }));
     },
     async output(id) {

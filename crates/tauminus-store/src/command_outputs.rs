@@ -169,6 +169,20 @@ impl OutputFileStore for FileOutputStore {
         failed.map_or(Ok(removed), Err)
     }
 
+    /// One look per id: no link is followed and only a file counts.
+    fn present(&self, ids: &[OutputId]) -> Result<Vec<OutputId>, String> {
+        let mut found = Vec::new();
+        for id in ids {
+            match std::fs::symlink_metadata(self.path(id)) {
+                Ok(meta) if meta.is_file() => found.push(id.clone()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(found)
+    }
+
     fn list(&self) -> Result<Vec<OutputFile>, String> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,

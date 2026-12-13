@@ -451,7 +451,9 @@ impl CommandOutputs {
     /// Starts keeping `session`'s commands' output, from the next command
     /// that starts, when its pane may: `keep` is what the settings and its
     /// saved host say, worked out by the caller, not the view. `size` is
-    /// the terminal's. Commands keep their numbers: they are counted from
+    /// the terminal's, taken only until a resize or an earlier watch has
+    /// said it, so watching again never undoes a resize. Commands keep
+    /// their numbers: they are counted from
     /// the session's first byte, watched or not. A pane that may not keep
     /// output stops keeping it.
     ///
@@ -622,6 +624,20 @@ impl CommandOutputs {
             })
         })
         .await
+    }
+
+    /// Which of `ids` are still on disk: one look per id, never a listing
+    /// of the folder. O(ids).
+    ///
+    /// # Errors
+    /// A file could not be looked at.
+    pub async fn present(&self, ids: Vec<OutputId>) -> Result<HashSet<OutputId>, OutputError> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let store = Arc::clone(&self.store);
+        // A page of hits checks its own few files, not the folder.
+        blocking(move || Ok(store.present(&ids)?.into_iter().collect())).await
     }
 
     /// Applies the retention now; how many files went.
@@ -1139,7 +1155,9 @@ struct ArchiverState {
     scanner: MarkScanner,
     counter: CommandCounter,
     alt: bool,
-    size: TerminalSize,
+    /// Known from a resize, or the first watch: a later watch's is older
+    /// than what the resizes said.
+    size: Option<TerminalSize>,
     /// The key outputs are sealed to while the pane is watched; none, and
     /// commands are only counted.
     public: Option<[u8; 32]>,
@@ -1177,7 +1195,7 @@ impl Archiver {
                 scanner: MarkScanner::new(),
                 counter: CommandCounter::new(),
                 alt: false,
-                size: TerminalSize::default(),
+                size: None,
                 public: None,
                 ticket: 0,
                 capture: None,
@@ -1210,7 +1228,7 @@ impl Archiver {
             return Watching::Off(NotWatched::Superseded);
         }
         state.public = Some(public);
-        state.size = size;
+        state.size.get_or_insert(size);
         Watching::On
     }
 
@@ -1269,7 +1287,13 @@ impl Archiver {
         if let Some(public) = state.public {
             let id = self.store.new_id();
             lock(&self.shared.open).insert(id.clone());
-            state.capture = Some(Capture::new(ordinal, id, public, &self.queued, state.size));
+            state.capture = Some(Capture::new(
+                ordinal,
+                id,
+                public,
+                &self.queued,
+                state.size.unwrap_or_default(),
+            ));
         }
     }
 
@@ -1391,7 +1415,11 @@ impl OutputTap for Archiver {
 
     fn resize(&self, size: TerminalSize) {
         let mut state = lock(&self.state);
-        state.size = size;
+        // A size the pane already had is no change to record.
+        if state.size == Some(size) {
+            return;
+        }
+        state.size = Some(size);
         if let Some(capture) = &mut state.capture {
             capture.resize(size);
         }

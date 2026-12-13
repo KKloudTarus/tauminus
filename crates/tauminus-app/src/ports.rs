@@ -1477,6 +1477,8 @@ pub trait OutputFileStore: Send + Sync + 'static {
     fn delete(&self, ids: &[OutputId]) -> Result<usize, String>;
     /// Every file of an output in the folder. O(files).
     fn list(&self) -> Result<Vec<OutputFile>, String>;
+    /// Which of `ids` have a file. O(ids), not O(files).
+    fn present(&self, ids: &[OutputId]) -> Result<Vec<OutputId>, String>;
 }
 
 /// Keeps a headless screen per agent pane and turns what the pane shows
