@@ -2736,11 +2736,11 @@ async fn phase_hostile_folder(rig: &AttachRig) {
         .unwrap();
     let listing = String::from_utf8(output.stdout).unwrap();
     assert!(
-        // tmux writes a `$` of the path as `\$` when it lists it.
-        listing.contains(&format!(
-            "shared {}",
-            hostile.display().to_string().replace('$', "\\$")
-        )),
+        // tmux 3.4 writes a `$` of the path as `\$` when it lists it; 3.2,
+        // 3.3 and 3.5 write it as it is. The path has no backslash.
+        listing
+            .replace("\\$", "$")
+            .contains(&format!("shared {}", hostile.display())),
         "{listing}"
     );
     let with_semicolon = rig.create("semi", "/tmp/a;").await;
