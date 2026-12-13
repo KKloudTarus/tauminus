@@ -354,6 +354,67 @@ describe("CommandRecorder", () => {
     ]);
   });
 
+  it("ends a wrapped last line at D even if a prompt replaces its last row before exit", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("check");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("first\nlast result!");
+    screen.wrap(6);
+    // An old cell beyond the cursor is outside the command's output.
+    screen.cursorX -= 1;
+    recorder.shellMark("D");
+    screen.redraw("next prompt$ ");
+    expect(recorded).toHaveLength(0);
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([
+      { command: "check", output: "first\nlast result", exit: null },
+    ]);
+  });
+
+  it("keeps the secret cut on a marked last row at exit", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("Password: ");
+    type("synthetic-answer");
+    recorder.input("\r");
+    recorder.shellMark("D;1");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([{ command: "login", output: "Password: •••", exit: 1 }]);
+  });
+
+  it("leaves an unsubmitted answer out of a marked last row at exit", () => {
+    const { screen, recorder, recorded, type } = setup();
+    type("login");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("ready\nPassword: ");
+    type("unfinished-answer");
+    recorder.shellMark("D;1");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([{ command: "login", output: "ready", exit: 1 }]);
+  });
+
+  it.each([
+    { mark: "D;0", reason: "dispose" },
+    { mark: undefined, reason: "exit" },
+  ] as const)("still excludes the cursor line on $reason with $mark", ({ mark, reason }) => {
+    const { screen, recorder, recorded, type } = setup();
+    type("check");
+    recorder.input("\r");
+    screen.print("\n");
+    recorder.shellMark("C");
+    screen.print("first\npossible prompt$ ");
+    if (mark) recorder.shellMark(mark);
+    recorder.flush(reason);
+    expect(recorded).toMatchObject([{ command: "check", output: "first" }]);
+  });
+
   it("an empty Enter ends the output of the command before it", () => {
     const { recorder, recorded, type, run } = setup();
     type("date");

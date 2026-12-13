@@ -132,13 +132,20 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
-  it.each([
-    { kind: "local", project: "work" },
-    sshTo("box"),
-    { kind: "telnet", hostId: "box", label: "box" },
-  ] satisfies SessionSpec[])(
-    "keeps the last $kind command when exit overtakes its output",
-    async (spec) => {
+  it.each(
+    (
+      [
+        { kind: "local", project: "work" },
+        sshTo("box"),
+        { kind: "telnet", hostId: "box", label: "box" },
+      ] satisfies SessionSpec[]
+    ).flatMap((spec) => [
+      { spec, newline: true },
+      { spec, newline: false },
+    ]),
+  )(
+    "keeps the last $spec.kind command when exit overtakes its output (newline $newline)",
+    async ({ spec, newline }) => {
       const record = vi.fn<(entry: RecordedCommand) => void>();
       const { sessions, controller } = setup({ spec, beginRecord: () => record });
       await mount(controller);
@@ -152,7 +159,9 @@ describe("TerminalController with TerminalView", () => {
       const start = bytesOf("make\r\n\x1b]133;C\x07first\r\n");
       sessions.events.onOutput(start);
       await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
-      const last = bytesOf("last 行\r\n\x1b]133;D;3\x07");
+      // Leave a written space at the wrap and finish on a wide glyph.
+      const line = "last".padEnd(controller.terminal.cols - 1, ".") + " 行";
+      const last = bytesOf(line + (newline ? "\r\n" : "") + "\x1b]133;D;3\x07");
       sessions.events.onExit(3, false, prompt.length + start.length + last.length);
       expect(record).not.toHaveBeenCalled();
       expect(controller.inputLocked).toBe(true);
@@ -165,13 +174,37 @@ describe("TerminalController with TerminalView", () => {
         expect(record).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({
             command: "make",
-            output: "first\nlast 行",
+            output: "first\n" + line,
             exit: 3,
           }),
         ),
       );
     },
   );
+
+  it("cuts an echoed answer at exit and excludes a prompt printed after D", async () => {
+    const record = vi.fn<(entry: RecordedCommand) => void>();
+    const { sessions, controller } = setup({ beginRecord: () => record });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const prompt = bytesOf("\x1b]133;A\x07$ \x1b]133;B\x07");
+    sessions.events.onOutput(prompt);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    controller.type("login\r");
+    const request = bytesOf("login\r\n\x1b]133;C\x07Password: ");
+    sessions.events.onOutput(request);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    controller.type("synthetic-answer\r");
+    const result = bytesOf("synthetic-answer\r\ndenied\x1b]133;D;1\x07next prompt$ ");
+    sessions.events.onOutput(result);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    expect(record).not.toHaveBeenCalled();
+    sessions.events.onExit(1, false, prompt.length + request.length + result.length);
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ command: "login", output: "Password: •••\ndenied", exit: 1 }),
+    );
+  });
 
   it("drains the disconnected Telnet command before retry starts a new one", async () => {
     const entries: RecordedCommand[] = [];
@@ -186,7 +219,7 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     const prompt = bytesOf("\x1b]133;A\x07$ \x1b]133;B\x07");
     const start = bytesOf("build\r\n\x1b]133;C\x07");
-    const last = bytesOf("old result\r\n\x1b]133;D;4\x07");
+    const last = bytesOf("old result\x1b]133;D;4\x07");
     const old = sessions.events;
     old.onOutput(prompt);
     await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
@@ -206,8 +239,10 @@ describe("TerminalController with TerminalView", () => {
     next.onOutput(prompt);
     await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
     controller.type("date\r");
-    const result = bytesOf("date\r\n\x1b]133;C\x07new result\r\n\x1b]133;D;0\x07");
+    const result = bytesOf("date\r\n\x1b]133;C\x07new result\x1b]133;D;0\x07");
     next.onOutput(result);
+    await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+    expect(entries).toHaveLength(1);
     next.onExit(0, false, prompt.length + result.length);
     await vi.waitFor(() =>
       expect(entries).toMatchObject([

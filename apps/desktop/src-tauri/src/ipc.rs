@@ -43,7 +43,9 @@ pub(crate) struct SessionExit {
     /// again may find the shell, or its tmux session, still there.
     pub(crate) lost: bool,
     /// Total bytes sent on this session's output channel before exit.
-    #[specta(type = f64)]
+    // Export a non-null JS number. Serde still sends the full u64 count,
+    // including sessions that have already delivered more than 4 GiB.
+    #[specta(type = u32)]
     pub(crate) output_bytes: u64,
 }
 
@@ -299,7 +301,7 @@ mod tests {
 
     #[test]
     fn exit_reports_only_the_bytes_accepted_by_its_output_channel() {
-        for lost in [false, true] {
+        for (lost, prior) in [(false, 0), (true, u64::from(u32::MAX))] {
             let (send, reports) = std::sync::mpsc::channel();
             let sink = ChannelSink::new(
                 Channel::new(|body| match body {
@@ -315,6 +317,8 @@ mod tests {
                     Ok(())
                 }),
             );
+            // Cross the u32 boundary without allocating gigabytes of output.
+            sink.sent.store(prior, Ordering::Relaxed);
             sink.send_output(vec![0; 3]).unwrap();
             sink.send_drawn();
             sink.send_output(vec![0; 5]).unwrap();
@@ -325,7 +329,7 @@ mod tests {
                 sink.send_exit(Some(3));
             }
             let report = reports.try_recv().unwrap();
-            assert_eq!(report["outputBytes"], 8);
+            assert_eq!(report["outputBytes"], prior + 8);
             assert_eq!(report["lost"], lost);
             assert_eq!(report["exitCode"], serde_json::json!((!lost).then_some(3)));
         }

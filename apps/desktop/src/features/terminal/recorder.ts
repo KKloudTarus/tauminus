@@ -87,6 +87,8 @@ interface Running {
   startedMs: number;
   /** Where the shell said the output starts (OSC 133;C), when it says. */
   outputMarker: Marker | undefined;
+  /** Output through a final line without a newline, used only on session exit. */
+  exitOutput?: string;
   /** Text typed into the running program, kept out of its output. */
   cuts: Cut[];
 }
@@ -210,8 +212,20 @@ export class CommandRecorder {
         break;
       case "D": {
         // C and D alone prove no prompt marks: only A and B switch over.
+        const running = this.#running;
+        if (!running || !/^D(?:;|$)/u.test(data)) break;
         const code = /^D;(-?\d{1,9})/u.exec(data)?.[1];
-        if (this.#running && code !== undefined) this.#running.exit = Number(code);
+        if (code !== undefined) running.exit = Number(code);
+        // A prompt can overwrite this row before exit. Keep only the cells
+        // before D, with the usual cuts, and never an unsubmitted answer.
+        if (screen.type === "normal" && screen.cursorX > 0 && !this.#anchor) {
+          running.exitOutput ??= this.#output(
+            running,
+            screen,
+            screen.baseY + screen.cursorY + 1,
+            screen.cursorX,
+          );
+        }
         break;
       }
       default:
@@ -219,12 +233,16 @@ export class CommandRecorder {
     }
   }
 
-  /** The session ended: the running command's output runs to the cursor's line. */
-  flush(): void {
+  /** On tab close the cursor line may still contain a prompt or pending input. */
+  flush(reason: "exit" | "dispose" = "dispose"): void {
     if (this.#disposed) return;
     const screen = this.#host.screen();
     if (screen.type === "normal") {
-      this.#finish(screen, lineStart(screen));
+      if (reason === "exit" && this.#running?.exitOutput !== undefined) {
+        this.#record(this.#running.exitOutput);
+      } else {
+        this.#finish(screen, lineStart(screen));
+      }
     } else {
       this.#drop(this.#running);
     }
@@ -438,7 +456,7 @@ export class CommandRecorder {
       const raw = n === 0 ? before + text : text;
       const command = clean(raw);
       if (command === "" || raw.startsWith(" ")) return;
-      this.#finishNow();
+      this.#record("");
       this.#start(command, screen);
     });
     if (rest !== "") {
@@ -447,15 +465,14 @@ export class CommandRecorder {
     }
   }
 
-  /** Records the running command with no output: more lines followed it at once. */
-  #finishNow(): void {
+  #record(output: string): void {
     const running = this.#running;
     if (!running) return;
     this.#running = undefined;
     this.#drop(running);
     running.record({
       command: running.command,
-      output: "",
+      output,
       exit: running.exit,
       startedMs: running.startedMs,
     });
@@ -463,16 +480,16 @@ export class CommandRecorder {
 
   /** Records the running command with the rows before `untilRow` as output. */
   #finish(screen: Screen, untilRow: number): void {
-    const running = this.#running;
-    if (!running) return;
-    this.#running = undefined;
+    if (this.#running) this.#record(this.#output(this.#running, screen, untilRow));
+  }
+
+  #output(running: Running, screen: Screen, untilRow: number, endX?: number): string {
     const from = outputStart(running);
     const cuts = running.cuts.map((cut) => ({
       from: cut.from?.line ?? -1,
       x: cut.x,
       to: cut.to?.line ?? -1,
     }));
-    this.#drop(running);
     const to = Math.min(untilRow, from + MAX_OUTPUT_ROWS, screen.length);
     const rows: string[] = [];
     let size = 0;
@@ -499,18 +516,13 @@ export class CommandRecorder {
       // after it does not; the rest of the cut's rows go.
       const text =
         cut === undefined
-          ? row.translateToString(true)
+          ? row.translateToString(true, 0, y === untilRow - 1 ? endX : undefined)
           : `${row.translateToString(true, 0, cut.x).trimEnd()} •••`.trimStart();
       size += text.length;
       if (row.isWrapped && rows.length > 0 && cut === undefined) rows[rows.length - 1] += text;
       else rows.push(text);
     }
-    running.record({
-      command: running.command,
-      output: rows.join("\n").trimEnd().slice(0, MAX_OUTPUT_CHARS),
-      exit: running.exit,
-      startedMs: running.startedMs,
-    });
+    return rows.join("\n").trimEnd().slice(0, MAX_OUTPUT_CHARS);
   }
 
   /** Frees a command's markers. */

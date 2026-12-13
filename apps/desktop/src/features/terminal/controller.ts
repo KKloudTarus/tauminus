@@ -3988,7 +3988,7 @@ export class TerminalController {
           this.#foreground?.reset();
           this.#clipboardSkipped = undefined;
           const finish = () => {
-            this.#recorder?.flush();
+            this.#recorder?.flush("exit");
             if (
               lost &&
               (this.#savedLinkHost ||
