@@ -1214,6 +1214,32 @@ fn wide_lines(count: usize) -> String {
     })
 }
 
+/// Adds a file named `name` to the index of the checkout at `root` without
+/// making it on disk. APFS and HFS+ refuse a name that is not UTF-8, so on
+/// macOS a commit can hold one only this way, as a clone from elsewhere does.
+#[cfg(unix)]
+fn index_non_utf8(root: &Path, name: &std::ffi::OsStr, contents: &str) {
+    let source = root.join("index-source");
+    std::fs::write(&source, contents).unwrap();
+    let blob = run_test_git(root, &["hash-object", "-w", "index-source"]);
+    std::fs::remove_file(source).unwrap();
+    let mut entry = std::ffi::OsString::from("100644,");
+    entry.push(std::str::from_utf8(&blob).unwrap().trim());
+    entry.push(",");
+    entry.push(name);
+    let added = tauri::async_runtime::block_on(async {
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(entry)
+            .status()
+            .await
+    })
+    .unwrap();
+    assert!(added.success());
+}
+
 #[cfg(unix)]
 #[test]
 fn committed_task_comparison_lists_every_file_and_previews_one_at_a_time() {
@@ -1233,10 +1259,9 @@ fn committed_task_comparison_lists_every_file_and_previews_one_at_a_time() {
     std::fs::write(path.join("long-line.txt"), "l".repeat(2_500_000)).unwrap();
     std::fs::write(path.join("huge.txt"), wide_lines(16_000)).unwrap();
     std::fs::write(path.join("image.bin"), [0_u8, 1, 2, 3, 0, 255]).unwrap();
-    // A name that is not UTF-8 is listed, unavailable, without failing the listing.
-    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
-    std::fs::write(path.join(odd), "odd\n").unwrap();
     run_test_git(path, &["add", "--all"]);
+    // A name that is not UTF-8 is listed, unavailable, without failing the listing.
+    index_non_utf8(path, std::ffi::OsStr::from_bytes(b"caf\xe9.txt"), "odd\n");
     run_test_git(path, &["commit", "-m", "many committed files"]);
 
     let result = committed_listing(&fixture);

@@ -65,6 +65,19 @@ impl Drop for Scratch {
     }
 }
 
+/// Writes `contents` to `path`, whose name is not UTF-8, and says whether the
+/// file system kept the name. APFS and HFS+ refuse one with `EILSEQ`, so no
+/// local file on macOS has such a name and the test checks the rest without
+/// it. Any other failure fails the test.
+#[cfg(unix)]
+pub(crate) fn write_non_utf8(path: &std::path::Path, contents: &[u8]) -> bool {
+    match std::fs::write(path, contents) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => false,
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+}
+
 /// The spelling the system reports for the existing folder `dir`, which Git
 /// and the app's own canonical paths use. A temporary folder can have another
 /// one: a POSIX `TMPDIR` alias that SQLite and Git resolve, or a Windows
@@ -6068,7 +6081,8 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
     init_test_git(&root);
     let id = git_test_project(&app, &root);
     let lossy = "bad\u{fffd}.txt";
-    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff.txt")), "lossy\n").unwrap();
+    // macOS keeps no such name; the literal paths are still checked there.
+    let kept = write_non_utf8(&root.join(OsStr::from_bytes(b"bad\xff.txt")), b"lossy\n");
     for path in [
         lossy,
         ":(top)a*.txt",
@@ -6093,19 +6107,19 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
         .map(|entry| entry["exactPath"].as_bool().unwrap())
         .collect();
     flags.sort_unstable();
-    assert_eq!(flags, [false, true]);
-    std::fs::write(
-        root.join(OsStr::from_bytes(b"only\xff.txt")),
-        "lossy only\n",
-    )
-    .unwrap();
-    let invalid = call(
-        &app,
-        "git_stage",
-        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
-    )
-    .unwrap_err();
-    assert_eq!(invalid["code"], "invalid_argument");
+    assert_eq!(flags, if kept { &[false, true][..] } else { &[true] });
+    if write_non_utf8(
+        &root.join(OsStr::from_bytes(b"only\xff.txt")),
+        b"lossy only\n",
+    ) {
+        let invalid = call(
+            &app,
+            "git_stage",
+            json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
+        )
+        .unwrap_err();
+        assert_eq!(invalid["code"], "invalid_argument");
+    }
     call(&app, "git_stage", json!({ "projectId": id, "review": git_test_review(&root), "paths": [lossy, ":(top)a*.txt", "C:notes.txt", "dir\\file.txt", "\\lead.txt"] })).unwrap();
     assert_eq!(
         run_test_git(&root, &["ls-files", "-z"]),
