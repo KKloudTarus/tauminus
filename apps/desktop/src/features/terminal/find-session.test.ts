@@ -557,6 +557,21 @@ describe("a terminal's find", () => {
     }
   });
 
+  it("keeps the current match when the scrollback trims the first row of its line", async () => {
+    const { term, find, write } = setup({ cols: 10, rows: 3, scrollback: 3 });
+    // One line on three rows, a match on each.
+    await write("hit1xxxxxxhit2xxxxxxhit3xxxxxx\r\n");
+    find.open("hit");
+    // From the view's top, row 1: hit2; then hit3.
+    await vi.waitFor(() => expect(find.state.index).toBe(1));
+    find.step(1);
+    expect(find.state.index).toBe(2);
+    await write("\r\n\r\n\r\n");
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(find.state.index).toBe(1);
+    expect(term.buffer.active.getLine(1)?.translateToString(true)).toBe("hit3xxxxxx");
+  });
+
   it("says find is unavailable when its worker fails, and tries again when the query changes", async () => {
     const runner = inThread({ broken: true });
     const { find, write } = setup({ runner });

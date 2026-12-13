@@ -264,6 +264,9 @@ describe("searching a terminal's lines", () => {
     // Past the last, the first; before the first, the last.
     expect(step(119, 99, 1)).toEqual([0, 0, 0]);
     expect(step(0, 0, -1)).toEqual([11_999, 119, 99]);
+    // By a row and an offset in its text, as after a trim took the line's first rows.
+    const byRow = search("a", {}, { key: { row: 50, at: 10, after: 1 } });
+    expect([byRow.current, byRow.currentHit?.at]).toEqual([5011, 11]);
   });
 });
 
@@ -433,6 +436,7 @@ const hit = (line: number, start: number, row = line, lastRow = row): FindHit =>
   end: start + 1,
   row,
   lastRow,
+  at: start,
 });
 
 describe("hits in order", () => {

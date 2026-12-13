@@ -34,6 +34,8 @@ export interface FindHit {
   /** Absolute rows of the match's first and last characters. */
   readonly row: number;
   readonly lastRow: number;
+  /** Its start's UTF-16 offset in its first row's text: a trim of the rows above keeps it. */
+  readonly at: number;
 }
 
 /** Matches held at most: those around the view, or around the current one. */
@@ -111,11 +113,14 @@ interface SearchRange {
 /**
  * The match a search makes current, round past the ends: the first that
  * starts on absolute row `row` or below; or the first at (0) or after (1)
- * a place in a line, or the last before it (-1).
+ * a place, or the last before it (-1). The place is an offset in the line
+ * starting on row `line`, which a rewrap keeps, or one in row `row`'s
+ * text, which a trim of the line's first rows keeps.
  */
 export type SearchKey =
   | { readonly row: number }
-  | { readonly line: number; readonly start: number; readonly after: -1 | 0 | 1 };
+  | { readonly line: number; readonly start: number; readonly after: -1 | 0 | 1 }
+  | { readonly row: number; readonly at: number; readonly after: -1 | 0 | 1 };
 
 /** What a search found: every match counted, the ones around a place held. */
 export interface FoundPage {
@@ -190,7 +195,33 @@ function eachMatch(
 }
 
 function hitOf(line: IndexedLine, start: number, end: number): FindHit {
-  return { line: line.start, start, end, row: rowAt(line, start), lastRow: rowAt(line, end - 1) };
+  const row = rowAt(line, start);
+  return {
+    line: line.start,
+    start,
+    end,
+    row,
+    lastRow: rowAt(line, end - 1),
+    at: start - rowBounds(line, row - line.start).start,
+  };
+}
+
+/**
+ * Where a key's place lies, as a line's first row and an offset in its
+ * text: its row's line, or the row itself when no line holds it. O(log n).
+ */
+function placeOf(
+  lines: readonly IndexedLine[],
+  first: number,
+  row: number,
+  at: number,
+): { line: number; start: number } {
+  const holding = lines[Math.max(first, lineAtOrAfter(lines, first, row + 1) - 1)];
+  if (!holding || holding.start > row || holding.start + holding.breaks.length < row) {
+    // Lines start either side of the row: before it for those above, after for those below.
+    return { line: row, start: 0 };
+  }
+  return { line: holding.start, start: rowBounds(holding, row - holding.start).start + at };
 }
 
 /**
@@ -271,8 +302,13 @@ export function searchLines(
   around: number | undefined,
   max: number = MAX_MATCHES,
 ): FoundPage {
-  const byRow = "row" in key;
+  const byRow = !("after" in key);
   const backward = !byRow && key.after === -1;
+  const place = !("after" in key)
+    ? undefined
+    : "line" in key
+      ? { line: key.line, start: key.start }
+      : placeOf(lines, first, key.row, key.at);
   // Reached: on the key's row or below; at or after its place, or for the last before it, past it.
   const least = byRow ? 0 : Math.max(0, key.after);
   let total = 0;
@@ -288,11 +324,11 @@ export function searchLines(
     total += 1;
     const row = rowAt(line, start);
     const make = () => hitOf(line, start, end);
-    const place = byRow ? 0 : line.start - key.line || start - key.start;
-    const reached = byRow ? row >= key.row : place >= least;
+    const from = place ? line.start - place.line || start - place.start : 0;
+    const reached = place ? from >= least : "row" in key && row >= key.row;
     if (index === 0) firstHit = make();
     last = { line, start, end };
-    if (backward && place < 0) {
+    if (backward && from < 0) {
       current = index;
       prior = last;
     } else if (!backward && current < 0 && reached) {

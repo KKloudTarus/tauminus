@@ -234,8 +234,12 @@ export class TerminalFind {
   #hitsGen = -1;
   /** The current match, held or not. */
   #current: FindHit | undefined;
-  /** The current match: a marker on its line's first row, and its offset in the line. */
-  #anchor: { marker: IMarker; start: number } | undefined;
+  /**
+   * The current match: markers on its line's first row, which a rewrap
+   * keeps, and on its own first row, which a trim of the rows above keeps;
+   * and its offset in each.
+   */
+  #anchor: { marker: IMarker; start: number; row: IMarker | undefined; at: number } | undefined;
   /** The block "In this command" took. */
   #block: number | undefined;
   #drawn: Drawn[] = [];
@@ -688,9 +692,9 @@ export class TerminalFind {
 
   /** The match `mode` makes current: from the top of the view, or from the current one. */
   #keyFor(mode: Mode, top: number, trimmed: number): SearchKey {
-    const at =
-      this.#anchorAt(trimmed) ??
-      (this.#hitsEpoch === this.#index.epoch ? this.#current : undefined);
+    const current = this.#hitsEpoch === this.#index.epoch ? this.#current : undefined;
+    // Without a marker, the current match by its own row, which a trim keeps.
+    const at = this.#anchorAt(trimmed) ?? (current && { row: current.row, at: current.at });
     if (mode === "view" || !at) {
       // Without a current match, a step goes to the first or the last of all.
       if (mode === "next") return { row: 0 };
@@ -698,7 +702,9 @@ export class TerminalFind {
       return { row: top };
     }
     const after = mode === "next" ? 1 : mode === "previous" ? -1 : 0;
-    return { line: at.line, start: at.start, after };
+    return "row" in at
+      ? { row: at.row, at: at.at, after }
+      : { line: at.line, start: at.start, after };
   }
 
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
@@ -736,10 +742,12 @@ export class TerminalFind {
     const trimmed = this.#index.trimmed();
     if (trimmed !== undefined && this.#hitsEpoch === this.#index.epoch) {
       const buffer = this.#term.buffer.active;
-      const marker = this.#term.registerMarker(
-        hit.line - trimmed - (buffer.baseY + buffer.cursorY),
-      );
-      if (marker) this.#anchor = { marker, start: hit.start };
+      const cursor = buffer.baseY + buffer.cursorY;
+      const marker = this.#term.registerMarker(hit.line - trimmed - cursor);
+      const row =
+        hit.row === hit.line ? undefined : this.#term.registerMarker(hit.row - trimmed - cursor);
+      if (marker) this.#anchor = { marker, start: hit.start, row, at: hit.at };
+      else row?.dispose();
     }
     this.#set({ index });
   }
@@ -754,15 +762,26 @@ export class TerminalFind {
     this.#set({ dodge: false });
   }
 
-  /** The current match's line in absolute rows now, and its offset there. */
-  #anchorAt(trimmed: number): { line: number; start: number } | undefined {
+  /**
+   * Where the current match is now, in absolute rows: its line and offset
+   * there, or once a trim took the line's first row, its own row and
+   * offset there.
+   */
+  #anchorAt(
+    trimmed: number,
+  ): { line: number; start: number } | { row: number; at: number } | undefined {
     const anchor = this.#anchor;
-    if (!anchor || anchor.marker.isDisposed) return undefined;
-    return { line: anchor.marker.line + trimmed, start: anchor.start };
+    if (!anchor) return undefined;
+    if (!anchor.marker.isDisposed)
+      return { line: anchor.marker.line + trimmed, start: anchor.start };
+    if (anchor.row && !anchor.row.isDisposed)
+      return { row: anchor.row.line + trimmed, at: anchor.at };
+    return undefined;
   }
 
   #dropAnchor(): void {
     this.#anchor?.marker.dispose();
+    this.#anchor?.row?.dispose();
     this.#anchor = undefined;
   }
 
