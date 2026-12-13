@@ -16,6 +16,9 @@ nl=$(printf '\n_'); nl=${nl%_}
 # The session loop yields one digit per session, including on tmux 3.2a and 3.3a.
 # list-commands expands server formats even without a pane on tmux 3.0/3.1.
 # Select one command in the format; 3.0 cannot filter by command argument.
+# Diagnostics go to stdout, inventory to fd 5, and tmux gets no other descriptor.
+# The closes sit on tmux itself: bash 3.2 (macOS sh) keeps inheritable copies
+# of descriptors closed on a function or group, and a server can retain them.
 list_sessions() {
   tmux -u -S "$sock" \
   if-shell -F '#{==:#{S:1},}' \
@@ -26,14 +29,13 @@ list_sessions() {
     list-windows -a -F 'W #{session_id} #{window_id} #{window_index} #{window_panes} #{window_name}' ; \
     display-message -p '=P=' ; \
     list-panes -a -F 'P #{session_id} #{window_id} #{window_index} #{pane_index} #{pane_id} #{pane_pid} #{pane_dead} #{pane_current_path}' ; \
-    list-panes -a -F 'Q #{pane_id} #{pane_start_path}'"
+    list-panes -a -F 'Q #{pane_id} #{pane_start_path}'" 2>&1 >&5 3>&- 4>&- 5>&-
 }
 
 stream_listing() {
   # Keep tmux diagnostics separate from inventory bytes and from the exit status.
   exec 5>&1
-  out=$( { list_sessions 2>&1 >&5 3>&- 4>&- 5>&-
-    printf '\nrc=%s\n' "$?"; } | head -c 600 )
+  out=$( { list_sessions; printf '\nrc=%s\n' "$?"; } | head -c 600 )
   rc=${out##*rc=}
   case $rc in ''|*[!0-9]*) rc=255;; esac
   err=$(printf '%s' "${out%rc=*}")
@@ -55,8 +57,9 @@ stream_listing() {
 
 # Forward at most one byte over the parser limit. Swap NUL and newline so
 # ordinary head can stop at the first padding byte without waiting for EOF.
-# No inventory bytes are written to the host filesystem.
+# No inventory bytes are written to the host filesystem. Descriptors above 2
+# change only through exec or on an external command, never on a group.
 exec 3>&1
-rc=$( { stream_listing | head -c 8388609 | LC_ALL=C tr '\000\n' '\n\000' |
-  head -n 1 | LC_ALL=C tr '\000' '\n' >&3; } 4>&1 )
+rc=$( exec 4>&1; stream_listing | head -c 8388609 | LC_ALL=C tr '\000\n' '\n\000' |
+  head -n 1 | LC_ALL=C tr '\000' '\n' >&3 )
 exit "${rc:-125}"
