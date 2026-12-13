@@ -227,6 +227,8 @@ export class TerminalFind {
   /** The absolute rows whose every match is held, and the row they were held around. */
   #covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined as number | undefined };
   #hitsEpoch = -1;
+  /** The query's generation the matches held are for. */
+  #hitsGen = -1;
   /** The current match, held or not. */
   #current: FindHit | undefined;
   /** The current match: a marker on its line's first row, and its offset in the line. */
@@ -239,8 +241,8 @@ export class TerminalFind {
   #nextId = 0;
   #inflight: Inflight | undefined;
   #queued: { mode: Mode; announce: boolean } | undefined;
-  /** A step asked for before the search it steps through came back. */
-  #pendingStep: -1 | 1 | undefined;
+  /** A step asked for before the search for its query came back, and that query's generation. */
+  #pendingStep: { direction: -1 | 1; gen: number } | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
   #typingTimer: ReturnType<typeof setTimeout> | undefined;
   #searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -355,13 +357,16 @@ export class TerminalFind {
   /** Moves to the next (1) or previous (-1) match, round past the ends, and shows it. */
   step(direction: -1 | 1): void {
     if (!this.#state.open) return;
-    // Typed, then Enter before the pause ended: the search runs now, and the step after it.
+    // The matches held are for an older query, or the user's search or step is on its way:
+    // the step waits for it. Typed, then Enter before the pause ended: the search runs now.
     const searching = this.#inflight;
     if (
       this.#typingTimer !== undefined ||
-      (searching?.announce === true && searching.gen === this.#gen)
+      this.#hitsGen !== this.#gen ||
+      (searching?.announce === true && searching.gen === this.#gen) ||
+      this.#queued?.announce === true
     ) {
-      this.#pendingStep = direction;
+      this.#pendingStep = { direction, gen: this.#gen };
       if (this.#typingTimer !== undefined) {
         clearTimeout(this.#typingTimer);
         this.#typingTimer = undefined;
@@ -529,6 +534,7 @@ export class TerminalFind {
     const pattern = compileQuery(this.#state);
     if (!pattern || "error" in pattern) {
       this.#forget();
+      this.#hitsGen = this.#gen;
       const error = pattern?.error;
       this.#set({
         count: 0,
@@ -630,6 +636,7 @@ export class TerminalFind {
     this.#pendingStep = undefined;
     if (this.#state.open && (inflight === undefined || inflight.gen === this.#gen)) {
       this.#forget();
+      this.#hitsGen = this.#gen;
       this.#set({
         count: 0,
         index: -1,
@@ -669,6 +676,7 @@ export class TerminalFind {
     this.#before = reply.before;
     this.#covers = { from: reply.coversFrom, to: reply.coversTo, around: inflight.around };
     this.#hitsEpoch = inflight.epoch;
+    this.#hitsGen = inflight.gen;
     const index = reply.current;
     const count = reply.total;
     this.#set({
@@ -689,7 +697,7 @@ export class TerminalFind {
     this.#draw();
     const step = this.#pendingStep;
     this.#pendingStep = undefined;
-    if (step !== undefined) this.step(step);
+    if (step?.gen === this.#gen) this.step(step.direction);
   }
 
   #makeCurrent(index: number, hit: FindHit): void {
