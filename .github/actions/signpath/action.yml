@@ -42,13 +42,13 @@ runs:
     # The product version SignPath's metadata restrictions check every
     # signed file against: the tag's, which the windows-helper job has
     # checked against the workspace version the binaries carry. The
-    # repository is not checked out here.
+    # repository is not checked out here. Only a pushed v* tag signs.
     - name: Read the version
       id: version
       shell: pwsh
       run: |
-        if ($env:GITHUB_REF_TYPE -ne 'tag' -or -not $env:GITHUB_REF_NAME.StartsWith('v')) {
-          throw "only a v* tag is signed, not $env:GITHUB_REF_TYPE $env:GITHUB_REF_NAME"
+        if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF_TYPE -ne 'tag' -or -not $env:GITHUB_REF_NAME.StartsWith('v')) {
+          throw "only a pushed v* tag is signed, not $env:GITHUB_EVENT_NAME $env:GITHUB_REF_TYPE $env:GITHUB_REF_NAME"
         }
         "version=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_OUTPUT
 

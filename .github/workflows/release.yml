@@ -8,8 +8,8 @@
 # Update bundles are signed in a job of their own (ADR 0033).
 # macOS bundles are signed with a Developer ID and notarized when the
 # APPLE_* secrets exist, and built unsigned otherwise. Windows binaries and
-# installers are signed through SignPath on a tag when SignPath is set up,
-# and built unsigned otherwise (the windows-* jobs). README.md says how to
+# installers are signed through SignPath on a tag push when SignPath is set
+# up, and built unsigned otherwise (the windows-* jobs). README.md says how to
 # open an unsigned build.
 
 name: Release
@@ -27,15 +27,15 @@ concurrency:
 
 env:
   # Whether to sign the Windows binaries and installers with the SignPath
-  # Foundation certificate (ADR 0033): only for a tag, and only once the
-  # SIGNPATH_ORGANIZATION_ID repository variable is set. The API token is
+  # Foundation certificate (ADR 0033): only for a tag push, and only once
+  # the SIGNPATH_ORGANIZATION_ID repository variable is set. The API token is
   # a secret of the `release` environment alone, which the build jobs
   # cannot read, so this variable is the switch they can see; a missing
   # token then fails the signing job rather than shipping unsigned. The
   # windows-helper job reads it once and every later Windows job follows
   # that job's `sign` output, so a variable changed mid-run, or before a
   # rerun of failed jobs, cannot mix signed and unsigned steps.
-  SIGN_WINDOWS: ${{ github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+  SIGN_WINDOWS: ${{ github.event_name == 'push' && github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
   SIGNPATH_PROJECT: tauminus
   SIGNPATH_POLICY: release-signing
   # Text the signing certificate's subject must contain.
@@ -432,8 +432,8 @@ jobs:
   # step downloads `<name>` either way, so a signing job that did not run
   # when it should have fails the download instead of shipping unsigned.
   # Each signing job needs the maintainer's approval of the `release`
-  # environment, and an approver's in SignPath. A manual run from a branch
-  # never signs.
+  # environment, and an approver's in SignPath. A manual run, on a branch
+  # or a tag, never signs.
 
   # The Windows local approval helper (ADR 0045), which the app runs on
   # this computer and never installs on a host.
@@ -453,7 +453,7 @@ jobs:
           persist-credentials: false
 
       - name: Check that the tag matches the app version
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
           TAG: ${{ github.ref_name }}

@@ -151,8 +151,10 @@ now signed with Authenticode through SignPath, with the certificate
 SignPath Foundation gives open-source projects for free, once the
 project's application is approved.
 
-- The release signs on a `v*` tag when the `SIGNPATH_ORGANIZATION_ID`
-  repository variable is set, and builds unsigned otherwise, as before.
+- The release signs on a pushed `v*` tag when the
+  `SIGNPATH_ORGANIZATION_ID` repository variable is set, and builds
+  unsigned otherwise, as before; the condition is the same
+  `push`-and-tag test as every other publishing step.
   The first Windows job reads that once and every later one follows its
   output, so a variable changed during a run, or before a rerun of its
   failed jobs, cannot mix signed and unsigned steps.
@@ -172,7 +174,9 @@ project's application is approved.
   with `tauri bundle --no-binary-patching`. The installers come last, as
   files of their own: SignPath cannot open an NSIS installer.
 - The update signatures, `latest.json` and the upload to the download
-  host come after the last signing, so they cover the signed bytes.
+  host come after the last signing, so they cover the signed bytes. The
+  signed installers go through the same guarded upload and public
+  download check as every other bundle.
 - SignPath takes the file as a workflow artifact of this repository,
   checks that every job leading to the request ran on a GitHub-hosted
   runner, checks the product name and version of every file against the
@@ -209,9 +213,9 @@ Consequences:
 
 - A tag that signs waits for four approvals of the `release` environment
   (three signing jobs and the update signing) and three in SignPath, each
-  within an hour of its job starting. A manual run from a branch never
-  signs; it builds unsigned through the same steps, and is the way to try
-  them before a tag.
+  within an hour of its job starting. A manual run, on a branch or a
+  tag, never signs; it builds unsigned through the same steps, and is the
+  way to try them before a tag.
 - The uninstaller an NSIS installer writes at install time is unsigned:
   NSIS makes it inside the installer, out of SignPath's reach.
 - The helper now carries Windows version information (product Tauminus,
