@@ -736,7 +736,13 @@ export class PaneRatios {
     const root = waiting.rearranged
       ? latest.root
       : (changes.root ?? (sameTree ? tab.root : restored.root));
-    const focused = waiting.selectedPane ?? changes.focused ?? restored.focused;
+    // A pane without a window key survived the named save in its own right.
+    // Its live ID still identifies the selected terminal after a swap, while
+    // the rank among unkeyed panes now describes a different reading order.
+    // Only resolve a collapsed session's choice once its windows are known.
+    const focused =
+      waiting.selectedPane ??
+      (keys.get(latest.focused) ? (changes.focused ?? restored.focused) : latest.focused);
     // Applying a rebuilt tree retires the provisional split IDs. Keep both
     // device projections until the new keys have been assigned.
     const original = new Map(
@@ -811,7 +817,8 @@ export class PaneRatios {
         // A layout preset replaces splits and supplies new defaults. A
         // move keeps the old slots, including the other device's shares.
         for (const [id, { node: split }] of newSplits) {
-          const previous = oldSplits.get(id)?.node;
+          const prior = oldSplits.get(id);
+          const previous = prior?.node;
           const edit = previous && previousEdits?.get(editKey(device, previous));
           let sizes: number[] | undefined;
           if (rearranged && !previous) sizes = [...split.sizes];
@@ -828,6 +835,13 @@ export class PaneRatios {
                 !newSplits.has(oldId) && previousEdits?.has(editKey(device, node)),
             );
             if (edit || childEdited) sizes = folded.get(id);
+          } else if (rearranged && prior && slots(prior.node) !== slots(split)) {
+            // The same split kept its slots but exchanged panes across child
+            // groups. Saving one launch per session can collapse it entirely.
+            // Bind both devices' live shares to the new groups before that
+            // happens. A split at the same path on reopen may be unrelated.
+            const stored = this.#state(device).tabs[before.id]?.[prior.key];
+            sizes = [...(valid(stored, prior.node) ? stored : prior.node.sizes)];
           } else if (previous) {
             sizes = keptSizes(previous, split, edit?.sizes, expandedPane, rearranged);
           }

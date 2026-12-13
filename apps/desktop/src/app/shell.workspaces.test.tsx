@@ -129,6 +129,17 @@ function widths(app: Workbench) {
   return root.kind === "split" ? root.sizes : [];
 }
 
+async function expectDisplayedOrder(app: Workbench) {
+  await vi.waitFor(() => {
+    const displayed = [
+      ...document.querySelectorAll<HTMLElement>("section[data-pane-id]:not([inert])"),
+    ]
+      .map((pane) => ({ id: pane.dataset["paneId"], rect: pane.getBoundingClientRect() }))
+      .toSorted((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+    expect(displayed.map(({ id }) => id)).toEqual(paneIds(app.workspace.activeTab!.root));
+  });
+}
+
 function fallbackShares(a: number, b: number) {
   return [a / 2, a / 2, b].map((share) => expect.closeTo((100 * share) / (a + b)));
 }
@@ -146,6 +157,7 @@ async function sessionWorkspace(delayed: string, selection: string) {
   };
   fakeRuntimeControls.add(host, other);
   const received: [number, string][] = [];
+  const writes: [number, string][] = [];
   let hold: Promise<void> | undefined;
   let heldSession = delayed;
   const delayNext = (session = delayed) => {
@@ -182,6 +194,7 @@ async function sessionWorkspace(delayed: string, selection: string) {
         vi.spyOn(session, "write").mockImplementation(async (data) => {
           await write(data);
           received.push([session.tmuxPane ?? 0, data]);
+          writes.push([session.id, data]);
         });
         return session;
       },
@@ -242,6 +255,7 @@ async function sessionWorkspace(delayed: string, selection: string) {
     view,
     pane,
     received,
+    writes,
     delayNext,
     openLatest,
     checkInput,
@@ -1414,6 +1428,239 @@ describe("named workspaces", () => {
       ws.setLayoutClass("phone");
       expect(widths(app)).toEqual([72, 28]);
       expect(attaches()).toEqual(["attach $0", "attach $0", "attach $0", "attach $0"]);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["live", "move"],
+    ["before", "move"],
+    ["after", "move"],
+    ["before", "reselect"],
+    ["before", "multiple moves"],
+    ["before", "resize first"],
+    ["before", "resize last"],
+    ["before", "flip"],
+    ["before", "arrange"],
+    ["before", "missing peer"],
+  ] as const)(
+    "keeps the same local receiver across attachment (%s, %s) (#916)",
+    async (save, action) => {
+      const { app, ws, store, view, pane, host, writes, delayNext, openLatest } =
+        await sessionWorkspace("$0", action === "missing peer" ? "failed" : "saved");
+      const local = { kind: "local", project: "home", folder: "/work" } as const;
+      ws.openTemplate(
+        {
+          kind: "split",
+          direction: "row",
+          sizes: [50, 25, 25],
+          children: [
+            {
+              kind: "pane",
+              spec: {
+                kind: "runtime",
+                hostId: host,
+                label: "work",
+                key: { instance: fakeRuntimeControls.instance(host), runtimeId: "$0" },
+                witness: 1_700_000_100,
+              },
+            },
+            { kind: "pane", name: "Shell", spec: local },
+            { kind: "pane", name: "Build", spec: local },
+          ],
+        },
+        HOME_TERMINAL,
+        { focusedPaneIndex: 2 },
+      );
+      await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+      const original = ws.activeTab!;
+      ws.resize(original.id, original.root.id, [20, 30, 21, 29]);
+      ws.setLayoutClass("phone");
+      ws.resize(original.id, original.root.id, [12, 24, 28, 36]);
+      ws.setLayoutClass("desktop");
+      await app.savedWorkspaces.saveNamedWorkspace("Same folder");
+      const release = delayNext();
+      const sessions = new Set<number>();
+      const buildSession = () => {
+        const ids = paneIds(ws.activeTab!.root);
+        const locals = ["Shell", "Build"].map(
+          (name) => ws.terminal(ids.find((id) => ws.paneName(id) === name)!)!.sessionId!,
+        );
+        for (const id of locals) {
+          expect(id).toBeDefined();
+          expect(sessions.has(id)).toBe(false);
+          sessions.add(id);
+        }
+        return locals[1]!;
+      };
+      buildSession();
+      let build: number;
+      const resize = () => ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, [40, 25, 35]);
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(2).getStatus().kind).toBe("running"));
+        expect(pane(0).getStatus().kind).toBe("starting");
+        build = buildSession();
+        if (action === "reselect") await view.getByTestId("terminal-host").nth(2).click();
+        if (action === "resize first") resize();
+        ws.movePane("left");
+        if (action === "multiple moves") {
+          ws.movePane("right");
+          ws.movePane("left");
+        }
+        if (action === "resize last") resize();
+        if (action === "flip") ws.flipLayout();
+        if (action === "arrange") ws.arrange("rows");
+        if (save === "before") await app.savedWorkspaces.saveNamedWorkspace("Pending");
+        await vi.waitFor(() => expect(document.activeElement).toBe(pane(1).terminal.textarea));
+        await userEvent.keyboard("x");
+        await vi.waitFor(() => expect(writes).toEqual([[build, "x"]]));
+      } finally {
+        release();
+      }
+      const check = async (live: boolean) => {
+        const missing = action === "missing peer";
+        await vi.waitFor(() => {
+          expect(pane(1).tmuxPane).toBe(missing ? undefined : 2);
+          expect(pane(0).getStatus().kind).toBe(missing ? "failed" : "running");
+          expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
+        });
+        const expected = live ? build : buildSession();
+        await userEvent.keyboard(live ? "{Enter}y{Enter}" : "x{Enter}y{Enter}");
+        await vi.waitFor(() => expect(writes).toHaveLength(4));
+        expect.soft(writes).toEqual(["x", "\r", "y", "\r"].map((key) => [expected, key]));
+        writes.length = 0;
+        expect.soft(ws.paneName(ws.activeTab!.focused)).toBe("Build");
+        expect(paneIds(ws.activeTab!.root).map((id) => ws.paneName(id))).toEqual([
+          undefined,
+          ...(missing ? [] : [undefined]),
+          "Build",
+          "Shell",
+        ]);
+        await expectDisplayedOrder(app);
+        const equal = [100 / 3, 100 / 3, 100 / 3];
+        const collapsed = action === "flip" || missing;
+        const collapsedDesktop = [20, 21, 29].map((n) => expect.closeTo((n * 100) / 70));
+        const collapsedPhone = [12, 28, 36].map((n) => expect.closeTo((n * 100) / 76));
+        const desktop = collapsed
+          ? collapsedDesktop
+          : action.startsWith("resize")
+            ? [20, 20, 25, 35]
+            : [20, 30, 21, 29];
+        const phone = collapsed ? collapsedPhone : [12, 24, 28, 36];
+        expect.soft(widths(app)).toEqual(action === "arrange" ? equal : desktop);
+        ws.setLayoutClass("phone");
+        expect.soft(widths(app)).toEqual(action === "arrange" ? equal : phone);
+        ws.setLayoutClass("desktop");
+      };
+      await check(true);
+      if (save === "after") await app.savedWorkspaces.saveNamedWorkspace("Settled");
+      const latest = (await store.listNamed()).at(-1)!;
+      const copy = await store.loadNamed(latest.id);
+      const names = save === "live" ? ["Shell", "Build"] : ["Build", "Shell"];
+      expect(copy.workspace.tabs.at(-1)!.tree).toMatchObject({
+        focusedChild: save === "live" ? 2 : 1,
+        children: [
+          { launch: { kind: "session" } },
+          ...names.map((name) => ({ name, launch: { kind: "local", folder: "/work" } })),
+        ],
+      });
+      if (save !== "live") {
+        app.savedWorkspaces.setWorkspaceAction("open");
+        const dialog = view.getByRole("dialog", { name: "Open workspace" });
+        await dialog.getByRole("button", { name: "Workspace", exact: true }).click();
+        await page.getByRole("option", { name: latest.name, exact: true }).click();
+        await dialog.getByRole("button", { name: "Open", exact: true }).click();
+        await check(false);
+      }
+      expect(attaches()).toEqual(Array<string>(save === "live" ? 2 : 3).fill("attach $0"));
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["$0", "move"],
+    ["$1", "move"],
+    ["$1", "resize"],
+    ["$0", "resize first"],
+    ["$1", "changed peer"],
+  ] as const)(
+    "keeps both device shares when a pane crosses stacked groups, %s last, %s (#916)",
+    async (delayed, action) => {
+      const {
+        app,
+        ws,
+        store,
+        host,
+        other,
+        pane,
+        view,
+        release,
+        openLatest,
+        checkAndClearInput,
+        reopenWithPeerLast,
+      } = await twoSessions("$1", "stacked");
+      const outer = [expect.closeTo(200 / 7), expect.closeTo(500 / 7)];
+      const desktop = action.startsWith("resize") ? [36, 64] : outer;
+      const phone = [expect.closeTo(300 / 7), expect.closeTo(400 / 7)];
+      const check = async (changed = false) => {
+        await checkAndClearInput(changed ? 1 : 2);
+        expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual(changed ? [1, 2, 4] : [1, 3, 2]);
+        await expectDisplayedOrder(app);
+        for (const device of ["desktop", "phone"] as const) {
+          ws.setLayoutClass(device);
+          expect.soft(ws.activeTab!.root).toMatchObject(
+            changed
+              ? { direction: "row", sizes: [25, 25, 50] }
+              : {
+                  direction: "column",
+                  sizes: device === "desktop" ? desktop : phone,
+                  children: [{ direction: "row", sizes: [50, 50] }, { kind: "pane" }],
+                },
+          );
+        }
+        ws.setLayoutClass("desktop");
+      };
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+        await view.getByTestId("terminal-host").nth(1).click();
+        if (action === "resize first") ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, [36, 64]);
+        ws.movePane("down");
+        expect(pane(1).getStatus().kind).toBe("starting");
+        if (action === "resize") ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, [36, 64]);
+        await app.savedWorkspaces.saveNamedWorkspace("Across groups");
+        const copy = await store.loadNamed((await store.listNamed()).at(-1)!.id);
+        const tab = copy.workspace.tabs.at(-1)!;
+        // Deduplication drops the bottom A1 pane. Only the A0/B row survives.
+        expect(tab.tree).toMatchObject({
+          direction: "row",
+          children: [{ launch: { runtimeId: "$0" } }, { launch: { runtimeId: "$1" } }],
+        });
+        const records = Object.entries(tab.windowRatios!);
+        expect.soft(records.find(([key]) => key.endsWith(":desktop:1"))?.[1]).toEqual(desktop);
+        expect.soft(records.find(([key]) => key.endsWith(":phone:1"))?.[1]).toEqual(phone);
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(3));
+      await check();
+      const changed = action === "changed peer";
+      if (changed)
+        fakeRuntimeControls.add(host, {
+          ...other,
+          windows: [{ index: 7, name: "new", panes: 1, pane: 4 }],
+        });
+      await reopenWithPeerLast(delayed);
+      await check(changed);
+      expect(attaches().toSorted()).toEqual([
+        "attach $0",
+        "attach $0",
+        "attach $0",
+        "attach $1",
+        "attach $1",
+        "attach $1",
+      ]);
       await ws.drainPaneRatios();
     },
   );
