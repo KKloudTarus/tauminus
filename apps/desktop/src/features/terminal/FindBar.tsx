@@ -15,7 +15,7 @@ import { ArrowDown, ArrowUp, Close, TerminalMark } from "@/design/icons.tsx";
 
 import type { TerminalController } from "./controller.ts";
 import { countLabel } from "./find.ts";
-import { type FindCover, NOT_A_PATTERN, TOO_SLOW, UNAVAILABLE } from "./find-session.ts";
+import { NOT_A_PATTERN, TOO_SLOW, UNAVAILABLE } from "./find-session.ts";
 import "./find.css";
 
 /** Buttons keep the focus in the field, so typing goes on after a click. */
@@ -44,27 +44,65 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     input.current?.select();
   }, [find, state.open, state.focusRequest]);
 
-  // The screen rows and columns the bar covers at the top, so a match under it is scrolled
-  // clear; while it sits at the bottom, as last measured there.
-  const topCover = useRef<FindCover | undefined>(undefined);
+  // Several steps can run before React paints the first one. Use the insets
+  // and current height to measure both positions, even while the bar moves.
   useLayoutEffect(() => {
-    if (!state.open) return undefined;
+    const element = bar.current;
+    const pane = element?.parentElement;
+    const host = pane?.querySelector(".terminal-host");
+    if (!state.open || !element || !pane || !host) return undefined;
+    const feedback = pane.querySelector("[data-block-feedback]");
+    const layout = () => {
+      // The terminal ends above the exit, retry and transfer strips. Copy
+      // feedback floats over it and can wrap in a narrow pane.
+      const edge = host.getBoundingClientRect().bottom;
+      const bottom = feedback?.classList.contains("tm-block-feedback")
+        ? Math.min(edge, feedback.getBoundingClientRect().top)
+        : edge;
+      element.style.setProperty(
+        "--tm-find-bottom",
+        pane.getBoundingClientRect().bottom - bottom + 6 + "px",
+      );
+      find.reposition();
+    };
     find.setCover(() => {
-      if (find.state.dodge) return topCover.current;
-      const element = bar.current;
       const screen = controller.terminal.element?.querySelector(".xterm-screen");
-      if (!element || !screen) return undefined;
+      if (!screen) return undefined;
       const cell = controller.cellSize();
       if (cell.width <= 0 || cell.height <= 0) return undefined;
       const box = element.getBoundingClientRect();
       const area = screen.getBoundingClientRect();
-      topCover.current = {
-        rows: Math.max(0, Math.ceil((box.bottom - area.top) / cell.height)),
-        fromCol: Math.max(0, Math.floor((box.left - area.left) / cell.width)),
+      const root = pane.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      const top = root.top + Number.parseFloat(style.getPropertyValue("--tm-find-top")) - area.top;
+      const bottom =
+        root.bottom - Number.parseFloat(style.getPropertyValue("--tm-find-bottom")) - area.top;
+      return {
+        fromRow: Math.floor(top / cell.height),
+        rows: Math.ceil((top + box.height) / cell.height),
+        bottomRow: Math.floor((bottom - box.height) / cell.height),
+        bottomEnd: Math.ceil(bottom / cell.height),
+        fromCol: Math.floor((box.left - area.left) / cell.width),
+        toCol: Math.ceil((box.right - area.left) / cell.width),
       };
-      return topCover.current;
     });
-    return () => find.setCover(undefined);
+    layout();
+    const sizes = new ResizeObserver(layout);
+    sizes.observe(pane);
+    sizes.observe(host);
+    sizes.observe(element);
+    if (feedback) sizes.observe(feedback);
+    // A recording or broadcast badge can change the top inset without
+    // changing the dimensions of the bar or the grid.
+    const badges = new MutationObserver(() => find.reposition());
+    badges.observe(pane, { childList: true });
+    const section = pane.closest("[data-pane-id]");
+    if (section) badges.observe(section, { attributes: true, attributeFilter: ["data-broadcast"] });
+    return () => {
+      sizes.disconnect();
+      badges.disconnect();
+      find.setCover(undefined);
+    };
   }, [find, controller, state.open]);
 
   if (!state.open) return null;
@@ -98,6 +136,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       // oxlint-disable-next-line jsx-a11y/no-redundant-roles -- older WebKitGTK
       role="search"
       className="tm-find"
+      data-block-obstacle
       data-dodge={state.dodge}
       aria-label="Find in terminal"
       // The press is the bar's, not a click on the pane that focuses the terminal.
@@ -119,7 +158,14 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         onKeyDown={keyDown}
       />
       <span id={countId} className="tm-find-count" data-problem={problem !== undefined}>
-        {shown}
+        {shown && <span>{shown}</span>}
+        {!none && !problem && (
+          <span
+            aria-hidden="true"
+            className="tm-find-measure"
+            data-label={countLabel(state.count - 1, state.count)}
+          />
+        )}
       </span>
       {/* Said when the user changes the query or steps, not as output changes the count. */}
       <output className="sr-only">{state.spoken}</output>

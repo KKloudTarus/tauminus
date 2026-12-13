@@ -519,6 +519,18 @@ describe("a terminal's find", () => {
     expect(find.state.dodge).toBe(false);
   });
 
+  it("keeps the top when the bottom would hide more of a wrapped match", async () => {
+    const { find, write } = setup({
+      cols: 40,
+      rows: 4,
+      cover: { rows: 1, fromCol: 20, bottomRow: 2, bottomEnd: 4 },
+    });
+    await write("x".repeat(39) + "a".repeat(121));
+    find.open("a".repeat(121));
+    await vi.waitFor(() => expect(find.state.count).toBe(1));
+    expect(find.state.dodge).toBe(false);
+  });
+
   it("brings the bar back once output or a scroll takes the match from under it", async () => {
     const { term, find, write } = setup({ cols: 40, rows: 10, cover: { rows: 2, fromCol: 20 } });
     await write(`${"x".repeat(30)}hit\r\n`);
@@ -583,23 +595,27 @@ describe("a terminal's find", () => {
     await vi.waitFor(() => expect(find.state.count).toBe(100));
     expect(live().length).toBeGreaterThan(0);
     const reads = runner.syncs().filter((sync) => sync.reset).length;
-    // A drag: a step every 20 ms, with output between.
-    for (const cols of [38, 36, 34, 32, 30]) {
-      term.resize(cols, 10);
-      // The rows rewrapped under the highlights: they go at once.
-      expect(live()).toHaveLength(0);
-      // oxlint-disable-next-line no-await-in-loop -- one step of the drag at a time
-      await write("more\r\n");
-      // oxlint-disable-next-line no-await-in-loop -- one step of the drag at a time
-      await pause(20);
+    // Advance the drag in 20 ms steps even on a busy test host.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      for (const cols of [38, 36, 34, 32, 30]) {
+        term.resize(cols, 10);
+        expect(live()).toHaveLength(0);
+        const written = write("more\r\n");
+        // oxlint-disable-next-line no-await-in-loop -- one parsed write per drag step
+        await vi.advanceTimersByTimeAsync(20);
+        // oxlint-disable-next-line no-await-in-loop -- the write must precede the next resize
+        await written;
+      }
+      expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads);
+      await vi.advanceTimersByTimeAsync(45);
+      expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1);
+      expect(live().length).toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads);
-    await vi.waitFor(() =>
-      expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1),
-    );
-    await vi.waitFor(() => expect(live().length).toBeGreaterThan(0));
-    await pause(120);
-    expect(runner.syncs().filter((sync) => sync.reset).length).toBe(reads + 1);
   });
 
   it("counts reading the rows in what a search costs, and waits for output after a dear one", async () => {

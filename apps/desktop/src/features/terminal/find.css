@@ -6,6 +6,7 @@
   /* Clear of xterm's scrollbar. */
   --tm-find-right: 18px;
   --tm-find-top: 6px;
+  --tm-find-bottom: 6px;
   position: absolute;
   top: var(--tm-find-top);
   right: var(--tm-find-right);
@@ -34,14 +35,25 @@
   font-size: 12px;
 }
 .tm-find-count {
+  display: grid;
   flex: 0 1 auto;
   min-width: 0;
   padding: 0 4px;
   overflow: hidden;
   color: var(--tm-dim);
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tm-find-count > span {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tm-find-measure {
+  visibility: hidden;
+}
+.tm-find-measure::before {
+  content: attr(data-label);
 }
 .tm-find-count:not(:empty) {
   min-width: 64px;
@@ -61,7 +73,7 @@
 /* At the bottom, clear of a match on the top rows that no scroll can reveal. */
 .tm-find[data-dodge="true"] {
   top: auto;
-  bottom: 6px;
+  bottom: var(--tm-find-bottom);
 }
 /* Left of a split pane's Maximize and Close, which show in the same corner. */
 [data-pane-id]:has([data-pane-controls] button) .tm-find {

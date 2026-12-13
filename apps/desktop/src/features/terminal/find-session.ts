@@ -96,10 +96,14 @@ interface FindRunner {
 /** Makes a runner that answers through `reply`, and calls `fail` when it cannot go on. */
 export type MakeRunner = (reply: (message: FromFinder) => void, fail: () => void) => FindRunner;
 
-/** The screen rows from the top, and the columns from `fromCol` on, the bar covers in its place at the top. */
+/** Half-open screen cell ranges for the bar's two positions. */
 export interface FindCover {
+  readonly fromRow?: number;
   readonly rows: number;
   readonly fromCol: number;
+  readonly toCol?: number;
+  readonly bottomRow?: number;
+  readonly bottomEnd?: number;
 }
 
 interface FindOptions {
@@ -455,6 +459,23 @@ export class TerminalFind {
   /** What the bar covers, to scroll a match out from under it. */
   setCover(cover: (() => FindCover | undefined) | undefined): void {
     this.#cover = cover;
+  }
+
+  /** An overlay changed size without resizing xterm. Never scroll on a layout change. */
+  reposition(): void {
+    const hit = this.#current;
+    const trimmed = this.#index.trimmed();
+    if (
+      !this.#attached ||
+      !hit ||
+      trimmed === undefined ||
+      this.#hitsEpoch !== this.#index.epoch ||
+      !this.#index.fits()
+    )
+      return;
+    const top = this.#term.buffer.active.viewportY;
+    if (hit.lastRow - trimmed < top || hit.row - trimmed >= top + this.#term.rows) return;
+    this.#place(this.#runsFor(hit, trimmed, new Map()) ?? []);
   }
 
   /** Draws again with the colours the theme has now. */
@@ -831,22 +852,22 @@ export class TerminalFind {
     const last = hit.lastRow - trimmed;
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
-    if (first >= top && last <= bottom && !this.#underBar(hit, trimmed)) {
-      this.#set({ dodge: false });
-      return;
+    if (first >= top && last <= bottom) {
+      const cover = this.#cover?.();
+      if (!cover || first - top >= cover.rows) return;
+      const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
+      if (!coveredCells(runs, top, cover, false)) return;
     }
     this.#term.scrollToLine(Math.max(0, first - Math.floor(this.#term.rows / 3)));
-    this.#set({ dodge: this.#underBar(hit, trimmed) });
   }
 
-  /** Whether a match on screen lies under the bar. */
-  #underBar(hit: FindHit, trimmed: number): boolean {
-    const cover = this.#cover?.();
-    if (!cover) return false;
+  /** Prefer the top. In a short pane a wrapped match can reach both sites. */
+  #place(runs: readonly CellRun[]): void {
+    const cover = runs.length ? this.#cover?.() : undefined;
     const top = this.#term.buffer.active.viewportY;
-    if (hit.row - trimmed - top >= cover.rows) return false;
-    const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
-    return runs.some((run) => run.row - top < cover.rows && run.x + run.width > cover.fromCol);
+    const dodge =
+      !!cover && coveredCells(runs, top, cover, false) > coveredCells(runs, top, cover, true);
+    if (this.#state.dodge !== dodge) this.#set({ dodge });
   }
 
   /** A hit's cells, by buffer row; `undefined` when its line changed since the search. */
@@ -903,10 +924,7 @@ export class TerminalFind {
     const shown =
       current !== undefined && current.lastRow - trimmed >= top && current.row - trimmed <= bottom;
     if (current && shown) add(current, colours.active);
-    // Moved clear of a match that output or a scroll has taken from under its place: back.
-    if (this.#state.dodge && !(current && shown && this.#underBar(current, trimmed))) {
-      this.#set({ dodge: false });
-    }
+    this.#place(runs.map(({ run }) => run));
     for (
       let index = firstEndingFrom(this.#hits, top + trimmed);
       index < this.#hits.length;
@@ -983,6 +1001,26 @@ export class TerminalFind {
     this.#state = next;
     for (const listener of this.#listeners) listener();
   }
+}
+
+/** Only the current hit's visible rows, at most one run per screen row. */
+function coveredCells(
+  runs: readonly CellRun[],
+  top: number,
+  cover: FindCover,
+  bottom: boolean,
+): number {
+  const start = bottom ? (cover.bottomRow ?? Infinity) : (cover.fromRow ?? 0);
+  const end = bottom ? (cover.bottomEnd ?? Infinity) : cover.rows;
+  let cells = 0;
+  for (const run of runs) {
+    const row = run.row - top;
+    if (row < start || row >= end) continue;
+    const left = Math.max(run.x, cover.fromCol);
+    const right = Math.min(run.x + run.width, cover.toCol ?? Infinity);
+    cells += Math.max(0, right - left);
+  }
+  return cells;
 }
 
 /** Runs that touch or overlap on one row in one colour, as one run. O(R log R). */
