@@ -324,6 +324,26 @@ describe("a terminal's find", () => {
     runner.release();
   });
 
+  it("keeps a step taken while a search for output runs", async () => {
+    const runner = inThread();
+    const { find, write } = setup({ runner, deadlineMs: 5000 });
+    await write("hit a\r\nhit b\r\nhit c\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.index).toBe(0));
+    runner.hold();
+    const searches = runner.searches();
+    await write("more hit\r\n");
+    await vi.waitFor(() => expect(runner.searches()).toBe(searches + 1));
+    find.step(1);
+    expect(find.state.index).toBe(1);
+    runner.release();
+    // The search asked for before the step does not undo it; the one after counts the new match.
+    await vi.waitFor(() => expect(find.state.count).toBe(4));
+    expect(find.state.index).toBe(1);
+    find.step(1);
+    expect(find.state.index).toBe(2);
+  });
+
   it("steps through a newer query's matches when Enter comes while its search waits", async () => {
     const runner = inThread();
     const { find, write } = setup({ runner, deadlineMs: 5000 });

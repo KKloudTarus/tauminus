@@ -176,6 +176,8 @@ interface Inflight {
   readonly epoch: number;
   /** The absolute row the matches it holds are around; `undefined` around the current one. */
   readonly around: number | undefined;
+  /** The steps taken among the matches held when it was asked for. */
+  readonly steps: number;
   /** When the search began on this side: reading the rows counts in its cost. */
   readonly posted: number;
   /** The worker has begun it: a worker that never begins failed to load. */
@@ -248,6 +250,8 @@ export class TerminalFind {
   #nextId = 0;
   #inflight: Inflight | undefined;
   #queued: { mode: Mode; announce: boolean } | undefined;
+  /** Goes up with each step among the matches held. */
+  #steps = 0;
   /** A step asked for before the search for its query came back, and that query's generation. */
   #pendingStep: { direction: -1 | 1; gen: number } | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
@@ -399,6 +403,7 @@ export class TerminalFind {
       this.#search(direction > 0 ? "next" : "previous", true);
       return;
     }
+    this.#steps += 1;
     this.#makeCurrent(index, hit);
     this.#set({ spoken: countLabel(index, count) });
     this.#reveal();
@@ -610,7 +615,17 @@ export class TerminalFind {
     // search and steps hold those around the match they reach.
     const around = mode === "keep" ? top : undefined;
     const id = ++this.#nextId;
-    this.#inflight = { id, gen: this.#gen, mode, announce, epoch, around, posted, started: false };
+    this.#inflight = {
+      id,
+      gen: this.#gen,
+      mode,
+      announce,
+      epoch,
+      around,
+      steps: this.#steps,
+      posted,
+      started: false,
+    };
     runner.post({
       type: "search",
       id,
@@ -643,7 +658,15 @@ export class TerminalFind {
     this.#inflight = undefined;
     this.#lastSearch = performance.now();
     this.#searchCost = this.#lastSearch - inflight.posted;
-    if (inflight.gen === this.#gen && this.#state.open) this.#take(reply, inflight);
+    if (inflight.gen === this.#gen && this.#state.open) {
+      if (inflight.mode === "keep" && inflight.steps !== this.#steps) {
+        // A step came after it was asked for, from the current match then: it runs again
+        // from the one the step reached.
+        this.#queued ??= { mode: "keep", announce: false };
+      } else {
+        this.#take(reply, inflight);
+      }
+    }
     this.#next();
   }
 
