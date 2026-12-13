@@ -194,6 +194,7 @@ interface Inflight {
   readonly mode: Mode;
   readonly announce: boolean;
   readonly epoch: number;
+  readonly trimmed: number;
   /** This grid changed while the search was still running. */
   resized?: boolean;
   /** The absolute row the matches it holds are around; `undefined` around the current one. */
@@ -255,6 +256,7 @@ export class TerminalFind {
   #screen: ReadonlyMap<number, string> = new Map();
   #visible: FoundPage["visible"];
   #before = 0;
+  #hitsTrimmed = 0;
   /** The absolute rows whose every match is held, and the row they were held around. */
   #covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined as number | undefined };
   #hitsEpoch = -1;
@@ -439,6 +441,10 @@ export class TerminalFind {
       }
       return;
     }
+    const removed = this.#discardTrimmed();
+    if (removed) {
+      this.#set({ count: this.#state.count - removed, index: this.#state.index - removed });
+    }
     const count = this.#state.count;
     if (count === 0) return;
     const index =
@@ -448,8 +454,8 @@ export class TerminalFind {
           : count - 1
         : (this.#state.index + direction + count) % count;
     const hit = this.#hits[index - this.#before];
-    if (!hit || this.#hitsEpoch !== this.#index.epoch || this.#stale(hit)) {
-      // Past the matches held: the worker finds the one it reaches, and those around it.
+    if (!hit || this.#hitsEpoch !== this.#index.epoch || this.#stale(hit) || this.#unknownRank()) {
+      // Past the matches held, or a trim beyond the page: let the worker count the step.
       this.#search(direction > 0 ? "next" : "previous", true);
       return;
     }
@@ -571,7 +577,10 @@ export class TerminalFind {
     }
     const term = this.#term;
     this.#subscriptions = [
-      term.onWriteParsed(() => this.#later()),
+      term.onWriteParsed(() => {
+        this.#rebaseAnchor();
+        this.#later();
+      }),
       term.onResize(() => this.#resized()),
       term.buffer.onBufferChange(() => {
         // The other screen has its own rows, markers and no blocks.
@@ -700,6 +709,7 @@ export class TerminalFind {
       mode,
       announce,
       epoch,
+      trimmed,
       around,
       steps: this.#steps,
       posted,
@@ -729,6 +739,27 @@ export class TerminalFind {
   #stale(hit: FindHit | undefined): boolean {
     const trimmed = this.#index.trimmed();
     return trimmed === undefined || (hit !== undefined && hit.line < trimmed);
+  }
+
+  /** A surviving hit can still have the wrong rank. Remove matches that
+   * started above the new top before announcing or stepping on the page.
+   * If the first held match went, all those before it went too. */
+  #discardTrimmed(): number {
+    const first = this.#hits[0];
+    const trimmed = this.#index.trimmed();
+    if (!first || trimmed === undefined || first.row >= trimmed) return 0;
+    let gone = firstEndingFrom(this.#hits, trimmed);
+    // At most one non-overlapping match can straddle the cut.
+    if ((this.#hits[gone]?.row ?? Infinity) < trimmed) gone += 1;
+    const removed = this.#before + gone;
+    this.#hits = this.#hits.slice(gone);
+    this.#before = 0;
+    return removed;
+  }
+
+  /** A trim entirely above the held page can have taken unseen matches. */
+  #unknownRank(): boolean {
+    return this.#before > 0 && this.#hitsTrimmed !== this.#index.trimmed();
   }
 
   #reply(reply: FromFinder): void {
@@ -826,17 +857,22 @@ export class TerminalFind {
     this.#screen = this.#index.screen;
     this.#visible = reply.visible;
     this.#before = reply.before;
+    this.#hitsTrimmed = inflight.trimmed;
     this.#covers = { from: reply.coversFrom, to: reply.coversTo, around: inflight.around };
     this.#hitsEpoch = inflight.epoch;
     this.#hitsGen = inflight.gen;
-    const index = reply.current;
-    const count = reply.total;
+    const removed = this.#discardTrimmed();
+    const index = reply.current - removed;
+    const count = reply.total - removed;
+    // Keep this match and refresh its rank once. Accept that snapshot even
+    // under continuous output rather than retrying on each unseen trim.
+    const recount = inflight.announce && inflight.mode !== "keep" && this.#unknownRank();
     this.#set({
       count,
       error: undefined,
       slow: false,
       unavailable: false,
-      ...(inflight.announce ? { spoken: countLabel(index, count) } : {}),
+      ...(inflight.announce && !recount ? { spoken: countLabel(index, count) } : {}),
     });
     if (index < 0 || !reply.currentHit) {
       this.#current = undefined;
@@ -847,6 +883,10 @@ export class TerminalFind {
       if (inflight.mode !== "keep") this.#reveal();
     }
     this.#draw();
+    if (recount) {
+      this.#queued = { mode: "keep", announce: true };
+      return;
+    }
     const pending = this.#pendingStep;
     this.#pendingStep = undefined;
     if (pending?.gen === this.#gen) {
@@ -889,6 +929,31 @@ export class TerminalFind {
     this.#current = undefined;
     this.#dropAnchor();
     this.#set({ dodge: false, dodgeControls: false });
+  }
+
+  /** A write can trim the start of a wrapped line and extend its end.
+   * Before a resize moves the surviving row, mark its new line start and
+   * subtract only the prefix that went, using the old grid's offsets. */
+  #rebaseAnchor(): void {
+    const anchor = this.#anchor;
+    const hit = this.#current;
+    if (
+      !anchor?.marker.isDisposed ||
+      !anchor.row ||
+      anchor.row.isDisposed ||
+      anchor.cols !== this.#term.cols ||
+      !hit
+    )
+      return;
+    const gone = hit.row - hit.line - anchor.row.line;
+    const cut = this.#index.line(hit.line)?.breaks?.[gone - 1];
+    if (cut === undefined) return;
+    const buffer = this.#term.buffer.active;
+    const marker = this.#term.registerMarker(-(buffer.baseY + buffer.cursorY));
+    if (marker) {
+      anchor.marker = marker;
+      anchor.start = hit.start - cut;
+    }
   }
 
   /**

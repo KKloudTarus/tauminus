@@ -789,6 +789,28 @@ describe("a terminal's find", () => {
     expect([...columns, current()]).toEqual([4, 0, 4]);
   });
 
+  it("tracks a surviving wrapped prefix through a trim and reflow before refresh (#910)", async () => {
+    const { term, find, runner, write, live } = setup();
+    const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+    await write("x".repeat(80) + "hit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(current()).toBe(0));
+    runner.hold();
+    await write("!" + "\r\n".repeat(1008));
+    term.scrollToTop();
+    term.resize(50, 10);
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe(
+      "x".repeat(40) + "hit hit!",
+    );
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    runner.release();
+    expect([current(), find.state.index]).toEqual([40, 0]);
+    find.step(1);
+    expect([current(), find.state.spoken]).toEqual([44, "2 of 2"]);
+    find.step(1);
+    expect([current(), find.state.spoken]).toEqual([40, "1 of 2"]);
+  });
+
   it("takes a step before the trim refresh is posted (#910)", async () => {
     const { term, find, runner, write, live } = setup({ cols: 10, rows: 3, scrollback: 3 });
     const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
@@ -821,6 +843,71 @@ describe("a terminal's find", () => {
     expect(find.state.spoken).toBe("2 of 2");
     expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(4);
   });
+
+  it.each([
+    { when: "initial", prefix: "hit hit\r\n", filler: 5 },
+    { when: "settled", prefix: "hit hit\r\n", filler: 5 },
+    { when: "initial", prefix: "x".repeat(39) + "hit\r\n", filler: 4 },
+  ])("excludes trimmed hits on the next step (%j)", async ({ when, prefix, filler }) => {
+    const { find, write, live, runner } = setup({ rows: 3, scrollback: 6 });
+    await write(prefix + "other\r\n".repeat(filler) + "hit hit");
+    runner.hold();
+    find.open("hit");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    if (when === "settled") runner.release();
+    await write("\r\n".repeat(3));
+    find.step(1);
+    if (when === "initial") runner.release();
+    const check = (x: number, label: string) => {
+      expect(live().find((d) => d.backgroundColor === COLOURS.active)).toMatchObject({
+        x,
+        marker: { line: 5 },
+      });
+      expect(find.state.count).toBe(2);
+      expect(find.state.spoken).toBe(label);
+    };
+    check(4, "2 of 2");
+    find.step(1);
+    check(0, "1 of 2");
+    find.step(-1);
+    check(4, "2 of 2");
+    expect(runner.searches()).toBe(1);
+  });
+
+  it.each([false, true])(
+    "recounts a trim above the held page once (another trim: %s)",
+    async (again) => {
+      const { find, write, live, runner } = setup();
+      await write(
+        "a\r\nx\r\n" + ("a".repeat(40) + "\r\n").repeat(300) + "x\r\n".repeat(698) + "a a",
+      );
+      runner.hold();
+      find.open("a");
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      await write("\r\n".repeat(10));
+      if (!again) find.step(1);
+      runner.release();
+      expect(find.state.spoken).toBe("");
+      if (again) {
+        runner.hold();
+        await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+        // Another unseen row disappeared while recounting. Serve this reply
+        // even if every future reply also arrives during a trim.
+        await write("\r\n");
+        runner.release();
+        expect(find.state.spoken).toBe("12001 of 12002");
+        find.step(1);
+      }
+      await vi.waitFor(() => expect(find.state.spoken).toBe("12002 of 12002"));
+      expect(live().find((d) => d.backgroundColor === COLOURS.active)).toMatchObject({
+        x: 2,
+        marker: { line: again ? 998 : 999 },
+      });
+      expect(find.state.count).toBe(12_002);
+      find.step(-1);
+      expect(find.state.spoken).toBe("12001 of 12002");
+    },
+  );
 
   it("drops a superseded query's steps when its retried view returns (#910)", async () => {
     const { term, find, write, live, runner } = setup({ cols: 20, rows: 3, scrollback: 3 });
