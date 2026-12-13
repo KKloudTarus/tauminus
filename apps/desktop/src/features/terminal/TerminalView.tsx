@@ -229,7 +229,8 @@ export function TerminalView({
           controller.spec.kind === "unavailable" &&
           controller.spec.saved.kind === "unavailable" &&
           (controller.spec.saved.reason === "plainAgent" ||
-            controller.spec.saved.reason === "plainAgentExited") ? (
+            controller.spec.saved.reason === "plainAgentExited" ||
+            controller.spec.saved.reason === "notRestorable") ? (
           <output className="border-t border-line px-3 py-1 text-sm text-muted">
             {status.message}
           </output>
@@ -296,6 +297,7 @@ export function TerminalView({
       {(fill?.kind === "echoed" || fill?.kind === "failed") && (
         <p
           role="alert"
+          data-block-obstacle
           data-testid={fill.kind === "echoed" ? "password-echoed" : "password-failed"}
           className="absolute right-3 bottom-2 max-w-[70%] rounded-md bg-warn px-2 py-1 text-xs font-medium text-black shadow"
         >
@@ -310,6 +312,7 @@ export function TerminalView({
           type="button"
           tabIndex={-1}
           data-testid="password-fill"
+          data-block-obstacle
           title={`Types the vault password for ${fill.login}, without Enter`}
           className="tm-btn tm-btn-sm absolute right-3 bottom-2 bg-background text-xs shadow"
           onClick={() => {
@@ -329,6 +332,7 @@ export function TerminalView({
       {recording && (
         <output
           data-testid="recording-status"
+          data-block-obstacle
           // Below the Broadcast badge when the pane has one, so both show; above a
           // command's header.
           className="inline-flex items-center rounded-full px-1.5 text-xs bg-prod-fill font-bold text-on-primary absolute top-2 right-3 z-[4] in-data-[broadcast=true]:top-9"

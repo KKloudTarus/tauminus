@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type Locator, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { TooltipLayer } from "@/design/Tooltip.tsx";
 import type {
   GridSize,
   SessionClient,
@@ -56,7 +58,9 @@ async function pane(spec: SessionSpec = SSH) {
   const copied: string[] = [];
   const controller = new TerminalController(sessions, {
     spec,
-    copy: (text) => copied.push(text),
+    writeBlockText: async (text) => {
+      copied.push(text);
+    },
   });
   controllers.push(controller);
   const screen = await render(
@@ -88,6 +92,620 @@ describe("a shell pane", () => {
 });
 
 describe("a command's block", () => {
+  const longFolder = "/srv/" + "a-project-with-a-long-directory-name/".repeat(8) + "work";
+
+  function expectClearActions(
+    bar: Locator,
+    controller: TerminalController,
+    cells: DOMRect,
+    bounds: DOMRect,
+    folder: string,
+  ) {
+    const { terminal } = controller;
+    const buffer = terminal.buffer.active;
+    const cell = controller.cellSize();
+    const gutter = bounds.left >= cells.right - 0.5;
+    const barRow = Math.round((bounds.top - cells.top) / cell.height);
+    expect(bounds.top).toBeGreaterThanOrEqual(cells.top - 0.5);
+    expect(bounds.bottom).toBeLessThanOrEqual(cells.bottom + 0.5);
+    expect(bounds.bottom).toBeLessThanOrEqual(
+      cells.top + (barRow + (gutter ? 2 : 1)) * cell.height + 0.5,
+    );
+    const boxes = [bounds];
+    for (const name of ["Copy command", "Copy output"]) {
+      const button = bar.getByRole("button", { name }).element();
+      const box = button.getBoundingClientRect();
+      boxes.push(box);
+      expect(box.left).toBeGreaterThanOrEqual(bounds.left);
+      expect(box.right).toBeLessThanOrEqual(bounds.right);
+      expect(box.top).toBeGreaterThanOrEqual(bounds.top);
+      expect(box.bottom).toBeLessThanOrEqual(bounds.bottom);
+      expect(
+        document
+          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          ?.closest("button"),
+      ).toBe(button);
+    }
+    // Check the actual viewport, including any other commands, wraps and the live cursor.
+    for (let row = 0; row < terminal.rows; row++) {
+      const y = cells.top + row * cell.height;
+      const line = buffer.getLine(buffer.viewportY + row)!;
+      let end = 0;
+      for (let col = 0; col < terminal.cols; col++) {
+        const glyph = line.getCell(col)!;
+        if (glyph.getChars()) end = col + glyph.getWidth();
+      }
+      if (buffer.viewportY + row === buffer.baseY + buffer.cursorY) {
+        end = Math.max(end, Math.min(terminal.cols, buffer.cursorX + 1));
+      }
+      for (const box of boxes) {
+        if (box.bottom <= y + 0.5 || box.top >= y + cell.height - 0.5) continue;
+        expect(box.left).toBeGreaterThanOrEqual(cells.left + end * cell.width - 0.5);
+      }
+    }
+    const label = bar.element().getAttribute("aria-label");
+    expect(label).toContain("Command in " + folder + ", ran in");
+    expect(label).toContain("exit 7");
+    if (gutter) return;
+    const path = bar.getByText(folder, { exact: true }).element();
+    expect(path.clientWidth === 0 || path.scrollWidth > path.clientWidth).toBe(
+      folder === longFolder,
+    );
+    const exit = bar.getByText("exit 7").element();
+    const status = exit.getBoundingClientRect();
+    const head = exit.parentElement!.getBoundingClientRect();
+    expect(status.width).toBeGreaterThan(0);
+    expect(status.left).toBeGreaterThanOrEqual(head.left);
+    expect(status.right).toBeLessThanOrEqual(head.right + 0.5);
+  }
+
+  const history = {
+    width: 240,
+    length: "long",
+    promptText: "PS_profile> ",
+    command: "echo report",
+    dense: true,
+  };
+  const report = {
+    width: 320,
+    length: "long",
+    promptText: "QA_PS_PROFILE> ",
+    command: "echo report",
+  };
+  function expectReportPlacement(
+    placement: "command" | "output" | undefined,
+    remaining: number,
+    barRow: number,
+    bounds: DOMRect,
+    cells: DOMRect,
+  ) {
+    const rows = placement === "command" ? [0] : placement === "output" ? [1] : [0, 1];
+    expect(remaining).toBeGreaterThan(placement === "command" ? 120 : 0);
+    expect(remaining).toBeLessThan(placement === "output" ? 104 : report.width);
+    expect(rows).toContain(barRow);
+    expect(bounds.left).toBeLessThan(cells.right);
+  }
+
+  const cases: Array<{
+    width: number;
+    length: string;
+    promptText: string;
+    command: string;
+    dense?: boolean;
+    typing?: string;
+    following?: string;
+    sticky?: boolean;
+    placement?: "command" | "output";
+  }> = [
+    { ...history, following: "git status", sticky: false },
+    { ...history, following: "git status", sticky: true },
+    { ...history, following: "ls -l", sticky: false },
+    { ...history, following: "ls -l", sticky: true },
+    {
+      width: 240,
+      length: "long",
+      promptText: "PS_local> ",
+      command: "echo report",
+      dense: true,
+      typing: "git status -sb",
+    },
+    {
+      width: 240,
+      length: "long",
+      promptText: "PS_local> ",
+      command: "echo report",
+      dense: true,
+      typing: "git commit -m " + "x".repeat(30),
+    },
+    {
+      width: 240,
+      length: "long",
+      promptText: "PS_profile> ",
+      command: "echo report",
+      dense: true,
+      typing: "git status",
+    },
+    {
+      width: 240,
+      length: "long",
+      promptText: "PS_profile> ",
+      command: "echo report",
+      dense: true,
+      typing: "git",
+    },
+    { width: 240, length: "long", promptText: "PS_profile> ", command: "echo report", dense: true },
+    { width: 240, length: "long", promptText: "C:\\workspace> ", command: "qaf", dense: true },
+    { width: 240, length: "long", promptText: "$ ", command: "echo report" },
+    report,
+    { ...report, placement: "command" },
+    { ...report, placement: "output" },
+    {
+      width: 704,
+      length: "long",
+      promptText: "QA_PS_PROFILE> ",
+      command: "Write-Output OUT_2989bf_powershell",
+    },
+    { width: 960, length: "long", promptText: "$ ", command: "echo report" },
+    { width: 320, length: "short", promptText: "$ ", command: "echo report" },
+    { width: 960, length: "short", promptText: "$ ", command: "echo report" },
+    { width: 240, length: "long", promptText: "C:\\workspace\\termina> ", command: "qaf" },
+    {
+      width: 320,
+      length: "long",
+      promptText: "C:\\workspace\\terminal-project\\> ",
+      command: "qaf",
+    },
+    {
+      width: 320,
+      length: "long",
+      promptText: "QA_PS_PROFILE> ",
+      command: 'cmd.exe /d /c "echo FAIL_320 & exit /b 7"',
+    },
+    {
+      width: 240,
+      length: "long",
+      promptText: "C:\\workspace\\termina> ",
+      command: "qaf",
+      dense: true,
+    },
+    {
+      width: 320,
+      length: "long",
+      promptText: "QA_PS_PROFILE> ",
+      command: "echo 界界界",
+    },
+  ];
+  it.each(cases)(
+    "keeps '$command' at the '$promptText' prompt readable in a $width px pane (#899) case %#",
+    async ({
+      width,
+      length,
+      promptText,
+      command,
+      dense = false,
+      typing = "",
+      following = "",
+      sticky = false,
+      placement,
+    }) => {
+      const folder = length === "long" ? longFolder : "/srv";
+      const { screen, controller, show, copied } = await pane();
+      const view = screen.getByTestId("terminal-host").element().parentElement!;
+      const grid = view.querySelector(".xterm-screen")!;
+      await document.fonts.ready;
+      // Exercise both sides of the fit boundary in the same 320 px pane.
+      // xterm rounds letter spacing in device pixels. Round away from the
+      // boundary so fractional font metrics still give distinct layouts.
+      if (placement) {
+        const current = controller.cellSize().width;
+        controller.terminal.options.letterSpacing =
+          placement === "command"
+            ? Math.floor((7 - current) * window.devicePixelRatio)
+            : Math.ceil((8 - current) * window.devicePixelRatio);
+      }
+      view.style.width = width + "px";
+      await vi.waitFor(() =>
+        expect(Math.abs(width - grid.getBoundingClientRect().width)).toBeLessThan(55),
+      );
+
+      const markedPrompt = prompt(folder).replace("$ ", promptText);
+      const cols = controller.terminal.cols;
+      const output = dense ? "x".repeat(cols - 1) : "report";
+      const before = sticky
+        ? PROMPT + "pwd\r\n\u001b]133;C\u0007/srv/app\r\n\u001b]133;D;0\u0007"
+        : "";
+      const after = following
+        ? following + "\r\n\u001b]133;C\u0007ok\r\n\u001b]133;D;0\u0007" + markedPrompt
+        : typing;
+      await show(
+        before +
+          markedPrompt +
+          command +
+          "\r\n\u001b]133;C\u0007" +
+          output +
+          "\r\n\u001b]133;D;7\u0007" +
+          markedPrompt +
+          after,
+      );
+      if (sticky) {
+        await show("\r\n".repeat(controller.terminal.rows));
+        controller.terminal.scrollToLine(1);
+      }
+      const header = screen.getByRole("button", { name: /^Scroll to pwd/u });
+      await vi.waitFor(() => expect(header.query() !== null).toBe(sticky));
+      const cells = grid.getBoundingClientRect();
+      const cell = controller.cellSize();
+      const hoverRow = sticky ? 2 : 1;
+      grid.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: cells.left + 5,
+          clientY: cells.top + cell.height * (hoverRow + 0.5),
+        }),
+      );
+      const bar = screen.getByRole("toolbar", {
+        name: "Command in " + folder + ", ran in",
+        exact: false,
+      });
+      await expect.element(bar).toBeVisible();
+      const bounds = bar.element().getBoundingClientRect();
+      const barRow = Math.round((bounds.top - cells.top) / cell.height);
+      expect(barRow).toBeGreaterThanOrEqual(sticky ? 1 : 0);
+      if (
+        width === report.width &&
+        promptText === report.promptText &&
+        command === report.command
+      ) {
+        const end = cells.left + (promptText.length + command.length) * cell.width;
+        const remaining = view.getBoundingClientRect().right - end;
+        expectReportPlacement(placement, remaining, barRow, bounds, cells);
+      }
+      expect(bounds.left).toBeGreaterThanOrEqual(view.getBoundingClientRect().left);
+      expect(bounds.right).toBeLessThanOrEqual(view.getBoundingClientRect().right);
+      expectClearActions(bar, controller, cells, bounds, folder);
+
+      // Approach the label gradually, crossing any rows between the block and its actions.
+      const steps = Math.max(following ? 10 : 1, Math.abs(barRow - hoverRow) * 3);
+      for (let step = 1; step <= steps; step++) {
+        const x = cells.left + 5 + ((bounds.left + 3 - cells.left - 5) * step) / steps;
+        const y = cells.top + (hoverRow + 0.5 + ((barRow - hoverRow) * step) / steps) * cell.height;
+        document
+          .elementFromPoint(x, y)!
+          .dispatchEvent(
+            new PointerEvent("pointermove", { bubbles: true, clientX: x, clientY: y }),
+          );
+        // oxlint-disable-next-line no-await-in-loop -- let each pointer move render before the next
+        await new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        );
+        expect(bar.query()).not.toBeNull();
+      }
+      const copyCommand = bar.getByRole("button", { name: "Copy command" });
+      const copyOutput = bar.getByRole("button", { name: "Copy output" });
+      await copyCommand.click();
+      await copyOutput.click();
+      // Enter from the next control in the tab order. The shell itself handles Tab.
+      const next = document.createElement("button");
+      view.after(next);
+      next.focus();
+      await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+      await expect.element(copyOutput).toHaveFocus();
+      await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+      await expect.element(copyCommand).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await userEvent.keyboard("{Tab}");
+      await expect.element(copyOutput).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => expect(copied).toEqual([command, output, command, output]));
+      expect(grid.getBoundingClientRect().toJSON()).toEqual(cells.toJSON());
+    },
+  );
+
+  it.each([
+    { command: "printf '%s' 'HELLO!'", output: "HELLO!" },
+    { command: "printf '%20s' 'HELLO!'", output: "HELLO!".padStart(20) },
+  ])(
+    "keeps the copy target when '$command' shares a row with the next prompt (#899)",
+    async ({ command, output }) => {
+      const { screen, controller, show, copied } = await pane();
+      const view = screen.getByTestId("terminal-host").element().parentElement!;
+      const grid = view.querySelector(".xterm-screen")!;
+      await document.fonts.ready;
+      await vi.waitFor(() => {
+        const cols = controller.terminal.cols;
+        if (cols !== 26) {
+          view.style.width = view.clientWidth + (26 - cols) * controller.cellSize().width + "px";
+        }
+        expect(cols).toBe(26);
+      });
+      await show(
+        PROMPT +
+          command +
+          "\r\n\u001b]133;C\u0007" +
+          output +
+          "\u001b]133;D;0\u0007" +
+          PROMPT +
+          "pwd\r\n\u001b]133;C\u0007/srv/app\r\n\u001b]133;D;0\u0007" +
+          PROMPT,
+      );
+      const cells = grid.getBoundingClientRect();
+      const { height } = controller.cellSize();
+      const pointAt = (row: number) => {
+        grid.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            clientX: cells.left + 5,
+            clientY: cells.top + height * (row + 0.5),
+          }),
+        );
+      };
+      const bar = screen.getByRole("toolbar");
+      const clickAfterHover = async (name: string) => {
+        const button = bar.getByRole("button", { name });
+        await userEvent.hover(button);
+        await new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        );
+        await button.click();
+      };
+      pointAt(0);
+      await expect.element(bar).toBeVisible();
+      const original = bar.element().getBoundingClientRect();
+      await clickAfterHover("Copy command");
+      await clickAfterHover("Copy output");
+      await vi.waitFor(() => expect(copied).toEqual([command, output]));
+      expect(original.bottom).toBeLessThanOrEqual(cells.top + height + 0.5);
+      // Moving to the shared row itself should still choose the newer command.
+      pointAt(1);
+      await vi.waitFor(() =>
+        expect(bar.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(
+          cells.top + height - 0.5,
+        ),
+      );
+      await clickAfterHover("Copy command");
+      await clickAfterHover("Copy output");
+      await vi.waitFor(() => expect(copied).toEqual([command, output, "pwd", "/srv/app"]));
+    },
+  );
+
+  it("keeps both copy targets clear when the recording badge appears on the first row (#899)", async () => {
+    const { screen, controller, show, copied } = await pane({ kind: "local", project: "home" });
+    const view = screen.getByTestId("terminal-host").element().parentElement!;
+    const grid = view.querySelector(".xterm-screen")!;
+    const command = "echo report";
+    const output = "report";
+    await document.fonts.ready;
+    view.style.width = "420px";
+    await vi.waitFor(() =>
+      expect(Math.abs(420 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+    );
+    await show(
+      PROMPT + command + "\r\n\u001b]133;C\u0007" + output + "\r\n\u001b]133;D;0\u0007" + PROMPT,
+    );
+    const cells = grid.getBoundingClientRect();
+    grid.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: cells.left + 5,
+        clientY: cells.top + controller.cellSize().height / 2,
+      }),
+    );
+    const bar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(bar).toBeVisible();
+    const before = bar.element().getBoundingClientRect();
+    const copyCommand = bar.getByRole("button", { name: "Copy command" });
+    const copyOutput = bar.getByRole("button", { name: "Copy output" });
+    // Change only the synthetic session's UI state while the pointer rests.
+    controller.setRecording({
+      id: "fixture",
+      title: "Local shell",
+      host: null,
+      project: "home",
+      session: null,
+      startedMs: 0,
+      durationMs: null,
+      bytes: null,
+      truncated: false,
+      complete: false,
+    });
+    const badge = screen.getByTestId("recording-status");
+    await expect.element(badge).toBeVisible();
+    const rec = badge.element().getBoundingClientRect();
+    expect(before.right).toBeGreaterThan(rec.left);
+    expect(before.top).toBeLessThan(rec.bottom);
+    await vi.waitFor(() =>
+      expect(bar.element().getBoundingClientRect().right).toBeLessThanOrEqual(rec.left),
+    );
+    const click = async (button: Locator) => {
+      await userEvent.hover(button);
+      const box = button.element().getBoundingClientRect();
+      expect(
+        view.ownerDocument
+          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          ?.closest("button"),
+      ).toBe(button.element());
+      await button.click();
+    };
+    await click(copyCommand);
+    await click(copyOutput);
+    const next = document.createElement("button");
+    view.after(next);
+    next.focus();
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await expect.element(copyOutput).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await expect.element(copyCommand).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(copied).toEqual([command, output, output, command]));
+    expect(grid.getBoundingClientRect().toJSON()).toEqual(cells.toJSON());
+    controller.setRecording(undefined);
+    await vi.waitFor(() => expect(bar.element().getBoundingClientRect().right).toBe(before.right));
+  });
+
+  it("shows a dense block's exit code on hover and keyboard focus (#899)", async () => {
+    const { screen, controller, show, copied } = await pane();
+    await render(<TooltipLayer />);
+    const view = screen.getByTestId("terminal-host").element().parentElement!;
+    const grid = view.querySelector(".xterm-screen")!;
+    view.style.width = "240px";
+    await document.fonts.ready;
+    await vi.waitFor(() => expect(grid.getBoundingClientRect().width).toBeLessThan(240));
+    const marked = prompt(longFolder).replace("$ ", history.promptText);
+    const text = "x".repeat(controller.terminal.cols - 1);
+    await show(
+      marked +
+        history.command +
+        "\r\n\u001b]133;C\u0007" +
+        text +
+        "\r\n\u001b]133;D;7\u0007" +
+        marked,
+    );
+    expect(controller.jumpToCommand(-1)).toBe(true);
+    const bar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(bar).toHaveAttribute("aria-orientation", "vertical");
+    const command = bar.getByRole("button", { name: "Copy command" });
+    const output = bar.getByRole("button", { name: "Copy output" });
+    const tip = () => view.ownerDocument.querySelector('[role="tooltip"]');
+    const expectTip = async (button: Locator) => {
+      expect(button.element().hasAttribute("title")).toBe(false);
+      const action = button.element().getAttribute("aria-label");
+      await expect.poll(() => tip()?.textContent).toBe(action + ", exit 7");
+      const tools = bar.element().getBoundingClientRect();
+      const help = tip()!.getBoundingClientRect();
+      expect(help.top >= tools.bottom || help.bottom <= tools.top).toBe(true);
+    };
+    const dismiss = async (button: Locator) => {
+      await expectTip(button);
+      await userEvent.keyboard("{Escape}");
+      await expect.poll(tip).toBeNull();
+    };
+    await userEvent.hover(command);
+    await expectTip(command);
+    // Reading the command tooltip must not block a direct click on Copy output.
+    const box = output.element().getBoundingClientRect();
+    expect(
+      document
+        .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+        ?.closest("button"),
+    ).toBe(output.element());
+    await output.click();
+    await vi.waitFor(() => expect(copied).toEqual([text]));
+    await userEvent.hover(command);
+    await dismiss(command);
+    await userEvent.hover(output);
+    await dismiss(output);
+    const next = document.createElement("button");
+    view.after(next);
+    next.focus();
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await dismiss(output);
+    await expect.element(output).toHaveFocus();
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await dismiss(command);
+    await expect.element(command).toHaveFocus();
+  });
+
+  it.each([20, 40])(
+    "keeps a wrapped Git input and its cursor clear on a full %i-column screen (#899)",
+    async (cols) => {
+      const { controller, screen, show, copied } = await pane();
+      const view = screen.getByTestId("terminal-host").element().parentElement!;
+      const grid = view.querySelector(".xterm-screen")!;
+      await document.fonts.ready;
+      await vi.waitFor(() => {
+        const current = controller.terminal.cols;
+        if (current !== cols) {
+          view.style.width =
+            view.clientWidth + (cols - current) * controller.cellSize().width + "px";
+        }
+        expect(current).toBe(cols);
+      });
+      const promptText = "PS> ";
+      const marked = prompt(longFolder).replace("$ ", promptText);
+      const command = "echo " + "c".repeat(cols - promptText.length - 6);
+      const git = "git commit -m ";
+      const input = git + "x".repeat(3 * cols - promptText.length - git.length - 1);
+      const activeRow = controller.terminal.rows - 3;
+      const output = Array.from({ length: activeRow - 1 }, () => "o".repeat(cols - 1));
+      await show(
+        marked +
+          command +
+          "\r\n\u001b]133;C\u0007" +
+          output.join("\r\n") +
+          "\r\n\u001b]133;D;7\u0007" +
+          marked +
+          input,
+      );
+      const cells = grid.getBoundingClientRect();
+      const cell = controller.cellSize();
+      grid.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: cells.left + 4,
+          clientY: cells.top + cell.height * 1.5,
+        }),
+      );
+      const bar = screen.getByRole("toolbar", { name: /^Command/u });
+      await expect.element(bar).toBeVisible();
+      const bounds = bar.element().getBoundingClientRect();
+      expect(bounds.top).toBeGreaterThanOrEqual(cells.top + 2 * cell.height - 0.5);
+      expect(bounds.bottom).toBeLessThanOrEqual(cells.top + activeRow * cell.height + 0.5);
+      expectClearActions(bar, controller, cells, bounds, longFolder);
+      const buffer = controller.terminal.buffer.active;
+      expect(buffer.cursorY).toBe(controller.terminal.rows - 1);
+      await show("\u001b[2A");
+      expect(buffer.cursorY).toBe(activeRow);
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+      expectClearActions(bar, controller, cells, bar.element().getBoundingClientRect(), longFolder);
+      await bar.getByRole("button", { name: "Copy command" }).click();
+      await bar.getByRole("button", { name: "Copy output" }).click();
+      await vi.waitFor(() => expect(copied).toEqual([command, output.join("\n")]));
+      expect(buffer.getLine(buffer.viewportY + activeRow)?.translateToString(true)).toContain(git);
+      expect(buffer.cursorY).toBe(activeRow);
+    },
+  );
+
+  it.each([20, 40])(
+    "keeps spaces in the header and copied block at %i columns (#885)",
+    async (cols) => {
+      const { controller, screen, show, copied } = await pane();
+      const view = screen.getByTestId("terminal-host").element().parentElement!;
+      await document.fonts.ready;
+      await vi.waitFor(() => {
+        const current = controller.terminal.cols;
+        if (current !== cols) {
+          view.style.width = `${view.clientWidth + (cols - current) * controller.cellSize().width}px`;
+        }
+        expect(current).toBe(cols);
+      });
+
+      const command = "echo abcdefghijkl two";
+      // At 20 columns the first output line fills its last cell with a space.
+      // The second leaves that cell unused because the wide glyph needs two.
+      const output = [
+        "1234567890123456789 two",
+        "1234567890123456789界",
+        "",
+        ...Array.from({ length: controller.terminal.rows }, (_, i) => `line ${i}`),
+      ];
+      await show(
+        `${PROMPT}${command}\r\n\u001b]133;C\u0007${output.join("\r\n")}\u001b]133;D;0\u0007${PROMPT}`,
+      );
+
+      const header = screen.getByRole("button", { name: /^Scroll to /u });
+      await expect.element(header).toBeVisible();
+      const shown = header.element().textContent;
+      await header.click();
+      const actions = screen.getByRole("toolbar", { name: /^Command/u });
+      await actions.getByRole("button", { name: "Copy command" }).click();
+      await actions.getByRole("button", { name: "Copy output" }).click();
+      expect({ shown, copied }).toEqual({ shown: command, copied: [command, output.join("\n")] });
+    },
+  );
+
   it("shows its folder and time on hover, and copies its command and output", async () => {
     const { show, controller, screen, copied } = await pane();
     await show(`${PROMPT}printf 'a\\nb\\n'\r\n\u001b]133;C\u0007a\r\nb\r\n\u001b]133;D;0\u0007`);
@@ -307,9 +925,12 @@ describe("moving between commands", () => {
     await vi.waitFor(() => expect(screen.container.querySelector(".tm-block-bar")).not.toBeNull());
     const button = () =>
       screen.container.querySelector<HTMLButtonElement>('[aria-label="Copy output"]')!;
+    const said = () => screen.container.querySelector('[aria-live="polite"]')?.textContent;
+    // The keyboard copy above shows the same feedback as a toolbar click.
+    await vi.waitFor(() => expect(said()).toBe("Copied output"));
+    await vi.waitFor(() => expect(said()).toBe(""), { timeout: 3000 });
     const icon = button().innerHTML;
     button().click();
-    const said = () => screen.container.querySelector('[aria-live="polite"]')?.textContent;
     await vi.waitFor(() => expect(said()).toBe("Copied output"));
     expect(button().innerHTML).not.toBe(icon);
     // The same copy again is a new message, so it is said again.

@@ -404,7 +404,7 @@ pub(crate) fn parse_dbus_bool_property(output: &str) -> Option<bool> {
 /// On timeout, drops the `kill_on_drop(true)` child future so the helper
 /// process is killed and reaped instead of lingering.
 #[cfg_attr(
-    not(any(target_os = "linux", test)),
+    not(any(target_os = "linux", all(test, unix))),
     allow(dead_code, reason = "Bounded async helper command runner")
 )]
 pub(crate) async fn run_command_with_timeout(
@@ -1780,9 +1780,9 @@ mod tests {
         let saved = tauri::async_runtime::block_on(open().load()).unwrap().doc;
         assert_eq!(saved.active_tab.as_deref(), Some("build"));
         assert!(matches!(saved.tabs.as_slice(), [tab] if matches!(&tab.tree,
-            tauminus_domain::workspace::PaneTree::Pane(tauminus_domain::workspace::PaneLaunch::Session {
+            tauminus_domain::workspace::PaneTree::Pane { launch: tauminus_domain::workspace::PaneLaunch::Session {
                 host, instance, runtime_id, witness:789, detached:false, conversation: None
-            }) if host == "dev-box" && instance == "tmux:123:456" && runtime_id == "$7")));
+            }, .. } if host == "dev-box" && instance == "tmux:123:456" && runtime_id == "$7")));
     }
 
     fn capture_channel() -> (Channel<LifecycleEvent>, Arc<Mutex<Vec<LifecycleEvent>>>) {

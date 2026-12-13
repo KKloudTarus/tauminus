@@ -67,7 +67,7 @@ fn queued_exit_follows_the_complete_final_read() {
     let output = tx.clone();
     let (drained, done) = std_mpsc::channel();
     let reader = thread::spawn(move || {
-        read_loop(Box::new(source), &output, drained, &PtyReadiness::default())
+        read_loop(Box::new(source), &output, drained, &PtyReadiness::default());
     });
     final_read.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(
@@ -738,6 +738,10 @@ mod windows {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
 fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input() {
     use std::fs::OpenOptions;
     use std::process::Command;
@@ -1047,16 +1051,28 @@ mod integrated {
         let mut spec = shell(program, args);
         spec.integration = true;
         spec.cwd = Some(home.to_owned());
-        spec.env = [("HOME", home.to_str().unwrap())]
-            .iter()
-            .chain(extra)
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        spec.env = user_env(home, extra);
         let mut handle = launcher(home)
             .launch(&spec, TerminalSize::default())
             .unwrap();
         read_to(&mut handle, PROMPT_END, &mut Vec::new()).await;
         handle
+    }
+
+    /// The environment of a user whose files are in `home`, and `extra`.
+    /// Ubuntu's /etc/zsh/zshrc runs compinit, which stops at a question
+    /// when it finds a completion folder insecure, as on CI's runner; a
+    /// user there sees it in any terminal. The switch Ubuntu gives for it
+    /// keeps the machine's completion folders out of these tests.
+    fn user_env(home: &Path, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        [
+            ("HOME", home.to_str().unwrap()),
+            ("skip_global_compinit", "1"),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
     }
 
     /// Starts `program` with `args` in `home` and checks that the user's
@@ -1073,11 +1089,7 @@ mod integrated {
         let mut spec = shell(program, args);
         spec.integration = true;
         spec.cwd = Some(home.to_owned());
-        spec.env = [("HOME", home.to_str().unwrap())]
-            .iter()
-            .chain(extra)
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        spec.env = user_env(home, extra);
         let mut handle = launcher(home)
             .launch(&spec, TerminalSize::default())
             .unwrap();
@@ -1342,12 +1354,13 @@ mod integrated {
     /// one still has it, and a cd there is seen. A host name the app would
     /// not take is left out, and a virtualenv's PS1, which keeps a copy of
     /// the marks and exports it, leaves no old report and passes none on.
+    /// Text that is a mark but for its case is left alone.
     #[tokio::test]
     async fn a_prompt_reports_its_folder_after_a_line_that_ran_nothing() {
         // Each shell, its arguments, and the .bashrc its home has.
         let mut shells: Vec<(String, &[&str], &str)> = Vec::new();
         if let Some(bash) = bash() {
-            shells.push((bash, &["-i"], "HOSTNAME=my_box\n"));
+            shells.push((bash, &["-i"], "HOSTNAME=my_box\nshopt -s nocasematch\n"));
         }
         let plain = if cfg!(windows) { GIT_BASH } else { "/bin/bash" };
         if Path::new(plain).exists() {
@@ -1398,6 +1411,19 @@ mod integrated {
                     ),
                     // Its deactivate puts back the PS1 it kept in another folder.
                     ("PS1=$S\r", home_name, None),
+                    // Text like a mark but for its case, which nocasematch
+                    // matches in [[ ]] and ${x//...}: the prompt is still
+                    // drawn, and the text stays in it.
+                    (
+                        "PS1=\"\\[\\e]133;a\\a\\]\\[\\e]133;b\\a\\]$PS1\"\r",
+                        home_name,
+                        None,
+                    ),
+                    (
+                        "echo \"kept=$(printf %s \"$PS1\" | grep -o '133;[ab]' | tr -d '\\n')\"\r",
+                        home_name,
+                        Some("kept=133;a133;b"),
+                    ),
                 ]);
             }
             for (line, name, first) in lines {

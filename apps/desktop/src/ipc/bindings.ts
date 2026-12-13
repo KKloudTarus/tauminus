@@ -3569,13 +3569,13 @@ export type PaneTreeSpec = PaneTreeSpec_Serialize | PaneTreeSpec_Deserialize;
  *  A tab's panes: a pane, or a split of panes. `sizes` are shares of the
  *  split, one per child.
  */
-export type PaneTreeSpec_Deserialize = ({ kind: "pane"; launch: PaneLaunchSpec_Deserialize }) & { children?: never; direction?: never; focusedChild?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; focusedChild?: number; sizes: (number | null)[]; children: PaneTreeSpec_Deserialize[] }) & { launch?: never };
+export type PaneTreeSpec_Deserialize = ({ kind: "pane"; launch: PaneLaunchSpec_Deserialize; name?: string | null }) & { children?: never; direction?: never; focusedChild?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; focusedChild?: number; sizes: (number | null)[]; children: PaneTreeSpec_Deserialize[] }) & { launch?: never; name?: never };
 
 /**
  *  A tab's panes: a pane, or a split of panes. `sizes` are shares of the
  *  split, one per child.
  */
-export type PaneTreeSpec_Serialize = ({ kind: "pane"; launch: PaneLaunchSpec_Serialize }) & { children?: never; direction?: never; focusedChild?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; focusedChild: number; sizes: (number | null)[]; children: PaneTreeSpec_Serialize[] }) & { launch?: never };
+export type PaneTreeSpec_Serialize = ({ kind: "pane"; launch: PaneLaunchSpec_Serialize; name?: string | null }) & { children?: never; direction?: never; focusedChild?: never; sizes?: never } | ({ kind: "split"; direction: SplitDirectionSpec; focusedChild: number; sizes: (number | null)[]; children: PaneTreeSpec_Serialize[] }) & { launch?: never; name?: never };
 
 export type ParitySpec = "none" | "odd" | "even";
 
@@ -4130,7 +4130,7 @@ export type SecretRefsSpec = {
 	passphrase?: SecretRefSpec | null,
 };
 
-/**  The locations returned by identities_list. Write requests keep their existing slot names. */
+/**  The locations returned by `identities_list`. Write requests keep their existing slot names. */
 export type SecretRefsView = {
 	passwordRef: SecretRefSpec | null,
 	privateKeyRef: SecretRefSpec | null,

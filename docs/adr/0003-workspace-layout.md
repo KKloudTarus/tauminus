@@ -112,6 +112,18 @@ check modes are deferred to
 host binary outside the adapters, for the status hook, the journal and
 supervised Codex.
 
+Amended 2026-12-12 for PR #820, which supervises Codex on local Windows:
+on Windows only, the helper also depends on `windows-sys` (the job object,
+the socket folder's access list and the pinned Codex image), `uds_windows`
+(the AF_UNIX socket supervised Codex talks over) and `getrandom` (that
+socket's unguessable name). They are allowlisted in `LAYER_RULES` with the
+others.
+
+Amended 2026-12-13 for Windows code signing (ADR 0033): on a Windows host
+the helper also has `embed-resource` as a build dependency, which compiles
+the version information SignPath requires of every file it signs. It is
+allowlisted in `LAYER_RULES` with the others.
+
 ### Managed worktree VM service and client
 
 The `tauminus-managed` operator service composes its SQLite lease ledger and
