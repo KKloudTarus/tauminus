@@ -58,6 +58,11 @@
   font-size: 11px;
   line-height: 1;
 }
+/* At the bottom, clear of a match on the top rows that no scroll can reveal. */
+.tm-find[data-dodge="true"] {
+  top: auto;
+  bottom: 6px;
+}
 /* Left of a split pane's Maximize and Close, which show in the same corner. */
 [data-pane-id]:has([data-pane-controls] button) .tm-find {
   --tm-find-right: 64px;

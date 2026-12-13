@@ -415,6 +415,24 @@ describe("the find bar's keys and focus", () => {
     expect(field()?.value).toBe(String.raw`\$5\.00 \(net\)`);
   });
 
+  it("moves to the bottom off a match on the first row that no scroll can reveal", async () => {
+    const { controller, screen, show, bar, field, count } = await pane();
+    await settled(controller);
+    // The only match, at the top right of a terminal without scrollback.
+    await show(`\u001b[1;${controller.terminal.cols - 3}Hhit\u001b[3;1H`);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    expect(bar()?.getAttribute("data-dodge")).toBe("true");
+    const area = screen.container.querySelector(".tm-terminal-view")!.getBoundingClientRect();
+    expect(bar()!.getBoundingClientRect().top).toBeGreaterThan(area.top + area.height / 2);
+    // A term with no match there: back at the top.
+    await userEvent.keyboard("{Backspace}{Backspace}{Backspace}none");
+    await vi.waitFor(() => expect(count()).toBe("No results"));
+    expect(bar()?.getAttribute("data-dodge")).toBe("false");
+  });
+
   it("stays inside a narrow split pane", async () => {
     const sessions = new FakeSessions();
     const controller = new TerminalController(sessions, { spec: SSH });

@@ -96,7 +96,7 @@ interface FindRunner {
 /** Makes a runner that answers through `reply`, and calls `fail` when it cannot go on. */
 export type MakeRunner = (reply: (message: FromFinder) => void, fail: () => void) => FindRunner;
 
-/** The screen rows from the top, and the columns from `fromCol` on, the bar covers. */
+/** The screen rows from the top, and the columns from `fromCol` on, the bar covers in its place at the top. */
 export interface FindCover {
   readonly rows: number;
   readonly fromCol: number;
@@ -131,6 +131,8 @@ interface FindState extends FindQuery {
   readonly unavailable: boolean;
   /** What a screen reader says: changed by the user's own changes and steps, not by output. */
   readonly spoken: string;
+  /** The bar moves to the bottom: the current match lies under it at the top, past any scroll. */
+  readonly dodge: boolean;
   /** Goes up each time the bar should take the focus and select its text. */
   readonly focusRequest: number;
 }
@@ -193,6 +195,7 @@ const CLOSED: FindState = {
   slow: false,
   unavailable: false,
   spoken: "",
+  dodge: false,
   focusRequest: 0,
 };
 
@@ -309,6 +312,7 @@ export class TerminalFind {
       slow: false,
       unavailable: false,
       spoken: "",
+      dodge: false,
     });
     this.#syncListening();
     clearTimeout(this.#typingTimer);
@@ -689,7 +693,7 @@ export class TerminalFind {
     if (index < 0 || !reply.currentHit) {
       this.#current = undefined;
       this.#dropAnchor();
-      this.#set({ index: -1 });
+      this.#set({ index: -1, dodge: false });
     } else {
       this.#makeCurrent(index, reply.currentHit);
       if (inflight.mode !== "keep") this.#reveal();
@@ -721,6 +725,7 @@ export class TerminalFind {
     this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
     this.#current = undefined;
     this.#dropAnchor();
+    this.#set({ dodge: false });
   }
 
   /** The current match's line in absolute rows now, and its offset there. */
@@ -735,7 +740,11 @@ export class TerminalFind {
     this.#anchor = undefined;
   }
 
-  /** Scrolls the current match into view, a third down, unless it shows already, clear of the bar. */
+  /**
+   * Scrolls the current match into view, a third down, unless it shows
+   * already, clear of the bar. One the bar still covers, at the top with no
+   * rows above to scroll in, has the bar move clear.
+   */
   #reveal(): void {
     const hit = this.#current;
     const trimmed = this.#index.trimmed();
@@ -745,8 +754,12 @@ export class TerminalFind {
     const last = hit.lastRow - trimmed;
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
-    if (first >= top && last <= bottom && !this.#underBar(hit, trimmed)) return;
+    if (first >= top && last <= bottom && !this.#underBar(hit, trimmed)) {
+      this.#set({ dodge: false });
+      return;
+    }
     this.#term.scrollToLine(Math.max(0, first - Math.floor(this.#term.rows / 3)));
+    this.#set({ dodge: this.#underBar(hit, trimmed) });
   }
 
   /** Whether a match on screen lies under the bar. */
@@ -926,6 +939,7 @@ function sameState(a: FindState, b: FindState): boolean {
     a.slow === b.slow &&
     a.unavailable === b.unavailable &&
     a.spoken === b.spoken &&
+    a.dodge === b.dodge &&
     a.focusRequest === b.focusRequest
   );
 }

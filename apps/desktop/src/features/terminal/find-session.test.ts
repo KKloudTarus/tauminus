@@ -404,6 +404,23 @@ describe("a terminal's find", () => {
     expect(term.buffer.active.viewportY).toBe(20 - 3);
   });
 
+  it("moves the bar clear of a match under it that no scroll can reveal", async () => {
+    const { term, find, write } = setup({ cols: 40, rows: 10, cover: { rows: 2, fromCol: 20 } });
+    // No scrollback: the top row, past column 20, stays under the bar.
+    await write(`${"x".repeat(30)}hit\r\n\r\n\r\nhit`);
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(term.buffer.active.viewportY).toBe(0);
+    expect(find.state.dodge).toBe(true);
+    // A match the bar leaves clear: back where it was.
+    find.step(1);
+    expect(find.state.dodge).toBe(false);
+    find.step(1);
+    expect(find.state.dodge).toBe(true);
+    find.close();
+    expect(find.state.dodge).toBe(false);
+  });
+
   it("draws again in the theme's colours", async () => {
     const { find, write, live, setColours } = setup();
     await write("hit\r\n");

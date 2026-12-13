@@ -15,7 +15,7 @@ import { ArrowDown, ArrowUp, Close, TerminalMark } from "@/design/icons.tsx";
 
 import type { TerminalController } from "./controller.ts";
 import { countLabel } from "./find.ts";
-import { NOT_A_PATTERN, TOO_SLOW, UNAVAILABLE } from "./find-session.ts";
+import { type FindCover, NOT_A_PATTERN, TOO_SLOW, UNAVAILABLE } from "./find-session.ts";
 import "./find.css";
 
 /** Buttons keep the focus in the field, so typing goes on after a click. */
@@ -44,10 +44,13 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     input.current?.select();
   }, [find, state.open, state.focusRequest]);
 
-  // The screen rows and columns the bar covers, so a match under it is scrolled clear.
+  // The screen rows and columns the bar covers at the top, so a match under it is scrolled
+  // clear; while it sits at the bottom, as last measured there.
+  const topCover = useRef<FindCover | undefined>(undefined);
   useLayoutEffect(() => {
     if (!state.open) return undefined;
     find.setCover(() => {
+      if (find.state.dodge) return topCover.current;
       const element = bar.current;
       const screen = controller.terminal.element?.querySelector(".xterm-screen");
       if (!element || !screen) return undefined;
@@ -55,10 +58,11 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       if (cell.width <= 0 || cell.height <= 0) return undefined;
       const box = element.getBoundingClientRect();
       const area = screen.getBoundingClientRect();
-      return {
+      topCover.current = {
         rows: Math.max(0, Math.ceil((box.bottom - area.top) / cell.height)),
         fromCol: Math.max(0, Math.floor((box.left - area.left) / cell.width)),
       };
+      return topCover.current;
     });
     return () => find.setCover(undefined);
   }, [find, controller, state.open]);
@@ -94,6 +98,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       // oxlint-disable-next-line jsx-a11y/no-redundant-roles -- older WebKitGTK
       role="search"
       className="tm-find"
+      data-dodge={state.dodge}
       aria-label="Find in terminal"
       // The press is the bar's, not a click on the pane that focuses the terminal.
       onPointerDown={(event) => event.stopPropagation()}
