@@ -251,21 +251,34 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     },
   );
 
+  const trimCase = { suffix: "!", start: 0, keys: "", split: 0 };
+  const small = { ...trimCase, cols: 10, rows: 3, scrollback: 3 };
+  const large = { ...trimCase, cols: 40, rows: 10, scrollback: 1000 };
   it.each([
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "", pending: false, start: 0, keys: "" },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: false, start: 0, keys: "" },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0, keys: "" },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 4, keys: "" },
-    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4, keys: "" },
-    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 0, keys: "{F3}" },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0, keys: "{F3}" },
-    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 0, keys: "{Enter}" },
-    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4, keys: "{Enter}" },
+    { ...large, hold: "none", suffix: "" },
+    { ...large, hold: "none" },
+    { ...large, hold: "output" },
+    { ...large, hold: "output", start: 4 },
+    { ...small, hold: "output", start: 4 },
+    { ...small, hold: "output", keys: "{F3}" },
+    { ...large, hold: "output", keys: "{F3}" },
+    { ...small, hold: "output", keys: "{Enter}" },
+    { ...small, hold: "output", start: 4, keys: "{Enter}" },
+    { ...small, hold: "initial", keys: "{F3}" },
+    { ...small, hold: "case", keys: "{F3}" },
+    { ...large, hold: "case", keys: "{F3}" },
+    // Split the same write one row either side of the point where the index marker survives.
+    { ...small, hold: "output", split: 2, keys: "{F3}" },
+    { ...small, hold: "output", split: 3, keys: "{F3}" },
+    { ...small, hold: "output", split: 3, start: 4 },
+    { ...small, hold: "output", split: 3, keys: "{Shift>}{F3}{/Shift}" },
+    { ...large, hold: "output", split: 9, keys: "{F3}" },
+    { ...large, hold: "output", split: 10, keys: "{F3}" },
   ])(
-    "keeps the active cell through a trim ($cols columns, start $start, append '$suffix', refresh pending $pending, keys $keys)",
-    async ({ cols, rows, scrollback, suffix, pending, start, keys }) => {
+    "keeps the active cell through a trim %j",
+    async ({ cols, rows, scrollback, suffix, hold, start, keys, split }) => {
       const holdResult = delayResult(5000);
-      const { controller, count, field, bar } = await pane();
+      const { controller, count, field, bar, button } = await pane();
       await settled(controller);
       const { terminal, find } = controller;
       terminal.options.scrollback = scrollback;
@@ -278,12 +291,29 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
         .trim();
       const current = () =>
         drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0];
-      find.open("hit");
-      await vi.waitFor(() => expect(count()).toBe("1 of 2"));
-      if (start === 4) await userEvent.keyboard("{F3}");
-      expect(current()).toMatchObject({ x: start, width: 3, marker: { line: 1 } });
-      const older = pending ? await holdResult(() => write("?")) : undefined;
-      const trim = () => write(suffix + "\r\n".repeat(scrollback + rows - 1));
+      const open = async () => {
+        find.open("hit");
+        await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+        if (start === 4) await userEvent.keyboard("{F3}");
+        expect(current()).toMatchObject({ x: start, width: 3, marker: { line: 1 } });
+      };
+      let older: (() => void) | undefined;
+      if (hold === "initial") {
+        await write("?");
+        older = await holdResult(() => find.open("hit"));
+      } else {
+        await open();
+        if (hold === "case") {
+          const refresh = await holdResult(() => write("?"));
+          refresh();
+          older = await holdResult(() => userEvent.click(button("Match case")!));
+        } else if (hold === "output") {
+          older = await holdResult(() => write("?" + (split ? suffix + "\r\n".repeat(split) : "")));
+        }
+      }
+      const trim = () =>
+        write((split ? "" : suffix) + "\r\n".repeat(scrollback + rows - 1 - split));
+      const before = find.state.spoken;
       if (older) {
         await trim();
         terminal.scrollToTop();
@@ -291,15 +321,23 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       }
       const release = await holdResult(older ?? trim);
       expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
-        "hit hit" + (pending ? "?" : "") + suffix,
+        "hit hit" + (older ? "?" : "") + suffix,
       );
       terminal.scrollToTop();
+      const whileWaiting = find.state.spoken;
       release();
       expect(document.activeElement).toBe(field());
       const check = (x: number) =>
         vi.waitFor(() => {
           const label = x === 0 ? "1 of 2" : "2 of 2";
-          expect(current()).toMatchObject({ x, width: 3, marker: { line: 0 } });
+          const hit = current();
+          expect(hit).toMatchObject({ x, width: 3, marker: { line: 0 } });
+          const index = drawn.mock.calls.findIndex(([d]) => d === hit);
+          const cell = drawn.mock.results[index]?.value?.element?.getBoundingClientRect();
+          if (!cell) throw new Error("The active cell has not rendered");
+          const grid = terminal.element!.querySelector(".xterm-screen")!.getBoundingClientRect();
+          expect(cell.top).toBeCloseTo(grid.top, 0);
+          expect(Math.round(((cell.left - grid.left) * cols) / grid.width)).toBe(x);
           expect(count()).toBe(label);
           expect(bar()?.querySelector("output")?.textContent).toBe(label);
         });
@@ -309,6 +347,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await check(4 - first);
       await userEvent.keyboard("{Enter}");
       await check(first);
+      expect(whileWaiting).toBe(before);
     },
   );
 

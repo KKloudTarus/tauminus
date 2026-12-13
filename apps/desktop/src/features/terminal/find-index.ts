@@ -146,7 +146,10 @@ export class LineIndex {
    */
   trimmed(): number | undefined {
     const sentinel = this.#sentinel;
-    if (!this.#valid || !sentinel || sentinel.isDisposed) return undefined;
+    if (!this.#valid || sentinel?.isDisposed) return undefined;
+    // A screen without marker support uses buffer rows for this snapshot.
+    // It starts over at the next read, even if no trim was observed.
+    if (!sentinel) return 0;
     const buffer = this.#term.buffer.active;
     const shift = this.#sentinelRow - sentinel.line;
     // Only a trim moves the marker, and only up; and the screen's top, in
@@ -177,6 +180,7 @@ export class LineIndex {
     const trimmed = this.trimmed();
     if (
       reset ||
+      !this.#sentinel ||
       trimmed === undefined ||
       buffer.type !== this.#type ||
       term.cols !== this.#cols ||
@@ -260,7 +264,6 @@ export class LineIndex {
     const row = Math.max(0, buffer.baseY - 1);
     this.#sentinel = term.registerMarker(row - (buffer.baseY + buffer.cursorY));
     this.#sentinelRow = row;
-    if (!this.#sentinel) this.#valid = false;
     if (this.#first >= COMPACT_AT && this.#first * 2 >= this.#starts.length) {
       this.#starts = this.#starts.slice(this.#first);
       this.#breaks = this.#breaks.slice(this.#first);

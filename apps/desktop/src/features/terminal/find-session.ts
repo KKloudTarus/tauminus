@@ -414,10 +414,9 @@ export class TerminalFind {
     // The matches held are for an older query, or the user's search or step is on its way:
     // the step waits for it. Typed, then Enter before the pause ended: the search runs now.
     const searching = this.#inflight;
-    // A trim can remove the index marker but leave the selected row alive.
-    // Stepping through the old hits would drop that row's marker. Let the
-    // rebuilt index locate it first, then replay the steps from there.
-    const lostIndex = this.#anchor && this.#index.trimmed() === undefined;
+    // A trim can take the start of the current line even if the index
+    // marker survives. Keep the hit's own row marker until the next read.
+    const lostIndex = this.#current && this.#stale(this.#current);
     if (
       lostIndex ||
       this.#resizeTimer !== undefined ||
@@ -449,7 +448,7 @@ export class TerminalFind {
           : count - 1
         : (this.#state.index + direction + count) % count;
     const hit = this.#hits[index - this.#before];
-    if (!hit || this.#hitsEpoch !== this.#index.epoch) {
+    if (!hit || this.#hitsEpoch !== this.#index.epoch || this.#stale(hit)) {
       // Past the matches held: the worker finds the one it reaches, and those around it.
       this.#search(direction > 0 ? "next" : "previous", true);
       return;
@@ -726,6 +725,12 @@ export class TerminalFind {
     );
   }
 
+  /** Trimming unrelated rows leaves absolute coordinates usable during continuous output. */
+  #stale(hit: FindHit | undefined): boolean {
+    const trimmed = this.#index.trimmed();
+    return trimmed === undefined || (hit !== undefined && hit.line < trimmed);
+  }
+
   #reply(reply: FromFinder): void {
     const inflight = this.#inflight;
     if (!inflight || reply.id !== inflight.id) return;
@@ -741,14 +746,14 @@ export class TerminalFind {
     this.#searchCost = this.#lastSearch - inflight.posted;
     if (inflight.gen === this.#gen && this.#state.open && !inflight.resized) {
       if (
-        inflight.mode === "keep" &&
-        (inflight.steps !== this.#steps || (this.#anchor && this.#index.trimmed() === undefined))
+        this.#stale(reply.currentHit) ||
+        (inflight.mode === "keep" && inflight.steps !== this.#steps)
       ) {
-        // A step changed the current hit, or a trim took the index marker
-        // while the worker searched. Keep the live anchor for the next
-        // search instead of replacing it with the reply's old coordinates.
-        // A screen without markers has no anchor to preserve.
-        this.#queued ??= { mode: "keep", announce: false };
+        // Reissue the user's search before announcing or taking pending
+        // steps. Only a newer user action can supersede it, not output.
+        if (!this.#queued?.announce) {
+          this.#queued = { mode: inflight.mode, announce: inflight.announce };
+        }
       } else {
         this.#take(reply, inflight);
       }

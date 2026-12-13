@@ -408,6 +408,26 @@ describe("a terminal's find", () => {
     expect(find.state.index).toBe(0);
   });
 
+  it("finishes a search on an alternate screen without marker support (#910)", async () => {
+    const { term, find, write, runner } = setup();
+    await write("\u001b[?1049h\u001b[Hhit hit");
+    expect(term.buffer.active.type).toBe("alternate");
+    vi.spyOn(term, "registerMarker").mockReturnValue(undefined);
+    runner.hold();
+    find.open("hit");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    find.step(1);
+    vi.useFakeTimers();
+    try {
+      runner.release();
+      expect(find.state.spoken).toBe("2 of 2");
+      vi.advanceTimersByTime(1000);
+      expect(runner.searches()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not step through an older query's matches while its pane is hidden", async () => {
     const { term, find, write } = setup({ rows: 10 });
     await write(
@@ -787,6 +807,44 @@ describe("a terminal's find", () => {
     expect([current(), find.state.index, find.state.spoken]).toEqual([0, 0, "1 of 2"]);
   });
 
+  it("accepts a usable reply while unrelated rows keep trimming (#910)", async () => {
+    const { term, find, write, live, runner } = setup({ rows: 3, scrollback: 6 });
+    await write("other\r\n".repeat(6) + "hit hit");
+    runner.hold();
+    find.open("hit");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    await write("\r\n".repeat(3));
+    expect(term.buffer.active.getLine(5)?.translateToString(true)).toBe("hit hit");
+    find.step(1);
+    runner.release();
+    // The next reply may also arrive during a trim. This one must already serve the step.
+    expect(find.state.spoken).toBe("2 of 2");
+    expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(4);
+  });
+
+  it("drops a superseded query's steps when its retried view returns (#910)", async () => {
+    const { term, find, write, live, runner } = setup({ cols: 20, rows: 3, scrollback: 3 });
+    await write("x".repeat(20) + "old old new new new");
+    runner.hold();
+    find.open("old");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    await write("\r\n".repeat(5));
+    term.scrollToTop();
+    find.step(1);
+    runner.release();
+    runner.hold();
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    expect(find.state.spoken).toBe("");
+    find.setQuery({ term: "new" });
+    find.step(-1);
+    runner.release();
+    await vi.waitFor(() => expect(find.state.spoken).toBe("3 of 3"));
+    expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(16);
+    find.step(1);
+    expect(find.state.spoken).toBe("1 of 3");
+    expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(8);
+  });
+
   it("keeps the current match when the scrollback trims the first row of its line", async () => {
     const { term, find, write } = setup({ cols: 10, rows: 3, scrollback: 3 });
     // One line on three rows, a match on each.
@@ -1066,6 +1124,43 @@ describe("a terminal's find past the matches it holds", () => {
     await vi.waitFor(() => expect(unlit(term, live)).toEqual({ want: 400, unlit: [] }));
     expect(find.state.index).toBe(0);
   });
+
+  it.each([1, -1] as const)(
+    "keeps the page step %i and the next key when a wrapped prefix trims mid-search (#910)",
+    async (direction) => {
+      const { term, find, write, live, runner } = setup({ cols: 100, rows: 4, scrollback: 120 });
+      await write("x".repeat(100) + "a".repeat(12_000) + "\r\n");
+      if (direction < 0) term.scrollToTop();
+      find.open("a");
+      await vi.waitFor(() => expect(find.state.count).toBe(12_000));
+      if (direction > 0) {
+        for (let i = find.state.index; i < 11_999; i += 1) find.step(1);
+      }
+      const before = find.state.spoken;
+      runner.hold();
+      find.step(direction);
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      await write("\r\n".repeat(3));
+      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("a".repeat(100));
+      find.step(direction);
+      runner.release();
+      runner.hold();
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      expect(find.state.spoken).toBe(before);
+      runner.release();
+      const check = (index: number) => {
+        expect(find.state.index).toBe(index);
+        expect(find.state.spoken).toBe(index + 1 + " of 12000");
+        expect(live().find((d) => d.backgroundColor === COLOURS.active)).toMatchObject({
+          x: index % 100,
+          marker: { line: Math.floor(index / 100) },
+        });
+      };
+      check(direction > 0 ? 1 : 11_998);
+      find.step(direction > 0 ? -1 : 1);
+      check(direction > 0 ? 0 : 11_999);
+    },
+  );
 
   it("takes every step pressed while the worker finds the matches past those held", async () => {
     const runner = inThread();
