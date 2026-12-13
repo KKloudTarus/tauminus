@@ -472,8 +472,8 @@ struct Control {
     shown: AtomicBool,
     /// The windows were listed at start: listings before that are its own.
     started: AtomicBool,
-    /// A detach is waiting out its grace.
-    grace: AtomicBool,
+    /// Since when no pane has been shown, while a detach waits out its grace.
+    unseen: StdMutex<Option<tokio::time::Instant>>,
     /// The person detached it. The client ends when tmux says so, a round
     /// trip later, and until then its key is free for the next attach.
     closing: AtomicBool,
@@ -525,7 +525,7 @@ impl Control {
             terminator: Box::new(Nothing),
             shown: AtomicBool::new(false),
             started: AtomicBool::new(true),
-            grace: AtomicBool::new(false),
+            unseen: StdMutex::default(),
             closing: AtomicBool::new(false),
             attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
@@ -743,7 +743,7 @@ impl TmuxSessions {
             terminator: stream.terminator,
             shown: AtomicBool::new(false),
             started: AtomicBool::new(false),
-            grace: AtomicBool::new(false),
+            unseen: StdMutex::default(),
             closing: AtomicBool::new(false),
             attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
@@ -1838,28 +1838,48 @@ impl Control {
     /// is nothing to show: the client detaches now. With windows left, a
     /// tab may be about to show another one (a window closed on the host, or
     /// a switch in progress), so the client stays for [`UNSEEN_GRACE`] and
-    /// detaches then only if still nothing is shown. O(1).
+    /// detaches then only if still nothing is shown. The grace counts from
+    /// the last time nothing was left shown: a wait that an earlier close
+    /// started never cuts short the one of a tab closed since, which may be
+    /// attaching its next pane right now. O(1).
     fn nothing_shown(self: &Arc<Self>) {
         if lock(&self.windows).is_empty() {
             self.send(TmuxCommand::Detach);
             return;
         }
-        if self.grace.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let control = Arc::downgrade(self);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.grace.store(false, Ordering::Release);
             self.send(TmuxCommand::Detach);
             return;
         };
+        // A wait under way takes the new start; otherwise one begins.
+        if lock(&self.unseen)
+            .replace(tokio::time::Instant::now())
+            .is_some()
+        {
+            return;
+        }
+        let control = Arc::downgrade(self);
         runtime.spawn(async move {
-            tokio::time::sleep(UNSEEN_GRACE).await;
-            if let Some(control) = control.upgrade() {
-                control.grace.store(false, Ordering::Release);
+            loop {
+                let Some(since) = control.upgrade().and_then(|c| *lock(&c.unseen)) else {
+                    return;
+                };
+                tokio::time::sleep_until(since + UNSEEN_GRACE).await;
+                let Some(control) = control.upgrade() else {
+                    return;
+                };
+                {
+                    let mut unseen = lock(&control.unseen);
+                    // Nothing was left shown again meanwhile: its own grace.
+                    if *unseen != Some(since) {
+                        continue;
+                    }
+                    *unseen = None;
+                }
                 if !control.shows_any() {
                     control.send(TmuxCommand::Detach);
                 }
+                return;
             }
         });
     }
