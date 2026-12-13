@@ -2062,7 +2062,9 @@ mod tests {
                 "rm",
                 "env",
             ] {
-                let found = ["/usr/bin", "/bin"]
+                // The read's own fixed directories: macOS keeps `md5sum` and `sha256sum` in
+                // `/sbin`.
+                let found = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
                     .iter()
                     .map(|d| std::path::Path::new(d).join(tool))
                     .find(|p| p.exists())
@@ -3059,10 +3061,15 @@ mod tests {
     #[test]
     fn a_privileged_step_runs_no_command_of_its_own_as_root() {
         // `md5sum` stands for a file only root can read: it refuses unless `sudo` ran it.
-        let real = ["/usr/bin/md5sum", "/bin/md5sum"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .unwrap();
+        let real = [
+            "/usr/bin/md5sum",
+            "/bin/md5sum",
+            "/usr/sbin/md5sum",
+            "/sbin/md5sum",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap();
         let build = |name: &str, root_only: bool| {
             let b = Sandbox::new(name);
             b.stub("ran", "echo ran");
