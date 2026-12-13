@@ -439,6 +439,10 @@ jobs:
         if: success() || failure()
         run: python ci/secret_flow_test.py
 
+      - name: Test the release's Windows bundle marking
+        if: success() || failure()
+        run: python -B ci/bundle_type_test.py
+
   workflows:
     name: Workflow security
     runs-on: ubuntu-24.04
