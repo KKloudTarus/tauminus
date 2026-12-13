@@ -7,7 +7,8 @@
  * comes. Scrollback rows never change, so after the first read only the
  * rows from the last screen's top down are read again; trimming at the top
  * is followed with a marker on the last scrollback row, which only a trim
- * moves. A resize, a cleared scrollback, a reset or the other screen reads
+ * moves. A line the trim took the first rows of goes on as the line its
+ * rows left make, as a fresh read takes them. A resize, a cleared scrollback, a reset or the other screen reads
  * everything again.
  *
  * Cells are found only for the lines a match is drawn on, by walking them
@@ -180,8 +181,19 @@ export class LineIndex {
     ) {
       return this.#rebuild();
     }
-    // Lines the trim took, whole or in part.
+    // Lines the trim took whole; one it took the first rows of goes on from the top row, as
+    // a fresh read would take it.
     while (this.#first < this.#starts.length && (this.#starts[this.#first] ?? 0) < trimmed) {
+      const start = this.#starts[this.#first] ?? 0;
+      const left = start + (this.#rowCounts[this.#first] ?? 1) - trimmed;
+      if (left > 0) {
+        let length = 0;
+        for (let row = 0; row < left; row += 1) length += rowText(buffer.getLine(row)).length;
+        this.#starts[this.#first] = trimmed;
+        this.#rowCounts[this.#first] = left;
+        this.#lengths[this.#first] = length;
+        break;
+      }
       this.#first += 1;
     }
     // From the line that holds the last screen's top: a line wrapped onto it begins above.

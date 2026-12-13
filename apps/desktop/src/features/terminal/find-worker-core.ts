@@ -47,6 +47,16 @@ export type FromFinder =
 /** Dropped lines are let go of once there are this many and they are half the list. */
 const COMPACT_AT = 4096;
 
+/** `line` from its row `row` on, as a line of its own. O(text). */
+function rowsFrom(line: IndexedLine, row: number): IndexedLine {
+  const cut = line.breaks[row - 1] ?? 0;
+  return {
+    start: line.start + row,
+    breaks: line.breaks.slice(row).map((at) => at - cut),
+    text: line.text.slice(cut),
+  };
+}
+
 export class FinderCore {
   #lines: IndexedLine[] = [];
   /** Lines before this index are dropped. */
@@ -83,7 +93,15 @@ export class FinderCore {
       this.#first = 0;
     }
     const lines = this.#lines;
-    while (this.#first < lines.length && (lines[this.#first]?.start ?? 0) < message.dropBefore) {
+    while (this.#first < lines.length) {
+      const line = lines[this.#first];
+      if (!line || line.start >= message.dropBefore) break;
+      // A line the trim took the first rows of: its rows left are a line from the top row.
+      const gone = message.dropBefore - line.start;
+      if (gone <= line.breaks.length) {
+        lines[this.#first] = rowsFrom(line, gone);
+        break;
+      }
       this.#first += 1;
     }
     lines.length = Math.max(this.#first, lineAtOrAfter(lines, this.#first, message.dropFrom));

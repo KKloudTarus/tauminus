@@ -263,6 +263,40 @@ describe("the index", () => {
     expect(problems).toEqual([]);
   });
 
+  it("keeps what is left of a wrapped line when the trim takes its first row", async () => {
+    // A full scrollback: 4 rows on screen, 6 above, a two-row line at the very top.
+    const term = terminal(10, 4, 6);
+    const rows = ["x".repeat(10) + "needle", ...Array.from({ length: 8 }, (_, n) => `row ${n}`)];
+    await write(term, rows.join("\r\n"));
+    const { index, core } = indexed(term);
+    // One more row trims the line's first row; its second, with the needle, stays.
+    await write(term, "\r\nlast");
+    core.handle(index.refresh(), () => {});
+    const found = answer(core, {
+      type: "search",
+      id: 1,
+      ...pattern("needle"),
+      from: 0,
+      to: Number.MAX_SAFE_INTEGER,
+    });
+    expect(found.hits.map((hit) => [hit.row, hit.start, hit.end])).toEqual([[1, 0, 6]]);
+    const fresh = indexed(term);
+    expect(lines(core)).toEqual(
+      lines(fresh.core).map((entry) => {
+        const [line, end] = entry.split(":");
+        return `${Number(line) + (index.trimmed() ?? 0)}:${end}`;
+      }),
+    );
+    expect(index.line(1)).toEqual({ rows: 1, length: 6 });
+    // A three-row line, trimmed a row at a time, stays as a fresh read takes it.
+    const again = terminal(10, 4, 6);
+    await write(
+      again,
+      ["y".repeat(25), ...Array.from({ length: 7 }, (_, n) => `row ${n}`)].join("\r\n"),
+    );
+    expect(await follows(again, ["\r\none", "\r\ntwo", "\r\nthree"])).toEqual([]);
+  });
+
   it("follows lines rewritten on the screen", async () => {
     const term = terminal(20, 5, 100);
     const problems = await follows(term, [
