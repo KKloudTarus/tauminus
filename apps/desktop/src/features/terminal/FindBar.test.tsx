@@ -179,6 +179,52 @@ describe("the find bar", () => {
     await vi.waitFor(() => expect(count()).toBe("1 of 3"));
   });
 
+  it("searches a command by cell, not the next prompt that shares its last row", async () => {
+    const { controller, show, field, count, button } = await pane();
+    // `printf ok` ends without a newline: the next prompt and command go on its output's row.
+    await show(`${PROMPT}printf ok\r\n\u001b]133;C\u0007ok\u001b]133;D;0\u0007`);
+    await show(command("echo later", "later\r\n"));
+    await show(PROMPT);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("later");
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    controller.jumpToCommand(-1);
+    controller.jumpToCommand(-1);
+    await vi.waitFor(() =>
+      expect(button("In this command")?.getAttribute("aria-disabled")).toBe("false"),
+    );
+    button("In this command")?.click();
+    await vi.waitFor(() => expect(controller.find.state.scoped).toBe(true));
+    await vi.waitFor(() => expect(count()).toBe("No results"));
+    // The second command starts after the first one's output on that row.
+    controller.find.setQuery({ term: "ok" });
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    controller.jumpToCommand(1);
+    controller.find.setScoped(true);
+    await vi.waitFor(() => expect(count()).toBe("No results"));
+  });
+
+  it("searches a command typed after a prompt that wraps, but not the prompt", async () => {
+    const { controller, show, field, count, button, sessions } = await pane();
+    // The pane at its size first: a reflow after would move where the prompt wraps.
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    const long = `\u001b]133;A\u0007${"p".repeat(controller.terminal.cols + 3)}$ \u001b]133;B\u0007`;
+    await show(`${long}echo hit\r\n\u001b]133;C\u0007hit\r\n\u001b]133;D;0\u0007`);
+    await show(PROMPT);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()).not.toBeNull());
+    await userEvent.keyboard("hit");
+    await vi.waitFor(() =>
+      expect(button("In this command")?.getAttribute("aria-disabled")).toBe("false"),
+    );
+    button("In this command")?.click();
+    await vi.waitFor(() => expect(controller.find.state.scoped).toBe(true));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    controller.find.setQuery({ term: "p" });
+    await vi.waitFor(() => expect(count()).toBe("No results"));
+  });
+
   it("offers no command to search in without the shell's marks", async () => {
     const { controller, show, field, button } = await pane();
     await show("hit\r\n");

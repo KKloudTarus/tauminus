@@ -43,6 +43,7 @@ import {
   type IndexTerminal,
   LineIndex,
   linePlaces,
+  rowOffset,
   runsOf,
 } from "./find-index.ts";
 import type { FromFinder, ToFinder } from "./find-worker-core.ts";
@@ -64,8 +65,14 @@ export interface FindTerminal extends IndexTerminal {
 interface FindPane {
   /** The block "In this command" takes now, by id: none on the alternate screen. */
   pickBlock(): number | undefined;
-  /** Block `id`'s first and last buffer rows, or `undefined` once it has gone. */
-  blockRows(id: number): { from: number; to: number } | undefined;
+  /**
+   * Block `id`'s buffer rows and the cells it starts and ends at, or
+   * `undefined` once it has gone: from cell `fromX` of row `from` to cell
+   * `toX` of row `to`, or the row's end without one.
+   */
+  blockRange(
+    id: number,
+  ): { from: number; fromX: number; to: number; toX: number | undefined } | undefined;
   /** The colours to draw with, `#rrggbb`; `undefined` draws nothing. */
   colours(): FindColours | undefined;
 }
@@ -538,11 +545,11 @@ export class TerminalFind {
     if (this.#runner !== runner) return;
     const trimmed = this.#index.trimmed() ?? 0;
     const epoch = this.#index.epoch;
-    let range = this.#block === undefined ? undefined : this.#pane.blockRows(this.#block);
-    if (this.#block !== undefined && !range) {
+    let block = this.#block === undefined ? undefined : this.#pane.blockRange(this.#block);
+    if (this.#block !== undefined && !block) {
       // The block went: trimmed, erased or reset.
       this.#block = undefined;
-      range = undefined;
+      block = undefined;
       this.#set({ scoped: false });
     }
     const buffer = this.#term.buffer.active;
@@ -553,8 +560,11 @@ export class TerminalFind {
       id,
       source: pattern.source,
       flags: pattern.flags,
-      from: (range?.from ?? 0) + trimmed,
-      to: (range?.to ?? buffer.length - 1) + trimmed,
+      // A block's edges by cell, as text offsets: a prompt or the next command may share its rows.
+      from: (block?.from ?? 0) + trimmed,
+      fromAt: block ? rowOffset(buffer, block.from, block.fromX) : 0,
+      to: (block?.to ?? buffer.length - 1) + trimmed,
+      toAt: block?.toX === undefined ? undefined : rowOffset(buffer, block.to, block.toX),
     });
     this.#deadline = setTimeout(
       () => this.#timeout(id),

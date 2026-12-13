@@ -96,35 +96,69 @@ function rowAt(line: IndexedLine, at: number): number {
 }
 
 /**
- * Every match of `pattern` in `lines` whose line starts on rows `from` to
- * `to`, in order. Empty matches are skipped. Stops after `max`. O(text
- * searched) plus what the pattern costs, which for a pattern that
- * backtracks may be far more: the worker runs it, under a deadline.
+ * What a search looks in: from row `from`, at UTF-16 offset `fromAt` in
+ * that row's text, to row `to`, up to offset `toAt` in its text, or its
+ * end without one. Rows are absolute; a logical line that crosses an end
+ * is searched only on the side inside.
+ */
+export interface SearchRange {
+  readonly from: number;
+  readonly fromAt: number;
+  readonly to: number;
+  readonly toAt: number | undefined;
+}
+
+/** Where row `row` of `line` (0 its first) starts and ends in its text. */
+function rowBounds(line: IndexedLine, row: number): { start: number; end: number } {
+  return {
+    start: row === 0 ? 0 : (line.breaks[row - 1] ?? line.text.length),
+    end: line.breaks[row] ?? line.text.length,
+  };
+}
+
+/**
+ * Every match of `pattern` in `lines` inside `range`, in order. Empty
+ * matches are skipped. Stops after `max`. O(text searched) plus what the
+ * pattern costs, which for a pattern that backtracks may be far more: the
+ * worker runs it, under a deadline.
  */
 export function searchLines(
   lines: readonly IndexedLine[],
   first: number,
   pattern: RegExp,
-  from: number,
-  to: number,
+  range: SearchRange,
   max: number = MAX_MATCHES,
 ): { hits: FindHit[]; capped: boolean } {
   const hits: FindHit[] = [];
-  for (
-    let index = Math.max(first, lineAtOrAfter(lines, first, from));
-    index < lines.length;
-    index += 1
-  ) {
+  // From the line that holds row `from`, which may start above it.
+  let index = Math.max(first, lineAtOrAfter(lines, first, range.from + 1) - 1);
+  const holding = lines[index];
+  if (holding && holding.start + holding.breaks.length < range.from) index += 1;
+  for (; index < lines.length; index += 1) {
     const line = lines[index];
-    if (!line || line.start > to) break;
-    if (line.text === "") continue;
-    pattern.lastIndex = 0;
-    for (let found = pattern.exec(line.text); found; found = pattern.exec(line.text)) {
+    if (!line || line.start > range.to) break;
+    // The part of the line inside the range.
+    let low = 0;
+    if (range.from >= line.start) {
+      const row = rowBounds(line, range.from - line.start);
+      low = Math.min(row.start + range.fromAt, row.end);
+    }
+    let text = line.text;
+    if (range.to <= line.start + line.breaks.length) {
+      const row = rowBounds(line, range.to - line.start);
+      text = text.slice(
+        0,
+        range.toAt === undefined ? row.end : Math.min(row.start + range.toAt, row.end),
+      );
+    }
+    if (text.length <= low) continue;
+    pattern.lastIndex = low;
+    for (let found = pattern.exec(text); found; found = pattern.exec(text)) {
       const start = found.index;
       const end = start + found[0].length;
       if (end === start) {
         // An empty match moves on by one character, never into a surrogate pair.
-        pattern.lastIndex = start + ((line.text.codePointAt(start) ?? 0) > 0xffff ? 2 : 1);
+        pattern.lastIndex = start + ((text.codePointAt(start) ?? 0) > 0xffff ? 2 : 1);
         continue;
       }
       if (hits.length === max) return { hits, capped: true };

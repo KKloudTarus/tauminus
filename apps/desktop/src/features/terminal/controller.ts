@@ -1118,10 +1118,18 @@ export class TerminalController {
     });
     this.find = new TerminalFind(this.terminal, {
       pickBlock: () => this.#findBlock(),
-      blockRows: (id) => {
+      // From the typed command to where the shell said it ended, as Copy takes them.
+      blockRange: (id) => {
         if (this.terminal.buffer.active.type !== "normal") return undefined;
         const block = this.#blocks.blocks.find((b) => b.id === id);
-        return block && { from: block.command.line, to: lastLine(block) };
+        return (
+          block && {
+            from: block.command.line,
+            fromX: block.commandX,
+            to: lastLine(block),
+            toX: block.endX > 0 ? block.endX : undefined,
+          }
+        );
       },
       colours: () => findColours(this.terminal.element),
     });

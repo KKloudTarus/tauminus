@@ -27,9 +27,11 @@ export type ToFinder =
       readonly id: number;
       readonly source: string;
       readonly flags: string;
-      /** Absolute rows: only lines starting on them are searched. */
+      /** Absolute rows, and offsets in their text: only what lies between is searched. */
       readonly from: number;
+      readonly fromAt: number;
       readonly to: number;
+      readonly toAt: number | undefined;
     };
 
 export type FinderSync = Extract<ToFinder, { type: "sync" }>;
@@ -75,14 +77,7 @@ export class FinderCore {
     }
     post({ type: "started", id: message.id });
     const pattern = new RegExp(message.source, message.flags);
-    const { hits, capped } = searchLines(
-      this.#lines,
-      this.#first,
-      pattern,
-      message.from,
-      message.to,
-      MAX_MATCHES,
-    );
+    const { hits, capped } = searchLines(this.#lines, this.#first, pattern, message, MAX_MATCHES);
     post({ type: "found", id: message.id, hits, capped });
   }
 

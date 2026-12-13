@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   type FindHit,
   MAX_MATCHES,
+  type SearchRange,
   compileQuery,
   countLabel,
   escapeTerm,
@@ -44,6 +45,14 @@ function pattern(term: string, options: { matchCase?: boolean; regex?: boolean }
   return compiled;
 }
 
+/** A search's range over every line. */
+const EVERYWHERE: SearchRange = {
+  from: 0,
+  fromAt: 0,
+  to: Number.MAX_SAFE_INTEGER,
+  toAt: undefined,
+};
+
 /** What the worker finds for a search: it begins, then answers. */
 function answer(core: FinderCore, message: Extract<ToFinder, { type: "search" }>) {
   const replies: FromFinder[] = [];
@@ -59,8 +68,8 @@ function indexed(term: Terminal) {
   const index = new LineIndex(term);
   const core = new FinderCore();
   core.handle(index.refresh(), () => {});
-  const search = (query: string, options = {}, from = 0, to = Number.MAX_SAFE_INTEGER) =>
-    answer(core, { type: "search", id: 1, ...pattern(query, options), from, to });
+  const search = (query: string, options = {}, range: Partial<SearchRange> = {}) =>
+    answer(core, { type: "search", id: 1, ...pattern(query, options), ...EVERYWHERE, ...range });
   /** A hit's cells, as the page finds them for drawing. */
   const runs = (hit: FindHit) => {
     const line = index.line(hit.line);
@@ -183,8 +192,24 @@ describe("searching a terminal's lines", () => {
   it("looks only at the lines starting on the rows asked", async () => {
     const term = terminal(20, 6);
     await write(term, "hit 0\r\nhit 1\r\nhit 2\r\nhit 3");
-    const found = indexed(term).search("hit", {}, 1, 2);
+    const found = indexed(term).search("hit", {}, { from: 1, to: 2 });
     expect(found.hits.map((hit) => hit.row)).toEqual([1, 2]);
+  });
+
+  it("searches from a cell inside a wrapped line to a cell inside a row", async () => {
+    const term = terminal(10, 6);
+    // A prompt that wraps, its command on the second row, then a row the next prompt shares.
+    await write(term, `${"p".repeat(13)}$ hit x\r\nhit$ hit\r\n`);
+    const { search } = indexed(term);
+    const range = { from: 1, fromAt: 5, to: 2, toAt: 3 };
+    expect(search("hit", {}, range).hits.map((hit) => [hit.row, hit.start, hit.end])).toEqual([
+      [1, 15, 18],
+      [2, 0, 3],
+    ]);
+    expect(search("p", {}, range).hits).toEqual([]);
+    expect(search("hit\\$", { regex: true }, range).hits).toEqual([]);
+    // Without an end offset, the last row is searched to its end.
+    expect(search("hit", {}, { ...range, toAt: undefined }).hits).toHaveLength(3);
   });
 
   it("stops at the cap and says so", async () => {
@@ -204,8 +229,7 @@ function lines(core: FinderCore): string[] {
     id: 1,
     source: "[^]+",
     flags: "gu",
-    from: 0,
-    to: Number.MAX_SAFE_INTEGER,
+    ...EVERYWHERE,
   });
   return found.hits.map((hit) => `${hit.line}:${hit.end}`);
 }
@@ -276,8 +300,7 @@ describe("the index", () => {
       type: "search",
       id: 1,
       ...pattern("needle"),
-      from: 0,
-      to: Number.MAX_SAFE_INTEGER,
+      ...EVERYWHERE,
     });
     expect(found.hits.map((hit) => [hit.row, hit.start, hit.end])).toEqual([[1, 0, 6]]);
     const fresh = indexed(term);

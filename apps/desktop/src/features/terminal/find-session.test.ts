@@ -168,7 +168,7 @@ function setup(
     view,
     {
       pickBlock: () => undefined,
-      blockRows: () => undefined,
+      blockRange: () => undefined,
       colours: () => colours,
     },
     {

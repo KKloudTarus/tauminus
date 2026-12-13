@@ -24,7 +24,7 @@ interface IndexRow {
   readonly isWrapped: boolean;
   /** Cells in the row. */
   readonly length: number;
-  translateToString(trimRight?: boolean): string;
+  translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
   getCell(x: number): { getChars(): string; getWidth(): number } | undefined;
 }
 
@@ -336,6 +336,16 @@ export function linePlaces(buffer: IndexBuffer, row: number, rows: number): Cell
     }
   }
   return places;
+}
+
+/**
+ * The UTF-16 offset of cell `col` in row `row`'s text as the index reads
+ * it; past the text's end for a cell after it. O(cols).
+ */
+export function rowOffset(buffer: IndexBuffer, row: number, col: number): number {
+  if (col <= 0) return 0;
+  const text = buffer.getLine(row)?.translateToString(false, 0, col) ?? "";
+  return (NOT_ASCII.test(text) ? text.normalize("NFC") : text).length;
 }
 
 /** The runs of cells units `start` to `end` of a line cover, one per row. O(end − start). */
