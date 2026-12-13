@@ -47,10 +47,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install nightly Rust and cargo-fuzz
+      # rust-toolchain.toml pins stable. The CLI's locked rustix 0.36.5 uses
+      # private compiler attributes on nightly.
+      - name: Install cargo-fuzz with stable Rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo install cargo-fuzz --version '=0.12.0' --locked
+
+      - name: Install nightly Rust for fuzzing
         run: |
           rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component llvm-tools-preview
-          cargo +"$NIGHTLY_TOOLCHAIN" install cargo-fuzz --version 0.12.0 --locked
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
