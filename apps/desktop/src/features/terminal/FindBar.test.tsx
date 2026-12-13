@@ -155,6 +155,46 @@ function delayResult() {
   };
 }
 
+/** A marked command with a wrapping prompt and output that shares the next prompt's row. */
+async function promptBlock(prefix: string, rows: number, scrollback: number) {
+  const { controller, show, copied } = await pane();
+  await settled(controller);
+  const { terminal, find } = controller;
+  terminal.options.scrollback = scrollback;
+  terminal.resize(40, rows);
+  const prompt = PROMPT.replace("$ ", prefix + "$ ");
+  const output = "x".repeat(22) + "needle";
+  await show(
+    prompt + "echo hit\r\n\u001b]133;C\u0007" + output + "\u001b]133;D;0\u0007" + PROMPT + "\r\n",
+  );
+  const id = controller.copyTarget!.id;
+  find.open("");
+  find.setScoped(true);
+  const check = async () => {
+    await controller.copyBlock(id, "command");
+    await controller.copyBlock(id, "output");
+    expect(copied.splice(0)).toEqual(["echo hit", output]);
+    expect(find.state.scoped).toBe(true);
+    find.setQuery({ term: "pp", regex: true });
+    await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
+    find.setQuery({ term: "^echo hit$" });
+    await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
+    find.setQuery({ term: "(?<=\\$ )echo hit" });
+    await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
+    find.setQuery({ term: "needle" });
+    await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
+    expect(find.state.scoped).toBe(true);
+  };
+  const expired = async () => {
+    await vi.waitFor(() => expect(find.state.scoped).toBe(false));
+    expect(controller.copyTarget).toBeUndefined();
+    expect(await controller.copyBlock(id, "command")).toBe("blank");
+    expect(await controller.copyBlock(id, "output")).toBe("blank");
+    expect(copied).toEqual([]);
+  };
+  return { terminal, show, check, expired };
+}
+
 describe("Find with real worker replies and xterm cells (#910)", () => {
   it("keeps the surviving half of a wrapped line searchable after a one-row trim", async () => {
     const { controller, show, count } = await pane();
@@ -778,6 +818,39 @@ describe("the find bar", () => {
   );
 
   it.each([
+    { length: 39, lines: 6, wide: false, row: 2, first: "p".repeat(20) },
+    { length: 39, lines: 7, wide: false, row: 1, first: "p".repeat(19) + "$" },
+    { length: 39, lines: 8, wide: false, row: 0, first: " echo hit" },
+    { length: 69, lines: 8, wide: false, row: 0, first: "p".repeat(9) + "$ echo hit" },
+    { length: 69, lines: 9, wide: false, row: -1, first: "x".repeat(20) },
+    // Losing the start of the command must expire the block even if its tail survives.
+    { length: 35, lines: 8, wide: false, row: -1, first: "o hit" },
+    { length: 39, lines: 7, wide: true, row: 1, first: "界" + "p".repeat(18) },
+    { length: 39, lines: 8, wide: true, row: 0, first: "$ echo hit" },
+  ])(
+    "tracks Find and Copy when the resize itself trims the prompt ($length cells, $lines lines, wide $wide)",
+    async ({ length, lines, row, wide, first }) => {
+      // A wide glyph straddling the new edge leaves one unused cell in a trimmed row.
+      const prefix = wide ? "p".repeat(19) + "界" + "p".repeat(length - 21) : "p".repeat(length);
+      const { terminal, show, check, expired } = await promptBlock(prefix, 8, 4);
+      await show("z\r\n".repeat(lines));
+      await check();
+      // Keep eight rows throughout. Growing first would give reflow room to avoid the trim.
+      terminal.resize(20, 8);
+      const buffer = terminal.buffer.active;
+      const text = Array.from({ length: buffer.length }, (_, i) =>
+        buffer.getLine(i)?.translateToString(true),
+      );
+      expect(text.findIndex((line) => line?.includes("echo hit"))).toBe(row);
+      expect(text[0]).toBe(first);
+      const verify = row < 0 ? expired : check;
+      await verify();
+      terminal.resize(40, 8);
+      await verify();
+    },
+  );
+
+  it.each([
     { length: 29, shrinkFirst: true, trim: 1 },
     { length: 29, shrinkFirst: false, trim: 1 },
     { length: 39, shrinkFirst: true, trim: 1 },
@@ -787,44 +860,13 @@ describe("the find bar", () => {
   ])(
     "keeps Find and Copy on the command after trimming a prompt ($length, shrink first $shrinkFirst, trim $trim)",
     async ({ length, shrinkFirst, trim }) => {
-      const { controller, show, copied } = await pane();
-      await settled(controller);
-      const { terminal, find } = controller;
       const rows = length === 69 ? 8 : 12;
       const scrollback = length === 69 ? 4 : 6;
-      terminal.options.scrollback = scrollback;
-      terminal.resize(40, rows);
-      const prompt = PROMPT.replace("$ ", "p".repeat(length) + "$ ");
-      const output = "x".repeat(22) + "needle";
-      await show(
-        prompt +
-          "echo hit\r\n\u001b]133;C\u0007" +
-          output +
-          "\u001b]133;D;0\u0007" +
-          PROMPT +
-          "\r\n",
+      const { terminal, show, check, expired } = await promptBlock(
+        "p".repeat(length),
+        rows,
+        scrollback,
       );
-      const id = controller.copyTarget!.id;
-      find.open("");
-      find.setScoped(true);
-      const check = async () => {
-        await controller.copyBlock(id, "command");
-        await controller.copyBlock(id, "output");
-        expect(copied.splice(0)).toEqual(["echo hit", output]);
-        expect(find.state.scoped).toBe(true);
-        find.setQuery({ term: "pp", regex: true });
-        await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
-        find.setQuery({ term: "^echo hit$" });
-        await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
-        expect(find.state.scoped).toBe(true);
-      };
-      const expired = async () => {
-        await vi.waitFor(() => expect(find.state.scoped).toBe(false));
-        expect(controller.copyTarget).toBeUndefined();
-        expect(await controller.copyBlock(id, "command")).toBe("blank");
-        expect(await controller.copyBlock(id, "output")).toBe("blank");
-        expect(copied).toEqual([]);
-      };
       if (shrinkFirst) terminal.resize(20, rows);
       await check();
       const buffer = terminal.buffer.active;

@@ -4572,17 +4572,56 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
   let physical = initial;
   let cols = term.cols;
   let column = x;
+  // Narrowing can insert rows and trim the start of this line in the same
+  // resize. Even the marker on the old physical row can go while its text
+  // survives. The next hard line break follows that text through both changes.
+  const cellsUntil = (from: number, after: number): number | undefined => {
+    if (from >= after || buffer.getLine(after)?.isWrapped) return undefined;
+    let cells = 0;
+    for (let at = from; at < after - 1; at++) {
+      if (!buffer.getLine(at + 1)?.isWrapped) return undefined;
+      cells += width(at);
+    }
+    const last = buffer.getLine(after - 1);
+    const cell = buffer.getNullCell();
+    for (let i = term.cols - 1; i >= 0; i--) {
+      if (last?.getCell(i, cell)?.getChars()) return cells + i + cell.getWidth();
+    }
+    return cells;
+  };
+  let tail: { after: IMarker; cells: number } | undefined;
+  const feed = term.onLineFeed(() => {
+    if (term.buffer.active.type !== "normal") return;
+    feed.dispose();
+    const next = buffer.baseY + buffer.cursorY;
+    if (physical.isDisposed) return;
+    const cells = cellsUntil(physical.line, next);
+    if (cells === undefined || cells < column) return;
+    const after = term.registerMarker(0);
+    if (after) tail = { after, cells: cells - column };
+  });
   const reflow = () => {
     if (origin.isDisposed) {
-      if (physical.isDisposed) return;
+      if (cols !== term.cols && tail) {
+        // Only the top logical line can have lost a prefix. Count back
+        // from its end, excluding the unused cells before wide glyphs.
+        const cells = cellsUntil(0, tail.after.line);
+        if (cells === undefined || cells < tail.cells) {
+          physical.dispose();
+          return;
+        }
+        offset = cells - tail.cells;
+      } else {
+        if (physical.isDisposed) return;
+        offset = column;
+        for (let at = 0; at < physical.line; at++) offset += width(at);
+      }
       // Row zero is now the start of the surviving fragment. Mark it
       // before a wider reflow can merge away the physical row.
       const remaining =
         physical.line === 0 ? physical : term.registerMarker(-(buffer.baseY + buffer.cursorY));
       if (!remaining) return;
       origin = remaining;
-      offset = column;
-      for (let at = 0; at < physical.line; at++) offset += width(at);
     }
     if (cols === term.cols) return;
     const cursor = buffer.baseY + buffer.cursorY;
@@ -4614,6 +4653,8 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
       return origin.isDisposed && physical.isDisposed;
     },
     dispose() {
+      feed.dispose();
+      tail?.after.dispose();
       origin.dispose();
       if (origin !== physical) physical.dispose();
     },
