@@ -59,14 +59,29 @@ afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
 
-async function pane(size = "h-[400px] w-[700px]") {
+async function pane(size = "h-[400px] w-[700px]", split = false) {
   const sessions = new FakeSessions();
+  const copied: string[] = [];
   const controller = new TerminalController(sessions, {
     spec: SSH,
-    writeBlockText: async () => {},
+    writeBlockText: async (text) => {
+      copied.push(text);
+    },
   });
   controllers.push(controller);
-  const screen = await render(<TerminalView controller={controller} className={size} />);
+  const terminal = <TerminalView controller={controller} className={size} />;
+  const screen = await render(
+    split ? (
+      <section data-pane-id="p1" className="relative">
+        <div data-pane-controls className="absolute right-0 top-0">
+          <button type="button">Close</button>
+        </div>
+        {terminal}
+      </section>
+    ) : (
+      terminal
+    ),
+  );
   await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
   const show = async (text: string) => {
     sessions.events?.onOutput(new TextEncoder().encode(text));
@@ -77,7 +92,7 @@ async function pane(size = "h-[400px] w-[700px]") {
   const count = () => bar()?.querySelector(".tm-find-count")?.textContent ?? "";
   const button = (name: string) =>
     bar()?.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`) ?? null;
-  return { controller, screen, show, bar, field, count, button, sessions };
+  return { controller, screen, show, bar, field, count, button, sessions, copied };
 }
 
 /** Waits for the pane's grid to keep its size: a reflow after would move what a test wrote. */
@@ -112,6 +127,7 @@ function delayResult() {
   }
   vi.stubGlobal("Worker", DelayedWorker);
   return async (trigger: () => void | Promise<void>) => {
+    release = undefined;
     holding = true;
     await trigger();
     await vi.waitFor(() => expect(release).toBeDefined());
@@ -175,6 +191,91 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     await vi.waitFor(() => expect(count()).toBe("1 of 12000"));
     expect(buffer.viewportY).toBe(0);
   });
+
+  it.each([52, 102])(
+    "paints every dense row in a %i-row view, including after F3",
+    async (rows) => {
+      const { controller, show, count } = await pane();
+      await settled(controller);
+      const term = controller.terminal;
+      term.resize(100, rows);
+      await show(("a".repeat(100) + "\r\n").repeat(120));
+      const buffer = term.buffer.active;
+      await vi.waitFor(() =>
+        expect(buffer.getLine(119)?.translateToString(true)).toHaveLength(100),
+      );
+      const drawn = vi.spyOn(term, "registerDecoration");
+      controller.find.open("a");
+      const first = (121 - rows) * 100 + 1;
+      await vi.waitFor(() => expect(count()).toBe(first + " of 12000"));
+      const widths = () => {
+        const lit = Array<number>(rows - 1).fill(0);
+        for (const [d] of drawn.mock.calls) {
+          if (d.marker.isDisposed) continue;
+          const row = d.marker.line - buffer.viewportY;
+          lit[row] = (lit[row] ?? 0) + (d.width ?? 1);
+        }
+        return lit;
+      };
+      expect(widths()).toEqual(Array<number>(rows - 1).fill(100));
+      await userEvent.keyboard("{F3}");
+      expect(count()).toBe(first + 1 + " of 12000");
+      expect(widths()).toEqual(Array<number>(rows - 1).fill(100));
+    },
+  );
+
+  it("keeps Enter for the new term when a started regex refresh times out", async () => {
+    let started = 0;
+    class ObservedWorker extends Worker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.addEventListener("message", (event: MessageEvent<FromFinder>) => {
+          if (event.data.type === "started") started++;
+        });
+      }
+    }
+    vi.stubGlobal("Worker", ObservedWorker);
+    const { controller, show, count } = await pane();
+    await settled(controller);
+    await show("old old old\r\nnew new");
+    controller.openFind();
+    controller.find.setQuery({ term: "old|^(a+)+$", regex: true });
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    const before = started;
+    await show("\r\n" + "a".repeat(40) + "!");
+    await vi.waitFor(() => expect(started).toBeGreaterThan(before));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      controller.find.setQuery({ term: "new" });
+      vi.advanceTimersByTime(100);
+    } finally {
+      vi.useRealTimers();
+    }
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(controller.find.state.count).toBe(2), { timeout: 5000 });
+    expect(count()).toBe("2 of 2");
+    await userEvent.keyboard("{Enter}");
+    expect(count()).toBe("1 of 2");
+  });
+
+  it.each(["Previous match", "Next match"])(
+    "ignores clicks on disabled %s during a new search",
+    async (name) => {
+      const holdResult = delayResult();
+      const { controller, show, count, button } = await pane();
+      await show("new new");
+      controller.find.open("missing");
+      await vi.waitFor(() => expect(count()).toBe("No results"));
+      const release = await holdResult(() => controller.find.setQuery({ term: "new" }));
+      expect(button(name)?.getAttribute("aria-disabled")).toBe("true");
+      button(name)!.click();
+      release();
+      await vi.waitFor(() => expect(controller.find.state.count).toBe(2));
+      expect(count()).toBe("1 of 2");
+      await userEvent.keyboard("{Enter}");
+      expect(count()).toBe("2 of 2");
+    },
+  );
 
   it("steps the new term when Enter follows its debounce behind an output refresh", async () => {
     const holdResult = delayResult();
@@ -279,6 +380,65 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
         feedback.getBoundingClientRect().top,
       );
     });
+  });
+
+  it("leaves both copy buttons clickable beside Find on a 320px pane", async () => {
+    const { controller, screen, show, bar, copied } = await pane();
+    const view = screen.container.querySelector<HTMLElement>(".tm-terminal-view")!;
+    view.style.width = "320px";
+    await settled(controller);
+    await show(command("echo item", "item\r\n") + PROMPT);
+    expect(controller.jumpToCommand(-1)).toBe(true);
+    controller.openFind();
+    await vi.waitFor(() => expect(bar()).not.toBeNull());
+    const toolbar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(toolbar).toHaveAttribute("aria-orientation", "vertical");
+    const copy = async (name: string) => {
+      const button = toolbar.getByRole("button", { name });
+      const box = button.element().getBoundingClientRect();
+      expect(
+        document
+          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          ?.closest("button"),
+      ).toBe(button.element());
+      await button.click();
+    };
+    await copy("Copy command");
+    await vi.waitFor(() => expect(copied).toEqual(["echo item"]));
+    await copy("Copy output");
+    await vi.waitFor(() => expect(copied).toEqual(["echo item", "item"]));
+  });
+
+  it("keeps the middle match clear in a short narrow pane", async () => {
+    const { controller, screen, show, bar, count } = await pane("h-[120px] w-[260px]", true);
+    const view = screen.container.querySelector<HTMLElement>(".tm-terminal-view")!;
+    view.style.width = "260px";
+    view.style.height = "120px";
+    controller.terminal.options.fontSize = 12;
+    controller.terminal.options.letterSpacing = 1;
+    controller.terminal.options.lineHeight = 1;
+    await settled(controller);
+    await show("\u001b[5;13Hhit");
+    controller.find.open("hit");
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    const grid = view.querySelector(".xterm-screen")!.getBoundingClientRect();
+    const cell = controller.cellSize();
+    const top = grid.top + 4 * cell.height;
+    await vi.waitFor(() => {
+      const box = bar()!.getBoundingClientRect();
+      expect(box.bottom <= top || box.top >= top + cell.height).toBe(true);
+    });
+    await userEvent.keyboard("{Tab}{Tab}{Tab}{Tab}{Tab}{Tab}");
+    const close = bar()!.querySelector<HTMLButtonElement>('[aria-label="Close find"]')!;
+    expect(document.activeElement).toBe(close);
+    const box = close.getBoundingClientRect();
+    expect(
+      document
+        .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+        ?.closest("button"),
+    ).toBe(close);
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(bar()).toBeNull());
   });
 
   it("reserves space for the largest count while stepping from nine to ten", async () => {
@@ -453,6 +613,43 @@ describe("the find bar", () => {
     controller.find.setQuery({ term: "p" });
     await vi.waitFor(() => expect(count()).toBe("No results"));
   });
+
+  it.each([
+    { term: "pp", expected: "No results" },
+    { term: "needle", expected: "1 of 1" },
+  ])(
+    "keeps the scoped boundaries for $term when rewrapping a shared row",
+    async ({ term, expected }) => {
+      const holdResult = delayResult();
+      const { controller, show, count } = await pane();
+      await settled(controller);
+      const terminal = controller.terminal;
+      terminal.resize(40, 12);
+      const prompt = PROMPT.replace("$ ", "p".repeat(29) + "$ ");
+      await show(
+        prompt +
+          "echo hit\r\n\u001b]133;C\u0007" +
+          "x".repeat(22) +
+          "needle\u001b]133;D;0\u0007" +
+          PROMPT +
+          "\r\n",
+      );
+      controller.find.open(term);
+      controller.find.setScoped(true);
+      await vi.waitFor(() => expect(controller.find.state.spoken).toBe(expected));
+      const resized = async (cols: number) => {
+        const release = await holdResult(() => terminal.resize(cols, 12));
+        release();
+        expect(controller.find.state.scoped).toBe(true);
+        expect(controller.find.state.count).toBe(term === "pp" ? 0 : 1);
+      };
+      await resized(20);
+      await vi.waitFor(() => expect(controller.find.held).toBe(term === "pp" ? 0 : 1));
+      expect(count()).toBe(expected);
+      await resized(40);
+      await vi.waitFor(() => expect(count()).toBe(expected));
+    },
+  );
 
   it("offers no command to search in without the shell's marks", async () => {
     const { controller, show, field, button } = await pane();
@@ -763,6 +960,9 @@ describe("the find bar's keys and focus", () => {
       // oxlint-disable-next-line no-await-in-loop -- one pane at a time
       const screen = await render(
         <section data-pane-id="p1" data-broadcast={broadcasting} className="relative">
+          <div data-pane-controls className="absolute right-0 top-0">
+            <button type="button">Close</button>
+          </div>
           <TerminalView controller={controller} className="h-[400px] w-[700px]" />
         </section>,
       );
@@ -783,6 +983,18 @@ describe("the find bar's keys and focus", () => {
       expect(found.getBoundingClientRect().top).toBeGreaterThanOrEqual(
         rec.getBoundingClientRect().bottom,
       );
+      const view = found.parentElement!;
+      view.style.width = "260px";
+      view.style.height = "120px";
+      controller.find.setQuery({ term: "query" });
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      await vi.waitFor(() => expect(controller.find.state.spoken).toBe("No results"));
+      // oxlint-disable-next-line no-await-in-loop -- one pane at a time
+      await vi.waitFor(() => {
+        const box = found.getBoundingClientRect();
+        expect(box.top).toBeGreaterThanOrEqual(rec.getBoundingClientRect().bottom);
+        expect(box.bottom).toBeLessThanOrEqual(view.getBoundingClientRect().bottom);
+      });
       // oxlint-disable-next-line no-await-in-loop -- one pane at a time
       await screen.unmount();
     }

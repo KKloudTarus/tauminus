@@ -87,9 +87,9 @@ export class LineIndex {
   #sentinelRow = 0;
   /** The absolute row from which rows could still change at the last read: the screen's top then. */
   #mutableFrom = 0;
-  // Per line, from #first on: its first absolute row, its rows and its text's length.
+  // Keep the worker's row offsets for wrapped lines so a redraw can skip offscreen text.
   #starts: number[] = [];
-  #rowCounts: number[] = [];
+  #breaks: (readonly number[] | undefined)[] = [];
   #lengths: number[] = [];
   #first = 0;
 
@@ -117,7 +117,7 @@ export class LineIndex {
   release(): void {
     this.invalidate();
     this.#starts = [];
-    this.#rowCounts = [];
+    this.#breaks = [];
     this.#lengths = [];
     this.#first = 0;
   }
@@ -185,13 +185,14 @@ export class LineIndex {
     // a fresh read would take it.
     while (this.#first < this.#starts.length && (this.#starts[this.#first] ?? 0) < trimmed) {
       const start = this.#starts[this.#first] ?? 0;
-      const left = start + (this.#rowCounts[this.#first] ?? 1) - trimmed;
-      if (left > 0) {
-        let length = 0;
-        for (let row = 0; row < left; row += 1) length += rowText(buffer.getLine(row)).length;
+      const breaks = this.#breaks[this.#first];
+      const gone = trimmed - start;
+      const cut = breaks?.[gone - 1];
+      if (breaks && cut !== undefined) {
         this.#starts[this.#first] = trimmed;
-        this.#rowCounts[this.#first] = left;
-        this.#lengths[this.#first] = length;
+        this.#breaks[this.#first] =
+          gone === breaks.length ? undefined : breaks.slice(gone).map((at) => at - cut);
+        this.#lengths[this.#first] = (this.#lengths[this.#first] ?? 0) - cut;
         break;
       }
       this.#first += 1;
@@ -201,7 +202,7 @@ export class LineIndex {
     const holding = this.#lineBefore(from);
     if (holding >= 0) {
       const start = this.#starts[holding] ?? 0;
-      if (start + (this.#rowCounts[holding] ?? 1) > from) from = start;
+      if (start + (this.#breaks[holding]?.length ?? 0) >= from) from = start;
     }
     this.#truncate(from);
     const lines = this.#read(buffer, from - trimmed, trimmed);
@@ -210,7 +211,7 @@ export class LineIndex {
   }
 
   /** The line that starts on absolute row `start`: its rows and text length. O(log n). */
-  line(start: number): { rows: number; length: number } | undefined {
+  line(start: number): { rows: number; length: number; breaks?: readonly number[] } | undefined {
     let low = this.#first;
     let high = this.#starts.length;
     while (low < high) {
@@ -219,7 +220,9 @@ export class LineIndex {
       else high = middle;
     }
     if (this.#starts[low] !== start) return undefined;
-    return { rows: this.#rowCounts[low] ?? 1, length: this.#lengths[low] ?? 0 };
+    const breaks = this.#breaks[low];
+    const length = this.#lengths[low] ?? 0;
+    return breaks ? { rows: breaks.length + 1, length, breaks } : { rows: 1, length };
   }
 
   #rebuild(): FinderSync {
@@ -232,7 +235,7 @@ export class LineIndex {
     this.#rows = term.rows;
     this.#trimmed = 0;
     this.#starts = [];
-    this.#rowCounts = [];
+    this.#breaks = [];
     this.#lengths = [];
     this.#first = 0;
     const lines = this.#read(term.buffer.active, 0, 0);
@@ -255,7 +258,7 @@ export class LineIndex {
     if (!this.#sentinel) this.#valid = false;
     if (this.#first >= COMPACT_AT && this.#first * 2 >= this.#starts.length) {
       this.#starts = this.#starts.slice(this.#first);
-      this.#rowCounts = this.#rowCounts.slice(this.#first);
+      this.#breaks = this.#breaks.slice(this.#first);
       this.#lengths = this.#lengths.slice(this.#first);
       this.#first = 0;
     }
@@ -277,7 +280,7 @@ export class LineIndex {
       }
       lines.push({ start: first + trimmed, breaks, text });
       this.#starts.push(first + trimmed);
-      this.#rowCounts.push(at - first);
+      this.#breaks.push(breaks.length ? breaks : undefined);
       this.#lengths.push(text.length);
     }
     return lines;
@@ -300,7 +303,7 @@ export class LineIndex {
     const keep = this.#lineBefore(row) + 1;
     const at = Math.max(this.#first, keep);
     this.#starts.length = at;
-    this.#rowCounts.length = at;
+    this.#breaks.length = at;
     this.#lengths.length = at;
   }
 }

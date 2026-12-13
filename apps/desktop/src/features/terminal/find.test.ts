@@ -215,6 +215,18 @@ describe("searching a terminal's lines", () => {
     expect(search("hit", {}, { ...range, toAt: undefined }).hits).toHaveLength(3);
   });
 
+  it("anchors regexes inside the command and hides the previous output from lookbehind", async () => {
+    const term = terminal(10, 6);
+    await write(term, "ok$ echo later$ next");
+    const { search } = indexed(term);
+    const range = { from: 0, fromAt: 4, to: 1, toAt: 4 };
+    expect(search("^echo later$", { regex: true }, range).hits).toMatchObject([
+      { start: 4, end: 14, row: 0, lastRow: 1 },
+    ]);
+    expect(search("(?<=ok\\$ )echo", { regex: true }, range).hits).toEqual([]);
+    expect(search("later(?=\\$)", { regex: true }, range).hits).toEqual([]);
+  });
+
   it("counts every match, and holds the most it may around the row asked", async () => {
     const term = terminal(100, 4, 200);
     // 120 rows of 100 matches each: 12 000 in all.
@@ -235,6 +247,10 @@ describe("searching a terminal's lines", () => {
     expect(bottom.hits.at(-1)).toMatchObject({ row: 119, start: 99 });
     expect(bottom.currentHit).toMatchObject({ row: 110, start: 0 });
     expect([bottom.coversFrom, bottom.coversTo]).toEqual([60, Number.MAX_SAFE_INTEGER]);
+    const dense = search("a", {}, { key: { row: 19 }, viewport: { top: 19, bottom: 120 } });
+    expect(dense.hits).toHaveLength(MAX_MATCHES);
+    expect(dense.visible?.ranges).toHaveLength(101);
+    expect(dense.visible?.ranges.at(-1)).toEqual({ line: 119, start: 0, end: 100 });
   });
 
   it("counts no row as held that a match let go of reaches", () => {

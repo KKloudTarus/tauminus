@@ -39,6 +39,8 @@ export type ToFinder =
       readonly fromAt: number;
       readonly to: number;
       readonly toAt: number | undefined;
+      /** Also paint this visible range when navigation's page cannot cover it. */
+      readonly viewport?: { readonly top: number; readonly bottom: number };
       /** The match made current. */
       readonly key: SearchKey;
       /** The absolute row the matches held are around; without it, around the current one. */

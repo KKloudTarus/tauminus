@@ -14,6 +14,8 @@
 /** A line in the terminal's buffer that follows scrolling. */
 export interface LineMarker {
   readonly line: number;
+  /** The marked cell's column after a resize reflows its logical line. */
+  readonly column?: number;
   readonly isDisposed: boolean;
   dispose(): void;
 }
@@ -162,19 +164,28 @@ export class BlockTracker {
     this.#open = undefined;
     if (!open) return false;
     const end = this.#deps.mark();
-    const typed = this.#deps.commandText(open.command, open.commandX, open.output);
+    const typed = this.#deps.commandText(
+      open.command,
+      open.command.column ?? open.commandX,
+      open.output,
+    );
     if (!end || !typed.trim()) {
       this.#drop(open);
       end?.dispose();
       return false;
     }
+    const endX = this.#deps.cursorX();
     this.#blocks.push({
       id: this.#next,
       command: open.command,
-      commandX: open.commandX,
+      get commandX() {
+        return open.command.column ?? open.commandX;
+      },
       output: open.output,
       end,
-      endX: this.#deps.cursorX(),
+      get endX() {
+        return end.column ?? endX;
+      },
       folder: open.folder,
       ms: open.startedAt === undefined ? undefined : Math.max(0, this.#deps.now() - open.startedAt),
       exit: code === undefined ? undefined : Number(code),

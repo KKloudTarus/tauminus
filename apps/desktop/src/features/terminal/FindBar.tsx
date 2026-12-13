@@ -59,10 +59,16 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const bottom = feedback?.classList.contains("tm-block-feedback")
         ? Math.min(edge, feedback.getBoundingClientRect().top)
         : edge;
-      element.style.setProperty(
-        "--tm-find-bottom",
-        pane.getBoundingClientRect().bottom - bottom + 6 + "px",
-      );
+      const root = pane.getBoundingClientRect();
+      const top = Number.parseFloat(getComputedStyle(element).getPropertyValue("--tm-find-top"));
+      const available = bottom - 6 - root.top - top;
+      const cell = controller.cellSize().height;
+      // Keep one row of controls usable when possible. Two cells of clearance
+      // leave a whole terminal row between the two sites even at a partial row.
+      const height = Math.min(available, Math.max(36, (available - 2 * cell) / 2));
+      element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
+      element.style.setProperty("--tm-find-left", getComputedStyle(host).paddingLeft);
+      element.style.setProperty("--tm-find-bottom", root.bottom - bottom + 6 + "px");
       find.reposition();
     };
     find.setCover(() => {
@@ -94,7 +100,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     if (feedback) sizes.observe(feedback);
     // A recording or broadcast badge can change the top inset without
     // changing the dimensions of the bar or the grid.
-    const badges = new MutationObserver(() => find.reposition());
+    const badges = new MutationObserver(layout);
     badges.observe(pane, { childList: true });
     const section = pane.closest("[data-pane-id]");
     if (section) badges.observe(section, { attributes: true, attributeFilter: ["data-broadcast"] });
@@ -216,7 +222,9 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         aria-disabled={none}
         onMouseDown={keep}
         onKeyDown={keyDown}
-        onClick={() => find.step(-1)}
+        onClick={() => {
+          if (!none) find.step(-1);
+        }}
       >
         <ArrowUp aria-hidden />
       </button>
@@ -228,7 +236,9 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         aria-disabled={none}
         onMouseDown={keep}
         onKeyDown={keyDown}
-        onClick={() => find.step(1)}
+        onClick={() => {
+          if (!none) find.step(1);
+        }}
       >
         <ArrowDown aria-hidden />
       </button>

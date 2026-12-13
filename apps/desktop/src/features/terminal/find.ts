@@ -108,6 +108,7 @@ interface SearchRange {
   readonly fromAt: number;
   readonly to: number;
   readonly toAt: number | undefined;
+  readonly viewport?: { readonly top: number; readonly bottom: number };
 }
 
 /**
@@ -135,6 +136,11 @@ export interface FoundPage {
   /** Absolute rows whose every match is held. */
   readonly coversFrom: number;
   readonly coversTo: number;
+  /** Paint only. Adjacent matches share a range, even across a page boundary. */
+  readonly visible?: {
+    readonly top: number;
+    readonly ranges: readonly Pick<FindHit, "line" | "start" | "end">[];
+  };
 }
 
 /** Where row `row` of `line` (0 its first) starts and ends in its text. */
@@ -171,16 +177,15 @@ function eachMatch(
       const row = rowBounds(line, range.from - line.start);
       low = Math.min(row.start + range.fromAt, row.end);
     }
-    let text = line.text;
+    let high = line.text.length;
     if (range.to <= line.start + line.breaks.length) {
       const row = rowBounds(line, range.to - line.start);
-      text = text.slice(
-        0,
-        range.toAt === undefined ? row.end : Math.min(row.start + range.toAt, row.end),
-      );
+      high = range.toAt === undefined ? row.end : Math.min(row.start + range.toAt, row.end);
     }
-    if (text.length <= low) continue;
-    pattern.lastIndex = low;
+    if (high <= low) continue;
+    // Anchors and lookaround see only the command, even on a shared row.
+    const text = line.text.slice(low, high);
+    pattern.lastIndex = 0;
     for (let found = pattern.exec(text); found; found = pattern.exec(text)) {
       const start = found.index;
       const end = start + found[0].length;
@@ -189,7 +194,7 @@ function eachMatch(
         pattern.lastIndex = start + ((text.codePointAt(start) ?? 0) > 0xffff ? 2 : 1);
         continue;
       }
-      if (!visit(line, start, end)) return;
+      if (!visit(line, low + start, low + end)) return;
     }
   }
 }
@@ -319,6 +324,11 @@ export function searchLines(
   let last: { line: IndexedLine; start: number; end: number } | undefined;
   let prior: typeof last;
   let held = new Held(max);
+  // A single viewport can exceed the 10,000 navigable hits. Coalesce its
+  // adjacent matches during the same scan, bounded by visible text, and
+  // send them only if the page falls short. No second search on scroll.
+  const view = range.viewport;
+  const ranges: { line: number; start: number; end: number }[] = [];
   eachMatch(lines, first, pattern, range, (line, start, end) => {
     const index = total;
     total += 1;
@@ -335,7 +345,13 @@ export function searchLines(
       current = index;
       currentHit = make();
     }
-    held.add(make, row, rowAt(line, end - 1), around === undefined ? reached : row >= around);
+    const lastRow = rowAt(line, end - 1);
+    if (view && row <= view.bottom && lastRow >= view.top) {
+      const priorRange = ranges.at(-1);
+      if (priorRange?.line === line.start && priorRange.end === start) priorRange.end = end;
+      else ranges.push({ line: line.start, start, end });
+    }
+    held.add(make, row, lastRow, around === undefined ? reached : row >= around);
     return true;
   });
   let page = held.page();
@@ -365,6 +381,9 @@ export function searchLines(
       );
     });
     page = held.page();
+  }
+  if (view && (view.top < page.coversFrom || view.bottom > page.coversTo)) {
+    return { ...page, total, current, currentHit, visible: { top: view.top, ranges } };
   }
   return { ...page, total, current, currentHit };
 }

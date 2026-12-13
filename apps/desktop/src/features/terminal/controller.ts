@@ -55,7 +55,14 @@ import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
 import { TaskPortDiagnostics, type TaskPortChecker } from "./task-port-diagnostic.ts";
 import { sanitizeTitle } from "./title.ts";
 import { ForegroundWatch } from "./foreground.ts";
-import { BlockTracker, type CommandBlock, lastLine, placeOf, runTime } from "./command-blocks.ts";
+import {
+  BlockTracker,
+  type CommandBlock,
+  type LineMarker,
+  lastLine,
+  placeOf,
+  runTime,
+} from "./command-blocks.ts";
 import { escapeTerm } from "./find.ts";
 import { type FindColours, TerminalFind } from "./find-session.ts";
 
@@ -1110,7 +1117,7 @@ export class TerminalController {
     const cursorX = () => this.terminal.buffer.active.cursorX;
     this.#marks = new ShellMarks(mark, cursorX);
     this.#blocks = new BlockTracker({
-      mark,
+      mark: () => markBlockCell(this.terminal),
       cursorX,
       now: () => Date.now(),
       commandText: (command, x, until) =>
@@ -4519,6 +4526,71 @@ export class TerminalController {
       listener();
     }
   }
+}
+
+/**
+ * A shell mark names a cell. xterm tracks the first row of a wrapped
+ * line through reflow, but the row containing the mark can disappear.
+ * Keep the distance in cells and resolve it once per change of width.
+ */
+function markBlockCell(term: Terminal): LineMarker | undefined {
+  const buffer = term.buffer.active;
+  const row = buffer.baseY + buffer.cursorY;
+  const x = buffer.cursorX;
+  const physical = term.registerMarker(0);
+  if (!physical || (x === 0 && !buffer.getLine(row)?.isWrapped)) return physical;
+  // A wide glyph can leave the final cell unused when it wraps.
+  const width = (at: number) => {
+    const last = buffer.getLine(at)?.getCell(term.cols - 1);
+    return last?.getWidth() === 1 &&
+      !last.getChars() &&
+      buffer
+        .getLine(at + 1)
+        ?.getCell(0)
+        ?.getWidth() === 2
+      ? term.cols - 1
+      : term.cols;
+  };
+  let first = row;
+  let offset = x;
+  while (first > 0 && buffer.getLine(first)?.isWrapped) {
+    first -= 1;
+    offset += width(first);
+  }
+  const origin = first === row ? physical : term.registerMarker(first - row);
+  if (!origin) return physical;
+  let cols = term.cols;
+  let down = row - first;
+  let column = x;
+  const locate = () => {
+    if (cols === term.cols || origin.isDisposed) return;
+    cols = term.cols;
+    down = 0;
+    column = offset;
+    while (column >= cols - 1 && buffer.getLine(origin.line + down + 1)?.isWrapped) {
+      const cells = width(origin.line + down);
+      if (column <= cells) break;
+      column -= cells;
+      down += 1;
+    }
+  };
+  return {
+    get line() {
+      locate();
+      return origin.isDisposed ? physical.line : origin.line + down;
+    },
+    get column() {
+      locate();
+      return origin.isDisposed ? x : column;
+    },
+    get isDisposed() {
+      return origin.isDisposed && physical.isDisposed;
+    },
+    dispose() {
+      origin.dispose();
+      if (origin !== physical) physical.dispose();
+    },
+  };
 }
 
 /** A selection longer than this is not taken as the term to find. */

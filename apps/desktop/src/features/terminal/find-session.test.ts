@@ -44,7 +44,9 @@ function inThread(behaviour: Behaviour = {}) {
   /** While set, answers wait until `release`. */
   let holding = false;
   const held: (() => void)[] = [];
+  let failCurrent: (() => void) | undefined;
   const make: MakeRunner = (reply, fail) => {
+    failCurrent = fail;
     made += 1;
     const core = new FinderCore();
     let alive = true;
@@ -79,6 +81,7 @@ function inThread(behaviour: Behaviour = {}) {
     searches: () => posted.filter((message) => message.type === "search").length,
     syncs: () => posted.filter((message) => message.type === "sync"),
     made: () => made,
+    fail: () => failCurrent?.(),
     terminated: () => terminated,
     hold: () => {
       holding = true;
@@ -366,6 +369,25 @@ describe("a terminal's find", () => {
     expect(find.state.term).toBe("zz");
   });
 
+  it("keeps a newer step when the worker refreshing the old term fails", async () => {
+    const { find, write, runner, live } = setup();
+    await write("old old old\r\nnew new");
+    find.open("old");
+    await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 3"));
+    runner.hold();
+    await write("\r\nmore");
+    await vi.waitFor(() => expect(runner.searches()).toBe(2));
+    find.setQuery({ term: "new" });
+    find.step(-1);
+    runner.fail();
+    runner.release();
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(find.state.spoken).toBe("2 of 2");
+    expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(4);
+    find.step(1);
+    expect(find.state.spoken).toBe("1 of 2");
+  });
+
   it("waits for the other screen's search before a step", async () => {
     const runner = inThread();
     const { find, write } = setup({ runner, deadlineMs: 5000 });
@@ -560,6 +582,20 @@ describe("a terminal's find", () => {
     const getLine = vi.spyOn(term.buffer.active, "getLine");
     find.redraw();
     expect(getLine.mock.calls.filter(([row]) => row <= 50)).toEqual([]);
+  });
+
+  it("maps only visible cells of one long wrapped line when repainting a dense page", async () => {
+    const { term, find, write, live } = setup({ cols: 100, rows: 52 });
+    await write("a".repeat(12_000) + "\r\n");
+    find.open("a");
+    await vi.waitFor(() => expect(find.state.count).toBe(12_000));
+    const buffer = term.buffer.active;
+    const getLine = vi.spyOn(buffer, "getLine");
+    find.redraw();
+    expect(getLine.mock.calls.some(([row]) => row < buffer.viewportY)).toBe(false);
+    expect(unlit(term, live)).toEqual({ want: 5100, unlit: [] });
+    find.step(1);
+    expect(live().find((d) => d.backgroundColor === COLOURS.active)?.x).toBe(1);
   });
 
   it("draws again in the theme's colours", async () => {
@@ -781,6 +817,29 @@ const unlit = (term: Terminal, live: () => Drawn[]) => {
 };
 
 describe("a terminal's find past the matches it holds", () => {
+  it.each([51, 52, 102])(
+    "lights all %i rows at the bottom, including hits beyond the page",
+    async (rows) => {
+      const { term, find, write, live, runner } = setup({ cols: 100, rows, scrollback: 200 });
+      await write(("a".repeat(100) + "\r\n").repeat(120));
+      find.open("a");
+      const first = (121 - rows) * 100;
+      await vi.waitFor(() => expect(find.state.index).toBe(first));
+      const check = () => expect(unlit(term, live)).toEqual({ want: (rows - 1) * 100, unlit: [] });
+      check();
+      find.step(1);
+      expect(find.state.index).toBe(first + 1);
+      check();
+      expect(runner.searches()).toBe(1);
+      term.scrollToTop();
+      await vi.waitFor(() => expect(unlit(term, live).unlit).toHaveLength(0));
+      term.scrollToBottom();
+      await vi.waitFor(check);
+      expect(find.state.index).toBe(first + 1);
+      expect(runner.searches()).toBeLessThanOrEqual(3);
+    },
+  );
+
   it("highlights every match in view and reaches each with a step, round both ends", async () => {
     const { term, find, write, live } = setup({ cols: 100, rows: 4, scrollback: 200 });
     // 120 rows of 100 matches each: 12 000, more than are held.

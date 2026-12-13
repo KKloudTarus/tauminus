@@ -17,8 +17,13 @@
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  /* A narrow pane wraps the bar's controls rather than push it past its left edge. */
-  max-width: calc(100% - var(--tm-find-right) - 6px);
+  /* Leave the terminal's left padding for the block's vertical Copy buttons. */
+  max-width: calc(100% - var(--tm-find-right) - var(--tm-find-left, 12px));
+  /* A short split needs room for a row of text between the two sites.
+     Tab and scrolling still reach every control when they wrap. */
+  max-height: var(--tm-find-height, none);
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 3px;
   border: 1px solid var(--tm-line);
   border-radius: 8px;

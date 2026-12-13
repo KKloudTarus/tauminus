@@ -34,6 +34,7 @@ import type { IDecorationOptions, IDisposable, IMarker } from "@xterm/xterm";
 
 import {
   type FindHit,
+  type FoundPage,
   type FindQuery,
   type SearchKey,
   compileQuery,
@@ -162,6 +163,8 @@ export const NOT_A_PATTERN = "Not a valid regular expression";
  */
 type Mode = "view" | "keep" | "next" | "previous";
 
+type VisibleCells = { places: CellPlace[]; offset: number };
+
 interface Drawn {
   readonly marker: IMarker;
   readonly decoration: { dispose(): void };
@@ -232,6 +235,7 @@ export class TerminalFind {
   #runner: FindRunner | undefined;
   /** The matches held, in order, and how many come before the first. */
   #hits: readonly FindHit[] = [];
+  #visible: FoundPage["visible"];
   #before = 0;
   /** The absolute rows whose every match is held, and the row they were held around. */
   #covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined as number | undefined };
@@ -662,6 +666,7 @@ export class TerminalFind {
       to: (block?.to ?? buffer.length - 1) + trimmed,
       toAt: block?.toX === undefined ? undefined : rowOffset(buffer, block.to, block.toX),
       key: this.#keyFor(mode, top, trimmed),
+      viewport: { top, bottom: top + this.#term.rows - 1 },
       around,
     });
     this.#deadline = setTimeout(
@@ -714,9 +719,9 @@ export class TerminalFind {
 
   #stopped(why: "slow" | "unavailable", inflight: Inflight | undefined): void {
     this.#dropRunner();
-    // A step waits for a search that has ended: it is not one for the next.
-    this.#pendingStep = undefined;
     if (this.#state.open && (inflight === undefined || inflight.gen === this.#gen)) {
+      // A failed refresh of an older term must leave the next term's steps queued.
+      this.#pendingStep = undefined;
       this.#forget();
       this.#hitsGen = this.#gen;
       this.#set({
@@ -757,6 +762,7 @@ export class TerminalFind {
 
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
     this.#hits = reply.hits;
+    this.#visible = reply.visible;
     this.#before = reply.before;
     this.#covers = { from: reply.coversFrom, to: reply.coversTo, around: inflight.around };
     this.#hitsEpoch = inflight.epoch;
@@ -808,6 +814,7 @@ export class TerminalFind {
   /** Lets go of the matches and the current one. */
   #forget(): void {
     this.#hits = [];
+    this.#visible = undefined;
     this.#before = 0;
     this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
     this.#current = undefined;
@@ -872,22 +879,32 @@ export class TerminalFind {
 
   /** A hit's cells, by buffer row; `undefined` when its line changed since the search. */
   #runsFor(
-    hit: FindHit,
+    hit: Pick<FindHit, "line" | "start" | "end">,
     trimmed: number,
-    cache: Map<number, CellPlace[] | undefined>,
+    cache: Map<number, VisibleCells | undefined>,
   ): CellRun[] | undefined {
     if (!cache.has(hit.line)) {
       const line = this.#index.line(hit.line);
       const row = hit.line - trimmed;
-      let places: CellPlace[] | undefined;
+      const buffer = this.#term.buffer.active;
+      let cells: VisibleCells | undefined;
       if (line && row >= 0) {
-        places = linePlaces(this.#term.buffer.active, row, line.rows);
-        if (places.length !== line.length) places = undefined;
+        const first = Math.max(0, buffer.viewportY - row);
+        const after = Math.min(line.rows, buffer.viewportY + this.#term.rows - row);
+        if (first < after) {
+          const offset = line.breaks?.[first - 1] ?? 0;
+          const end = line.breaks?.[after - 1] ?? line.length;
+          const places = linePlaces(buffer, row + first, after - first);
+          if (places.length === end - offset) cells = { places, offset };
+        }
       }
-      cache.set(hit.line, places);
+      cache.set(hit.line, cells);
     }
-    const places = cache.get(hit.line);
-    return places && runsOf(places, hit.start, hit.end);
+    const cells = cache.get(hit.line);
+    if (!cells) return undefined;
+    const start = Math.max(0, hit.start - cells.offset);
+    const end = Math.min(cells.places.length, hit.end - cells.offset);
+    return runsOf(cells.places, start, end);
   }
 
   /**
@@ -912,35 +929,51 @@ export class TerminalFind {
     const buffer = this.#term.buffer.active;
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
-    const cache = new Map<number, CellPlace[] | undefined>();
+    const cache = new Map<number, VisibleCells | undefined>();
     const runs: { run: CellRun; colour: string }[] = [];
-    const add = (hit: FindHit, colour: string) => {
+    const add = (hit: Pick<FindHit, "line" | "start" | "end">, colour: string) => {
       for (const run of this.#runsFor(hit, trimmed, cache) ?? []) {
         if (run.row >= top && run.row <= bottom) runs.push({ run, colour });
       }
     };
     const current = this.#current;
-    // Only on screen: its cells cost a walk of its whole line.
+    // Only walk cells from the visible portion of a wrapped line.
     const shown =
       current !== undefined && current.lastRow - trimmed >= top && current.row - trimmed <= bottom;
     if (current && shown) add(current, colours.active);
     this.#place(runs.map(({ run }) => run));
-    for (
-      let index = firstEndingFrom(this.#hits, top + trimmed);
-      index < this.#hits.length;
-      index += 1
-    ) {
-      const hit = this.#hits[index];
-      if (!hit || hit.row - trimmed > bottom) break;
-      if (hit.line !== current?.line || hit.start !== current.start) add(hit, colours.match);
-    }
-    // A view scrolled past the matches held finds again around itself, once per place.
-    const covers = this.#covers;
-    if (
-      (top + trimmed < covers.from || bottom + trimmed > covers.to) &&
-      covers.around !== top + trimmed
-    ) {
-      this.#later();
+    if (this.#visible?.top === top + trimmed) {
+      // A step can move the active colour within a coalesced range without a worker trip.
+      for (const range of this.#visible.ranges) {
+        if (
+          current?.line === range.line &&
+          current.start >= range.start &&
+          current.end <= range.end
+        ) {
+          if (current.start > range.start) add({ ...range, end: current.start }, colours.match);
+          if (current.end < range.end) add({ ...range, start: current.end }, colours.match);
+        } else {
+          add(range, colours.match);
+        }
+      }
+    } else {
+      for (
+        let index = firstEndingFrom(this.#hits, top + trimmed);
+        index < this.#hits.length;
+        index += 1
+      ) {
+        const hit = this.#hits[index];
+        if (!hit || hit.row - trimmed > bottom) break;
+        if (hit.line !== current?.line || hit.start !== current.start) add(hit, colours.match);
+      }
+      // A view scrolled past the matches held finds again around itself, once per place.
+      const covers = this.#covers;
+      if (
+        (top + trimmed < covers.from || bottom + trimmed > covers.to) &&
+        covers.around !== top + trimmed
+      ) {
+        this.#later();
+      }
     }
     const wanted = new Map<string, { run: CellRun; colour: string }>();
     for (const { run, colour } of mergeRuns(runs)) {
