@@ -2019,6 +2019,17 @@ mod tests {
         );
     }
 
+    /// The machine's own copy of `tool`, from the read's fixed directories: where a system keeps it
+    /// differs (macOS has `realpath` in `/bin`, and `md5sum` and `sha256sum` in `/sbin`).
+    #[cfg(unix)]
+    fn system_tool(tool: &str) -> std::path::PathBuf {
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .iter()
+            .map(|d| std::path::Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("{tool} is missing on this machine"))
+    }
+
     /// Runs the real scripts against stub programs, with only the stubs and a few plain tools
     /// on `PATH`. Nothing here reads or changes the machine's own package database.
     #[cfg(unix)]
@@ -2047,7 +2058,6 @@ mod tests {
             std::fs::create_dir_all(dir.join("home")).unwrap();
             for tool in [
                 "id",
-                "uname",
                 "grep",
                 "awk",
                 "cut",
@@ -2062,17 +2072,14 @@ mod tests {
                 "rm",
                 "env",
             ] {
-                // The read's own fixed directories: macOS keeps `md5sum` and `sha256sum` in
-                // `/sbin`.
-                let found = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-                    .iter()
-                    .map(|d| std::path::Path::new(d).join(tool))
-                    .find(|p| p.exists())
-                    .unwrap_or_else(|| panic!("{tool} is missing on this machine"));
                 // A copy, not a link: the read takes a tool only as a real file in a fixed place.
-                std::fs::copy(found, dir.join("bt/bin").join(tool)).unwrap();
+                std::fs::copy(system_tool(tool), dir.join("bt/bin").join(tool)).unwrap();
             }
-            Self { dir, fixed: false }
+            let box_ = Self { dir, fixed: false };
+            // The hosts the tests model are Linux whatever machine runs them: the read takes the
+            // system from `uname -s`, and a test of another system stubs its own.
+            box_.stub("uname", "echo Linux");
+            box_
         }
 
         /// A sandbox whose tools are in the fixed system directories of the script, as on a host:
@@ -2119,6 +2126,11 @@ mod tests {
             self.run_with(script, &[])
         }
 
+        /// Where the pid of the script a run started is.
+        fn pid_file(&self) -> std::path::PathBuf {
+            self.dir.join("script.pid")
+        }
+
         #[expect(
             clippy::disallowed_methods,
             reason = "a test runs a fixed script once, with no async runtime to block"
@@ -2134,8 +2146,13 @@ mod tests {
             if !self.fixed {
                 script = script.replacen(BOOT_DIRS, "BD='/bt/bin'", 1);
             }
+            // A wrapper writes its pid where a `ps` stub reads it (`pid_file`) and puts the
+            // script in its place, which keeps that pid: a stub lists the check that runs it
+            // without asking the system about processes.
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
+                .arg(r#"printf '%s\n' "$$" > "$0"; exec /bin/sh -c "$@""#)
+                .arg(self.pid_file())
                 .arg(script)
                 .args(args)
                 .env_clear()
@@ -3586,16 +3603,19 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
     #[cfg(unix)]
     const STEP: &str = "0123456789abcdef0123456789abcdef";
 
-    /// What a `ps` stub starts with: the pid of the check that runs it. The stub walks up through
-    /// the parents that run the same shell as itself (the shells the check's `$(...)` and function
-    /// call put in between) and stops at the last one: the check. Its parent is the test.
+    /// What a `ps` stub starts with: its words in `A`, and in `ME` the pid of the check that runs
+    /// it, which the sandbox wrote down when it started the check. The shells the check's `$(...)`
+    /// and function call put in between are not the check, and no system has to say which
+    /// process is whose parent (macOS has no `/proc`).
     #[cfg(unix)]
-    const ME_DEF: &str = r#"A="$*"; ME=$PPID; n=0; while [ "$n" -lt 8 ]; do { read -r s < /proc/$ME/stat; } 2>/dev/null; s=${s##*) }; set -- $s; up=${2:-}; [ -n "$up" ] && [ /proc/$up/exe -ef /proc/$$/exe ] || break; ME=$up; n=$((n+1)); done; "#;
+    fn me_def(box_: &Sandbox) -> String {
+        format!(r#"A="$*"; read -r ME < '{}'; "#, box_.pid_file().display())
+    }
 
     /// A `ps` for the token check. The headerless `pid ppid args` listing is `procs` (one row per
-    /// element, each `pid ppid args`) and, when `own` is set, the row of the process that runs the
-    /// stub's parent: the check itself. The owner listing is `owners`. `cut` cuts every command line
-    /// at that many bytes, as a `BusyBox` `ps` does at 2048.
+    /// element, each `pid ppid args`) and, when `own` is set, the row of the check that runs the
+    /// stub. The owner listing is `owners`. `cut` cuts every command line at that many bytes, as a
+    /// `BusyBox` `ps` does at 2048.
     #[cfg(unix)]
     fn ps_procs(box_: &Sandbox, owners: &str, procs: &[&str], own: bool, cut: Option<usize>) {
         let mut rows = String::new();
@@ -3607,10 +3627,11 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         }
         let cut = cut.map_or_else(String::new, |n| format!(" | cut -c1-{n}"));
         let owners = owners.replace('\n', "\\n");
+        let me = me_def(box_);
         box_.stub(
             "ps",
             &format!(
-                "{ME_DEF}case \"$A\" in *args=*) {{ {rows} }}{cut};; *user=*) printf '{owners}\\n';; *) exit 1;; esac"
+                "{me}case \"$A\" in *args=*) {{ {rows} }}{cut};; *user=*) printf '{owners}\\n';; *) exit 1;; esac"
             ),
         );
     }
@@ -3760,12 +3781,13 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         // above the check holds the slot.
         let line = format!("20 1 sh -c LOADER tauminus-step-{STEP} words");
         let b = Sandbox::new("above");
-        // The stub's parent is the check, pid P; the row of the process above it is `20` with the
-        // check as its child: the parent chain is declared with the check's row naming 20.
+        let me = me_def(&b);
+        // The check is pid ME; the row of the process above it is `20` with the check as its
+        // child: the parent chain is declared with the check's row naming 20.
         b.stub(
             "ps",
             &format!(
-                "{ME_DEF}case \"$A\" in *args=*) printf '%s\\n' '1 0 /sbin/init' '{line}'; printf '%s\\n' \"$ME 20 sh -c LOADER tauminus tok\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+                "{me}case \"$A\" in *args=*) printf '%s\\n' '1 0 /sbin/init' '{line}'; printf '%s\\n' \"$ME 20 sh -c LOADER tauminus tok\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
             ),
         );
         assert_eq!(
@@ -3774,10 +3796,11 @@ case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}'
         );
         // The check's own row, with the whole token on it, is left out by pid too.
         let b = Sandbox::new("own");
+        let me = me_def(&b);
         b.stub(
             "ps",
             &format!(
-                "{ME_DEF}case \"$A\" in *args=*) printf '%s\\n' '1 0 /sbin/init'; printf '%s\\n' \"$ME 1 sh -c LOADER tauminus-step-{STEP}\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+                "{me}case \"$A\" in *args=*) printf '%s\\n' '1 0 /sbin/init'; printf '%s\\n' \"$ME 1 sh -c LOADER tauminus-step-{STEP}\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
             ),
         );
         assert_eq!(
@@ -5741,7 +5764,7 @@ query"#;
                 std::fs::remove_file(tools.join("readlink")).unwrap();
             }
             if realpath {
-                std::fs::copy("/usr/bin/realpath", tools.join("realpath")).unwrap();
+                std::fs::copy(system_tool("realpath"), tools.join("realpath")).unwrap();
             }
             let facts = read_of(&box_);
             assert!(facts.bootstrap_ok, "{name}");
@@ -5891,7 +5914,10 @@ query"#;
         let box_ = Sandbox::new("realpath-only");
         place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
         std::fs::remove_file(box_.dir.join("bt/bin/readlink")).unwrap();
-        box_.stub("realpath", "exec /bin/readlink -f \"$@\"");
+        box_.stub(
+            "realpath",
+            &format!("exec '{}' -f \"$@\"", system_tool("readlink").display()),
+        );
         assert_eq!(
             read_of(&box_).managers,
             vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())]
