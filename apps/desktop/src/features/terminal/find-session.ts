@@ -114,8 +114,8 @@ interface Sites extends CellBounds {
 }
 
 export interface FindCover extends Sites {
-  readonly controls?: Sites;
-  readonly fixed?: () => readonly CellBounds[];
+  /** Pane buttons and badges move together, preserving their relative positions. */
+  readonly corner?: readonly Sites[];
 }
 
 interface FindOptions {
@@ -149,7 +149,7 @@ interface FindState extends FindQuery {
   readonly spoken: string;
   /** The bar moves to the bottom: the current match lies under it at the top, past any scroll. */
   readonly dodge: boolean;
-  /** The split pane's buttons can cover a different cell beside the bar. */
+  /** The pane buttons and badges can cover a different cell beside the bar. */
   readonly dodgeControls: boolean;
   /** Goes up each time the bar should take the focus and select its text. */
   readonly focusRequest: number;
@@ -414,7 +414,12 @@ export class TerminalFind {
     // The matches held are for an older query, or the user's search or step is on its way:
     // the step waits for it. Typed, then Enter before the pause ended: the search runs now.
     const searching = this.#inflight;
+    // A trim can remove the index marker but leave the selected row alive.
+    // Stepping through the old hits would drop that row's marker. Let the
+    // rebuilt index locate it first, then replay the steps from there.
+    const lostIndex = this.#anchor && this.#index.trimmed() === undefined;
     if (
+      lostIndex ||
       this.#resizeTimer !== undefined ||
       (searching && (searching.resized || searching.epoch !== this.#hitsEpoch)) ||
       this.#typingTimer !== undefined ||
@@ -428,6 +433,10 @@ export class TerminalFind {
         clearTimeout(this.#typingTimer);
         this.#typingTimer = undefined;
         this.#search("view", true);
+      } else if (lostIndex && !searching && this.#resizeTimer === undefined) {
+        clearTimeout(this.#searchTimer);
+        this.#searchTimer = undefined;
+        this.#search("keep", false);
       }
       return;
     }
@@ -933,22 +942,21 @@ export class TerminalFind {
     const cover = this.#cover?.();
     // Use the controls' resting position. Their temporary location at the
     // bottom shouldn't push the next hit to the last row of the screen.
-    const badges = cover?.fixed?.() ?? [];
-    const fixed = cover?.controls ? [...badges, cover.controls] : badges;
+    const corner = cover?.corner ?? [];
     if (!underHeader && first >= top && last <= bottom) {
-      if (!cover || (first - top >= cover.rows && fixed.every((box) => first - top >= box.rows)))
+      if (!cover || (first - top >= cover.rows && corner.every((box) => first - top >= box.rows)))
         return;
       const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
       if (
         !coveredCells(runs, top, cover, false) &&
-        !fixed.some((box) => coveredCells(runs, top, box, false))
+        !corner.some((box) => coveredCells(runs, top, box, false))
       )
         return;
     }
     // A short split can have several rows of badges above the usual landing row.
     const inset = Math.min(
       this.#term.rows - 1,
-      Math.max(1, Math.floor(this.#term.rows / 3), ...fixed.map((box) => box.rows)),
+      Math.max(1, Math.floor(this.#term.rows / 3), ...corner.map((box) => box.rows)),
     );
     this.#term.scrollToLine(Math.max(0, first - inset));
   }
@@ -957,10 +965,14 @@ export class TerminalFind {
   #place(runs: readonly CellRun[]): void {
     const cover = runs.length ? this.#cover?.() : undefined;
     const top = this.#term.buffer.active.viewportY;
-    const move = (sites: Sites | undefined) =>
-      !!sites && coveredCells(runs, top, sites, false) > coveredCells(runs, top, sites, true);
-    const dodge = move(cover);
-    const dodgeControls = move(cover?.controls);
+    const move = (sites: readonly Sites[]) =>
+      sites.reduce(
+        (difference, site) =>
+          difference + coveredCells(runs, top, site, false) - coveredCells(runs, top, site, true),
+        0,
+      ) > 0;
+    const dodge = cover ? move([cover]) : false;
+    const dodgeControls = move(cover?.corner ?? []);
     if (this.#state.dodge !== dodge || this.#state.dodgeControls !== dodgeControls)
       this.#set({ dodge, dodgeControls });
   }

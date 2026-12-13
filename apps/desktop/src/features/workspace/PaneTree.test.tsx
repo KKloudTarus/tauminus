@@ -196,22 +196,40 @@ async function hoverCopy(toolbar: Locator, name: string) {
 
 describe("the look of a split", () => {
   it.each([
-    { name: "Maximize pane", atStart: false },
-    { name: "Close pane", atStart: false },
-    { name: "Broadcast", atStart: false },
-    { name: "Maximize pane", atStart: true },
-    { name: "Close pane", atStart: true },
+    { name: "Maximize pane", atStart: false, both: false },
+    { name: "Close pane", atStart: false, both: false },
+    { name: "Broadcast", atStart: false, both: false },
+    { name: "Maximize pane", atStart: true, both: false },
+    { name: "Close pane", atStart: true, both: false },
+    { name: "Broadcast", atStart: true, both: false },
+    { name: "REC", atStart: true, both: false },
+    { name: "Broadcast", atStart: true, both: true },
+    { name: "REC", atStart: true, both: true },
   ])(
-    "reveals a match under $name when Find opens and on F3 (at buffer start $atStart, #910)",
-    async ({ name, atStart }) => {
+    "reveals a match under $name when Find opens and on F3 (at buffer start $atStart, both badges $both, #910)",
+    async ({ name, atStart, both }) => {
       const { app } = await opened();
       await split(app, "row");
       const ids = paneIds(tab(app).root);
       const left = ids[0]!;
       app.workspace.focusPane(left);
-      if (name === "Broadcast") app.terminalInput.broadcast.set(ids);
+      if (name === "Broadcast" || both) app.terminalInput.broadcast.set(ids);
       const pane = section(left);
       const controller = app.workspace.terminal(left)!;
+      if (name === "REC" || both) {
+        controller.setRecording({
+          id: "r1",
+          title: "test",
+          host: null,
+          project: null,
+          session: null,
+          startedMs: null,
+          durationMs: null,
+          bytes: null,
+          truncated: false,
+          complete: false,
+        });
+      }
       const term = controller.terminal;
       const controls = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
       const buttons = Array.from(controls.querySelectorAll("button"));
@@ -226,7 +244,9 @@ describe("the look of a split", () => {
       const target = pane.querySelector(
         name === "Broadcast"
           ? '[data-testid="broadcast-badge"]'
-          : 'button[aria-label="' + name + '"]',
+          : name === "REC"
+            ? "[data-recording]"
+            : 'button[aria-label="' + name + '"]',
       )!;
       const grid = pane.querySelector(".xterm-screen")!.getBoundingClientRect();
       const cell = controller.cellSize();
@@ -234,11 +254,18 @@ describe("the look of a split", () => {
       // Use the left edge of Broadcast, outside both buttons.
       const x = box.left + (name === "Broadcast" ? cell.width : box.width / 2);
       const col = Math.min(term.cols - 1, Math.floor((x - grid.left) / cell.width));
-      const row = atStart ? 0 : term.rows;
+      // With both badges REC is below Broadcast.
+      const row = atStart ? Math.max(0, Math.floor((box.top - grid.top) / cell.height)) : term.rows;
       const buffer = term.buffer.active;
-      const intersects = (element: Element, line = row) => {
+      const badges = [
+        ...pane.querySelectorAll('[data-testid="broadcast-badge"], [data-recording]'),
+      ];
+      const resting = [controls, ...badges].map(
+        (item) => [item, item.getBoundingClientRect()] as const,
+      );
+      const intersects = (element: Element, line = row, column = col) => {
         const rect = element.getBoundingClientRect();
-        const leftEdge = grid.left + col * cell.width;
+        const leftEdge = grid.left + column * cell.width;
         const y = grid.top + (line - buffer.viewportY) * cell.height;
         return (
           leftEdge < rect.right &&
@@ -258,28 +285,45 @@ describe("the look of a split", () => {
         .getPropertyValue("--terminal-find-active")
         .trim();
       const cover = () => {
-        term.scrollToLine(row);
+        term.scrollToLine(atStart ? 0 : row);
         visible();
-        expect(buffer.viewportY).toBe(row);
+        expect(buffer.viewportY).toBe(atStart ? 0 : row);
         expect(buffer.getLine(row)?.getCell(col)?.getChars()).toBe("Q");
         expect(intersects(target)).toBe(true);
-        expect(intersects(controls)).toBe(name !== "Broadcast");
+        // The exposed edge of Broadcast isolates badge occlusion from the buttons.
+        expect(name === "Broadcast" && intersects(controls)).toBe(false);
       };
-      const covered = async (line = row) =>
+      const covered = async (line = row, column = col) =>
         vi.waitFor(() => {
           visible();
           expect(document.activeElement).toBe(pane.querySelector(".tm-find-input"));
           const hit = drawn.mock.calls.find(
             ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
           )?.[0];
-          expect(hit).toMatchObject({ x: col, width: 1, marker: { line } });
+          expect(hit).toMatchObject({ x: column, width: 1, marker: { line } });
+          expect(buffer.getLine(line)?.getCell(column)?.getChars()).toBe("Q");
           expect(line - buffer.viewportY).toBeGreaterThanOrEqual(0);
           expect(line - buffer.viewportY).toBeLessThan(term.rows);
           const bar = pane.querySelector(".tm-find")!;
           expect(bar.getBoundingClientRect().right).toBeLessThanOrEqual(
             controls.getBoundingClientRect().left,
           );
-          return intersects(target, line) || intersects(controls, line) || intersects(bar, line);
+          const overlays = [controls, bar, ...badges];
+          for (const [index, item] of overlays.entries()) {
+            const rect = item.getBoundingClientRect();
+            expect(rect.height).toBeGreaterThan(0);
+            expect(rect.bottom).toBeLessThanOrEqual(pane.getBoundingClientRect().bottom);
+            for (const other of overlays.slice(index + 1)) {
+              const bounds = other.getBoundingClientRect();
+              expect(
+                rect.right <= bounds.left ||
+                  rect.left >= bounds.right ||
+                  rect.bottom <= bounds.top ||
+                  rect.top >= bounds.bottom,
+              ).toBe(true);
+            }
+          }
+          return overlays.some((item) => intersects(item, line, column));
         });
       cover();
       controller.find.open("Q");
@@ -290,24 +334,30 @@ describe("the look of a split", () => {
       if (!atStart) return;
       // Put a second hit under the displaced controls, then step there and back.
       const moved = target.getBoundingClientRect();
+      const nextCol = Math.min(
+        term.cols - 1,
+        Math.floor((moved.left + moved.width / 2 - grid.left) / cell.width),
+      );
       const next = Math.min(
         term.rows - 1,
         Math.floor((moved.top + moved.height / 2 - grid.top) / cell.height),
       );
-      expect(next).toBeGreaterThan(0);
-      expect(intersects(target, next)).toBe(true);
+      expect(next).toBeGreaterThan(row);
+      expect(intersects(target, next, nextCol)).toBe(true);
       await new Promise<void>((done) =>
-        term.write("\u001b[" + (next + 1) + ";" + (col + 1) + "HQ", done),
+        term.write("\u001b[" + (next + 1) + ";" + (nextCol + 1) + "HQ", done),
       );
       await vi.waitFor(() => expect(controller.find.state.count).toBe(2));
       await userEvent.keyboard("{F3}");
-      expect(await covered(next)).toBe(false);
+      expect(await covered(next, nextCol)).toBe(false);
       await userEvent.keyboard("{F3}");
       expect(await covered()).toBe(false);
       await userEvent.keyboard("{Escape}");
       await vi.waitFor(() => expect(pane.querySelector(".tm-find")).toBeNull());
       visible();
-      expect(target.getBoundingClientRect().top).toBe(box.top);
+      for (const [item, rect] of resting) {
+        expect(item.getBoundingClientRect()).toMatchObject({ left: rect.left, top: rect.top });
+      }
       expect(intersects(target)).toBe(true);
     },
   );

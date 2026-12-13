@@ -9,7 +9,8 @@
   --tm-find-bottom: 6px;
   position: absolute;
   top: var(--tm-find-top);
-  right: var(--tm-find-right);
+  --tm-find-inset: max(var(--tm-find-right), var(--tm-find-corner, 0px));
+  right: var(--tm-find-inset);
   /* Over a command's sticky header; below the badges in its corner, not over them. */
   z-index: 5;
   display: flex;
@@ -18,7 +19,7 @@
   justify-content: flex-end;
   gap: 2px;
   /* Leave the terminal's left padding for the block's vertical Copy buttons. */
-  max-width: calc(100% - var(--tm-find-right) - var(--tm-find-left, 12px));
+  max-width: calc(100% - var(--tm-find-inset) - var(--tm-find-left, 12px));
   /* A short split needs room for a row of text between the two sites.
      Tab and scrolling still reach every control when they wrap. */
   max-height: var(--tm-find-height, none);
@@ -84,7 +85,17 @@
 [data-pane-id]:has([data-pane-controls] button) .tm-find {
   --tm-find-right: 64px;
 }
-[data-pane-id]:has(.tm-find[data-dodge-controls="true"]) > [data-pane-controls] {
+/* Keep badges beside the pane buttons at either end of the terminal. */
+[data-pane-id]:has([data-pane-controls] button):has(.tm-find)
+  > [data-block-obstacle]:not([data-pane-controls]),
+[data-pane-id]:has([data-pane-controls] button)
+  .tm-terminal-view:has(.tm-find)
+  > :is([data-recording], [data-connecting]) {
+  right: 64px;
+}
+[data-pane-id]:has(.tm-find[data-dodge-controls="true"]) > [data-block-obstacle],
+.tm-terminal-view:has(.tm-find[data-dodge-controls="true"])
+  > :is([data-recording], [data-connecting]) {
   translate: 0 var(--tm-find-shift);
 }
 /* Below the badges that show in the same corner. */

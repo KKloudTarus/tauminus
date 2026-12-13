@@ -252,16 +252,20 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
   );
 
   it.each([
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "", pending: false, start: 0 },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: false, start: 0 },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0 },
-    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 4 },
-    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4 },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "", pending: false, start: 0, keys: "" },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: false, start: 0, keys: "" },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0, keys: "" },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 4, keys: "" },
+    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4, keys: "" },
+    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 0, keys: "{F3}" },
+    { cols: 40, rows: 10, scrollback: 1000, suffix: "!", pending: true, start: 0, keys: "{F3}" },
+    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 0, keys: "{Enter}" },
+    { cols: 10, rows: 3, scrollback: 3, suffix: "!", pending: true, start: 4, keys: "{Enter}" },
   ])(
-    "keeps the active cell at $start through a trim ($cols columns, append '$suffix', refresh pending $pending)",
-    async ({ cols, rows, scrollback, suffix, pending, start }) => {
+    "keeps the active cell through a trim ($cols columns, start $start, append '$suffix', refresh pending $pending, keys $keys)",
+    async ({ cols, rows, scrollback, suffix, pending, start, keys }) => {
       const holdResult = delayResult(5000);
-      const { controller, count, field } = await pane();
+      const { controller, count, field, bar } = await pane();
       await settled(controller);
       const { terminal, find } = controller;
       terminal.options.scrollback = scrollback;
@@ -283,6 +287,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       if (older) {
         await trim();
         terminal.scrollToTop();
+        if (keys) await userEvent.keyboard(keys);
       }
       const release = await holdResult(older ?? trim);
       expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
@@ -291,12 +296,66 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       terminal.scrollToTop();
       release();
       expect(document.activeElement).toBe(field());
-      const columns = [current()?.x];
+      const check = (x: number) =>
+        vi.waitFor(() => {
+          const label = x === 0 ? "1 of 2" : "2 of 2";
+          expect(current()).toMatchObject({ x, width: 3, marker: { line: 0 } });
+          expect(count()).toBe(label);
+          expect(bar()?.querySelector("output")?.textContent).toBe(label);
+        });
+      const first = keys ? 4 - start : start;
+      await check(first);
       await userEvent.keyboard("{F3}");
-      columns.push(current()?.x);
+      await check(4 - first);
       await userEvent.keyboard("{Enter}");
-      expect([...columns, current()?.x]).toEqual([start, 4 - start, start]);
-      expect(current()).toMatchObject({ width: 3, marker: { line: 0 } });
+      await check(first);
+    },
+  );
+
+  it.each([
+    { keys: "{Shift>}{F3}{/Shift}", index: 2, alternate: false },
+    { keys: "{Enter}{F3}", index: 2, alternate: false },
+    { keys: "{Shift>}{Enter}{F3}{/Shift}", index: 1, alternate: false },
+    { keys: "{Enter}{F3}", index: 2, alternate: true },
+  ])(
+    "takes $keys before the trim refresh on three hits (alternate $alternate)",
+    async ({ keys, index, alternate }) => {
+      const holdResult = delayResult(5000);
+      const { controller, count, bar, show } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      if (alternate) await show("\u001b[?1049h\u001b[H");
+      terminal.options.scrollback = 3;
+      terminal.resize(40, 3);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write("x".repeat(40) + "hit hit hit");
+      const drawn = vi.spyOn(terminal, "registerDecoration");
+      const active = getComputedStyle(terminal.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const check = (i: number, row: number) =>
+        vi.waitFor(() => {
+          const label = i + 1 + " of 3";
+          expect(count()).toBe(label);
+          expect(bar()?.querySelector("output")?.textContent).toBe(label);
+          const hit = drawn.mock.calls.find(
+            ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
+          )?.[0];
+          expect(hit).toMatchObject({ x: i * 4, width: 3, marker: { line: row } });
+        });
+      find.open("hit");
+      await check(0, 1);
+      const older = await holdResult(() => write("?"));
+      expect(terminal.buffer.active.type).toBe(alternate ? "alternate" : "normal");
+      await write("!" + "\r\n".repeat(terminal.rows - 1 + (alternate ? 0 : 3)));
+      terminal.scrollToTop();
+      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe("hit hit hit?!");
+      await userEvent.keyboard(keys);
+      const release = await holdResult(older);
+      release();
+      await check(index, 0);
+      await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+      await check(index - 1, 0);
     },
   );
 

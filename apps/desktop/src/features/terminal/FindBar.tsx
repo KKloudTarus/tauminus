@@ -53,18 +53,26 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     if (!state.open || !element || !pane || !host) return undefined;
     const feedback = pane.querySelector("[data-block-feedback]");
     const section = pane.closest("[data-pane-id]");
-    let controls: HTMLElement | null = null;
-    // A translation leaves offsetTop at the original site even after the
-    // buttons move. Measure that site on every step to avoid alternating.
-    const controlsTop = () =>
-      section && controls ? section.getBoundingClientRect().top + controls.offsetTop : 0;
+    let corner: HTMLElement[] = [];
+    // Translation leaves offsetTop at the resting position even after a
+    // move. Measure from there so repeated F3 doesn't alternate the sites.
+    const restingTop = (item: HTMLElement) =>
+      (item.parentElement?.getBoundingClientRect().top ?? 0) + item.offsetTop;
+    let shift = 0;
     const layout = () => {
-      const buttons = section?.querySelector<HTMLElement>(":scope > [data-pane-controls]") ?? null;
-      if (buttons !== controls) {
-        if (controls) sizes.unobserve(controls);
-        controls = buttons;
-        if (controls) sizes.observe(controls);
+      const items = [
+        ...(section?.querySelectorAll<HTMLElement>(":scope > [data-block-obstacle]") ?? []),
+        ...pane.querySelectorAll<HTMLElement>(
+          ":scope > [data-recording], :scope > [data-connecting]",
+        ),
+      ];
+      for (const item of corner) {
+        if (items.includes(item)) continue;
+        sizes.unobserve(item);
+        item.style.removeProperty("--tm-find-shift");
       }
+      for (const item of items) if (!corner.includes(item)) sizes.observe(item);
+      corner = items;
       // The terminal ends above the exit, retry and transfer strips. Copy
       // feedback floats over it and can wrap in a narrow pane.
       const edge = host.getBoundingClientRect().bottom;
@@ -94,10 +102,17 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
       element.style.setProperty("--tm-find-left", getComputedStyle(host).paddingLeft);
       element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
-      if (controls) {
-        const shift = Math.max(0, end - controlsTop() - controls.offsetHeight);
-        controls.style.setProperty("--tm-find-shift", shift + "px");
-      }
+      const shown = corner.filter((item) => item.offsetHeight);
+      const lowerEdge = Math.max(
+        ...shown.map((item) => restingTop(item) + item.getBoundingClientRect().height),
+      );
+      shift = shown.length ? Math.max(0, end - lowerEdge) : 0;
+      const gutter = Math.max(
+        0,
+        ...shown.map((item) => root.right - item.getBoundingClientRect().left + 6),
+      );
+      element.style.setProperty("--tm-find-corner", gutter + "px");
+      for (const item of corner) item.style.setProperty("--tm-find-shift", shift + "px");
       find.reposition();
     };
     find.setCover(() => {
@@ -112,38 +127,20 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const top = root.top + Number.parseFloat(style.getPropertyValue("--tm-find-top")) - area.top;
       const bottom =
         root.bottom - Number.parseFloat(style.getPropertyValue("--tm-find-bottom")) - area.top;
-      const sites = (rect: DOMRect, start: number) => ({
+      const sites = (rect: DOMRect, start: number, lower = bottom - rect.height) => ({
         fromRow: Math.floor(start / cell.height),
         rows: Math.ceil((start + rect.height) / cell.height),
-        bottomRow: Math.floor((bottom - rect.height) / cell.height),
-        bottomEnd: Math.ceil(bottom / cell.height),
+        bottomRow: Math.floor(lower / cell.height),
+        bottomEnd: Math.ceil((lower + rect.height) / cell.height),
         fromCol: Math.floor((rect.left - area.left) / cell.width),
         toCol: Math.ceil((rect.right - area.left) / cell.width),
       });
-      // Pane controls and Broadcast are siblings of the terminal view.
-      // Measure them on reveal, including after a split or a badge change.
-      const fixed = () =>
-        [
-          ...(section?.querySelectorAll(
-            ":scope > [data-block-obstacle]:not([data-pane-controls])",
-          ) ?? []),
-          ...pane.querySelectorAll(":scope > [data-recording], :scope > [data-connecting]"),
-        ].flatMap((overlay) => {
-          const rect = overlay.getBoundingClientRect();
-          if (!rect.width || !rect.height) return [];
-          return [
-            {
-              fromRow: Math.floor((rect.top - area.top) / cell.height),
-              rows: Math.ceil((rect.bottom - area.top) / cell.height),
-              fromCol: Math.floor((rect.left - area.left) / cell.width),
-              toCol: Math.ceil((rect.right - area.left) / cell.width),
-            },
-          ];
-        });
       return {
-        fixed,
-        ...(controls && {
-          controls: sites(controls.getBoundingClientRect(), controlsTop() - area.top),
+        corner: corner.flatMap((item) => {
+          const rect = item.getBoundingClientRect();
+          if (!rect.width || !rect.height) return [];
+          const start = restingTop(item) - area.top;
+          return [sites(rect, start, start + shift)];
         }),
         ...sites(box, top),
       };
@@ -167,7 +164,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     return () => {
       sizes.disconnect();
       badges.disconnect();
-      controls?.style.removeProperty("--tm-find-shift");
+      for (const item of corner) item.style.removeProperty("--tm-find-shift");
       find.setCover(undefined);
     };
   }, [find, controller, state.open]);

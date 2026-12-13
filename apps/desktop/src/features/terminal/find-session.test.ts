@@ -769,6 +769,24 @@ describe("a terminal's find", () => {
     expect([...columns, current()]).toEqual([4, 0, 4]);
   });
 
+  it("takes a step before the trim refresh is posted (#910)", async () => {
+    const { term, find, runner, write, live } = setup({ cols: 10, rows: 3, scrollback: 3 });
+    const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+    await write("x".repeat(10) + "hit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(current()).toBe(0));
+    runner.hold();
+    await write("!" + "\r\n".repeat(5));
+    term.scrollToTop();
+    expect(runner.searches()).toBe(1);
+    find.step(1);
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    runner.release();
+    expect([current(), find.state.index, find.state.spoken]).toEqual([4, 1, "2 of 2"]);
+    find.step(1);
+    expect([current(), find.state.index, find.state.spoken]).toEqual([0, 0, "1 of 2"]);
+  });
+
   it("keeps the current match when the scrollback trims the first row of its line", async () => {
     const { term, find, write } = setup({ cols: 10, rows: 3, scrollback: 3 });
     // One line on three rows, a match on each.
