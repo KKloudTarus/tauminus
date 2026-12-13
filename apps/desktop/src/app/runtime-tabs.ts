@@ -582,6 +582,23 @@ export class RuntimeTabs {
     return false;
   }
 
+  /** Use the verified window, including the primary pane whose spec only holds the session. */
+  windowKey(paneId: PaneId): string | undefined {
+    const record = this.#recordOf(paneId);
+    if (record?.control === undefined) return undefined;
+    for (const [window, pane] of record.shown) {
+      if (pane === paneId)
+        return JSON.stringify([
+          record.hostId,
+          record.key.instance,
+          record.key.runtimeId,
+          record.witness,
+          window,
+        ]);
+    }
+    return undefined;
+  }
+
   /** Whether `paneId` is an extra control-mode window split beside the session's primary pane. */
   isSecondaryControlPane(paneId: PaneId): boolean {
     const record = this.#recordOf(paneId);
@@ -662,6 +679,9 @@ export class RuntimeTabs {
       const kept = info.windows.find((w) => w.window === record.active);
       record.active = (kept ?? first)?.window;
       this.#reconcile(record);
+      void this.#host.workspace
+        .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
+        .catch((error: unknown) => this.#host.notify(String(error)));
       if (record.taskCheckout) {
         void this.#refreshCheckout(record, record.taskCheckout, info.control, info.witness);
       }

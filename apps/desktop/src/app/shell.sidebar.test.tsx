@@ -427,6 +427,10 @@ async function openNamedSplit(target: Workbench, id: string): Promise<void> {
   target.savedWorkspaces.setWorkspaceAction(undefined);
 }
 
+function activePaneNames(target: Workbench) {
+  return paneIds(target.workspace.activeTab!.root).map((pane) => target.workspace.paneName(pane));
+}
+
 it("restores each named split's device sizes after later edits and restart (#916)", async () => {
   const storage = sessionStorage;
   storage.clear();
@@ -435,8 +439,12 @@ it("restores each named split's device sizes after later edits and restart (#916
   await app.savedWorkspaces.restoreWorkspace(store);
   createSplitTab(app, "build");
   const sizes = (target: Workbench) => splitSizes(target.workspace.activeTab!.root);
+  const [build, review] = paneIds(app.workspace.activeTab!.root);
+  app.workspace.renamePane(build!, "Build");
+  app.workspace.renamePane(review!, "Review");
   resizeActiveSplit(app, 37);
   const saving = app.savedWorkspaces.saveNamedWorkspace("Left");
+  app.workspace.renamePane(review!, "Deploy");
   resizeActiveSplit(app, 63);
   await saving;
   app.windowLayout.setFrameMode("narrow");
@@ -449,8 +457,10 @@ it("restores each named split's device sizes after later edits and restart (#916
   expect(sizes(app)).toEqual([[40, 60]]);
   app.windowLayout.setFrameMode("wide");
   expect(sizes(app)).toEqual([[37, 63]]);
+  expect(activePaneNames(app)).toEqual(["Build", "Review"]);
   await openNamedSplit(app, right!.id);
   expect(sizes(app)).toEqual([[63, 37]]);
+  expect(activePaneNames(app)).toEqual(["Build", "Deploy"]);
   expect(splitSizes(app.workspace.getSharedSnapshot().tabs[1]!.root)).toEqual([[40, 60]]);
   app.windowLayout.setFrameMode("narrow");
   expect(sizes(app)).toEqual([[72, 28]]);
@@ -465,10 +475,12 @@ it("restores each named split's device sizes after later edits and restart (#916
   await expect.poll(() => sizes(fresh)).toEqual([[85, 15]]);
   await openNamedSplit(fresh, right!.id);
   expect(sizes(fresh)).toEqual([[72, 28]]);
+  expect(activePaneNames(fresh)).toEqual(["Build", "Deploy"]);
   fresh.windowLayout.setFrameMode("wide");
   expect(sizes(fresh)).toEqual([[63, 37]]);
   await openNamedSplit(fresh, left!.id);
   expect(sizes(fresh)).toEqual([[37, 63]]);
+  expect(activePaneNames(fresh)).toEqual(["Build", "Review"]);
   await fresh.workspace.drainPaneRatios();
   storage.clear();
 });
@@ -483,7 +495,7 @@ const tmuxSession = {
 
 it.each([
   ["column", [37, 63], [37, 63], [37, 63]],
-  ["row", [20, 30, 50], [40, 60], [40, 30, 30]],
+  ["row", [20, 30, 50], [40, 60], [20, 30, 50]],
 ] as const)(
   "keeps the %s shares when a named layout saves one attachment per session",
   async (direction, live, saved, expanded) => {
@@ -494,6 +506,11 @@ it.each([
     ws.split(direction, tmuxSession);
     const tab = ws.activeTab!;
     ws.splitIn(tab.id, tab.focused, "row", { ...tmuxSession, window: 1 });
+    const windowKey = (pane: string) => {
+      const i = paneIds(ws.activeTab!.root).indexOf(pane);
+      return i > 0 ? String(i - 1) : undefined;
+    };
+    vi.spyOn(app.runtimeTabs, "windowKey").mockImplementation(windowKey);
     ws.resize(tab.id, tab.root.id, live);
     await app.savedWorkspaces.saveNamedWorkspace("Mixed");
     const [copy] = await store.listNamed();
@@ -503,7 +520,101 @@ it.each([
     expect(splitSizes(restored.root)).toEqual([saved]);
     expect(restored.focused).toBe(paneIds(restored.root)[1]);
     ws.splitIn(restored.id, restored.focused, "row", { ...tmuxSession, window: 1 });
+    await ws.restoreWindowRatios(restored.focused, windowKey);
     expect(splitSizes(ws.activeTab!.root)[0]).toEqual(expanded);
+    await ws.drainPaneRatios();
+  },
+);
+
+it.each([
+  ["column", [37, 63], [64, 36], [72, 28]],
+  ["row", [20, 30, 50], [64, 18, 18], [72, 12, 16]],
+] as const)(
+  "keeps a resize during reattachment before the host reports its windows (%s)",
+  async (direction, desktop, edited, phone) => {
+    const store = fakeWorkspace();
+    const app = shell(fakeLayout());
+    await app.savedWorkspaces.restoreWorkspace(store);
+    const ws = app.workspace;
+    const windowKey = (pane: string) => {
+      const i = paneIds(ws.activeTab!.root).indexOf(pane);
+      return i > 0 ? String(i - 1) : undefined;
+    };
+    vi.spyOn(app.runtimeTabs, "windowKey").mockImplementation(windowKey);
+    ws.split(direction, tmuxSession);
+    const tab = ws.activeTab!;
+    ws.splitIn(tab.id, tab.focused, "row", { ...tmuxSession, window: 1 });
+    ws.resize(tab.id, tab.root.id, desktop);
+    ws.setLayoutClass("phone");
+    ws.resize(tab.id, tab.root.id, phone);
+    await app.savedWorkspaces.saveNamedWorkspace("Before discovery");
+    const [copy] = await store.listNamed();
+    ws.setLayoutClass("desktop");
+    await openNamedSplit(app, copy!.id);
+    const restored = ws.activeTab!;
+    ws.resize(restored.id, restored.root.id, [64, 36]);
+    ws.splitIn(restored.id, restored.focused, "row", { ...tmuxSession, window: 1 });
+    await ws.restoreWindowRatios(restored.focused, windowKey);
+    expect(splitSizes(ws.activeTab!.root)[0]).toEqual(edited);
+    ws.setLayoutClass("phone");
+    expect(splitSizes(ws.activeTab!.root)[0]).toEqual(phone);
+    await ws.drainPaneRatios();
+  },
+);
+
+it.each(["nested", "main"] as const)(
+  "keeps a resize during reattachment scoped to the edited split and device (%s)",
+  async (choice) => {
+    const store = fakeWorkspace();
+    const app = shell(fakeLayout());
+    await app.savedWorkspaces.restoreWorkspace(store);
+    const ws = app.workspace;
+    const windowKey = (pane: string) => {
+      const i = paneIds(ws.activeTab!.root).indexOf(pane);
+      if (choice === "main") return i < 2 ? String(i) : undefined;
+      return i > 0 ? String(i - 1) : undefined;
+    };
+    vi.spyOn(app.runtimeTabs, "windowKey").mockImplementation(windowKey);
+    if (choice === "main") ws.newTab(HOME_TERMINAL, tmuxSession);
+    else ws.split("column", tmuxSession);
+    const first = ws.activeTab!;
+    if (choice === "main") ws.split("row", { kind: "local", project: "home" });
+    ws.splitIn(first.id, first.focused, "row", { ...tmuxSession, window: 1 });
+    if (choice === "main") ws.arrange("main");
+    else ws.movePane("right");
+    const root = ws.activeTab!.root;
+    if (root.kind !== "split") throw new Error("expected a split");
+    const inner = root.children[1]!;
+    ws.resize(first.id, root.id, [37, 63]);
+    ws.resize(first.id, inner.id, [40, 60]);
+    ws.setLayoutClass("phone");
+    ws.resize(first.id, root.id, [72, 28]);
+    ws.resize(first.id, inner.id, [65, 35]);
+    await app.savedWorkspaces.saveNamedWorkspace("Nested session");
+    ws.setLayoutClass("desktop");
+    const [copy] = await store.listNamed();
+    await openNamedSplit(app, copy!.id);
+    const restored = ws.activeTab!;
+    const anchor = choice === "main" ? paneIds(restored.root)[0]! : restored.focused;
+    const second = ws.splitIn(restored.id, anchor, "row", { ...tmuxSession, window: 1 });
+    const applying = ws.restoreWindowRatios(
+      anchor,
+      choice === "main"
+        ? windowKey
+        : (pane) => (pane === anchor ? "1" : pane === second.pane ? "0" : undefined),
+    );
+    ws.resize(restored.id, restored.root.id, choice === "main" ? [64, 22, 14] : [64, 36]);
+    await applying;
+    expect(paneIds(ws.activeTab!.root)[1]).toBe(second.pane);
+    expect(splitSizes(ws.activeTab!.root)).toEqual([
+      [64, 36],
+      [40, 60],
+    ]);
+    ws.setLayoutClass("phone");
+    expect(splitSizes(ws.activeTab!.root)).toEqual([
+      [72, 28],
+      [65, 35],
+    ]);
     await ws.drainPaneRatios();
   },
 );

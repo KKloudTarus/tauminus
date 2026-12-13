@@ -11,6 +11,7 @@ import { tauriInspector } from "@/ipc/inspector.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { Root } from "@/app/Root.tsx";
 import { HOME_TERMINAL, MAX_PANES } from "@/features/workspace/workspace.ts";
+import { paneIds } from "@/features/workspace/layout.ts";
 import { restoreNote, restoreUnavailable } from "@/features/start/start-store.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeRuntimeClient, fakeRuntimeControls } from "@/ipc/fake-runtime.ts";
@@ -20,6 +21,7 @@ import { fakeSync } from "@/ipc/fake-sync.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
+import { fakeLayout } from "@/ipc/fake-layout.ts";
 import type { RuntimeClient, SessionClient, WorkspacesClient } from "@/ipc/index.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import "@/app/styles.css";
@@ -114,7 +116,62 @@ function row(id: string, kind: string | null) {
 
 const attaches = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach"));
 
+function expectSplit(app: Workbench, names: (string | undefined)[], focus: number) {
+  const tab = app.workspace.activeTab!;
+  const ids = paneIds(tab.root);
+  expect(tab.name).toBe("Release");
+  expect(ids.map((id) => app.workspace.paneName(id))).toEqual(names);
+  expect(tab.focused).toBe(ids[focus]);
+}
+
+function widths(app: Workbench) {
+  const root = app.workspace.activeTab!.root;
+  return root.kind === "split" ? root.sizes : [];
+}
+
 describe("named workspaces", () => {
+  it("restores each split's own pane names and focus after a rename or clear (#913)", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.savedWorkspaces.restoreWorkspace(store);
+    const { workspace, savedWorkspaces } = app;
+    const left = workspace.activeTab!.focused;
+    workspace.renameTab(workspace.activeTab!.id, "Release");
+    workspace.split("row");
+    const right = workspace.activeTab!.focused;
+    workspace.renamePane(left, "  Build  ");
+    workspace.renamePane(right, "Review");
+    workspace.focusPane(left);
+    await savedWorkspaces.saveNamedWorkspace("Both");
+
+    workspace.focusPane(right);
+    workspace.renamePane(left, "   ");
+    workspace.renamePane(right, "Deploy");
+    workspace.terminal(left)!.terminal.write("\u001b]0;Runtime title\u0007");
+    await vi.waitFor(() => expect(workspace.terminal(left)!.title).toBe("Runtime title"));
+    await savedWorkspaces.saveNamedWorkspace("Cleared");
+    await store.close();
+    const saved = store.saved?.tabs[0]?.tree;
+    expect(saved?.kind === "split" && saved.children).toEqual([
+      { kind: "pane", launch: { kind: "local" } },
+      { kind: "pane", launch: { kind: "local" }, name: "Deploy" },
+    ]);
+    const [both, cleared] = await store.listNamed();
+    savedWorkspaces.setWorkspaceAction("open");
+    await savedWorkspaces.openNamedWorkspace(both!.id);
+    expectSplit(app, ["Build", "Review"], 0);
+    await store.close();
+    const fresh = shell();
+    await fresh.savedWorkspaces.restoreWorkspace(store);
+    expectSplit(fresh, ["Build", "Review"], 0);
+
+    fresh.savedWorkspaces.setWorkspaceAction("open");
+    await fresh.savedWorkspaces.openNamedWorkspace(cleared!.id);
+    expectSplit(fresh, [undefined, "Deploy"], 1);
+    await fresh.savedWorkspaces.openNamedWorkspace(both!.id);
+    expectSplit(fresh, ["Build", "Review"], 0);
+  });
+
   it.each([
     ["diff", "connected"],
     ["diff", "retired"],
@@ -608,9 +665,11 @@ describe("named workspaces", () => {
     const original = app.activeController()!;
     await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
     const id = (await store.listNamed())[0]!.id;
+    app.workspace.renamePane(app.workspace.activeTab!.focused, "Temporary name");
     app.savedWorkspaces.setWorkspaceAction("open");
     await app.savedWorkspaces.openNamedWorkspace(id);
     expect(app.activeController()).toBe(original);
+    expect(app.workspace.paneName(app.workspace.activeTab!.focused)).toBeUndefined();
     release();
     await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
     await app.savedWorkspaces.openNamedWorkspace(id);
@@ -770,6 +829,88 @@ describe("named workspaces", () => {
     await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
     expect(app.activeController()).not.toBe(old);
     expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores both device shares when the same tmux windows reattach, including after restart", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const storage = sessionStorage;
+    storage.clear();
+    const store = fakeWorkspace({ storage });
+    const start = async (client: WorkspacesClient) => {
+      const app = shell(hosts, fakeSessions, fakeRuntimeClient);
+      app.workspace.usePaneRatios(fakeLayout({ storage }), (message) => {
+        throw new Error(message);
+      });
+      await app.savedWorkspaces.restoreWorkspace(client);
+      await render(<Root shell={app} />);
+      return app;
+    };
+    const first = await start(store);
+    const key = { instance: fakeRuntimeControls.instance(host), runtimeId: "$0" };
+    first.tabs.attachRuntimeSession(host, key, 1_700_000_100);
+    await vi.waitFor(() => expect(widths(first)).toEqual([50, 50]));
+    // The host always returns window zero first, regardless of the saved order.
+    first.workspace.movePane("right");
+    first.workspace.flipLayout();
+    const tab = first.workspace.activeTab!;
+    if (tab.root.kind !== "split") throw new Error("expected a split");
+    const order = tab.root.children.map((child) => first.runtimeTabs.windowKey(child.id));
+    expect(tab.root.direction).toBe("column");
+    expect(tab.focused).toBe(tab.root.children[1]!.id);
+    const resize = (width: number) =>
+      first.workspace.resize(tab.id, tab.root.id, [width, 100 - width]);
+    resize(37);
+    first.workspace.setLayoutClass("phone");
+    resize(72);
+    const saving = first.savedWorkspaces.saveNamedWorkspace("Session");
+    resize(81);
+    await saving;
+    const [named] = await store.listNamed();
+    const saved = (await store.loadNamed(named!.id)).workspace.tabs.at(-1)!;
+    expect(saved.tree).toMatchObject({
+      kind: "pane",
+      launch: { kind: "session", runtimeId: "$0" },
+    });
+    expect(Object.values(saved.windowRatios!)).toEqual(
+      expect.arrayContaining([
+        [37, 63],
+        [72, 28],
+      ]),
+    );
+    const reopen = async (app: Workbench) => {
+      app.workspace.setLayoutClass("desktop");
+      app.savedWorkspaces.setWorkspaceAction("open");
+      expect(await app.savedWorkspaces.openNamedWorkspace(named!.id)).toBe(true);
+      app.savedWorkspaces.setWorkspaceAction(undefined);
+      await vi.waitFor(() => expect(widths(app)).toEqual([37, 63]));
+      const restored = app.workspace.activeTab!;
+      if (restored.root.kind !== "split") throw new Error("expected a restored split");
+      expect(restored.root.direction).toBe("column");
+      expect(restored.root.children.map((child) => app.runtimeTabs.windowKey(child.id))).toEqual(
+        order,
+      );
+      expect(restored.focused).toBe(restored.root.children[1]!.id);
+      app.workspace.setLayoutClass("phone");
+      expect(widths(app)).toEqual([72, 28]);
+      const session = app.runtimeTabs.focused();
+      if (session?.kind !== "control") throw new Error("Expected a tmux client");
+      return session.control;
+    };
+    await reopen(first);
+    await store.close();
+    first.dispose();
+    const fresh = await start(fakeWorkspace({ storage }));
+    await vi.waitFor(() => expect(widths(fresh)).toHaveLength(2));
+    const next = await reopen(fresh);
+    fakeRuntimeControls.vanish(next, 0);
+    await fakeRuntimeClient.newWindow(next);
+    fresh.savedWorkspaces.setWorkspaceAction("open");
+    expect(await fresh.savedWorkspaces.openNamedWorkspace(named!.id)).toBe(true);
+    await vi.waitFor(() => expect(widths(fresh)).toEqual([50, 50]));
+    await fresh.workspace.drainPaneRatios();
+    storage.clear();
   });
 
   it("waits for the old tmux client to end before the incoming snapshot attaches", async () => {
@@ -1707,6 +1848,38 @@ describe("Workbench restore outcome", () => {
 });
 
 describe("Workbench workspaces", () => {
+  it("warns when the current layout is too large to save and retries after a shorter name", async () => {
+    const app = shell();
+    const store = fakeWorkspace();
+    const save = store.save.bind(store);
+    store.save = async (workspace) => {
+      const tree = workspace.tabs[0]?.tree;
+      if (tree?.kind === "pane" && tree.name === "Long name") {
+        throw new SessionCommandError({
+          code: "limit_reached",
+          message: "pane tree is over its limit of 65536",
+        });
+      }
+      await save(workspace);
+    };
+    await app.savedWorkspaces.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    const { focused, id } = app.workspace.activeTab!;
+    app.workspace.renamePane(focused, "Old");
+    await store.close();
+    app.workspace.renamePane(focused, "Long name");
+    await store.close();
+    const warning = page.getByText(/workspace is too large to save.*Shorten a pane name/iu);
+    await expect.element(warning).toBeVisible();
+    expect(store.saved!.tabs[0]!.tree).toMatchObject({ name: "Old" });
+    app.workspace.renameTab(id, "Review");
+    await store.close();
+    expect(warning.elements()).toHaveLength(1);
+    app.workspace.renamePane(focused, "New");
+    await store.close();
+    expect(store.saved!.tabs[0]).toMatchObject({ title: "Review", tree: { name: "New" } });
+  });
+
   it("restores the tabs it saved", async () => {
     const hosts = fakeHosts();
     await hosts.saveHost({ label: "db", address: "prompt.test" });
@@ -1818,7 +1991,7 @@ describe("Workbench workspaces", () => {
     expect(fakeRuntimeControls.commands().filter((c) => c === "herdr attach t1")).toHaveLength(2);
   });
 
-  it("restores a session pane by attaching its key and never creates", async () => {
+  it("reattaches a session by key without moving a closed window's name to its sibling", async () => {
     fakeRuntimeControls.reset();
     const hosts = fakeHosts();
     await hosts.saveHost({ label: "work", address: "reconnect.test" });
@@ -1834,7 +2007,15 @@ describe("Workbench workspaces", () => {
       1_700_000_100,
     );
     await vi.waitFor(() => expect(first.workspace.paneCount).toBe(3));
-    await settle();
+    const attached = first.runtimeTabs.focused();
+    if (attached?.kind !== "control") throw new Error("Expected a tmux control client");
+    const [editor, shellPane] = paneIds(first.workspace.activeTab!.root);
+    first.workspace.renamePane(editor!, "Build");
+    first.workspace.renamePane(shellPane!, "Review");
+    await first.savedWorkspaces.saveNamedWorkspace("Work");
+    await store.close();
+    expect(first.workspace.paneName(editor!)).toBe("Build");
+    expect(first.workspace.paneName(shellPane!)).toBe("Review");
     // One pane per tab is kept: the session by its key, not one pane per window.
     const saved = store.saved!.tabs.at(-1)!;
     expect(saved.tree).toEqual({
@@ -1847,8 +2028,14 @@ describe("Workbench workspaces", () => {
         witness: 1_700_000_100,
       },
     });
+    const [named] = await store.listNamed();
+    expect((await store.loadNamed(named!.id)).workspace.tabs.at(-1)!.tree).toEqual(saved.tree);
+    // The editor closes on the host. The same session now starts with the shell.
+    fakeRuntimeControls.vanish(attached.control, 0);
     const before = fakeRuntimeControls.commands();
     first.dispose();
+    // A fresh process has no client left holding the fake host's session key.
+    await fakeRuntimeClient.detach(attached.control);
 
     const open = vi.fn<SessionClient["open"]>((...args) => fakeSessions.open(...args));
     const fresh = shell(hosts, { open });
@@ -1860,6 +2047,14 @@ describe("Workbench workspaces", () => {
     await vi.waitFor(() =>
       expect(fakeRuntimeControls.commands().slice(before.length)).toContain("attach $0"),
     );
+    await vi.waitFor(() => {
+      const restored = fresh.runtimeTabs.focused();
+      if (restored?.kind !== "control") throw new Error("Expected a restored tmux control client");
+      expect(fakeRuntimeControls.commands().slice(before.length)).toContain(
+        `pane ${restored.control} 1`,
+      );
+    });
+    expect(fresh.workspace.paneName(fresh.workspace.activeTab!.focused)).toBeUndefined();
     expect(fakeRuntimeControls.commands().join("\n")).not.toContain("create");
   });
 
