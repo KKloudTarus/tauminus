@@ -217,8 +217,9 @@ function visiblePanes(tab: Tab, expansions: Expansion[], windowKey: WindowKey, m
 // [placeholder ranks, chosen rank or [], resized child groups, save order].
 // Their digest covers only the verified windows and blanks visible at Save.
 // The store sorts keys, so a later Save As cannot rely on insertion order.
-const ranks = (v: unknown): v is number[] =>
-  Array.isArray(v) && v.every((i) => Number.isInteger(i) && i >= 0 && i < 16);
+const rank = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 16;
+const ranks = (v: unknown): v is number[] => Array.isArray(v) && v.every(rank);
 
 function pendingEdits(ratios: TabRatios) {
   return Object.entries(ratios)
@@ -240,15 +241,23 @@ function pendingEdits(ratios: TabRatios) {
       const [mask, focus, groups, order]: unknown[] = data;
       if (
         !ranks(mask) ||
+        new Set(mask).size !== mask.length ||
+        !(rank(focus) || (Array.isArray(focus) && !focus.length)) ||
         !Array.isArray(groups) ||
         !groups.every(ranks) ||
+        groups.some((group) => !group.length) ||
         typeof order !== "number" ||
         !Number.isSafeInteger(order) ||
         order < 1 ||
+        !Array.isArray(sizes) ||
+        sizes.length < 2 ||
+        sizes.length > 16 ||
         !valid(sizes, { children: groups.length ? groups : sizes })
       )
         return [];
-      return [{ key, hash, device, mask, focus, groups, order, sizes } as const];
+      const indices = groups.flat();
+      if (new Set(indices).size !== indices.length) return [];
+      return [{ key, hash, device, mask, focus, groups, order, sizes, indices } as const];
     })
     .toSorted((a, b) => a.order - b.order);
 }
@@ -262,31 +271,40 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
   const prior = pendingEdits(ratios);
   const order = (prior.at(-1)?.order ?? 0) + 1;
   const layout = [...splits(tab.root).values()];
-  // A focus-only record carries the first split's shares, but no groups
-  // to resize. Never apply its provisional measurements as an edit.
+  const matching = prior.filter(
+    (old) =>
+      old.hash === hash &&
+      JSON.stringify(old.mask) === JSON.stringify(hidden) &&
+      old.indices.every((i) => ids[i]),
+  );
+  const lastChoice = matching.findLast((old) => typeof old.focus === "number" && ids[old.focus]);
+  // A focus-only record has no groups to resize. Reuse a stored vector to
+  // satisfy the native bounds even if the only visible pane is a placeholder.
+  const saveChoice = (focus: number, chosenAt: number) => {
+    for (const old of matching) if (!old.groups.length) delete ratios[old.key];
+    const shape = JSON.stringify([hidden, focus, [], chosenAt]);
+    ratios[`${hash}:${shape}:desktop:0`] = [...Object.values(waiting.sizes)[0]!];
+  };
+  if (selected && !edited.size) saveChoice(ids.indexOf(selected), order);
   for (const device of classes) {
     for (const [i, { node }] of layout.entries()) {
       const edit = edited.get(editKey(device, node));
-      if (!edit && !(selected && !edited.size && i === 0 && device === "desktop")) continue;
-      const groups = edit
-        ? node.children.map((child) => paneIds(child).map((id) => ids.indexOf(id)))
-        : [];
-      let focus: unknown = selected ? ids.indexOf(selected) : [];
-      for (const old of prior) {
-        if (
-          old.hash !== hash ||
-          old.device !== device ||
-          JSON.stringify(old.mask) !== JSON.stringify(hidden) ||
-          JSON.stringify(old.groups) !== JSON.stringify(groups)
-        )
+      if (!edit) continue;
+      const groups = node.children.map((child) => paneIds(child).map((id) => ids.indexOf(id)));
+      for (const old of matching) {
+        if (old.device !== device || JSON.stringify(old.groups) !== JSON.stringify(groups))
           continue;
-        if (!selected && typeof old.focus === "number") focus = old.focus;
         delete ratios[old.key];
       }
+      const focus = selected ? ids.indexOf(selected) : [];
       const shape = JSON.stringify([hidden, focus, groups, order]);
-      ratios[`${hash}:${shape}:${device}:${i}`] = [...(edit?.sizes ?? node.sizes)];
+      ratios[`${hash}:${shape}:${device}:${i}`] = [...edit.sizes];
     }
   }
+  // Replacing the resize that carried a choice must neither erase that
+  // choice nor promote it past a newer choice from another projection.
+  if (!selected && typeof lastChoice?.focus === "number" && !ratios[lastChoice.key])
+    saveChoice(lastChoice.focus, lastChoice.order);
   // The native workspace validator discards *all* records above this bound.
   if (Object.keys(ratios).length > 30)
     throw new Error("Too many pending window sizes. Save again after the sessions finish opening.");
@@ -301,7 +319,9 @@ async function verifiedEdits(tab: Tab, waiting: PendingLayout, windowKey: Window
     records.map(async (record) => {
       const { projection, later } = visiblePanes(tab, waiting.expansions, windowKey, record.mask);
       const { ids, hash } = await projection;
-      return hash === record.hash ? { record, ids, later } : undefined;
+      return hash === record.hash && record.indices.every((i) => ids[i])
+        ? { record, ids, later }
+        : undefined;
     }),
   );
   for (const match of matches) {
@@ -309,9 +329,7 @@ async function verifiedEdits(tab: Tab, waiting: PendingLayout, windowKey: Window
     const { record, ids, later } = match;
     const { focus, groups, device } = record;
     if (typeof focus === "number" && ids[focus]) focused = ids[focus];
-    if (!groups.length || groups.some((group) => !group.length)) continue;
-    const indices = groups.flat();
-    if (new Set(indices).size !== indices.length || indices.some((i) => !ids[i])) continue;
+    if (!groups.length) continue;
     const children = groups.map((group) => group.map((i) => ids[i]!));
     const sizes = [...record.sizes];
     // Split a placeholder's share only between its own returning windows.

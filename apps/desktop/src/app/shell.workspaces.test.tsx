@@ -133,7 +133,7 @@ function fallbackShares(a: number, b: number) {
   return [a / 2, a / 2, b].map((share) => expect.closeTo((100 * share) / (a + b)));
 }
 
-async function twoSessions(delayed: string, selection: string, historyControl = false) {
+async function sessionWorkspace(delayed: string, selection: string) {
   fakeRuntimeControls.reset();
   const hosts = fakeHosts();
   const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
@@ -146,23 +146,28 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
   };
   fakeRuntimeControls.add(host, other);
   const received: [number, string][] = [];
-  let release!: () => void;
-  const hold = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let reopening = false;
+  let hold: Promise<void> | undefined;
+  const delayNext = () => {
+    let release!: () => void;
+    hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return release;
+  };
   const app = shell(
     hosts,
     {
       ...fakeSessions,
       async open(spec, size, events) {
         if (
-          reopening &&
+          hold &&
           spec.kind === "runtime" &&
           spec.control === undefined &&
           spec.key.runtimeId === delayed
         ) {
-          await hold;
+          const pending = hold;
+          hold = undefined;
+          await pending;
           if (selection === "failed") fakeRuntimeControls.end(host, delayed);
           if (selection === "changed")
             fakeRuntimeControls.add(host, {
@@ -188,6 +193,37 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
   const store = fakeWorkspace();
   await app.savedWorkspaces.restoreWorkspace(store);
   const view = await render(<Root shell={app} />);
+  const pane = (index: number) => ws.terminal(paneIds(ws.activeTab!.root)[index]!)!;
+  const openLatest = async () => {
+    const latest = (await store.listNamed()).at(-1)!;
+    app.savedWorkspaces.setWorkspaceAction("open");
+    expect(await app.savedWorkspaces.openNamedWorkspace(latest.id)).toBe(true);
+    app.savedWorkspaces.setWorkspaceAction(undefined);
+  };
+  const checkInput = async (expected: number) => {
+    await vi.waitFor(() => {
+      expect(app.activeController()?.getStatus().kind).toBe("running");
+      expect(app.activeController()?.inputLocked).toBe(false);
+      expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
+    });
+    await userEvent.keyboard("x");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(received).toEqual([
+        [expected, "x"],
+        [expected, "\r"],
+      ]),
+    );
+    await vi.waitFor(() =>
+      expect(app.activeController()?.screenSnapshot()).toContain("x: command not found"),
+    );
+  };
+  return { app, ws, store, view, pane, received, delayNext, openLatest, checkInput, host, other };
+}
+
+async function twoSessions(delayed: string, selection: string, historyControl = false) {
+  const fixture = await sessionWorkspace(delayed, selection);
+  const { app, ws, pane, host, other } = fixture;
   const runtime = (runtimeId: string, witness: number) => ({
     kind: "runtime" as const,
     hostId: host,
@@ -207,10 +243,13 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
     },
     HOME_TERMINAL,
   );
-  const pane = (index: number) => ws.terminal(paneIds(ws.activeTab!.root)[index]!)!;
   await vi.waitFor(() => {
     expect(pane(2).getStatus().kind).toBe("running");
-    expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([1, 2, pty ? undefined : 3]);
+    expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([
+      1,
+      2,
+      selection === "unchanged PTY" ? undefined : 3,
+    ]);
   });
   const tab = ws.activeTab!;
   const desktop = historyControl ? [23, 54, 23] : [20, 30, 50];
@@ -221,8 +260,7 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
   ws.setLayoutClass("desktop");
   ws.focusPane(paneIds(tab.root)[1]!);
   await app.savedWorkspaces.saveNamedWorkspace("Two sessions");
-  reopening = true;
-  return { app, ws, store, view, pane, received, release, host, other, desktop, phone };
+  return { ...fixture, release: fixture.delayNext(), desktop, phone };
 }
 
 describe("named workspaces", () => {
@@ -1236,6 +1274,132 @@ describe("named workspaces", () => {
   );
 
   it.each([
+    [1, 0, "desktop"],
+    [0, 1, "desktop"],
+    [1, 0, "phone"],
+    [0, 1, "phone"],
+    [0, 0, "desktop"],
+    [0, 0, "phone"],
+  ] as const)(
+    "keeps focus from window %i to %i through a later %s resize-only copy (#916)",
+    async (first, last, device) => {
+      const { app, ws, pane, view, delayNext, release, openLatest, checkInput, desktop, phone } =
+        await twoSessions("$1", "saved");
+      const savePending = async (
+        name: string,
+        resume: () => void,
+        choice: number | undefined,
+        sizes?: number[],
+      ) => {
+        try {
+          await openLatest();
+          await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(2));
+          expect(pane(2).getStatus().kind).toBe("starting");
+          if (choice !== undefined) await view.getByTestId("terminal-host").nth(choice).click();
+          if (sizes) {
+            ws.setLayoutClass(device);
+            ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, sizes);
+          }
+          await app.savedWorkspaces.saveNamedWorkspace(name);
+        } finally {
+          resume();
+        }
+        await vi.waitFor(() => {
+          expect(pane(2).getStatus().kind).toBe("running");
+          expect(app.activeController()?.tmuxPane).toBe((choice ?? last) + 1);
+        });
+        ws.setLayoutClass("desktop");
+      };
+      const final = [32, 41, 27];
+      await savePending("First choice and resize", release, first, [25, 35, 40]);
+      // Without a second choice the replaced resize carries the only selection.
+      if (first !== last) await savePending("New choice", delayNext(), last);
+      await savePending("Resize only", delayNext(), undefined, final);
+      await openLatest();
+      await vi.waitFor(() => expect(pane(2).getStatus().kind).toBe("running"));
+      await checkInput(last + 1);
+      expect(widths(app)).toEqual(device === "desktop" ? final : desktop);
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual(device === "phone" ? final : phone);
+      const opens = first === last ? 4 : 5;
+      expect(attaches().filter((a) => a === "attach $0")).toHaveLength(opens);
+      expect(attaches().filter((a) => a === "attach $1")).toHaveLength(opens);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["clicked", 1],
+    ["untouched", 2],
+  ] as const)(
+    "reopens a copy of one %s placeholder on the chosen window (#916)",
+    async (action, expected) => {
+      const { app, ws, view, host, pane, delayNext, openLatest, checkInput } =
+        await sessionWorkspace("$0", "saved");
+      const key = { instance: fakeRuntimeControls.instance(host), runtimeId: "$0" };
+      app.tabs.attachRuntimeSession(host, key, 1_700_000_100);
+      await vi.waitFor(() => expect(pane(1).getStatus().kind).toBe("running"));
+      const tab = ws.activeTab!;
+      ws.resize(tab.id, tab.root.id, [37, 63]);
+      ws.setLayoutClass("phone");
+      ws.resize(tab.id, tab.root.id, [72, 28]);
+      ws.setLayoutClass("desktop");
+      ws.focusPane(paneIds(tab.root)[1]!);
+      await app.savedWorkspaces.saveNamedWorkspace("Two windows");
+      const release = delayNext();
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(0).getStatus().kind).toBe("starting"));
+        expect(ws.activeTab!.root.kind).toBe("pane");
+        if (action === "clicked") await view.getByTestId("terminal-host").click();
+        await app.savedWorkspaces.saveNamedWorkspace("Before attach");
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => {
+        expect(widths(app)).toEqual([37, 63]);
+        expect(app.activeController()?.tmuxPane).toBe(expected);
+      });
+      await openLatest();
+      await vi.waitFor(() => expect(widths(app)).toEqual([37, 63]));
+      await checkInput(expected);
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual([72, 28]);
+      expect(attaches()).toEqual(["attach $0", "attach $0", "attach $0"]);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
+    ["duplicate", [[0], [0], [2]], 2],
+    ["empty", [[0], [], [2]], 2],
+    ["out-of-range", [[0], [1], [3]], 2],
+    ["valid", [[0], [1], [2]], 3],
+  ] as const)(
+    "checks %s pane ranks before applying pending focus (#916)",
+    async (_, groups, expected) => {
+      const { app, ws, store, release, openLatest, checkInput, desktop, phone } = await twoSessions(
+        "$1",
+        "saved",
+      );
+      release();
+      const { workspace } = await store.loadNamed((await store.listNamed())[0]!.id);
+      const ratios = workspace.tabs.at(-1)!.windowRatios!;
+      // A previously saved combined record chooses B and resizes the row.
+      const hash = Object.keys(ratios)[0]!.split(":")[0];
+      const edited = [25, 35, 40];
+      ratios[`${hash}:${JSON.stringify([[], 2, groups, 1])}:desktop:0`] = edited;
+      await store.saveNamed("With pending edit", workspace);
+      await openLatest();
+      await checkInput(expected);
+      expect(widths(app)).toEqual(expected === 3 ? edited : desktop);
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual(phone);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
     ["$1", "saved", "none", 2],
     ["$1", "first", "none", 1],
     ["$1", "second", "none", 2],
@@ -1252,8 +1416,20 @@ describe("named workspaces", () => {
     "reopens a copy saved during delayed tmux %s (%s, %s, #916)",
     async (delayed, selection, resize, expected) => {
       const missing = resize === "before failure";
-      const { app, ws, store, view, pane, received, release, host, other, desktop, phone } =
-        await twoSessions(delayed, selection, missing);
+      const {
+        app,
+        ws,
+        store,
+        view,
+        pane,
+        received,
+        release,
+        host,
+        other,
+        desktop,
+        phone,
+        checkInput,
+      } = await twoSessions(delayed, selection, missing);
       const { savedWorkspaces: saved } = app;
       const [first] = await store.listNamed();
       const original = await store.loadNamed(first!.id);
@@ -1312,22 +1488,8 @@ describe("named workspaces", () => {
         });
       ws.setLayoutClass("desktop");
       await open(copy!.id);
-      await vi.waitFor(() => {
-        expect(pane(2).getStatus().kind).toBe("running");
-        expect(app.activeController()?.inputLocked).toBe(false);
-        expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
-      });
-      await userEvent.keyboard("x");
-      await userEvent.keyboard("{Enter}");
-      await vi.waitFor(() =>
-        expect(received).toEqual([
-          [expected, "x"],
-          [expected, "\r"],
-        ]),
-      );
-      await vi.waitFor(() =>
-        expect(app.activeController()?.screenSnapshot()).toContain("x: command not found"),
-      );
+      await vi.waitFor(() => expect(pane(2).getStatus().kind).toBe("running"));
+      await checkInput(expected);
       const restored = collapsed ? [23, 23, 54] : sizes;
       expect(widths(app)).toEqual(
         changed ? fallbackShares(25, 40) : edited && resize !== "phone" ? restored : desktop,
