@@ -117,9 +117,10 @@ assert field(step("Check the app and helper are signed"), "if") == "env.SIGNED =
 # The composite action refuses anything but a pushed v* tag by itself.
 action = (Path(__file__).resolve().parents[1] / ".github/actions/signpath/action.yml").read_text(encoding="utf-8")
 assert "$env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF_TYPE -ne 'tag'" in action
-# It checks what SignPath returned with check-signed.ps1 before
-# uploading it: the files sent, as downloaded, against the files back
-# from SignPath, for the publisher input.
+# It checks what SignPath returned with check-signed.ps1, which
+# ci/test-check-signed.ps1 runs in CI, before uploading it: the files
+# sent, as downloaded, against the files back from SignPath, for the
+# publisher input.
 verify = action.split("    - name: Check the signed files\n", 1)[1].split("\n    - ", 1)[0]
 assert "PUBLISHER: ${{ inputs.publisher }}" in verify
 assert "& (Join-Path $env:GITHUB_ACTION_PATH 'check-signed.ps1')" in verify
@@ -137,6 +138,8 @@ assert "if:" not in find and "continue-on-error" not in find
 assert action.index("name: Find the signed-file check") < action.index("signpath/github-action-submit-signing-request@")
 assert action.index("name: Check the signed files") < action.index("actions/upload-artifact@")
 assert "path: ${{ runner.temp }}/signpath/signed" in action.split("actions/upload-artifact@", 1)[1]
+ci = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+assert "run: ./ci/test-check-signed.ps1" in ci.split("\n  signed-files:\n", 1)[1]
 # The signed Windows installers reach the bundle folder that is uploaded,
 # verified and attached like every other bundle.
 publish_job = flow.split("\n  sign:\n")[1]
