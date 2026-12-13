@@ -12,6 +12,7 @@ import {
   countLabel,
   escapeTerm,
   firstEndingFrom,
+  searchLines,
 } from "./find.ts";
 import { LineIndex, linePlaces, runsOf } from "./find-index.ts";
 import { type FromFinder, FinderCore, type ToFinder } from "./find-worker-core.ts";
@@ -234,6 +235,19 @@ describe("searching a terminal's lines", () => {
     expect(bottom.hits.at(-1)).toMatchObject({ row: 119, start: 99 });
     expect(bottom.currentHit).toMatchObject({ row: 110, start: 0 });
     expect([bottom.coversFrom, bottom.coversTo]).toEqual([60, Number.MAX_SAFE_INTEGER]);
+  });
+
+  it("counts no row as held that a match let go of reaches", () => {
+    // Before row 4, room for one: the match on rows 1 and 2 is let go of, and row 3's held.
+    const held = [
+      { start: 0, breaks: [], text: "ba" },
+      { start: 1, breaks: [3], text: "xxba" },
+      { start: 3, breaks: [], text: "ba" },
+      { start: 4, breaks: [], text: "ba" },
+    ];
+    const found = searchLines(held, 0, /ba/gu, EVERYWHERE, { row: 4 }, 4, 2);
+    expect(found.hits.map((hit) => hit.row)).toEqual([3, 4]);
+    expect([found.before, found.coversFrom]).toEqual([2, 3]);
   });
 
   it("steps from a place past the matches held, round past both ends, holding those around", async () => {

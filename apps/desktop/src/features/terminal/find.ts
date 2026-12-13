@@ -206,6 +206,7 @@ class Held {
   readonly #after: FindHit[] = [];
   #room = -1;
   #dropped = 0;
+  /** The last row any match let go of ends on. */
   #droppedRow = -1;
   #unheldRow: number | undefined;
 
@@ -214,17 +215,20 @@ class Held {
     this.#half = Math.floor(max / 2);
   }
 
-  /** Takes the next match; `centred` once the centre is reached. False once no more are held. */
-  add(make: () => FindHit, row: number, centred: boolean): boolean {
+  /**
+   * Takes the next match, which starts on `row` and ends on `lastRow`;
+   * `centred` once the centre is reached. False once no more are held.
+   */
+  add(make: () => FindHit, row: number, lastRow: number, centred: boolean): boolean {
     if (this.#room < 0 && centred) this.#room = this.#max - this.#ring.length;
     if (this.#room < 0) {
       if (this.#half === 0) {
         this.#dropped += 1;
-        this.#droppedRow = row;
+        this.#droppedRow = Math.max(this.#droppedRow, lastRow);
       } else if (this.#ring.length < this.#half) {
         this.#ring.push(make());
       } else {
-        this.#droppedRow = this.#ring[this.#head]?.row ?? row;
+        this.#droppedRow = Math.max(this.#droppedRow, this.#ring[this.#head]?.lastRow ?? lastRow);
         this.#ring[this.#head] = make();
         this.#head = (this.#head + 1) % this.#half;
         this.#dropped += 1;
@@ -244,7 +248,7 @@ class Held {
     return {
       hits: [...ring.slice(this.#head), ...ring.slice(0, this.#head), ...this.#after],
       before: this.#dropped,
-      // A row whose matches were partly let go of is not covered.
+      // A row a match let go of reaches is not covered.
       coversFrom: this.#dropped > 0 ? this.#droppedRow + 1 : 0,
       coversTo: this.#unheldRow === undefined ? Number.MAX_SAFE_INTEGER : this.#unheldRow - 1,
     };
@@ -295,7 +299,7 @@ export function searchLines(
       current = index;
       currentHit = make();
     }
-    held.add(make, row, around === undefined ? reached : row >= around);
+    held.add(make, row, rowAt(line, end - 1), around === undefined ? reached : row >= around);
     return true;
   });
   let page = held.page();
@@ -317,7 +321,12 @@ export function searchLines(
     eachMatch(lines, first, pattern, range, (line, start, end) => {
       const at = index;
       index += 1;
-      return held.add(() => hitOf(line, start, end), rowAt(line, start), at >= current);
+      return held.add(
+        () => hitOf(line, start, end),
+        rowAt(line, start),
+        rowAt(line, end - 1),
+        at >= current,
+      );
     });
     page = held.page();
   }
