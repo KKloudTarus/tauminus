@@ -24,7 +24,7 @@ export type ToFinder =
       readonly reset: boolean;
       /** Drop the lines that start before this row: the scrollback trimmed them. */
       readonly dropBefore: number;
-      /** Drop the lines that start at this row or after: they are read again. */
+      /** Replace rows from here on, including the tail of a line that crosses this row. */
       readonly dropFrom: number;
       /** Lines to add at the end, in order. */
       readonly lines: readonly IndexedLine[];
@@ -116,7 +116,25 @@ export class FinderCore {
       this.#first += 1;
     }
     lines.length = Math.max(this.#first, lineAtOrAfter(lines, this.#first, message.dropFrom));
-    for (const line of message.lines) lines.push(line);
+    // A replacement beginning inside a wrapped line retains its prefix.
+    // Join here so anchors, lookaround and matches see the whole line,
+    // without sending scrollback text from the page again on each write.
+    const prior = lines.length > this.#first ? lines.at(-1) : undefined;
+    const rows = message.dropFrom - (prior?.start ?? 0);
+    const offset = prior?.breaks[rows - 1];
+    for (const line of message.lines) {
+      if (prior && offset !== undefined && line.start === message.dropFrom) {
+        const breaks = prior.breaks.slice(0, rows);
+        for (const end of line.breaks) breaks.push(offset + end);
+        lines[lines.length - 1] = {
+          start: prior.start,
+          breaks,
+          text: prior.text.slice(0, offset) + line.text,
+        };
+      } else {
+        lines.push(line);
+      }
+    }
     if (this.#first >= COMPACT_AT && this.#first * 2 >= lines.length) {
       this.#lines = lines.slice(this.#first);
       this.#first = 0;

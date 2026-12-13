@@ -1124,6 +1124,7 @@ export class TerminalController {
         this.#bufferText(command.line, x, until ? until.line : command.line + 1),
     });
     this.find = new TerminalFind(this.terminal, {
+      hasStickyHeader: () => this.stickyBlock() !== undefined,
       pickBlock: () => this.#findBlock(),
       // From the typed command to where the shell said it ended, as Copy takes them.
       blockRange: (id) => {
@@ -3473,10 +3474,7 @@ export class TerminalController {
     const fromTerminal =
       !this.find.state.open || this.terminal.element?.contains(document.activeElement) === true;
     const selected = fromTerminal ? this.terminal.getSelection() : "";
-    const taken =
-      selected && !/[\r\n]/u.test(selected) && selected.length <= MAX_FIND_SELECTION
-        ? selected
-        : undefined;
+    const taken = selected && !/[\r\n]/u.test(selected) ? selected : undefined;
     // In regular-expression mode the selection is found as it reads.
     this.find.open(taken && this.find.state.regex ? escapeTerm(taken) : taken);
   }
@@ -4595,6 +4593,21 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     feed.dispose();
     const next = buffer.baseY + buffer.cursorY;
     if (physical.isDisposed) return;
+    // A prompt can fill the last cell, or leave one cell before a wide
+    // glyph. At OSC 133 B the command has not wrapped yet. Once printed,
+    // keep its physical marker on the first command cell before a trim.
+    if (
+      column >= cols - 1 &&
+      buffer.getLine(physical.line + 1)?.isWrapped &&
+      column >= width(physical.line)
+    ) {
+      const wrapped = term.registerMarker(physical.line + 1 - next);
+      if (wrapped) {
+        if (physical !== origin) physical.dispose();
+        physical = wrapped;
+        column = 0;
+      }
+    }
     const cells = cellsUntil(physical.line, next);
     if (cells === undefined || cells < column) return;
     const after = term.registerMarker(0);
@@ -4661,8 +4674,6 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
   };
 }
 
-/** A selection longer than this is not taken as the term to find. */
-const MAX_FIND_SELECTION = 200;
 const HEX_COLOUR = /^#[0-9a-f]{6}$/iu;
 
 /** The find's colours from the pane's tokens; `undefined` while it has none to read. */

@@ -57,11 +57,6 @@ export interface CellRun {
   readonly width: number;
 }
 
-/**
- * A logical line is cut after this many UTF-16 units and goes on as a new
- * one: a match across the cut is missed, a megabyte of one line is not.
- */
-const MAX_LINE_UNITS = 1024 * 1024;
 /** Dropped lines are let go of once there are this many and they are half the list. */
 const COMPACT_AT = 4096;
 /** Anything past printable ASCII, which is NFC already. */
@@ -89,7 +84,7 @@ export class LineIndex {
   #mutableFrom = 0;
   // Keep the worker's row offsets for wrapped lines so a redraw can skip offscreen text.
   #starts: number[] = [];
-  #breaks: (readonly number[] | undefined)[] = [];
+  #breaks: (number[] | undefined)[] = [];
   #lengths: number[] = [];
   #first = 0;
 
@@ -197,10 +192,12 @@ export class LineIndex {
       }
       this.#first += 1;
     }
-    // From the line that holds the last screen's top: a line wrapped onto it begins above.
+    // A wrapped line can span the whole scrollback. Keep its immutable
+    // prefix on both sides and replace only the rows from the screen on.
+    // If a redraw removed the wrap itself, read both pieces afresh.
     let from = Math.max(this.#mutableFrom, trimmed);
     const holding = this.#lineBefore(from);
-    if (holding >= 0) {
+    if (holding >= 0 && !buffer.getLine(from - trimmed)?.isWrapped) {
       const start = this.#starts[holding] ?? 0;
       if (start + (this.#breaks[holding]?.length ?? 0) >= from) from = start;
     }
@@ -273,15 +270,26 @@ export class LineIndex {
       const breaks: number[] = [];
       let text = rowText(buffer.getLine(at));
       at += 1;
-      while (at < buffer.length && text.length < MAX_LINE_UNITS && buffer.getLine(at)?.isWrapped) {
+      while (at < buffer.length && buffer.getLine(at)?.isWrapped) {
         breaks.push(text.length);
         text += rowText(buffer.getLine(at));
         at += 1;
       }
       lines.push({ start: first + trimmed, breaks, text });
-      this.#starts.push(first + trimmed);
-      this.#breaks.push(breaks.length ? breaks : undefined);
-      this.#lengths.push(text.length);
+      const prior = this.#starts.length - 1;
+      const kept = first === row && prior >= this.#first ? this.#breaks[prior] : undefined;
+      const rows = first + trimmed - (this.#starts[prior] ?? 0);
+      const offset = kept?.[rows - 1];
+      if (kept && offset !== undefined) {
+        kept.length = rows;
+        for (const end of breaks) kept.push(offset + end);
+        this.#lengths[prior] = offset + text.length;
+      } else {
+        this.#starts.push(first + trimmed);
+        // Future refreshes can edit our offsets without mutating the sync message.
+        this.#breaks.push(breaks.length ? breaks.slice() : undefined);
+        this.#lengths.push(text.length);
+      }
     }
     return lines;
   }

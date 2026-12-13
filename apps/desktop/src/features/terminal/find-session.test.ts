@@ -668,6 +668,30 @@ describe("a terminal's find", () => {
     expect(runner.searches()).toBe(searches);
   });
 
+  it("waits for the final grid through two resizes and a stale worker reply", async () => {
+    const { term, find, runner, write, live } = setup();
+    await write("hit " + "x".repeat(26) + "\r\nhit two\r\nhit three\r\n");
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.count).toBe(3));
+    find.step(1);
+    runner.hold();
+    term.resize(20, 10);
+    find.step(1);
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    find.step(1);
+    term.resize(15, 10);
+    find.step(-1);
+    runner.release();
+    expect(find.state.index).toBe(1);
+    expect(live()).toHaveLength(0);
+    await vi.waitFor(() => expect(find.state.spoken).toBe("3 of 3"));
+    const active = () =>
+      live().find((item) => item.backgroundColor === COLOURS.active)?.marker.line;
+    expect(active()).toBe(3);
+    find.step(1);
+    expect(active()).toBe(0);
+  });
+
   it("keeps the current match when a narrower pane rewraps the lines", async () => {
     const { term, find, write } = setup({ cols: 40, rows: 10 });
     await write(

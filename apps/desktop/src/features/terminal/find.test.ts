@@ -330,6 +330,49 @@ async function follows(term: Terminal, steps: readonly string[]): Promise<string
 }
 
 describe("the index", () => {
+  it("refreshes only the mutable rows of a wrapped line spanning scrollback", async () => {
+    const term = terminal(128, 12, 10_000);
+    await write(term, "x".repeat(1_048_573) + "needle");
+    const { index, core, search } = indexed(term);
+    const hit = { row: 8191, lastRow: 8192, at: 125, start: 1_048_573, end: 1_048_579 };
+    expect(search("needle").currentHit).toMatchObject(hit);
+    expect(search("(?<=x)nee(?:dle)$", { regex: true }).currentHit).toMatchObject(hit);
+    const firstMutable = term.buffer.active.baseY;
+    await write(term, "more");
+    const sync = index.refresh();
+    expect(sync.lines.reduce((total, line) => total + line.text.length, 0)).toBeLessThanOrEqual(
+      term.rows * term.cols,
+    );
+    core.handle(sync, () => {});
+    expect(search("needle").currentHit).toMatchObject(hit);
+    const boundary = firstMutable * term.cols;
+    expect(search("x{4}needlemore$", { regex: true }).currentHit?.start).toBe(1_048_569);
+    expect(
+      search("x{128}", { regex: true }, { key: { row: firstMutable } }).currentHit?.start,
+    ).toBe(boundary);
+    expect(lines(core)).toEqual(lines(indexed(term).core));
+  });
+
+  it("joins the refreshed tail after a trim splits the same wrapped line", async () => {
+    const term = terminal(10, 3, 3);
+    await write(term, "x".repeat(27) + "needle" + "y".repeat(25));
+    const { index, core, search } = indexed(term);
+    await write(term, "\r\nnext");
+    const sync = index.refresh();
+    expect(sync.dropBefore).toBe(1);
+    expect(sync.dropFrom).toBe(3);
+    core.handle(sync, () => {});
+    expect(search("(?<=x)needle(?=y)", { regex: true }).currentHit).toMatchObject({
+      line: 1,
+      row: 2,
+      lastRow: 3,
+      start: 17,
+      end: 23,
+    });
+    expect(search("nee$|^dle", { regex: true }).total).toBe(0);
+    expect(index.line(1)).toEqual(indexed(term).index.line(0));
+  });
+
   it("reads only the rows from the last screen's top again as output comes", async () => {
     const term = terminal(20, 5, 1000);
     const problems = await follows(term, [

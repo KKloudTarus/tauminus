@@ -68,6 +68,8 @@ export interface FindTerminal extends IndexTerminal {
 
 /** What a find needs from its pane besides the terminal. */
 interface FindPane {
+  /** The command header covers the whole first row, even left of the bar. */
+  hasStickyHeader?(): boolean;
   /** The block "In this command" takes now, by id: none on the alternate screen. */
   pickBlock(): number | undefined;
   /**
@@ -181,6 +183,8 @@ interface Inflight {
   readonly mode: Mode;
   readonly announce: boolean;
   readonly epoch: number;
+  /** This grid changed while the search was still running. */
+  resized?: boolean;
   /** The absolute row the matches it holds are around; `undefined` around the current one. */
   readonly around: number | undefined;
   /** The steps taken among the matches held when it was asked for. */
@@ -249,7 +253,15 @@ export class TerminalFind {
    * keeps, and on its own first row, which a trim of the rows above keeps;
    * and its offset in each.
    */
-  #anchor: { marker: IMarker; start: number; row: IMarker | undefined; at: number } | undefined;
+  #anchor:
+    | {
+        marker: IMarker;
+        start: number;
+        row: IMarker | undefined;
+        at: number;
+        tail: { after: IMarker; units: number } | undefined;
+      }
+    | undefined;
   /** The block "In this command" took. */
   #block: number | undefined;
   #drawn: Drawn[] = [];
@@ -387,6 +399,8 @@ export class TerminalFind {
     // the step waits for it. Typed, then Enter before the pause ended: the search runs now.
     const searching = this.#inflight;
     if (
+      this.#resizeTimer !== undefined ||
+      (searching && (searching.resized || searching.epoch !== this.#hitsEpoch)) ||
       this.#typingTimer !== undefined ||
       this.#hitsGen !== this.#gen ||
       (searching?.announce === true && searching.gen === this.#gen) ||
@@ -554,12 +568,21 @@ export class TerminalFind {
    */
   #resized(): void {
     this.#clear();
+    // A drag back to the old width can still have trimmed rows. Keep the
+    // current markers until a reply for the new grid can replace them.
+    this.#index.invalidate();
+    const search = this.#inflight;
+    if (search) search.resized = true;
+    if (search?.announce && search.gen === this.#gen) {
+      this.#queued = { mode: search.mode, announce: true };
+    }
     clearTimeout(this.#searchTimer);
     this.#searchTimer = undefined;
     clearTimeout(this.#resizeTimer);
     this.#resizeTimer = setTimeout(() => {
       this.#resizeTimer = undefined;
-      this.#search("keep", false);
+      if (this.#queued) this.#next();
+      else this.#search("keep", false);
     }, this.#resizeMs);
   }
 
@@ -593,7 +616,7 @@ export class TerminalFind {
       this.#resumeView ||= announce;
       return;
     }
-    if (this.#inflight) {
+    if (this.#inflight || this.#resizeTimer !== undefined) {
       // One at a time: the newest waits, and one for the user wins over one for output.
       const queued = this.#queued;
       this.#queued = {
@@ -691,7 +714,7 @@ export class TerminalFind {
     this.#inflight = undefined;
     this.#lastSearch = performance.now();
     this.#searchCost = this.#lastSearch - inflight.posted;
-    if (inflight.gen === this.#gen && this.#state.open) {
+    if (inflight.gen === this.#gen && this.#state.open && !inflight.resized) {
       if (inflight.mode === "keep" && inflight.steps !== this.#steps) {
         // A step came after it was asked for, from the current match then: it runs again
         // from the one the step reached.
@@ -808,8 +831,14 @@ export class TerminalFind {
       const marker = this.#term.registerMarker(hit.line - trimmed - cursor);
       const row =
         hit.row === hit.line ? undefined : this.#term.registerMarker(hit.row - trimmed - cursor);
-      if (marker) this.#anchor = { marker, start: hit.start, row, at: hit.at };
-      else row?.dispose();
+      if (marker) {
+        const line = this.#index.line(hit.line);
+        const next = hit.line - trimmed + (line?.rows ?? 0);
+        const after =
+          line && next < buffer.length ? this.#term.registerMarker(next - cursor) : undefined;
+        const tail = after && line ? { after, units: line.length - hit.start } : undefined;
+        this.#anchor = { marker, start: hit.start, row, at: hit.at, tail };
+      } else row?.dispose();
     }
     this.#set({ index });
   }
@@ -837,6 +866,15 @@ export class TerminalFind {
     if (!anchor) return undefined;
     if (!anchor.marker.isDisposed)
       return { line: anchor.marker.line + trimmed, start: anchor.start };
+    // A narrower grid can trim a prefix and move the hit off its old row
+    // in one resize. The next hard break still bounds the surviving text.
+    const tail = anchor.tail;
+    if (tail && !tail.after.isDisposed) {
+      const first = this.#index.line(trimmed);
+      if (first && first.rows === tail.after.line && first.length >= tail.units) {
+        return { line: trimmed, start: first.length - tail.units };
+      }
+    }
     if (anchor.row && !anchor.row.isDisposed)
       return { row: anchor.row.line + trimmed, at: anchor.at };
     return undefined;
@@ -845,6 +883,7 @@ export class TerminalFind {
   #dropAnchor(): void {
     this.#anchor?.marker.dispose();
     this.#anchor?.row?.dispose();
+    this.#anchor?.tail?.after.dispose();
     this.#anchor = undefined;
   }
 
@@ -862,13 +901,15 @@ export class TerminalFind {
     const last = hit.lastRow - trimmed;
     const top = buffer.viewportY;
     const bottom = top + this.#term.rows - 1;
-    if (first >= top && last <= bottom) {
+    const underHeader = first === top && this.#pane.hasStickyHeader?.();
+    if (!underHeader && first >= top && last <= bottom) {
       const cover = this.#cover?.();
       if (!cover || first - top >= cover.rows) return;
       const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
       if (!coveredCells(runs, top, cover, false)) return;
     }
-    this.#term.scrollToLine(Math.max(0, first - Math.floor(this.#term.rows / 3)));
+    const inset = Math.min(this.#term.rows - 1, Math.max(1, Math.floor(this.#term.rows / 3)));
+    this.#term.scrollToLine(Math.max(0, first - inset));
   }
 
   /** Prefer the top. In a short pane a wrapped match can reach both sites. */

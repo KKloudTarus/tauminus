@@ -156,7 +156,7 @@ function delayResult() {
 }
 
 /** A marked command with a wrapping prompt and output that shares the next prompt's row. */
-async function promptBlock(prefix: string, rows: number, scrollback: number) {
+async function promptBlock(prefix: string, rows: number, scrollback: number, typed = "echo hit") {
   const { controller, show, copied } = await pane();
   await settled(controller);
   const { terminal, find } = controller;
@@ -165,7 +165,7 @@ async function promptBlock(prefix: string, rows: number, scrollback: number) {
   const prompt = PROMPT.replace("$ ", prefix + "$ ");
   const output = "x".repeat(22) + "needle";
   await show(
-    prompt + "echo hit\r\n\u001b]133;C\u0007" + output + "\u001b]133;D;0\u0007" + PROMPT + "\r\n",
+    prompt + typed + "\r\n\u001b]133;C\u0007" + output + "\u001b]133;D;0\u0007" + PROMPT + "\r\n",
   );
   const id = controller.copyTarget!.id;
   find.open("");
@@ -173,13 +173,13 @@ async function promptBlock(prefix: string, rows: number, scrollback: number) {
   const check = async () => {
     await controller.copyBlock(id, "command");
     await controller.copyBlock(id, "output");
-    expect(copied.splice(0)).toEqual(["echo hit", output]);
+    expect(copied.splice(0)).toEqual([typed, output]);
     expect(find.state.scoped).toBe(true);
     find.setQuery({ term: "pp", regex: true });
     await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
-    find.setQuery({ term: "^echo hit$" });
+    find.setQuery({ term: "^" + typed + "$" });
     await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
-    find.setQuery({ term: "(?<=\\$ )echo hit" });
+    find.setQuery({ term: "(?<=\\$ )" + typed });
     await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
     find.setQuery({ term: "needle" });
     await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
@@ -192,10 +192,64 @@ async function promptBlock(prefix: string, rows: number, scrollback: number) {
     expect(await controller.copyBlock(id, "output")).toBe("blank");
     expect(copied).toEqual([]);
   };
-  return { terminal, show, check, expired };
+  return { terminal, find, show, check, expired };
 }
 
 describe("Find with real worker replies and xterm cells (#910)", () => {
+  it("finds a literal and a regex across the old 1 Mi unit cut in one wrapped line", async () => {
+    const { controller, show, count, field } = await pane();
+    await settled(controller);
+    const { terminal, find } = controller;
+    terminal.resize(128, 12);
+    await new Promise<void>((done) => terminal.write("x".repeat(1_048_573) + "needle", done));
+    const buffer = terminal.buffer.active;
+    expect(buffer.getLine(8191)?.translateToString(true).slice(-3)).toBe("nee");
+    expect(buffer.getLine(8192)?.isWrapped).toBe(true);
+    expect(buffer.getLine(8192)?.translateToString(true)).toBe("dle");
+    find.open("needle");
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), { timeout: 5000 });
+    expect(find.held).toBe(2);
+    find.setQuery({ term: "^dle", regex: true });
+    await vi.waitFor(() => expect(count()).toBe("No results"));
+    find.setQuery({ term: "(?<=x)nee(?:dle)$" });
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    expect(field()?.value).toBe("(?<=x)nee(?:dle)$");
+    expect(find.held).toBe(2);
+    await show("\r\nneedle");
+    find.setQuery({ term: "nee(?=dle)dle" });
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await userEvent.keyboard("{F3}");
+    expect(count()).toBe("2 of 2");
+  });
+
+  it.each([1, 2])(
+    "queues navigation during resize through worker reply (steps: %i)",
+    async (steps) => {
+      const holdResult = delayResult();
+      const { controller, show, field, count } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.resize(40, 10);
+      await show("hit " + "x".repeat(26) + "\r\nhit two\r\nhit three\r\n");
+      find.open("hit");
+      await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+      await userEvent.keyboard("{Enter}");
+      expect(count()).toBe("2 of 3");
+      const release = await holdResult(() => {
+        terminal.resize(20, 10);
+        expect(terminal.buffer.active.getLine(2)?.translateToString(true)).toBe("hit two");
+        field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      if (steps === 2) await userEvent.keyboard("{F3}");
+      expect(find.state.index).toBe(1);
+      release();
+      expect(find.state.index).toBe(steps === 1 ? 2 : 0);
+      await vi.waitFor(() => expect(count()).toBe(steps === 1 ? "3 of 3" : "1 of 3"));
+      await userEvent.keyboard("{Shift>}{F3}{/Shift}");
+      expect(count()).toBe(steps === 1 ? "2 of 3" : "3 of 3");
+    },
+  );
+
   it("keeps the surviving half of a wrapped line searchable after a one-row trim", async () => {
     const { controller, show, count } = await pane();
     await settled(controller);
@@ -677,7 +731,31 @@ describe("the find bar", () => {
     expect(field()?.selectionEnd).toBe(6);
   });
 
-  it("takes a one-line selection as the term, but not a longer one", async () => {
+  it.each([200, 201, 256])("finds every character in a %i-character selection", async (size) => {
+    const { controller, show, field, count } = await pane();
+    await settled(controller);
+    const { terminal, find } = controller;
+    terminal.resize(280, 10);
+    const selected = "x".repeat(size - 1) + "!";
+    await show("old\r\n" + selected + "\r\n" + selected + "\r\n" + selected.slice(0, -1));
+    find.open("old");
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    controller.closeFind();
+    terminal.select(0, 1, size);
+    expect(terminal.getSelection()).toBe(selected);
+    controller.openFind();
+    await vi.waitFor(() => expect(field()?.value).toBe(selected));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await userEvent.keyboard("{F3}");
+    expect(count()).toBe("2 of 2");
+    controller.closeFind();
+    terminal.selectLines(0, 1);
+    controller.openFind();
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    expect(field()?.value).toBe(selected);
+  });
+
+  it("takes a one-line selection as the term, but skips a multiline selection", async () => {
     const { controller, show, field } = await pane();
     await show("alpha beta\r\ngamma\r\n");
     controller.terminal.select(6, 0, 4);
@@ -818,6 +896,61 @@ describe("the find bar", () => {
   );
 
   it.each([
+    { prefix: 38, typed: "echo hit" },
+    { prefix: 37, typed: "界echo hit" },
+  ])(
+    "keeps the first wrapped cell of $typed after only the prompt trims",
+    async ({ prefix, typed }) => {
+      const { terminal, find, show, check, expired } = await promptBlock(
+        "p".repeat(prefix),
+        8,
+        4,
+        typed,
+      );
+      await show("z\r\n".repeat(8));
+      await check();
+      await show("z\r\n");
+      const buffer = terminal.buffer.active;
+      expect(buffer.getLine(0)?.translateToString(true)).toBe(typed);
+      await check();
+      find.setQuery({ term: "^z$" });
+      await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
+      terminal.resize(20, 12);
+      await check();
+      await show("z\r\n".repeat(terminal.rows + 4 - buffer.baseY - buffer.cursorY));
+      expect(buffer.getLine(0)?.translateToString(true)).toBe("x".repeat(20));
+      await expired();
+    },
+  );
+
+  it.each([6, 7, 8])(
+    "keeps the second h when reflow trims a prompt with %i trailing rows",
+    async (lines) => {
+      const { terminal, find, show } = await promptBlock("p".repeat(39), 8, 4);
+      const drawn = vi.spyOn(terminal, "registerDecoration");
+      const active = getComputedStyle(terminal.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const column = () =>
+        drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0].x;
+      find.setQuery({ term: "h" });
+      await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 2"));
+      await userEvent.keyboard("{F3}");
+      expect(column()).toBe(6);
+      await show("z\r\n".repeat(lines));
+      terminal.scrollToTop();
+      terminal.resize(20, 8);
+      await vi.waitFor(() => expect(column()).toBe(6));
+      expect(find.state.index).toBe(1);
+      await userEvent.keyboard("{F3}");
+      expect(column()).toBe(3);
+      expect(find.state.index).toBe(0);
+    },
+  );
+
+  it.each([
+    { length: 38, lines: 8, wide: false, row: 0, first: "echo hit" },
+    { length: 38, lines: 8, wide: true, row: 0, first: " echo hit" },
     { length: 39, lines: 6, wide: false, row: 2, first: "p".repeat(20) },
     { length: 39, lines: 7, wide: false, row: 1, first: "p".repeat(19) + "$" },
     { length: 39, lines: 8, wide: false, row: 0, first: " echo hit" },
@@ -853,6 +986,7 @@ describe("the find bar", () => {
   it.each([
     { length: 29, shrinkFirst: true, trim: 1 },
     { length: 29, shrinkFirst: false, trim: 1 },
+    { length: 38, shrinkFirst: true, trim: 1 },
     { length: 39, shrinkFirst: true, trim: 1 },
     { length: 39, shrinkFirst: false, trim: 1 },
     { length: 69, shrinkFirst: false, trim: 0 },
@@ -1076,6 +1210,47 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(count()).toBe("1 of 1"));
     expect(field()?.value).toBe(String.raw`\$5\.00 \(net\)`);
+  });
+
+  it("reveals a match left of Find under a sticky command header on open and F3", async () => {
+    const { controller, screen, show, bar, count } = await pane("h-[400px] w-[1160px]");
+    await settled(controller);
+    const { terminal, find } = controller;
+    const buffer = terminal.buffer.active;
+    const row = terminal.rows + 1;
+    await show(
+      command(
+        "tail log",
+        "before\r\n".repeat(terminal.rows) + "needle\r\n" + "after\r\n".repeat(terminal.rows),
+      ),
+    );
+    const header = () => screen.container.querySelector(".tm-block-sticky");
+    const grid = screen.container.querySelector(".xterm-screen")!;
+    const cover = async () => {
+      terminal.scrollToLine(row);
+      await vi.waitFor(() => expect(header()).not.toBeNull());
+      expect(buffer.viewportY).toBe(row);
+      expect(buffer.getLine(row)?.translateToString(true)).toBe("needle");
+    };
+    const clear = async () => {
+      await vi.waitFor(() => {
+        expect(count()).toBe("1 of 1");
+        expect(find.held).toBe(1);
+        const cell = controller.cellSize();
+        const { left, top } = grid.getBoundingClientRect();
+        expect(left + cell.width * 6).toBeLessThan(bar()!.getBoundingClientRect().left);
+        expect(top + (row - buffer.viewportY) * cell.height).toBeGreaterThanOrEqual(
+          header()!.getBoundingClientRect().bottom,
+        );
+        expect(row - buffer.viewportY).toBeLessThan(terminal.rows);
+      });
+    };
+    await cover();
+    find.open("needle");
+    await clear();
+    await cover();
+    await userEvent.keyboard("{F3}");
+    await clear();
   });
 
   it("moves to the bottom off a match on the first row that no scroll can reveal", async () => {
