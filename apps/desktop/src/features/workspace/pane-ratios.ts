@@ -287,7 +287,14 @@ export class PaneRatios {
     >();
     for (const [i, tab] of tabs.entries()) {
       const copy = copies[i];
-      if (copy && paneIds(tab.root).length > leafCount(copy.tree)) {
+      if (!copy) continue;
+      // A tab may still be unopened or waiting for another session. Its
+      // provisional panes cannot describe the full window set or its focus.
+      // The next attach still verifies the keys before applying this copy.
+      const waiting = this.#waiting.get(tab.id);
+      if (waiting && !waiting.selectedPane && !waiting.edited.size) {
+        copy.windowRatios = structuredClone(waiting.sizes);
+      } else if (paneIds(tab.root).length > leafCount(copy.tree)) {
         expanded.set(tab.id, { copy, projection: projectionOf(tab, windowKey), ratios: {} });
       }
     }
