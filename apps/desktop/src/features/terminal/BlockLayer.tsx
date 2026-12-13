@@ -43,7 +43,10 @@ export function BlockLayer({
       // The controls can extend into the pane padding. Keep tracking their
       // terminal row all the way across the gap and onto either button.
       const block =
-        (at && grid && controller.blockAtPoint(Math.min(at.x, grid.right), at.y)) || selected;
+        (at &&
+          grid &&
+          controller.blockAtPoint(Math.max(grid.left, Math.min(at.x, grid.right)), at.y)) ||
+        selected;
       let next: Shown = {};
       if (grid && (block || sticky)) {
         const pane = root.getBoundingClientRect();
@@ -53,8 +56,22 @@ export function BlockLayer({
           ...(sticky ? { sticky } : {}),
           top: grid.top - pane.top,
           cell: cell.height,
-          ...(block && block.firstRow >= 0 && block.firstRow < controller.terminal.rows
-            ? { bar: placeActions(controller, block, grid, pane, cell.width) }
+          ...(block &&
+          block.rows > 0 &&
+          block.firstRow >= 0 &&
+          block.firstRow < controller.terminal.rows
+            ? {
+                bar: placeActions(
+                  controller,
+                  block,
+                  grid,
+                  pane,
+                  cell,
+                  root.parentElement
+                    ?.querySelector(":scope > [data-pane-controls]")
+                    ?.getBoundingClientRect(),
+                ),
+              }
             : {}),
         };
       }
@@ -260,17 +277,26 @@ function placeActions(
   block: BlockView,
   grid: DOMRect,
   pane: DOMRect,
-  cellWidth: number,
+  size: { width: number; height: number },
+  corner: DOMRect | undefined,
 ): NonNullable<Shown["bar"]> {
   const { terminal } = controller;
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
   // 22 px per copy button, 2 px gaps, padding and room for a failed exit code.
   const minimum = (block.hasOutput ? 62 : 38) + (block.exit ? 7 * `exit ${block.exit}`.length : 0);
-  const right = Math.max(0, pane.right - grid.right);
+  const gutter = Math.max(0, pane.right - grid.right);
+  // The split pane's Maximize and Close buttons float above the grid.
+  // Reserve their actual bounds only on rows that intersect them.
+  const reserved = (row: number, rows = 1) => {
+    const top = grid.top + row * size.height;
+    return corner && top < corner.bottom && top + rows * size.height > corner.top
+      ? Math.max(0, pane.right - corner.left)
+      : 0;
+  };
   const last = Math.min(terminal.rows - 1, block.firstRow + block.rows - 1);
   const cursor = buffer.baseY + buffer.cursorY - buffer.viewportY;
-  let best = { row: block.firstRow, right, width: 0 };
+  let best = { row: block.firstRow, right: gutter, width: 0 };
   for (let row = block.firstRow; row <= last; row++) {
     const line = buffer.getLine(buffer.viewportY + row);
     if (!line) continue;
@@ -287,10 +313,13 @@ function placeActions(
     if (row === cursor) {
       column = Math.max(column, buffer.cursorX + 1);
     }
-    const width = Math.max(0, grid.width - column * cellWidth);
+    const inset = reserved(row);
+    const right = Math.max(gutter, inset);
+    const available = pane.right - grid.left - column * size.width;
+    const width = available - right;
     if (width >= minimum) return { row, right, width };
     // A compact bar can use the pane padding as well as the last blank cells.
-    const gap = { row, right: 0, width: width + right };
+    const gap = { row, right: inset, width: available - inset };
     if (gap.width >= minimum) return gap;
     if (gap.width >= best.width) best = gap;
   }
@@ -299,7 +328,12 @@ function placeActions(
   if (best.width >= compact) return { ...best, compact: true };
   // A dense block leaves only the gutter beside its last visible rows.
   const gutterRows = Math.min(block.hasOutput ? 2 : 1, last - block.firstRow + 1);
-  return { row: last + 1 - gutterRows, right: 0, width: Math.min(22, right), gutterRows };
+  const row = last + 1 - gutterRows;
+  // When the pane controls cover the right gutter, use the left padding.
+  if (reserved(row, gutterRows) > 0) {
+    return { row, right: pane.right - grid.left, width: grid.left - pane.left, gutterRows };
+  }
+  return { row, right: 0, width: Math.min(22, gutter), gutterRows };
 }
 
 function sameBlock(a: BlockView | undefined, b: BlockView | undefined): boolean {

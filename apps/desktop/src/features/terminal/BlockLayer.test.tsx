@@ -401,6 +401,73 @@ describe("a command's block", () => {
     },
   );
 
+  it.each([
+    { command: "printf '%s' 'HELLO!'", output: "HELLO!" },
+    { command: "printf '%20s' 'HELLO!'", output: "HELLO!".padStart(20) },
+  ])(
+    "keeps the copy target when '$command' shares a row with the next prompt (#899)",
+    async ({ command, output }) => {
+      const { screen, controller, show, copied } = await pane();
+      const view = screen.getByTestId("terminal-host").element().parentElement!;
+      const grid = view.querySelector(".xterm-screen")!;
+      await document.fonts.ready;
+      await vi.waitFor(() => {
+        const cols = controller.terminal.cols;
+        if (cols !== 26) {
+          view.style.width = view.clientWidth + (26 - cols) * controller.cellSize().width + "px";
+        }
+        expect(cols).toBe(26);
+      });
+      await show(
+        PROMPT +
+          command +
+          "\r\n\u001b]133;C\u0007" +
+          output +
+          "\u001b]133;D;0\u0007" +
+          PROMPT +
+          "pwd\r\n\u001b]133;C\u0007/srv/app\r\n\u001b]133;D;0\u0007" +
+          PROMPT,
+      );
+      const cells = grid.getBoundingClientRect();
+      const { height } = controller.cellSize();
+      const pointAt = (row: number) => {
+        grid.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            clientX: cells.left + 5,
+            clientY: cells.top + height * (row + 0.5),
+          }),
+        );
+      };
+      const bar = screen.getByRole("toolbar");
+      const clickAfterHover = async (name: string) => {
+        const button = bar.getByRole("button", { name });
+        await userEvent.hover(button);
+        await new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        );
+        await button.click();
+      };
+      pointAt(0);
+      await expect.element(bar).toBeVisible();
+      const original = bar.element().getBoundingClientRect();
+      await clickAfterHover("Copy command");
+      await clickAfterHover("Copy output");
+      await vi.waitFor(() => expect(copied).toEqual([command, output]));
+      expect(original.bottom).toBeLessThanOrEqual(cells.top + height + 0.5);
+      // Moving to the shared row itself should still choose the newer command.
+      pointAt(1);
+      await vi.waitFor(() =>
+        expect(bar.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(
+          cells.top + height - 0.5,
+        ),
+      );
+      await clickAfterHover("Copy command");
+      await clickAfterHover("Copy output");
+      await vi.waitFor(() => expect(copied).toEqual([command, output, "pwd", "/srv/app"]));
+    },
+  );
+
   it("shows a dense block's exit code on hover and keyboard focus (#899)", async () => {
     const { screen, controller, show, copied } = await pane();
     await render(<TooltipLayer />);
