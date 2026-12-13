@@ -467,6 +467,22 @@ describe("a terminal's find", () => {
     expect(find.state.dodge).toBe(false);
   });
 
+  it("brings the bar back once output or a scroll takes the match from under it", async () => {
+    const { term, find, write } = setup({ cols: 40, rows: 10, cover: { rows: 2, fromCol: 20 } });
+    await write(`${"x".repeat(30)}hit\r\n`);
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.dodge).toBe(true));
+    // Output scrolls the match into the scrollback.
+    await write("line\r\n".repeat(30));
+    await vi.waitFor(() => expect(find.state.dodge).toBe(false));
+    // Shown again at the top, which no scroll clears, then the view scrolled away.
+    find.step(1);
+    expect(term.buffer.active.viewportY).toBe(0);
+    expect(find.state.dodge).toBe(true);
+    term.scrollToBottom();
+    await vi.waitFor(() => expect(find.state.dodge).toBe(false));
+  });
+
   it("finds no cells for a current match scrolled out of view", async () => {
     const { term, find, write } = setup({ cols: 40, rows: 10 });
     // A line of 51 rows, its match current, then the view far below it.

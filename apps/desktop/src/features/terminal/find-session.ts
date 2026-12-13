@@ -891,8 +891,12 @@ export class TerminalFind {
     };
     const current = this.#current;
     // Only on screen: its cells cost a walk of its whole line.
-    if (current && current.lastRow - trimmed >= top && current.row - trimmed <= bottom) {
-      add(current, colours.active);
+    const shown =
+      current !== undefined && current.lastRow - trimmed >= top && current.row - trimmed <= bottom;
+    if (current && shown) add(current, colours.active);
+    // Moved clear of a match that output or a scroll has taken from under its place: back.
+    if (this.#state.dodge && !(current && shown && this.#underBar(current, trimmed))) {
+      this.#set({ dodge: false });
     }
     for (
       let index = firstEndingFrom(this.#hits, top + trimmed);
