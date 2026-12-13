@@ -3942,11 +3942,19 @@ struct SavedGitFixture {
     scope: crate::ProjectScope,
 }
 
+/// The temporary directory with no link on its path. The host's checks see
+/// physical paths (`pwd -P`, Git's own) and refuse one that crosses a link,
+/// and macOS's temporary directory is below the `/var` link.
+#[cfg(unix)]
+fn canonical_temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().canonicalize().unwrap()
+}
+
 #[cfg(unix)]
 impl SavedGitFixture {
     async fn new(tag: &str) -> Self {
         let base =
-            std::env::temp_dir().join(format!("tauminus-saved-git-{tag}-{}", std::process::id()));
+            canonical_temp_dir().join(format!("tauminus-saved-git-{tag}-{}", std::process::id()));
         let root = base.join("checkout");
         let home = base.join("home");
         std::fs::create_dir_all(&root).unwrap();

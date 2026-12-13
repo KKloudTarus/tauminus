@@ -2034,7 +2034,10 @@ mod tests {
         fn new(name: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
+            // The read resolves each directory and keeps it only under the root prefix, so the
+            // sandbox is under the canonical temporary directory: macOS's is below the `/var`
+            // link.
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
                 "tauminus-facts-{}-{unique}-{name}",
                 std::process::id()
             ));
