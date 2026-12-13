@@ -91,13 +91,19 @@ tl() {
 # `resolve PATH` sets `RES` to the canonical path of PATH, with no link left in it: `readlink -f`, and
 # `realpath` when there is no `readlink -f`. It is the one resolver of the facts read and of every
 # guard (the privileged `PATH`, the tools, the manager), so a host with only `realpath` answers the
-# same at the plan and at each write. It fails when neither answers. Only one newline, the one the
-# tool adds, is taken off the end.
+# same at the plan and at each write. It fails when neither answers. `readlink` is asked for no
+# newline at all (`-n`): a BSD one adds its newline only when the path does not already end in one,
+# so taking one off could take the name's own. `realpath` always adds exactly one, which is taken
+# off. The answer counts only when it is the very file that was asked about (`-ef`).
 resolve() {
-  _rv=$(tl readlink -f -- "$1" 2>/dev/null && printf x) ||
+  if _rv=$(tl readlink -n -f -- "$1" 2>/dev/null && printf x); then
+    _rv=${_rv%x}
+  else
     _rv=$(tl realpath -- "$1" 2>/dev/null && printf x) || return 1
-  _rv=${_rv%x}
-  case "$_rv" in *"$NL") _rv=${_rv%"$NL"};; esac
+    _rv=${_rv%x}
+    case "$_rv" in *"$NL") _rv=${_rv%"$NL"};; *) return 1;; esac
+  fi
+  [ "$_rv" -ef "$1" ] || return 1
   RES=$_rv
 }
 # `closed` and `lsclosed` succeed when `$1` is `$U`'s and closed to a group and to anyone: the first
@@ -171,9 +177,10 @@ pathalias_ok() {
     _h=$((_h + 1))
     [ "$_h" -le 8 ] || return 1
     case "${_p%/*}" in "$T"|"") ;; *) chain "${_p%/*}" || return 1;; esac
-    _t=$(tl readlink -- "$_p" 2>/dev/null && printf x) || return 1
+    # The target exactly as the link holds it: no newline asked for, none taken off (see
+    # `resolve`).
+    _t=$(tl readlink -n -- "$_p" 2>/dev/null && printf x) || return 1
     _t=${_t%x}
-    case "$_t" in *"$NL") _t=${_t%"$NL"};; esac
     case "$_t" in ""|*[[:cntrl:]]*) return 1;; esac
     case "$_t" in "$T"/*) _p=$_t;; /*) _p=$T$_t;; *) _p=${_p%/*}/$_t;; esac
   done
@@ -5922,6 +5929,15 @@ query"#;
             read_of(&box_).managers,
             vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())]
         );
+        // A `realpath` adds one newline, which is taken off: one that adds none is not read, as
+        // the last character of its answer could be the name's own.
+        box_.stub(
+            "realpath",
+            &format!("exec '{}' -n -f \"$@\"", system_tool("readlink").display()),
+        );
+        let facts = read_of(&box_);
+        assert_eq!(facts.managers, Vec::new());
+        assert!(!facts.bootstrap_ok);
     }
 
     #[cfg(unix)]
@@ -5975,20 +5991,41 @@ query"#;
         assert_eq!(facts.untrusted, Vec::new());
     }
 
+    /// A `readlink` that prints as a BSD one does: with `-n` no newline, else a newline after the
+    /// answer only when the answer does not already end in one. It is the host's own `readlink`
+    /// asked for no newline.
+    #[cfg(unix)]
+    fn bsd_readlink(box_: &Sandbox) {
+        box_.stub(
+            "readlink",
+            &format!(
+                "n=''; for a in \"$@\"; do [ \"$a\" = -n ] && n=1; done\nout=$('{}' -n \"$@\" && printf x) || exit 1\nout=${{out%x}}\nnl='\n'\ncase \"$n:$out\" in 1:*|*\"$nl\") printf '%s' \"$out\";; *) printf '%s\\n' \"$out\";; esac",
+                system_tool("readlink").display()
+            ),
+        );
+    }
+
     /// A link in /sbin to a file whose NAME has a control character in it, beside a clean sibling.
     /// A substitution that drops trailing newlines would read the first as the sibling and check
-    /// and run the wrong file.
+    /// and run the wrong file. So would a BSD `readlink`, which prints a name that ends in a newline
+    /// with no newline after it, so that taking one off takes the name's own.
     #[cfg(unix)]
     #[test]
     fn a_target_whose_name_holds_a_control_character_is_refused_and_its_sibling_never_used() {
-        for odd in [
+        for (odd, bsd) in [
             "apk-real\n",
             "apk\nreal",
             "apk\treal",
             "apk\u{1b}[31mreal",
             "apk-real\u{7f}",
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|odd| [(odd, false), (odd, true)])
+        {
             let box_ = Sandbox::new("odd-target");
+            if bsd {
+                bsd_readlink(&box_);
+            }
             // The clean sibling the stripped name would be taken for, and the odd target.
             place(&box_, "/usr/sbin/apk-real", 0o755, 0o755);
             let target = box_.dir.join("usr/sbin").join(odd);
@@ -6000,12 +6037,16 @@ query"#;
             std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
             std::os::unix::fs::symlink(&target, box_.dir.join("sbin/apk")).unwrap();
             let facts = read_of(&box_);
-            assert_eq!(facts.managers, Vec::new(), "{odd:?}");
-            assert_eq!(facts.untrusted, vec![PackageManager::Apk], "{odd:?}");
+            assert_eq!(facts.managers, Vec::new(), "{odd:?} bsd {bsd}");
+            assert_eq!(
+                facts.untrusted,
+                vec![PackageManager::Apk],
+                "{odd:?} bsd {bsd}"
+            );
             assert_eq!(
                 decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
                 Refusal::UntrustedProgram,
-                "{odd:?}"
+                "{odd:?} bsd {bsd}"
             );
         }
         // A normal name still plans.
@@ -6021,6 +6062,38 @@ query"#;
             read_of(&box_).managers,
             vec![(PackageManager::Apk, "/usr/sbin/apk-real".to_owned())]
         );
+    }
+
+    /// `/bin` is a link to a link whose name ends in a newline, which passes through a directory
+    /// others can write; beside it, the name without the newline is a closed link to the same
+    /// directory. A hop read as that sibling would skip the writable directory and still end at
+    /// the same place: the host is refused whichever `readlink` it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_hop_whose_target_ends_in_a_newline_is_refused_whichever_readlink_the_host_has() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for bsd in [false, true] {
+            let box_ = Sandbox::fixed("hop-newline");
+            if bsd {
+                bsd_readlink(&box_);
+            }
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            let writable = box_.dir.join("w");
+            std::fs::create_dir_all(&writable).unwrap();
+            std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+            symlink(box_.dir.join("usr/bin"), box_.dir.join("w/x")).unwrap();
+            symlink(box_.dir.join("usr/bin"), box_.dir.join("a")).unwrap();
+            symlink(box_.dir.join("w/x"), box_.dir.join("a\n")).unwrap();
+            symlink(box_.dir.join("a\n"), box_.dir.join("bin")).unwrap();
+            let facts = read_of(&box_);
+            assert!(!facts.bootstrap_ok, "bsd {bsd}");
+            assert_eq!(facts.priv_path, None, "bsd {bsd}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram,
+                "bsd {bsd}"
+            );
+        }
     }
 
     /// No script captures a path the resolver prints through a bare substitution, which drops the
