@@ -8168,7 +8168,9 @@ exec git "$@"
 
     #[tokio::test]
     async fn local_git_retains_bounded_status_and_large_tracked_patch_stats() {
-        use tauminus_domain::git_status::{DiffContent, DiffScope, RefreshTrigger};
+        use tauminus_domain::git_status::{
+            DiffContent, DiffScope, MAX_STATUS_BYTES, RefreshTrigger,
+        };
 
         let repo = GitTestRepo::new("read-caps").await;
         let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
@@ -8194,12 +8196,17 @@ exec git "$@"
         };
         assert_eq!((stats.additions, stats.deletions), (80_000, 1));
 
+        // Enough long untracked paths to pass the status cap, each kept
+        // well inside macOS's 1024-byte path limit with the repository's
+        // own folder in front of it.
         let mut deep = repo.0.clone();
-        for _ in 0..16 {
+        for _ in 0..8 {
             deep.push("directory".repeat(11));
         }
         std::fs::create_dir_all(&deep).unwrap();
-        for file in 0..5400 {
+        let entry = deep.strip_prefix(&repo.0).unwrap().as_os_str().len() + "/file-00000".len();
+        let files = MAX_STATUS_BYTES / entry + 1000;
+        for file in 0..files {
             std::fs::write(deep.join(format!("file-{file:05}")), []).unwrap();
         }
         let snapshot = git
@@ -8207,7 +8214,7 @@ exec git "$@"
             .await
             .unwrap();
         assert!(snapshot.status.truncated);
-        assert!(snapshot.status.entries.len() < 5400);
+        assert!(snapshot.status.entries.len() < files);
         assert!(
             snapshot
                 .status
