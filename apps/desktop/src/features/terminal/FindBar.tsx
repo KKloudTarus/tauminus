@@ -62,7 +62,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const root = pane.getBoundingClientRect();
       const top = Number.parseFloat(getComputedStyle(element).getPropertyValue("--tm-find-top"));
       const start = root.top + top;
-      const end = bottom - 6;
+      let end = bottom - 6;
       const available = end - start;
       const cell = controller.cellSize().height;
       // In a short split, divide the two sites at a grid line. Otherwise a
@@ -70,13 +70,18 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const grid = host.querySelector(".xterm-screen")?.getBoundingClientRect().top;
       let height = Math.min(available, Math.max(36, (available - 2 * cell) / 2));
       if (cell > 0 && grid !== undefined && available < 72 + cell) {
-        const split = grid + Math.round(((start + end) / 2 - grid) / cell) * cell;
+        // Each site needs a full control row. When rounding to a grid
+        // line costs a few pixels, use the bottom margin before letting
+        // the same cell overlap both sites.
+        const middle = Math.round(((start + end) / 2 - grid) / cell);
+        const split = grid + Math.max(middle, Math.ceil((start + 24 - grid) / cell)) * cell;
+        if (split + 24 <= bottom) end = Math.max(end, split + 24);
         height = Math.min(height, Math.max(24, Math.min(split - start, end - split)));
       }
       element.style.paddingBlock = height < 32 ? "0" : "";
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
       element.style.setProperty("--tm-find-left", getComputedStyle(host).paddingLeft);
-      element.style.setProperty("--tm-find-bottom", root.bottom - bottom + 6 + "px");
+      element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
       find.reposition();
     };
     find.setCover(() => {

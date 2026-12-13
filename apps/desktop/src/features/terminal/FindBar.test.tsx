@@ -547,7 +547,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     await vi.waitFor(() => expect(copied).toEqual(["echo item", "item"]));
   });
 
-  it("keeps the middle match clear in a short narrow pane as badges change", async () => {
+  it.each([4, 5])("keeps row %i clear as badges change in a short pane", async (row) => {
     const { controller, screen, show, bar, count, sessions } = await pane(
       "h-[120px] w-[260px]",
       true,
@@ -557,16 +557,23 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     section.style.width = "260px";
     view.style.width = "260px";
     view.style.height = "120px";
-    controller.terminal.options.fontSize = 12;
-    controller.terminal.options.letterSpacing = 1;
+    // Font metrics vary between platforms. Put row five at y=78..92,
+    // across both default bar positions with REC and Broadcast active.
+    controller.terminal.options.fontSize = 10;
+    controller.terminal.options.letterSpacing = 0;
     controller.terminal.options.lineHeight = 1;
     await settled(controller);
-    await show("\u001b[5;13Hhit");
+    const initial = controller.cellSize();
+    controller.terminal.options.lineHeight = 14.25 / initial.height;
+    controller.terminal.options.letterSpacing = 7 - initial.width;
+    await settled(controller);
+    expect(controller.cellSize().height).toBe(14);
+    await show("\u001b[" + (row + 1) + ";13Hhit");
     controller.find.open("hit");
     await vi.waitFor(() => expect(count()).toBe("1 of 1"));
     const grid = view.querySelector(".xterm-screen")!.getBoundingClientRect();
     const cell = controller.cellSize();
-    const top = grid.top + 4 * cell.height;
+    const top = grid.top + row * cell.height;
     const clear = () =>
       vi.waitFor(() => {
         const box = bar()!.getBoundingClientRect();
@@ -586,6 +593,9 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     await clear();
     controller.setRecording(recording);
     await vi.waitFor(() => expect(view.querySelector("[data-recording]")).not.toBeNull());
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done())),
+    );
     await clear();
     const rec = view.querySelector("[data-recording]")!;
     const checkBounds = () => {
