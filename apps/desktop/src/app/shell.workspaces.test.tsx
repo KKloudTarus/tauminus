@@ -913,6 +913,128 @@ describe("named workspaces", () => {
     storage.clear();
   });
 
+  it.each([
+    ["attach", "saved", 2],
+    ["attach", "local", 0],
+    ["attach", "back to the first window", 1],
+    ["digest", "saved", 2],
+    ["digest", "local", 0],
+    ["digest", "back to the first window", 1],
+  ] as const)(
+    "routes the first key to the selected pane after a delayed tmux %s (%s, #916)",
+    async (phase, selection, expected) => {
+      fakeRuntimeControls.reset();
+      const hosts = fakeHosts();
+      const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const store = fakeWorkspace();
+      const received: [number, string][] = [];
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reopening = false;
+      const app = shell(
+        hosts,
+        {
+          ...fakeSessions,
+          async open(spec, size, events) {
+            if (
+              reopening &&
+              phase === "attach" &&
+              spec.kind === "runtime" &&
+              spec.control === undefined
+            )
+              await hold;
+            const session = await fakeSessions.open(spec, size, events);
+            const write = session.write.bind(session);
+            vi.spyOn(session, "write").mockImplementation(async (data) => {
+              // The fake host reports pane IDs 1 and 2. Zero is the local shell.
+              await write(data);
+              received.push([session.tmuxPane ?? 0, data]);
+            });
+            return session;
+          },
+        },
+        fakeRuntimeClient,
+      );
+      const ws = app.workspace;
+      ws.usePaneRatios(fakeLayout(), (message) => {
+        throw new Error(message);
+      });
+      await app.savedWorkspaces.restoreWorkspace(store);
+      const view = await render(<Root shell={app} />);
+      ws.split("row", {
+        kind: "runtime",
+        hostId: host,
+        label: "work",
+        key: { instance: fakeRuntimeControls.instance(host), runtimeId: "$0" },
+        witness: 1_700_000_100,
+      });
+      await vi.waitFor(() => expect(widths(app)).toHaveLength(3));
+      const tab = ws.activeTab!;
+      ws.resize(tab.id, tab.root.id, [20, 30, 50]);
+      ws.focusPane(paneIds(tab.root)[2]!);
+      await app.savedWorkspaces.saveNamedWorkspace("Mixed");
+      reopening = true;
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      const pending =
+        phase === "digest"
+          ? vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(async (algorithm, data) => {
+              const hash = await digest(algorithm, data);
+              await hold;
+              return hash;
+            })
+          : undefined;
+      try {
+        app.savedWorkspaces.setWorkspaceAction("open");
+        await view.getByRole("dialog").getByRole("button", { name: "Open", exact: true }).click();
+        await vi.waitFor(() => expect(app.getState().workspaceAction).toBeUndefined());
+        // During verification the other window can already be live, but the
+        // first one is still provisional. A dialog restoring focus isn't a choice.
+        await vi.waitFor(() => {
+          const ids = paneIds(ws.activeTab!.root);
+          expect(ids).toHaveLength(pending ? 3 : 2);
+          expect(ws.terminal(ids.at(-1)!)?.getStatus().kind).toBe(pending ? "running" : "starting");
+        });
+        const [local, primary] = paneIds(ws.activeTab!.root);
+        expect(ws.activeTab!.focused).toBe(primary);
+        expect(document.activeElement).toBe(ws.terminal(primary!)!.terminal.textarea);
+        // The opening lock drops early keys. Never replay one on either window.
+        await userEvent.keyboard("q");
+        expect(received).toEqual([]);
+        expect(ws.terminal(primary!)!.inputLocked).toBe(true);
+        const panes = view.getByTestId("terminal-host");
+        if (selection !== "saved") await panes.nth(0).click();
+        expect(ws.activeTab!.focused).toBe(selection === "saved" ? primary : local);
+        if (selection === "back to the first window") await panes.nth(1).click();
+        expect(ws.activeTab!.focused).toBe(selection === "local" ? local : primary);
+      } finally {
+        pending?.mockRestore();
+        release();
+      }
+      await vi.waitFor(() => expect(widths(app)).toEqual([20, 30, 50]));
+      expect(ws.activeTab!.focused).toBe(paneIds(ws.activeTab!.root)[expected]);
+      expect(attaches()).toEqual(["attach $0", "attach $0"]);
+      const chosen = ws.terminal(ws.activeTab!.focused)!;
+      // Restoring the split can precede the second window's open reply.
+      await vi.waitFor(() => expect(chosen.getStatus().kind).toBe("running"));
+      expect(chosen.inputLocked).toBe(false);
+      expect(document.activeElement).toBe(chosen.terminal.textarea);
+      await userEvent.keyboard("x");
+      await vi.waitFor(() => expect(received).toEqual([[expected, "x"]]));
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          [expected, "x"],
+          [expected, "\r"],
+        ]),
+      );
+      await vi.waitFor(() => expect(chosen.screenSnapshot()).toContain("x: command not found"));
+      await ws.drainPaneRatios();
+    },
+  );
+
   it("waits for the old tmux client to end before the incoming snapshot attaches", async () => {
     fakeRuntimeControls.reset();
     const hosts = fakeHosts();

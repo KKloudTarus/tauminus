@@ -19,7 +19,7 @@
 //      it showed before (the backend reads it back from tmux).
 
 import { SessionCommandError } from "@/ipc/index.ts";
-import type { TerminalController } from "@/features/terminal/controller.ts";
+import type { TerminalController, TerminalRuntimeEvents } from "@/features/terminal/controller.ts";
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
@@ -32,7 +32,6 @@ import type {
   PromptHandler,
   RuntimeAttached,
   RuntimeClient,
-  RuntimeEvents,
   SessionKeyView,
   SessionSpec,
   TabWindowView,
@@ -539,7 +538,7 @@ export class RuntimeTabs {
   }
 
   /** What a pane that opens a session hears. */
-  events(paneId: PaneId, spec: RuntimeSpec | RuntimeNewSpec): RuntimeEvents {
+  events(paneId: PaneId, spec: RuntimeSpec | RuntimeNewSpec): TerminalRuntimeEvents {
     // The control client belongs to the session's record from the moment it
     // attached. Switching the window bar replaces the pane that opened it, so
     // later changes are found through the record and never through the pane.
@@ -549,10 +548,20 @@ export class RuntimeTabs {
     // replacement may attach in between: what an old client says is applied
     // only while it is still the record's own, never to the replacement.
     let control: number | undefined;
+    let restoringFocus: Promise<void> | undefined;
     return {
+      get restoringFocus() {
+        return restoringFocus;
+      },
       attached: (info) => {
         control = info.path === "control" ? info.control : undefined;
         owned = this.#attached(paneId, spec, info);
+        restoringFocus =
+          info.path === "control"
+            ? this.#host.workspace
+                .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
+                .catch((error: unknown) => this.#host.notify(String(error)))
+            : undefined;
       },
       // The opening pane keeps the identity itself, for its retry.
       created: () => undefined,
@@ -679,9 +688,6 @@ export class RuntimeTabs {
       const kept = info.windows.find((w) => w.window === record.active);
       record.active = (kept ?? first)?.window;
       this.#reconcile(record);
-      void this.#host.workspace
-        .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
-        .catch((error: unknown) => this.#host.notify(String(error)));
       if (record.taskCheckout) {
         void this.#refreshCheckout(record, record.taskCheckout, info.control, info.witness);
       }

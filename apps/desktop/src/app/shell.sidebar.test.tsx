@@ -562,6 +562,51 @@ it.each([
   },
 );
 
+it.each([0, 1])(
+  "keeps the local pane's share when tmux returns window %i first in an interleaved row (#916)",
+  async (firstWindow) => {
+    const store = fakeWorkspace();
+    const app = shell(fakeLayout());
+    await app.savedWorkspaces.restoreWorkspace(store);
+    const ws = app.workspace;
+    const local = ws.activeTab!.focused;
+    ws.renamePane(local, "Build");
+    ws.split("row", tmuxSession);
+    const tab = ws.activeTab!;
+    const second = ws.splitIn(tab.id, tab.focused, "row", { ...tmuxSession, window: 1 });
+    ws.focusPane(local);
+    ws.movePane("right");
+    vi.spyOn(app.runtimeTabs, "windowKey").mockImplementation((id) =>
+      id === tab.focused ? "0" : id === second.pane ? "1" : undefined,
+    );
+    ws.resize(tab.id, tab.root.id, [20, 30, 50]);
+    ws.setLayoutClass("phone");
+    ws.resize(tab.id, tab.root.id, [12, 72, 16]);
+    await app.savedWorkspaces.saveNamedWorkspace("Interleaved");
+    const [copy] = await store.listNamed();
+    ws.setLayoutClass("desktop");
+    await openNamedSplit(app, copy!.id);
+    const restored = ws.activeTab!;
+    const [anchor, build] = paneIds(restored.root);
+    // The temporary row grows from [session, local] to [first, other, local].
+    ws.resize(restored.id, restored.root.id, [46, 54]);
+    const other = ws.splitIn(restored.id, anchor!, "row", {
+      ...tmuxSession,
+      window: 1 - firstWindow,
+    });
+    const windows = firstWindow === 0 ? [anchor, other.pane] : [other.pane, anchor];
+    await ws.restoreWindowRatios(anchor!, (id) =>
+      id === build ? undefined : String(windows.indexOf(id)),
+    );
+    expect(paneIds(ws.activeTab!.root)).toEqual([windows[0], build, windows[1]]);
+    expect(ws.paneName(build!)).toBe("Build");
+    expect(ws.activeTab!.root).toMatchObject({ direction: "row", sizes: [23, 54, 23] });
+    ws.setLayoutClass("phone");
+    expect(splitSizes(ws.activeTab!.root)).toEqual([[12, 72, 16]]);
+    await ws.drainPaneRatios();
+  },
+);
+
 it.each(["nested", "main"] as const)(
   "keeps a resize during reattachment scoped to the edited split and device (%s)",
   async (choice) => {

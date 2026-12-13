@@ -24,12 +24,10 @@ function editKey(device: LayoutClass, node: Split): string {
 
 type Resize = { split: Split; sizes: number[] };
 
-// A temporary row can become Main and Side once the host has reattached.
-// Combine whole children into their new groups, or keep the saved shares
-// when the edit cannot be mapped to the restored split.
+// Reattachment can regroup children or just reorder them. Follow whole
+// children by pane ID and fall back to saved shares if one spans two groups.
 function resizedShares(edit: Resize | undefined, node: Split): number[] | undefined {
   if (!edit || !valid(edit.sizes, edit.split)) return undefined;
-  if (edit.sizes.length === node.children.length) return edit.sizes;
   const groups = node.children.map((child) => new Set(paneIds(child)));
   const shares = groups.map(() => 0);
   for (const [i, child] of edit.split.children.entries()) {
@@ -185,7 +183,10 @@ interface ClassState {
 export class PaneRatios {
   device: LayoutClass = "desktop";
   readonly #classes = new Map<LayoutClass, ClassState>();
-  readonly #waiting = new Map<string, { sizes: TabRatios; edited: Map<string, Resize> }>();
+  readonly #waiting = new Map<
+    string,
+    { sizes: TabRatios; edited: Map<string, Resize>; selectedPane?: string }
+  >();
   readonly #client: LayoutClient;
   readonly #changed: () => void;
   readonly #failed: (message: string) => void;
@@ -347,6 +348,12 @@ export class PaneRatios {
     }
   }
 
+  /** A choice since Open wins even if the user returns to the initial pane. */
+  noteFocus(tabId: string, paneId: string): void {
+    const waiting = this.#waiting.get(tabId);
+    if (waiting) waiting.selectedPane = paneId;
+  }
+
   /** Only a newly attached session can consume its pending window sizes. */
   async attached(
     tab: Tab,
@@ -371,7 +378,7 @@ export class PaneRatios {
     // while the digest was being checked.
     const sameTree = saved.slice(saved.indexOf(",")) === live.slice(live.indexOf(","));
     const root = sameTree ? tab.root : restored.root;
-    if (restored !== tab) apply(root, restored.focused);
+    if (restored !== tab) apply(root, waiting.selectedPane ?? restored.focused);
     const layout = [...splits(root).values()];
     for (const device of classes) {
       const ratios: TabRatios = {};

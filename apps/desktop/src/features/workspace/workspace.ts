@@ -361,12 +361,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         () => this.#id("split"),
         (root, focused) => {
           const current = this.#byId.get(tab.id);
-          if (!current) return;
-          this.#replaceTab({
-            ...current,
-            root,
-            focused: current.focused === tab.focused ? focused : current.focused,
-          });
+          if (current) this.#replaceTab({ ...current, root, focused });
         },
       );
   }
@@ -825,6 +820,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   focusPane(paneId: PaneId, { focusTerminal = true }: { focusTerminal?: boolean } = {}): void {
     const tab = this.#tabOf(paneId);
     if (!tab) return;
+    this.#ratios?.noteFocus(tab.id, paneId);
     if (tab.focused !== paneId || this.#snapshot.activeTabId !== tab.id) {
       this.#update({
         tabs: this.#snapshot.tabs.map((t) => (t.id === tab.id ? { ...t, focused: paneId } : t)),
