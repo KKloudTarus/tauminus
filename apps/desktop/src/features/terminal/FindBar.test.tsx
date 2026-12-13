@@ -75,6 +75,16 @@ async function pane(size = "h-[400px] w-[700px]") {
   return { controller, screen, show, bar, field, count, button, sessions };
 }
 
+/** Waits for the pane's grid to keep its size: a reflow after would move what a test wrote. */
+async function settled(controller: TerminalController): Promise<void> {
+  await document.fonts.ready;
+  await vi.waitFor(async () => {
+    const size = `${controller.terminal.cols}x${controller.terminal.rows}`;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(`${controller.terminal.cols}x${controller.terminal.rows}`).toBe(size);
+  });
+}
+
 /** The buffer row the terminal's selection starts on, or none. */
 function selectedRow(controller: TerminalController): number | undefined {
   return controller.terminal.getSelectionPosition()?.start.y;
@@ -206,9 +216,8 @@ describe("the find bar", () => {
   });
 
   it("searches a command typed after a prompt that wraps, but not the prompt", async () => {
-    const { controller, show, field, count, button, sessions } = await pane();
-    // The pane at its size first: a reflow after would move where the prompt wraps.
-    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    const { controller, show, field, count, button } = await pane();
+    await settled(controller);
     const long = `\u001b]133;A\u0007${"p".repeat(controller.terminal.cols + 3)}$ \u001b]133;B\u0007`;
     await show(`${long}echo hit\r\n\u001b]133;C\u0007hit\r\n\u001b]133;D;0\u0007`);
     await show(PROMPT);
