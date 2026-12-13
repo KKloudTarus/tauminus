@@ -255,6 +255,8 @@ export class TerminalFind {
   #searchCost = 0;
   #subscriptions: IDisposable[] = [];
   #attached = false;
+  /** The user asked for a search while the pane was out of sight: it runs, said, when shown. */
+  #resumeView = false;
   /** The focus request the bar last served: a bar shown again does not take the focus. */
   #focusServed = 0;
   #cover: (() => FindCover | undefined) | undefined;
@@ -318,6 +320,7 @@ export class TerminalFind {
     clearTimeout(this.#typingTimer);
     this.#typingTimer = undefined;
     this.#queued = undefined;
+    this.#resumeView = false;
     // The worker's copy of the lines, and the page's index of them, go: the next open reads again.
     this.#dropRunner();
     this.#index.release();
@@ -400,14 +403,33 @@ export class TerminalFind {
 
   /**
    * The pane is shown (true) or out of sight: a hidden pane's find waits,
-   * holding no decorations, and draws again when shown.
+   * holding no decorations, and finds and draws again when shown. A reply
+   * on its way when the pane hides is dropped, so it never scrolls a
+   * terminal out of sight; the user's own search runs again, said, when
+   * the pane shows.
    */
   setAttached(attached: boolean): void {
     if (attached === this.#attached) return;
     this.#attached = attached;
+    if (!attached) {
+      const searching = this.#inflight;
+      this.#resumeView ||=
+        this.#typingTimer !== undefined ||
+        (searching?.announce === true && searching.gen === this.#gen) ||
+        this.#queued?.announce === true;
+      clearTimeout(this.#typingTimer);
+      this.#typingTimer = undefined;
+      this.#queued = undefined;
+      this.#pendingStep = undefined;
+      this.#gen += 1;
+    }
     this.#syncListening();
     this.#clear();
-    if (attached && this.#state.open) this.#search("keep", false);
+    if (attached && this.#state.open) {
+      const view = this.#resumeView;
+      this.#resumeView = false;
+      this.#search(view ? "view" : "keep", view);
+    }
   }
 
   /** Whether the bar should take the focus for `request`; true once per request. */
@@ -525,7 +547,11 @@ export class TerminalFind {
 
   /** Finds again, as `mode` says. `announce`: the user asked, so the result is said. */
   #search(mode: Mode, announce: boolean): void {
-    if (!this.#state.open || !this.#attached) return;
+    if (!this.#state.open) return;
+    if (!this.#attached) {
+      this.#resumeView ||= announce;
+      return;
+    }
     if (this.#inflight) {
       // One at a time: the newest waits, and one for the user wins over one for output.
       const queued = this.#queued;

@@ -359,6 +359,32 @@ describe("a terminal's find", () => {
     expect(live()).toHaveLength(2);
   });
 
+  it("drops a search on its way when its pane hides, and finds again when shown", async () => {
+    const runner = inThread();
+    const { term, find, write } = setup({ runner, rows: 10, deadlineMs: 5000 });
+    await write(
+      `${Array.from({ length: 40 }, (_, n) => (n === 35 ? "hit" : `line ${n}`)).join("\r\n")}\r\n`,
+    );
+    term.scrollToLine(0);
+    find.open("x");
+    await vi.waitFor(() => expect(find.state.spoken).toBe("No results"));
+    // The user's search, held, then the pane hides before its reply.
+    runner.hold();
+    const searches = runner.searches();
+    find.setQuery({ term: "hit" });
+    await vi.waitFor(() => expect(runner.searches()).toBe(searches + 1));
+    find.setAttached(false);
+    runner.release();
+    await pause(50);
+    expect(term.buffer.active.viewportY).toBe(0);
+    expect(find.state.count).toBe(0);
+    expect(find.state.spoken).toBe("No results");
+    // Shown again: found, said and shown.
+    find.setAttached(true);
+    await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 1"));
+    expect(term.buffer.active.viewportY).toBeGreaterThan(0);
+  });
+
   it("says the count when the user asks, not as output changes it", async () => {
     const { find, write } = setup();
     await write("hit a\r\nhit b\r\n");
