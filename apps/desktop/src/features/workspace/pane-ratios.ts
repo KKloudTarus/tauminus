@@ -3,7 +3,14 @@
 
 import type { ClassRatios, LayoutClass, LayoutClient, TabRatios } from "@/ipc/layout.ts";
 import type { PaneTreeSpec, SavedTabSpec } from "@/ipc/workspaces.ts";
-import { type LayoutNode, type Template, fromTemplate, paneIds } from "./layout.ts";
+import {
+  type Direction,
+  type LayoutNode,
+  type Template,
+  fromTemplate,
+  paneIds,
+  splitPane,
+} from "./layout.ts";
 import type { Tab } from "./workspace.ts";
 
 type Split = Extract<LayoutNode, { kind: "split" }>;
@@ -28,17 +35,19 @@ function groupKey(device: LayoutClass, panes: string[]): string {
 
 type Resize = { groups: string[][]; sizes: number[] };
 
-// Reattachment can regroup children or just reorder them. Follow whole
-// children by pane ID and fall back to saved shares if one spans two groups.
+// A provisional group can become several siblings again. Distribute just
+// that group's share between its panes, keeping unrelated siblings intact.
 function resizedShares(edit: Resize | undefined, node: Split): number[] | undefined {
   if (!edit || !valid(edit.sizes, { children: edit.groups })) return undefined;
   const children = edit.groups;
   const groups = node.children.map((child) => new Set(paneIds(child)));
   const shares = groups.map(() => 0);
   for (const [i, panes] of children.entries()) {
-    const index = groups.findIndex((group) => panes.every((id) => group.has(id)));
-    if (index < 0) return undefined;
-    shares[index] = shares[index]! + edit.sizes[i]!;
+    for (const id of panes) {
+      const index = groups.findIndex((group) => group.has(id));
+      if (index < 0) return undefined;
+      shares[index] = shares[index]! + edit.sizes[i]! / panes.length;
+    }
   }
   return valid(shares, node) ? shares : undefined;
 }
@@ -57,11 +66,15 @@ async function ranked(paneList: string[], windowKey: WindowKey) {
   return { ids, hash };
 }
 
+function shapeOf(node: LayoutNode, ids: string[]): unknown {
+  return node.kind === "pane"
+    ? ids.indexOf(node.id)
+    : [node.direction, ...node.children.map((child) => shapeOf(child, ids))];
+}
+
 async function projectionOf(tab: Tab, windowKey: WindowKey) {
   const { ids, hash } = await ranked(paneIds(tab.root), windowKey);
-  const shape = (node: LayoutNode): unknown =>
-    node.kind === "pane" ? ids.indexOf(node.id) : [node.direction, ...node.children.map(shape)];
-  const layout = JSON.stringify([ids.indexOf(tab.focused), shape(tab.root)]);
+  const layout = JSON.stringify([ids.indexOf(tab.focused), shapeOf(tab.root, ids)]);
   return { ids, hash, layout };
 }
 
@@ -144,6 +157,7 @@ function keptSizes(
   current: Split,
   sizes: (number | null)[] | undefined,
   expandedPane?: string,
+  rearranged = false,
 ): number[] | undefined {
   if (!valid(sizes, previous)) return undefined;
   if (expandedPane && current.children.length === previous.children.length + 1) {
@@ -154,6 +168,7 @@ function keptSizes(
     }
   }
   if (current.children.length !== previous.children.length) return undefined;
+  if (rearranged) return sizes;
   return previous.children.every((child, i) =>
     paneIds(child).some((pane) => paneIds(current.children[i]!).includes(pane)),
   )
@@ -196,13 +211,15 @@ interface ClassState {
 // client replies. Keep the full projection. Bind edits to a second digest
 // of just the panes visible at Save, including a blank for each placeholder.
 // Both digests must match on reopen. Only ranks go into the saved keys.
-type Expansion = { from: string; to: string };
+type Expansion = { from: string; to: string; direction: Direction };
 
 function visiblePanes(tab: Tab, expansions: Expansion[], windowKey: WindowKey, mask?: number[]) {
   const all = paneIds(tab.root);
   const origins = new Map<string, string>();
   for (const { from, to } of expansions) origins.set(to, origins.get(from) ?? from);
-  const primary = all.filter((id) => !origins.has(id));
+  // The named tree keeps the first occurrence of each session, even if
+  // Move put a secondary window ahead of its original attachment.
+  const primary = [...new Set(all.map((id) => origins.get(id) ?? id))];
   const hidden = mask ?? primary.flatMap((id, i) => (windowKey(id) ? [] : [i]));
   const pending = new Set(hidden.map((i) => primary[i]));
   const visible = all.filter((id) => !pending.has(origins.get(id)));
@@ -215,6 +232,7 @@ function visiblePanes(tab: Tab, expansions: Expansion[], windowKey: WindowKey, m
 
 // The full projection still gates the restore. Extra ratio keys carry
 // [placeholder ranks, chosen rank or [], resized child groups, save order].
+// Only an explicit rearrangement adds a fifth field, the visible tree.
 // Their digest covers only the verified windows and blanks visible at Save.
 // The store sorts keys, so a later Save As cannot rely on insertion order.
 const rank = (v: unknown): v is number =>
@@ -237,13 +255,14 @@ function pendingEdits(ratios: TabRatios) {
       } catch {
         return [];
       }
-      if (!Array.isArray(data) || data.length !== 4) return [];
-      const [mask, focus, groups, order]: unknown[] = data;
+      if (!Array.isArray(data) || (data.length !== 4 && data.length !== 5)) return [];
+      const [mask, focus, groups, order, tree]: unknown[] = data;
       if (
         !ranks(mask) ||
         new Set(mask).size !== mask.length ||
         !(rank(focus) || (Array.isArray(focus) && !focus.length)) ||
         !Array.isArray(groups) ||
+        (tree !== undefined && (!Array.isArray(tree) || groups.length || !rank(focus))) ||
         !groups.every(ranks) ||
         groups.some((group) => !group.length) ||
         typeof order !== "number" ||
@@ -257,7 +276,7 @@ function pendingEdits(ratios: TabRatios) {
         return [];
       const indices = groups.flat();
       if (new Set(indices).size !== indices.length) return [];
-      return [{ key, hash, device, mask, focus, groups, order, sizes, indices } as const];
+      return [{ key, hash, device, mask, focus, groups, order, sizes, indices, tree } as const];
     })
     .toSorted((a, b) => a.order - b.order);
 }
@@ -265,10 +284,30 @@ function pendingEdits(ratios: TabRatios) {
 async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowKey) {
   const ratios = structuredClone(waiting.sizes);
   const selected = waiting.selectedPane;
+  const rearranged = waiting.rearranged;
   const edited = new Map(waiting.edited);
   const { hidden, projection } = visiblePanes(tab, waiting.expansions, windowKey);
   const { ids, hash } = await projection;
-  const prior = pendingEdits(ratios);
+  // An otherwise valid old record may already use MAX_SAFE_INTEGER. Rank
+  // the distinct saves densely before assigning this save its own order.
+  let prior = pendingEdits(ratios);
+  if (prior.at(-1)?.order === Number.MAX_SAFE_INTEGER) {
+    const orders = [...new Set(prior.map((record) => record.order))];
+    for (const record of prior) delete ratios[record.key];
+    for (const record of prior) {
+      const fields = record.key.split(":");
+      const data: unknown[] = [
+        record.mask,
+        record.focus,
+        record.groups,
+        orders.indexOf(record.order) + 1,
+      ];
+      if (record.tree) data.push(record.tree);
+      fields[1] = JSON.stringify(data);
+      ratios[fields.join(":")] = record.sizes;
+    }
+    prior = pendingEdits(ratios);
+  }
   const order = (prior.at(-1)?.order ?? 0) + 1;
   const layout = [...splits(tab.root).values()];
   const matching = prior.filter(
@@ -281,11 +320,18 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
   // A focus-only record has no groups to resize. Reuse a stored vector to
   // satisfy the native bounds even if the only visible pane is a placeholder.
   const saveChoice = (focus: number, chosenAt: number) => {
-    for (const old of matching) if (!old.groups.length) delete ratios[old.key];
-    const shape = JSON.stringify([hidden, focus, [], chosenAt]);
+    for (const old of matching)
+      if (!old.groups.length && (!old.tree || rearranged)) delete ratios[old.key];
+    const data: unknown[] = [hidden, focus, [], chosenAt];
+    if (rearranged) data.push(shapeOf(tab.root, ids));
+    const shape = JSON.stringify(data);
+    if (shape.length > 256)
+      throw new Error(
+        "The pending layout is too large. Save again after the sessions finish opening.",
+      );
     ratios[`${hash}:${shape}:desktop:0`] = [...Object.values(waiting.sizes)[0]!];
   };
-  if (selected && !edited.size) saveChoice(ids.indexOf(selected), order);
+  if (selected && (rearranged || !edited.size)) saveChoice(ids.indexOf(selected), order);
   for (const device of classes) {
     for (const [i, { node }] of layout.entries()) {
       const edit = edited.get(editKey(device, node));
@@ -311,9 +357,15 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
   return ratios;
 }
 
-async function verifiedEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowKey) {
+async function verifiedEdits(
+  tab: Tab,
+  waiting: PendingLayout,
+  windowKey: WindowKey,
+  makeId: () => string,
+) {
   const edits = new Map<string, Resize>();
   let focused: string | undefined;
+  let root: LayoutNode | undefined;
   const records = pendingEdits(waiting.sizes);
   const matches = await Promise.all(
     records.map(async (record) => {
@@ -328,6 +380,15 @@ async function verifiedEdits(tab: Tab, waiting: PendingLayout, windowKey: Window
     if (!match) continue;
     const { record, ids, later } = match;
     const { focus, groups, device } = record;
+    if (record.tree) {
+      const visible = arranged(JSON.stringify([focus, record.tree]), ids, makeId);
+      if (!visible) continue;
+      // Expand each placeholder using only the windows that actually
+      // arrived for that session. Never infer its keys from adjacent ranks.
+      root = visible.root;
+      for (const { from, to, direction } of later)
+        root = splitPane(root, from, direction, to, makeId());
+    }
     if (typeof focus === "number" && ids[focus]) focused = ids[focus];
     if (!groups.length) continue;
     const children = groups.map((group) => group.map((i) => ids[i]!));
@@ -344,13 +405,14 @@ async function verifiedEdits(tab: Tab, waiting: PendingLayout, windowKey: Window
     }
     edits.set(groupKey(device, children.flat()), { groups: children, sizes });
   }
-  return { focused, edits };
+  return { focused, edits, root };
 }
 
 interface PendingLayout {
   expansions: Expansion[];
   sizes: TabRatios;
   edited: Map<string, Resize>;
+  rearranged?: boolean;
   selectedPane?: string;
   opening?: Set<string>;
   releaseFocus?: () => void;
@@ -448,7 +510,22 @@ export class PaneRatios {
     saved: NamedSplits,
     copies: readonly SavedTabSpec[],
     windowKey: WindowKey,
+    opening: (id: string) => boolean,
   ): Promise<void> {
+    // If a structural change invalidated the saved projection, a new
+    // digest mixing verified windows with a still-opening session would
+    // never match the real keys. Check before starting any async captures.
+    for (const [i, tab] of tabs.entries()) {
+      const copy = copies[i];
+      if (!copy || this.#waiting.has(tab.id)) continue;
+      const panes = paneIds(tab.root);
+      if (
+        panes.length > leafCount(copy.tree) &&
+        panes.some(windowKey) &&
+        panes.some((id) => opening(id) && !windowKey(id))
+      )
+        throw new Error("The pane layout changed. Save again after the sessions finish opening.");
+    }
     const partial: Promise<void>[] = [];
     const expanded = new Map<
       string,
@@ -567,7 +644,7 @@ export class PaneRatios {
     paneId: string,
     windowKey: WindowKey,
     opening: (id: string) => boolean,
-    current: () => boolean,
+    current: () => Tab | undefined,
     makeId: () => string,
     apply: (root: LayoutNode, focused: string) => void,
   ): Promise<void> {
@@ -587,16 +664,26 @@ export class PaneRatios {
       }
       return;
     }
+    const keys = new Map(paneIds(tab.root).map((id) => [id, windowKey(id)]));
     const [{ hash, ids, layout: live }, changes] = await Promise.all([
-      projectionOf(tab, windowKey),
-      verifiedEdits(tab, waiting, windowKey),
+      projectionOf(tab, (id) => keys.get(id)),
+      verifiedEdits(tab, waiting, (id) => keys.get(id), makeId),
     ]).catch((error: unknown) => {
       if (this.#waiting.get(tab.id) === waiting) this.#finish(tab.id);
       throw error;
     });
     if (this.#waiting.get(tab.id) !== waiting) return;
     this.#finish(tab.id);
-    if (!current()) return;
+    const latest = current();
+    if (!latest) return;
+    // A move during the digest can replace the root while preserving the
+    // verified windows. Never carry the result over to a replacement pane.
+    const panes = paneIds(latest.root);
+    if (
+      panes.length !== keys.size ||
+      panes.some((id) => !keys.has(id) || keys.get(id) !== windowKey(id))
+    )
+      return;
     const saved = Object.keys(waiting.sizes)
       .find((key) => key.startsWith(`${hash}:`) && !key.includes(":[["))
       ?.split(":")[1];
@@ -606,9 +693,11 @@ export class PaneRatios {
     // A focus-only difference must not replace split IDs or a resize made
     // while the digest was being checked.
     const sameTree = saved.slice(saved.indexOf(",")) === live.slice(live.indexOf(","));
-    const root = sameTree ? tab.root : restored.root;
+    const root = waiting.rearranged
+      ? latest.root
+      : (changes.root ?? (sameTree ? tab.root : restored.root));
     const focused = waiting.selectedPane ?? changes.focused ?? restored.focused;
-    if (restored !== tab || focused !== tab.focused) apply(root, focused);
+    if (root !== latest.root || focused !== latest.focused) apply(root, focused);
     const layout = [...splits(root).values()];
     for (const device of classes) {
       const ratios: TabRatios = {};
@@ -627,26 +716,45 @@ export class PaneRatios {
   }
 
   reconcile(before: Tab, after: Tab | undefined, expandedPane?: string): void {
-    if (before.root !== after?.root && !expandedPane) this.#finish(before.id);
-    if (after && expandedPane && this.#waiting.has(before.id) && before.root !== after.root) {
-      const previous = new Set(paneIds(before.root));
-      const added = paneIds(after.root).find((id) => !previous.has(id));
-      if (added) this.#waiting.get(before.id)?.expansions.push({ from: expandedPane, to: added });
-    }
-    if (before.root.kind === "pane" || before.root === after?.root) return;
+    if (before.root === after?.root) return;
     const oldSplits = splits(before.root);
     const newSplits = after ? splits(after.root) : new Map<string, KeyedSplit>();
+    const pending = this.#waiting.get(before.id);
+    if (pending && after) {
+      const previous = new Set(paneIds(before.root));
+      const next = paneIds(after.root);
+      const added = next.find((id) => !previous.has(id));
+      if (expandedPane && added) {
+        const parent = [...newSplits.values()].find(({ node }) =>
+          node.children.some((child) => child.id === added),
+        );
+        if (parent)
+          pending.expansions.push({
+            from: expandedPane,
+            to: added,
+            direction: parent.node.direction,
+          });
+      } else if (!added && next.length === previous.size) {
+        pending.rearranged = true;
+        this.noteFocus(before.id, after.focused);
+      } else this.#finish(before.id);
+    } else if (pending) this.#finish(before.id);
+    if (before.root.kind === "pane") return;
     const waiting = this.#waiting.get(before.id);
+    const rearranged = waiting?.rearranged && !expandedPane;
+    const previousEdits = waiting?.edited;
+    if (waiting) waiting.edited = new Map();
     for (const device of classes) {
       if (waiting) {
-        for (const [id, previous] of oldSplits) {
-          const key = editKey(device, previous.node);
-          const edit = waiting.edited.get(key);
-          if (!edit) continue;
-          waiting.edited.delete(key);
-          const split = newSplits.get(id)?.node;
-          if (!split) continue;
-          const sizes = keptSizes(previous.node, split, edit.sizes, expandedPane);
+        // A layout preset replaces splits and supplies new defaults. A
+        // move keeps the old slots, including the other device's shares.
+        for (const [id, { node: split }] of newSplits) {
+          const previous = oldSplits.get(id)?.node;
+          const edit = previous && previousEdits?.get(editKey(device, previous));
+          const sizes =
+            rearranged && (!previous || previous.children.length !== split.children.length)
+              ? [...split.sizes]
+              : previous && keptSizes(previous, split, edit?.sizes, expandedPane, rearranged);
           if (sizes)
             waiting.edited.set(editKey(device, split), {
               groups: split.children.map(paneIds),
@@ -659,7 +767,13 @@ export class PaneRatios {
         for (const [id, previous] of oldSplits) {
           const current = newSplits.get(id);
           if (!current) continue;
-          const sizes = keptSizes(previous.node, current.node, records[previous.key], expandedPane);
+          const sizes = keptSizes(
+            previous.node,
+            current.node,
+            records[previous.key],
+            expandedPane,
+            rearranged,
+          );
           if (sizes) kept[current.key] = sizes;
         }
         return kept;

@@ -349,7 +349,16 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     copies: readonly SavedTabSpec[],
     windowKey: WindowKey,
   ): Promise<void> {
-    await this.#ratios?.captureNamed(this.#snapshot.tabs, splits, copies, windowKey);
+    await this.#ratios?.captureNamed(this.#snapshot.tabs, splits, copies, windowKey, (id) =>
+      this.#openingRuntime(id),
+    );
+  }
+
+  #openingRuntime(id: PaneId): boolean {
+    return (
+      kindOf(this.specOf(id))?.kind === "runtime" &&
+      this.terminal(id)?.getStatus().kind === "starting"
+    );
   }
 
   async restoreWindowRatios(paneId: PaneId, windowKey: WindowKey): Promise<void> {
@@ -359,10 +368,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         tab,
         paneId,
         windowKey,
-        (id) =>
-          kindOf(this.specOf(id))?.kind === "runtime" &&
-          this.terminal(id)?.getStatus().kind === "starting",
-        () => !this.#disposed && this.#byId.get(tab.id)?.root === tab.root,
+        (id) => this.#openingRuntime(id),
+        () => (this.#disposed ? undefined : this.#byId.get(tab.id)),
         () => this.#id("split"),
         (root, focused) => {
           const current = this.#byId.get(tab.id);
