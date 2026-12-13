@@ -6,7 +6,8 @@
 # expected certificate and a timestamp, so the signature outlives the
 # certificate. A signed PE file is the file sent with a signature added:
 # every byte sent is unchanged but the header checksum and the certificate
-# table entry, which signing rewrites. Throws on the first file that fails.
+# table entry, which signing rewrites. Hidden and system files count like
+# any other. Throws on the first file that fails.
 #
 #   pwsh check-signed.ps1 -Unsigned <dir sent> -Signed <dir returned> -Publisher <common name>
 #
@@ -20,8 +21,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$want = @(Get-ChildItem -LiteralPath $Unsigned -File -Recurse | ForEach-Object { $_.FullName.Substring($Unsigned.Length) } | Sort-Object)
-$got = @(Get-ChildItem -LiteralPath $Signed -File -Recurse | ForEach-Object { $_.FullName.Substring($Signed.Length) } | Sort-Object)
+$want = @(Get-ChildItem -LiteralPath $Unsigned -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($Unsigned.Length) } | Sort-Object)
+$got = @(Get-ChildItem -LiteralPath $Signed -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($Signed.Length) } | Sort-Object)
 if ($want.Count -eq 0) { throw 'nothing was sent to sign' }
 if (Compare-Object $want $got) { throw "SignPath returned [$($got -join ', ')] for [$($want -join ', ')]" }
 foreach ($name in $want) {

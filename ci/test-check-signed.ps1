@@ -175,7 +175,7 @@ function Invoke-Verifier([string] $Sent, [string] $Returned) {
 
 function Test-Accepted([string] $Case, [string] $Sent, [string] $Returned) {
   $result = Invoke-Verifier $Sent $Returned
-  $names = @(Get-ChildItem -LiteralPath $Sent -File -Recurse).Count
+  $names = @(Get-ChildItem -LiteralPath $Sent -File -Recurse -Force).Count
   $lines = @($result.Output | Where-Object { $_ -like "* signed by CN=$publisher, thumbprint *" })
   if ($result.Error -or $lines.Count -ne $names) {
     $failures.Add("${Case}: expected the files to pass, got $(if ($result.Error) { $result.Error } else { $result.Output -join '; ' })")
@@ -198,10 +198,10 @@ function Test-Rejected([string] $Case, [string] $Sent, [string] $Returned, [stri
   }
 }
 
-# A copy of the files sent, each to be changed as a case needs.
+# A copy of a set of files, hidden ones included, to change as a case needs.
 function Copy-Set([string] $From, [string] $Name) {
   $to = Join-Path $work $Name
-  Copy-Item -LiteralPath $From -Destination $to -Recurse
+  Copy-Item -LiteralPath $From -Destination $to -Recurse -Force
   $to
 }
 
@@ -270,6 +270,22 @@ try {
   $extra = Copy-Set $good 'extra'
   Copy-Item -LiteralPath (Join-Path $good $app) -Destination (Join-Path $extra 'extra.exe')
   Test-Rejected 'an extra file' $sent $extra 'SignPath returned `[\app.exe, \extra.exe, \x86\helper.exe`] for `[\app.exe, \x86\helper.exe`]'
+
+  # A hidden file counts like any other, sent or returned. Hidden last:
+  # Windows refuses to overwrite a hidden file.
+  $hiddenExtra = Copy-Set $good 'hidden-extra'
+  Copy-Item -LiteralPath (Join-Path $good $app) -Destination (Join-Path $hiddenExtra 'hidden.exe')
+  (Get-Item -LiteralPath (Join-Path $hiddenExtra 'hidden.exe')).Attributes = 'Hidden'
+  Test-Rejected 'an extra hidden file' $sent $hiddenExtra 'SignPath returned `[\app.exe, \hidden.exe, \x86\helper.exe`] for `[\app.exe, \x86\helper.exe`]'
+
+  $hiddenSent = Copy-Set $sent 'hidden-sent'
+  Copy-Item -LiteralPath (Join-Path $sent $app) -Destination (Join-Path $hiddenSent 'hidden.exe')
+  $hiddenGood = Copy-Set $good 'hidden-good'
+  Copy-Item -LiteralPath (Join-Path $sent $app) -Destination (Join-Path $hiddenGood 'hidden.exe')
+  Invoke-Signtool $signing @((Join-Path $hiddenGood 'hidden.exe'))
+  foreach ($set in $hiddenSent, $hiddenGood) { (Get-Item -LiteralPath (Join-Path $set 'hidden.exe')).Attributes = 'Hidden' }
+  Test-Accepted 'a hidden file sent and returned signed' $hiddenSent $hiddenGood
+  Test-Rejected 'a hidden file sent but not returned' $hiddenSent $good 'SignPath returned `[\app.exe, \x86\helper.exe`] for `[\app.exe, \hidden.exe, \x86\helper.exe`]'
 
   $unchanged = Copy-Set $good 'unchanged'
   Copy-Item -LiteralPath (Join-Path $sent $helper) -Destination (Join-Path $unchanged $helper) -Force
