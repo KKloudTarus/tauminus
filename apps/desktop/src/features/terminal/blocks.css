@@ -14,17 +14,14 @@
   background: color-mix(in oklch, var(--tm-text) 3%, transparent);
   pointer-events: none;
 }
-/* Only its buttons take the pointer: a click on its label reaches the terminal under it. */
+/* Move the actions to free cells when the first row is full. Only the buttons take the pointer. */
 .tm-block-bar {
   pointer-events: none;
   position: absolute;
-  right: 12px;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 2px;
-  /* Leave the command room on its row, even when the folder spans the pane. */
-  max-width: clamp(4rem, 50%, 18rem);
   max-height: 22px;
   padding: 0 2px 0 8px;
   border-radius: 6px;
@@ -60,6 +57,17 @@
 .tm-block-bar .tm-block-head > span + span {
   margin-left: 0.25em;
 }
+.tm-block-compact,
+.tm-block-compact > .tm-block-head,
+.tm-block-compact .tm-block-head > span + span {
+  gap: 0;
+  margin: 0;
+  padding: 0;
+}
+.tm-block-compact .tm-block-place,
+.tm-block-compact .tm-block-time {
+  display: none;
+}
 .tm-block-failed {
   color: var(--tm-red);
 }
@@ -83,6 +91,25 @@
   width: 13px;
   height: 13px;
   max-height: 100%;
+}
+/* A full block keeps the two actions beside its text, one per row. */
+.tm-block-bar[aria-orientation="vertical"] {
+  flex-direction: column;
+  max-height: none;
+  gap: 0;
+  padding: 0;
+}
+.tm-block-bar[aria-orientation="vertical"] > .tm-block-head {
+  display: none;
+}
+.tm-block-bar[aria-orientation="vertical"] > button {
+  flex: 1 1 0;
+  width: 100%;
+  min-height: 0;
+  height: auto;
+}
+.tm-block-bar[aria-orientation="vertical"] > button > svg {
+  max-width: 100%;
 }
 /* A block whose command scrolled above the view: its command line, kept at the top.
    Only the command takes the pointer; the wheel and a selection reach the terminal. */
