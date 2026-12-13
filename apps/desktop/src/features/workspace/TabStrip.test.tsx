@@ -635,6 +635,26 @@ describe("TabStrip", () => {
     expect(app.workspace.terminal(moved)?.getStatus().kind).not.toBe("exited");
   });
 
+  it("keeps following the shell title when Rename Pane is submitted untouched (#913)", async () => {
+    const { app, home } = await setup();
+    const [id] = open(app, home, 1);
+    await show(app);
+    await running(app, id!);
+    const terminal = focusedOf(app, id!);
+    terminal.terminal.write("\u001b]0;vim notes\u0007");
+    await expect.poll(tabNames).toEqual(["vim notes"]);
+    await strip().getByRole("button", { name: "More actions for vim notes" }).click();
+    await page.getByRole("menuitem", { name: "Rename Pane…" }).click();
+    const field = page.getByRole("textbox", { name: "Pane name" });
+    await expect.element(field).toHaveValue("vim notes");
+    terminal.terminal.write("\u001b]0;less log\u0007");
+    await expect.poll(() => terminal.title).toBe("less log");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(field).not.toBeInTheDocument();
+    expect(app.workspace.paneName(app.workspace.activeTab!.focused)).toBeUndefined();
+    await expect.element(page.getByRole("region", { name: "less log" })).toBeVisible();
+  });
+
   it("renames a pane from Rename Pane…", async () => {
     const { app, home } = await setup();
     open(app, home, 1);

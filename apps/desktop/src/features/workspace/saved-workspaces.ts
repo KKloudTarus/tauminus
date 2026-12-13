@@ -21,6 +21,7 @@ import type {
   RecentsClient,
   SessionSpec,
   SessionKeyView,
+  WorkspaceSpec,
   WorkspacesClient,
 } from "@/ipc/index.ts";
 import type { WorkspaceAction, WindowState, WorkbenchOptions } from "@/app/window-state.ts";
@@ -854,6 +855,18 @@ export class SavedWorkspaces {
     return result(true);
   }
 
+  #workspaceSpec(): WorkspaceSpec {
+    const { workspace, runtimeTabs } = this.#app;
+    return workspaceSpecOf(
+      workspace.getSharedSnapshot(),
+      (pane) => workspace.terminal(pane)?.spec,
+      (pane) => runtimeTabs.isDetached(pane),
+      // A tmux control client saves one attachment. Another window may be
+      // first on reattach, so a window's name stays with its live pane.
+      (pane) => (workspace.terminal(pane)?.tmuxControlPane ? undefined : workspace.paneName(pane)),
+    );
+  }
+
   /**
    * Saves the open tabs on every change, from now on. Called once a restore
    * is settled and only when something usable is open: a snapshot held for
@@ -863,13 +876,7 @@ export class SavedWorkspaces {
   #startSaving(client: WorkspacesClient): void {
     this.#stopSaving?.();
     this.#stopSaving = undefined;
-    const saver = new WorkspaceSaver(client, () =>
-      workspaceSpecOf(
-        this.#app.workspace.getSharedSnapshot(),
-        (pane) => this.#app.workspace.terminal(pane)?.spec,
-        (pane) => this.#app.runtimeTabs.isDetached(pane),
-      ),
-    );
+    const saver = new WorkspaceSaver(client, () => this.#workspaceSpec());
     this.#drainWorkspace = () => saver.drain();
     const stop = this.#app.workspace.subscribe(() => saver.changed());
     this.paneSpecChanged = () => saver.changed();
@@ -902,14 +909,7 @@ export class SavedWorkspaces {
 
   async saveNamedWorkspace(name: string): Promise<void> {
     if (!this.#workspaceClient) throw new Error("Workspace storage is unavailable.");
-    await this.#workspaceClient.saveNamed(
-      name,
-      workspaceSpecOf(
-        this.#app.workspace.getSharedSnapshot(),
-        (pane) => this.#app.workspace.terminal(pane)?.spec,
-        (pane) => this.#app.runtimeTabs.isDetached(pane),
-      ),
-    );
+    await this.#workspaceClient.saveNamed(name, this.#workspaceSpec());
   }
 
   #switchingNamed = false;
