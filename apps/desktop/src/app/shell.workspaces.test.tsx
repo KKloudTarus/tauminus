@@ -129,6 +129,102 @@ function widths(app: Workbench) {
   return root.kind === "split" ? root.sizes : [];
 }
 
+function fallbackShares(a: number, b: number) {
+  return [a / 2, a / 2, b].map((share) => expect.closeTo((100 * share) / (a + b)));
+}
+
+async function twoSessions(delayed: string, selection: string, historyControl = false) {
+  fakeRuntimeControls.reset();
+  const hosts = fakeHosts();
+  const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+  const pty = selection === "unchanged PTY";
+  const other = {
+    id: "$1",
+    name: "other",
+    witness: 1_700_000_101,
+    windows: [{ index: 0, name: "other", panes: pty ? 2 : 1, pane: 3 }],
+  };
+  fakeRuntimeControls.add(host, other);
+  const received: [number, string][] = [];
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reopening = false;
+  const app = shell(
+    hosts,
+    {
+      ...fakeSessions,
+      async open(spec, size, events) {
+        if (
+          reopening &&
+          spec.kind === "runtime" &&
+          spec.control === undefined &&
+          spec.key.runtimeId === delayed
+        ) {
+          await hold;
+          if (selection === "failed") fakeRuntimeControls.end(host, delayed);
+          if (selection === "changed")
+            fakeRuntimeControls.add(host, {
+              ...other,
+              windows: [{ index: 7, name: "new", panes: 1, pane: 4 }],
+            });
+        }
+        const session = await fakeSessions.open(spec, size, events);
+        const write = session.write.bind(session);
+        vi.spyOn(session, "write").mockImplementation(async (data) => {
+          await write(data);
+          received.push([session.tmuxPane ?? 0, data]);
+        });
+        return session;
+      },
+    },
+    fakeRuntimeClient,
+  );
+  const ws = app.workspace;
+  ws.usePaneRatios(fakeLayout(), (message) => {
+    throw new Error(message);
+  });
+  const store = fakeWorkspace();
+  await app.savedWorkspaces.restoreWorkspace(store);
+  const view = await render(<Root shell={app} />);
+  const runtime = (runtimeId: string, witness: number) => ({
+    kind: "runtime" as const,
+    hostId: host,
+    label: "work",
+    key: { instance: fakeRuntimeControls.instance(host), runtimeId },
+    witness,
+  });
+  ws.openTemplate(
+    {
+      kind: "split",
+      direction: "row",
+      sizes: [50, 50],
+      children: [
+        { kind: "pane", spec: runtime("$0", 1_700_000_100) },
+        { kind: "pane", spec: runtime(other.id, other.witness) },
+      ],
+    },
+    HOME_TERMINAL,
+  );
+  const pane = (index: number) => ws.terminal(paneIds(ws.activeTab!.root)[index]!)!;
+  await vi.waitFor(() => {
+    expect(pane(2).getStatus().kind).toBe("running");
+    expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([1, 2, pty ? undefined : 3]);
+  });
+  const tab = ws.activeTab!;
+  const desktop = historyControl ? [23, 54, 23] : [20, 30, 50];
+  const phone = historyControl ? [27, 39, 34] : [12, 72, 16];
+  ws.resize(tab.id, tab.root.id, desktop);
+  ws.setLayoutClass("phone");
+  ws.resize(tab.id, tab.root.id, phone);
+  ws.setLayoutClass("desktop");
+  ws.focusPane(paneIds(tab.root)[1]!);
+  await app.savedWorkspaces.saveNamedWorkspace("Two sessions");
+  reopening = true;
+  return { app, ws, store, view, pane, received, release, host, other, desktop, phone };
+}
+
 describe("named workspaces", () => {
   it("restores each split's own pane names and focus after a rename or clear (#913)", async () => {
     const store = fakeWorkspace();
@@ -1140,6 +1236,143 @@ describe("named workspaces", () => {
   );
 
   it.each([
+    ["$1", "saved", "none", 2],
+    ["$1", "first", "none", 1],
+    ["$1", "second", "none", 2],
+    ["$1", "saved", "desktop", 2],
+    ["$1", "first", "phone", 1],
+    ["$0", "other session", "none", 3],
+    ["$0", "saved", "desktop", 2],
+    ["$1", "replacement", "desktop", 1],
+    ["$1", "reordered", "desktop", 2],
+    ["$1", "saved", "before failure", 2],
+    ["$1", "second", "before failure", 2],
+    ["$1", "resized", "before failure", 2],
+  ] as const)(
+    "reopens a copy saved during delayed tmux %s (%s, %s, #916)",
+    async (delayed, selection, resize, expected) => {
+      const missing = resize === "before failure";
+      const { app, ws, store, view, pane, received, release, host, other, desktop, phone } =
+        await twoSessions(delayed, selection, missing);
+      const { savedWorkspaces: saved } = app;
+      const [first] = await store.listNamed();
+      const original = await store.loadNamed(first!.id);
+      const open = async (id: string) => {
+        saved.setWorkspaceAction("open");
+        expect(await saved.openNamedWorkspace(id)).toBe(true);
+        saved.setWorkspaceAction(undefined);
+      };
+      const collapsed = delayed === "$0";
+      const changed = selection === "replacement";
+      const sizes = collapsed ? [46, 54] : missing ? [32, 41, 27] : [25, 35, 40];
+      const edited = resize === "desktop" || resize === "phone" || selection === "resized";
+      try {
+        await open(first!.id);
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(collapsed ? 3 : 2));
+        if (selection !== "saved" && selection !== "resized")
+          await view
+            .getByTestId("terminal-host")
+            .nth(selection === "first" ? 0 : 1)
+            .click();
+        const tab = ws.activeTab!;
+        if (edited) {
+          ws.setLayoutClass(resize === "phone" ? "phone" : "desktop");
+          ws.resize(tab.id, tab.root.id, sizes);
+        }
+        const saving = saved.saveNamedWorkspace("While waiting");
+        ws.focusPane(paneIds(tab.root)[0]!);
+        ws.resize(tab.id, tab.root.id, collapsed ? [60, 40] : [15, 25, 60]);
+        await saving;
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => expect(pane(2).getStatus().kind).toBe("running"));
+      const [, copy] = await store.listNamed();
+      const tree = (await store.loadNamed(copy!.id)).workspace.tabs.at(-1)!.tree;
+      if (tree.kind !== "split") throw new Error("Expected one launch per session");
+      expect(tree.children).toMatchObject([
+        { kind: "pane", launch: { kind: "session", runtimeId: "$0" } },
+        { kind: "pane", launch: { kind: "session", runtimeId: "$1" } },
+      ]);
+      expect(tree.focusedChild ?? 0).toBe(expected === 3 ? 1 : 0);
+      if (changed)
+        fakeRuntimeControls.add(host, {
+          ...other,
+          windows: [{ index: 7, name: "new", panes: 1, pane: 4 }],
+        });
+      if (selection === "reordered")
+        fakeRuntimeControls.add(host, {
+          id: "$0",
+          name: "work",
+          witness: 1_700_000_100,
+          windows: [
+            { index: 1, name: "second", panes: 1, pane: 2 },
+            { index: 0, name: "first", panes: 1, pane: 1 },
+          ],
+        });
+      ws.setLayoutClass("desktop");
+      await open(copy!.id);
+      await vi.waitFor(() => {
+        expect(pane(2).getStatus().kind).toBe("running");
+        expect(app.activeController()?.inputLocked).toBe(false);
+        expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
+      });
+      await userEvent.keyboard("x");
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          [expected, "x"],
+          [expected, "\r"],
+        ]),
+      );
+      await vi.waitFor(() =>
+        expect(app.activeController()?.screenSnapshot()).toContain("x: command not found"),
+      );
+      const restored = collapsed ? [23, 23, 54] : sizes;
+      expect(widths(app)).toEqual(
+        changed ? fallbackShares(25, 40) : edited && resize !== "phone" ? restored : desktop,
+      );
+      ws.setLayoutClass("phone");
+      expect(widths(app)).toEqual(
+        changed ? fallbackShares(6, 16) : resize === "phone" ? restored : phone,
+      );
+      expect(attaches().toSorted()).toEqual([
+        "attach $0",
+        "attach $0",
+        "attach $0",
+        "attach $1",
+        "attach $1",
+        "attach $1",
+      ]);
+      await ws.drainPaneRatios();
+      expect(await store.loadNamed(first!.id)).toEqual(original);
+      if (!missing) return;
+      // A missing session only has its retained launch. No window or
+      // history can be inferred from the successful open above.
+      fakeRuntimeControls.end(host, "$0");
+      await open(copy!.id);
+      await vi.waitFor(() => {
+        expect(pane(0).getStatus().kind).toBe("failed");
+        expect(pane(1).tmuxPane).toBe(3);
+      });
+      expect(ws.activeTab!.focused).toBe(paneIds(ws.activeTab!.root)[0]);
+      expect(pane(0).inputLocked).toBe(true);
+      expect(pane(0).spec).toMatchObject({ kind: "runtime", key: { runtimeId: "$0" } });
+      await userEvent.keyboard("q");
+      await view.getByTestId("terminal-host").nth(1).click();
+      await userEvent.keyboard("y");
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          [expected, "x"],
+          [expected, "\r"],
+          [3, "y"],
+        ]),
+      );
+      expect(attaches()).toHaveLength(8);
+    },
+  );
+
+  it.each([
     ["$1", "saved", 2],
     ["$0", "saved", 2],
     ["$1", "unchanged PTY", 2],
@@ -1152,90 +1385,10 @@ describe("named workspaces", () => {
   ] as const)(
     "keeps input together with delayed tmux session %s (%s, #916)",
     async (delayed, selection, expected) => {
-      fakeRuntimeControls.reset();
-      const hosts = fakeHosts();
-      const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!
-        .id;
-      const pty = selection === "unchanged PTY";
-      const other = {
-        id: "$1",
-        name: "other",
-        witness: 1_700_000_101,
-        windows: [{ index: 0, name: "other", panes: pty ? 2 : 1, pane: 3 }],
-      };
-      fakeRuntimeControls.add(host, other);
-      const received: [number, string][] = [];
-      let release!: () => void;
-      const hold = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let reopening = false;
-      const app = shell(
-        hosts,
-        {
-          ...fakeSessions,
-          async open(spec, size, events) {
-            if (
-              reopening &&
-              spec.kind === "runtime" &&
-              spec.control === undefined &&
-              spec.key.runtimeId === delayed
-            ) {
-              await hold;
-              if (selection === "failed") fakeRuntimeControls.end(host, delayed);
-              if (selection === "changed")
-                fakeRuntimeControls.add(host, {
-                  ...other,
-                  windows: [{ index: 7, name: "new", panes: 1, pane: 4 }],
-                });
-            }
-            const session = await fakeSessions.open(spec, size, events);
-            const write = session.write.bind(session);
-            vi.spyOn(session, "write").mockImplementation(async (data) => {
-              await write(data);
-              received.push([session.tmuxPane ?? 0, data]);
-            });
-            return session;
-          },
-        },
-        fakeRuntimeClient,
+      const { app, ws, store, view, pane, received, release } = await twoSessions(
+        delayed,
+        selection,
       );
-      const ws = app.workspace;
-      ws.usePaneRatios(fakeLayout(), (message) => {
-        throw new Error(message);
-      });
-      const store = fakeWorkspace();
-      await app.savedWorkspaces.restoreWorkspace(store);
-      const view = await render(<Root shell={app} />);
-      const runtime = (runtimeId: string, witness: number) => ({
-        kind: "runtime" as const,
-        hostId: host,
-        label: "work",
-        key: { instance: fakeRuntimeControls.instance(host), runtimeId },
-        witness,
-      });
-      ws.openTemplate(
-        {
-          kind: "split",
-          direction: "row",
-          sizes: [50, 50],
-          children: [
-            { kind: "pane", spec: runtime("$0", 1_700_000_100) },
-            { kind: "pane", spec: runtime(other.id, other.witness) },
-          ],
-        },
-        HOME_TERMINAL,
-      );
-      const pane = (index: number) => ws.terminal(paneIds(ws.activeTab!.root)[index]!)!;
-      await vi.waitFor(() => {
-        expect(pane(2).getStatus().kind).toBe("running");
-        expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual([1, 2, pty ? undefined : 3]);
-      });
-      const tab = ws.activeTab!;
-      ws.resize(tab.id, tab.root.id, [20, 30, 50]);
-      ws.focusPane(paneIds(tab.root)[1]!);
-      await app.savedWorkspaces.saveNamedWorkspace("Two sessions");
-      reopening = true;
       const explicit =
         selection === "first" || selection === "second" || selection === "other session";
       const early = explicit ? [[expected, "x"]] : [];
