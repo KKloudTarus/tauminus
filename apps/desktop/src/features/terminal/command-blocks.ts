@@ -16,6 +16,8 @@ export interface LineMarker {
   readonly line: number;
   /** The marked cell's column after a resize reflows its logical line. */
   readonly column?: number;
+  /** Keep the row marker on this cell before any more rows can trim. */
+  reflow?(): void;
   readonly isDisposed: boolean;
   dispose(): void;
 }
@@ -80,6 +82,18 @@ export class BlockTracker {
   /** Whether a command was typed after the last B and has not ended. */
   get running(): boolean {
     return this.#open?.output !== undefined;
+  }
+
+  /** A resize can move every mark. A trim can split only the first remaining line. */
+  reflow(change: "resize" | "scroll"): void {
+    this.#open?.command.reflow?.();
+    this.#open?.output?.reflow?.();
+    for (const block of change === "scroll" ? this.blocks : this.#blocks) {
+      block.command.reflow?.();
+      block.output?.reflow?.();
+      block.end.reflow?.();
+      if (change === "scroll") break;
+    }
   }
 
   /**

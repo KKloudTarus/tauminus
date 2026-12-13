@@ -443,6 +443,9 @@ export class TerminalFind {
       this.#queued = undefined;
       this.#pendingStep = undefined;
       this.#gen += 1;
+      // A hidden search can still be stuck in a regex. A returning pane
+      // needs its own search immediately, without waiting for that deadline.
+      if (searching) this.#dropRunner();
     }
     this.#syncListening();
     this.#clear();
@@ -942,9 +945,14 @@ export class TerminalFind {
       current !== undefined && current.lastRow - trimmed >= top && current.row - trimmed <= bottom;
     if (current && shown) add(current, colours.active);
     this.#place(runs.map(({ run }) => run));
-    if (this.#visible?.top === top + trimmed) {
+    const visible = this.#visible;
+    const rows = this.#term.rows;
+    const overlap = visible && Math.abs(visible.top - (top + trimmed)) < rows;
+    if (overlap) {
+      // Output can scroll the view before the next search. Keep the ranges
+      // on overlapping rows, clipped to the new viewport by #runsFor.
       // A step can move the active colour within a coalesced range without a worker trip.
-      for (const range of this.#visible.ranges) {
+      for (const range of visible.ranges) {
         if (
           current?.line === range.line &&
           current.start >= range.start &&
@@ -956,7 +964,8 @@ export class TerminalFind {
           add(range, colours.match);
         }
       }
-    } else {
+    }
+    if (visible?.top !== top + trimmed) {
       for (
         let index = firstEndingFrom(this.#hits, top + trimmed);
         index < this.#hits.length;
@@ -964,6 +973,8 @@ export class TerminalFind {
       ) {
         const hit = this.#hits[index];
         if (!hit || hit.row - trimmed > bottom) break;
+        // Matches crossing the previous viewport's edge are in its ranges.
+        if (overlap && hit.row < visible.top + rows && hit.lastRow >= visible.top) continue;
         if (hit.line !== current?.line || hit.start !== current.start) add(hit, colours.match);
       }
       // A view scrolled past the matches held finds again around itself, once per place.

@@ -79,6 +79,7 @@ function inThread(behaviour: Behaviour = {}) {
     behaviour,
     posted,
     searches: () => posted.filter((message) => message.type === "search").length,
+    waiting: () => held.length,
     syncs: () => posted.filter((message) => message.type === "sync"),
     made: () => made,
     fail: () => failCurrent?.(),
@@ -817,6 +818,36 @@ const unlit = (term: Terminal, live: () => Drawn[]) => {
 };
 
 describe("a terminal's find past the matches it holds", () => {
+  it.each([51, 52, 102])(
+    "keeps overlapping hits lit while output scrolls a dense %i-row view",
+    async (rows) => {
+      const { term, find, write, live, runner } = setup({ cols: 100, rows, scrollback: 200 });
+      await write(("a".repeat(100) + "\r\n").repeat(120));
+      find.open("a");
+      await vi.waitFor(() => expect(find.state.count).toBe(12_000));
+      runner.hold();
+      await write("b\r\n");
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      const check = () => {
+        const { want, unlit: missed } = unlit(term, live);
+        expect(want).toBe((rows - 2) * 100);
+        expect(missed).toHaveLength(0);
+      };
+      check();
+      runner.release();
+      check();
+      vi.useFakeTimers();
+      try {
+        find.redraw();
+        vi.advanceTimersByTime(5000);
+        expect(runner.searches()).toBe(2);
+        check();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each([51, 52, 102])(
     "lights all %i rows at the bottom, including hits beyond the page",
     async (rows) => {

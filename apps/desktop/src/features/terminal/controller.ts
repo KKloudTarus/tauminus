@@ -1179,12 +1179,19 @@ export class TerminalController {
       return false;
     });
     // Blocks and completions are offered on the normal screen only.
-    this.terminal.buffer.onBufferChange(() => this.#notify());
-    this.terminal.onScroll(() => this.#keepChoiceInView());
+    this.terminal.buffer.onBufferChange(() => {
+      if (this.terminal.buffer.active.type === "normal") this.#blocks.reflow("resize");
+      this.#notify();
+    });
+    this.terminal.onScroll(() => {
+      if (this.terminal.buffer.active.type === "normal") this.#blocks.reflow("scroll");
+      this.#keepChoiceInView();
+    });
     // The completion list's keys, until the app adds its own shortcuts.
     this.setKeyHandler(() => false);
     // Its place is a cell, which a resize moves.
     this.terminal.onResize(() => {
+      if (this.terminal.buffer.active.type === "normal") this.#blocks.reflow("resize");
       this.#closeCompletion();
       if (this.#suggestions) void this.#refreshGhost();
     });
@@ -3396,6 +3403,7 @@ export class TerminalController {
 
   /** A scroll that takes the chosen block out of view ends the choice. */
   #keepChoiceInView(): void {
+    if (this.#chosen === undefined) return;
     const block = this.#blocks.blocks.find((b) => b.id === this.#chosen);
     if (!block) return;
     const buffer = this.terminal.buffer.active;
@@ -4531,14 +4539,15 @@ export class TerminalController {
 /**
  * A shell mark names a cell. xterm tracks the first row of a wrapped
  * line through reflow, but the row containing the mark can disappear.
- * Keep the distance in cells and resolve it once per change of width.
+ * Keep both that distance in cells and a marker on the cell's current
+ * row. The latter survives when only the start of a prompt is trimmed.
  */
 function markBlockCell(term: Terminal): LineMarker | undefined {
   const buffer = term.buffer.active;
   const row = buffer.baseY + buffer.cursorY;
   const x = buffer.cursorX;
-  const physical = term.registerMarker(0);
-  if (!physical || (x === 0 && !buffer.getLine(row)?.isWrapped)) return physical;
+  const initial = term.registerMarker(0);
+  if (!initial || (x === 0 && !buffer.getLine(row)?.isWrapped)) return initial;
   // A wide glyph can leave the final cell unused when it wraps.
   const width = (at: number) => {
     const last = buffer.getLine(at)?.getCell(term.cols - 1);
@@ -4557,31 +4566,49 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     first -= 1;
     offset += width(first);
   }
-  const origin = first === row ? physical : term.registerMarker(first - row);
-  if (!origin) return physical;
+  const start = first === row ? initial : term.registerMarker(first - row);
+  if (!start) return initial;
+  let origin = start;
+  let physical = initial;
   let cols = term.cols;
-  let down = row - first;
   let column = x;
-  const locate = () => {
-    if (cols === term.cols || origin.isDisposed) return;
+  const reflow = () => {
+    if (origin.isDisposed) {
+      if (physical.isDisposed) return;
+      // Row zero is now the start of the surviving fragment. Mark it
+      // before a wider reflow can merge away the physical row.
+      const remaining =
+        physical.line === 0 ? physical : term.registerMarker(-(buffer.baseY + buffer.cursorY));
+      if (!remaining) return;
+      origin = remaining;
+      offset = column;
+      for (let at = 0; at < physical.line; at++) offset += width(at);
+    }
+    if (cols === term.cols) return;
+    const cursor = buffer.baseY + buffer.cursorY;
     cols = term.cols;
-    down = 0;
+    let line = origin.line;
     column = offset;
-    while (column >= cols - 1 && buffer.getLine(origin.line + down + 1)?.isWrapped) {
-      const cells = width(origin.line + down);
-      if (column <= cells) break;
+    while (column >= cols - 1 && buffer.getLine(line + 1)?.isWrapped) {
+      const cells = width(line);
+      if (column < cells) break;
       column -= cells;
-      down += 1;
+      line += 1;
+    }
+    if (physical.line !== line) {
+      const next = line === origin.line ? origin : term.registerMarker(line - cursor);
+      if (!next) return;
+      if (physical !== origin) physical.dispose();
+      physical = next;
     }
   };
   return {
+    reflow,
     get line() {
-      locate();
-      return origin.isDisposed ? physical.line : origin.line + down;
+      return physical.line;
     },
     get column() {
-      locate();
-      return origin.isDisposed ? x : column;
+      return column;
     },
     get isDisposed() {
       return origin.isDisposed && physical.isDisposed;
