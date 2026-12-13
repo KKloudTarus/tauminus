@@ -1258,11 +1258,12 @@ describe("named workspaces", () => {
         if (selection === "saved") {
           // The peer can already have expanded the tree, or still be a single pane.
           await app.savedWorkspaces.saveNamedWorkspace("While waiting");
-          const [first, copy] = await store.listNamed();
-          const original = (await store.loadNamed(first!.id)).workspace.tabs.at(-1)!;
-          const pending = (await store.loadNamed(copy!.id)).workspace.tabs.at(-1)!;
-          expect(pending.windowRatios).toEqual(original.windowRatios);
         }
+        const [first, ...copies] = await store.listNamed();
+        const ratios = async (id: string) =>
+          (await store.loadNamed(id)).workspace.tabs.at(-1)!.windowRatios;
+        const copiedRatios = await Promise.all(copies.map(({ id }) => ratios(id)));
+        expect(copiedRatios).toEqual(selection === "saved" ? [await ratios(first!.id)] : []);
       } finally {
         release();
       }
