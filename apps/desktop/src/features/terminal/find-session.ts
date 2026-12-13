@@ -848,7 +848,10 @@ export class TerminalFind {
       }
     };
     const current = this.#current;
-    if (current) add(current, colours.active);
+    // Only on screen: its cells cost a walk of its whole line.
+    if (current && current.lastRow - trimmed >= top && current.row - trimmed <= bottom) {
+      add(current, colours.active);
+    }
     for (
       let index = firstEndingFrom(this.#hits, top + trimmed);
       index < this.#hits.length;

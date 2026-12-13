@@ -447,6 +447,21 @@ describe("a terminal's find", () => {
     expect(find.state.dodge).toBe(false);
   });
 
+  it("finds no cells for a current match scrolled out of view", async () => {
+    const { term, find, write } = setup({ cols: 40, rows: 10 });
+    // A line of 51 rows, its match current, then the view far below it.
+    await write(
+      `hit${"x".repeat(2000)}\r\n${Array.from({ length: 100 }, (_, n) => `row ${n}`).join("\r\n")}`,
+    );
+    term.scrollToLine(0);
+    find.open("hit");
+    await vi.waitFor(() => expect(find.state.index).toBe(0));
+    term.scrollToBottom();
+    const getLine = vi.spyOn(term.buffer.active, "getLine");
+    find.redraw();
+    expect(getLine.mock.calls.filter(([row]) => row <= 50)).toEqual([]);
+  });
+
   it("draws again in the theme's colours", async () => {
     const { find, write, live, setColours } = setup();
     await write("hit\r\n");
