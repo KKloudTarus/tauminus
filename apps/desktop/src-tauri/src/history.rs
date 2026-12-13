@@ -200,6 +200,7 @@ pub(crate) async fn history_record(
             command: entry.command,
             output: entry.output,
             exit: entry.exit,
+            full_output: None,
         })
         .await?;
     Ok(match recorded {
