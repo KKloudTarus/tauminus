@@ -1671,12 +1671,17 @@ fn resolve_links(path: &Path, links: &Links) -> Result<PathBuf, Unsafe> {
     if links.walk {
         return walk_links(path, links.share);
     }
-    std::fs::canonicalize(path).map_err(|e| {
+    let refused = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::NotFound {
             return Unsafe::Missing;
         }
         native_refusal(&e).unwrap_or_else(|| Unsafe::Unreadable(e.to_string()))
-    })
+    };
+    // The kernel's own lookup first, as a shell opening the path makes it:
+    // macOS's realpath(3) reads `file/..` as text and accepts a path the
+    // kernel refuses with ENOTDIR.
+    std::fs::metadata(path).map_err(refused)?;
+    std::fs::canonicalize(path).map_err(refused)
 }
 
 /// The refusals of a Unix path lookup that `std` gives no kind to.
