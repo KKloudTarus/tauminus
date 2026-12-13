@@ -19,6 +19,17 @@ const NUMSTAT: &[&str] = &[
     "--ignore-submodules=dirty",
 ];
 
+/// A line-ending conversion of a working-tree file (`core.autocrlf`, which Git
+/// for Windows sets at install, or an `eol` attribute) makes Git warn on stderr,
+/// which the counts below take as a failed read. These reads write only private,
+/// content-free state (an intent-to-add index and its empty blob), so the check
+/// that warns has nothing to protect, and turning it off changes no number.
+fn without_crlf_warning(request: &mut super::ExecRequest) {
+    request
+        .argv
+        .splice(1..1, ["-c".into(), "core.safecrlf=false".into()]);
+}
+
 impl GitHost<'_> {
     pub(super) async fn populate_counts(&self, status: &mut GitStatus) -> Result<(), GitError> {
         if status.entries.is_empty() {
@@ -208,6 +219,7 @@ impl GitHost<'_> {
                 None => rename_config.insert(self.status_rename_config().await?),
             };
             request.argv.splice(1..1, overrides.iter().cloned());
+            without_crlf_warning(&mut request);
             request.max_output = MAX_STATUS_BYTES;
             let out = self.runner.read_request(request).await?;
             if out.code != Some(0)
@@ -255,6 +267,7 @@ impl GitHost<'_> {
             args.extend(["--no-renames", "--ita-invisible-in-index", "--"]);
             args.extend(batch.iter().copied().filter(|p| !filtered.contains(p)));
             let mut request = self.diff_request(&args, policy);
+            without_crlf_warning(&mut request);
             request.max_output = MAX_STATUS_BYTES;
             request
                 .git_snapshot

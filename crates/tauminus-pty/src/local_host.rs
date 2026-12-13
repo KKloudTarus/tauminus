@@ -8030,6 +8030,44 @@ exec git "$@"
         }
     }
 
+    /// Git for Windows installs with `core.autocrlf=true`, which makes every
+    /// diff of an LF file in the working tree warn that Git would convert it.
+    #[tokio::test]
+    async fn local_git_counts_survive_a_line_ending_conversion_warning() {
+        use tauminus_domain::git_status::RefreshTrigger;
+        let repo = GitTestRepo::new("counts-autocrlf").await;
+        repo.git(&["config", "core.autocrlf", "true"]).await;
+        std::fs::write(repo.0.join("tracked.txt"), "one\n").unwrap();
+        // Only here: a global `core.safecrlf=true` would refuse this add, and in
+        // the repository's own config it would hide what the counts must handle.
+        repo.git(&["-c", "core.safecrlf=false", "add", "tracked.txt"])
+            .await;
+        repo.git(&["commit", "-qm", "baseline"]).await;
+        std::fs::write(repo.0.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.0.join("new.txt"), "alpha\nbeta\n").unwrap();
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        let snapshot = git
+            .status_with_counts(
+                &tauminus_domain::ProjectId::home(),
+                &repo.scope(),
+                RefreshTrigger::Manual,
+                true,
+            )
+            .await
+            .unwrap();
+        let counts = |path: &str| {
+            snapshot
+                .status
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .and_then(|entry| entry.stats)
+                .map(|stats| (stats.additions, stats.deletions))
+        };
+        assert_eq!(counts("tracked.txt"), Some((1, 0)));
+        assert_eq!(counts("new.txt"), Some((2, 0)));
+    }
+
     #[tokio::test]
     async fn local_git_counts_follow_status_rename_policy() {
         use tauminus_domain::git_status::{GitFileState, RefreshTrigger};
