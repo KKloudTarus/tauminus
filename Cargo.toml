@@ -131,6 +131,11 @@ unimplemented = "deny"
 [profile.dev.package.sha2]
 opt-level = 3
 
+# The Hub test verifies 4,097 membership signatures when sharing after revocation.
+# Optimise the curve arithmetic without relaxing the client's timeout.
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
