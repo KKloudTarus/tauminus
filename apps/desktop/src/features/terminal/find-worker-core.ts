@@ -8,7 +8,14 @@
  * which the page stops at its deadline.
  */
 
-import { type FindHit, type IndexedLine, MAX_MATCHES, lineAtOrAfter, searchLines } from "./find.ts";
+import {
+  type FoundPage,
+  type IndexedLine,
+  MAX_MATCHES,
+  type SearchKey,
+  lineAtOrAfter,
+  searchLines,
+} from "./find.ts";
 
 export type ToFinder =
   | {
@@ -32,6 +39,10 @@ export type ToFinder =
       readonly fromAt: number;
       readonly to: number;
       readonly toAt: number | undefined;
+      /** The match made current. */
+      readonly key: SearchKey;
+      /** The absolute row the matches held are around; without it, around the current one. */
+      readonly around: number | undefined;
     };
 
 export type FinderSync = Extract<ToFinder, { type: "sync" }>;
@@ -39,12 +50,7 @@ export type FinderSync = Extract<ToFinder, { type: "sync" }>;
 export type FromFinder =
   /** The search begins: its deadline starts now, not while the worker loaded or read lines. */
   | { readonly type: "started"; readonly id: number }
-  | {
-      readonly type: "found";
-      readonly id: number;
-      readonly hits: readonly FindHit[];
-      readonly capped: boolean;
-    };
+  | ({ readonly type: "found"; readonly id: number } & FoundPage);
 
 /** Dropped lines are let go of once there are this many and they are half the list. */
 const COMPACT_AT = 4096;
@@ -77,8 +83,16 @@ export class FinderCore {
     }
     post({ type: "started", id: message.id });
     const pattern = new RegExp(message.source, message.flags);
-    const { hits, capped } = searchLines(this.#lines, this.#first, pattern, message, MAX_MATCHES);
-    post({ type: "found", id: message.id, hits, capped });
+    const page = searchLines(
+      this.#lines,
+      this.#first,
+      pattern,
+      message,
+      message.key,
+      message.around,
+      MAX_MATCHES,
+    );
+    post({ type: "found", id: message.id, ...page });
   }
 
   /** O(lines added + log lines), and O(lines) now and then to let dropped ones go. */

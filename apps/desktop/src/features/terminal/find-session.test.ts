@@ -566,6 +566,51 @@ describe("a terminal's find", () => {
   });
 });
 
+/** The cells on screen that hold `a`, and those not lit. */
+const unlit = (term: Terminal, live: () => Drawn[]) => {
+  const lit = new Set<string>();
+  for (const drawn of live()) {
+    for (let x = drawn.x ?? 0; x < (drawn.x ?? 0) + (drawn.width ?? 1); x += 1) {
+      lit.add(`${drawn.marker.line}:${x}`);
+    }
+  }
+  const buffer = term.buffer.active;
+  const want: string[] = [];
+  for (let row = buffer.viewportY; row < buffer.viewportY + term.rows; row += 1) {
+    const text = buffer.getLine(row)?.translateToString(true) ?? "";
+    for (let x = 0; x < text.length; x += 1) if (text[x] === "a") want.push(`${row}:${x}`);
+  }
+  return { want: want.length, unlit: want.filter((cell) => !lit.has(cell)) };
+};
+
+describe("a terminal's find past the matches it holds", () => {
+  it("highlights every match in view and reaches each with a step, round both ends", async () => {
+    const { term, find, write, live } = setup({ cols: 100, rows: 4, scrollback: 200 });
+    // 120 rows of 100 matches each: 12 000, more than are held.
+    await write(`${"a".repeat(100)}\r\n`.repeat(120));
+    find.open("a");
+    // The view is at the bottom, rows 117 to 120: its first match is current.
+    await vi.waitFor(() => expect(find.state.spoken).toBe("11701 of 12000"));
+    await vi.waitFor(() => expect(live().length).toBeGreaterThan(0));
+    expect(unlit(term, live)).toEqual({ want: 300, unlit: [] });
+    for (let step = 0; step < 299; step += 1) find.step(1);
+    expect(find.state.index).toBe(11_999);
+    // Past the last: the first, which is not held.
+    find.step(1);
+    await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 12000"));
+    expect(term.buffer.active.viewportY).toBe(0);
+    expect(unlit(term, live)).toEqual({ want: 400, unlit: [] });
+    find.step(-1);
+    await vi.waitFor(() => expect(find.state.spoken).toBe("12000 of 12000"));
+    // Read back past what is held now: the view finds again around itself.
+    find.step(1);
+    await vi.waitFor(() => expect(find.state.index).toBe(0));
+    term.scrollToLine(110);
+    await vi.waitFor(() => expect(unlit(term, live)).toEqual({ want: 400, unlit: [] }));
+    expect(find.state.index).toBe(0);
+  });
+});
+
 const run = (row: number, x: number, width: number, colour = "m") => ({
   run: { row, x, width },
   colour,

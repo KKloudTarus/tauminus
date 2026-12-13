@@ -85,8 +85,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         : state.slow
           ? TOO_SLOW
           : undefined;
-  const shown =
-    problem ?? (state.term === "" ? "" : countLabel(state.index, state.count, state.capped));
+  const shown = problem ?? (state.term === "" ? "" : countLabel(state.index, state.count));
   const none = state.count === 0;
   return (
     <search

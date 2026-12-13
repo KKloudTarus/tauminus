@@ -13,6 +13,11 @@
  * plus rows trimmed, so matches and decorations stay on their text as the
  * scrollback moves.
  *
+ * Every match is counted, but at most `MAX_MATCHES` are held: those
+ * around the current one after the user's search or step, those around
+ * the view after output. A step past them, or a view scrolled past them,
+ * finds again around the place it needs.
+ *
  * Only matches on screen are decorated, as the highlighter does: every
  * marker costs each scrolled line a call. Matches side by side on a row
  * share one decoration, so a screen dense with them is drawn whole. While
@@ -30,11 +35,10 @@ import type { IDecorationOptions, IDisposable, IMarker } from "@xterm/xterm";
 import {
   type FindHit,
   type FindQuery,
+  type SearchKey,
   compileQuery,
   countLabel,
   firstEndingFrom,
-  hitAtOrAfter,
-  hitFromRow,
 } from "./find.ts";
 import {
   type CellPlace,
@@ -117,9 +121,8 @@ interface FindState extends FindQuery {
   /** A block can be taken for "In this command" now. */
   readonly canScope: boolean;
   readonly count: number;
-  /** The current match, -1 for none. */
+  /** The current match among them all, -1 for none. */
   readonly index: number;
-  readonly capped: boolean;
   /** Why the regular expression is not one. */
   readonly error: string | undefined;
   /** The search ran past its deadline and was stopped. */
@@ -146,7 +149,12 @@ export const TOO_SLOW = "Pattern too slow";
 export const UNAVAILABLE = "Find unavailable";
 export const NOT_A_PATTERN = "Not a valid regular expression";
 
-type Mode = "view" | "keep";
+/**
+ * `view` makes current the first match from the top of the view and shows
+ * it; `keep` keeps the current one where it is; `next` and `previous` step
+ * from it past the matches held, and show the one they reach.
+ */
+type Mode = "view" | "keep" | "next" | "previous";
 
 interface Drawn {
   readonly marker: IMarker;
@@ -164,6 +172,8 @@ interface Inflight {
   readonly mode: Mode;
   readonly announce: boolean;
   readonly epoch: number;
+  /** The absolute row the matches it holds are around; `undefined` around the current one. */
+  readonly around: number | undefined;
   /** When the search began on this side: reading the rows counts in its cost. */
   readonly posted: number;
   /** The worker has begun it: a worker that never begins failed to load. */
@@ -179,7 +189,6 @@ const CLOSED: FindState = {
   canScope: false,
   count: 0,
   index: -1,
-  capped: false,
   error: undefined,
   slow: false,
   unavailable: false,
@@ -212,8 +221,14 @@ export class TerminalFind {
   readonly #listeners = new Set<() => void>();
   readonly #index: LineIndex;
   #runner: FindRunner | undefined;
+  /** The matches held, in order, and how many come before the first. */
   #hits: readonly FindHit[] = [];
+  #before = 0;
+  /** The absolute rows whose every match is held, and the row they were held around. */
+  #covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined as number | undefined };
   #hitsEpoch = -1;
+  /** The current match, held or not. */
+  #current: FindHit | undefined;
   /** The current match: a marker on its line's first row, and its offset in the line. */
   #anchor: { marker: IMarker; start: number } | undefined;
   /** The block "In this command" took. */
@@ -288,7 +303,6 @@ export class TerminalFind {
       open: false,
       count: 0,
       index: -1,
-      capped: false,
       scoped: false,
       slow: false,
       unavailable: false,
@@ -302,8 +316,7 @@ export class TerminalFind {
     this.#dropRunner();
     this.#index.release();
     this.#clear();
-    this.#hits = [];
-    this.#dropAnchor();
+    this.#forget();
     this.#block = undefined;
   }
 
@@ -356,16 +369,22 @@ export class TerminalFind {
       }
       return;
     }
-    if (this.#hits.length === 0) return;
-    const count = this.#hits.length;
+    const count = this.#state.count;
+    if (count === 0) return;
     const index =
       this.#state.index < 0
         ? direction > 0
           ? 0
           : count - 1
         : (this.#state.index + direction + count) % count;
-    this.#makeCurrent(index);
-    this.#set({ spoken: countLabel(index, count, this.#state.capped) });
+    const hit = this.#hits[index - this.#before];
+    if (!hit || this.#hitsEpoch !== this.#index.epoch) {
+      // Past the matches held: the worker finds the one it reaches, and those around it.
+      this.#search(direction > 0 ? "next" : "previous", true);
+      return;
+    }
+    this.#makeCurrent(index, hit);
+    this.#set({ spoken: countLabel(index, count) });
     this.#reveal();
     this.#draw();
   }
@@ -404,8 +423,7 @@ export class TerminalFind {
   reset(): void {
     this.#index.invalidate();
     this.#clear();
-    this.#hits = [];
-    this.#dropAnchor();
+    this.#forget();
     this.#block = undefined;
     if (this.#state.open) this.#later();
   }
@@ -496,31 +514,25 @@ export class TerminalFind {
     }, 16);
   }
 
-  /**
-   * Finds again. `view` makes current the first match from the top of the
-   * view and shows it; `keep` keeps the current one where it is.
-   * `announce`: the user asked, so the result is said.
-   */
+  /** Finds again, as `mode` says. `announce`: the user asked, so the result is said. */
   #search(mode: Mode, announce: boolean): void {
     if (!this.#state.open || !this.#attached) return;
     if (this.#inflight) {
       // One at a time: the newest waits, and one for the user wins over one for output.
       const queued = this.#queued;
       this.#queued = {
-        mode: queued?.mode === "view" ? "view" : mode,
+        mode: mode === "keep" && queued ? queued.mode : mode,
         announce: (queued?.announce ?? false) || announce,
       };
       return;
     }
     const pattern = compileQuery(this.#state);
     if (!pattern || "error" in pattern) {
-      this.#hits = [];
-      this.#dropAnchor();
+      this.#forget();
       const error = pattern?.error;
       this.#set({
         count: 0,
         index: -1,
-        capped: false,
         error,
         slow: false,
         unavailable: false,
@@ -553,8 +565,12 @@ export class TerminalFind {
       this.#set({ scoped: false });
     }
     const buffer = this.#term.buffer.active;
+    const top = buffer.viewportY + trimmed;
+    // Output keeps the matches around the view, where it shows them; the user's own
+    // search and steps hold those around the match they reach.
+    const around = mode === "keep" ? top : undefined;
     const id = ++this.#nextId;
-    this.#inflight = { id, gen: this.#gen, mode, announce, epoch, posted, started: false };
+    this.#inflight = { id, gen: this.#gen, mode, announce, epoch, around, posted, started: false };
     runner.post({
       type: "search",
       id,
@@ -565,6 +581,8 @@ export class TerminalFind {
       fromAt: block ? rowOffset(buffer, block.from, block.fromX) : 0,
       to: (block?.to ?? buffer.length - 1) + trimmed,
       toAt: block?.toX === undefined ? undefined : rowOffset(buffer, block.to, block.toX),
+      key: this.#keyFor(mode, top, trimmed),
+      around,
     });
     this.#deadline = setTimeout(
       () => this.#timeout(id),
@@ -611,12 +629,10 @@ export class TerminalFind {
     // A step waits for a search that has ended: it is not one for the next.
     this.#pendingStep = undefined;
     if (this.#state.open && (inflight === undefined || inflight.gen === this.#gen)) {
-      this.#hits = [];
-      this.#dropAnchor();
+      this.#forget();
       this.#set({
         count: 0,
         index: -1,
-        capped: false,
         error: undefined,
         slow: why === "slow",
         unavailable: why === "unavailable",
@@ -633,29 +649,42 @@ export class TerminalFind {
     if (queued) this.#search(queued.mode, queued.announce);
   }
 
+  /** The match `mode` makes current: from the top of the view, or from the current one. */
+  #keyFor(mode: Mode, top: number, trimmed: number): SearchKey {
+    const at =
+      this.#anchorAt(trimmed) ??
+      (this.#hitsEpoch === this.#index.epoch ? this.#current : undefined);
+    if (mode === "view" || !at) {
+      // Without a current match, a step goes to the first or the last of all.
+      if (mode === "next") return { row: 0 };
+      if (mode === "previous") return { line: Number.MAX_SAFE_INTEGER, start: 0, after: -1 };
+      return { row: top };
+    }
+    const after = mode === "next" ? 1 : mode === "previous" ? -1 : 0;
+    return { line: at.line, start: at.start, after };
+  }
+
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
     this.#hits = reply.hits;
+    this.#before = reply.before;
+    this.#covers = { from: reply.coversFrom, to: reply.coversTo, around: inflight.around };
     this.#hitsEpoch = inflight.epoch;
-    const trimmed = this.#index.trimmed() ?? 0;
-    const anchor = inflight.mode === "keep" ? this.#anchorAt(trimmed) : undefined;
-    const index = anchor
-      ? hitAtOrAfter(reply.hits, anchor)
-      : hitFromRow(reply.hits, this.#term.buffer.active.viewportY + trimmed);
-    const count = reply.hits.length;
+    const index = reply.current;
+    const count = reply.total;
     this.#set({
       count,
-      capped: reply.capped,
       error: undefined,
       slow: false,
       unavailable: false,
-      ...(inflight.announce ? { spoken: countLabel(index, count, reply.capped) } : {}),
+      ...(inflight.announce ? { spoken: countLabel(index, count) } : {}),
     });
-    if (index < 0) {
+    if (index < 0 || !reply.currentHit) {
+      this.#current = undefined;
       this.#dropAnchor();
       this.#set({ index: -1 });
     } else {
-      this.#makeCurrent(index);
-      if (inflight.mode === "view") this.#reveal();
+      this.#makeCurrent(index, reply.currentHit);
+      if (inflight.mode !== "keep") this.#reveal();
     }
     this.#draw();
     const step = this.#pendingStep;
@@ -663,10 +692,9 @@ export class TerminalFind {
     if (step !== undefined) this.step(step);
   }
 
-  #makeCurrent(index: number): void {
-    const hit = this.#hits[index];
-    if (!hit) return;
+  #makeCurrent(index: number, hit: FindHit): void {
     this.#dropAnchor();
+    this.#current = hit;
     const trimmed = this.#index.trimmed();
     if (trimmed !== undefined && this.#hitsEpoch === this.#index.epoch) {
       const buffer = this.#term.buffer.active;
@@ -676,6 +704,15 @@ export class TerminalFind {
       if (marker) this.#anchor = { marker, start: hit.start };
     }
     this.#set({ index });
+  }
+
+  /** Lets go of the matches and the current one. */
+  #forget(): void {
+    this.#hits = [];
+    this.#before = 0;
+    this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
+    this.#current = undefined;
+    this.#dropAnchor();
   }
 
   /** The current match's line in absolute rows now, and its offset there. */
@@ -692,7 +729,7 @@ export class TerminalFind {
 
   /** Scrolls the current match into view, a third down, unless it shows already, clear of the bar. */
   #reveal(): void {
-    const hit = this.#hits[this.#state.index];
+    const hit = this.#current;
     const trimmed = this.#index.trimmed();
     if (!hit || trimmed === undefined || this.#hitsEpoch !== this.#index.epoch) return;
     const buffer = this.#term.buffer.active;
@@ -742,7 +779,7 @@ export class TerminalFind {
   #draw(): void {
     const colours = this.#state.open && this.#attached ? this.#pane.colours() : undefined;
     const trimmed = this.#index.trimmed();
-    if (!colours || this.#hits.length === 0 || this.#hitsEpoch !== this.#index.epoch) {
+    if (!colours || this.#state.count === 0 || this.#hitsEpoch !== this.#index.epoch) {
       this.#clear();
       return;
     }
@@ -763,7 +800,7 @@ export class TerminalFind {
         if (run.row >= top && run.row <= bottom) runs.push({ run, colour });
       }
     };
-    const current = this.#hits[this.#state.index];
+    const current = this.#current;
     if (current) add(current, colours.active);
     for (
       let index = firstEndingFrom(this.#hits, top + trimmed);
@@ -772,7 +809,15 @@ export class TerminalFind {
     ) {
       const hit = this.#hits[index];
       if (!hit || hit.row - trimmed > bottom) break;
-      if (hit !== current) add(hit, colours.match);
+      if (hit.line !== current?.line || hit.start !== current.start) add(hit, colours.match);
+    }
+    // A view scrolled past the matches held finds again around itself, once per place.
+    const covers = this.#covers;
+    if (
+      (top + trimmed < covers.from || bottom + trimmed > covers.to) &&
+      covers.around !== top + trimmed
+    ) {
+      this.#later();
     }
     const wanted = new Map<string, { run: CellRun; colour: string }>();
     for (const { run, colour } of mergeRuns(runs)) {
@@ -869,7 +914,6 @@ function sameState(a: FindState, b: FindState): boolean {
     a.canScope === b.canScope &&
     a.count === b.count &&
     a.index === b.index &&
-    a.capped === b.capped &&
     a.error === b.error &&
     a.slow === b.slow &&
     a.unavailable === b.unavailable &&

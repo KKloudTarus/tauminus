@@ -36,7 +36,7 @@ export interface FindHit {
   readonly lastRow: number;
 }
 
-/** Matches kept at most: past it the count reads "10000+". */
+/** Matches held at most: those around the view, or around the current one. */
 export const MAX_MATCHES = 10_000;
 
 /** A compiled query, in the form a worker message can carry. */
@@ -101,11 +101,35 @@ function rowAt(line: IndexedLine, at: number): number {
  * end without one. Rows are absolute; a logical line that crosses an end
  * is searched only on the side inside.
  */
-export interface SearchRange {
+interface SearchRange {
   readonly from: number;
   readonly fromAt: number;
   readonly to: number;
   readonly toAt: number | undefined;
+}
+
+/**
+ * The match a search makes current, round past the ends: the first that
+ * starts on absolute row `row` or below; or the first at (0) or after (1)
+ * a place in a line, or the last before it (-1).
+ */
+export type SearchKey =
+  | { readonly row: number }
+  | { readonly line: number; readonly start: number; readonly after: -1 | 0 | 1 };
+
+/** What a search found: every match counted, the ones around a place held. */
+export interface FoundPage {
+  /** The matches held, in order: at most the most asked for. */
+  readonly hits: FindHit[];
+  /** How many matches come before the first held. */
+  readonly before: number;
+  readonly total: number;
+  /** The current match's place among them all, and the match; -1 without matches. */
+  readonly current: number;
+  readonly currentHit: FindHit | undefined;
+  /** Absolute rows whose every match is held. */
+  readonly coversFrom: number;
+  readonly coversTo: number;
 }
 
 /** Where row `row` of `line` (0 its first) starts and ends in its text. */
@@ -117,19 +141,18 @@ function rowBounds(line: IndexedLine, row: number): { start: number; end: number
 }
 
 /**
- * Every match of `pattern` in `lines` inside `range`, in order. Empty
- * matches are skipped. Stops after `max`. O(text searched) plus what the
- * pattern costs, which for a pattern that backtracks may be far more: the
- * worker runs it, under a deadline.
+ * Calls `visit` with each match of `pattern` in `lines` inside `range`, in
+ * order, until it returns false. Empty matches are skipped. O(text
+ * searched) plus what the pattern costs, which for a pattern that
+ * backtracks may be far more: the worker runs it, under a deadline.
  */
-export function searchLines(
+function eachMatch(
   lines: readonly IndexedLine[],
   first: number,
   pattern: RegExp,
   range: SearchRange,
-  max: number = MAX_MATCHES,
-): { hits: FindHit[]; capped: boolean } {
-  const hits: FindHit[] = [];
+  visit: (line: IndexedLine, start: number, end: number) => boolean,
+): void {
   // From the line that holds row `from`, which may start above it.
   let index = Math.max(first, lineAtOrAfter(lines, first, range.from + 1) - 1);
   const holding = lines[index];
@@ -161,17 +184,144 @@ export function searchLines(
         pattern.lastIndex = start + ((text.codePointAt(start) ?? 0) > 0xffff ? 2 : 1);
         continue;
       }
-      if (hits.length === max) return { hits, capped: true };
-      hits.push({
-        line: line.start,
-        start,
-        end,
-        row: rowAt(line, start),
-        lastRow: rowAt(line, end - 1),
-      });
+      if (!visit(line, start, end)) return;
     }
   }
-  return { hits, capped: false };
+}
+
+function hitOf(line: IndexedLine, start: number, end: number): FindHit {
+  return { line: line.start, start, end, row: rowAt(line, start), lastRow: rowAt(line, end - 1) };
+}
+
+/**
+ * The matches held around a centre: up to `max / 2` of those before it,
+ * the latest, then those from it on until `max` are held. Fed in order.
+ */
+class Held {
+  readonly #max: number;
+  readonly #half: number;
+  /** The ones before the centre, a ring from `#head`. */
+  readonly #ring: FindHit[] = [];
+  #head = 0;
+  readonly #after: FindHit[] = [];
+  #room = -1;
+  #dropped = 0;
+  #droppedRow = -1;
+  #unheldRow: number | undefined;
+
+  constructor(max: number) {
+    this.#max = max;
+    this.#half = Math.floor(max / 2);
+  }
+
+  /** Takes the next match; `centred` once the centre is reached. False once no more are held. */
+  add(make: () => FindHit, row: number, centred: boolean): boolean {
+    if (this.#room < 0 && centred) this.#room = this.#max - this.#ring.length;
+    if (this.#room < 0) {
+      if (this.#half === 0) {
+        this.#dropped += 1;
+        this.#droppedRow = row;
+      } else if (this.#ring.length < this.#half) {
+        this.#ring.push(make());
+      } else {
+        this.#droppedRow = this.#ring[this.#head]?.row ?? row;
+        this.#ring[this.#head] = make();
+        this.#head = (this.#head + 1) % this.#half;
+        this.#dropped += 1;
+      }
+      return true;
+    }
+    if (this.#after.length < this.#room) {
+      this.#after.push(make());
+      return true;
+    }
+    this.#unheldRow ??= row;
+    return false;
+  }
+
+  page(): Pick<FoundPage, "hits" | "before" | "coversFrom" | "coversTo"> {
+    const ring = this.#ring;
+    return {
+      hits: [...ring.slice(this.#head), ...ring.slice(0, this.#head), ...this.#after],
+      before: this.#dropped,
+      // A row whose matches were partly let go of is not covered.
+      coversFrom: this.#dropped > 0 ? this.#droppedRow + 1 : 0,
+      coversTo: this.#unheldRow === undefined ? Number.MAX_SAFE_INTEGER : this.#unheldRow - 1,
+    };
+  }
+}
+
+/**
+ * Every match of `pattern` in `lines` inside `range`: counted, the one
+ * `key` names made current, and at most `max` held, around absolute row
+ * `around`, or around the current one without it. O(text searched) plus
+ * what the pattern costs; twice that when the current one comes round
+ * past an end, beyond the matches held.
+ */
+export function searchLines(
+  lines: readonly IndexedLine[],
+  first: number,
+  pattern: RegExp,
+  range: SearchRange,
+  key: SearchKey,
+  around: number | undefined,
+  max: number = MAX_MATCHES,
+): FoundPage {
+  const byRow = "row" in key;
+  const backward = !byRow && key.after === -1;
+  // Reached: on the key's row or below; at or after its place, or for the last before it, past it.
+  const least = byRow ? 0 : Math.max(0, key.after);
+  let total = 0;
+  let current = -1;
+  let currentHit: FindHit | undefined;
+  let firstHit: FindHit | undefined;
+  /** The last match seen, and the last before the key's place. */
+  let last: { line: IndexedLine; start: number; end: number } | undefined;
+  let prior: typeof last;
+  let held = new Held(max);
+  eachMatch(lines, first, pattern, range, (line, start, end) => {
+    const index = total;
+    total += 1;
+    const row = rowAt(line, start);
+    const make = () => hitOf(line, start, end);
+    const place = byRow ? 0 : line.start - key.line || start - key.start;
+    const reached = byRow ? row >= key.row : place >= least;
+    if (index === 0) firstHit = make();
+    last = { line, start, end };
+    if (backward && place < 0) {
+      current = index;
+      prior = last;
+    } else if (!backward && current < 0 && reached) {
+      current = index;
+      currentHit = make();
+    }
+    held.add(make, row, around === undefined ? reached : row >= around);
+    return true;
+  });
+  let page = held.page();
+  if (total === 0 || !last) return { ...page, total: 0, current: -1, currentHit: undefined };
+  if (current < 0) {
+    // Round past an end: the last of all before the start, else the first.
+    current = backward ? total - 1 : 0;
+    currentHit = backward ? hitOf(last.line, last.start, last.end) : firstHit;
+  } else if (prior) {
+    currentHit = hitOf(prior.line, prior.start, prior.end);
+  }
+  if (
+    around === undefined &&
+    (current < page.before || current >= page.before + page.hits.length)
+  ) {
+    // It came round past an end, beyond the matches held: those around it, from a second look.
+    held = new Held(max);
+    let index = 0;
+    eachMatch(lines, first, pattern, range, (line, start, end) => {
+      const at = index;
+      index += 1;
+      return held.add(() => hitOf(line, start, end), rowAt(line, start), at >= current);
+    });
+    page = held.page();
+  }
+  return { ...page, total, current, currentHit };
 }
 
 /** The index of the first line from `first` on that starts at or after `row`. O(log n). */
@@ -184,40 +334,6 @@ export function lineAtOrAfter(lines: readonly IndexedLine[], first: number, row:
     else high = middle;
   }
   return low;
-}
-
-/** The first hit at or after the place a key names, round to the first; -1 without hits. O(log n). */
-export function hitAtOrAfter(
-  hits: readonly FindHit[],
-  key: { line: number; start: number },
-): number {
-  if (hits.length === 0) return -1;
-  let low = 0;
-  let high = hits.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    const hit = hits[middle];
-    if (hit && (hit.line < key.line || (hit.line === key.line && hit.start < key.start))) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
-  }
-  return low === hits.length ? 0 : low;
-}
-
-/** The first hit that starts on `row` or below, round to the first; -1 without hits. O(log n). */
-export function hitFromRow(hits: readonly FindHit[], row: number): number {
-  if (hits.length === 0) return -1;
-  // Hits start in order, so their first rows do too.
-  let low = 0;
-  let high = hits.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if ((hits[middle]?.row ?? 0) < row) low = middle + 1;
-    else high = middle;
-  }
-  return low === hits.length ? 0 : low;
 }
 
 /** The first hit whose last row is `row` or below. Hits end in order: they never overlap. O(log n). */
@@ -233,8 +349,7 @@ export function firstEndingFrom(hits: readonly FindHit[], row: number): number {
 }
 
 /** The count as the find bar shows it. */
-export function countLabel(index: number, count: number, capped: boolean): string {
+export function countLabel(index: number, count: number): string {
   if (count === 0) return "No results";
-  const total = capped ? `${count}+` : String(count);
-  return index < 0 ? `${total} found` : `${index + 1} of ${total}`;
+  return index < 0 ? `${count} found` : `${index + 1} of ${count}`;
 }

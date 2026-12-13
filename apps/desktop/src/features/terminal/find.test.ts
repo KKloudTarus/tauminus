@@ -8,13 +8,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   type FindHit,
   MAX_MATCHES,
-  type SearchRange,
   compileQuery,
   countLabel,
   escapeTerm,
   firstEndingFrom,
-  hitAtOrAfter,
-  hitFromRow,
 } from "./find.ts";
 import { LineIndex, linePlaces, runsOf } from "./find-index.ts";
 import { type FromFinder, FinderCore, type ToFinder } from "./find-worker-core.ts";
@@ -46,12 +43,17 @@ function pattern(term: string, options: { matchCase?: boolean; regex?: boolean }
 }
 
 /** A search's range over every line. */
-const EVERYWHERE: SearchRange = {
+type Search = Extract<ToFinder, { type: "search" }>;
+
+/** A search of every line, from the first match, holding those around it. */
+const EVERYWHERE = {
   from: 0,
   fromAt: 0,
   to: Number.MAX_SAFE_INTEGER,
   toAt: undefined,
-};
+  key: { row: 0 },
+  around: undefined,
+} satisfies Partial<Search>;
 
 /** What the worker finds for a search: it begins, then answers. */
 function answer(core: FinderCore, message: Extract<ToFinder, { type: "search" }>) {
@@ -68,7 +70,7 @@ function indexed(term: Terminal) {
   const index = new LineIndex(term);
   const core = new FinderCore();
   core.handle(index.refresh(), () => {});
-  const search = (query: string, options = {}, range: Partial<SearchRange> = {}) =>
+  const search = (query: string, options = {}, range: Partial<Search> = {}) =>
     answer(core, { type: "search", id: 1, ...pattern(query, options), ...EVERYWHERE, ...range });
   /** A hit's cells, as the page finds them for drawing. */
   const runs = (hit: FindHit) => {
@@ -135,7 +137,7 @@ describe("searching a terminal's lines", () => {
       [{ row: 0, x: 8, width: 3 }],
       [{ row: 1, x: 6, width: 3 }],
     ]);
-    expect(found.capped).toBe(false);
+    expect(found.total).toBe(3);
   });
 
   it("finds a match across a wrapped row as one, in a run per row", async () => {
@@ -212,13 +214,42 @@ describe("searching a terminal's lines", () => {
     expect(search("hit", {}, { ...range, toAt: undefined }).hits).toHaveLength(3);
   });
 
-  it("stops at the cap and says so", async () => {
+  it("counts every match, and holds the most it may around the row asked", async () => {
     const term = terminal(100, 4, 200);
     // 120 rows of 100 matches each: 12 000 in all.
     await write(term, `${"a".repeat(100)}\r\n`.repeat(120));
-    const found = indexed(term).search("a");
-    expect(found.hits).toHaveLength(MAX_MATCHES);
-    expect(found.capped).toBe(true);
+    const { search } = indexed(term);
+    const top = search("a");
+    expect([top.total, top.current, top.before, top.hits.length]).toEqual([
+      12_000,
+      0,
+      0,
+      MAX_MATCHES,
+    ]);
+    expect([top.coversFrom, top.coversTo]).toEqual([0, 99]);
+    // Around row 110, as for a view at the bottom: half the most before it, all after.
+    const bottom = search("a", {}, { key: { row: 110 }, around: 110 });
+    expect([bottom.total, bottom.current, bottom.before]).toEqual([12_000, 11_000, 6000]);
+    expect(bottom.hits).toHaveLength(6000);
+    expect(bottom.hits.at(-1)).toMatchObject({ row: 119, start: 99 });
+    expect(bottom.currentHit).toMatchObject({ row: 110, start: 0 });
+    expect([bottom.coversFrom, bottom.coversTo]).toEqual([60, Number.MAX_SAFE_INTEGER]);
+  });
+
+  it("steps from a place past the matches held, round past both ends, holding those around", async () => {
+    const term = terminal(100, 4, 200);
+    await write(term, `${"a".repeat(100)}\r\n`.repeat(120));
+    const { search } = indexed(term);
+    const step = (line: number, start: number, after: -1 | 1) => {
+      const found = search("a", {}, { key: { line, start, after } });
+      expect(found.hits[found.current - found.before]).toEqual(found.currentHit);
+      return [found.current, found.currentHit?.row, found.currentHit?.start];
+    };
+    expect(step(50, 10, 1)).toEqual([5011, 50, 11]);
+    expect(step(50, 10, -1)).toEqual([5009, 50, 9]);
+    // Past the last, the first; before the first, the last.
+    expect(step(119, 99, 1)).toEqual([0, 0, 0]);
+    expect(step(0, 0, -1)).toEqual([11_999, 119, 99]);
   });
 });
 
@@ -393,16 +424,7 @@ const hit = (line: number, start: number, row = line, lastRow = row): FindHit =>
 describe("hits in order", () => {
   const hits = [hit(1, 0), hit(3, 0), hit(3, 5), hit(5, 0, 5, 7), hit(9, 2)];
 
-  it("finds the first at or after a place, round to the first past the end", () => {
-    expect(hitAtOrAfter(hits, { line: 0, start: 0 })).toBe(0);
-    expect(hitAtOrAfter(hits, { line: 3, start: 1 })).toBe(2);
-    expect(hitAtOrAfter(hits, { line: 10, start: 0 })).toBe(0);
-    expect(hitAtOrAfter([], { line: 0, start: 0 })).toBe(-1);
-  });
-
-  it("finds the first starting on a row or below, and the first ending there", () => {
-    expect(hitFromRow(hits, 4)).toBe(3);
-    expect(hitFromRow(hits, 10)).toBe(0);
+  it("finds the first ending on a row or below", () => {
     expect(firstEndingFrom(hits, 6)).toBe(3);
     expect(firstEndingFrom(hits, 8)).toBe(4);
   });
@@ -410,8 +432,8 @@ describe("hits in order", () => {
 
 describe("countLabel", () => {
   it("says where the bar is and how many there are", () => {
-    expect(countLabel(-1, 0, false)).toBe("No results");
-    expect(countLabel(2, 12, false)).toBe("3 of 12");
-    expect(countLabel(0, MAX_MATCHES, true)).toBe(`1 of ${MAX_MATCHES}+`);
+    expect(countLabel(-1, 0)).toBe("No results");
+    expect(countLabel(-1, 12)).toBe("12 found");
+    expect(countLabel(2, 12)).toBe("3 of 12");
   });
 });
