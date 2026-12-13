@@ -2426,7 +2426,9 @@ mod tests {
         for name in ["with space", "it's", "back\\slash", "line\nbreak", "-rf"] {
             std::fs::create_dir(dir.join(name)).unwrap();
         }
-        std::fs::create_dir(dir.join(std::ffi::OsStr::from_bytes(b"bad\xff"))).unwrap();
+        let made = crate::made_non_utf8(std::fs::create_dir(
+            dir.join(std::ffi::OsStr::from_bytes(b"bad\xff")),
+        ));
         std::fs::write(dir.join("file"), "x").unwrap();
         std::os::unix::fs::symlink(dir.join("-rf"), dir.join("to-dir")).unwrap();
         std::os::unix::fs::symlink(dir.join("file"), dir.join("to-file")).unwrap();
@@ -2442,18 +2444,18 @@ mod tests {
             .map(|f| (f.name.as_str(), f.exact_name, f.link))
             .collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                ("-rf", true, false),
-                ("back\\slash", true, false),
-                ("bad\u{fffd}", false, false),
-                ("it's", true, false),
-                ("line\nbreak", true, false),
-                ("to-dir", true, true),
-                ("with space", true, false),
-            ]
-        );
+        let mut expected = vec![
+            ("-rf", true, false),
+            ("back\\slash", true, false),
+            ("it's", true, false),
+            ("line\nbreak", true, false),
+            ("to-dir", true, true),
+            ("with space", true, false),
+        ];
+        if made {
+            expected.insert(2, ("bad\u{fffd}", false, false));
+        }
+        assert_eq!(names, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
