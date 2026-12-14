@@ -144,10 +144,16 @@ function fallbackShares(a: number, b: number) {
   return [a / 2, a / 2, b].map((share) => expect.closeTo((100 * share) / (a + b)));
 }
 
-async function sessionWorkspace(delayed: string, selection: string) {
+async function sessionWorkspace(
+  delayed: string,
+  selection: string,
+  previous?: { hosts: ReturnType<typeof fakeHosts>; host: string },
+) {
   fakeRuntimeControls.reset();
-  const hosts = fakeHosts();
-  const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+  const hosts = previous?.hosts ?? fakeHosts();
+  const host =
+    previous?.host ??
+    (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
   const pty = selection === "unchanged PTY";
   const other = {
     id: "$1",
@@ -158,14 +164,15 @@ async function sessionWorkspace(delayed: string, selection: string) {
   fakeRuntimeControls.add(host, other);
   const received: [number, string][] = [];
   const writes: [number, string][] = [];
-  let hold: Promise<void> | undefined;
-  let heldSession = delayed;
+  const holds = new Map<string, Promise<void>>();
   const delayNext = (session = delayed) => {
-    heldSession = session;
     let release!: () => void;
-    hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    holds.set(
+      session,
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
     return release;
   };
   const app = shell(
@@ -174,13 +181,12 @@ async function sessionWorkspace(delayed: string, selection: string) {
       ...fakeSessions,
       async open(spec, size, events) {
         if (
-          hold &&
           spec.kind === "runtime" &&
           spec.control === undefined &&
-          spec.key.runtimeId === heldSession
+          holds.has(spec.key.runtimeId)
         ) {
-          const pending = hold;
-          hold = undefined;
+          const pending = holds.get(spec.key.runtimeId);
+          holds.delete(spec.key.runtimeId);
           await pending;
           if (selection === "failed") fakeRuntimeControls.end(host, delayed);
           if (selection === "changed")
@@ -261,6 +267,7 @@ async function sessionWorkspace(delayed: string, selection: string) {
     checkInput,
     checkAndClearInput,
     reopenWithPeerLast,
+    hosts,
     host,
     other,
   };
@@ -269,7 +276,7 @@ async function sessionWorkspace(delayed: string, selection: string) {
 async function twoSessions(delayed: string, selection: string, historyControl = false) {
   const fixture = await sessionWorkspace(delayed, selection);
   const { app, ws, pane, host, other } = fixture;
-  const pairs = selection === "stacked pairs";
+  const pairs = selection.endsWith(" pairs");
   if (pairs) {
     other.windows.push({ index: 1, name: "other second", panes: 1, pane: 4 });
     fakeRuntimeControls.add(host, other);
@@ -303,8 +310,12 @@ async function twoSessions(delayed: string, selection: string, historyControl = 
   });
   if (selection.startsWith("stacked")) ws.arrange("rows");
   const tab = ws.activeTab!;
-  const desktop = pairs ? [20, 30, 40, 10] : historyControl ? [23, 54, 23] : [20, 30, 50];
-  const phone = pairs ? [12, 36, 48, 4] : historyControl ? [27, 39, 34] : [12, 72, 16];
+  let desktop = historyControl ? [23, 54, 23] : [20, 30, 50];
+  let phone = historyControl ? [27, 39, 34] : [12, 72, 16];
+  if (pairs) {
+    desktop = selection === "uneven pairs" ? [19, 31, 28, 22] : [20, 30, 40, 10];
+    phone = selection === "uneven pairs" ? [26, 18, 36, 20] : [12, 36, 48, 4];
+  }
   ws.resize(tab.id, tab.root.id, desktop);
   ws.setLayoutClass("phone");
   ws.resize(tab.id, tab.root.id, phone);
@@ -1439,6 +1450,219 @@ describe("named workspaces", () => {
   );
 
   it.each([
+    ["untouched", 1, false],
+    ["clicked", 1, false],
+    ["clicked", 0, false],
+    ["clicked", 1, true],
+    ["reverse saved order", 0, false],
+  ] as const)(
+    "opens a fresh Workbench, saves the pending launch and reverses window replies (%s, saved A%i, reverse first %s, #916)",
+    async (action, initial, reverseFirst) => {
+      const first = await sessionWorkspace("$0", "saved");
+      const key = { instance: fakeRuntimeControls.instance(first.host), runtimeId: "$0" };
+      first.app.tabs.attachRuntimeSession(first.host, key, 1_700_000_100);
+      await vi.waitFor(() => expect(first.pane(1).tmuxPane).toBe(2));
+      const reversed = action === "reverse saved order";
+      if (reversed) first.ws.movePane("right");
+      const tab = first.ws.activeTab!;
+      first.ws.resize(tab.id, tab.root.id, [37, 63]);
+      first.ws.setLayoutClass("phone");
+      first.ws.resize(tab.id, tab.root.id, [72, 28]);
+      first.ws.focusPane(paneIds(tab.root)[reversed ? 1 : initial]!);
+      await first.app.savedWorkspaces.saveNamedWorkspace("Original");
+      const original = (await first.store.loadNamed((await first.store.listNamed())[0]!.id))
+        .workspace;
+      await first.ws.drainPaneRatios();
+      await first.view.unmount();
+      first.app.dispose();
+
+      // Transfer the complete named document. This Workbench has never
+      // attached the session and cannot rely on a previously seen client.
+      const { app, ws, view, host, store, pane, delayNext, openLatest, writes, received } =
+        await sessionWorkspace("$0", "saved", first);
+      await store.saveNamed("Original", original);
+      const windows = [
+        { index: 0, name: "first", panes: 1, pane: 1 },
+        { index: 1, name: "second", panes: 1, pane: 2 },
+      ];
+      const reply = (returned: typeof windows) =>
+        fakeRuntimeControls.add(host, {
+          id: "$0",
+          name: "work",
+          witness: 1_700_000_100,
+          windows: returned,
+        });
+      reply(reverseFirst ? windows.toReversed() : windows);
+      const release = delayNext();
+      const save = async (name: string) => {
+        await app.savedWorkspaces.saveNamedWorkspace(name);
+        const id = (await store.listNamed()).at(-1)!.id;
+        const copy = (await store.loadNamed(id)).workspace.tabs.at(-1)!;
+        expect(copy.tree).toMatchObject({
+          kind: "pane",
+          launch: { kind: "session", runtimeId: "$0" },
+        });
+        expect(Object.values(copy.windowRatios!)).toEqual(
+          expect.arrayContaining([
+            [37, 63],
+            [72, 28],
+          ]),
+        );
+        return id;
+      };
+      let before: string;
+      let again: string;
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(0).getStatus().kind).toBe("starting"));
+        if (action !== "untouched") await view.getByTestId("terminal-host").click();
+        expect(pane(0).inputLocked).toBe(true);
+        await userEvent.keyboard("q");
+        expect(writes).toEqual([]);
+        before = await save("Before attach");
+        again = await save("Still waiting");
+      } finally {
+        release();
+      }
+      const expected = action === "untouched" ? initial + 1 : reversed ? 2 : 1;
+      const check = async (target: number, order = reversed ? [2, 1] : [1, 2], changed = false) => {
+        await vi.waitFor(() => {
+          expect([pane(0).tmuxPane, pane(1).tmuxPane]).toEqual(order);
+          expect(app.activeController()?.inputLocked).toBe(false);
+          expect(document.activeElement).toBe(app.activeController()?.terminal.textarea);
+        });
+        await expectDisplayedOrder(app);
+        const receiver = pane(order.indexOf(target)).sessionId!;
+        expect(receiver).toBeDefined();
+        await userEvent.keyboard("x{Enter}z{Enter}");
+        await vi.waitFor(() => expect(writes).toHaveLength(4));
+        const keys = ["x", "\r", "z", "\r"];
+        expect.soft(writes).toEqual(keys.map((data) => [receiver, data]));
+        expect.soft(received).toEqual(keys.map((data) => [target, data]));
+        expect.soft(app.activeController()?.tmuxPane).toBe(target);
+        writes.length = received.length = 0;
+        expect(widths(app)).toEqual(changed ? [50, 50] : [37, 63]);
+        ws.setLayoutClass("phone");
+        expect(widths(app)).toEqual(changed ? [50, 50] : [72, 28]);
+        ws.setLayoutClass("desktop");
+      };
+      await check(expected);
+      const after = await save("After attach");
+      reply(reverseFirst ? windows : windows.toReversed());
+      await openLatest(before);
+      await check(expected);
+      await openLatest(again);
+      await check(expected);
+      await openLatest(after);
+      await check(expected);
+      const later = 3 - expected;
+      await view
+        .getByTestId("terminal-host")
+        .nth((reversed ? [2, 1] : [1, 2]).indexOf(later))
+        .click();
+      const explicit = await save("Later choice");
+      reply(windows);
+      await openLatest(explicit);
+      await check(later);
+      reply([{ index: 7, name: "new", panes: 1, pane: 8 }, windows[1]!]);
+      await openLatest(before);
+      await check(8, [8, 2], true);
+      expect(attaches()).toEqual(Array<string>(6).fill("attach $0"));
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each(["keep launch", "choose visible window", "move after click"])(
+    "clicks A with both sessions pending, saves again while B waits and reopens (%s, #916)",
+    async (action) => {
+      const {
+        app,
+        ws,
+        store,
+        view,
+        host,
+        pane,
+        release,
+        delayNext,
+        openLatest,
+        checkAndClearInput,
+        writes,
+        phone,
+      } = await twoSessions("$1", "saved");
+      const releaseA = delayNext("$0");
+      const windows = [
+        { index: 0, name: "first", panes: 1, pane: 1 },
+        { index: 1, name: "second", panes: 1, pane: 2 },
+      ];
+      const reply = (returned: typeof windows) =>
+        fakeRuntimeControls.add(host, {
+          id: "$0",
+          name: "work",
+          witness: 1_700_000_100,
+          windows: returned,
+        });
+      const sizes = [32, 41, 27];
+      const choose = action === "choose visible window";
+      const move = action === "move after click";
+      reply(move ? windows : windows.toReversed());
+      try {
+        await openLatest();
+        await vi.waitFor(() => expect(pane(1).getStatus().kind).toBe("starting"));
+        await view.getByTestId("terminal-host").nth(0).click();
+        await app.savedWorkspaces.saveNamedWorkspace("Neither session attached");
+        releaseA();
+        await vi.waitFor(() => expect(pane(1).tmuxPane).toBe(move ? 2 : 1));
+        expect(pane(2).getStatus().kind).toBe("starting");
+        expect(pane(0).inputLocked).toBe(true);
+        await userEvent.keyboard("q");
+        expect(writes).toEqual([]);
+        ws.resize(ws.activeTab!.id, ws.activeTab!.root.id, sizes);
+        await app.savedWorkspaces.saveNamedWorkspace("Only A attached");
+        if (move) ws.movePane("right");
+        if (choose) await view.getByTestId("terminal-host").nth(0).click();
+        await app.savedWorkspaces.saveNamedWorkspace("Last choice");
+      } finally {
+        releaseA();
+        release();
+      }
+      // Restoring A0 on the left carries its own drag share. A deliberate
+      // Move instead swaps the panes in their existing slots.
+      const check = async (target: number, desktop: number[], swapped = false) => {
+        const order = swapped ? [2, 1, 3] : [1, 2, 3];
+        await vi.waitFor(() => expect([0, 1, 2].map((i) => pane(i).tmuxPane)).toEqual(order));
+        await checkAndClearInput(target);
+        await expectDisplayedOrder(app);
+        expect(widths(app)).toEqual(desktop);
+        ws.setLayoutClass("phone");
+        expect(widths(app)).toEqual(phone);
+        ws.setLayoutClass("desktop");
+      };
+      const restored = move ? sizes : [41, 32, 27];
+      await check(choose ? 2 : 1, restored, move);
+      const [, neither, partial, last] = await store.listNamed();
+      // The native store does not preserve insertion order. Exercise the
+      // same save with its tree before its focus record.
+      const { workspace } = await store.loadNamed(last!.id);
+      const tab = workspace.tabs.at(-1)!;
+      tab.windowRatios = Object.fromEntries(Object.entries(tab.windowRatios!).toReversed());
+      await store.saveNamed("Reordered records", workspace);
+      reply(move ? windows.toReversed() : windows);
+      await openLatest();
+      await check(choose ? 2 : 1, restored, move);
+      await openLatest(partial!.id);
+      await check(1, restored);
+      reply(windows.toReversed());
+      await openLatest(neither!.id);
+      await check(1, [20, 30, 50]);
+      expect(attaches().toSorted()).toEqual([
+        ...Array<string>(5).fill("attach $0"),
+        ...Array<string>(5).fill("attach $1"),
+      ]);
+      await ws.drainPaneRatios();
+    },
+  );
+
+  it.each([
     ["live", "move"],
     ["before", "move"],
     ["after", "move"],
@@ -1903,15 +2127,25 @@ describe("named workspaces", () => {
   );
 
   it.each([
-    ["move", "$0"],
-    ["move", "$1"],
-    ["flip", "$0"],
-    ["flip", "$1"],
-    ["flip then drag", "$1"],
-    ["flip then phone drag", "$0"],
+    ["move", "$0", "stacked first"],
+    ["move", "$1", "stacked first"],
+    ["flip", "$0", "stacked pairs"],
+    ["flip", "$1", "stacked pairs"],
+    ["flip then drag", "$1", "stacked pairs"],
+    ["flip then phone drag", "$0", "stacked pairs"],
+    ["flip", "$0", "side by side pairs"],
+    ["flip", "$1", "side by side pairs"],
+    ["flip then drag", "$1", "side by side pairs"],
+    ["flip then phone drag", "$0", "side by side pairs"],
+    ["swap and flip", "$1", "side by side pairs"],
+    ["flip twice", "$0", "side by side pairs"],
+    ["flip and reverse replies", "$0", "side by side pairs"],
+    ["flip and reverse replies", "$1", "side by side pairs"],
+    ["flip before reversed peer", "$1", "side by side pairs"],
+    ["flip", "$0", "uneven pairs"],
   ] as const)(
-    "keeps the live receiver and shares across pending copies after %s with %s last (#916)",
-    async (action, last) => {
+    "keeps the live receiver and shares across pending copies after %s with %s last (%s, #916)",
+    async (action, last, layout) => {
       const moving = action === "move";
       const {
         app,
@@ -1927,18 +2161,21 @@ describe("named workspaces", () => {
         checkAndClearInput,
         host,
         other,
-      } = await twoSessions("$1", moving ? "stacked first" : "stacked pairs");
-      const order = moving ? [3, 2, 1] : [1, 2, 3, 4];
-      const desktop = moving
-        ? [200 / 7, 500 / 7]
-        : action === "flip then drag"
-          ? [21, 39, 40]
-          : [100 / 6, 100 / 6, 200 / 3];
-      const phone = moving
-        ? [300 / 7, 400 / 7]
-        : action === "flip then phone drag"
-          ? [18, 27, 55]
-          : [10, 10, 80];
+        desktop: originalDesktop,
+        phone: originalPhone,
+      } = await twoSessions("$1", layout);
+      const swapped = action === "swap and flip";
+      const twice = action === "flip twice";
+      const order = moving ? [3, 2, 1] : swapped ? [2, 1, 3, 4] : [1, 2, 3, 4];
+      // A0 and B0 survive the original save. On expansion A divides
+      // its share between two siblings, while B stays a single group.
+      const outer = (original: number[]) => {
+        if (twice) return original;
+        const a = (100 * original[0]!) / (original[0]! + original[2]!);
+        return moving ? [a, 100 - a] : [a / 2, a / 2, 100 - a];
+      };
+      const desktop = action === "flip then drag" ? [21, 39, 40] : outer(originalDesktop);
+      const phone = action === "flip then phone drag" ? [18, 27, 55] : outer(originalPhone);
       const latest = async () => (await store.listNamed()).at(-1)!.id;
       const openFirst = async () => {
         await openLatest();
@@ -1963,6 +2200,10 @@ describe("named workspaces", () => {
       const resume = moving ? await saveChoice() : release;
       try {
         await openFirst();
+        if (action === "flip before reversed peer")
+          fakeRuntimeControls.add(host, { ...other, windows: other.windows.toReversed() });
+        if (swapped) ws.movePane("right");
+        if (twice) ws.flipLayout();
         if (moving) ws.movePane("down");
         else ws.flipLayout();
         if (action === "flip then drag")
@@ -2005,11 +2246,13 @@ describe("named workspaces", () => {
           ws.setLayoutClass(device);
           const pair = { direction: "row", sizes: [50, 50] };
           expect.soft(ws.activeTab!.root).toMatchObject({
-            direction: "column",
+            direction: twice ? "row" : "column",
             sizes: (device === "desktop" ? desktop : phone).map((n) => expect.closeTo(n)),
-            children: moving
-              ? [pair, { kind: "pane" }]
-              : [{ kind: "pane" }, { kind: "pane" }, pair],
+            children: twice
+              ? order.map(() => ({ kind: "pane" }))
+              : moving
+                ? [pair, { kind: "pane" }]
+                : [{ kind: "pane" }, { kind: "pane" }, pair],
           });
         }
         ws.setLayoutClass("desktop");
@@ -2032,9 +2275,10 @@ describe("named workspaces", () => {
           ["desktop", desktop],
           ["phone", phone],
         ] as const) {
-          expect(
-            entries.filter(([key]) => key.includes(":" + device + ":")).map(([, values]) => values),
-          ).toContainEqual(sizes.map((n) => expect.closeTo(n)));
+          const vectors = entries
+            .filter(([key]) => key.includes(":" + device + ":"))
+            .map(([, values]) => values);
+          expect.soft(vectors).toContainEqual(sizes.map((n) => expect.closeTo(n)));
         }
         expect(tab.tree).toMatchObject({
           children: (moving ? ["$1", "$0"] : ["$0", "$1"]).map((runtimeId) => ({
@@ -2055,6 +2299,9 @@ describe("named workspaces", () => {
         }
         await check(false);
       };
+      if (action === "flip and reverse replies") {
+        fakeRuntimeControls.add(host, { ...other, windows: other.windows.toReversed() });
+      }
       await reopen(before);
       await reopen(after);
       for (const id of ["$0", "$1"]) {
