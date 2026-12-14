@@ -3,7 +3,7 @@
 
 import "@/app/styles.css";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { cdp, type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -996,11 +996,24 @@ describe("maximise and restore", () => {
     { width: 140, height: 90, rec: true },
     { width: 176, height: 58, rec: false, last: true },
     { width: 176, height: 58, rec: true, last: true },
+    { width: 176, height: 55, rec: true, last: true },
+    { width: 176, height: 54, rec: false, last: true },
+    { width: 176, height: 54, rec: true, last: true },
+    { width: 176, height: 48, rec: true, last: true },
+    { width: 176, height: 48, rec: false, last: true, density: "compact" },
+    { width: 176, height: 58, rec: true, last: true, density: "comfortable" },
+    { width: 176, height: 54, rec: false, last: true, density: "comfortable" },
+    { width: 168, height: 58, rec: true },
+    { width: 168, height: 58, rec: false },
+    { width: 176, height: 58, rec: true, hits: 10 },
+    { width: 176, height: 58, rec: false, hits: 10 },
+    { width: 192, height: 111, rec: false },
+    { width: 192, height: 111, rec: true },
     { width: 183, height: 58, rec: false },
     { width: 183, height: 58, rec: true },
   ])(
     "keeps Find usable beside compact Broadcast in %j (#910)",
-    async ({ width, height, rec, last }) => {
+    async ({ width, height, rec, last, density, hits = 2 }) => {
       const { app } = await opened();
       await split(app, "row");
       const ids = paneIds(tab(app).root);
@@ -1011,6 +1024,10 @@ describe("maximise and restore", () => {
       const term = controller.terminal;
       const controls = pane.querySelector("[data-pane-controls]")!;
       const broadcast = app.terminalInput.broadcast;
+      if (density) {
+        document.documentElement.setAttribute("data-density", density);
+        onTestFinished(() => document.documentElement.removeAttribute("data-density"));
+      }
       broadcast.set(ids);
       if (rec) controller.setRecording(activeRecording);
       await document.fonts.ready;
@@ -1023,7 +1040,7 @@ describe("maximise and restore", () => {
       });
       const grid = gridOf(app, left);
       const first = last ? term.cols - 1 : 0;
-      const output = last ? " ".repeat(first) + "Q" : "Q Q";
+      const output = last ? " ".repeat(first) + "Q" : "Q ".repeat(hits).trimEnd();
       await new Promise<void>((done) => term.write("\u001bc" + output, done));
       const drawn = vi.spyOn(term, "registerDecoration");
       const active = getComputedStyle(term.element!)
@@ -1044,7 +1061,7 @@ describe("maximise and restore", () => {
           const bar = pane.querySelector(".tm-find")!;
           const field = bar.querySelector("input")!;
           const count = bar.querySelector(".tm-find-count")!;
-          const label = last ? "1 of 1" : column === 0 ? "1 of 2" : "2 of 2";
+          const label = last ? "1 of 1" : `${column / 2 + 1} of ${hits}`;
           expect([count.textContent, bar.querySelector("output")?.textContent]).toEqual([
             label,
             label,
@@ -1072,13 +1089,24 @@ describe("maximise and restore", () => {
             bar.getBoundingClientRect().left - pane.getBoundingClientRect().left,
           ).toBeGreaterThanOrEqual(0);
           expect(atCenter(field)).toBe(field);
+          expect(field.clientWidth).toBeGreaterThanOrEqual(16);
           expect(count.contains(atCenter(count))).toBe(true);
           expect(count.getBoundingClientRect().bottom).toBeLessThanOrEqual(
             bar.getBoundingClientRect().bottom,
           );
           const text = count.querySelector("span")!;
           expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
-          checkOverlays(pane, [...overlays(live), bar, paint]);
+          // In less than a row plus one button, even flush with the bottom
+          // the buttons clip the last pixels. The center must still be clear.
+          const fits =
+            paint.getBoundingClientRect().bottom + controls.getBoundingClientRect().height <=
+            pane.getBoundingClientRect().bottom;
+          checkOverlays(pane, [...overlays(live), bar, ...(!last || fits ? [paint] : [])]);
+          expect(
+            !last ||
+              fits ||
+              controls.getBoundingClientRect().bottom === pane.getBoundingClientRect().bottom,
+          ).toBe(true);
         });
 
       // Only the badge changes sides at 7rem. The xterm grid stays the same.
@@ -1105,23 +1133,29 @@ describe("maximise and restore", () => {
         await check(first);
       };
       const sameGrid = () => vi.waitFor(() => expect(gridOf(app, left)).toEqual(grid));
-      if (width === 183) {
+      if (hits === 10) {
+        await userEvent.keyboard("{Shift>}{F3}{/Shift}");
+        await check(18);
+        await userEvent.click(previous);
+        await check(16);
+        await userEvent.keyboard("{F3}");
+        await check(18);
+        await userEvent.keyboard("{F3}");
+        await check(first);
+      } else if (width === 183 || width === 168) {
         // At 184 px the normal Broadcast label changes without a grid resize.
         const resizeWidth = async (pixels: number) => {
           pane.style.width = pixels + "px";
           await new Promise<void>((done) =>
             requestAnimationFrame(() => requestAnimationFrame(() => done())),
           );
-          if (pixels === 184) await sameGrid();
+          if (pixels === 184 || width === 168) await sameGrid();
           await check(first);
           await navigate();
         };
-        await resizeWidth(184);
-        await resizeWidth(192);
-        await resizeWidth(256);
-        await resizeWidth(192);
-        await resizeWidth(184);
-        await resizeWidth(183);
+        const widths = width === 168 ? [167, 166, 167, 168] : [184, 192, 256, 192, 184, 183];
+        // oxlint-disable-next-line no-await-in-loop -- the same pane shrinks and grows again
+        for (const pixels of widths) await resizeWidth(pixels);
       } else {
         await navigate();
       }
@@ -1129,7 +1163,10 @@ describe("maximise and restore", () => {
       await check(first, false);
       broadcast.set(ids);
       await check(first);
-      if (height === 111) await resize(112);
+      if (height === 111) {
+        await resize(112);
+        await navigate();
+      }
       const buttons = pane.querySelectorAll(".tm-find button");
       expect(buttons).toHaveLength(6);
       for (const button of buttons) {

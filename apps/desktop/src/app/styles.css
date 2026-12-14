@@ -539,6 +539,10 @@
     inset: 0.25rem auto auto 0.25rem;
     margin: 0;
   }
+  /* After Escape, keep REC below the buttons and inside the short pane. */
+  .broadcast-live ~ .tm-terminal-view:not(:has(.tm-find)) > [data-recording] {
+    top: clamp(calc(6px + var(--tm-ctl-h-sm)), 100% - 1lh, 2.25rem);
+  }
 }
 
 /* While Find shares this row, leave space for its field and result count. */
@@ -565,10 +569,23 @@
     height: 3px;
     overflow: hidden;
   }
-
   .broadcast-live svg {
     display: none;
   }
+}
+
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) {
+  inset: 1px 20% auto;
+  margin: 0;
+  padding: 0;
+  height: 3px;
+  overflow: hidden;
+}
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > svg {
+  display: none;
+}
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > span {
+  @apply sr-only;
 }
 
 .pane-size {

@@ -99,7 +99,7 @@ interface FindRunner {
 /** Makes a runner that answers through `reply`, and calls `fail` when it cannot go on. */
 export type MakeRunner = (reply: (message: FromFinder) => void, fail: () => void) => FindRunner;
 
-/** Half-open screen cell bounds. */
+/** Half-open bounds in screen cells. Keep fractions for partial overlaps. */
 interface CellBounds {
   readonly fromRow?: number;
   readonly rows: number;
@@ -1149,16 +1149,12 @@ export class TerminalFind {
       if (!cover || (first - top >= cover.rows && corner.every((box) => first - top >= box.rows)))
         return;
       const runs = this.#runsFor(hit, trimmed, new Map()) ?? [];
-      if (
-        !coveredCells(runs, top, cover, false) &&
-        !corner.some((box) => coveredCells(runs, top, box, false))
-      )
-        return;
+      if (!coverage(runs, top, [cover, ...corner], false).area) return;
     }
     // A short split can have several rows of badges above the usual landing row.
     const inset = Math.min(
       this.#term.rows - 1,
-      Math.max(1, Math.floor(this.#term.rows / 3), ...corner.map((box) => box.rows)),
+      Math.max(1, Math.floor(this.#term.rows / 3), ...corner.map((box) => Math.ceil(box.rows))),
     );
     this.#term.scrollToLine(Math.max(0, first - inset));
   }
@@ -1167,12 +1163,14 @@ export class TerminalFind {
   #place(runs: readonly CellRun[]): void {
     const cover = runs.length ? this.#cover?.() : undefined;
     const top = this.#term.buffer.active.viewportY;
-    const move = (sites: readonly Sites[]) =>
-      sites.reduce(
-        (difference, site) =>
-          difference + coveredCells(runs, top, site, false) - coveredCells(runs, top, site, true),
-        0,
-      ) > 0;
+    const move = (sites: readonly Sites[]) => {
+      const upper = coverage(runs, top, sites, false);
+      if (!upper.area) return false;
+      const lower = coverage(runs, top, sites, true);
+      return upper.centers === lower.centers
+        ? upper.area > lower.area
+        : upper.centers > lower.centers;
+    };
     const dodge = cover ? move([cover]) : false;
     const dodgeControls = move(cover?.corner ?? []);
     if (this.#state.dodge !== dodge || this.#state.dodgeControls !== dodgeControls)
@@ -1371,23 +1369,25 @@ export class TerminalFind {
 }
 
 /** Only the current hit's visible rows, at most one run per screen row. */
-function coveredCells(
-  runs: readonly CellRun[],
-  top: number,
-  cover: Sites,
-  bottom: boolean,
-): number {
-  const start = bottom ? (cover.bottomRow ?? Infinity) : (cover.fromRow ?? 0);
-  const end = bottom ? (cover.bottomEnd ?? Infinity) : cover.rows;
-  let cells = 0;
-  for (const run of runs) {
-    const row = run.row - top;
-    if (row < start || row >= end) continue;
-    const left = Math.max(run.x, cover.fromCol);
-    const right = Math.min(run.x + run.width, cover.toCol ?? Infinity);
-    cells += Math.max(0, right - left);
+function coverage(runs: readonly CellRun[], top: number, sites: readonly Sites[], bottom: boolean) {
+  let area = 0;
+  let centers = 0;
+  for (const cover of sites) {
+    const start = bottom ? (cover.bottomRow ?? Infinity) : (cover.fromRow ?? 0);
+    const end = bottom ? (cover.bottomEnd ?? Infinity) : cover.rows;
+    for (const run of runs) {
+      const row = run.row - top;
+      if (row + 1 <= start || row >= end) continue;
+      const left = Math.max(run.x, cover.fromCol);
+      const right = Math.min(run.x + run.width, cover.toCol ?? Infinity);
+      if (right <= left) continue;
+      area += (right - left) * (Math.min(row + 1, end) - Math.max(row, start));
+      // Count half-integer cell centers without walking every column.
+      if (start <= row + 0.5 && row + 0.5 < end)
+        centers += Math.ceil(right - 0.5) - Math.ceil(left - 0.5);
+    }
   }
-  return cells;
+  return { area, centers };
 }
 
 /** Runs that touch or overlap on one row in one colour, as one run. O(R log R). */

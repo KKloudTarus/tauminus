@@ -562,6 +562,27 @@ describe("a terminal's find", () => {
     expect(find.state.dodge).toBe(false);
   });
 
+  it("exposes as much of a cell as possible when both sites clip it (#910)", async () => {
+    const { find, write } = setup({
+      cols: 40,
+      rows: 2,
+      cover: {
+        rows: 1,
+        fromCol: 0,
+        toCol: 10,
+        corner: [{ fromCol: 38.5, rows: 1.2, bottomRow: 0.8, bottomEnd: 2 }],
+      },
+    });
+    await write(" ".repeat(39) + "Q\r\n" + " ".repeat(39) + "Q");
+    find.open("Q");
+    await vi.waitFor(() => expect(find.state.count).toBe(2));
+    expect(find.state.dodgeControls).toBe(true);
+    find.step(1);
+    expect(find.state.dodgeControls).toBe(false);
+    find.step(-1);
+    expect(find.state.dodgeControls).toBe(true);
+  });
+
   it("keeps the top when the bottom would hide more of a wrapped match", async () => {
     const { find, write } = setup({
       cols: 40,

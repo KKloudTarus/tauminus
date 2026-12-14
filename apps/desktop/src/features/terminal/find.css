@@ -58,6 +58,7 @@
 }
 .tm-find-measure {
   visibility: hidden;
+  width: max-content;
 }
 .tm-find-measure::before {
   content: attr(data-label);
@@ -135,13 +136,18 @@
 }
 .tm-find[data-narrow] {
   padding-inline: 0;
+  scrollbar-width: none;
 }
 .tm-find[data-narrow] .tm-find-count:not(:empty) {
-  /* Keep a short rank and the 2px gap beside the input even in a two-row pane. */
-  flex-basis: min(64px, max(36px, calc(60% - 2px)));
+  /* Size the rank from its widest label, including the step from 9 to 10. */
+  font-size: 11px;
+  flex: 0 1 max-content;
+  min-width: 0;
+  max-width: calc(100% - 22px);
 }
 .tm-find[data-narrow] .tm-find-input {
-  min-width: min(40%, 100% - 38px);
+  flex-basis: 0;
+  min-width: 20px;
 }
 .tm-find[data-narrow] .tm-find-input,
 .tm-find[data-narrow] .tm-find-count {

@@ -87,56 +87,82 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         : edge;
       const root = pane.getBoundingClientRect();
       const live = corner.find((item) => item.classList.contains("broadcast-live"));
+      const controls = corner.find(
+        (item) => item.hasAttribute("data-pane-controls") && item.offsetHeight,
+      );
+      const narrowSplit = !!controls && root.width < 192;
+      const padding = Number.parseFloat(getComputedStyle(host).paddingLeft);
+      const cell = controller.cellSize().height;
+      const grid = host.querySelector(".xterm-screen")?.getBoundingClientRect().top;
+      const row = Math.max(controls?.offsetHeight ?? 0, input.current?.offsetHeight ?? 0);
+      // Start from the badge's normal site on every resize. Only trade it
+      // for the stripe when the measured rank and a field no longer fit.
+      element.removeAttribute("data-stripe");
       const badgeEdge =
         live && getComputedStyle(live).getPropertyValue("--tm-broadcast-edge").trim();
-      const compact = badgeEdge ? live : undefined;
-      const side = badgeEdge === "left" ? live : undefined;
-      const right = corner.filter((item) => item !== compact && item.offsetHeight);
-      const controls = right.find((item) => item.hasAttribute("data-pane-controls"));
-      const narrowSplit = !!controls && root.width < 192;
-      element.toggleAttribute("data-compact", !!compact || narrowSplit);
+      let compact = badgeEdge ? live : undefined;
+      let side = badgeEdge === "left" ? live : undefined;
+      let right = corner.filter((item) => item !== compact && item.offsetHeight);
+      const recording = right.find((item) => item.hasAttribute("data-recording"));
+      const fit = () => {
+        element.toggleAttribute("data-compact", !!compact || narrowSplit);
+        element.toggleAttribute(
+          "data-stack-rec",
+          !!controls &&
+            !!recording &&
+            (!!compact || narrowSplit) &&
+            grid !== undefined &&
+            bottom - (root.top + 36 + recording.offsetHeight) >= grid + cell - restingTop(controls),
+        );
+        const left = Math.max(
+          padding,
+          side ? side.getBoundingClientRect().right - root.left + 2 : 0,
+        );
+        const gutter = Math.max(
+          0,
+          ...right.map((item) => root.right - item.getBoundingClientRect().left + 6),
+        );
+        const narrow = !!controls && root.width - gutter - left < 128;
+        element.toggleAttribute("data-narrow", narrow);
+        element.style.setProperty("--tm-find-left", left + "px");
+        element.style.setProperty(
+          "--tm-find-corner",
+          Math.max(0, gutter - (narrow ? 4 : 0)) + "px",
+        );
+      };
+      fit();
+      if (live && controls && badgeEdge !== "top") {
+        const measure = element.querySelector(".tm-find-measure");
+        const rank = measure?.getBoundingClientRect().width ?? 0;
+        // Reserve one control width for typing, the gap, and the count padding.
+        if (element.clientWidth < row + 2 + Math.ceil(rank) + 2) {
+          element.setAttribute("data-stripe", "");
+          compact = live;
+          side = undefined;
+          right = right.filter((item) => item !== live);
+          fit();
+        }
+      }
       const top = Number.parseFloat(getComputedStyle(element).getPropertyValue("--tm-find-top"));
       const start = root.top + top;
       let end = bottom - 6;
       const available = end - start;
-      const cell = controller.cellSize().height;
       // In a short split, divide the two sites at a grid line. Otherwise a
       // single row can lie under both sites when the second badge appears.
-      const grid = host.querySelector(".xterm-screen")?.getBoundingClientRect().top;
       let height = Math.min(available, Math.max(36, (available - 2 * cell) / 2));
       if (cell > 0 && grid !== undefined && available < 72 + cell) {
         // Each site needs a full control row. When rounding to a grid
         // line costs a few pixels, use the bottom margin before letting
         // the same cell overlap both sites.
         const middle = Math.round(((start + end) / 2 - grid) / cell);
-        const split = grid + Math.max(middle, Math.ceil((start + 24 - grid) / cell)) * cell;
-        if (split + 24 <= bottom) end = Math.max(end, split + 24);
-        height = Math.min(height, Math.max(24, Math.min(split - start, end - split)));
+        const split = grid + Math.max(middle, Math.ceil((start + row - grid) / cell)) * cell;
+        end = Math.min(bottom, Math.max(end, split + row));
+        height = Math.min(height, Math.max(row, Math.min(split - start, end - split)));
       }
       element.style.paddingBlock = height < 32 ? "0" : "";
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
-      const padding = Number.parseFloat(getComputedStyle(host).paddingLeft);
-      const left = Math.max(padding, side ? side.getBoundingClientRect().right - root.left + 2 : 0);
-      element.style.setProperty("--tm-find-left", left + "px");
       element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
-      // Keep REC below the buttons only if the whole stack can move
-      // clear of row zero. Otherwise let them travel side by side.
-      const recording = right.find((item) => item.hasAttribute("data-recording"));
-      element.toggleAttribute(
-        "data-stack-rec",
-        narrowSplit &&
-          !!recording &&
-          grid !== undefined &&
-          end - (root.top + 36 + recording.offsetHeight) >= grid + cell - restingTop(controls),
-      );
       const shift = right.length ? Math.max(0, end - Math.max(...right.map(lowerEdge))) : 0;
-      const gutter = Math.max(
-        0,
-        ...right.map((item) => root.right - item.getBoundingClientRect().left + 6),
-      );
-      element.style.setProperty("--tm-find-corner", gutter + "px");
-      // Count the room between the badges, not the width of the whole pane.
-      element.toggleAttribute("data-narrow", !!controls && root.width - gutter - left < 128);
       shifts.clear();
       for (const item of corner) {
         const move =
@@ -159,12 +185,12 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const bottom =
         root.bottom - Number.parseFloat(style.getPropertyValue("--tm-find-bottom")) - area.top;
       const sites = (rect: DOMRect, start: number, lower = bottom - rect.height) => ({
-        fromRow: Math.floor(start / cell.height),
-        rows: Math.ceil((start + rect.height) / cell.height),
-        bottomRow: Math.floor(lower / cell.height),
-        bottomEnd: Math.ceil((lower + rect.height) / cell.height),
-        fromCol: Math.floor((rect.left - area.left) / cell.width),
-        toCol: Math.ceil((rect.right - area.left) / cell.width),
+        fromRow: start / cell.height,
+        rows: (start + rect.height) / cell.height,
+        bottomRow: lower / cell.height,
+        bottomEnd: (lower + rect.height) / cell.height,
+        fromCol: (rect.left - area.left) / cell.width,
+        toCol: (rect.right - area.left) / cell.width,
       });
       return {
         corner: corner.flatMap((item) => {
@@ -176,7 +202,13 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         ...sites(box, top),
       };
     });
-    const sizes = new ResizeObserver(layout);
+    // A resize can switch the observed Broadcast badge between icon and
+    // stripe. Apply that change outside the resize notification itself.
+    let frame = 0;
+    const sizes = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(layout);
+    });
     layout();
     sizes.observe(pane);
     sizes.observe(host);
@@ -185,6 +217,11 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     // A recording or broadcast badge can change the top inset without
     // changing the dimensions of the bar or the grid.
     const badges = new MutationObserver(layout);
+    badges.observe(element.querySelector(".tm-find-count")!, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["data-label"],
+    });
     badges.observe(pane, { childList: true });
     if (section)
       badges.observe(section, {
@@ -193,6 +230,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         attributeFilter: ["data-broadcast", "data-share-preview"],
       });
     return () => {
+      cancelAnimationFrame(frame);
       sizes.disconnect();
       badges.disconnect();
       for (const item of corner) item.style.removeProperty("--tm-find-shift");
