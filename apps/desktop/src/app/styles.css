@@ -541,6 +541,19 @@
   }
 }
 
+/* While Find shares this row, leave space for its field and result count. */
+@container pane (1.75rem <= height < 7rem) and (9rem <= width < 16rem) {
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) {
+    padding-inline: 2px;
+  }
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > span {
+    @apply sr-only;
+  }
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > svg {
+    display: block;
+  }
+}
+
 /* Even when the two touch targets fill the row, their top inset stays
    clear. Center the live stripe there, away from the rounded corners. */
 @container pane ((height < 7rem) and (width < 9rem)) or (height < 1.75rem) {

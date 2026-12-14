@@ -118,9 +118,17 @@
   .tm-find:not([data-compact]) {
   --tm-find-top: 58px;
 }
-/* Stack REC below the buttons when there is no space beside them. */
+/* Leave the buttons room to move off the first row in a short split. */
 [data-pane-id]:has([data-pane-controls] button)
-  .tm-terminal-view:has(.tm-find[data-narrow])
+  .tm-terminal-view:has(.tm-find[data-compact]:not([data-stack-rec]))
+  > [data-recording] {
+  right: calc(2 * var(--tm-ctl-h-sm) + 10px);
+  top: 8px;
+  padding-inline: 2px;
+  font-size: 10px;
+}
+[data-pane-id]:has([data-pane-controls] button)
+  .tm-terminal-view:has(.tm-find[data-stack-rec])
   > [data-recording] {
   right: 12px;
   top: 36px;
@@ -129,7 +137,11 @@
   padding-inline: 0;
 }
 .tm-find[data-narrow] .tm-find-count:not(:empty) {
-  flex-basis: min(64px, calc(60% - 2px));
+  /* Keep a short rank and the 2px gap beside the input even in a two-row pane. */
+  flex-basis: min(64px, max(36px, calc(60% - 2px)));
+}
+.tm-find[data-narrow] .tm-find-input {
+  min-width: min(40%, 100% - 38px);
 }
 .tm-find[data-narrow] .tm-find-input,
 .tm-find[data-narrow] .tm-find-count {

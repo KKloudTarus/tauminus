@@ -993,9 +993,14 @@ describe("maximise and restore", () => {
     { width: 176, height: 58, rec: false },
     { width: 176, height: 58, rec: true },
     { width: 140, height: 90, rec: false },
+    { width: 140, height: 90, rec: true },
+    { width: 176, height: 58, rec: false, last: true },
+    { width: 176, height: 58, rec: true, last: true },
+    { width: 183, height: 58, rec: false },
+    { width: 183, height: 58, rec: true },
   ])(
-    "keeps Find usable beside compact Broadcast at $width x $height with REC $rec (#910)",
-    async ({ width, height, rec }) => {
+    "keeps Find usable beside compact Broadcast in %j (#910)",
+    async ({ width, height, rec, last }) => {
       const { app } = await opened();
       await split(app, "row");
       const ids = paneIds(tab(app).root);
@@ -1017,7 +1022,9 @@ describe("maximise and restore", () => {
         expect(screen.getBoundingClientRect().height).toBeLessThanOrEqual(height);
       });
       const grid = gridOf(app, left);
-      await new Promise<void>((done) => term.write("\u001bcQ Q", done));
+      const first = last ? term.cols - 1 : 0;
+      const output = last ? " ".repeat(first) + "Q" : "Q Q";
+      await new Promise<void>((done) => term.write("\u001bc" + output, done));
       const drawn = vi.spyOn(term, "registerDecoration");
       const active = getComputedStyle(term.element!)
         .getPropertyValue("--terminal-find-active")
@@ -1025,6 +1032,9 @@ describe("maximise and restore", () => {
       const overlays = (live: boolean) => {
         const badges = [...pane.querySelectorAll(".broadcast-live, [data-recording]")];
         expect(badges).toHaveLength(Number(live) + Number(rec));
+        expect(pane.querySelector(".broadcast-live")?.textContent).toBe(
+          live ? "Broadcast" : undefined,
+        );
         for (const button of controls.querySelectorAll("button"))
           expect(buttonAtCenter(button)).toBe(button);
         return [controls, ...badges];
@@ -1034,7 +1044,7 @@ describe("maximise and restore", () => {
           const bar = pane.querySelector(".tm-find")!;
           const field = bar.querySelector("input")!;
           const count = bar.querySelector(".tm-find-count")!;
-          const label = column === 0 ? "1 of 2" : "2 of 2";
+          const label = last ? "1 of 1" : column === 0 ? "1 of 2" : "2 of 2";
           expect([count.textContent, bar.querySelector("output")?.textContent]).toEqual([
             label,
             label,
@@ -1051,16 +1061,21 @@ describe("maximise and restore", () => {
           const paint = drawn.mock.results[index]?.value?.element;
           if (!paint) throw new Error("Waiting for the active cell");
           const cells = screen.getBoundingClientRect();
+          expect(term.buffer.active.getLine(0)?.getCell(column)?.getChars()).toBe("Q");
           expect(paint.getBoundingClientRect().left).toBeCloseTo(
             cells.left + column * controller.cellSize().width,
             0,
           );
           expect(paint.getBoundingClientRect().top).toBeCloseTo(cells.top, 0);
+          expect(pane.querySelector(".terminal-host")!.contains(atCenter(paint))).toBe(true);
           expect(
             bar.getBoundingClientRect().left - pane.getBoundingClientRect().left,
           ).toBeGreaterThanOrEqual(0);
           expect(atCenter(field)).toBe(field);
           expect(count.contains(atCenter(count))).toBe(true);
+          expect(count.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+            bar.getBoundingClientRect().bottom,
+          );
           const text = count.querySelector("span")!;
           expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
           checkOverlays(pane, [...overlays(live), bar, paint]);
@@ -1074,23 +1089,46 @@ describe("maximise and restore", () => {
             pixels === 111,
           ),
         );
-        await check(0);
+        await check(first);
         expect(gridOf(app, left)).toEqual(grid);
       };
       controller.find.open("Q");
-      await check(0);
+      await check(first);
       if (height === 111) await resize(111);
-      await userEvent.keyboard("{F3}");
-      await check(2);
       const previous = pane.querySelector<HTMLButtonElement>(
         'button[aria-label="Previous match"]',
       )!;
-      await userEvent.click(previous);
-      await check(0);
+      const navigate = async () => {
+        await userEvent.keyboard("{F3}");
+        await check(last ? first : 2);
+        await userEvent.click(previous);
+        await check(first);
+      };
+      const sameGrid = () => vi.waitFor(() => expect(gridOf(app, left)).toEqual(grid));
+      if (width === 183) {
+        // At 184 px the normal Broadcast label changes without a grid resize.
+        const resizeWidth = async (pixels: number) => {
+          pane.style.width = pixels + "px";
+          await new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          );
+          if (pixels === 184) await sameGrid();
+          await check(first);
+          await navigate();
+        };
+        await resizeWidth(184);
+        await resizeWidth(192);
+        await resizeWidth(256);
+        await resizeWidth(192);
+        await resizeWidth(184);
+        await resizeWidth(183);
+      } else {
+        await navigate();
+      }
       broadcast.clear();
-      await check(0, false);
+      await check(first, false);
       broadcast.set(ids);
-      await check(0);
+      await check(first);
       if (height === 111) await resize(112);
       const buttons = pane.querySelectorAll(".tm-find button");
       expect(buttons).toHaveLength(6);

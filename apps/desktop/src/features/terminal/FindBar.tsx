@@ -92,10 +92,9 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       const compact = badgeEdge ? live : undefined;
       const side = badgeEdge === "left" ? live : undefined;
       const right = corner.filter((item) => item !== compact && item.offsetHeight);
-      const narrow =
-        root.width < 192 && right.some((item) => item.hasAttribute("data-pane-controls"));
-      element.toggleAttribute("data-narrow", narrow);
-      element.toggleAttribute("data-compact", !!compact || narrow);
+      const controls = right.find((item) => item.hasAttribute("data-pane-controls"));
+      const narrowSplit = !!controls && root.width < 192;
+      element.toggleAttribute("data-compact", !!compact || narrowSplit);
       const top = Number.parseFloat(getComputedStyle(element).getPropertyValue("--tm-find-top"));
       const start = root.top + top;
       let end = bottom - 6;
@@ -117,17 +116,27 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       element.style.paddingBlock = height < 32 ? "0" : "";
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
       const padding = Number.parseFloat(getComputedStyle(host).paddingLeft);
-      const left = side ? side.getBoundingClientRect().right - root.left + 2 : padding;
-      element.style.setProperty("--tm-find-left", Math.max(left, padding) + "px");
+      const left = Math.max(padding, side ? side.getBoundingClientRect().right - root.left + 2 : 0);
+      element.style.setProperty("--tm-find-left", left + "px");
       element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
-      // A compact Broadcast badge sits opposite the pane buttons. It
-      // can still move clear of row zero when REC fills the right side.
+      // Keep REC below the buttons only if the whole stack can move
+      // clear of row zero. Otherwise let them travel side by side.
+      const recording = right.find((item) => item.hasAttribute("data-recording"));
+      element.toggleAttribute(
+        "data-stack-rec",
+        narrowSplit &&
+          !!recording &&
+          grid !== undefined &&
+          end - (root.top + 36 + recording.offsetHeight) >= grid + cell - restingTop(controls),
+      );
       const shift = right.length ? Math.max(0, end - Math.max(...right.map(lowerEdge))) : 0;
       const gutter = Math.max(
         0,
         ...right.map((item) => root.right - item.getBoundingClientRect().left + 6),
       );
       element.style.setProperty("--tm-find-corner", gutter + "px");
+      // Count the room between the badges, not the width of the whole pane.
+      element.toggleAttribute("data-narrow", !!controls && root.width - gutter - left < 128);
       shifts.clear();
       for (const item of corner) {
         const move =
