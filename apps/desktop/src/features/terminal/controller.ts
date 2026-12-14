@@ -4570,6 +4570,18 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
   let physical = initial;
   let cols = term.cols;
   let column = x;
+  const offsetFrom = (from: number) => {
+    let cells = column;
+    for (let at = from; at < physical.line; at++) cells += width(at);
+    return cells;
+  };
+  const containsCursor = (cursor: number) => {
+    if (cursor < origin.line) return false;
+    for (let at = origin.line + 1; at <= cursor; at++) {
+      if (!buffer.getLine(at)?.isWrapped) return false;
+    }
+    return true;
+  };
   // Narrowing can insert rows and trim the start of this line in the same
   // resize. Even the marker on the old physical row can go while its text
   // survives. The next hard line break follows that text through both changes.
@@ -4626,8 +4638,7 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
         offset = cells - tail.cells;
       } else {
         if (physical.isDisposed) return;
-        offset = column;
-        for (let at = 0; at < physical.line; at++) offset += width(at);
+        offset = offsetFrom(0);
       }
       // Row zero is now the start of the surviving fragment. Mark it
       // before a wider reflow can merge away the physical row.
@@ -4639,6 +4650,12 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     if (cols === term.cols) return;
     const cursor = buffer.baseY + buffer.cursorY;
     cols = term.cols;
+    // xterm clips the cursor's logical line in place. A wrapped command
+    // keeps its physical cell, but the prefix can lose cells before Enter.
+    if (!physical.isDisposed && physical !== origin && containsCursor(cursor)) {
+      offset = offsetFrom(origin.line);
+      return;
+    }
     let line = origin.line;
     column = offset;
     while (column >= cols - 1 && buffer.getLine(line + 1)?.isWrapped) {

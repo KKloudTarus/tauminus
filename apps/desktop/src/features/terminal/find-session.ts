@@ -345,7 +345,7 @@ export class TerminalFind {
       ...(term === undefined ? {} : { term }),
       focusRequest: this.#state.focusRequest + 1,
     });
-    this.#syncListening();
+    if (!wasOpen) this.#listen();
     if (!wasOpen || term !== undefined) {
       this.#gen += 1;
       this.#search("view", true);
@@ -371,7 +371,7 @@ export class TerminalFind {
       dodge: false,
       dodgeControls: false,
     });
-    this.#syncListening();
+    this.#stopListening();
     clearTimeout(this.#typingTimer);
     this.#typingTimer = undefined;
     this.#queued = undefined;
@@ -500,7 +500,8 @@ export class TerminalFind {
       // needs its own search immediately, without waiting for that deadline.
       if (searching) this.#dropRunner();
     }
-    this.#syncListening();
+    this.#stopListening();
+    if (this.#state.open) this.#listen();
     this.#clear();
     if (attached && this.#state.open) {
       const view = this.#resumeView;
@@ -555,7 +556,7 @@ export class TerminalFind {
 
   dispose(): void {
     this.#attached = false;
-    this.#syncListening();
+    this.#stopListening();
     clearTimeout(this.#typingTimer);
     this.#dropRunner();
     this.#clear();
@@ -569,22 +570,35 @@ export class TerminalFind {
     return this.#drawn.length;
   }
 
-  /** Listens to the terminal only while the bar is open and its pane shown. */
-  #syncListening(): void {
-    const listen = this.#state.open && this.#attached;
-    if (listen === this.#subscriptions.length > 0) return;
-    if (!listen) {
-      for (const subscription of this.#subscriptions) subscription.dispose();
-      this.#subscriptions = [];
-      clearTimeout(this.#searchTimer);
-      clearTimeout(this.#drawTimer);
-      clearTimeout(this.#resizeTimer);
-      this.#searchTimer = undefined;
-      this.#drawTimer = undefined;
-      this.#resizeTimer = undefined;
+  #stopListening(): void {
+    for (const subscription of this.#subscriptions) subscription.dispose();
+    this.#subscriptions = [];
+    clearTimeout(this.#searchTimer);
+    clearTimeout(this.#drawTimer);
+    clearTimeout(this.#resizeTimer);
+    this.#searchTimer = undefined;
+    this.#drawTimer = undefined;
+    this.#resizeTimer = undefined;
+  }
+
+  /** A covered pane can still receive output and resize. Keep just the
+   * selected cell's coordinates until the pane can search and draw again. */
+  #listen(): void {
+    const term = this.#term;
+    if (!this.#attached) {
+      if (this.#anchor) {
+        const screen = term.buffer.active.type;
+        this.#subscriptions = [
+          term.onWriteParsed(() => {
+            if (term.buffer.active.type === screen) this.#rebaseAnchor();
+          }),
+          term.onResize(() => {
+            if (term.buffer.active.type === screen) this.#resizeAnchor();
+          }),
+        ];
+      }
       return;
     }
-    const term = this.#term;
     this.#subscriptions = [
       term.onWriteParsed(() => {
         this.#rebaseAnchor();
@@ -604,12 +618,8 @@ export class TerminalFind {
     ];
   }
 
-  /**
-   * The size changed: every row is read again, once the size settles. The
-   * decorations go now, as the rows they were on rewrap.
-   */
-  #resized(): void {
-    this.#clear();
+  /** Track each change of grid, even if a drag ends at the original width. */
+  #resizeAnchor(): void {
     const anchor = this.#anchor;
     if (anchor && anchor.cols !== undefined && anchor.cols !== this.#term.cols) {
       const buffer = this.#term.buffer.active;
@@ -631,6 +641,15 @@ export class TerminalFind {
       }
     }
     this.#index.invalidate();
+  }
+
+  /**
+   * The size changed: every row is read again, once the size settles. The
+   * decorations go now, as the rows they were on rewrap.
+   */
+  #resized(): void {
+    this.#clear();
+    this.#resizeAnchor();
     const search = this.#inflight;
     if (search) search.resized = true;
     if (search?.announce && search.gen === this.#gen) {

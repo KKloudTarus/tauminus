@@ -175,7 +175,28 @@ function trackActiveCell(terminal: TerminalController["terminal"]) {
     expect(cell.top).toBeCloseTo(grid.top + ((row - top) * grid.height) / terminal.rows, 0);
     expect(Math.round(((cell.left - grid.left) * terminal.cols) / grid.width)).toBe(x);
   };
-  return { current, checkCell };
+  return { current, checkCell, drawn };
+}
+
+/** Read each painted hit together with the two counts the bar presents. */
+function trackHits({ controller, count, bar }: Awaited<ReturnType<typeof pane>>) {
+  const { current, checkCell, drawn } = trackActiveCell(controller.terminal);
+  const read = (row: number) =>
+    vi.waitFor(() => {
+      const x = current()?.x;
+      if (x === undefined) throw new Error("Waiting for the active decoration");
+      checkCell(x, row);
+      return [x, count(), bar()?.querySelector("output")?.textContent];
+    });
+  const stepTwice = async (row: number) => {
+    const results = [await read(row)];
+    await userEvent.keyboard("{F3}");
+    results.push(await read(row));
+    await userEvent.keyboard("{Enter}");
+    results.push(await read(row));
+    return results;
+  };
+  return { current, drawn, read, stepTwice };
 }
 
 /** Rendered column, visible count and announcement for either hit in "hit hit". */
@@ -305,21 +326,15 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
   ])(
     "keeps the same hit when a drag changes its wrapped prefix %j",
     async ({ start, beforeWrite, finalCols, gap, queue, suffix, cols, rows, scrollback }) => {
-      const { controller, count, bar, field } = await pane();
+      const view = await pane();
+      const { controller, field } = view;
       await settled(controller);
       const { terminal, find } = controller;
       terminal.options.scrollback = scrollback;
       terminal.resize(cols, rows);
       const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
       await write("x".repeat(cols) + "hit hit");
-      const { current, checkCell } = trackActiveCell(terminal);
-      const read = (row: number) =>
-        vi.waitFor(() => {
-          const x = current()?.x;
-          if (x === undefined) throw new Error("Waiting for the active decoration");
-          checkCell(x, row);
-          return [x, count(), bar()?.querySelector("output")?.textContent];
-        });
+      const { current, read, stepTwice } = trackHits(view);
       find.open("hit");
       expect(await read(1)).toEqual(expectedHit(0));
       if (start === 4) await userEvent.keyboard("{F3}");
@@ -346,12 +361,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       );
       expect(document.activeElement).toBe(field());
       const first = queue ? 4 - start : start;
-      const results = [await read(row)];
-      await userEvent.keyboard("{F3}");
-      results.push(await read(row));
-      await userEvent.keyboard("{Enter}");
-      results.push(await read(row));
-      expect(results).toEqual([
+      expect(await stepTwice(row)).toEqual([
         expectedHit(first, prefix),
         expectedHit(4 - first, prefix),
         expectedHit(first, prefix),
@@ -856,6 +866,70 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     expect(count()).toBe("1 of 2");
   });
 
+  it.each([
+    { cols: 40, held: false, drag: false },
+    { cols: 39, held: false, drag: false },
+    { cols: 39, held: true, drag: false },
+    { cols: 20, held: false, drag: true },
+    { cols: 20, held: true, drag: true },
+  ])(
+    "keeps the selected hit across a hidden split resize %j",
+    async ({ cols, held, drag: widen }) => {
+      const holdResult = delayResult();
+      const view = await pane(undefined, true);
+      const { controller, show, field } = view;
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 1000;
+      terminal.resize(40, 10);
+      await show("x".repeat(40) + "hit hit");
+      const { drawn, read, stepTwice } = trackHits(view);
+      find.open("hit");
+      expect(await read(1)).toEqual(expectedHit(0));
+      await userEvent.keyboard("{F3}");
+      expect(await read(1)).toEqual(expectedHit(4));
+
+      // Hold an output refresh without moving the cursor or changing the hits.
+      const release = held ? await holdResult(() => show("\u001b[0m")) : undefined;
+      controller.setUnseen(true);
+      const post = vi.spyOn(Worker.prototype, "postMessage");
+      const draws = drawn.mock.calls.length;
+      try {
+        if (widen) {
+          await show("!" + "\r\n".repeat(1008));
+          terminal.scrollToTop();
+        }
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        terminal.resize(cols, 10);
+        release?.();
+        if (widen) {
+          vi.advanceTimersByTime(45);
+          terminal.resize(40, 10);
+          terminal.scrollToTop();
+        }
+        vi.advanceTimersByTime(500);
+        expect(post).not.toHaveBeenCalled();
+        expect(drawn).toHaveBeenCalledTimes(draws);
+        expect(find.held).toBe(0);
+      } finally {
+        vi.useRealTimers();
+        post.mockRestore();
+      }
+      const row = widen ? 0 : 1;
+      const prefix = widen ? 20 : 0;
+      expect(terminal.buffer.active.getLine(row)?.translateToString(true)).toBe(
+        widen ? "x".repeat(20) + "hit hit!" : "hit hit",
+      );
+      controller.setUnseen(false);
+      expect(document.activeElement).toBe(field());
+      expect(await stepTwice(row)).toEqual([
+        expectedHit(4, prefix),
+        expectedHit(0, prefix),
+        expectedHit(4, prefix),
+      ]);
+    },
+  );
+
   it("ignores a late worker result while hidden and searches the updated buffer on return", async () => {
     const holdResult = delayResult();
     const { controller, show, count } = await pane();
@@ -1344,6 +1418,68 @@ describe("the find bar", () => {
       expect(count()).toBe(expected);
       await resized(40);
       await vi.waitFor(() => expect(count()).toBe(expected));
+    },
+  );
+
+  it.each([
+    { cols: 39, beforeEnter: true, row: 1, x: 1 },
+    { cols: 20, beforeEnter: true, row: 1, x: 1 },
+    { cols: 39, beforeEnter: false, row: 1, x: 2 },
+    { cols: 20, beforeEnter: false, row: 2, x: 1 },
+  ])(
+    "keeps scoped Find and Copy at the command cell through Enter %j",
+    async ({ cols, beforeEnter, row, x }) => {
+      const { controller, show, copied, count, bar } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 6;
+      terminal.resize(40, 12);
+      await show(PROMPT.replace("$ ", "p".repeat(39) + "$ ") + "echo hit");
+      if (!beforeEnter) await show("\r\n");
+      terminal.resize(cols, 12);
+      if (beforeEnter) await show("\r\n");
+      await show("\u001b]133;C\u0007hit\r\n\u001b]133;D;0\u0007" + PROMPT);
+
+      const { checkCell } = trackActiveCell(terminal);
+      const spoken = () => bar()?.querySelector("output")?.textContent;
+      const check = async (line: number, column: number) => {
+        expect(terminal.buffer.active.getLine(line)?.translateToString(true, column)).toBe(
+          "echo hit",
+        );
+        const target = controller.copyTarget;
+        if (target) {
+          await controller.copyBlock(target.id, "command");
+          await controller.copyBlock(target.id, "output");
+        }
+        find.open("");
+        find.setScoped(true);
+        find.setQuery({ term: "^echo hit$", regex: true });
+        await vi.waitFor(() => expect(spoken()).toMatch(/^(?:1 of 1|No results)$/u));
+        expect([copied.splice(0), find.state.scoped, count(), spoken()]).toEqual([
+          ["echo hit", "hit"],
+          true,
+          "1 of 1",
+          "1 of 1",
+        ]);
+        await vi.waitFor(() => checkCell(column, line, 8));
+        find.setQuery({ term: "hit" });
+        const hit = (col: number, at: number, label: string) =>
+          vi.waitFor(() => {
+            checkCell(col, at);
+            expect([count(), spoken()]).toEqual([label, label]);
+          });
+        await hit(column + 5, line, "1 of 2");
+        await userEvent.keyboard("{F3}");
+        await hit(0, line + 1, "2 of 2");
+        await userEvent.keyboard("{Enter}");
+        await hit(column + 5, line, "1 of 2");
+        find.close();
+      };
+      await check(row, x);
+      // The completed line now reflows from the prefix that survived clipping.
+      terminal.resize(40, 12);
+      const offset = beforeEnter ? cols + 1 : 41;
+      await check(Math.floor(offset / 40), offset % 40);
     },
   );
 
