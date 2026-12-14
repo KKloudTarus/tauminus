@@ -177,11 +177,13 @@ async function prodSplit() {
 
 const prodLine = () => document.querySelector<HTMLElement>('[data-testid="prod-line"]');
 
+function atCenter(element: Element) {
+  const box = element.getBoundingClientRect();
+  return element.ownerDocument.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+}
+
 function buttonAtCenter(button: Element) {
-  const box = button.getBoundingClientRect();
-  return button.ownerDocument
-    .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-    ?.closest("button");
+  return atCenter(button)?.closest("button");
 }
 
 async function hoverCopy(toolbar: Locator, name: string) {
@@ -388,7 +390,7 @@ describe("the look of a split", () => {
     },
   );
 
-  it.each(["Broadcast", "REC", "both"])(
+  it.each(["Broadcast", "REC", "both", "both in a short pane"])(
     "keeps row zero and the command toolbar clear with %s through Find and Escape (#910)",
     async (badge) => {
       const { app } = await opened();
@@ -403,6 +405,15 @@ describe("the look of a split", () => {
       await document.fonts.ready;
       const term = controller.terminal;
       const grid = pane.querySelector(".xterm-screen")!;
+      if (badge === "both in a short pane") {
+        pane.style.width = "320px";
+        pane.style.height = "90px";
+      }
+      await vi.waitFor(() =>
+        expect(grid.getBoundingClientRect().height).toBeLessThan(
+          pane.getBoundingClientRect().height,
+        ),
+      );
       const controls = pane.querySelector("[data-pane-controls]")!;
       const marked = "\u001b]133;A\u0007$ \u001b]133;B\u0007";
       await new Promise<void>((done) =>
@@ -428,7 +439,7 @@ describe("the look of a split", () => {
         const badges = [
           ...pane.querySelectorAll('[data-testid="broadcast-badge"], [data-recording]'),
         ];
-        expect(badges).toHaveLength(badge === "both" ? 2 : 1);
+        expect(badges).toHaveLength(badge.startsWith("both") ? 2 : 1);
         expect(getComputedStyle(controls).opacity).toBe("1");
         for (const name of ["Copy command", "Copy output", "Maximize pane", "Close pane"]) {
           const button = pane.querySelector('button[aria-label="' + name + '"]')!;
@@ -974,6 +985,132 @@ describe("maximise and restore", () => {
     app.workspace.closeTab(first);
     expect(app.getState().maximized).toBeUndefined();
   });
+
+  it.each([
+    { width: 320, height: 111, rec: false },
+    { width: 260, height: 111, rec: true },
+    { width: 320, height: 90, rec: false },
+    { width: 176, height: 58, rec: false },
+    { width: 176, height: 58, rec: true },
+    { width: 140, height: 90, rec: false },
+  ])(
+    "keeps Find usable beside compact Broadcast at $width x $height with REC $rec (#910)",
+    async ({ width, height, rec }) => {
+      const { app } = await opened();
+      await split(app, "row");
+      const ids = paneIds(tab(app).root);
+      const left = ids[0]!;
+      app.workspace.focusPane(left);
+      const pane = section(left);
+      const controller = app.workspace.terminal(left)!;
+      const term = controller.terminal;
+      const controls = pane.querySelector("[data-pane-controls]")!;
+      const broadcast = app.terminalInput.broadcast;
+      broadcast.set(ids);
+      if (rec) controller.setRecording(activeRecording);
+      await document.fonts.ready;
+      pane.style.width = width + "px";
+      pane.style.height = (height === 111 ? 112 : height) + "px";
+      const screen = pane.querySelector(".xterm-screen")!;
+      await vi.waitFor(() => {
+        expect(screen.getBoundingClientRect().width).toBeLessThan(width);
+        expect(screen.getBoundingClientRect().height).toBeLessThanOrEqual(height);
+      });
+      const grid = gridOf(app, left);
+      await new Promise<void>((done) => term.write("\u001bcQ Q", done));
+      const drawn = vi.spyOn(term, "registerDecoration");
+      const active = getComputedStyle(term.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const overlays = (live: boolean) => {
+        const badges = [...pane.querySelectorAll(".broadcast-live, [data-recording]")];
+        expect(badges).toHaveLength(Number(live) + Number(rec));
+        for (const button of controls.querySelectorAll("button"))
+          expect(buttonAtCenter(button)).toBe(button);
+        return [controls, ...badges];
+      };
+      const check = (column: number, live = true) =>
+        vi.waitFor(() => {
+          const bar = pane.querySelector(".tm-find")!;
+          const field = bar.querySelector("input")!;
+          const count = bar.querySelector(".tm-find-count")!;
+          const label = column === 0 ? "1 of 2" : "2 of 2";
+          expect([count.textContent, bar.querySelector("output")?.textContent]).toEqual([
+            label,
+            label,
+          ]);
+          expect(document.activeElement).toBe(field);
+          const index = drawn.mock.calls.findIndex(
+            ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
+          );
+          expect(drawn.mock.calls[index]?.[0]).toMatchObject({
+            x: column,
+            width: 1,
+            marker: { line: 0 },
+          });
+          const paint = drawn.mock.results[index]?.value?.element;
+          if (!paint) throw new Error("Waiting for the active cell");
+          const cells = screen.getBoundingClientRect();
+          expect(paint.getBoundingClientRect().left).toBeCloseTo(
+            cells.left + column * controller.cellSize().width,
+            0,
+          );
+          expect(paint.getBoundingClientRect().top).toBeCloseTo(cells.top, 0);
+          expect(
+            bar.getBoundingClientRect().left - pane.getBoundingClientRect().left,
+          ).toBeGreaterThanOrEqual(0);
+          expect(atCenter(field)).toBe(field);
+          expect(count.contains(atCenter(count))).toBe(true);
+          const text = count.querySelector("span")!;
+          expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
+          checkOverlays(pane, [...overlays(live), bar, paint]);
+        });
+
+      // Only the badge changes sides at 7rem. The xterm grid stays the same.
+      const resize = async (pixels: number) => {
+        pane.style.height = pixels + "px";
+        await vi.waitFor(() =>
+          expect(pane.querySelector<HTMLElement>(".broadcast-live")!.offsetLeft === 4).toBe(
+            pixels === 111,
+          ),
+        );
+        await check(0);
+        expect(gridOf(app, left)).toEqual(grid);
+      };
+      controller.find.open("Q");
+      await check(0);
+      if (height === 111) await resize(111);
+      await userEvent.keyboard("{F3}");
+      await check(2);
+      const previous = pane.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous match"]',
+      )!;
+      await userEvent.click(previous);
+      await check(0);
+      broadcast.clear();
+      await check(0, false);
+      broadcast.set(ids);
+      await check(0);
+      if (height === 111) await resize(112);
+      const buttons = pane.querySelectorAll(".tm-find button");
+      expect(buttons).toHaveLength(6);
+      for (const button of buttons) {
+        // oxlint-disable-next-line no-await-in-loop -- Tab scrolls each successive control into view
+        await userEvent.keyboard("{Tab}");
+        expect(document.activeElement).toBe(button);
+        expect(buttonAtCenter(button)).toBe(button);
+      }
+      // Leave the button tooltip before asking Escape to close Find.
+      await userEvent.click(pane.querySelector<HTMLInputElement>(".tm-find-input")!);
+      await vi.waitFor(() => expect(document.querySelector('[role="tooltip"]')).toBeNull());
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => {
+        expect(pane.querySelector(".tm-find")).toBeNull();
+        expect(document.activeElement).toBe(term.textarea);
+        checkOverlays(pane, overlays(true));
+      });
+    },
+  );
 
   it("keeps a short receiving pane's broadcast indicator clear of its controls (#921)", async () => {
     const { app } = await opened();

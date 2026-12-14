@@ -23,6 +23,16 @@ function keep(event: { preventDefault(): void }): void {
   event.preventDefault();
 }
 
+// Translation leaves offsetTop at the resting position even after a
+// move. Measure from there so repeated F3 doesn't alternate the sites.
+function restingTop(item: HTMLElement) {
+  return (item.parentElement?.getBoundingClientRect().top ?? 0) + item.offsetTop;
+}
+
+function lowerEdge(item: HTMLElement) {
+  return restingTop(item) + item.getBoundingClientRect().height;
+}
+
 /**
  * Find in a pane's terminal: a small bar at its top right while open. Enter
  * and F3 go to the next match, with Shift to the previous; Escape closes it
@@ -54,11 +64,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
     const feedback = pane.querySelector("[data-block-feedback]");
     const section = pane.closest("[data-pane-id]");
     let corner: HTMLElement[] = [];
-    // Translation leaves offsetTop at the resting position even after a
-    // move. Measure from there so repeated F3 doesn't alternate the sites.
-    const restingTop = (item: HTMLElement) =>
-      (item.parentElement?.getBoundingClientRect().top ?? 0) + item.offsetTop;
-    let shift = 0;
+    const shifts = new Map<HTMLElement, number>();
     const layout = () => {
       const items = [
         ...(section?.querySelectorAll<HTMLElement>(":scope > [data-block-obstacle]") ?? []),
@@ -80,6 +86,16 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         ? Math.min(edge, feedback.getBoundingClientRect().top)
         : edge;
       const root = pane.getBoundingClientRect();
+      const live = corner.find((item) => item.classList.contains("broadcast-live"));
+      const badgeEdge =
+        live && getComputedStyle(live).getPropertyValue("--tm-broadcast-edge").trim();
+      const compact = badgeEdge ? live : undefined;
+      const side = badgeEdge === "left" ? live : undefined;
+      const right = corner.filter((item) => item !== compact && item.offsetHeight);
+      const narrow =
+        root.width < 192 && right.some((item) => item.hasAttribute("data-pane-controls"));
+      element.toggleAttribute("data-narrow", narrow);
+      element.toggleAttribute("data-compact", !!compact || narrow);
       const top = Number.parseFloat(getComputedStyle(element).getPropertyValue("--tm-find-top"));
       const start = root.top + top;
       let end = bottom - 6;
@@ -100,19 +116,25 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       }
       element.style.paddingBlock = height < 32 ? "0" : "";
       element.style.setProperty("--tm-find-height", Math.max(0, height) + "px");
-      element.style.setProperty("--tm-find-left", getComputedStyle(host).paddingLeft);
+      const padding = Number.parseFloat(getComputedStyle(host).paddingLeft);
+      const left = side ? side.getBoundingClientRect().right - root.left + 2 : padding;
+      element.style.setProperty("--tm-find-left", Math.max(left, padding) + "px");
       element.style.setProperty("--tm-find-bottom", root.bottom - end + "px");
-      const shown = corner.filter((item) => item.offsetHeight);
-      const lowerEdge = Math.max(
-        ...shown.map((item) => restingTop(item) + item.getBoundingClientRect().height),
-      );
-      shift = shown.length ? Math.max(0, end - lowerEdge) : 0;
+      // A compact Broadcast badge sits opposite the pane buttons. It
+      // can still move clear of row zero when REC fills the right side.
+      const shift = right.length ? Math.max(0, end - Math.max(...right.map(lowerEdge))) : 0;
       const gutter = Math.max(
         0,
-        ...shown.map((item) => root.right - item.getBoundingClientRect().left + 6),
+        ...right.map((item) => root.right - item.getBoundingClientRect().left + 6),
       );
       element.style.setProperty("--tm-find-corner", gutter + "px");
-      for (const item of corner) item.style.setProperty("--tm-find-shift", shift + "px");
+      shifts.clear();
+      for (const item of corner) {
+        const move =
+          item === side ? Math.max(0, end - lowerEdge(item)) : item === compact ? 0 : shift;
+        shifts.set(item, move);
+        item.style.setProperty("--tm-find-shift", move + "px");
+      }
       find.reposition();
     };
     find.setCover(() => {
@@ -140,7 +162,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
           const rect = item.getBoundingClientRect();
           if (!rect.width || !rect.height) return [];
           const start = restingTop(item) - area.top;
-          return [sites(rect, start, start + shift)];
+          return [sites(rect, start, start + (shifts.get(item) ?? 0))];
         }),
         ...sites(box, top),
       };
@@ -171,6 +193,13 @@ export function FindBar({ controller }: { controller: TerminalController }) {
 
   if (!state.open) return null;
 
+  const step = (direction: 1 | -1) => {
+    find.step(direction);
+    // Pointer navigation keeps focus in the field even if the button was
+    // scrolled into view. Show the query and its new count together again.
+    if (bar.current && document.activeElement === input.current) bar.current.scrollTop = 0;
+  };
+
   // Escape and F3 work from each of the bar's controls; Enter steps from the field only.
   const keyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (composing(event.nativeEvent)) return;
@@ -180,7 +209,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
       controller.closeFind();
     } else if (event.key === "F3" || (event.key === "Enter" && event.target === input.current)) {
       event.preventDefault();
-      find.step(event.shiftKey ? -1 : 1);
+      step(event.shiftKey ? -1 : 1);
     }
   };
   const problem =
@@ -282,7 +311,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         onMouseDown={keep}
         onKeyDown={keyDown}
         onClick={() => {
-          if (!none) find.step(-1);
+          if (!none) step(-1);
         }}
       >
         <ArrowUp aria-hidden />
@@ -296,7 +325,7 @@ export function FindBar({ controller }: { controller: TerminalController }) {
         onMouseDown={keep}
         onKeyDown={keyDown}
         onClick={() => {
-          if (!none) find.step(1);
+          if (!none) step(1);
         }}
       >
         <ArrowDown aria-hidden />

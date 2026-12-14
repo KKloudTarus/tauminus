@@ -1117,7 +1117,7 @@ export class TerminalController {
     const cursorX = () => this.terminal.buffer.active.cursorX;
     this.#marks = new ShellMarks(mark, cursorX);
     this.#blocks = new BlockTracker({
-      mark: () => markBlockCell(this.terminal),
+      mark: (edge) => markBlockCell(this.terminal, edge),
       cursorX,
       now: () => Date.now(),
       commandText: (command, x, until) =>
@@ -4540,7 +4540,7 @@ export class TerminalController {
  * Keep both that distance in cells and a marker on the cell's current
  * row. The latter survives when only the start of a prompt is trimmed.
  */
-function markBlockCell(term: Terminal): LineMarker | undefined {
+function markBlockCell(term: Terminal, edge: "start" | "end"): LineMarker | undefined {
   const buffer = term.buffer.active;
   const row = buffer.baseY + buffer.cursorY;
   const x = buffer.cursorX;
@@ -4621,9 +4621,15 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
       }
     }
   };
-  let pending: IDisposable | undefined = term.onWriteParsed(() => {
-    if (physical.line !== buffer.baseY + buffer.cursorY || column !== buffer.cursorX) followWrap();
-  });
+  // At D the last output cell is already printed. Its exclusive end can
+  // equal the new width even when xterm clips the cursor one cell back.
+  let pending: IDisposable | undefined;
+  if (edge === "start") {
+    pending = term.onWriteParsed(() => {
+      if (physical.line !== buffer.baseY + buffer.cursorY || column !== buffer.cursorX)
+        followWrap();
+    });
+  }
   const feed = term.onLineFeed(() => {
     if (term.buffer.active.type !== "normal") return;
     feed.dispose();

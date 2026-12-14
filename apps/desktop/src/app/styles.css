@@ -535,6 +535,7 @@
    terminal row below the controls. Keep the live marker on their left. */
 @container pane (height < 7rem) {
   .broadcast-live {
+    --tm-broadcast-edge: left;
     inset: 0.25rem auto auto 0.25rem;
     margin: 0;
   }
@@ -544,6 +545,7 @@
    clear. Center the live stripe there, away from the rounded corners. */
 @container pane ((height < 7rem) and (width < 9rem)) or (height < 1.75rem) {
   .broadcast-live {
+    --tm-broadcast-edge: top;
     inset: 1px 20% auto;
     margin: 0;
     padding: 0;

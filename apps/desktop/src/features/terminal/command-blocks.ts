@@ -49,8 +49,8 @@ interface Open {
 }
 
 interface BlockDeps {
-  /** A marker on the cursor's line. */
-  mark(): LineMarker | undefined;
+  /** Starts follow the next glyph. The end is exclusive of anything printed later. */
+  mark(edge: "start" | "end"): LineMarker | undefined;
   cursorX(): number;
   now(): number;
   /** The typed command between the B mark and the output, for an empty Enter. */
@@ -113,14 +113,14 @@ export class BlockTracker {
         if (!this.#prompted) return false;
         this.#prompted = false;
         this.#drop(this.#open);
-        const command = this.#deps.mark();
+        const command = this.#deps.mark("start");
         this.#open = command ? { command, commandX: this.#deps.cursorX(), folder } : undefined;
         return false;
       }
       case "C": {
         const open = this.#open;
         if (!open || open.output) return false;
-        open.output = this.#deps.mark();
+        open.output = this.#deps.mark("start");
         open.startedAt = this.#deps.now();
         return false;
       }
@@ -177,7 +177,7 @@ export class BlockTracker {
     const open = this.#open;
     this.#open = undefined;
     if (!open) return false;
-    const end = this.#deps.mark();
+    const end = this.#deps.mark("end");
     const typed = this.#deps.commandText(
       open.command,
       open.command.column ?? open.commandX,

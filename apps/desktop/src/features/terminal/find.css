@@ -34,8 +34,9 @@
   font-size: 12px;
 }
 .tm-find-input {
-  flex: 1 1 180px;
-  min-width: 60px;
+  /* Keep the count on the field's row when the buttons wrap below it. */
+  flex: 1 1 min(180px, calc(100% - 66px));
+  min-width: min(60px, 40%);
   max-width: 180px;
   height: var(--tm-ctl-h-sm);
   font-size: 12px;
@@ -62,7 +63,7 @@
   content: attr(data-label);
 }
 .tm-find-count:not(:empty) {
-  min-width: 64px;
+  min-width: min(64px, calc(60% - 2px));
 }
 .tm-find-count[data-problem="true"] {
   color: var(--tm-red);
@@ -100,17 +101,37 @@
   > :is([data-recording], [data-connecting]) {
   translate: 0 var(--tm-find-shift);
 }
-/* Below the badges that show in the same corner. */
-[data-pane-id][data-broadcast="true"] .tm-find {
+/* A compact badge sits beside Find or in the stripe above it. Only
+   badges in the same corner need extra vertical space. */
+[data-pane-id][data-broadcast="true"] .tm-find:not([data-compact]) {
   --tm-find-top: 34px;
 }
 .tm-terminal-view:has([data-connecting]) .tm-find {
   --tm-find-top: 40px;
 }
 /* REC shows at 8 px, or at 36 px while broadcasting. */
-.tm-terminal-view:has([data-recording]) .tm-find {
+.tm-terminal-view:has([data-recording]) .tm-find:not([data-compact]) {
   --tm-find-top: 30px;
 }
-[data-pane-id][data-broadcast="true"] .tm-terminal-view:has([data-recording]) .tm-find {
+[data-pane-id][data-broadcast="true"]
+  .tm-terminal-view:has([data-recording])
+  .tm-find:not([data-compact]) {
   --tm-find-top: 58px;
+}
+/* Stack REC below the buttons when there is no space beside them. */
+[data-pane-id]:has([data-pane-controls] button)
+  .tm-terminal-view:has(.tm-find[data-narrow])
+  > [data-recording] {
+  right: 12px;
+  top: 36px;
+}
+.tm-find[data-narrow] {
+  padding-inline: 0;
+}
+.tm-find[data-narrow] .tm-find-count:not(:empty) {
+  flex-basis: min(64px, calc(60% - 2px));
+}
+.tm-find[data-narrow] .tm-find-input,
+.tm-find[data-narrow] .tm-find-count {
+  padding-inline: 1px;
 }

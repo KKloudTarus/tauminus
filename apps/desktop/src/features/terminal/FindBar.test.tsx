@@ -1438,6 +1438,66 @@ describe("the find bar", () => {
   );
 
   it.each([
+    { cols: 28, beforeBreak: true },
+    { cols: 29, beforeBreak: true },
+    { cols: 28, beforeBreak: false },
+  ])(
+    "keeps the last output cell after OSC 133 D at $cols columns (resize before CRLF $beforeBreak, #910)",
+    async ({ cols, beforeBreak }) => {
+      const { controller, show, copied, count, bar } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.resize(40, 12);
+      const output = "x".repeat(22) + "needle";
+      const prompt = PROMPT.replace("$ ", "p".repeat(29) + "$ ");
+      await show(prompt + "echo hit\r\n\u001b]133;C\u0007" + output + "\u001b]133;D;0\u0007");
+      if (!beforeBreak) await show("\r\n");
+      terminal.resize(cols, 12);
+      await show((beforeBreak ? "\r\n" : "") + PROMPT);
+
+      const { checkCell } = trackActiveCell(terminal);
+      const spoken = () => bar()?.querySelector("output")?.textContent;
+      const hit = (x: number, row: number, width: number, label: string) =>
+        vi.waitFor(() => {
+          checkCell(x, row, width);
+          expect([count(), spoken()]).toEqual([label, label]);
+        });
+      const check = async (row: number) => {
+        expect(terminal.buffer.active.getLine(row)?.translateToString(true)).toBe(output);
+        find.open("");
+        find.setQuery({ term: "needle$", regex: true });
+        await hit(22, row, 6, "1 of 1");
+        find.close();
+
+        const id = controller.copyTarget!.id;
+        await controller.copyBlock(id, "command");
+        await controller.copyBlock(id, "output");
+        find.open("");
+        find.setScoped(true);
+        find.setQuery({ term: "needle$" });
+        await vi.waitFor(() => expect(spoken()).toMatch(/^(?:1 of 1|No results)$/u));
+        expect([copied.splice(0), find.state.scoped, count(), spoken()]).toEqual([
+          ["echo hit", output],
+          true,
+          "1 of 1",
+          "1 of 1",
+        ]);
+        await hit(22, row, 6, "1 of 1");
+        find.setQuery({ term: "hit|needle$" });
+        await hit(36 % terminal.cols, row - 1, 3, "1 of 2");
+        await userEvent.keyboard("{F3}");
+        await hit(22, row, 6, "2 of 2");
+        await userEvent.keyboard("{Enter}");
+        await hit(36 % terminal.cols, row - 1, 3, "1 of 2");
+        find.close();
+      };
+      await check(2);
+      terminal.resize(40, 12);
+      await check(1);
+    },
+  );
+
+  it.each([
     // Split at OSC 133 B, or one letter later, before clipping the cursor's row.
     { prefix: 38, cols: 39, printed: 0, row: 0, x: 38 },
     { prefix: 38, cols: 20, printed: 0, row: 0, x: 19 },
