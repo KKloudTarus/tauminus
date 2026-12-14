@@ -164,9 +164,9 @@ function trackActiveCell(terminal: TerminalController["terminal"]) {
     .trim();
   const current = () =>
     drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0];
-  const checkCell = (x: number, row: number) => {
+  const checkCell = (x: number, row: number, width = 3) => {
     const hit = current();
-    expect(hit).toMatchObject({ x, width: 3, marker: { line: row } });
+    expect(hit).toMatchObject({ x, width, marker: { line: row } });
     const index = drawn.mock.calls.findIndex(([d]) => d === hit);
     const cell = drawn.mock.results[index]?.value?.element?.getBoundingClientRect();
     if (!cell) throw new Error("The active cell has not rendered");
@@ -273,9 +273,10 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     },
   );
 
-  const trimCase = { suffix: "!", start: 0, keys: "", split: 0, resize: 0 };
+  const trimCase = { suffix: "!", start: 0, keys: "", split: 0, resize: 0, trimOnResize: false };
   const small = { ...trimCase, cols: 10, rows: 3, scrollback: 3 };
   const large = { ...trimCase, cols: 40, rows: 10, scrollback: 1000 };
+  const reflow = { ...large, hold: "none", resize: 20, trimOnResize: true };
   it.each([
     { ...large, hold: "none", suffix: "" },
     { ...large, hold: "none" },
@@ -285,6 +286,13 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     { ...large, hold: "none", resize: 20, start: 4 },
     { ...large, hold: "none", resize: 39, keys: "{F3}" },
     { ...small, hold: "none", resize: 11, keys: "{F3}" },
+    // One fewer line break leaves the origin intact until reflow trims it.
+    { ...reflow, suffix: "" },
+    reflow,
+    { ...reflow, start: 4 },
+    { ...reflow, keys: "{F3}" },
+    { ...reflow, start: 4, keys: "{F3}" },
+    { ...small, hold: "none", cols: 20, resize: 10, trimOnResize: true },
     { ...large, hold: "output" },
     { ...large, hold: "output", start: 4 },
     { ...small, hold: "output", start: 4 },
@@ -304,7 +312,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     { ...large, hold: "output", split: 10, keys: "{F3}" },
   ])(
     "keeps the active cell through a trim %j",
-    async ({ cols, rows, scrollback, suffix, hold, start, keys, split, resize }) => {
+    async ({ cols, rows, scrollback, suffix, hold, start, keys, split, resize, trimOnResize }) => {
       const holdResult = delayResult(5000);
       const { controller, count, field, bar, button } = await pane();
       await settled(controller);
@@ -334,8 +342,12 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
           older = await holdResult(() => write("?" + (split ? suffix + "\r\n".repeat(split) : "")));
         }
       }
+      const row = trimOnResize ? 1 : 0;
       const trim = async () => {
-        await write((split ? "" : suffix) + "\r\n".repeat(scrollback + rows - 1 - split));
+        await write((split ? "" : suffix) + "\r\n".repeat(scrollback + rows - 1 - split - row));
+        expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+          trimOnResize ? "x".repeat(cols) : "hit hit" + (older ? "?" : "") + suffix,
+        );
         terminal.scrollToTop();
         if (resize) terminal.resize(resize, rows);
         if (keys) await userEvent.keyboard(keys);
@@ -343,7 +355,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const before = find.state.spoken;
       if (older) await trim();
       const release = await holdResult(older ?? trim);
-      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+      expect(terminal.buffer.active.getLine(row)?.translateToString(true)).toBe(
         "hit hit" + (older ? "?" : "") + suffix,
       );
       terminal.scrollToTop();
@@ -353,7 +365,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const check = (x: number) =>
         vi.waitFor(() => {
           const label = x === 0 ? "1 of 2" : "2 of 2";
-          checkCell(x, 0);
+          checkCell(x, row);
           expect(count()).toBe(label);
           expect(bar()?.querySelector("output")?.textContent).toBe(label);
         });
@@ -385,10 +397,8 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await write(first + "\r\n" + "other\r\n".repeat(scrollback - 1) + "hit hit");
       expect(terminal.buffer.active.getLine(scrollback)?.translateToString(true)).toBe("hit hit");
       const { checkCell } = trackActiveCell(terminal);
-      if (toggle) {
-        find.open("hit");
-        await vi.waitFor(() => expect(count()).toBe("2 of 3"));
-      }
+      if (toggle) find.open("hit");
+      await vi.waitFor(() => expect(count()).toBe(toggle ? "2 of 3" : ""));
       const release = await holdResult(() =>
         toggle ? userEvent.click(button("Match case")!) : find.open("hit"),
       );
@@ -410,6 +420,102 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await check(0);
       await userEvent.keyboard("{Enter}");
       await check(4);
+    },
+  );
+
+  it.each([
+    { term: "hit|it", prefix: "h", rest: "it", word: "hit", held: true },
+    { term: "hit|it", prefix: "h", rest: "it", word: "hit", held: false },
+    { term: "aa", prefix: "a", rest: "aa", word: "aa", held: true },
+    { term: "aa", prefix: "a", rest: "aa", word: "aa", held: false },
+    // Nothing used to match on the cut line. Even the first held match survives.
+    { term: "^it|hit", prefix: "x", rest: "it", word: "hit", held: true },
+    { term: "^it|hit", prefix: "x", rest: "it", word: "hit", held: false },
+  ])(
+    "steps back to a match exposed by a cut through a wrapped line %j",
+    async ({ term, prefix, rest, word, held }) => {
+      const holdResult = delayResult(5000);
+      const { controller, count, bar } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 6;
+      terminal.resize(40, 3);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write(
+        "x".repeat(39) + prefix + rest + "\r\n" + "other\r\n".repeat(4) + word + " " + word,
+      );
+      const { checkCell } = trackActiveCell(terminal);
+      find.open("");
+      const search = () => find.setQuery({ term, regex: term !== "aa" });
+      const release = held ? await holdResult(search) : search();
+      const initial = term === "^it|hit" ? "1 of 2" : "2 of 3";
+      await vi.waitFor(() => expect(count()).toBe(held ? "No results" : initial));
+      const spoken = new Set<string>();
+      const stop = find.subscribe(() => spoken.add(find.state.spoken));
+      await write("\r\n".repeat(3));
+      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(rest);
+      await userEvent.keyboard("{Shift>}{F3}{/Shift}");
+      release?.();
+      const check = (rank: number, row: number, x: number, width: number) =>
+        vi.waitFor(() => {
+          checkCell(x, row, width);
+          expect(count()).toBe(rank + " of 3");
+          expect(bar()?.querySelector("output")?.textContent).toBe(rank + " of 3");
+        });
+      await check(1, 0, 0, rest.length);
+      stop();
+      expect(spoken.has("2 of 2")).toBe(false);
+      await userEvent.keyboard("{F3}");
+      await check(2, 5, 0, word.length);
+      await userEvent.keyboard("{Enter}");
+      await check(3, 5, word.length + 1, word.length);
+    },
+  );
+
+  it.each(["x", "a"])(
+    "speaks the settled rank when a second %s trims during recount",
+    async (second) => {
+      const holdResult = delayResult(5000);
+      const { controller, count, bar } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = 1000;
+      terminal.resize(40, 10);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write(
+        "a\r\n" +
+          second +
+          "\r\n" +
+          ("a".repeat(40) + "\r\n").repeat(300) +
+          "x\r\n".repeat(698) +
+          "a a",
+      );
+      terminal.scrollToTop();
+      const { checkCell } = trackActiveCell(terminal);
+      find.open("a");
+      const initial = second === "a" ? "1 of 12004" : "1 of 12003";
+      await vi.waitFor(() => expect(count()).toBe(initial));
+      const reverse = await holdResult(() => userEvent.keyboard("{Shift>}{F3}{/Shift}"));
+      await write("\r\n".repeat(10));
+      const recount = await holdResult(reverse);
+      expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(second);
+      expect(find.state.spoken).toBe(initial);
+      await write("\r\n");
+      recount();
+      const check = (rank: number, row: number, x: number) =>
+        vi.waitFor(
+          () => {
+            checkCell(x, row, 1);
+            expect(count()).toBe(rank + " of 12002");
+            expect(bar()?.querySelector("output")?.textContent).toBe(rank + " of 12002");
+          },
+          { timeout: 5000 },
+        );
+      await check(12002, 998, 2);
+      await userEvent.keyboard("{F3}");
+      await check(1, 0, 0);
+      await userEvent.keyboard("{Shift>}{F3}{/Shift}");
+      await check(12002, 998, 2);
     },
   );
 

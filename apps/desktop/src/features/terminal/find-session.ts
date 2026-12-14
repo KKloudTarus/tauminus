@@ -277,6 +277,8 @@ export class TerminalFind {
         at: number;
         cols: number;
         tail: { after: IMarker; units: number } | undefined;
+        /** Start of the still writable suffix, relative to the hit's row and text offset. */
+        mutable: { rows: number; units: number } | undefined;
       }
     | undefined;
   /** The block "In this command" took. */
@@ -294,6 +296,8 @@ export class TerminalFind {
    * above zero, back below; and their query's generation.
    */
   #pendingStep: { steps: number; gen: number } | undefined;
+  /** A second cut interrupted a user recount. Speak the next settled result for this query. */
+  #pendingRank: number | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
   #typingTimer: ReturnType<typeof setTimeout> | undefined;
   #searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -418,7 +422,8 @@ export class TerminalFind {
     const searching = this.#inflight;
     // A trim can take the start of the current line even if the index
     // marker survives. Keep the hit's own row marker until the next read.
-    const lostIndex = this.#current && this.#stale(this.#current);
+    const lostIndex =
+      (this.#current && this.#stale(this.#current)) || this.#cutLine(this.#hitsTrimmed);
     if (
       lostIndex ||
       this.#resizeTimer !== undefined ||
@@ -460,6 +465,7 @@ export class TerminalFind {
       return;
     }
     this.#steps += 1;
+    this.#pendingRank = undefined;
     this.#makeCurrent(index, hit);
     this.#set({ spoken: countLabel(index, count) });
     this.#reveal();
@@ -480,6 +486,7 @@ export class TerminalFind {
       const searching = this.#inflight;
       this.#resumeView ||=
         this.#typingTimer !== undefined ||
+        this.#pendingRank === this.#gen ||
         (searching?.announce === true && searching.gen === this.#gen) ||
         this.#queued?.announce === true;
       clearTimeout(this.#typingTimer);
@@ -658,6 +665,8 @@ export class TerminalFind {
       };
       return;
     }
+    announce ||= this.#pendingRank === this.#gen;
+    this.#pendingRank = undefined;
     const pattern = compileQuery(this.#state);
     if (!pattern || "error" in pattern) {
       this.#forget();
@@ -701,7 +710,10 @@ export class TerminalFind {
     const top = buffer.viewportY + trimmed;
     // Output keeps the matches around the view, where it shows them; the user's own
     // search and steps hold those around the match they reach.
-    const around = mode === "keep" ? top : undefined;
+    // A user recount needs the prefix: another trim can take a match
+    // outside the viewport's page while the worker is counting.
+    const recount = announce || this.#pendingStep?.gen === this.#gen;
+    const around = mode === "keep" ? (recount ? trimmed : top) : undefined;
     const id = ++this.#nextId;
     this.#inflight = {
       id,
@@ -741,6 +753,17 @@ export class TerminalFind {
     return trimmed === undefined || (hit !== undefined && hit.line < trimmed);
   }
 
+  /** A soft wrap at the new top can expose a fresh match, even when
+   * the old line had none. Only the worker knows the resulting order. */
+  #cutLine(since: number): boolean {
+    const trimmed = this.#index.trimmed();
+    return (
+      trimmed !== undefined &&
+      trimmed > since &&
+      this.#term.buffer.active.getLine(0)?.isWrapped === true
+    );
+  }
+
   /** A surviving hit can still have the wrong rank. Remove matches that
    * started above the new top before announcing or stepping on the page.
    * If the first held match went, all those before it went too. */
@@ -757,9 +780,14 @@ export class TerminalFind {
     return removed;
   }
 
-  /** A trim entirely above the held page can have taken unseen matches. */
+  /** Trims before the page or beyond its far end can take unseen matches. */
   #unknownRank(): boolean {
-    return this.#before > 0 && this.#hitsTrimmed !== this.#index.trimmed();
+    const trimmed = this.#index.trimmed();
+    return (
+      trimmed !== undefined &&
+      trimmed > this.#hitsTrimmed &&
+      (this.#before > 0 || trimmed > this.#covers.to + 1)
+    );
   }
 
   #reply(reply: FromFinder): void {
@@ -778,6 +806,8 @@ export class TerminalFind {
     if (inflight.gen === this.#gen && this.#state.open && !inflight.resized) {
       if (
         this.#stale(reply.currentHit) ||
+        ((inflight.mode === "next" || inflight.mode === "previous") &&
+          this.#cutLine(inflight.trimmed)) ||
         (inflight.mode === "keep" && inflight.steps !== this.#steps)
       ) {
         // Reissue the user's search before announcing or taking pending
@@ -864,9 +894,11 @@ export class TerminalFind {
     const removed = this.#discardTrimmed();
     const index = reply.current - removed;
     const count = reply.total - removed;
-    // Keep this match and refresh its rank once. Accept that snapshot even
-    // under continuous output rather than retrying on each unseen trim.
-    const recount = inflight.announce && inflight.mode !== "keep" && this.#unknownRank();
+    // Retain a surviving selection, even if the viewport has since moved.
+    // Recheck the new line before speaking or consuming any relative step.
+    const recount =
+      (inflight.announce || this.#pendingStep?.gen === this.#gen) &&
+      (this.#cutLine(inflight.trimmed) || this.#unknownRank());
     this.#set({
       count,
       error: undefined,
@@ -884,7 +916,16 @@ export class TerminalFind {
     }
     this.#draw();
     if (recount) {
-      this.#queued = { mode: "keep", announce: true };
+      if (this.#queued?.announce) return;
+      if (inflight.mode === "keep") {
+        // Repeated cuts must not drive an immediate search on every reply.
+        // Preserve the key and announcement until the next paced refresh.
+        if (inflight.announce) this.#pendingRank = this.#gen;
+        this.#queued = undefined;
+        this.#later();
+      } else {
+        this.#queued = { mode: "keep", announce: inflight.announce };
+      }
       return;
     }
     const pending = this.#pendingStep;
@@ -913,7 +954,25 @@ export class TerminalFind {
         const after =
           line && next < buffer.length ? this.#term.registerMarker(next - cursor) : undefined;
         const tail = after && line ? { after, units: line.length - hit.start } : undefined;
-        this.#anchor = { marker, start: hit.start, row, at: hit.at, cols: this.#term.cols, tail };
+        const from = Math.max(hit.row, this.#screen.keys().next().value ?? Infinity);
+        const mutable =
+          line && from < hit.line + line.rows
+            ? {
+                rows: from - hit.row,
+                units: (line.breaks?.[from - hit.line - 1] ?? 0) - hit.start,
+              }
+            : undefined;
+        this.#anchor = {
+          marker,
+          start: hit.start,
+          row,
+          at: hit.at,
+          cols: this.#term.cols,
+          tail,
+          mutable,
+        };
+        // Output may have arrived while the reply was on its way.
+        if (this.#searchTimer !== undefined || this.#queued || this.#inflight) this.#refreshTail();
       } else row?.dispose();
     }
     this.#set({ index });
@@ -931,10 +990,41 @@ export class TerminalFind {
     this.#set({ dodge: false, dodgeControls: false });
   }
 
+  /** A resize can trim the start of a line whose end just changed. Keep
+   * the distance to its next hard break current on the old grid. Only
+   * read writable rows and rows newly entering scrollback, never the
+   * immutable prefix of a long wrapped line. */
+  #refreshTail(): void {
+    const anchor = this.#anchor;
+    if (!anchor?.mutable || anchor.cols !== this.#term.cols) return;
+    const row = anchor.row ?? anchor.marker;
+    if (row.isDisposed) return;
+    const buffer = this.#term.buffer.active;
+    let next = row.line + anchor.mutable.rows;
+    let units = anchor.mutable.units;
+    do {
+      units += buffer.getLine(next)?.translateToString(true).normalize("NFC").length ?? 0;
+      next += 1;
+      if (next === buffer.baseY) anchor.mutable = { rows: next - row.line, units };
+    } while (buffer.getLine(next)?.isWrapped);
+    if (next <= buffer.baseY) anchor.mutable = undefined;
+    if (anchor.tail?.after.line === next) {
+      anchor.tail.units = units;
+    } else {
+      anchor.tail?.after.dispose();
+      const after =
+        next < buffer.length
+          ? this.#term.registerMarker(next - buffer.baseY - buffer.cursorY)
+          : undefined;
+      anchor.tail = after && { after, units };
+    }
+  }
+
   /** A write can trim the start of a wrapped line and extend its end.
    * Before a resize moves the surviving row, mark its new line start and
    * subtract only the prefix that went, using the old grid's offsets. */
   #rebaseAnchor(): void {
+    this.#refreshTail();
     const anchor = this.#anchor;
     const hit = this.#current;
     if (

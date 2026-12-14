@@ -811,6 +811,28 @@ describe("a terminal's find", () => {
     expect([current(), find.state.spoken]).toEqual([40, "1 of 2"]);
   });
 
+  it("keeps the hit when an append wraps past the old line end before a resize trims it (#910)", async () => {
+    const { term, find, runner, write, live } = setup();
+    const active = () => live().find((d) => d.backgroundColor === COLOURS.active);
+    await write("x".repeat(80) + "hit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(active()).toMatchObject({ x: 0, marker: { line: 2 } }));
+    runner.hold();
+    await write("!".repeat(35) + "\r\n".repeat(1006));
+    expect(term.buffer.active.getLine(3)?.translateToString(true)).toBe("!!");
+    term.scrollToTop();
+    term.resize(20, 10);
+    expect(term.buffer.active.getLine(1)?.translateToString(true)).toBe("hit hit" + "!".repeat(13));
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    runner.release();
+    expect(active()).toMatchObject({ x: 0, marker: { line: 1 } });
+    expect(find.state.index).toBe(0);
+    find.step(1);
+    expect([active()?.x, find.state.spoken]).toEqual([4, "2 of 2"]);
+    find.step(1);
+    expect([active()?.x, find.state.spoken]).toEqual([0, "1 of 2"]);
+  });
+
   it("takes a step before the trim refresh is posted (#910)", async () => {
     const { term, find, runner, write, live } = setup({ cols: 10, rows: 3, scrollback: 3 });
     const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
@@ -845,10 +867,10 @@ describe("a terminal's find", () => {
   });
 
   it.each([
-    { when: "initial", prefix: "hit hit\r\n", filler: 5 },
-    { when: "settled", prefix: "hit hit\r\n", filler: 5 },
-    { when: "initial", prefix: "x".repeat(39) + "hit\r\n", filler: 4 },
-  ])("excludes trimmed hits on the next step (%j)", async ({ when, prefix, filler }) => {
+    { when: "initial", prefix: "hit hit\r\n", filler: 5, searches: 1 },
+    { when: "settled", prefix: "hit hit\r\n", filler: 5, searches: 1 },
+    { when: "initial", prefix: "x".repeat(39) + "hit\r\n", filler: 4, searches: 2 },
+  ])("excludes trimmed hits on the next step (%j)", async ({ when, prefix, filler, searches }) => {
     const { find, write, live, runner } = setup({ rows: 3, scrollback: 6 });
     await write(prefix + "other\r\n".repeat(filler) + "hit hit");
     runner.hold();
@@ -866,42 +888,77 @@ describe("a terminal's find", () => {
       expect(find.state.count).toBe(2);
       expect(find.state.spoken).toBe(label);
     };
-    check(4, "2 of 2");
+    // Only a split line needs the worker to search the surviving fragment.
+    expect(runner.searches()).toBe(searches);
+    await vi.waitFor(() => check(4, "2 of 2"));
     find.step(1);
     check(0, "1 of 2");
     find.step(-1);
     check(4, "2 of 2");
-    expect(runner.searches()).toBe(1);
   });
 
-  it.each([false, true])(
-    "recounts a trim above the held page once (another trim: %s)",
-    async (again) => {
+  it.each([true, false])(
+    "paces a second cut through the recount's first line (step: %s, #910)",
+    async (step) => {
+      const { find, write, runner, live } = setup({ rows: 3, scrollback: 6 });
+      await write("x".repeat(80) + "it\r\n" + "other\r\n".repeat(3) + "hit hit");
+      runner.hold();
+      find.open("");
+      find.setQuery({ term: "^it|hit", regex: true });
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      await write("\r\n".repeat(3));
+      if (step) find.step(-1);
+      runner.release();
+      runner.hold();
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      await write("\r\n");
+      const before = runner.searches();
+      runner.release();
+      expect(runner.searches()).toBe(before);
+      expect(find.state.spoken).toBe("");
+      await vi.waitFor(() => expect(find.state.spoken).toBe(step ? "1 of 3" : "2 of 3"));
+      expect(live().find((d) => d.backgroundColor === COLOURS.active)).toMatchObject({
+        x: 0,
+        width: step ? 2 : 3,
+        marker: { line: step ? 0 : 4 },
+      });
+      find.step(1);
+      expect(find.state.spoken).toBe(step ? "2 of 3" : "3 of 3");
+      find.step(1);
+      expect(find.state.spoken).toBe(step ? "3 of 3" : "1 of 3");
+    },
+  );
+
+  it.each(["", "x", "a"])(
+    "recounts a trim above the held page once (next row removed: %j)",
+    async (second) => {
       const { find, write, live, runner } = setup();
       await write(
-        "a\r\nx\r\n" + ("a".repeat(40) + "\r\n").repeat(300) + "x\r\n".repeat(698) + "a a",
+        "a\r\n" +
+          (second || "x") +
+          "\r\n" +
+          ("a".repeat(40) + "\r\n").repeat(300) +
+          "x\r\n".repeat(698) +
+          "a a",
       );
       runner.hold();
       find.open("a");
       await vi.waitFor(() => expect(runner.waiting()).toBe(1));
       await write("\r\n".repeat(10));
-      if (!again) find.step(1);
+      if (!second) find.step(1);
       runner.release();
       expect(find.state.spoken).toBe("");
-      if (again) {
-        runner.hold();
-        await vi.waitFor(() => expect(runner.waiting()).toBe(1));
-        // Another unseen row disappeared while recounting. Serve this reply
-        // even if every future reply also arrives during a trim.
-        await write("\r\n");
-        runner.release();
-        expect(find.state.spoken).toBe("12001 of 12002");
-        find.step(1);
-      }
+      runner.hold();
+      await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+      if (second) await write("\r\n");
+      runner.release();
+      // The recount can distinguish a lost match from a lost filler row.
+      expect(find.state.spoken).toBe("12001 of 12002");
+      if (second) find.step(1);
       await vi.waitFor(() => expect(find.state.spoken).toBe("12002 of 12002"));
       expect(live().find((d) => d.backgroundColor === COLOURS.active)).toMatchObject({
         x: 2,
-        marker: { line: again ? 998 : 999 },
+        marker: { line: second ? 998 : 999 },
       });
       expect(find.state.count).toBe(12_002);
       find.step(-1);
