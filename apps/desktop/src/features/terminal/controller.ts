@@ -9,7 +9,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import type { WebglAddon } from "@xterm/addon-webgl";
-import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
+import { type IDisposable, type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 
 import { SerializeAddon } from "@xterm/addon-serialize";
 
@@ -4604,8 +4604,10 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
   // with one cell left. Soft wraps don't emit a line feed. Resolve the
   // cell on the write that prints it, before a resize clips the prefix.
   const followWrap = () => {
+    if (!pending || term.buffer.active.type !== "normal") return;
+    pending.dispose();
+    pending = undefined;
     if (
-      term.buffer.active.type === "normal" &&
       !physical.isDisposed &&
       column >= cols - 1 &&
       buffer.getLine(physical.line + 1)?.isWrapped &&
@@ -4613,21 +4615,21 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     ) {
       const wrapped = term.registerMarker(physical.line + 1 - (buffer.baseY + buffer.cursorY));
       if (wrapped) {
-        pending?.dispose();
         if (physical !== origin) physical.dispose();
         physical = wrapped;
         column = 0;
       }
     }
   };
-  const pending = column >= cols - 1 ? term.onWriteParsed(followWrap) : undefined;
+  let pending: IDisposable | undefined = term.onWriteParsed(() => {
+    if (physical.line !== buffer.baseY + buffer.cursorY || column !== buffer.cursorX) followWrap();
+  });
   const feed = term.onLineFeed(() => {
     if (term.buffer.active.type !== "normal") return;
     feed.dispose();
-    pending?.dispose();
-    if (physical.isDisposed) return;
     // A hard break in the same write arrives before onWriteParsed.
     followWrap();
+    if (physical.isDisposed) return;
     const next = buffer.baseY + buffer.cursorY;
     const cells = cellsUntil(physical.line, next);
     if (cells === undefined || cells < column) return;
@@ -4659,6 +4661,13 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     if (cols === term.cols) return;
     const cursor = buffer.baseY + buffer.cursorY;
     cols = term.cols;
+    // Before the first glyph, xterm clips the insertion point to the
+    // last cell. A narrow glyph fits there and a wide one still wraps.
+    if (pending && physical.line === cursor && column >= cols) {
+      column = buffer.cursorX;
+      offset = offsetFrom(origin.line);
+      return;
+    }
     // xterm clips the cursor's logical line in place. A wrapped command
     // keeps its physical cell, but the prefix can lose cells before Enter.
     if (!physical.isDisposed && physical !== origin && containsCursor(cursor)) {

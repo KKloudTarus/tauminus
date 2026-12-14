@@ -1438,6 +1438,17 @@ describe("the find bar", () => {
   );
 
   it.each([
+    // Split at OSC 133 B, or one letter later, before clipping the cursor's row.
+    { prefix: 38, cols: 39, printed: 0, row: 0, x: 38 },
+    { prefix: 38, cols: 20, printed: 0, row: 0, x: 19 },
+    { prefix: 38, cols: 40, printed: 0, row: 1, x: 0 },
+    { prefix: 38, cols: 39, printed: 1, row: 1, x: 0 },
+    { prefix: 38, cols: 20, printed: 1, row: 1, x: 0 },
+    { prefix: 37, cols: 39, printed: 0, row: 0, x: 38 },
+    { prefix: 39, cols: 20, printed: 0, row: 1, x: 1 },
+    { prefix: 38, cols: 39, printed: 0, typed: "界echo hit", row: 1, x: 0 },
+    { prefix: 38, cols: 20, printed: 0, typed: "界echo hit", row: 1, x: 0 },
+    { prefix: 38, cols: 20, printed: 0, typed: "x", row: 0, x: 19 },
     { prefix: 39, cols: 39, beforeEnter: true, row: 1, x: 1 },
     { prefix: 39, cols: 20, beforeEnter: true, row: 1, x: 1 },
     { prefix: 39, cols: 39, beforeEnter: false, row: 1, x: 2 },
@@ -1446,25 +1457,24 @@ describe("the find bar", () => {
     { prefix: 38, cols: 20, beforeEnter: true, row: 1, x: 0 },
     { prefix: 38, cols: 39, beforeEnter: false, row: 1, x: 1 },
     { prefix: 38, cols: 20, beforeEnter: false, row: 2, x: 0 },
-    { prefix: 37, cols: 39, beforeEnter: true, row: 1, x: 0 },
-    { prefix: 37, cols: 20, beforeEnter: true, row: 1, x: 0 },
-    { prefix: 37, cols: 39, beforeEnter: false, row: 1, x: 0 },
-    { prefix: 37, cols: 20, beforeEnter: false, row: 2, x: 0 },
+    { prefix: 37, cols: 39, beforeEnter: true, typed: "界echo hit", row: 1, x: 0 },
+    { prefix: 37, cols: 20, beforeEnter: true, typed: "界echo hit", row: 1, x: 0 },
+    { prefix: 37, cols: 39, beforeEnter: false, typed: "界echo hit", row: 1, x: 0 },
+    { prefix: 37, cols: 20, beforeEnter: false, typed: "界echo hit", row: 2, x: 0 },
   ])(
     "keeps scoped Find and Copy at the command cell through Enter %j",
-    async ({ prefix, cols, beforeEnter, row, x }) => {
+    async ({ prefix, cols, printed, beforeEnter = true, typed = "echo hit", row, x }) => {
       const { controller, show, copied, count, bar } = await pane();
       await settled(controller);
       const { terminal, find } = controller;
       terminal.options.scrollback = 6;
       terminal.resize(40, 12);
-      // The prompt has wrapped, fills the row, or leaves one cell before a wide glyph.
-      const wide = prefix === 37;
-      const typed = wide ? "界echo hit" : "echo hit";
-      const cells = wide ? 10 : 8;
-      await show(PROMPT.replace("$ ", "p".repeat(prefix) + "$ ") + typed);
+      const wide = typed.startsWith("界");
+      const cells = typed.length + Number(wide);
+      await show(PROMPT.replace("$ ", "p".repeat(prefix) + "$ ") + typed.slice(0, printed));
       if (!beforeEnter) await show("\r\n");
       terminal.resize(cols, 12);
+      if (printed !== undefined) await show(typed.slice(printed));
       if (beforeEnter) await show("\r\n");
       await show("\u001b]133;C\u0007hit\r\n\u001b]133;D;0\u0007" + PROMPT);
 
@@ -1476,6 +1486,15 @@ describe("the find bar", () => {
         const first = buffer.getLine(line)?.translateToString(true, column);
         const rest = wraps ? buffer.getLine(line + 1)?.translateToString(true) : "";
         expect([first, rest].join("")).toBe(typed);
+        const checkCommand = () => {
+          checkCell(column, line, Math.min(cells, terminal.cols - column));
+          expect([count(), spoken()]).toEqual(["1 of 1", "1 of 1"]);
+        };
+        if (printed !== undefined) {
+          find.open(typed);
+          await vi.waitFor(checkCommand);
+          find.close();
+        }
         const target = controller.copyTarget;
         if (target) {
           await controller.copyBlock(target.id, "command");
@@ -1491,26 +1510,29 @@ describe("the find bar", () => {
           "1 of 1",
           "1 of 1",
         ]);
-        await vi.waitFor(() => checkCell(column, line, Math.min(cells, terminal.cols - column)));
-        find.setQuery({ term: "hit" });
-        const hit = (col: number, at: number, label: string) =>
+        await vi.waitFor(checkCommand);
+        find.setQuery({ term: typed === "x" ? "x|hit" : "hit" });
+        const hit = (col: number, at: number, label: string, width = 3) =>
           vi.waitFor(() => {
-            checkCell(col, at);
+            checkCell(col, at, width);
             expect([count(), spoken()]).toEqual([label, label]);
           });
         const hitRow = wraps ? line + 1 : line;
-        const hitColumn = (column + cells - 3) % terminal.cols;
-        await hit(hitColumn, hitRow, "1 of 2");
+        const hitWidth = typed === "x" ? 1 : 3;
+        const hitColumn = (column + cells - hitWidth) % terminal.cols;
+        await hit(hitColumn, hitRow, "1 of 2", hitWidth);
         await userEvent.keyboard("{F3}");
         await hit(0, hitRow + 1, "2 of 2");
         await userEvent.keyboard("{Enter}");
-        await hit(hitColumn, hitRow, "1 of 2");
+        await hit(hitColumn, hitRow, "1 of 2", hitWidth);
         find.close();
       };
       await check(row, x);
       // The completed line now reflows from the prefix that survived clipping.
       terminal.resize(40, 12);
-      const offset = beforeEnter ? cols + x : prefix + 2;
+      // The wide glyph left the clipped cursor cell unused.
+      if (printed === 0 && wide) return check(0, cols - 1);
+      const offset = beforeEnter ? row * cols + x : prefix + 2;
       if (wide && offset === 39) return check(1, 0);
       await check(Math.floor(offset / 40), offset % 40);
     },
