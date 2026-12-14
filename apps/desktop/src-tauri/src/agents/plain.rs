@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use specta::Type;
-use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
+use tauminus_agents::{LaunchError, LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
@@ -253,7 +253,16 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
             },
         )
         .await
-        .map_err(launch_error)?;
+        .map_err(|error| {
+            if host == HostRef::Local
+                && family == OsFamily::Windows
+                && matches!(error, LaunchError::UnsupportedCodexApproval(_))
+            {
+                CommandError::new(ErrorCode::UnsupportedCodexApproval, error.to_string())
+            } else {
+                launch_error(error)
+            }
+        })?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
@@ -366,7 +375,7 @@ mod tests {
         let (app, _scratch) = app_with_builder("foreground-supervised-codex", |_| {}, builder);
         let db = app.state::<crate::settings::StateDb>();
         let store = tauminus_store::preflight::StateInventory::new(db.store.clone().unwrap());
-        let inventory = HostInventory {
+        let mut inventory = HostInventory {
             probes: vec![ProbeResult {
                 group: "codex".into(),
                 status: CheckStatus::Found,
@@ -387,11 +396,11 @@ mod tests {
             ..HostInventory::default()
         };
         tauri::async_runtime::block_on(store.put(&HostRef::Local, &inventory, 1)).unwrap();
-        let args = serde_json::json!({
+        let mut args = serde_json::json!({
             "request": {"hostId": null, "cli": "codex", "args": ["resume", "--last"]},
             "size": {"cols": 80, "rows": 24}, "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
         });
-        let result = call(&app, "agent_open_plain", args);
+        let result = call(&app, "agent_open_plain", args.clone());
         if cfg!(windows) {
             let error = result.unwrap_err();
             assert_eq!(error["code"], "launch_failed");
@@ -402,6 +411,25 @@ mod tests {
                     .contains("local Windows x64 with Codex 0.175.0"),
                 "{error}"
             );
+
+            let codex = &mut inventory.probes[0].data[0];
+            codex.path = r"C:\Tools\codex.exe".into();
+            codex.version = Some("0.177.4".into());
+            tauri::async_runtime::block_on(store.put(&HostRef::Local, &inventory, 2)).unwrap();
+
+            // Exhaust the slots required by PTY open. Planning must refuse first.
+            let sessions = app.state::<Arc<SessionManager>>();
+            let slots: Vec<_> = std::iter::from_fn(|| sessions.reserve().ok()).collect();
+            assert!(!slots.is_empty());
+            let thread = "00112233-4455-4677-8899-aabbccddeeff";
+            for argv in [serde_json::json!([]), serde_json::json!(["resume", thread])] {
+                args["request"]["args"] = argv;
+                let refused = call(&app, "agent_open_plain", args.clone()).unwrap_err();
+                assert_eq!(refused["code"], "unsupported_codex_approval", "{refused}");
+                assert_eq!(sessions.open_count(), 0);
+                assert!(app.state::<AgentsState>().sessions.rows().is_empty());
+                assert!(output.try_recv().is_err());
+            }
             return;
         }
         result.unwrap();
