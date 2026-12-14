@@ -920,9 +920,11 @@ runtime reports):
   language, line and column, indent, encoding and line endings.
 - Auto save writes shortly after typing stops, and can be turned off. The
   backend checks eligibility before starting the save and again before
-  replacing the destination. Failed saves require manual save; manual save on
-  guarded and production hosts is deferred to #814. A read-only file can only
-  be saved to a new writable path. If eligibility cannot be verified, the
+  replacing the destination. Failed saves require manual save. A host tagged
+  `prod` saves as any other host; the save rules for guarded and production
+  hosts are deferred to #814
+  ([ADR 0041 amendment](adr/0041-editor.md#amendment-manual-save-on-production-hosts-is-deferred-to-814)).
+  A read-only file can only be saved to a new writable path. If eligibility cannot be verified, the
   edits stay unsaved. The state reads Saved with the time, Saving, Unsaved,
   or Not saved.
 - Files up to 10 MB open for editing, up to 100 MB read-only; larger or binary

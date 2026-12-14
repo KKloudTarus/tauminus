@@ -355,7 +355,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 11-R10 Previews for text, code and images; metadata for formats that cannot be shown. A file too large or binary shows its information or can be downloaded.
 - 11-R11 Editor: syntax highlighting per language, line numbers, find and replace, undo and redo, save, save as; knows encoding, line endings, read-only files, unsaved changes (ADR 0041). Enter keeps the indent and adds a level after an opener. Status bar shows language, line and column, indent, encoding, line endings.
 - 11-R12 Auto save writes shortly after typing stops and can be turned off. The backend checks eligibility before starting the save and again before replacing the destination.
-- 11-R13 Failed saves require manual save; manual save on guarded and production hosts is deferred to #814. A read-only file can only be saved to a new writable path. If eligibility cannot be verified, the edits stay unsaved.
+- 11-R13 Failed saves require manual save. A host tagged `prod` saves as any other host; the save rules for guarded and production hosts are deferred to #814 (ADR 0041 amendment). A read-only file can only be saved to a new writable path. If eligibility cannot be verified, the edits stay unsaved.
 - 11-R14 Save state reads Saved with the time, Saving, Unsaved, or Not saved.
 - 11-R15 Files up to 10 MB open for editing, up to 100 MB read-only; larger or binary files show their information, **Download** and **Open in terminal**.
 - 11-R16 Before replacing a file, check for external changes against its last confirmed saved version or, if not saved yet, the opened version. On a conflict, keep the edits and offer Reload, Compare or Overwrite.
@@ -715,7 +715,7 @@ Issue #815 takes the prod guard out of the first release, and #814 brings it bac
 
 - G1 A guarded host (`prod` tag or guard set On) checks every Enter; a multi-line paste always asks; the dialog shows the exact command and host; Cancel has focus (ADR 0006). Deferred to #814.
 - G2 A command with a large impact on a production host shows the command and its project and asks the user to type the host name, for typed and agent-run commands alike (25.4). Deferred to #814.
-- G3 Every path that types into a pane goes through `TerminalController.type` so the history sees it: snippets, startup snippets, broadcast, trigger send, AI command, completion and suggestion accept (ADR 0011, 0012, 0020, 0022, 0023).
+- G3 Every path that types into a pane goes through `TerminalController.type` so the history sees it: snippets, startup snippets, broadcast, trigger send, completion and suggestion accept (ADR 0011, 0012, 0020, 0023). The AI command path left with the AI assistant (ADR 0022).
 - G4 The guard never logs a line it checks (ADR 0006). A refused command is never recorded in history (ADR 0008). Deferred to #814.
 - G5 On a guarded host agents run supervised only; every shell command of a tool call is checked by the same rules; the helper fails closed; a policy change invalidates a held approval (27, ADR 0038). Deferred to #814.
 - G6 Automations and triggered runs are always supervised, never target a guarded host, never run in full access (25.8, 29, ADR 0039). Deferred to #808 with automations.
@@ -736,13 +736,13 @@ Issue #815 takes the prod guard out of the first release, and #814 brings it bac
 ## 2.7 Secrets and trust boundaries
 
 - X1 Secrets never reach the webview, logs, crash reports, output or history (ADR 0007, 0008, spec 15, 16). Secret sign-in input is never recorded.
-- X2 Tokens (forge, AI key, agent CLI, sync, S3) are vault records the webview never reads back (29, ADR 0022, 0030). Agent tokens never sync; copying one to a host needs a per-host confirmation (27).
+- X2 Tokens (forge, agent CLI, sync, S3) are vault records the webview never reads back (29, ADR 0030). The AI key left with the AI assistant (ADR 0022). Agent tokens never sync; copying one to a host needs a per-host confirmation (27).
 - X3 Never synced: agent modes, automation settings, agent tokens, cloud settings, the identity share flag (18.2, ADR 0030, 0038). Credentials are not exported in clear by default (20).
 - X4 A changed or revoked host key blocks; a trusted key is never replaced automatically (4.2, ADR 0004). A VM's host key is pinned from console output (30). Identity is never switched by itself (18.1).
 - X5 Clipboard: no session may read or write the system clipboard by default (8).
 - X6 Hosted relay and Hub store and log only ciphertext and wrapped keys; push carries only a wake-up; each hosted part has a canary test (31, ADR 0039). The relay and push parts are deferred to #810. The app works fully with no service (31, ADR 0002).
 - X7 Host-written content is hostile input: names from servers are sanitised before becoming local paths; no transfer starts before the user agrees; nothing sent to a host can run as a shell line (ADR 0010, 0025, 0026, 0031). Marks and prompts a host prints gate convenience, never a secret (ADR 0023).
-- X8 The backend, not the view, makes security decisions: presence check, AI leave, password fill, file dialogs, updater, full access (ADR 0009, 0021, 0022, 0026, 0033, 0038). The guard policy decision returns with #814.
+- X8 The backend, not the view, makes security decisions: presence check, password fill, file dialogs, updater, full access (ADR 0009, 0021, 0026, 0033, 0038). The AI leave decision left with the AI assistant (ADR 0022). The guard policy decision returns with #814.
 - X9 A tunnel never binds every interface when only this device needs access; non-loopback binds are marked (14.1, ADR 0010).
 - X10 Diagnostics are copied with addresses, user names and secrets removed; logs are never sent by themselves (22.1).
 
