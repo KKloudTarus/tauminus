@@ -371,6 +371,37 @@ function hasUserInputEvent(service: unknown): service is {
   );
 }
 
+/** Observe each rendered run before the next parser operation can edit it.
+ * xterm 6 exposes only a batch-level onWriteParsed. Its buffer service
+ * also reports wraps that WebKit viewport sync coalesces. */
+function observeHistory(terminal: Terminal, recorder: CommandRecorder, scroll: () => void): void {
+  const core: unknown = Reflect.get(terminal, "_core");
+  const service: unknown = core && typeof core === "object" && Reflect.get(core, "_bufferService");
+  if (
+    service &&
+    typeof service === "object" &&
+    "onScroll" in service &&
+    typeof service.onScroll === "function"
+  )
+    service.onScroll(scroll);
+  else terminal.onScroll(scroll);
+
+  const handler: unknown = core && typeof core === "object" && Reflect.get(core, "_inputHandler");
+  if (
+    handler &&
+    typeof handler === "object" &&
+    "print" in handler &&
+    typeof handler.print === "function"
+  ) {
+    const print = handler.print.bind(handler);
+    handler.print = (data: Uint32Array, start: number, end: number) => {
+      recorder.beforePrint();
+      print(data, start, end);
+      recorder.printed(end - start, terminal.cols);
+    };
+  } else recorder.disableEchoTracking();
+}
+
 const CANCEL: AnswerSpec = { kind: "cancel" };
 
 /** Hands `request` out once: a copied spec never starts a second process. */
@@ -1106,11 +1137,15 @@ export class TerminalController {
     this.#recorder = beginRecord
       ? new CommandRecorder({
           screen: () => this.terminal.buffer.active,
-          mark: () => this.terminal.registerMarker(0),
+          mark: (offset) => this.terminal.registerMarker(offset),
           beginRecord,
           now: () => Date.now(),
         })
       : undefined;
+    if (this.#recorder)
+      observeHistory(this.terminal, this.#recorder, () =>
+        this.#recorder?.scroll(this.#config.scrollback),
+      );
     // Shell integration (OSC 133): where prompts, commands, and output start,
     // and how each command ended. Other handlers still see the sequence.
     const mark = () => this.terminal.registerMarker(0);
@@ -3988,7 +4023,7 @@ export class TerminalController {
           this.#foreground?.reset();
           this.#clipboardSkipped = undefined;
           const finish = () => {
-            this.#recorder?.flush("exit");
+            this.#recorder?.flush(lost ? "disconnect" : "exit");
             if (
               lost &&
               (this.#savedLinkHost ||
