@@ -272,10 +272,12 @@ export class TerminalFind {
   #anchor:
     | {
         marker: IMarker;
-        start: number;
+        /** Offset from the line start, lost when xterm clips preceding rows. */
+        start: number | undefined;
         row: IMarker | undefined;
         at: number;
-        cols: number;
+        /** Width of the row marker's grid, lost on the first reflow. */
+        cols: number | undefined;
         tail: { after: IMarker; units: number } | undefined;
         /** Start of the still writable suffix, relative to the hit's row and text offset. */
         mutable: { rows: number; units: number } | undefined;
@@ -608,8 +610,26 @@ export class TerminalFind {
    */
   #resized(): void {
     this.#clear();
-    // A drag back to the old width can still have trimmed rows. Keep the
-    // current markers until a reply for the new grid can replace them.
+    const anchor = this.#anchor;
+    if (anchor && anchor.cols !== undefined && anchor.cols !== this.#term.cols) {
+      const buffer = this.#term.buffer.active;
+      const cursor = buffer.baseY + buffer.cursorY;
+      if (
+        !anchor.marker.isDisposed &&
+        anchor.marker.line <= cursor &&
+        cursor < (anchor.tail?.after.line ?? buffer.length)
+      ) {
+        // xterm clips the cursor line in place. Its row offsets survive,
+        // but clipping a preceding row can shorten the wrapped prefix.
+        if (anchor.row && this.#term.cols < anchor.cols) anchor.start = undefined;
+        anchor.cols = this.#term.cols;
+        this.#refreshTail();
+      } else {
+        // Reflow can move text between rows even on a drag back to the
+        // original width. Only a fresh search restores row coordinates.
+        anchor.cols = undefined;
+      }
+    }
     this.#index.invalidate();
     const search = this.#inflight;
     if (search) search.resized = true;
@@ -1029,6 +1049,7 @@ export class TerminalFind {
     const hit = this.#current;
     if (
       !anchor?.marker.isDisposed ||
+      anchor.start === undefined ||
       !anchor.row ||
       anchor.row.isDisposed ||
       anchor.cols !== this.#term.cols ||
@@ -1056,8 +1077,9 @@ export class TerminalFind {
   ): { line: number; start: number } | { row: number; at: number } | undefined {
     const anchor = this.#anchor;
     if (!anchor) return undefined;
-    if (!anchor.marker.isDisposed)
-      return { line: anchor.marker.line + trimmed, start: anchor.start };
+    const origin = anchor.marker.isDisposed ? 0 : anchor.marker.line;
+    if (!anchor.marker.isDisposed && anchor.start !== undefined)
+      return { line: origin + trimmed, start: anchor.start };
     // Output can extend the line in the same write that trims its prefix.
     // Without reflow the surviving row is exact, even when its end moved.
     const row =
@@ -1065,13 +1087,13 @@ export class TerminalFind {
         ? { row: anchor.row.line + trimmed, at: anchor.at }
         : undefined;
     if (row && anchor.cols === this.#term.cols) return row;
-    // A narrower grid can trim a prefix and move the hit off its old row
-    // in one resize. The next hard break still bounds the surviving text.
+    // A drag can clip or trim the prefix and then move the hit off its
+    // old row. The next hard break still bounds the surviving text.
     const tail = anchor.tail;
     if (tail && !tail.after.isDisposed) {
-      const first = this.#index.line(trimmed);
-      if (first && first.rows === tail.after.line && first.length >= tail.units) {
-        return { line: trimmed, start: first.length - tail.units };
+      const line = this.#index.line(origin + trimmed);
+      if (line && origin + line.rows === tail.after.line && line.length >= tail.units) {
+        return { line: origin + trimmed, start: line.length - tail.units };
       }
     }
     return row;

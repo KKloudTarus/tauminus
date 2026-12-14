@@ -178,6 +178,12 @@ function trackActiveCell(terminal: TerminalController["terminal"]) {
   return { current, checkCell };
 }
 
+/** Rendered column, visible count and announcement for either hit in "hit hit". */
+function expectedHit(at: number, prefix = 0) {
+  const label = at === 0 ? "1 of 2" : "2 of 2";
+  return [prefix + at, label, label];
+}
+
 /** A marked command with a wrapping prompt and output that shares the next prompt's row. */
 async function promptBlock(prefix: string, rows: number, scrollback: number, typed = "echo hit") {
   const { controller, show, copied } = await pane();
@@ -270,6 +276,86 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       await vi.waitFor(() => expect(count()).toBe(steps === 1 ? "3 of 3" : "1 of 3"));
       await userEvent.keyboard("{Shift>}{F3}{/Shift}");
       expect(count()).toBe(steps === 1 ? "2 of 3" : "3 of 3");
+    },
+  );
+
+  const drag = {
+    start: 4,
+    beforeWrite: false,
+    finalCols: 40,
+    gap: 45,
+    queue: false,
+    suffix: "!",
+    cols: 40,
+    rows: 10,
+    scrollback: 1000,
+  };
+  it.each([
+    drag,
+    { ...drag, start: 0 },
+    { ...drag, queue: true },
+    { ...drag, suffix: "" },
+    { ...drag, cols: 20, rows: 3, scrollback: 3, finalCols: 20 },
+    { ...drag, finalCols: 39 },
+    { ...drag, gap: 350 },
+    { ...drag, beforeWrite: true, finalCols: 20 },
+    { ...drag, beforeWrite: true, finalCols: 20, queue: true },
+    { ...drag, beforeWrite: true, finalCols: 20, start: 0 },
+    { ...drag, beforeWrite: true },
+  ])(
+    "keeps the same hit when a drag changes its wrapped prefix %j",
+    async ({ start, beforeWrite, finalCols, gap, queue, suffix, cols, rows, scrollback }) => {
+      const { controller, count, bar, field } = await pane();
+      await settled(controller);
+      const { terminal, find } = controller;
+      terminal.options.scrollback = scrollback;
+      terminal.resize(cols, rows);
+      const write = (text: string) => new Promise<void>((done) => terminal.write(text, done));
+      await write("x".repeat(cols) + "hit hit");
+      const { current, checkCell } = trackActiveCell(terminal);
+      const read = (row: number) =>
+        vi.waitFor(() => {
+          const x = current()?.x;
+          if (x === undefined) throw new Error("Waiting for the active decoration");
+          checkCell(x, row);
+          return [x, count(), bar()?.querySelector("output")?.textContent];
+        });
+      find.open("hit");
+      expect(await read(1)).toEqual(expectedHit(0));
+      if (start === 4) await userEvent.keyboard("{F3}");
+      expect(await read(1)).toEqual(expectedHit(start));
+
+      // The cursor line loses its right edge on shrink. In scrollback it
+      // rewraps instead, trimming a row that widening cannot bring back.
+      const narrow = cols / 2;
+      if (beforeWrite) terminal.resize(narrow, rows);
+      await write(suffix + "\r\n".repeat(scrollback + rows - 2));
+      terminal.scrollToTop();
+      if (!beforeWrite) terminal.resize(narrow, rows);
+      await new Promise((resolve) => setTimeout(resolve, gap));
+      await vi.waitFor(() => expect(current() !== undefined).toBe(gap === 350));
+      if (finalCols !== narrow) {
+        terminal.resize(finalCols, rows);
+        terminal.scrollToTop();
+      }
+      if (queue) await userEvent.keyboard("{F3}");
+      const row = finalCols === narrow ? 1 : 0;
+      const prefix = row === 0 ? narrow : 0;
+      expect(terminal.buffer.active.getLine(row)?.translateToString(true)).toBe(
+        "x".repeat(prefix) + "hit hit" + suffix,
+      );
+      expect(document.activeElement).toBe(field());
+      const first = queue ? 4 - start : start;
+      const results = [await read(row)];
+      await userEvent.keyboard("{F3}");
+      results.push(await read(row));
+      await userEvent.keyboard("{Enter}");
+      results.push(await read(row));
+      expect(results).toEqual([
+        expectedHit(first, prefix),
+        expectedHit(4 - first, prefix),
+        expectedHit(first, prefix),
+      ]);
     },
   );
 
