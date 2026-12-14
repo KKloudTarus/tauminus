@@ -732,7 +732,7 @@ Issue [#233](https://github.com/KKloudTarus/tauminus/issues/233) tracks the 73 d
 | 12-R7 | Merge, push and conflict resolution need the review flow. Conflicted files show in Changes with an alert (`M7-09`, `M7-10`). | Worktrees and the task loop | Shipped in 0.1.0 (#689) |
 | 14.3-R3, 14.3-R4 | Design Mode and the emulator view. | Chat view and browser | #811 |
 | 14.3-R5 (PDF part) | Images and Markdown ship in `M7-07`. PDF needs a renderer decision. | Chat view and browser | Shipped in 0.1.0 (#811 records the check) |
-| 15-R4 (paths part) | The shell's Tab completes paths. [ADR 0023](../adr/0023-command-completion.md#paths-stay-out-of-completion) removed file and directory paths from Tauminus autocomplete. | Roadmap, Later | #693, closed; the item stays on the roadmap |
+| 15-R4 (paths part) | The shell's Tab completes paths. [ADR 0023](../adr/0023-command-completion.md#paths-stay-out-of-completion) first removed file and directory paths from Tauminus autocomplete. | Roadmap, Later | Shipped in 0.1.0: the owner approved project path suggestions in #693, and the [ADR 0023 amendment](../adr/0023-command-completion.md#project-file-and-directory-suggestions) supersedes the exclusion |
 | 16-R4 (import and notes part) | Search, bookmarks and export ship (`M9-04`). | Hub, teams and automations | Shipped in 0.1.0 (PR #743, #692) |
 | 16-R5 | The sealed events exist after `M6-09`. The timeline view is part of agent-run replay. | Worktrees and the task loop | Tool calls on the timeline shipped in 0.1.0 (#689). Approvals and denials: #814, since PR #818 removed their markers. |
 | 16-R6 | No team log exists before the Hub. | Hub, teams and automations | #692 |

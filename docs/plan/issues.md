@@ -205,9 +205,9 @@ Issues outside the plan ids that track release 0.1.0 (2026-12-13) and the work a
 
 | Issue | State | Scope |
 |---|---|---|
-| [#689](https://github.com/KKloudTarus/tauminus/issues/689) | Open | Release-scope tracker for worktrees and the task loop. 1-R8, 12-R7, 16-R5, 26-R4 to 26-R9 and 27-R9 shipped; 26-R1 to 26-R3 stay open, with fan-out and the compare view in [#851](https://github.com/KKloudTarus/tauminus/issues/851). |
+| [#689](https://github.com/KKloudTarus/tauminus/issues/689) | Open | Release-scope tracker for worktrees and the task loop. 1-R8, 12-R7, 26-R4 to 26-R9 and 27-R9 shipped. 16-R5 shipped with tool calls on the timeline; its approval and denial markers moved to [#814](https://github.com/KKloudTarus/tauminus/issues/814) when PR #818 removed them. 26-R1 to 26-R3 stay open, with fan-out and the compare view in [#851](https://github.com/KKloudTarus/tauminus/issues/851). |
 | [#692](https://github.com/KKloudTarus/tauminus/issues/692) | Open | Release-scope tracker for the Hub, team vaults, team logs, the admin log, import mapping, export and backup. 16-R4 shipped. |
-| [#693](https://github.com/KKloudTarus/tauminus/issues/693) | Closed | Keeps the paths part of 15-R4 on the Later roadmap (ADR 0023). |
+| [#693](https://github.com/KKloudTarus/tauminus/issues/693) | Closed | Project file and directory suggestions, the paths part of 15-R4. Shipped in 0.1.0 under the [ADR 0023 amendment](../adr/0023-command-completion.md#project-file-and-directory-suggestions). |
 | [#694](https://github.com/KKloudTarus/tauminus/issues/694) | Closed | Cloud VMs through the user's own cloud CLI and managed VMs (30-R1 to 30-R4, 31-R5), merged in PR #766. |
 | [#807](https://github.com/KKloudTarus/tauminus/issues/807) | Open | Post-release: decide whether workers need a concurrency limit (26-R4). |
 | [#808](https://github.com/KKloudTarus/tauminus/issues/808) | Open | Post-release: agent runs started by external events and schedules (29-R2 to 29-R7, 31-R4, 31-R7 webhook part). |
