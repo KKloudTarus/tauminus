@@ -122,7 +122,7 @@ Agents and input
 
 - A1 No agent gains rights by itself. Tauminus starts an agent only from New tab.
 - A2 No automatic input goes into a session in Needs input without a confirmation for that session. Status is re-checked at the point of sending. Unknown or cached targets are skipped and reported.
-- A3 Full access is granted only in a native dialog that names the host. The mode is per device and never synced.
+- A3 Full access applies to This computer only. Saved hosts run agents supervised (ADR 0038 amendment). Full access is granted only in a native dialog that names the host. The mode is per device and never synced.
 - A4 Agent sessions get no agent forwarding, no password fill and no vault secret in the environment.
 - A5 Every tool call, approval and denial is a sealed event, written while the vault is locked. Deferred to #814 with 27-R10.
 - A6 Applies to the chat view epic.
@@ -226,7 +226,7 @@ Each row gives the conflict or gap, the resolution, and the issue that carries i
 | D32 | Review 38: no design says how the guard helper reaches the desktop backend before a daemon exists. | ADR 0045. The desktop opens one exec channel per guarded host and runs the helper in broker mode. The broker listens on a unix socket in the user's runtime directory, mode 0600, and speaks to the desktop over the channel's stdio. Hook calls connect to the socket. The broker dies with the channel, so a call made while the desktop is away finds no socket and is denied. Details in 3.6. | `M6-01`, `M6-04`, `M6-05` |
 | D33 | Review 39: helper packaging and update path. | ADR 0045. A static binary per target ships inside the app bundle. It is uploaded over SFTP to a versioned path after the user's yes. No download runs on the host. An older helper is replaced only on the user's action. | `M6-01`, `M6-05` |
 | D34 | Review 18: the pane guard asks on a failed check, the agent guard denies. | Both rules stay and are tested apart. | `M6-02` |
-| D35 | Review 30: the agent mode on an unguarded host before the chat view epic is unstated. | Both modes ship here. Supervised is the default on every host. Full access needs the native dialog. | `M6-08` |
+| D35 | Review 30: the agent mode on an unguarded host before the chat view epic is unstated. | Both modes ship here. Supervised is the default on every host. Full access needs the native dialog. 2026-12-14: as shipped, full access applies to This computer only and saved hosts run supervised (PR #489, ADR 0038 amendment). | `M6-08` |
 | D36 | Review 8, 9, 10: tmux tab close, window structure, attach-only reconnect against ADR 0024. | ADR 0044 supersedes the conflicting parts of ADR 0024. Closing asks Detach or End. Reconnect attaches by verified key and never runs `new-session -A`. Two attach paths exist, see 3.5. The per-host settings `tmux` and `tmux_tabs` are deleted. | `M4-01`, `M4-04`, `M4-08`, `M4-09` |
 | D37 | Review 11: no ADR says where workspaces and layout live; ADR 0013 opens a local shell for a deleted host. | ADR 0042. Workspaces, tabs, layout and session records live in `state.db` on the device. Projects live in `projects.json`. A tab whose host or folder is gone stays in place with an error. | `M1-02`, `M1-09`, `M2-02`, `M4-09`, `M4-11` |
 | D38 | Review 16: ADR 0030 has no amendment for projects and settings. | ADR 0030 is amended: projects and shared settings sync as two new document kinds. Device layout, seen marks, agent modes and session records never sync. | `M9-01`, `M9-07` |
@@ -543,7 +543,7 @@ Note (2026-12-11): issue #815 takes the prod guard out of the first release. Exi
   2. With the broker channel closed, every agent shell call on a guarded host is denied with a reason and none replays on reconnect (test).
   3. A policy change while a call is held invalidates the approval (test).
   4. For each supported agent CLI, an edit to its own settings file does not turn approvals off when Tauminus starts it (test).
-  5. Full access is refused on a guarded host and needs the native dialog elsewhere (test).
+  5. Full access is refused on a guarded host and needs the native dialog elsewhere (test). As shipped, full access is refused on every saved host and needs the native dialog on This computer (ADR 0038 amendment).
   6. A typed high-impact command on a `prod` host runs only after the host name is typed (test).
   7. Each tool call, approval and denial is a sealed event written with the vault locked (test).
 - Demo script (`M6-11`): tag `dev-box` as `prod`, start the fake agent, let it request `rm -rf /srv/app`, see the held call with the agent's name, type a wrong name (button stays disabled), type `dev-box`, see it run, disconnect the desktop link, see the next call denied.

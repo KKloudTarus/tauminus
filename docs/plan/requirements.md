@@ -614,7 +614,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 ## 27 Agent modes and safety (spec:1209-1242, ADR 0038)
 
 - 27-R1 Modes: supervised (every action the agent's CLI holds for approval in its supervised mode waits for the user) or full access. The mode is stored per device and never synced.
-- 27-R2 Full access needs the user's yes in a system dialog that names the host; the web view cannot grant it.
+- 27-R2 Full access applies to This computer only; an agent on a saved host runs supervised (ADR 0038 amendment). On This computer, full access needs the user's yes in a system dialog that names the host; the web view cannot grant it.
 - 27-R3 The prod guard covers agents. On a guarded host the agent runs only in supervised mode, and full access is refused. Deferred to #814.
 - 27-R4 On a guarded host every shell command an agent's tool call would run is checked by the same rules as a typed command, through the agent's approval step. A flagged command waits for confirmation on the desktop or the phone. Other tools (file edits, MCP calls) go through the CLI's supervised approval. Deferred to #814.
 - 27-R5 If the check is missing, fails, times out or cannot verify the current policy revision, the call is denied. Approval from an older revision requires another check. If the policy owner is offline, the agent gets the reason and the refused call is not replayed on reconnect. Deferred to #814.
@@ -727,7 +727,7 @@ Issue #815 takes the prod guard out of the first release, and #814 brings it bac
 
 - A1 No agent gains rights by itself. Orchestration runs only on the user's action or an automation the user set up. A worker never gets more rights than its parent (25.8, 26).
 - A2 No automatic input goes into a session in Needs input without a confirmation for that session. Re-check status at the point of sending; skip Unknown or cached and report why (9.1, 15, ADR 0038). Idle does not authorise sending (2.1).
-- A3 Full access is granted only in a native dialog naming the host; the webview cannot grant it; mode is per device and never synced (27).
+- A3 Full access applies to This computer only; saved hosts run agents supervised (ADR 0038 amendment). It is granted only in a native dialog naming the host; the webview cannot grant it; mode is per device and never synced (27).
 - A4 Agent sessions get no agent forwarding, no password fill, no vault secret in the environment (27).
 - A5 Every tool call, approval and denial is a sealed event, written even while the vault is locked (27). Deferred to #814 with 27-R10.
 - A6 Chat view is never built from the CLI's screen; content is sanitised, links ask, remote images do not load (28). Design Mode payloads are labelled untrusted (14.3). Deferred to #811.

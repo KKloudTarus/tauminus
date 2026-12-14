@@ -1519,9 +1519,13 @@ actions**; there is no "Update all".
 ([ADR 0038](adr/0038-agents-on-guarded-hosts.md))
 
 - **Modes:** supervised (every action the agent's CLI holds for approval in its
-  supervised mode waits for the user) or full access. The mode is stored per device and never synced.
-  Full access needs the user's yes in a system dialog that names the host; the
-  web view cannot grant it.
+  supervised mode waits for the user) or full access. The mode is stored per
+  device and never synced. Full access applies to This computer only: an agent
+  on a saved host runs supervised, and the desktop refuses full access there
+  before any dialog opens
+  ([ADR 0038 amendment](adr/0038-agents-on-guarded-hosts.md#amendment-the-guard-rules-are-deferred-to-814)).
+  On This computer, full access needs the user's yes in a system dialog that
+  names the host; the web view cannot grant it.
 - **The prod guard covers agents** (deferred to #814; a host tagged `prod`
   starts agents like any other host). An agent runs its own tool calls on the
   host, outside the pane's input. On a guarded host:
