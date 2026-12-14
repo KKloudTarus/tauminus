@@ -81,7 +81,7 @@ async function projectionOf(tab: Tab, windowKey: WindowKey) {
 
 // A saved arrangement must permute exactly the panes already attached.
 // Check this before considering its focus in either Save As or Open.
-function arrangement(tree: unknown, ids: string[]): Template<string> | undefined {
+function arrangement(tree: unknown, ids: string[]) {
   const used = new Set<string>();
   const visit = (value: unknown): Template<string> | undefined => {
     if (typeof value === "number") {
@@ -102,7 +102,7 @@ function arrangement(tree: unknown, ids: string[]): Template<string> | undefined
     return { kind: "split", direction, children, sizes: children.map(() => 1) };
   };
   const template = visit(tree);
-  return used.size === ids.length ? template : undefined;
+  return template && used.size === ids.length ? { template, panes: [...used] } : undefined;
 }
 
 function arranged(
@@ -119,9 +119,9 @@ function arranged(
   }
   if (!Array.isArray(data) || data.length !== 2 || !Number.isInteger(data[0])) return undefined;
   const focused = ids[data[0]];
-  const template = arrangement(data[1], ids);
-  if (!template || !focused) return undefined;
-  const root = fromTemplate(template, (id) => id, makeId);
+  const layoutTree = arrangement(data[1], ids);
+  if (!layoutTree || !focused) return undefined;
+  const root = fromTemplate(layoutTree.template, (id) => id, makeId);
   return root ? { root, focused } : undefined;
 }
 
@@ -334,9 +334,9 @@ function pendingEdits(ratios: TabRatios) {
 function matchProjection(record: ReturnType<typeof pendingEdits>[number], ids: string[]) {
   if (typeof record.focus === "number" && !ids[record.focus]) return undefined;
   if (!record.indices.every((i) => ids[i])) return undefined;
-  const template = record.tree ? arrangement(record.tree, ids) : undefined;
-  if (record.tree && !template) return undefined;
-  return { record, template, ids };
+  const layout = record.tree ? arrangement(record.tree, ids) : undefined;
+  if (record.tree && !layout) return undefined;
+  return { record, template: layout?.template, panes: layout?.panes, ids };
 }
 
 // The mask indexes the launches of the copy that supplied it. Rebase it
@@ -376,12 +376,18 @@ function projectedRatios(waiting: PendingLayout, primary: string[]) {
   return { ratios, prior };
 }
 
-async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowKey) {
-  // A click on a launch is still a launch choice if its windows arrived
-  // while another session is outstanding. The primary now has a key, but
-  // it need not be the window that led this session in the named layout.
-  const launch = waiting.choice?.launch ? waiting.choice.pane : undefined;
-  const selected = launch ? undefined : waiting.choice?.pane;
+async function captureEdits(
+  tab: Tab,
+  waiting: PendingLayout,
+  windowKey: WindowKey,
+  opening: (id: string) => boolean,
+) {
+  const choice = waiting.choice?.pane;
+  const launch =
+    waiting.choice?.launch || (choice && !windowKey(choice) && opening(choice))
+      ? choice
+      : undefined;
+  let selected = launch ? undefined : choice;
   const rearranged = waiting.rearranged;
   const edited = new Map(waiting.edited);
   const panes = launches(tab, waiting.expansions);
@@ -390,13 +396,15 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
   const { ids, hash } = await projection;
   const order = (prior.at(-1)?.order ?? 0) + 1;
   const layout = [...splits(tab.root).values()];
-  const matching = prior.filter(
-    (old) =>
-      old.hash === hash &&
-      JSON.stringify(old.mask) === JSON.stringify(hidden) &&
-      matchProjection(old, ids),
-  );
-  const lastChoice = matching.findLast((old) => typeof old.focus === "number");
+  const mask = JSON.stringify(hidden);
+  const trees = new Map<string, string[]>();
+  const matching = prior.filter((old) => {
+    if (old.hash !== hash || JSON.stringify(old.mask) !== mask) return false;
+    const match = matchProjection(old, ids);
+    if (match?.panes) trees.set(old.key, match.panes);
+    return !!match;
+  });
+  let lastChoice = matching.findLast((old) => typeof old.focus === "number");
   // A focus-only record has no groups to resize. Reuse a stored vector to
   // satisfy the native bounds even if the only visible pane is a placeholder.
   const saveChoice = (
@@ -414,20 +422,54 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
       );
     ratios[`${scope.hash}:${shape}:desktop:0`] = [...Object.values(waiting.sizes)[0]!];
   };
-  if (launch) {
-    const allHidden = visiblePanes(panes, () => undefined);
-    const blanks = await allHidden.projection;
-    for (const old of prior) {
-      if (old.hash === blanks.hash && !old.tree && !old.groups.length) delete ratios[old.key];
+  // A launch means the first window in its last saved order at the time
+  // of the click. Resolve it before replacing that tree. If a different
+  // set of peers was visible then, Open must verify that projection first.
+  const windowAt = (primary: string, at: number) => {
+    const index = panes.primary.indexOf(primary);
+    for (const old of prior.toReversed()) {
+      if (!old.tree || old.order >= at || old.mask.includes(index)) continue;
+      if (JSON.stringify(old.mask) !== mask) return undefined;
+      const before = trees.get(old.key);
+      if (before) return before.find((id) => (panes.origins.get(id) ?? id) === primary);
     }
-    saveChoice(blanks.ids.indexOf(launch), order, undefined, {
-      hidden: allHidden.hidden,
-      hash: blanks.hash,
-    });
+    return undefined;
+  };
+  if (launch || (!choice && rearranged && trees.size)) {
+    // Pending clicks use one rank among launches, independent of which
+    // other sessions have replied. Keep their original activation order.
+    const all = visiblePanes(panes, () => undefined);
+    const blanks = await all.projection;
+    const clicks = prior.filter(
+      (old) =>
+        old.hash === blanks.hash &&
+        JSON.stringify(old.mask) === JSON.stringify(all.hidden) &&
+        !old.tree &&
+        !old.groups.length &&
+        rank(old.focus) &&
+        blanks.ids[old.focus],
+    );
+    const saved = clicks.at(-1);
+    if (launch) {
+      for (const old of clicks) delete ratios[old.key];
+      selected = windowAt(launch, order);
+      if (!selected)
+        saveChoice(blanks.ids.indexOf(launch), order, undefined, {
+          hidden: all.hidden,
+          hash: blanks.hash,
+        });
+    } else if (saved && rank(saved.focus)) {
+      const bound = windowAt(blanks.ids[saved.focus]!, saved.order);
+      if (bound) {
+        delete ratios[saved.key];
+        if (!lastChoice || saved.order > lastChoice.order)
+          lastChoice = { ...saved, focus: ids.indexOf(bound) };
+      }
+    }
   }
   if (rearranged || (selected && !edited.size)) {
     for (const old of matching) {
-      if (old.tree ? rearranged : selected && !old.groups.length) delete ratios[old.key];
+      if (old.tree ? rearranged : !old.groups.length) delete ratios[old.key];
     }
     // Layout commands preserve the provisional pane in the UI. Only a
     // deliberate selection may override an earlier choice or saved focus.
@@ -460,7 +502,7 @@ async function captureEdits(tab: Tab, waiting: PendingLayout, windowKey: WindowK
   }
   // Replacing a resize or tree carrying a choice must neither erase that
   // choice nor promote it past a newer choice from another projection.
-  if (!selected && !launch && typeof lastChoice?.focus === "number" && !ratios[lastChoice.key])
+  if (!choice && typeof lastChoice?.focus === "number" && !ratios[lastChoice.key])
     saveChoice(lastChoice.focus, lastChoice.order);
   // The native workspace validator discards *all* records above this bound.
   if (Object.keys(ratios).length > 30)
@@ -685,7 +727,7 @@ export class PaneRatios {
       if (waiting) {
         if (waiting.choice || waiting.rearranged || waiting.edited.size) {
           partial.push(
-            captureEdits(tab, waiting, windowKey).then((ratios) => {
+            captureEdits(tab, waiting, windowKey, opening).then((ratios) => {
               copy.windowRatios = ratios;
             }),
           );
