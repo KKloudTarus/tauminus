@@ -7,7 +7,8 @@ use super::*;
 use crate::inventory::{MAX_OUTPUT, RuntimeState};
 use crate::ports::ExecRequest;
 use crate::state::StateError;
-use tauminus_domain::preflight::TmuxPackage;
+use tauminus_domain::agent_release;
+use tauminus_domain::preflight::{LatestRelease, TmuxPackage};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Update {
@@ -106,9 +107,71 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
             ));
         }
         // A CLI whose package was not identified keeps only its path as the source.
+        // Only a read from the check that found this copy applies: a copy found since, by a
+        // connect check, has not been compared with any release yet.
+        if row.status == S::Installed
+            && let Some(latest) = inventory.agent_latest.get(id)
+            && probe.is_some_and(|p| p.checked_ms == latest.checked_ms)
+        {
+            newest_release(&mut row, latest);
+        }
         return row;
     }
     tmux_dependency(inventory, row)
+}
+
+/// What each CLI keeps of the registry's answer: a copy on its own channel (Nix store,
+/// Homebrew formula) keeps nothing, and its earlier read is dropped.
+fn latest_releases(
+    answers: Vec<(&'static str, Result<String, String>)>,
+    facts: Option<&HostFacts>,
+    at: i64,
+) -> Vec<(String, Option<LatestRelease>)> {
+    answers
+        .into_iter()
+        .map(|(cli, answer)| {
+            let source = facts
+                .and_then(|f| f.agent_sources.get(cli))
+                .map(|(_, layout)| layout.as_str());
+            if agent_release::package_for(cli, source).is_none() {
+                return (cli.to_owned(), None);
+            }
+            let (version, failed) = match answer.as_deref().map(agent_release::release) {
+                Ok(Some(version)) => (Some(version.to_owned()), None),
+                Ok(None) => (None, Some("the registry gave no plain version".to_owned())),
+                Err(why) => (None, Some(why.to_owned())),
+            };
+            let read = LatestRelease {
+                version,
+                failed,
+                checked_ms: at,
+            };
+            (cli.to_owned(), Some(read))
+        })
+        .collect()
+}
+
+/// An installed CLI against the newest release its registry named at the last check.
+fn newest_release(row: &mut HostDependency, latest: &LatestRelease) {
+    use std::cmp::Ordering;
+    if let Some(newest) = &latest.version {
+        let standing = row
+            .version
+            .as_deref()
+            .and_then(|have| agent_release::compare(have, newest));
+        // Newer than the registry's newest is not proof of being current: it stays
+        // Installed, so a wrong answer never reads as reassurance.
+        match standing {
+            Some(Ordering::Less) => {
+                row.status = DependencyStatus::UpdateAvailable;
+                row.available_version = Some(newest.clone());
+            }
+            Some(Ordering::Equal) => row.status = DependencyStatus::UpToDate,
+            Some(Ordering::Greater) | None => {}
+        }
+    } else if let Some(why) = &latest.failed {
+        row.reason = Some(format!("Could not read the newest release: {why}."));
+    }
 }
 
 fn tmux_dependency(inventory: &HostInventory, mut row: HostDependency) -> HostDependency {
@@ -400,11 +463,19 @@ impl HostInstalls {
         if lease.binding != attempted {
             return Err(Refusal::HostChanged);
         }
-        let result = if lease.family == OsFamily::Posix {
-            self.read_facts(host, &lease).await
-        } else {
-            Err(Refusal::NoMethod)
+        let facts = async {
+            if lease.family == OsFamily::Posix {
+                self.read_facts(host, &lease).await
+            } else {
+                Err(Refusal::NoMethod)
+            }
         };
+        let (result, answers) = tokio::join!(facts, self.npm_answers());
+        // A Posix host whose facts could not be read keeps its last reads: its install
+        // sources, and so which answers apply, are unknown this time.
+        let releases = answers
+            .filter(|_| lease.family != OsFamily::Posix || result.is_ok())
+            .map(|answers| latest_releases(answers, result.as_ref().ok(), at));
         let probe_server = result.as_ref().is_ok_and(|facts| !facts.tmux.is_empty());
         let server = if probe_server {
             run::checked_server(host, &lease).await
@@ -424,6 +495,13 @@ impl HostInstalls {
                         .as_ref()
                         .and_then(|p| p.server_version.clone());
                     record_package(inventory, &result, at);
+                    for (cli, read) in releases.iter().flatten() {
+                        if let Some(read) = read {
+                            inventory.agent_latest.insert(cli.clone(), read.clone());
+                        } else {
+                            inventory.agent_latest.remove(cli);
+                        }
+                    }
                     if let Some(package) = inventory.tmux_package.as_mut() {
                         if let Some(server) = &server {
                             package.server_version = server.running().map(str::to_owned);
@@ -440,6 +518,24 @@ impl HostInstalls {
             .await
             .map(|(inventory, _)| inventory)
             .map_err(|_| Refusal::ProbeFailed)
+    }
+
+    /// The newest release of every agent CLI's npm package, asked of all four on every
+    /// check, whatever the host has, so the requests never tell which CLIs it has. They
+    /// need nothing from the host, so they run while it is read. `None` when no registry
+    /// is wired.
+    async fn npm_answers(&self) -> Option<Vec<(&'static str, Result<String, String>)>> {
+        let registry = self.releases.as_deref()?;
+        let ask = |cli: &'static str| async move {
+            let answer = match agent_release::package_for(cli, None) {
+                Some(package) => registry.latest(&package).await,
+                None => Err("no package".to_owned()),
+            };
+            (cli, answer)
+        };
+        let [claude, codex, opencode, gemini] = agent_release::AGENT_CLIS;
+        let (a, b, c, d) = tokio::join!(ask(claude), ask(codex), ask(opencode), ask(gemini));
+        Some(vec![a, b, c, d])
     }
 
     pub(super) async fn review_update(

@@ -474,8 +474,9 @@ for agent in claude codex opencode gemini; do
         case "$p" in *[[:space:][:cntrl:]]*) break;; esac
         if resolve "$p"; then
           case "$RES" in
-            /nix/store/*/bin/"$agent") rec "$agent" "$p" 'Nix store';;
-            /opt/homebrew/Cellar/"$agent"/*/bin/"$agent"|/usr/local/Cellar/"$agent"/*/bin/"$agent") rec "$agent" "$p" 'Homebrew Cellar';;
+            # A store's own copy first: a Node package it wraps follows the store, not npm.
+            /nix/store/*) rec "$agent" "$p" 'Nix store';;
+            /opt/homebrew/Cellar/*|/usr/local/Cellar/*|/home/linuxbrew/.linuxbrew/Cellar/*) rec "$agent" "$p" 'Homebrew Cellar';;
             */node_modules/@openai/codex/bin/codex.js|*/node_modules/@anthropic-ai/claude-code/cli.js|*/node_modules/@google/gemini-cli/dist/index.js|*/node_modules/opencode-ai/bin/opencode) rec "$agent" "$p" 'Node package';;
           esac
         fi

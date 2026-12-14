@@ -119,10 +119,21 @@ pub struct TmuxPackage {
     pub checked_ms: i64,
 }
 
+/// The newest release a public registry named for an agent CLI at the last
+/// dependency check, or why it could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LatestRelease {
+    pub version: Option<String>,
+    pub failed: Option<String>,
+    pub checked_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostInventory {
     /// The discovered executable path and its package layout, keyed by CLI name.
     pub agent_sources: std::collections::BTreeMap<String, (String, String)>,
+    /// The newest release of each agent CLI's package, keyed by CLI name.
+    pub agent_latest: std::collections::BTreeMap<String, LatestRelease>,
     pub tmux_package: Option<TmuxPackage>,
     pub probes: Vec<ProbeResult>,
     /// An executable selected from a successful shell discovery.
