@@ -811,7 +811,7 @@ leaving the measured baseline over budget. On all three runs the 65th
 agent attachment and PTY open returned their cap reasons, all original
 stream IDs survived, and all 500 detached records stayed in the list.
 Bench warns on these two known misses and records them under `expected_misses`
-in `session-load.json`. If either budget passes, Bench fails so its #223
+in `session-load.json`. If either budget passes, Bench fails so its #798
 exemption can be removed. Fixture, sampling and latency failures remain fatal.
 
 #### Results from the Linux PTY reader and screen changes
