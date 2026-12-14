@@ -587,14 +587,14 @@ export class TerminalFind {
     const term = this.#term;
     if (!this.#attached) {
       if (this.#anchor) {
-        const screen = term.buffer.active.type;
+        // xterm resizes both buffers, even while a full-screen program
+        // has temporarily switched away from the one holding the match.
+        const screen = term.buffer.active;
         this.#subscriptions = [
           term.onWriteParsed(() => {
-            if (term.buffer.active.type === screen) this.#rebaseAnchor();
+            if (term.buffer.active.type === screen.type) this.#rebaseAnchor();
           }),
-          term.onResize(() => {
-            if (term.buffer.active.type === screen) this.#resizeAnchor();
-          }),
+          term.onResize(() => this.#resizeAnchor(screen)),
         ];
       }
       return;
@@ -619,10 +619,9 @@ export class TerminalFind {
   }
 
   /** Track each change of grid, even if a drag ends at the original width. */
-  #resizeAnchor(): void {
+  #resizeAnchor(buffer: IndexBuffer = this.#term.buffer.active): void {
     const anchor = this.#anchor;
     if (anchor && anchor.cols !== undefined && anchor.cols !== this.#term.cols) {
-      const buffer = this.#term.buffer.active;
       const cursor = buffer.baseY + buffer.cursorY;
       if (
         !anchor.marker.isDisposed &&
@@ -633,7 +632,9 @@ export class TerminalFind {
         // but clipping a preceding row can shorten the wrapped prefix.
         if (anchor.row && this.#term.cols < anchor.cols) anchor.start = undefined;
         anchor.cols = this.#term.cols;
-        this.#refreshTail();
+        // New markers can only be registered on the active buffer.
+        // The write that restores this screen refreshes its tail.
+        if (buffer.type === this.#term.buffer.active.type) this.#refreshTail();
       } else {
         // Reflow can move text between rows even on a drag back to the
         // original width. Only a fresh search restores row coordinates.

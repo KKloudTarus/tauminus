@@ -4600,26 +4600,35 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     return cells;
   };
   let tail: { after: IMarker; cells: number } | undefined;
-  const feed = term.onLineFeed(() => {
-    if (term.buffer.active.type !== "normal") return;
-    feed.dispose();
-    const next = buffer.baseY + buffer.cursorY;
-    if (physical.isDisposed) return;
-    // A prompt can fill the last cell, or leave one cell before a wide
-    // glyph. At OSC 133 B the command has not wrapped yet. Once printed,
-    // keep its physical marker on the first command cell before a trim.
+  // At OSC 133 B the next glyph may still wrap, including a wide glyph
+  // with one cell left. Soft wraps don't emit a line feed. Resolve the
+  // cell on the write that prints it, before a resize clips the prefix.
+  const followWrap = () => {
     if (
+      term.buffer.active.type === "normal" &&
+      !physical.isDisposed &&
       column >= cols - 1 &&
       buffer.getLine(physical.line + 1)?.isWrapped &&
       column >= width(physical.line)
     ) {
-      const wrapped = term.registerMarker(physical.line + 1 - next);
+      const wrapped = term.registerMarker(physical.line + 1 - (buffer.baseY + buffer.cursorY));
       if (wrapped) {
+        pending?.dispose();
         if (physical !== origin) physical.dispose();
         physical = wrapped;
         column = 0;
       }
     }
+  };
+  const pending = column >= cols - 1 ? term.onWriteParsed(followWrap) : undefined;
+  const feed = term.onLineFeed(() => {
+    if (term.buffer.active.type !== "normal") return;
+    feed.dispose();
+    pending?.dispose();
+    if (physical.isDisposed) return;
+    // A hard break in the same write arrives before onWriteParsed.
+    followWrap();
+    const next = buffer.baseY + buffer.cursorY;
     const cells = cellsUntil(physical.line, next);
     if (cells === undefined || cells < column) return;
     const after = term.registerMarker(0);
@@ -4684,6 +4693,7 @@ function markBlockCell(term: Terminal): LineMarker | undefined {
     },
     dispose() {
       feed.dispose();
+      pending?.dispose();
       tail?.after.dispose();
       origin.dispose();
       if (origin !== physical) physical.dispose();
