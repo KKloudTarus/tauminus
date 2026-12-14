@@ -85,12 +85,14 @@
 [data-pane-id]:has([data-pane-controls] button) .tm-find {
   --tm-find-right: 64px;
 }
-/* Keep badges beside the pane buttons at either end of the terminal. */
+/* A split's live Broadcast badge already leaves room for REC on its right.
+   Otherwise keep REC beside the pane buttons, even after Escape. */
 [data-pane-id]:has([data-pane-controls] button):has(.tm-find)
-  > [data-block-obstacle]:not([data-pane-controls]),
-[data-pane-id]:has([data-pane-controls] button)
-  .tm-terminal-view:has(.tm-find)
-  > :is([data-recording], [data-connecting]) {
+  > [data-block-obstacle]:not([data-pane-controls], .broadcast-live),
+[data-pane-id]:has([data-pane-controls] button) .tm-terminal-view:has(.tm-find) > [data-connecting],
+[data-pane-id]:has([data-pane-controls] button):not(:has(> .broadcast-live))
+  .tm-terminal-view
+  > [data-recording] {
   right: 64px;
 }
 [data-pane-id]:has(.tm-find[data-dodge-controls="true"]) > [data-block-obstacle],
@@ -105,7 +107,7 @@
 .tm-terminal-view:has([data-connecting]) .tm-find {
   --tm-find-top: 40px;
 }
-/* REC shows at 8 px, or below the Broadcast badge at 36 px; 16 px tall. */
+/* REC shows at 8 px, or at 36 px while broadcasting. */
 .tm-terminal-view:has([data-recording]) .tm-find {
   --tm-find-top: 30px;
 }

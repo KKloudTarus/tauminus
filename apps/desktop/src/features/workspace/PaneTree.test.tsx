@@ -194,11 +194,49 @@ async function hoverCopy(toolbar: Locator, name: string) {
   expect(buttonAtCenter(button.element())).toBe(button.element());
 }
 
+const activeRecording = {
+  id: "r1",
+  title: "test",
+  host: null,
+  project: null,
+  session: null,
+  startedMs: null,
+  durationMs: null,
+  bytes: null,
+  truncated: false,
+  complete: false,
+};
+
+function checkOverlays(pane: Element, overlays: Element[]) {
+  const bounds = pane.getBoundingClientRect();
+  for (const [index, item] of overlays.entries()) {
+    const rect = item.getBoundingClientRect();
+    expect(rect.height).toBeGreaterThan(0);
+    expect(rect.width).toBeGreaterThan(0);
+    expect(rect.top).toBeGreaterThanOrEqual(bounds.top);
+    expect(rect.bottom).toBeLessThanOrEqual(bounds.bottom);
+    expect(rect.left).toBeGreaterThanOrEqual(bounds.left);
+    expect(rect.right).toBeLessThanOrEqual(bounds.right);
+    for (const other of overlays.slice(index + 1)) {
+      const box = other.getBoundingClientRect();
+      expect(
+        rect.right <= box.left ||
+          rect.left >= box.right ||
+          rect.bottom <= box.top ||
+          rect.top >= box.bottom,
+      ).toBe(true);
+    }
+  }
+}
+
 describe("the look of a split", () => {
   it.each([
     { name: "Maximize pane", atStart: false, both: false },
     { name: "Close pane", atStart: false, both: false },
     { name: "Broadcast", atStart: false, both: false },
+    { name: "REC", atStart: false, both: false },
+    { name: "Broadcast", atStart: false, both: true },
+    { name: "REC", atStart: false, both: true },
     { name: "Maximize pane", atStart: true, both: false },
     { name: "Close pane", atStart: true, both: false },
     { name: "Broadcast", atStart: true, both: false },
@@ -216,20 +254,7 @@ describe("the look of a split", () => {
       if (name === "Broadcast" || both) app.terminalInput.broadcast.set(ids);
       const pane = section(left);
       const controller = app.workspace.terminal(left)!;
-      if (name === "REC" || both) {
-        controller.setRecording({
-          id: "r1",
-          title: "test",
-          host: null,
-          project: null,
-          session: null,
-          startedMs: null,
-          durationMs: null,
-          bytes: null,
-          truncated: false,
-          complete: false,
-        });
-      }
+      if (name === "REC" || both) controller.setRecording(activeRecording);
       const term = controller.terminal;
       const controls = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
       const buttons = Array.from(controls.querySelectorAll("button"));
@@ -254,8 +279,9 @@ describe("the look of a split", () => {
       // Use the left edge of Broadcast, outside both buttons.
       const x = box.left + (name === "Broadcast" ? cell.width : box.width / 2);
       const col = Math.min(term.cols - 1, Math.floor((x - grid.left) / cell.width));
-      // With both badges REC is below Broadcast.
-      const row = atStart ? Math.max(0, Math.floor((box.top - grid.top) / cell.height)) : term.rows;
+      // Broadcast can sit below the buttons. Target its actual row at either scroll position.
+      const start = atStart ? 0 : term.rows;
+      const row = start + Math.max(0, Math.floor((box.top - grid.top) / cell.height));
       const buffer = term.buffer.active;
       const badges = [
         ...pane.querySelectorAll('[data-testid="broadcast-badge"], [data-recording]'),
@@ -285,15 +311,15 @@ describe("the look of a split", () => {
         .getPropertyValue("--terminal-find-active")
         .trim();
       const cover = () => {
-        term.scrollToLine(atStart ? 0 : row);
+        term.scrollToLine(start);
         visible();
-        expect(buffer.viewportY).toBe(atStart ? 0 : row);
+        expect(buffer.viewportY).toBe(start);
         expect(buffer.getLine(row)?.getCell(col)?.getChars()).toBe("Q");
         expect(intersects(target)).toBe(true);
         // The exposed edge of Broadcast isolates badge occlusion from the buttons.
         expect(name === "Broadcast" && intersects(controls)).toBe(false);
       };
-      const covered = async (line = row, column = col) =>
+      const covered = async (line = row, column = col, label = "1 of 1") =>
         vi.waitFor(() => {
           visible();
           expect(document.activeElement).toBe(pane.querySelector(".tm-find-input"));
@@ -301,28 +327,22 @@ describe("the look of a split", () => {
             ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
           )?.[0];
           expect(hit).toMatchObject({ x: column, width: 1, marker: { line } });
+          const index = drawn.mock.calls.findIndex(([d]) => d === hit);
+          const paint = drawn.mock.results[index]?.value?.element?.getBoundingClientRect();
+          if (!paint) throw new Error("The active cell has not rendered");
+          expect(Math.round((paint.left - grid.left) / cell.width)).toBe(column);
+          expect(paint.top).toBeCloseTo(grid.top + (line - buffer.viewportY) * cell.height, 0);
           expect(buffer.getLine(line)?.getCell(column)?.getChars()).toBe("Q");
           expect(line - buffer.viewportY).toBeGreaterThanOrEqual(0);
           expect(line - buffer.viewportY).toBeLessThan(term.rows);
           const bar = pane.querySelector(".tm-find")!;
+          expect(bar.querySelector(".tm-find-count")?.textContent).toBe(label);
+          expect(bar.querySelector("output")?.textContent).toBe(label);
           expect(bar.getBoundingClientRect().right).toBeLessThanOrEqual(
             controls.getBoundingClientRect().left,
           );
           const overlays = [controls, bar, ...badges];
-          for (const [index, item] of overlays.entries()) {
-            const rect = item.getBoundingClientRect();
-            expect(rect.height).toBeGreaterThan(0);
-            expect(rect.bottom).toBeLessThanOrEqual(pane.getBoundingClientRect().bottom);
-            for (const other of overlays.slice(index + 1)) {
-              const bounds = other.getBoundingClientRect();
-              expect(
-                rect.right <= bounds.left ||
-                  rect.left >= bounds.right ||
-                  rect.bottom <= bounds.top ||
-                  rect.top >= bounds.bottom,
-              ).toBe(true);
-            }
-          }
+          checkOverlays(pane, overlays);
           return overlays.some((item) => intersects(item, line, column));
         });
       cover();
@@ -331,7 +351,18 @@ describe("the look of a split", () => {
       if (!atStart) cover();
       await userEvent.keyboard("{F3}");
       expect({ onOpen, onF3: await covered() }).toEqual({ onOpen: false, onF3: false });
-      if (!atStart) return;
+      const close = async () => {
+        await userEvent.keyboard("{Escape}");
+        await vi.waitFor(() => {
+          expect(pane.querySelector(".tm-find")).toBeNull();
+          visible();
+          checkOverlays(pane, [controls, ...badges]);
+          for (const [item, rect] of resting) {
+            expect(item.getBoundingClientRect()).toMatchObject({ left: rect.left, top: rect.top });
+          }
+        });
+      };
+      if (!atStart) return close();
       // Put a second hit under the displaced controls, then step there and back.
       const moved = target.getBoundingClientRect();
       const nextCol = Math.min(
@@ -349,16 +380,90 @@ describe("the look of a split", () => {
       );
       await vi.waitFor(() => expect(controller.find.state.count).toBe(2));
       await userEvent.keyboard("{F3}");
-      expect(await covered(next, nextCol)).toBe(false);
+      expect(await covered(next, nextCol, "2 of 2")).toBe(false);
       await userEvent.keyboard("{F3}");
-      expect(await covered()).toBe(false);
-      await userEvent.keyboard("{Escape}");
-      await vi.waitFor(() => expect(pane.querySelector(".tm-find")).toBeNull());
-      visible();
-      for (const [item, rect] of resting) {
-        expect(item.getBoundingClientRect()).toMatchObject({ left: rect.left, top: rect.top });
-      }
+      expect(await covered(row, col, "1 of 2")).toBe(false);
+      await close();
       expect(intersects(target)).toBe(true);
+    },
+  );
+
+  it.each(["Broadcast", "REC", "both"])(
+    "keeps row zero and the command toolbar clear with %s through Find and Escape (#910)",
+    async (badge) => {
+      const { app } = await opened();
+      await split(app, "row");
+      const ids = paneIds(tab(app).root);
+      const left = ids[0]!;
+      app.workspace.focusPane(left);
+      const pane = section(left);
+      const controller = app.workspace.terminal(left)!;
+      if (badge !== "REC") app.terminalInput.broadcast.set(ids);
+      if (badge !== "Broadcast") controller.setRecording(activeRecording);
+      await document.fonts.ready;
+      const term = controller.terminal;
+      const grid = pane.querySelector(".xterm-screen")!;
+      const controls = pane.querySelector("[data-pane-controls]")!;
+      const marked = "\u001b]133;A\u0007$ \u001b]133;B\u0007";
+      await new Promise<void>((done) =>
+        term.write(
+          "\u001bc" + marked + "echo Q\r\n\u001b]133;C\u0007Q\r\n\u001b]133;D;0\u0007" + marked,
+          done,
+        ),
+      );
+      const cells = grid.getBoundingClientRect();
+      grid.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: cells.left + 5,
+          clientY: cells.top + controller.cellSize().height / 2,
+        }),
+      );
+      const drawn = vi.spyOn(term, "registerDecoration");
+      const active = getComputedStyle(term.element!)
+        .getPropertyValue("--terminal-find-active")
+        .trim();
+      const toolbarOverlays = () => {
+        const toolbar = pane.querySelector(".tm-block-bar")!;
+        const badges = [
+          ...pane.querySelectorAll('[data-testid="broadcast-badge"], [data-recording]'),
+        ];
+        expect(badges).toHaveLength(badge === "both" ? 2 : 1);
+        expect(getComputedStyle(controls).opacity).toBe("1");
+        for (const name of ["Copy command", "Copy output", "Maximize pane", "Close pane"]) {
+          const button = pane.querySelector('button[aria-label="' + name + '"]')!;
+          expect(buttonAtCenter(button)).toBe(button);
+        }
+        return [controls, ...badges, toolbar];
+      };
+      const check = (row: number) =>
+        vi.waitFor(() => {
+          const bar = pane.querySelector(".tm-find")!;
+          const label = row + 1 + " of 2";
+          expect(bar.querySelector(".tm-find-count")?.textContent).toBe(label);
+          expect(bar.querySelector("output")?.textContent).toBe(label);
+          const index = drawn.mock.calls.findIndex(
+            ([d]) => !d.marker.isDisposed && d.backgroundColor === active,
+          );
+          expect(drawn.mock.calls[index]?.[0]).toMatchObject({
+            x: row === 0 ? 7 : 0,
+            marker: { line: row },
+          });
+          const paint = drawn.mock.results[index]?.value?.element;
+          if (!paint) throw new Error("Waiting for the active cell");
+          checkOverlays(pane, [...toolbarOverlays(), bar, paint]);
+        });
+      controller.find.open("Q");
+      await check(0);
+      await userEvent.keyboard("{F3}");
+      await check(1);
+      await userEvent.keyboard("{F3}");
+      await check(0);
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => {
+        expect(pane.querySelector(".tm-find")).toBeNull();
+        checkOverlays(pane, toolbarOverlays());
+      });
     },
   );
 
