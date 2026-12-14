@@ -3181,6 +3181,44 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
     }
 
+    /// The layout the read names for an agent CLI at the resolved path `res`, by the script's
+    /// own `case`, run alone.
+    #[cfg(unix)]
+    fn layout_of(res: &str) -> String {
+        let start = PACKAGE_SH.find("          case \"$RES\" in").unwrap();
+        let end = start + PACKAGE_SH[start..].find("          esac").unwrap() + 14;
+        let script = format!(
+            "rec() {{ printf '%s' \"$3\"; }}\nagent=gemini\np=/usr/local/bin/gemini\nRES='{res}'\n{}\n",
+            &PACKAGE_SH[start..end]
+        );
+        Sandbox::new("agent-layout").run(&script)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_wrapped_node_cli_is_classed_by_its_store_not_by_npm() {
+        let node = "lib/node_modules/@google/gemini-cli/dist/index.js";
+        for (res, layout) in [
+            (
+                format!("/opt/homebrew/Cellar/gemini-cli/0.73.0/libexec/{node}"),
+                "Homebrew Cellar",
+            ),
+            (
+                format!("/home/linuxbrew/.linuxbrew/Cellar/gemini-cli/1/libexec/{node}"),
+                "Homebrew Cellar",
+            ),
+            (
+                format!("/nix/store/abc-gemini-cli-0.73.0/{node}"),
+                "Nix store",
+            ),
+            (format!("/usr/{node}"), "Node package"),
+            (format!("/opt/homebrew/{node}"), "Node package"),
+            ("/opt/homebrew/Caskroom/gemini/1/gemini".to_owned(), ""),
+        ] {
+            assert_eq!(layout_of(&res), layout, "{res}");
+        }
+    }
+
     #[cfg(unix)]
     fn read_of(box_: &Sandbox) -> HostFacts {
         let output = box_.run(&sandboxed(&script()));

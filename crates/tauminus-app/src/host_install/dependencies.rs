@@ -151,6 +151,21 @@ fn latest_releases(
         .collect()
 }
 
+/// Stores this check's reads: a CLI's read replaces its earlier one, and a CLI that gets
+/// none (its own channel) loses the earlier one. No reads (`None`) change nothing.
+fn record_releases(
+    inventory: &mut HostInventory,
+    releases: Option<&[(String, Option<LatestRelease>)]>,
+) {
+    for (cli, read) in releases.into_iter().flatten() {
+        if let Some(read) = read {
+            inventory.agent_latest.insert(cli.clone(), read.clone());
+        } else {
+            inventory.agent_latest.remove(cli);
+        }
+    }
+}
+
 /// An installed CLI against the newest release its registry named at the last check.
 fn newest_release(row: &mut HostDependency, latest: &LatestRelease) {
     use std::cmp::Ordering;
@@ -471,8 +486,9 @@ impl HostInstalls {
             }
         };
         let (result, answers) = tokio::join!(facts, self.npm_answers());
-        // A Posix host whose facts could not be read keeps its last reads: its install
-        // sources, and so which answers apply, are unknown this time.
+        // A Posix host whose facts could not be read stores nothing of this check's reads:
+        // its install sources, and so which answers apply, are unknown. The earlier reads
+        // stay stored but no longer match a probe, so no row uses them.
         let releases = answers
             .filter(|_| lease.family != OsFamily::Posix || result.is_ok())
             .map(|answers| latest_releases(answers, result.as_ref().ok(), at));
@@ -495,13 +511,7 @@ impl HostInstalls {
                         .as_ref()
                         .and_then(|p| p.server_version.clone());
                     record_package(inventory, &result, at);
-                    for (cli, read) in releases.iter().flatten() {
-                        if let Some(read) = read {
-                            inventory.agent_latest.insert(cli.clone(), read.clone());
-                        } else {
-                            inventory.agent_latest.remove(cli);
-                        }
-                    }
+                    record_releases(inventory, releases.as_deref());
                     if let Some(package) = inventory.tmux_package.as_mut() {
                         if let Some(server) = &server {
                             package.server_version = server.running().map(str::to_owned);
