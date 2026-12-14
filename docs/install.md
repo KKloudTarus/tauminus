@@ -68,8 +68,10 @@ SSH host:
 | Gemini CLI | `gemini` |
 | Custom command | the executable you set |
 
-Supervised Codex needs a Codex release Tauminus has checked: v0.1.0 accepts
-Codex 0.149.0 to 0.175.0. On a saved host, agents run in supervised mode only.
+Supervised Codex needs a Codex release Tauminus has checked. On Linux, macOS
+and SSH hosts, v0.1.0 accepts Codex 0.149.0 to 0.175.0; the list is in
+[ADR 0045](adr/0045-guard-helper.md). On This computer under Windows x64, it
+accepts Codex 0.175.0 only. On a saved host, agents run in supervised mode only.
 Full access is available on This computer only, after you confirm it in a
 system dialog.
 
