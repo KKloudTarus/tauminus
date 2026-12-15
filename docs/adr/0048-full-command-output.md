@@ -56,8 +56,9 @@ with no room left goes at the end.
 Bytes a batch ends with that may yet begin a mark, or the ST of a mark the
 batch ended with an ESC, wait for the next batch to decide them (at most a
 mark's longest payload, 4 KiB): a mark split between batches is never kept
-as output. A sequence that outgrows that goes as output, as the view shows
-it.
+as output, and one inside a command's output, which is output, keeps its ST
+however it is split. A sequence that outgrows that goes as output, as the
+view shows it.
 
 ### One writer thread, never waited on
 
@@ -128,7 +129,9 @@ retention is given before the writer starts, so its first prune keeps to it;
 settings that would not read prune nothing. Forgetting
 history deletes the outputs its commands name: the deleting statement itself
 returns them (`DELETE … RETURNING`), so none is missed, and they are deleted
-on the forget's blocking thread, not the writer. After each history prune, a
+on the forget's blocking thread, not the writer, once the writer has written
+everything queued before the forget: an output that left its pane's table may
+still have its file to make. After each history prune, a
 file no command names and over an hour old is deleted; no such sweep runs
 while a command naming an output waits in `history.pending` with the vault
 open, until the next unlock imports it. "Delete all full
@@ -173,9 +176,13 @@ left out said in place. The search checks the files of its own hits, one
 look each, not the folder. The viewer draws the records in a read-only
 xterm.js at the width the command ran at, writing at most 2 MiB ahead of the
 parser and resizing only once the output before a size is drawn. A long
-output is drawn one part at a time, each ending at a line end after 10,000
-lines or 1 MiB, so its first lines are never pushed out of the scrollback;
-Find goes on to the next part that has the text. Find, Copy
+output is drawn one part at a time, so its first lines are never pushed out
+of the scrollback. Parts are measured in the rows the output wraps to at its
+width, counted high (a character past ASCII as two columns, an escape as a
+row it may scroll): a part ends at a line end after 10,000 rows or 1 MiB, and
+inside a line after 40,000 rows or 2 MiB. A new width starts a new part, so
+no part reflows past its rows. Find goes on to the next part that has the
+text. Find, Copy
 (up to 32 MiB of text) and Save as text or terminal log work from there.
 Save downloads the file as Session logs saves a recording, with no native
 save dialog, so it needs no new capability.
