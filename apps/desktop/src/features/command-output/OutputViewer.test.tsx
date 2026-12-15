@@ -8,6 +8,7 @@ import { render } from "vitest-browser-react";
 import "@/app/styles.css";
 import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import { FinderCore } from "@/features/terminal/find-worker-core.ts";
+import type { FoundPage } from "@/features/terminal/find.ts";
 import {
   type CommandOutputsClient,
   type FullOutputSpec,
@@ -261,8 +262,23 @@ function recordsOf(text: string, cols: number): Uint8Array<ArrayBuffer>[] {
   return records;
 }
 
+/** The pane's find worker's code in this thread, and each search's answer. */
+function answering(): { runner: MakeRunner; answers: FoundPage[] } {
+  const core = new FinderCore();
+  const answers: FoundPage[] = [];
+  const runner: MakeRunner = (reply) => ({
+    post: (message) =>
+      core.handle(message, (answer) => {
+        if (answer.type === "found") answers.push(answer);
+        reply(answer);
+      }),
+    terminate: () => {},
+  });
+  return { runner, answers };
+}
+
 /** The viewer over `records`, and the text of the rows it shows. */
-async function viewing(records: Uint8Array<ArrayBuffer>[]) {
+async function viewing(records: Uint8Array<ArrayBuffer>[], findRunner?: MakeRunner) {
   const screen = await render(
     <OutputViewer
       client={client({
@@ -276,6 +292,7 @@ async function viewing(records: Uint8Array<ArrayBuffer>[]) {
       copy={async () => {}}
       onUnlock={() => {}}
       onClose={() => {}}
+      {...(findRunner ? { findRunner } : {})}
     />,
   );
   const rows = () => screen.container.ownerDocument.querySelector(".xterm-rows")?.textContent ?? "";
@@ -379,21 +396,32 @@ it("restores a cursor saved in an earlier part as the terminal did", async () =>
   // Saved on the row before the last of the first part. The second part
   // writes UNIQUE on the bottom row and restores the cursor to the row
   // above it for xxxxxx: on the wrong row, xxxxxx would overwrite UNIQUE.
+  const { runner, answers } = answering();
   const rows = await viewing(
     recordsOf(
       `${"\r\n".repeat(9_999)}\u001b7\r\n\u001b[10;1HUNIQUE\u001b8xxxxxx${"\r\n".repeat(10_001)}END\r\n`,
       32,
     ),
+    runner,
   );
   const field = page.getByRole("searchbox", { name: "Find in output" });
   await expect.element(field).toHaveFocus();
   await expect.element(page.getByText(/part 1 of 3$/u)).toBeVisible();
-  // Drawn on from the part before.
+  // Drawn on from the part before: searched in the first part, then found
+  // in the second.
   await field.fill("unique");
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
   await expect.poll(rows).toContain("UNIQUE");
-  expect(said()).not.toBe("No match");
+  await expect.poll(() => answers.length).toBe(2);
+  const unique = answers[1]?.currentHit?.line ?? -1;
+  expect(unique).toBeGreaterThan(0);
+  // xxxxxx is on the row above the part's first, which the part wrote over.
+  await field.fill("xxxxxx");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => answers.length).toBe(3);
+  expect(answers[2]?.currentHit?.line).toBe(unique - 1);
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
   // Drawn anew, after the part before it is read again.
   await page.getByRole("button", { name: "Later part" }).click();
   await expect.element(page.getByText(/part 3 of 3$/u)).toBeVisible();
@@ -402,7 +430,31 @@ it("restores a cursor saved in an earlier part as the terminal did", async () =>
   await expect.poll(rows).toContain("UNIQUE");
   await field.fill("unique");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("UNIQUE");
+  await expect.poll(() => answers.length).toBe(4);
+  expect(answers[3]?.currentHit?.line).toBe(unique);
+  await field.fill("xxxxxx");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => answers.length).toBe(5);
+  expect(answers[4]?.currentHit?.line).toBe(unique - 1);
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  expect(said()).not.toBe("No match");
+});
+
+it("leaves out of a part's Find the rows before it that the part did not write", async () => {
+  // EARLIER ends the first part and is on the screen as the second begins;
+  // the second writes nothing over it.
+  const rows = await viewing(
+    recordsOf(`${"\r\n".repeat(9_999)}EARLIER\r\n${"\r\n".repeat(10_001)}END\r\n`, 32),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await page.getByRole("button", { name: "Later part" }).click();
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  await field.fill("earlier");
+  await userEvent.keyboard("{Enter}");
+  // Found in the part that wrote it, not in the second.
+  await expect.element(page.getByText(/part 1 of 3$/u)).toBeVisible();
+  await expect.poll(rows).toContain("EARLIER");
   expect(said()).not.toBe("No match");
 });
 

@@ -104,8 +104,8 @@ export class OutputFind {
   /**
    * The next match of `text`, ignoring case, after `from` (or before it,
    * `back`), or the first (last) without one, in the part `term` shows,
-   * which starts on buffer row `top`: the rows above it are the parts
-   * before. `"stale"` when another part was drawn before the answer came,
+   * read from buffer row `top`: the rows above it are only the parts
+   * before's. `"stale"` when another part was drawn before the answer came,
    * and `"failed"` when the worker could not answer. Reads the part once.
    */
   async find(

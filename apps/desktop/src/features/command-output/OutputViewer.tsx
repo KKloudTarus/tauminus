@@ -115,6 +115,11 @@ export function OutputViewer({
   const partShown = useRef(0);
   /** The buffer row the part shown starts on: the rows above are the parts before. */
   const partTop = useRef<() => number>(() => 0);
+  /**
+   * The buffer row Find reads the part shown from: its first, or the
+   * highest row above it on the screen that the part wrote over.
+   */
+  const findTop = useRef<() => number>(() => 0);
   const terminal = useRef<Terminal | undefined>(undefined);
   const parts = useRef<Parts | undefined>(undefined);
   /** Draws part `index`; resolves once it is drawn. */
@@ -177,6 +182,37 @@ export function OutputViewer({
     let start: IMarker | undefined = term.registerMarker(0);
     partTop.current = () => (start && !start.isDisposed ? start.line : 0);
     /**
+     * The screen's rows above the part drawn, from the screen's top, as
+     * they were before it wrote: no write reaches above the screen's top,
+     * which only moves down, so of the rows before the part only these can
+     * be written over by it. Unset until it writes.
+     */
+    let above: { type: "normal" | "alternate"; rows: string[] } | undefined;
+    findTop.current = () => {
+      const top = partTop.current();
+      if (!above || !start || start.isDisposed) return top;
+      const buffer = term.buffer[above.type];
+      const { rows } = above;
+      // The marker and the rows above it move up together as the
+      // scrollback's bound trims, so each row keeps its place before it.
+      for (let row = top - rows.length; row < top; row += 1) {
+        if (
+          row >= 0 &&
+          buffer.getLine(row)?.translateToString(true) !== rows[row - top + rows.length]
+        )
+          return row;
+      }
+      return top;
+    };
+    /** Notes the screen's rows above the part drawn, before it writes. */
+    const noteAbove = () => {
+      const buffer = term.buffer.active;
+      const rows: string[] = [];
+      for (let row = buffer.baseY; row < partTop.current(); row += 1)
+        rows.push(buffer.getLine(row)?.translateToString(true) ?? "");
+      above = { type: buffer.type, rows };
+    };
+    /**
      * What the terminal is given, in order: the parts before the one drawn
      * when it is drawn anew, for the state they leave (tab stops, modes,
      * colours, where the cursor is), then the part drawn. Each list is a
@@ -225,6 +261,7 @@ export function OutputViewer({
     const begin = () => {
       start?.dispose();
       start = term.registerMarker(0);
+      above = undefined;
     };
     const written = (length: number) => () => {
       unparsed -= length;
@@ -247,6 +284,13 @@ export function OutputViewer({
       }
       const records = plan[list] ?? [];
       for (let record = records[next]; record; record = records[next]) {
+        const writes = record.kind === "bytes" || record.kind === "omitted";
+        if (writes && !above && list === plan.length - 1) {
+          // The part drawn writes for the first time: the screen above it
+          // is noted once all before it is parsed, after any new width.
+          if (unparsed > 0) return;
+          noteAbove();
+        }
         if (record.kind === "bytes") {
           if (unparsed > 0 && unparsed + record.bytes.length > MAX_UNPARSED) return;
           next += 1;
@@ -442,7 +486,7 @@ export function OutputViewer({
     // The viewer closed, or the query changed, while it searched: the
     // answer is for something no longer asked.
     const gone = () => terminal.current !== term || asked.current.changes !== changes;
-    const first = await search.find(term, text, found.current, back, partTop.current());
+    const first = await search.find(term, text, found.current, back, findTop.current());
     // Another part was drawn while it searched: its answer is not this part's.
     if (first === "stale" || gone()) return;
     if (first === "failed") {
@@ -463,7 +507,7 @@ export function OutputViewer({
         if (gone()) return;
         shownAt = index;
         // oxlint-disable-next-line no-await-in-loop -- each part is searched once drawn
-        const there = await search.find(term, text, undefined, back, partTop.current());
+        const there = await search.find(term, text, undefined, back, findTop.current());
         if (there === "stale" || gone()) return;
         if (there === "failed") {
           unavailable(term);
