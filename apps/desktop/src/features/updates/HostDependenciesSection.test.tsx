@@ -98,7 +98,7 @@ describe("Host dependencies in Settings", () => {
     const codex = page.getByRole("region", { name: "Codex", exact: true });
     await expect.element(codex.getByRole("status")).toHaveTextContent("Not installed");
     // Said once: the state is not repeated below it, and the check time sits by its button.
-    expect(codex.element().textContent?.match(/Not installed/g)).toHaveLength(1);
+    expect(codex.element().textContent?.match(/not installed/gi)).toHaveLength(1);
     expect(codex.element().textContent).not.toContain("Checked");
     await expect.element(page.getByText(/^Checked \S/)).toBeVisible();
   });

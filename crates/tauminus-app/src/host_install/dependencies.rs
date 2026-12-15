@@ -84,6 +84,12 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
             _ => "Use the Gemini CLI instructions for the installation method on this host at https://geminicli.com/docs/get-started/installation/.",
         }.to_owned()),
     };
+    // A clean negative probe's own reason says what the state already says.
+    if status == S::NotInstalled
+        && row.reason.as_deref() == Some(crate::preflight::Reason::NotInstalled.message())
+    {
+        row.reason = None;
+    }
     if id != "tmux" {
         if id == "herdr" {
             row.compatibility =
@@ -232,8 +238,10 @@ fn package_facts(facts: &HostFacts, at: i64) -> TmuxPackage {
         && matches!(facts.tmux[0].path.as_str(), "/bin/tmux" | "/usr/bin/tmux")
         && facts.installed.is_some();
     let refusal = decide(facts, InstallRuntime::Tmux, false).err();
+    // A packaged copy whose comparison with the candidate was inconclusive is not refused:
+    // it reads Installed, with why no update can be named, and offers no Update.
     let reason = refusal.map(|r| r.message().to_owned()).or_else(|| {
-        (!facts.tmux.is_empty() && (!packaged || facts.newer.is_none())).then(||
+        (!facts.tmux.is_empty() && !packaged).then(||
             "No verified package update method and candidate are available for this installation.".into())
     });
     TmuxPackage {

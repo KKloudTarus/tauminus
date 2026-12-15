@@ -476,3 +476,39 @@ fn only_a_tmux_below_the_minimum_gets_a_compatibility_line() {
         assert_eq!(row.compatibility.as_deref(), line, "{version} {server:?}");
     }
 }
+
+#[test]
+fn a_clean_negative_probe_says_not_installed_only_in_its_state() {
+    let mut inventory = HostInventory::default();
+    inventory.probes.push(ProbeResult {
+        group: "codex".into(),
+        status: CheckStatus::NotFound,
+        reason: Some(crate::preflight::Reason::NotInstalled.message().into()),
+        checked_ms: 10,
+        observed_ms: Some(10),
+        data: Vec::new(),
+    });
+    let row = dependencies(&inventory)
+        .into_iter()
+        .find(|row| row.id == "codex")
+        .unwrap();
+    assert_eq!(row.status, DependencyStatus::NotInstalled);
+    assert_eq!(row.reason, None);
+}
+
+#[tokio::test]
+async fn an_owned_package_whose_comparison_is_inconclusive_reads_as_installed() {
+    // The repository's candidate is older than the installed package: dpkg says neither
+    // newer nor equal, so the read records `unknown`.
+    let r = rig(&facts("3.4-2", "3.4-1", "unknown"));
+    r.host.set_runtimes(Ok(TMUX_34));
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(checked.tmux_package.as_ref().unwrap().reason, None);
+    let tmux = dependencies(&checked).remove(0);
+    assert_eq!(tmux.status, DependencyStatus::Installed);
+    assert_eq!(tmux.action, None, "no Update without a known newer version");
+    assert_eq!(
+        tmux.reason.as_deref(),
+        Some("Could not tell whether a newer tmux exists.")
+    );
+}
