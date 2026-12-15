@@ -6695,6 +6695,12 @@ mod tests {
         let listed = real.tmux(&["list-clients", "-F", "#{client_tty}"]).1;
         assert!(listed.lines().any(|line| line == tty), "{listed:?} {tty}");
         let id = identity.key.runtime_id.as_str();
+        // The attach resized the window, and each shell redraws its prompt
+        // line once it hears of its pane's new size: that is done before
+        // the screen is compared.
+        for pane in [format!("{id}:.0"), format!("{id}:.1")] {
+            sized_prompt(real, &pane).await;
+        }
         let options = || real.tmux(&["show-options", "-t", id]).1;
         let n1 = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
         let n2 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -6894,6 +6900,71 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("{pane}: no prompt: {:?}", pane_text(real, pane));
+    }
+
+    /// Waits until the shell in `pane`, at the prompt [`plain_prompt`] set,
+    /// knows the size tmux gives the pane, and is idle at its prompt. tmux
+    /// tells a pane's terminal of a resize a moment after it redraws its
+    /// clients, and a shell idle at its prompt answers by drawing the prompt
+    /// line again. So the shell prints its terminal's size, until that is the
+    /// pane's: then the resize reached the terminal before the line ran, and
+    /// the shell drew its prompt again, if it had to, before running it.
+    #[cfg(unix)]
+    async fn sized_prompt(real: &RealTmux, pane: &str) {
+        let sizes = |text: &str| {
+            text.lines()
+                .filter(|line| {
+                    let mut parts = line.split(' ');
+                    parts.clone().count() == 2
+                        && parts.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut last = None;
+        for _ in 0..100 {
+            let size = real
+                .tmux(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane,
+                    "#{pane_height} #{pane_width}",
+                ])
+                .1
+                .trim()
+                .to_owned();
+            // At a narrow width the history reflows into more lines than
+            // tmux keeps, and its oldest go while new ones come: with none
+            // kept, what is counted only grows. The prints that follow count
+            // from here too.
+            real.tmux(&["clear-history", "-t", pane]);
+            let before = sizes(&pane_text(real, pane)).len();
+            // A line of its own for the size, even after a typed line that
+            // fills the pane's width, which tmux joins with the next.
+            real.tmux(&["send-keys", "-t", pane, "echo; stty size", "Enter"]);
+            let mut printed = None;
+            for _ in 0..200 {
+                let text = pane_text(real, pane);
+                let seen = sizes(&text);
+                if seen.len() > before && text.trim_end().lines().last() == Some(">") {
+                    printed = seen.last().cloned();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            match printed {
+                Some(printed) if printed == size => return,
+                Some(printed) => last = Some((printed, size)),
+                None => panic!("{pane}: no size: {:?}", pane_text(real, pane)),
+            }
+            // The terminal still has the old size: tmux tells it later.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{pane}: the size never reached the shell: {last:?} {:?}",
+            pane_text(real, pane)
+        );
     }
 
     /// Has the shell in `pane`, at the prompt [`plain_prompt`] set, print the
