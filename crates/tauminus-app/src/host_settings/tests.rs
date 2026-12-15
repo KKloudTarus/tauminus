@@ -442,9 +442,10 @@ async fn a_write_keeps_a_setting_another_device_stored_after_its_read() {
 
 #[test]
 fn the_write_script_matches_its_constants() {
-    for code in [MOVED, BUSY, NO_LOCK] {
+    for code in [MOVED, BUSY, NO_LOCK, NOT_FILE] {
         assert!(WRITE.contains(&format!("exit {code};")), "{code}: {WRITE}");
     }
+    assert!(READ.contains(&format!("exit {NOT_FILE};")), "{READ}");
     let tries = format!(r#"[ "$n" -ge {} ]"#, LOCK_WAIT.as_secs());
     assert!(WRITE.contains(&tries), "{WRITE}");
 }
@@ -842,6 +843,111 @@ exec {real} "$@"
             assert_eq!(machine.saved(), None, "{locker}");
             assert_eq!(machine.written(), 0, "{locker}: no new file is left");
             assert_eq!(runtime(&book).1, ValueSource::Default, "{locker}");
+        }
+    }
+
+    /// What a test puts at the settings path instead of a regular file.
+    fn not_a_file(machine: &Machine, kind: &str) -> PathBuf {
+        let path = machine.folder().join("host-settings.json");
+        std::fs::create_dir_all(machine.folder()).unwrap();
+        match kind {
+            "folder" => std::fs::create_dir(&path).unwrap(),
+            "link to a folder" => {
+                let target = machine.folder().join("elsewhere");
+                std::fs::create_dir(&target).unwrap();
+                symlink(&target, &path).unwrap();
+            }
+            "link to a file" => {
+                let target = machine.folder().join("elsewhere.json");
+                std::fs::write(&target, br#"{"version":1,"settings":{}}"#).unwrap();
+                symlink(&target, &path).unwrap();
+            }
+            other => unreachable!("{other}"),
+        }
+        path
+    }
+
+    /// Nothing was put inside a folder at the settings path, or the folder
+    /// a link there names, and no file or link was replaced.
+    fn untouched(machine: &Machine, kind: &str, path: &Path) {
+        match kind {
+            "folder" => assert_eq!(std::fs::read_dir(path).unwrap().count(), 0, "{kind}"),
+            "link to a folder" => {
+                assert!(
+                    std::fs::symlink_metadata(path).unwrap().is_symlink(),
+                    "{kind}"
+                );
+                let target = machine.folder().join("elsewhere");
+                assert_eq!(std::fs::read_dir(target).unwrap().count(), 0, "{kind}");
+            }
+            _ => {
+                assert!(
+                    std::fs::symlink_metadata(path).unwrap().is_symlink(),
+                    "{kind}"
+                );
+                let target = std::fs::read(machine.folder().join("elsewhere.json")).unwrap();
+                assert_eq!(target, br#"{"version":1,"settings":{}}"#, "{kind}");
+            }
+        }
+        assert_eq!(machine.written(), 0, "{kind}: no new file is left");
+    }
+
+    const NOT_FILES: [&str; 3] = ["folder", "link to a folder", "link to a file"];
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn something_other_than_a_file_at_the_settings_path_refuses_the_save() {
+        for locker in lockers() {
+            for kind in NOT_FILES {
+                let machine = Machine::new(&[locker]);
+                let (settings, _) = machine.device(None);
+                let path = not_a_file(&machine, kind);
+                let book = device().await;
+                let refused = settings
+                    .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(refused, HostSettingsError::Unreadable(_)),
+                    "{locker} {kind}: {refused}"
+                );
+                let stale = settings.refresh(&book, &id()).await.unwrap_err();
+                assert!(
+                    matches!(stale, HostSettingsError::Unreadable(_)),
+                    "{locker} {kind}"
+                );
+                untouched(&machine, kind, &path);
+                assert_eq!(runtime(&book).1, ValueSource::Default, "{locker} {kind}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_made_at_the_settings_path_during_a_save_is_refused_under_the_lock() {
+        for locker in lockers() {
+            for kind in NOT_FILES {
+                let machine = Machine::new(&[locker]);
+                // Stopped before the lock, after the read found no file.
+                let (settings, stop) = machine.device(Some(("cat", "writer")));
+                let book = Arc::new(device().await);
+                let saving = tokio::spawn({
+                    let book = Arc::clone(&book);
+                    async move {
+                        settings
+                            .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
+                            .await
+                    }
+                });
+                stop.reached().await;
+                let path = not_a_file(&machine, kind);
+                stop.go();
+                let refused = saving.await.unwrap().unwrap_err();
+                assert!(
+                    matches!(refused, HostSettingsError::Unwritable(_)),
+                    "{locker} {kind}: {refused}"
+                );
+                untouched(&machine, kind, &path);
+                assert_eq!(runtime(&book).1, ValueSource::Default, "{locker} {kind}");
+            }
         }
     }
 

@@ -43,6 +43,12 @@
 //! cannot take the lock within [`LOCK_WAIT`] gives up without writing, and
 //! the change is read and made again like a moved file.
 //!
+//! The settings path must hold a regular file or nothing. A folder, a
+//! symbolic link or any other kind of file there is refused by the read and
+//! by the write, before staging and again under the lock before the rename:
+//! a rename onto a folder would put the new file inside it and look like a
+//! successful save.
+//!
 //! Complexity: one exec per read, two per change (read, then write), each
 //! bounded by [`TIMEOUT`] and [`MAX_FILE`] bytes; a change retried because
 //! the file moved under it takes at most [`ATTEMPTS`] of those pairs.
@@ -77,14 +83,25 @@ const BUSY: i32 = 76;
 /// The exit code of [`WRITE`] when the host cannot lock the file: it has
 /// neither `flock` nor `perl`, or locking failed. Nothing is written.
 const NO_LOCK: i32 = 77;
+/// The exit code of [`READ`] and [`WRITE`] when something other than a
+/// regular file is at the settings path: a folder, a symbolic link (to a
+/// folder or to anything else), a device or a pipe. A rename onto a folder
+/// would move the new file inside it and report success; nothing is read or
+/// written instead.
+const NOT_FILE: i32 = 78;
+/// What [`NOT_FILE`] tells the user.
+const NOT_FILE_TEXT: &str =
+    "~/.config/tauminus/host-settings.json on the host is not a regular file; move it away";
 /// How long [`WRITE`] waits for the lock, in tries a second apart; well
 /// within [`TIMEOUT`]. A writer holds it for a few milliseconds.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Prints the file's checksum on a line of its own, then the file; or only
-/// [`NO_FILE`] when the host has none yet.
+/// [`NO_FILE`] when the host has none yet. Exits [`NOT_FILE`] when the path
+/// holds something other than a regular file.
 pub(crate) const READ: &str = concat!(
     r#"f="$HOME/.config/tauminus/host-settings.json"; "#,
+    r#"if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then exit 78; fi; "#,
     r#"if [ -f "$f" ]; then cksum < "$f" && cat -- "$f"; else echo none; fi"#,
 );
 /// Replaces the file with standard input, through a temporary file in the
@@ -99,12 +116,18 @@ pub(crate) const READ: &str = concat!(
 /// ends, when the kernel drops it. A busy lock is tried again each second;
 /// after [`LOCK_WAIT`] the shell exits [`BUSY`]. Without either tool, or
 /// when locking fails, it exits [`NO_LOCK`]. Neither writes anything.
+///
+/// Something other than a regular file at the settings path exits
+/// [`NOT_FILE`]: checked before anything is staged, and again under the
+/// lock right before the rename, since `mv` onto a folder would move the
+/// new file inside it and succeed.
 pub(crate) const WRITE: &str = concat!(
     r#"umask 077; d="$HOME/.config/tauminus"; f="$d/host-settings.json"; "#,
     r#"mkdir -p -- "$d" || exit 1; "#,
     // Opened before anything is staged: a shell such as dash exits at once
     // when the redirection of `exec` fails, before any cleanup could run.
     r#"exec 9>>"$d/.host-settings.flock" || exit 77; "#,
+    r#"if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then exit 78; fi; "#,
     r#"t="$d/.host-settings.json.$$"; "#,
     r#"cat > "$t" || { rm -f -- "$t"; exit 1; }; "#,
     r#"if command -v flock >/dev/null 2>&1; then k=flock; "#,
@@ -119,6 +142,7 @@ pub(crate) const WRITE: &str = concat!(
     r#"n=$((n + 1)); if [ "$n" -ge 5 ]; then rm -f -- "$t"; exit 76; fi; "#,
     r#"sleep 1; "#,
     r#"done; "#,
+    r#"if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then rm -f -- "$t"; exit 78; fi; "#,
     r#"if [ -f "$f" ]; then c=$(cksum < "$f") || { rm -f -- "$t"; exit 1; }; else c=none; fi; "#,
     r#"if [ "$c" != "$1" ]; then rm -f -- "$t"; exit 75; fi; "#,
     r#"if mv -f -- "$t" "$f"; then exit 0; fi; "#,
@@ -294,6 +318,9 @@ impl HostSettings {
             .run(host, READ, &[], None)
             .await
             .map_err(|error| failed(&error, HostSettingsError::Unreadable))?;
+        if output.code == Some(NOT_FILE) {
+            return Err(HostSettingsError::Unreadable(NOT_FILE_TEXT.to_owned()));
+        }
         if output.code != Some(0) || output.truncated || output.stopped_at_cap {
             return Err(HostSettingsError::Unreadable(if output.code == Some(0) {
                 format!("the file is larger than {} KiB", MAX_FILE / 1024)
@@ -354,6 +381,9 @@ impl HostSettings {
                 Some(0) => return Ok(()),
                 // Changed since the read, or never free: read it again.
                 Some(MOVED | BUSY) => {}
+                Some(NOT_FILE) => {
+                    return Err(HostSettingsError::Unwritable(NOT_FILE_TEXT.to_owned()));
+                }
                 // Never written unlocked.
                 Some(NO_LOCK) => {
                     return Err(HostSettingsError::Unwritable(
