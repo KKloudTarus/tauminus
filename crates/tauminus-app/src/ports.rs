@@ -1309,7 +1309,8 @@ pub trait SshConnector: Send + Sync + 'static {
     }
 
     /// Runs `script` with `sh -s` on the target, without a PTY or agent
-    /// forwarding, signing in as a connect would.
+    /// forwarding, signing in as a connect would. A target known to have
+    /// no POSIX `sh`, as OpenSSH for Windows, is refused before it runs.
     fn run_script<'a>(
         &'a self,
         target: &'a SshTarget,
