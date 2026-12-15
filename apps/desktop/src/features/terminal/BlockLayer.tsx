@@ -109,12 +109,22 @@ export function BlockLayer({
       (container): container is Element => container !== null,
     );
     const sizes = new ResizeObserver(update);
+    const positions = new MutationObserver(update);
     const refresh = () => {
       sizes.disconnect();
+      positions.disconnect();
       obstacles = containers.flatMap((container) =>
         Array.from(container.children).filter((child) => child.hasAttribute("data-block-obstacle")),
       );
-      for (const obstacle of obstacles) sizes.observe(obstacle);
+      for (const obstacle of obstacles) {
+        sizes.observe(obstacle);
+        if (obstacle.hasAttribute("data-dodge")) {
+          positions.observe(obstacle, {
+            attributes: true,
+            attributeFilter: ["data-dodge", "data-dodge-controls", "style"],
+          });
+        }
+      }
       update();
     };
     const overlays = new MutationObserver(refresh);
@@ -135,6 +145,7 @@ export function BlockLayer({
       root.removeEventListener("pointermove", move);
       root.removeEventListener("pointerleave", leave);
       overlays.disconnect();
+      positions.disconnect();
       sizes.disconnect();
       scrolled.dispose();
       written.dispose();
@@ -170,6 +181,7 @@ export function BlockLayer({
   return (
     <>
       <span
+        data-block-feedback
         className={feedback ? "tm-block-feedback" : "sr-only"}
         aria-live="polite"
         aria-atomic="true"
