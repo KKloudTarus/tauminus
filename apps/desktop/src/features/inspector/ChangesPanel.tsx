@@ -520,10 +520,15 @@ export function ChangesPanel({
       toast(`Rolled back ${plural(paths.length, "file")} to HEAD`);
     });
   };
+  /**
+   * Where a repository path sits in the project's Files tree. The project
+   * folder itself is no file there: a deleted tracked file the folder now
+   * replaces has no editor path, and an empty one would fail every save.
+   */
   const treePath = (path: string) => {
     if (!status || !path || path.split("/").some((part) => !part || part === "." || part === ".."))
       return undefined;
-    return belowRoot(gitRoot(status.repoRoot) + "/" + path, gitRoot(projectRoot));
+    return belowRoot(gitRoot(status.repoRoot) + "/" + path, gitRoot(projectRoot)) || undefined;
   };
   const showDiff = (c: FileChange) => {
     if (c.exactPath) open(c.path, diffScope(c), treePath(c.path));
