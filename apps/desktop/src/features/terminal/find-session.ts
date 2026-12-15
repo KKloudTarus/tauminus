@@ -1133,16 +1133,19 @@ export class TerminalFind {
     const cutLine = anchor.marker.isDisposed;
     // Neither trimmed nor open to writes since the read: the offset holds.
     if (!cutLine && hit.row < top) return;
+    // Rows as the read found the line: the match's, and those a trim took,
+    // counted from where the line starts now. A marker placed by an earlier
+    // trim already starts after rows of the read's line.
     const rowInLine = hit.row - hit.line;
-    const gone = cutLine ? rowInLine - own.line : 0;
-    if (cutLine && gone < 1) return;
+    const lineRow = cutLine ? 0 : anchor.marker.line;
+    const gone = rowInLine - (own.line - lineRow);
+    if (gone < 0 || (cutLine && gone < 1)) return;
     const breaks = this.#index.line(hit.line)?.breaks;
     const cut = gone === 0 ? 0 : breaks?.[gone - 1];
     const from = Math.min(rowInLine, Math.max(gone, top - hit.line));
     const before = from === 0 ? 0 : breaks?.[from - 1];
     if (cut === undefined || before === undefined) return;
     const buffer = this.#term.buffer.active;
-    const lineRow = cutLine ? 0 : anchor.marker.line;
     let start = before - cut;
     for (let row = from; row < rowInLine; row += 1) {
       const text = buffer.getLine(lineRow + row - gone)?.translateToString(true);
