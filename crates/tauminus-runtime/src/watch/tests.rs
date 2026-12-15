@@ -858,7 +858,7 @@ async fn exercise_unavailable_screen() {
         .unwrap();
     // This input exceeds the documented combining-mark limit. The following
     // frames make the connected reader request a replacement checkpoint.
-    let mut output = format!("x{}!", "\u{301}".repeat(9)).into_bytes();
+    let mut output = format!("x{}!", "\u{301}".repeat(avt::MAX_COMBINING_MARKS + 1)).into_bytes();
     output.resize(RECENT_OUTPUT * 66, b'\r');
     target
         .events
@@ -883,4 +883,87 @@ async fn exercise_unavailable_screen() {
             io::ErrorKind::PermissionDenied
         ]
     );
+}
+
+#[tokio::test]
+async fn lagged_and_new_screen_viewers_recover_a_cell_with_nine_combining_marks() {
+    timeout(Duration::from_secs(30), exercise_combining_reconnect())
+        .await
+        .unwrap();
+}
+
+async fn exercise_combining_reconnect() {
+    use tauminus_domain::TerminalSize;
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let mut target = session(&sessions);
+    let (host, grant, addr, serving) = screen_server(sessions, target.id, 3).await;
+    let (_, mut original) = connect_phone_screen(addr, grant).await.unwrap();
+    // The watcher keeps the session alive without a desktop acknowledging output.
+    target.desktop.close();
+    let grid = TerminalSize::new(100, 30).unwrap();
+    target
+        .events
+        .send(TerminalEvent::Resized(grid))
+        .await
+        .unwrap();
+    assert!(
+        matches!(original.next_frame().await.unwrap(), WatchScreenFrame::Grid(size) if size == grid)
+    );
+
+    // Nine distinct marks overflow the eight a cell stores inline.
+    let cluster: String = std::iter::once('x')
+        .chain((0x300..0x309).filter_map(char::from_u32))
+        .collect();
+    assert_eq!(cluster.chars().count(), 10);
+    let mut output = format!("{cluster}!").into_bytes();
+    // Carriage returns leave the screen as it is and make the reader lag.
+    output.resize(RECENT_OUTPUT * 66, b'\r');
+    output.extend_from_slice(b"\x1b[1;3H");
+    target
+        .events
+        .send(TerminalEvent::Output(output))
+        .await
+        .unwrap();
+    let WatchScreenFrame::Snapshot(lagged) = original.next_frame().await.unwrap() else {
+        panic!("expected the replacement screen");
+    };
+    let (fresh, mut returning) = connect_phone_screen(addr, grant).await.unwrap();
+    assert_eq!(lagged.size, grid);
+    assert_eq!(fresh.size, grid);
+    assert_eq!(lagged.contents, fresh.contents);
+
+    let mut replays = [&lagged, &fresh].map(|snapshot| {
+        let mut replay = avt::Terminal::new(100, 30).unwrap();
+        replay.feed(snapshot.contents.as_str());
+        replay
+    });
+    for replay in &replays {
+        let line = replay.screen().line(0).unwrap();
+        assert_eq!(line.cell_at(0).chars().collect::<String>(), cluster);
+        assert_eq!(line.cell_at(1).char(), '!');
+        assert_eq!(replay.cursor().position(), Some((2, 0)));
+    }
+
+    let next = "Z";
+    target
+        .events
+        .send(TerminalEvent::Output(next.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    for reader in [&mut original, &mut returning] {
+        assert!(
+            matches!(reader.next_frame().await.unwrap(), WatchScreenFrame::Bytes(bytes) if bytes == next.as_bytes())
+        );
+    }
+    for replay in &mut replays {
+        replay.feed(next);
+        assert_eq!(replay.cursor().position(), Some((3, 0)));
+        let line = replay.screen().line(0).unwrap();
+        assert!(line.text().starts_with(&format!("{cluster}!Z")));
+    }
+    host.revoke(&cert(PHONE)).await;
+    assert!(original.next_frame().await.is_err());
+    assert!(returning.next_frame().await.is_err());
+    assert!(connect_phone_screen(addr, grant).await.is_err());
+    serving.await.unwrap();
 }

@@ -43,7 +43,7 @@ mod pen;
 mod tabs;
 
 pub use anchor::Anchor;
-pub use cell::Cell;
+pub use cell::{Cell, MAX_COMBINING_MARKS};
 pub use charset::Charset;
 pub use color::{Color, Rgb};
 pub use engine::{Cursor, Position, Screen, ScreenKind};
@@ -390,6 +390,68 @@ mod tests {
         let paint = term.dump();
         assert_eq!(term.dump_with_limit(paint.len()), Some(paint.clone()));
         assert!(term.dump_with_limit(paint.len() - 1).is_none());
+    }
+
+    /// A base letter followed by `count` distinct-looking combining marks.
+    fn cluster(count: usize) -> String {
+        std::iter::once('x')
+            .chain(
+                (0..count).map(|i| char::from_u32(0x300 + u32::try_from(i % 16).unwrap()).unwrap()),
+            )
+            .collect()
+    }
+
+    #[test]
+    fn checkpoints_keep_combining_clusters_beyond_the_inline_marks() {
+        for count in [9, 20, crate::MAX_COMBINING_MARKS] {
+            let cluster = cluster(count);
+            for packed in [false, true] {
+                let model = || {
+                    if packed {
+                        Terminal::packed_screen_model(40, 4, 64 * 1024).unwrap()
+                    } else {
+                        Terminal::new(40, 4).unwrap()
+                    }
+                };
+                let mut original = model();
+                original.feed(format!("{cluster}!"));
+                assert!(original.checkpoint_available(), "{count} marks");
+                let mut restored = model();
+                restored.feed(original.dump());
+                assert_dump_equivalent(&original, &restored);
+                for terminal in [&mut original, &mut restored] {
+                    let line = terminal.screen().line(0).unwrap();
+                    assert_eq!(line.cell_at(0).chars().collect::<String>(), cluster);
+                    assert_eq!(terminal.cursor().position(), Some((2, 0)));
+                    terminal.feed("Z");
+                    assert!(
+                        terminal
+                            .screen()
+                            .line(0)
+                            .unwrap()
+                            .text()
+                            .starts_with(&format!("{cluster}!Z")),
+                        "{count} marks"
+                    );
+                    assert_eq!(terminal.cursor().position(), Some((3, 0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cluster_beyond_the_mark_limit_declines_its_checkpoint_until_reset() {
+        let mut term = Terminal::new(10, 2).unwrap();
+        term.feed(cluster(crate::MAX_COMBINING_MARKS));
+        assert!(term.checkpoint_available());
+        term.feed("\u{301}");
+        assert!(!term.checkpoint_available());
+        assert_eq!(
+            term.screen().line(0).unwrap().cell_at(0).chars().count(),
+            1 + crate::MAX_COMBINING_MARKS
+        );
+        term.feed("\x1bc");
+        assert!(term.checkpoint_available());
     }
 
     #[test]

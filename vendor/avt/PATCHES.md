@@ -4,10 +4,17 @@
 # Local changes to avt 0.19.0
 
 The screen checkpoint uses the same Unicode 11 widths as the desktop.
-A printed cell retains up to eight combining scalars alongside its base.
-Editing, scrolling and resizing move the whole cell. Dumps emit the
-original scalars and leave untouched trailing cells empty. The host can
-decline a checkpoint when a cluster exceeds that fixed storage.
+A printed cell retains up to 32 combining scalars alongside its base
+(`MAX_COMBINING_MARKS`). Eight fit in the cell. When a cluster grows past
+them, the last slot holds a plane 15 private use scalar that names a node
+in a process-wide overflow store. Each node keeps one mark and its
+predecessor, so equal clusters share nodes and stay equal, hashable cells.
+Private use scalars have width 1 and are never stored as marks. The store
+holds at most 4096 nodes of 8 bytes and is never emptied, because copies of
+a cell can outlive its terminal. Editing, scrolling and resizing move the
+whole cell. Dumps emit the original scalars and leave untouched trailing
+cells empty. A mark beyond 32, or one that finds the store full, is dropped
+and the host declines the checkpoint until RIS.
 
 Checkpoints restore xterm's bracketed paste, focus reporting, mouse tracking
 protocol, mouse encoding and reverse wrap (DEC private mode 45). Reverse
