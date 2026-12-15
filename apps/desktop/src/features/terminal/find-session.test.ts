@@ -115,6 +115,8 @@ function setup(
     block?: { from: number; fromX: number; to: number; toX: number | undefined };
     /** Each row read costs this long on the page's clock, which then only reads move. */
     readMs?: number;
+    /** False for a terminal that registers no markers, as on a screen without marker support. */
+    markers?: boolean;
   } = {},
 ) {
   const term = new Terminal({
@@ -153,7 +155,8 @@ function setup(
     onWriteParsed: (listener) => term.onWriteParsed(listener),
     onScroll: (listener) => term.onScroll(listener),
     onResize: (listener) => term.onResize(listener),
-    registerMarker: (offset) => term.registerMarker(offset),
+    registerMarker: (offset) =>
+      options.markers === false ? undefined : term.registerMarker(offset),
     registerDecoration: (decoration) => {
       const drawn: Drawn = {
         ...decoration,
@@ -409,10 +412,9 @@ describe("a terminal's find", () => {
   });
 
   it("finishes a search on an alternate screen without marker support (#910)", async () => {
-    const { term, find, write, runner } = setup();
+    const { term, find, write, runner } = setup({ markers: false });
     await write("\u001b[?1049h\u001b[Hhit hit");
     expect(term.buffer.active.type).toBe("alternate");
-    vi.spyOn(term, "registerMarker").mockReturnValue(undefined);
     runner.hold();
     find.open("hit");
     await vi.waitFor(() => expect(runner.waiting()).toBe(1));
@@ -784,6 +786,27 @@ describe("a terminal's find", () => {
       expect([...columns, current()]).toEqual([0, 4, 0]);
     },
   );
+
+  it("keeps the first hit by its cell through a wide-character rewrite and trim (#910)", async () => {
+    const { term, find, runner, write, live } = setup();
+    const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+    await write("x".repeat(42) + "hit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(current()).toBe(2));
+    runner.hold();
+    // The wide character takes the two cells before the first hit: the hits keep
+    // their cells, 2 and 6, but sit at text offsets 1 and 5 of the row now.
+    await write("\r漢" + "\r\n".repeat(1009));
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("漢hit hit");
+    term.scrollToTop();
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    runner.release();
+    const columns = [current()];
+    find.step(1);
+    columns.push(current());
+    find.step(1);
+    expect([...columns, current()]).toEqual([2, 6, 2]);
+  });
 
   it("keeps the second hit when a trim overtakes an output refresh (#910)", async () => {
     const { term, find, runner, write, live } = setup({ cols: 10, rows: 3, scrollback: 3 });

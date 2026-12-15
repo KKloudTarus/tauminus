@@ -276,6 +276,12 @@ export class TerminalFind {
         start: number | undefined;
         row: IMarker | undefined;
         at: number;
+        /**
+         * Its first cell's column in its own row. Output can rewrite the
+         * cells before it, as a wide character over two narrow ones, which
+         * moves its text offset there but not its cell.
+         */
+        col: number | undefined;
         /** Width of the row marker's grid, lost on the first reflow. */
         cols: number | undefined;
         tail: { after: IMarker; units: number } | undefined;
@@ -1007,6 +1013,7 @@ export class TerminalFind {
           start: hit.start,
           row,
           at: hit.at,
+          col: linePlaces(buffer, hit.row - trimmed, 1)[hit.at]?.col,
           cols: this.#term.cols,
           tail,
           mutable,
@@ -1041,7 +1048,11 @@ export class TerminalFind {
     if (row.isDisposed) return;
     const buffer = this.#term.buffer.active;
     let next = row.line + anchor.mutable.rows;
-    let units = anchor.mutable.units;
+    // On the match's own row, from its cell: a rewrite there can move its offset.
+    let units =
+      anchor.mutable.rows === 0 && anchor.col !== undefined
+        ? -rowOffset(buffer, row.line, anchor.col)
+        : anchor.mutable.units;
     do {
       units += buffer.getLine(next)?.translateToString(true).normalize("NFC").length ?? 0;
       next += 1;
@@ -1062,7 +1073,10 @@ export class TerminalFind {
 
   /** A write can trim the start of a wrapped line and extend its end.
    * Before a resize moves the surviving row, mark its new line start and
-   * subtract only the prefix that went, using the old grid's offsets. */
+   * subtract only the prefix that went, using the old grid's offsets for
+   * rows the last read found immutable. Rows it found on screen may have
+   * been rewritten since, so they and the match's own row up to its cell
+   * are read again: at most a screen of rows. */
   #rebaseAnchor(): void {
     this.#refreshTail();
     const anchor = this.#anchor;
@@ -1076,21 +1090,30 @@ export class TerminalFind {
       !hit
     )
       return;
-    const gone = hit.row - hit.line - anchor.row.line;
-    const cut = this.#index.line(hit.line)?.breaks?.[gone - 1];
-    if (cut === undefined) return;
+    const own = hit.row - hit.line;
+    const gone = own - anchor.row.line;
+    const breaks = this.#index.line(hit.line)?.breaks;
+    const cut = breaks?.[gone - 1];
+    if (!breaks || cut === undefined) return;
     const buffer = this.#term.buffer.active;
+    const top = this.#index.screen.keys().next().value ?? Infinity;
+    const from = Math.min(own, Math.max(gone, top - hit.line));
+    let start = (breaks[from - 1] ?? cut) - cut;
+    for (let row = from; row < own; row += 1) {
+      start += buffer.getLine(row - gone)?.translateToString(true).normalize("NFC").length ?? 0;
+    }
+    start += anchor.col === undefined ? hit.at : rowOffset(buffer, anchor.row.line, anchor.col);
     const marker = this.#term.registerMarker(-(buffer.baseY + buffer.cursorY));
     if (marker) {
       anchor.marker = marker;
-      anchor.start = hit.start - cut;
+      anchor.start = start;
     }
   }
 
   /**
-   * Where the current match is now, in absolute rows: its line and offset
-   * there, or once a trim took the line's first row, its own row and
-   * offset there.
+   * Where the current match is now, in absolute rows: on the same grid, its
+   * own row and its cell's offset there; after a reflow, its line and
+   * offset there, or what the next hard break leaves of the line.
    */
   #anchorAt(
     trimmed: number,
@@ -1098,15 +1121,23 @@ export class TerminalFind {
     const anchor = this.#anchor;
     if (!anchor) return undefined;
     const origin = anchor.marker.isDisposed ? 0 : anchor.marker.line;
+    // Without reflow the match's own row is exact, even when output
+    // extended the line, trimmed its prefix or rewrote cells before the
+    // match in the same write. Its cell gives its offset in that row now.
+    const own = anchor.row ?? anchor.marker;
+    if (!own.isDisposed && anchor.cols === this.#term.cols) {
+      const at =
+        anchor.col === undefined
+          ? anchor.at
+          : rowOffset(this.#term.buffer.active, own.line, anchor.col);
+      return { row: own.line + trimmed, at };
+    }
     if (!anchor.marker.isDisposed && anchor.start !== undefined)
       return { line: origin + trimmed, start: anchor.start };
-    // Output can extend the line in the same write that trims its prefix.
-    // Without reflow the surviving row is exact, even when its end moved.
     const row =
       anchor.row && !anchor.row.isDisposed
         ? { row: anchor.row.line + trimmed, at: anchor.at }
         : undefined;
-    if (row && anchor.cols === this.#term.cols) return row;
     // A drag can clip or trim the prefix and then move the hit off its
     // old row. The next hard break still bounds the surviving text.
     const tail = anchor.tail;
