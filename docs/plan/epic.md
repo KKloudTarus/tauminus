@@ -50,7 +50,7 @@ Spec sections 0 to 18 and 20 to 25 and 27 as far as the UI reference shows them 
 Each item below is deferred to a later epic (section 5) or stated as satisfied without it (section 6, Coverage).
 
 - Worktrees, fan-out, the `tauminus` command, forge integrations, agent-run replay (26, 29 forge part, 16-R5, 12-R7).
-- The host daemon, the relay, pairing, push, native phone apps, several devices in one session, agent sleep, settings stored on the host (10-R3 to 10-R6, 10-R10, 22.2-R2, 23-R7 to 23-R10, 31).
+- The host daemon, the relay, pairing, push, native phone apps, several devices in one session, settings stored on the host (10-R3 to 10-R6, 22.2-R2, 23-R7 to 23-R10, 31). Agent sleep (10-R10) shipped with #810 work in PR #772.
 - Chat view, Design Mode, emulator view, PDF preview (28, 14.3-R3, 14.3-R4).
 - Hub, team vaults, live sharing, admin log, automations, export, vault backup, private key export (19, 29, 20-R4, 18.2-R7, 18.1-R2 private part).
 - Cloud machines and the hosted offering (30, 31).
@@ -728,7 +728,7 @@ Issue [#233](https://github.com/KKloudTarus/tauminus/issues/233) tracks the 73 d
 |---|---|---|---|
 | 1-R8, 26-R1 to 26-R9 | Worktrees and orchestration are a separate product step. | Worktrees and the task loop | Shipped in 0.1.0: 1-R8, 26-R4 to 26-R9 (#689). Open in #689: 26-R1 to 26-R3, with fan-out and the compare view in #851. Issues as a worktree source (26-R2) and checks and review comments (26-R6): #809. Worker limit: #807. |
 | 10-R3 to 10-R6 | Several devices in one session need the relay and a runtime with client roles. One desktop is the only client in this EPIC. | Daemon, relay and phone apps | #810 |
-| 10-R10 | Agent sleep is scheduled with the daemon work. Off by default, so its absence changes nothing. | Daemon, relay and phone apps | #810 |
+| 10-R10 | Agent sleep is scheduled with the daemon work. Off by default, so its absence changes nothing. | Daemon, relay and phone apps | #810: shipped by PR #772 for plain agents of this device (**Agent sleep** in Agents settings, off by default). tmux and Herdr agents keep running on their host. |
 | 12-R7 | Merge, push and conflict resolution need the review flow. Conflicted files show in Changes with an alert (`M7-09`, `M7-10`). | Worktrees and the task loop | Shipped in 0.1.0 (#689) |
 | 14.3-R3, 14.3-R4 | Design Mode and the emulator view. | Chat view and browser | #811 |
 | 14.3-R5 (PDF part) | Images and Markdown ship in `M7-07`. PDF needs a renderer decision. | Chat view and browser | Shipped in 0.1.0 (#811 records the check) |

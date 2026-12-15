@@ -628,6 +628,10 @@ export class TerminalController {
   #onInput: ((data: string) => void) | undefined;
   /** Whether the pane is on screen; what happens then is seen. */
   #watched = true;
+  /** When output or input last passed through this pane, by `Date.now()`. */
+  #lastInteractionAt = Date.now();
+  /** Agent sleep stopped this pane's agent, which has not resumed (spec 10-R10). */
+  #sleeping = false;
   #activity: PaneAttention = "idle";
   #recording: RecordingView | undefined;
   #serialize: SerializeAddon | undefined;
@@ -1385,6 +1389,7 @@ export class TerminalController {
       userInput = true;
     });
     this.terminal.onData((raw) => {
+      this.#lastInteractionAt = Date.now();
       const fromUser = userInput;
       userInput = false;
       // A key for the shell ends the choice a jump made.
@@ -1450,6 +1455,65 @@ export class TerminalController {
 
   /** What happened here while it was off screen. For `useSyncExternalStore`. */
   getActivity = (): PaneAttention => this.#activity;
+
+  /** Whether the pane is on screen in this window. */
+  get watched(): boolean {
+    return this.#watched;
+  }
+
+  /** When output or input last passed through this pane, for agent sleep (spec 10-R10). */
+  get lastInteractionAt(): number {
+    return this.#lastInteractionAt;
+  }
+
+  /** Agent sleep stopped this pane's agent; opening the pane resumes it (spec 10-R10). */
+  get sleeping(): boolean {
+    return this.#sleeping;
+  }
+
+  /**
+   * Stops a running plain agent that has a conversation to resume, and keeps
+   * the pane as an exited agent so Resume conversation starts that
+   * conversation again (spec 10-R10). Returns whether the agent stopped. A
+   * close that fails leaves the agent running and the pane awake.
+   */
+  async sleep(): Promise<boolean> {
+    const spec = this.#spec;
+    const session = this.#session;
+    if (
+      this.#disposed ||
+      this.#sleeping ||
+      spec.kind !== "plain-agent" ||
+      spec.conversation === undefined ||
+      session === undefined ||
+      this.#status.kind !== "running"
+    )
+      return false;
+    this.#sleeping = true;
+    try {
+      await session.close();
+    } catch (error) {
+      if (!isEndedSession(error)) {
+        // Wait a whole interval again rather than retry at once.
+        this.#lastInteractionAt = Date.now();
+        this.#sleeping = false;
+        this.#notify();
+        return false;
+      }
+    }
+    if (this.#disposed) return false;
+    // The exit report may arrive later than the close, or not at all.
+    if (this.#session === session) {
+      this.#session = undefined;
+      this.#setStatus({ kind: "exited", code: null });
+    }
+    if (this.#spec.kind === "plain-agent" && !this.#spec.exited) {
+      this.#setSpec({ ...this.#spec, exited: true });
+      this.#specChanged?.();
+    }
+    this.#notify();
+    return true;
+  }
 
   /** On screen or not: coming on screen marks everything seen. */
   setWatched(watched: boolean): void {
@@ -2859,6 +2923,7 @@ export class TerminalController {
       accepted?: (() => void) | undefined;
     },
   ): void {
+    this.#lastInteractionAt = Date.now();
     if (this.inputLocked || this.#automatic?.claimed || (this.#automatic && !data)) return;
     if (this.#accepting && !this.#automatic) {
       this.#accepting.follow.push(() => this.#typeInput(data, options));
@@ -4765,6 +4830,7 @@ export class TerminalController {
       this.#awaitingAgentResponse = false;
     }
     this.#sessionWritten += data.byteLength;
+    this.#lastInteractionAt = Date.now();
     if (this.#controlPane) {
       // A query may straddle two chunks: the end of the last goes first.
       const seen = new Uint8Array(this.#queryTail.length + data.length);
@@ -4925,6 +4991,8 @@ export class TerminalController {
 
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
+    // A session that opens again, as Start new agent does, is awake.
+    if (status.kind === "starting" || status.kind === "running") this.#sleeping = false;
     if (status.kind !== "running") {
       this.#accepting = undefined;
       this.#clearGhost();

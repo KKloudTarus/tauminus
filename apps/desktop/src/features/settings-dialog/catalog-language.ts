@@ -40,6 +40,10 @@ const entries: Readonly<Record<string, readonly [string, string]>> = {
     "Lệnh tùy chỉnh",
     "Đường dẫn đầy đủ tới tệp thực thi trên máy chủ. Để trống để ẩn lệnh tùy chỉnh trong Thẻ mới.",
   ],
+  "agents.sleepAfter": [
+    "Cho tác nhân nghỉ",
+    "Dừng tác nhân đã hoàn thành khi không hiển thị trong khoảng thời gian này. Mở lại thẻ để tiếp tục cuộc hội thoại.",
+  ],
   "workspace.onLaunch": [
     "Khi khởi động",
     "Chọn nội dung mở khi Tauminus khởi động trên thiết bị này.",
@@ -215,6 +219,9 @@ const options: Readonly<Record<string, string>> = {
   "4 spaces": "4 khoảng trắng",
   "Detect from file": "Phát hiện từ tệp",
   "After a short delay": "Sau một khoảng ngắn",
+  "15 minutes": "15 phút",
+  "30 minutes": "30 phút",
+  "1 hour": "1 giờ",
 };
 
 export function translatedCatalog(

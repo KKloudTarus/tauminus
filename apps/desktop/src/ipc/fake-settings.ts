@@ -73,6 +73,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     host: true,
     device: false,
   },
+  {
+    id: "agents.sleepAfter",
+    group: "agents",
+    kind: { type: "choice", options: ["off", "15", "30", "60"] },
+    default: "off",
+    apply: "now",
+    host: false,
+    device: true,
+  },
   ...["claude", "codex", "opencode", "gemini", "custom"].map((cli): FakeDefinition => ({
     id: `agents.${cli}Args`,
     group: "agents",

@@ -10,6 +10,7 @@ import { CATALOG, GROUPS } from "./catalog.ts";
 import {
   effectiveCloseBehavior,
   effectiveMinimizeBehavior,
+  readAgentSleepMs,
   readAgentsRegion,
   readCloseBehavior,
   readFileSettings,
@@ -32,6 +33,11 @@ describe("readers", () => {
     expect(readMinimizeBehavior(before)).toBe("taskbar");
     expect(readShowAvatars(before)).toBe(true);
     expect(readHintShown(before)).toBe(false);
+    expect(readAgentSleepMs(before)).toBeUndefined();
+    await client.set("agents.sleepAfter", "30");
+    expect(readAgentSleepMs(await client.list())).toBe(30 * 60_000);
+    await client.set("agents.sleepAfter", "off");
+    expect(readAgentSleepMs(await client.list())).toBeUndefined();
     await client.set("appearance.avatars", false);
     await client.set("workspace.onLaunch", "terminal");
     await client.set("start.hintShown", true);
@@ -57,6 +63,7 @@ describe("readers", () => {
     expect(readCloseBehavior([])).toBe("tray");
     expect(readMinimizeBehavior([])).toBe("taskbar");
     expect(readShowAvatars([])).toBe(true);
+    expect(readAgentSleepMs([])).toBeUndefined();
   });
 
   it("Close and Minimize honor the tray setting and fall back when no tray is available", async () => {

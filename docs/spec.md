@@ -875,7 +875,9 @@ runtime reports):
   finished and saw no interaction for a time the user sets, when the agent can
   be resumed. Opening the tab again resumes the conversation. Never applied to
   a session on screen, in Needs input, or controlled from another device.
-  Deferred to #810.
+  The setting offers Off, 15 minutes, 30 minutes and 1 hour on this device.
+  It stops plain agents only, whose process belongs to this device; tmux and
+  Herdr agents keep running on their host.
 - **The three window buttons mean different things:**
   - **Minimize** goes to the taskbar (or the tray, by setting).
   - **Close** goes to the tray by default; it can be set to quit with a

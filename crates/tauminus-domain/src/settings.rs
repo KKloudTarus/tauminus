@@ -427,6 +427,7 @@ pub const READERS: &[&str] = &[
     "agents.geminiArgs",
     "agents.customArgs",
     "agents.customExecutable",
+    "agents.sleepAfter",
     "notify.input",
     "notify.completed",
     "notify.failed",
@@ -563,6 +564,19 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::NewSessions,
         host: true,
         device: false,
+        sync: SyncPolicy::Local,
+    },
+    // Spec 10-R10, off by default: minutes without interaction before a
+    // finished, resumable agent of this device is stopped. Opening its tab
+    // resumes the conversation. The processes belong to this device.
+    Definition {
+        id: "agents.sleepAfter",
+        group: "agents",
+        kind: Kind::Choice(&["off", "15", "30", "60"]),
+        default: DefaultValue::Text("off"),
+        apply: ApplyMode::Now,
+        host: false,
+        device: true,
         sync: SyncPolicy::Local,
     },
     Definition {
@@ -1241,6 +1255,17 @@ mod tests {
         assert_eq!(close.default.value(), Value::Text("tray".into()));
         let minimize = r.get("workspace.minimizeButton").unwrap();
         assert_eq!(minimize.default.value(), Value::Text("taskbar".into()));
+    }
+
+    #[test]
+    fn agent_sleep_is_off_by_default_and_belongs_to_this_device() {
+        let r = Registry::builtin();
+        let def = r.get("agents.sleepAfter").unwrap();
+        assert_eq!(def.kind, Kind::Choice(&["off", "15", "30", "60"]));
+        assert_eq!(def.default.value(), Value::Text("off".into()));
+        assert_eq!(def.apply, ApplyMode::Now);
+        assert!(def.device && !def.host);
+        assert!(READERS.contains(&def.id));
     }
 
     #[test]

@@ -157,6 +157,15 @@ export const CATALOG: readonly Entry[] = [
     label: "Custom command",
     description: "Full path to the executable on this host.",
   },
+  {
+    id: "agents.sleepAfter",
+    group: "agents",
+    label: "Agent sleep",
+    description:
+      "Stop a finished agent that stays off screen this long. Opening its tab resumes the conversation.",
+    keywords: "sleep idle inactivity resume",
+    optionLabels: { off: "Off", "15": "15 minutes", "30": "30 minutes", "60": "1 hour" },
+  },
   ...Object.entries({
     custom: "Custom command",
     claude: "Claude Code",
