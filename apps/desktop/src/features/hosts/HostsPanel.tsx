@@ -618,11 +618,15 @@ export function HostsPanel({
 
     const connection = connectionOf(link);
     const disabled = connection?.kind === "disabled";
-    // The resolved destination holds the port the host connects on, which a
-    // group may set; formatEndpoint adds it when it is not 22.
-    const user = view.settings.user;
-    const plain = user ? `${user}@${view.address}` : view.address;
-    const address = view.target ? formatEndpoint(view.target.destination) : plain;
+    // An SSH host keeps the port it connects on, which a group may set, even
+    // while an identity still has to supply the user; formatEndpoint adds it
+    // when it is not 22. Telnet's address is copied as saved.
+    const user = view.target?.destination.user ?? "";
+    const saved = view.settings.user ? `${view.settings.user}@${view.address}` : view.address;
+    const address =
+      view.protocol === "telnet"
+        ? saved
+        : formatEndpoint({ user, host: view.address, port: view.sshPort });
     // The reference's order: what to open, the connection, then the host itself
     // with Delete last. Every item has its mark, so the labels line up.
     const group = state.view.groups.find((g) => g.id === view.group);

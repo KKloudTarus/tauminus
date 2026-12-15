@@ -231,6 +231,7 @@ describe("opening a saved host", () => {
       settings: { identity: "reader" },
       group: null,
       target: null,
+      sshPort: 22,
       problem: null,
       notes: "",
       favourite: false,

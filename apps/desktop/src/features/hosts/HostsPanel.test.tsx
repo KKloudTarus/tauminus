@@ -41,6 +41,7 @@ import type {
   HostRuntimeView,
   HostView,
   HostsClient,
+  HostsView,
   LinkView,
   ProjectView,
   ProjectsClient,
@@ -1351,6 +1352,53 @@ describe("HostsPanel", () => {
     await app.hosts.saveHost({ id: web.id, label: "web", address: "::1", group: lab.id });
     await copyAddressOfWeb();
     await expect.poll(() => copied).toEqual(["me@web.test", "root@web.test:1000", "me@[::1]:2222"]);
+  });
+
+  it("keeps the port in the copied address while an identity has to supply the user", async () => {
+    const copied: string[] = [];
+    const clipboard: TextClipboard = {
+      readText: () => Promise.resolve(""),
+      writeText: (text) => {
+        copied.push(text);
+        return Promise.resolve();
+      },
+    };
+    // As the backend lists a host whose user only a vault identity supplies:
+    // no display target, the port it connects on all the same.
+    const pending = (view: HostsView): HostsView => ({
+      ...view,
+      hosts: view.hosts.map((h) => (h.settings.identity ? { ...h, target: null } : h)),
+    });
+    const { app, web } = await setup({
+      clipboard,
+      hostsClient: (client) => ({
+        ...client,
+        list: async () => pending(await client.list()),
+        saveHost: async (host) => pending(await client.saveHost(host)),
+        saveGroup: async (group) => pending(await client.saveGroup(group)),
+      }),
+    });
+    await show(app);
+    await app.hosts.saveHost({
+      id: web.id,
+      label: "web",
+      address: "db.test",
+      settings: { identity: "deploy", port: 2222 },
+    });
+    await expect.poll(() => app.hosts.getSnapshot().view.hosts[0]?.target).toBeNull();
+    await copyAddressOfWeb();
+    // A port the host inherits from its group.
+    await app.hosts.saveGroup({ name: "lab", parent: null, settings: { port: 2200 } });
+    const lab = app.hosts.getSnapshot().view.groups[0]!;
+    await app.hosts.saveHost({
+      id: web.id,
+      label: "web",
+      address: "db.test",
+      group: lab.id,
+      settings: { identity: "deploy" },
+    });
+    await copyAddressOfWeb();
+    await expect.poll(() => copied).toEqual(["db.test:2222", "db.test:2200"]);
   });
 
   it("connects and edits a host from its menu", async () => {
