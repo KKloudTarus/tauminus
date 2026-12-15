@@ -234,3 +234,66 @@ async fn keys_of_a_newer_build_survive_and_unfit_values_are_left_out() {
         (Value::Text("tmux".into()), ValueSource::Host)
     );
 }
+
+#[tokio::test]
+async fn an_upgrade_moves_an_existing_override_to_the_host_and_a_later_clear_still_clears() {
+    let host = Arc::new(Host::default());
+    let settings = HostSettings::new(Arc::new(Exec(Arc::clone(&host))));
+    let (upgraded, other, late) = (device().await, device().await, device().await);
+    // Before settings moved to the host, each device kept its own override.
+    for (book, value) in [(&upgraded, "tmux"), (&late, "plain")] {
+        book.write(&Scope::Host(id()), RUNTIME, Value::Text(value.into()))
+            .await
+            .unwrap();
+    }
+
+    // The first read of a host that has no file keeps the override and
+    // stores it on the host.
+    settings.refresh(&upgraded, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&upgraded),
+        (Value::Text("tmux".into()), ValueSource::Host)
+    );
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert_eq!(saved["settings"][RUNTIME], "tmux");
+    settings.refresh(&other, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&other),
+        (Value::Text("tmux".into()), ValueSource::Host)
+    );
+
+    // A deliberate clear from another device reaches the upgraded one.
+    settings.write(&other, &id(), RUNTIME, None).await.unwrap();
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert!(saved["settings"][RUNTIME].is_null());
+    settings.refresh(&upgraded, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&upgraded),
+        (Value::Text("plain".into()), ValueSource::Default)
+    );
+
+    // A device upgraded after that clear drops its old override rather than
+    // moving it to the host.
+    settings.refresh(&late, &id()).await.unwrap();
+    assert_eq!(runtime(&late).1, ValueSource::Default);
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert!(saved["settings"][RUNTIME].is_null());
+}
+
+#[tokio::test]
+async fn a_refresh_that_moves_an_override_while_offline_keeps_it_on_the_device() {
+    let host = Arc::new(Host::default());
+    let settings = HostSettings::new(Arc::new(Exec(Arc::clone(&host))));
+    let book = device().await;
+    book.write(&Scope::Host(id()), RUNTIME, Value::Text("tmux".into()))
+        .await
+        .unwrap();
+    host.offline.store(true, Ordering::SeqCst);
+    let refused = settings.refresh(&book, &id()).await.unwrap_err();
+    assert!(matches!(refused, HostSettingsError::Offline), "{refused}");
+    assert_eq!(
+        runtime(&book),
+        (Value::Text("tmux".into()), ValueSource::Host)
+    );
+    assert_eq!(host.file(), None);
+}

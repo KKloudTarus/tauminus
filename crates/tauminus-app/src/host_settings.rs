@@ -18,6 +18,13 @@
 //! after the host saved it; [`HostSettings::refresh`] replaces the copy with
 //! what the host holds now, which is how a second device sees an edit.
 //!
+//! A host's value that is removed stays in the file as `null`, so every
+//! device tells a deliberate removal from a setting the host has never
+//! held. A device that still has its own value from before settings moved
+//! to the host (an override in its book) and finds the setting absent from
+//! the host's file moves that value to the host on its first read, rather
+//! than dropping it; a `null` clears the device's copy instead.
+//!
 //! Ids this build does not know stay in the file as read, so an older device
 //! never erases a value that a newer one saved. Two devices that change the
 //! file at the same moment race on the rename: the last one wins, and each
@@ -89,8 +96,12 @@ impl HostSettings {
     }
 
     /// Replaces `book`'s copy of the values stored on `host` with what the
-    /// host holds now. A value the host holds that does not fit its setting
-    /// is left out, as the book leaves out such a value of its own.
+    /// host holds now. A setting the host has never held, absent from its
+    /// file, takes the device's own value when the book has one: that value
+    /// was set before settings moved to the host, and is written to the host
+    /// now instead of being lost. A `null` is a removal and clears the copy.
+    /// A value the host holds that does not fit its setting leaves the copy
+    /// as it is.
     ///
     /// # Errors
     /// [`HostSettingsError::Offline`] when the host is not connected, and
@@ -102,16 +113,36 @@ impl HostSettings {
         host: &HostId,
     ) -> Result<(), HostSettingsError> {
         let file = self.read(host).await?;
+        let mut unmoved = Vec::new();
         for id in STORED_ON_HOST {
-            let held = file.get(*id).and_then(|json| decode(book, id, json));
             let (current, source) = book.get(id, Some(host)).map_err(SettingsBookError::from)?;
-            match held {
-                Some(value) if source != ValueSource::Host || current != value => {
-                    book.write(&Scope::Host(host.clone()), id, value).await?;
+            match file.get(*id) {
+                // Never held by the host: the device's own value moves there.
+                None if source == ValueSource::Host => unmoved.push((*id, current)),
+                None => {}
+                Some(Json::Null) if source == ValueSource::Host => {
+                    book.clear_override(host, id).await?;
                 }
-                None if source == ValueSource::Host => book.clear_override(host, id).await?,
-                _ => {}
+                Some(Json::Null) => {}
+                Some(json) => match decode(book, id, json) {
+                    Some(value) if source != ValueSource::Host || current != value => {
+                        book.write(&Scope::Host(host.clone()), id, value).await?;
+                    }
+                    _ => {}
+                },
             }
+        }
+        if !unmoved.is_empty() {
+            // Another device may have stored or removed it since the read:
+            // what the host holds then wins.
+            self.change(host, |file| {
+                for (id, value) in &unmoved {
+                    if !file.contains_key(*id) {
+                        file.insert((*id).to_owned(), encode(value));
+                    }
+                }
+            })
+            .await?;
         }
         Ok(())
     }
@@ -144,10 +175,9 @@ impl HostSettings {
             check_value(def, value).map_err(SettingsBookError::from)?;
         }
         self.change(host, |file| {
-            match &value {
-                Some(value) => file.insert(id.to_owned(), encode(value)),
-                None => file.remove(id),
-            };
+            // A removal stays as null, so other devices clear their copy.
+            let json = value.as_ref().map_or(Json::Null, encode);
+            file.insert(id.to_owned(), json);
         })
         .await?;
         match value {
@@ -183,7 +213,7 @@ impl HostSettings {
         }
         self.change(host, |file| {
             for id in &ids {
-                file.remove(*id);
+                file.insert((*id).to_owned(), Json::Null);
             }
         })
         .await?;
