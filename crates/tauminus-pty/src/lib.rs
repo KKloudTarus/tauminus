@@ -205,7 +205,7 @@ fn spawn(
                 input_rx,
                 &readiness,
                 &writer_events,
-            )
+            );
         })?;
     thread::Builder::new()
         .name("pty-waiter".into())

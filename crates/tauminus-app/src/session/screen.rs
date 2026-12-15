@@ -104,10 +104,10 @@ impl ScreenHistory {
                 ScreenFrame::Grid(grid) => {
                     emulator.feed(self.last_glyph.as_str());
                     self.last_glyph.clear();
-                    emulator.resize(usize::from(grid.cols()), usize::from(grid.rows()))
+                    emulator.resize(usize::from(grid.cols()), usize::from(grid.rows()));
                 }
                 ScreenFrame::Bytes(data) => {
-                    feed(&mut emulator, &mut self.last_glyph, &mut self.prefix, &data)
+                    feed(&mut emulator, &mut self.last_glyph, &mut self.prefix, &data);
                 }
             }
         }
@@ -432,8 +432,8 @@ mod tests {
         .unwrap();
         for case in cases {
             let grid = TerminalSize::new(
-                case["cols"].as_u64().unwrap() as u16,
-                case["rows"].as_u64().unwrap() as u16,
+                u16::try_from(case["cols"].as_u64().unwrap()).unwrap(),
+                u16::try_from(case["rows"].as_u64().unwrap()).unwrap(),
             )
             .unwrap();
             for initial in [grid, TerminalSize::default()] {
@@ -878,7 +878,7 @@ mod tests {
         let mut pending = String::new();
         feed(&mut replay, &mut pending, &mut prefix, &continuation);
         replay.feed(pending.as_str());
-        assert!(prefix.is_empty());
+        assert_eq!(prefix, Vec::<u8>::new());
         assert_eq!(replay.cursor().position(), Some((80, 2)));
     }
 }

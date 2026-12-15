@@ -3318,6 +3318,10 @@ fn shared_settings_syncs_through_the_vault_and_holds_clipboard_access_for_review
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through every settings command"
+)]
 fn settings_commands_run_against_the_managed_state() {
     let Some((app, _dir)) =
         app_with_saved_credentials("settings", settings_commands_run_against_the_managed_state)
@@ -7179,6 +7183,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one takeover scenario, step by step")]
 fn terminal_take_control_uses_the_displayed_session_and_grant_through_ipc() {
     use std::time::Duration;
 

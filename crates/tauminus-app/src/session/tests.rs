@@ -714,6 +714,7 @@ async fn desktop_recovers_after_overflow_and_follows_the_original_pty() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(clippy::too_many_lines, reason = "one handover scenario, step by step")]
 async fn peer_control_follows_the_session_at_its_input_and_resize_receiver() {
     let h = Harness::new(config());
     let initial = TerminalSize::new(117, 37).unwrap();
@@ -4019,6 +4020,14 @@ async fn el_recovery_middle_line() {
     .await;
 }
 
+/// One stage of a case in `erase-line-recovery.json`: where the viewer's
+/// cursor is, and each row's wrap flag and cells.
+#[derive(serde::Deserialize)]
+struct View {
+    cursor: [usize; 2],
+    rows: Vec<(bool, Vec<String>)>,
+}
+
 async fn check_el_recovery(case: &str, rows: u16, initial: &[u8], marker: &[u8]) {
     let size = TerminalSize::new(4, rows).unwrap();
     let h = Harness::new(config());
@@ -4036,7 +4045,7 @@ async fn check_el_recovery(case: &str, rows: u16, initial: &[u8], marker: &[u8])
 
     let (snapshot, mut returning) = h.sessions.subscribe_screen(id).unwrap();
     assert_eq!(snapshot.size, size);
-    assert!(snapshot.utf8_prefix.is_empty());
+    assert_eq!(snapshot.utf8_prefix, Vec::<u8>::new());
     let mut frames = Vec::new();
     for expected in [&b"!"[..], marker] {
         output(&remote, expected).await;
@@ -4051,22 +4060,8 @@ async fn check_el_recovery(case: &str, rows: u16, initial: &[u8], marker: &[u8])
     }
     assert_eq!(h.launcher.launches.load(Ordering::Relaxed), 1);
     assert_eq!(remote.terminations(), 0);
-    if std::env::var_os("TAUMINUS_EL_TEST_PAINT").is_some() {
-        println!(
-            "EL_TRACE {case} {}",
-            serde_json::json!({
-                "size": [snapshot.size.cols(), snapshot.size.rows()], "initial": input.as_ref(),
-                "paint": snapshot.contents, "bytes": frames
-            })
-        );
-    }
 
-    #[derive(serde::Deserialize)]
-    struct View {
-        cursor: [usize; 2],
-        rows: Vec<(bool, Vec<String>)>,
-    }
-    let cases: std::collections::HashMap<String, Vec<View>> = serde_json::from_str(include_str!(
+    let cases: HashMap<String, Vec<View>> = serde_json::from_str(include_str!(
         "../../../../ci/fixtures/terminal/erase-line-recovery.json"
     ))
     .unwrap();

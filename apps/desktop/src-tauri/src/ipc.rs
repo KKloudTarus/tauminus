@@ -305,6 +305,7 @@ impl std::fmt::Debug for ChannelSink {
         f.debug_struct("ChannelSink")
             .field("output", &self.output.id())
             .field("exit", &self.exit.id())
+            .field("sent", &self.sent)
             .finish()
     }
 }

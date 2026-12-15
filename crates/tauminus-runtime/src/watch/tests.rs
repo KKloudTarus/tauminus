@@ -339,6 +339,7 @@ async fn tls_screen_reconnect_and_lag_restore_both_buffers_cursor_and_grid() {
         .unwrap();
 }
 
+#[expect(clippy::too_many_lines, reason = "one recovery scenario, step by step")]
 async fn exercise_screen_recovery() {
     use tauminus_domain::TerminalSize;
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
@@ -556,7 +557,7 @@ async fn tls_reverse_wrap_checkpoints_match_xterm_and_follow_the_original_sessio
             }
             let (snapshot, returning) = connect().await.unwrap();
             assert_eq!(snapshot.size, grid);
-            assert!(snapshot.utf8_prefix.is_empty());
+            assert_eq!(snapshot.utf8_prefix, Vec::<u8>::new());
             assert_eq!(snapshot.contents, stage["checkpoint"].as_str().unwrap());
             view = returning;
         }
@@ -593,7 +594,7 @@ async fn tls_sparse_resize_rejoins_after_the_original_bytes_have_left_history() 
         let (snapshot, mut returning) = connect().await.unwrap();
         assert_eq!(snapshot.size, grid);
         assert_eq!(snapshot.contents, fixture["checkpoint"].as_str().unwrap());
-        assert!(snapshot.utf8_prefix.is_empty());
+        assert_eq!(snapshot.utf8_prefix, Vec::<u8>::new());
         let next = fixture["next"].as_str().unwrap().as_bytes();
         target.emit(next).await;
         assert!(matches!(returning.next_frame().await.unwrap(), WatchScreenFrame::Bytes(bytes) if bytes == next));
@@ -612,7 +613,11 @@ async fn tls_large_editors_rejoin_the_original_target_and_observe_revocation() {
     .unwrap();
     for case in cases {
         timeout(Duration::from_secs(30), async {
-            let grid = tauminus_domain::TerminalSize::new(case["cols"].as_u64().unwrap() as u16, case["rows"].as_u64().unwrap() as u16).unwrap();
+            let grid = tauminus_domain::TerminalSize::new(
+                u16::try_from(case["cols"].as_u64().unwrap()).unwrap(),
+                u16::try_from(case["rows"].as_u64().unwrap()).unwrap(),
+            )
+            .unwrap();
             let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
             let mut target = session(&sessions);
             let (host, grant, addr, serving) = screen_server(sessions, target.id, 3).await;
@@ -628,7 +633,7 @@ async fn tls_large_editors_rejoin_the_original_target_and_observe_revocation() {
             let (snapshot, mut returning) = connect().await.unwrap();
             assert_eq!(snapshot.size, grid);
             assert_eq!(snapshot.contents, case["checkpoint"].as_str().unwrap());
-            assert!(snapshot.utf8_prefix.is_empty());
+            assert_eq!(snapshot.utf8_prefix, Vec::<u8>::new());
             for field in ["next", "leave"] {
                 let bytes = case[field].as_str().unwrap().as_bytes();
                 target.emit(bytes).await;

@@ -586,43 +586,7 @@ impl SessionManager {
             lock(&control.tap.0).outputs = maker.tap(id, &meta);
         }
         let transfer = match (meta.transfers, self.transfers.get()) {
-            (true, Some(host)) => {
-                // The protocol's bytes, in order, without the pump waiting;
-                // `pending` counts what is queued, which the transfer
-                // bounds, and items of an epoch before the current one are
-                // dropped (see `transfer::Wire`).
-                let (to_host, mut queued) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
-                let pending = Arc::new(AtomicUsize::new(0));
-                let epoch = Arc::new(AtomicU64::new(0));
-                let input = input.clone();
-                let (sent, current) = (Arc::clone(&pending), Arc::clone(&epoch));
-                let drained = Arc::clone(&control.transfer_drained);
-                tokio::spawn(async move {
-                    while let Some((of, bytes)) = queued.recv().await {
-                        let len = bytes.len();
-                        if of >= current.load(Ordering::Relaxed)
-                            && input.send(TerminalInput::Data(bytes)).await.is_err()
-                        {
-                            return;
-                        }
-                        if sent.fetch_sub(len, Ordering::Relaxed).saturating_sub(len)
-                            < transfer::LOW
-                        {
-                            drained.notify_one();
-                        }
-                    }
-                });
-                Some(transfer::Transfer::new(
-                    id,
-                    Arc::clone(host),
-                    transfer::Wire {
-                        to_host,
-                        pending,
-                        epoch,
-                    },
-                    Arc::clone(&control.inputs),
-                ))
-            }
+            (true, Some(host)) => Some(transfer_wire(id, host, &input, &control)),
             _ => None,
         };
         let (recover_screen, recover_requests) = mpsc::channel(1);
@@ -1239,6 +1203,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The file transfer of session `id`: the protocol's bytes reach the
+/// terminal in order, without the pump waiting; `pending` counts what is
+/// queued, which the transfer bounds, and items of an epoch before the
+/// current one are dropped (see `transfer::Wire`).
+fn transfer_wire(
+    id: SessionId,
+    host: &Arc<dyn TransferHost>,
+    input: &mpsc::Sender<TerminalInput>,
+    control: &SessionControl,
+) -> transfer::Transfer {
+    let (to_host, mut queued) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let epoch = Arc::new(AtomicU64::new(0));
+    let input = input.clone();
+    let (sent, current) = (Arc::clone(&pending), Arc::clone(&epoch));
+    let drained = Arc::clone(&control.transfer_drained);
+    tokio::spawn(async move {
+        while let Some((of, bytes)) = queued.recv().await {
+            let len = bytes.len();
+            if of >= current.load(Ordering::Relaxed)
+                && input.send(TerminalInput::Data(bytes)).await.is_err()
+            {
+                return;
+            }
+            if sent.fetch_sub(len, Ordering::Relaxed).saturating_sub(len) < transfer::LOW {
+                drained.notify_one();
+            }
+        }
+    });
+    transfer::Transfer::new(
+        id,
+        Arc::clone(host),
+        transfer::Wire {
+            to_host,
+            pending,
+            epoch,
+        },
+        Arc::clone(&control.inputs),
+    )
+}
+
 /// Moves one session's output from the stream to the sink.
 struct Pump<S> {
     recover_requests: mpsc::Receiver<oneshot::Sender<Result<(), SessionError>>>,
@@ -1272,6 +1277,22 @@ enum Step {
 }
 
 impl<S: OutputSink> Pump<S> {
+    /// The view acked what it parsed: output resumes below the low mark,
+    /// the desktop's backlog first.
+    fn acked(&mut self) -> Step {
+        let acked = self.control.acked_bytes.swap(0, Ordering::Relaxed);
+        if self.flow.record_ack(acked) != FlowSignal::Resume {
+            return Step::Continue;
+        }
+        debug!(id = %self.id, "output resumed");
+        let step = self.flush_desktop_backlog();
+        if matches!(step, Step::Continue) && !self.flow.is_paused() {
+            self.flush()
+        } else {
+            step
+        }
+    }
+
     async fn run(mut self) {
         // One timer, re-armed with `reset`, instead of a new future per loop.
         let timer = tokio::time::sleep(Duration::ZERO);
@@ -1343,18 +1364,7 @@ impl<S: OutputSink> Pump<S> {
                     let _ = reply.send(self.recover_desktop());
                     Step::Continue
                 }
-                () = self.control.acked.notified() => {
-                    let acked = self.control.acked_bytes.swap(0, Ordering::Relaxed);
-                    if self.flow.record_ack(acked) == FlowSignal::Resume {
-                        debug!(id = %self.id, "output resumed");
-                        let step = self.flush_desktop_backlog();
-                        if matches!(step, Step::Continue) && !self.flow.is_paused() {
-                            self.flush()
-                        } else {
-                            step
-                        }
-                    } else { Step::Continue }
-                }
+                () = self.control.acked.notified() => self.acked(),
                 () = &mut timer, if timer_armed => {
                     timer_armed = false;
                     self.flush()

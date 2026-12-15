@@ -83,7 +83,7 @@ pub(super) async fn serve(
                     write_size(&mut out, size).await?;
                     out.flush().await
                 })
-                .await??
+                .await??;
             }
             Err(DeviceSessionError::Output(RecvError::Lagged(_))) => {
                 let current = match view.recover() {
@@ -213,7 +213,7 @@ async fn read_item(input: &mut (impl AsyncRead + Unpin)) -> io::Result<WatchScre
 
 /// Authenticated screen stream. Drop a partially read frame and reconnect to
 /// the same host-issued target for a fresh checkpoint. An unavailable checkpoint
-/// produces an Unsupported error with a CheckpointUnavailable cause.
+/// produces an `Unsupported` error with a `CheckpointUnavailable` cause.
 #[derive(Debug)]
 pub struct WatchScreen(tokio_rustls::client::TlsStream<TcpStream>);
 

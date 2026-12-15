@@ -430,7 +430,7 @@ mod tests {
                     assert_eq!(refused["code"], "unsupported_codex_approval", "{refused}");
                     assert_eq!(refused["message"], reason.to_string(), "{version} {argv:?}");
                     assert_eq!(sessions.open_count(), 0);
-                    assert!(app.state::<AgentsState>().sessions.rows().is_empty());
+                    assert_eq!(app.state::<AgentsState>().sessions.rows(), Vec::new());
                     assert!(output.try_recv().is_err());
                 }
             }

@@ -2733,6 +2733,34 @@ async fn confirmed(shared: &Pane, epoch: u64) -> bool {
     }
 }
 
+/// Sizes the client for a resize of the pane's view, and tells the view
+/// once tmux accepted it. False when the client or the view is gone.
+async fn resize(
+    control: &Weak<Control>,
+    display: &mpsc::Sender<TerminalEvent>,
+    size: TerminalSize,
+) -> bool {
+    let Some(control) = control.upgrade() else {
+        return false;
+    };
+    let command = TmuxCommand::Size {
+        cols: size.cols(),
+        rows: size.rows(),
+    };
+    let (answer, reply) = oneshot::channel();
+    if control
+        .outgoing
+        .send(Outgoing::Command(command, Some(answer)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    drop(control);
+    !(reply.await.is_ok_and(|result| result.ok)
+        && display.send(TerminalEvent::Resized(size)).await.is_err())
+}
+
 /// Sends what is typed in a pane's session as keys to its tmux pane. Nothing
 /// is sent before the pane's window is confirmed, and each chunk is a guarded
 /// command: tmux sends it only while the pane is in the window, whatever
@@ -2759,30 +2787,12 @@ async fn keys(
                 secret.as_bytes().to_vec()
             }
             TerminalInput::Resize(size) => {
-                let Some(control) = control.upgrade() else {
-                    return;
-                };
-                let command = TmuxCommand::Size {
-                    cols: size.cols(),
-                    rows: size.rows(),
-                };
-                let (answer, reply) = oneshot::channel();
-                if control
-                    .outgoing
-                    .send(Outgoing::Command(command, Some(answer)))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                drop(control);
-                if reply.await.is_ok_and(|result| result.ok)
-                    && display.send(TerminalEvent::Resized(size)).await.is_err()
-                {
-                    return;
-                }
+                let going = resize(&control, &display, size).await;
                 // Retain the admitted grant until tmux answers refresh-client.
                 drop(delivery);
+                if !going {
+                    return;
+                }
                 continue;
             }
         };

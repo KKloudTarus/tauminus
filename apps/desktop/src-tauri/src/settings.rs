@@ -169,6 +169,10 @@ pub(crate) enum SettingSourceSpec {
 /// scope asked for, and where that value comes from.
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a wire record: each flag is a separate fact Settings reads"
+)]
 pub(crate) struct SettingView {
     pub(crate) id: String,
     pub(crate) group: String,

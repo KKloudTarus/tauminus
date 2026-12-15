@@ -138,7 +138,7 @@ impl SerialPorts for NativeSerialPorts {
                     &writing,
                     &Transcoder::new(encoding),
                     &writer_events,
-                )
+                );
             })
             .map_err(failed)?;
         Ok(TerminalStream {
