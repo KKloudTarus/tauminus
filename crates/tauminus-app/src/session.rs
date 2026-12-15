@@ -174,7 +174,8 @@ pub struct SessionManager {
     /// Where file transfers ask and keep files; none, and output is shown
     /// as it is.
     transfers: std::sync::OnceLock<Arc<dyn TransferHost>>,
-    device_authorizer: std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>,
+    /// Shared with each pump, which reports the end of its session.
+    device_authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
 }
 
 #[derive(Debug)]
@@ -452,7 +453,7 @@ impl SessionManager {
             slots: Arc::new(Semaphore::new(config.max_sessions)),
             sessions: Arc::default(),
             transfers: std::sync::OnceLock::new(),
-            device_authorizer: std::sync::OnceLock::new(),
+            device_authorizer: Arc::default(),
         }
     }
 
@@ -630,6 +631,7 @@ impl SessionManager {
         };
         let registry = Arc::clone(&self.sessions);
         let ending = Arc::clone(&pump.control);
+        let authorizer = Arc::clone(&self.device_authorizer);
         tokio::spawn(async move {
             pump.run().await;
             // Taken out first: `end` may take a while to write its last lines.
@@ -642,6 +644,11 @@ impl SessionManager {
                 tap.end();
             }
             lock(&registry).remove(&id);
+            // Reported after the removal. An issuer that records a grant and
+            // then finds the session still listed is told here later.
+            if let Some(authorizer) = authorizer.get() {
+                authorizer.session_ended(id);
+            }
             drop(slot);
             ending.released.store(true, Ordering::Release);
             ending.released_wake.notify_waiters();

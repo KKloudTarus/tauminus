@@ -134,6 +134,21 @@ impl DeviceAuthorizer for Rights {
             visit(DeviceAccess::Watch);
         }
     }
+
+    fn session_ended(&self, session: SessionId) {
+        self.lock().forget(session);
+    }
+}
+
+impl Registry {
+    /// Drop every device's grant for an ended session. Bindings keep their own
+    /// handle, so open sockets end with the session's stream as before.
+    fn forget(&mut self, session: SessionId) {
+        self.peers.retain(|_, grants| {
+            grants.remove(&session);
+            !grants.is_empty()
+        });
+    }
 }
 
 struct Binding {
@@ -224,6 +239,12 @@ impl WatchHost {
             .or_default()
             .entry(session)
             .or_insert_with(|| Arc::new(watch::channel(false).0));
+        // The manager reports an end only after removing the session. A session
+        // still listed here will report it later; one gone already will not.
+        if self.sessions.meta(session).is_err() {
+            self.rights.lock().forget(session);
+            return Err(denied());
+        }
         Ok(WatchTarget {
             instance: self.instance,
             session,

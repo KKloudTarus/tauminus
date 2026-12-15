@@ -27,6 +27,10 @@ pub trait DeviceAuthorizer: Debug + Send + Sync {
     /// and a transport's nonblocking write are ordered by the same authority.
     fn with_access(&self, connection: u64, session: SessionId, visit: &mut dyn FnMut(DeviceAccess));
 
+    /// Called once after a session has ended and left the manager. The
+    /// transport can drop what it kept for that session, such as grants.
+    fn session_ended(&self, _session: SessionId) {}
+
     fn access(&self, connection: u64, session: SessionId) -> Option<DeviceAccess> {
         let mut access = None;
         self.with_access(connection, session, &mut |grant| access = Some(grant));

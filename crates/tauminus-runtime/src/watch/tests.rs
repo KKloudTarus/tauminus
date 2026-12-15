@@ -967,3 +967,49 @@ async fn exercise_combining_reconnect() {
     assert!(connect_phone_screen(addr, grant).await.is_err());
     serving.await.unwrap();
 }
+
+#[tokio::test]
+async fn ended_sessions_leave_no_watch_grants_behind() {
+    timeout(Duration::from_secs(15), async {
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let host = WatchHost::install(
+            Arc::clone(&sessions),
+            roots(),
+            vec![cert(HOST)],
+            key(HOST_KEY),
+        )
+        .unwrap();
+        let grants = || {
+            host.rights
+                .lock()
+                .peers
+                .values()
+                .map(HashMap::len)
+                .sum::<usize>()
+        };
+        let kept = session(&sessions);
+        host.allow(&cert(TABLET), kept.id).unwrap();
+        for _ in 0..50 {
+            let shared = session(&sessions);
+            let id = shared.id;
+            host.allow(&cert(PHONE), id).unwrap();
+            assert_eq!(grants(), 2);
+            // Closing the stream ends the session and its pump.
+            drop(shared);
+            while grants() != 1 {
+                tokio::task::yield_now().await;
+            }
+            assert!(sessions.meta(id).is_err());
+            // An ended session cannot be granted again.
+            assert!(host.allow(&cert(PHONE), id).is_err());
+            assert_eq!(grants(), 1);
+        }
+        assert!(!host.rights.lock().peers.contains_key(cert(PHONE).as_ref()));
+        // The live session keeps its grant.
+        let target = host.allow(&cert(TABLET), kept.id).unwrap();
+        assert_eq!(target.session, kept.id);
+        assert_eq!(grants(), 1);
+    })
+    .await
+    .unwrap();
+}
