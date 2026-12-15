@@ -38,7 +38,7 @@ import type {
 import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
-import { gitRoot } from "./git-root.ts";
+import { belowRoot, gitRoot } from "./git-root.ts";
 import { draftIncludedMessage, draftRequest } from "./staged-message.ts";
 import { PullRequestDraft } from "./PullRequestDraft.tsx";
 import { FileIcon } from "./FileIcon.tsx";
@@ -523,9 +523,7 @@ export function ChangesPanel({
   const treePath = (path: string) => {
     if (!status || !path || path.split("/").some((part) => !part || part === "." || part === ".."))
       return undefined;
-    const root = gitRoot(projectRoot);
-    const full = gitRoot(status.repoRoot) + "/" + path;
-    return full.startsWith(root + "/") ? full.slice(root.length + 1) : undefined;
+    return belowRoot(gitRoot(status.repoRoot) + "/" + path, gitRoot(projectRoot));
   };
   const showDiff = (c: FileChange) => {
     if (c.exactPath) open(c.path, diffScope(c), treePath(c.path));
