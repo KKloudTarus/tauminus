@@ -187,7 +187,11 @@ terminal's own stops until a program sets or clears any and the last column
 after, and each line feed, index or scroll as a row. A part
 ends at a line end after 10,000 rows or 1 MiB, and inside a line, between
 characters and outside any sequence, after 40,000 rows or 2 MiB. A new width
-starts a new part, so no part reflows past its rows. Find runs in the pane's find worker (`find-worker-core.ts`): the part
+starts a new part, so no part reflows past its rows. A part is drawn in the
+state the parts before it leave (tab stops, modes, colours, the cursor's
+line and column): the next part goes on from the one shown once its rows
+are cleared, and any other is drawn after the parts before it are read
+again, their rows cleared. Find runs in the pane's find worker (`find-worker-core.ts`): the part
 shown no longer changes once drawn, so its lines are sent once, at its first
 search, and an answer that comes after another part was drawn is dropped.
 Past the part's last match it goes on to the next part that has the text,
