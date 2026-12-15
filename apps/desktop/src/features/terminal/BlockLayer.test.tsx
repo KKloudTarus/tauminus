@@ -53,10 +53,14 @@ afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
 
-async function pane(spec: SessionSpec = SSH) {
+async function pane(
+  spec: SessionSpec = SSH,
+  options: ConstructorParameters<typeof TerminalController>[1] = {},
+) {
   const sessions = new FakeSessions();
   const copied: string[] = [];
   const controller = new TerminalController(sessions, {
+    ...options,
     spec,
     writeBlockText: async (text) => {
       copied.push(text);
@@ -468,6 +472,86 @@ describe("a command's block", () => {
     },
   );
 
+  it("keeps Open output clear beside both copy buttons when the full output was kept", async () => {
+    const kept = { id: "a".repeat(32), bytes: 3, cut: false, kept: true };
+    const opened: [string, string][] = [];
+    const { screen, controller, show } = await pane(SSH, {
+      beginRecord: () => (entry) => Promise.resolve(entry.mark ? kept : null),
+      openOutput: (output, title) => opened.push([output.id, title]),
+    });
+    const view = screen.getByTestId("terminal-host").element().parentElement!;
+    const grid = view.querySelector(".xterm-screen")!;
+    await document.fonts.ready;
+    // A narrow pane and a full output row leave three buttons little room.
+    view.style.width = "240px";
+    await vi.waitFor(() =>
+      expect(Math.abs(240 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+    );
+    const { terminal } = controller;
+    await show(PROMPT);
+    controller.type("make\r");
+    await show(
+      "make\r\n\u001b]133;C\u0007" +
+        "x".repeat(terminal.cols - 1) +
+        "\r\n\u001b]133;D;7\u0007" +
+        PROMPT,
+    );
+    await vi.waitFor(() => expect(controller.copyTarget?.fullOutput).toEqual(kept));
+    const cells = grid.getBoundingClientRect();
+    const cell = controller.cellSize();
+    grid.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: cells.left + 5,
+        clientY: cells.top + cell.height * 1.5,
+      }),
+    );
+    const bar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(bar).toBeVisible();
+    const bounds = bar.element().getBoundingClientRect();
+    const edges = view.getBoundingClientRect();
+    expect(bounds.left).toBeGreaterThanOrEqual(edges.left);
+    expect(bounds.right).toBeLessThanOrEqual(edges.right);
+    const buffer = terminal.buffer.active;
+    for (const name of ["Copy command", "Copy output", "Open output"]) {
+      const button = bar.getByRole("button", { name }).element();
+      const box = button.getBoundingClientRect();
+      expect(box.width).toBeGreaterThan(0);
+      expect(box.height).toBeGreaterThan(0);
+      expect(box.left).toBeGreaterThanOrEqual(bounds.left - 0.5);
+      expect(box.right).toBeLessThanOrEqual(bounds.right + 0.5);
+      expect(box.top).toBeGreaterThanOrEqual(bounds.top - 0.5);
+      expect(box.bottom).toBeLessThanOrEqual(bounds.bottom + 0.5);
+      expect(
+        document
+          .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          ?.closest("button"),
+      ).toBe(button);
+      // No button covers text, or the live cursor, on a row it crosses.
+      for (let row = 0; row < terminal.rows; row++) {
+        const y = cells.top + row * cell.height;
+        if (box.bottom <= y + 0.5 || box.top >= y + cell.height - 0.5) continue;
+        const line = buffer.getLine(buffer.viewportY + row)!;
+        let end = 0;
+        for (let col = 0; col < terminal.cols; col++) {
+          const glyph = line.getCell(col)!;
+          if (glyph.getChars()) end = col + glyph.getWidth();
+        }
+        if (buffer.viewportY + row === buffer.baseY + buffer.cursorY) {
+          end = Math.max(end, Math.min(terminal.cols, buffer.cursorX + 1));
+        }
+        expect(box.left).toBeGreaterThanOrEqual(cells.left + end * cell.width - 0.5);
+      }
+    }
+    const open = bar.getByRole("button", { name: "Open output" });
+    await userEvent.hover(open);
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done())),
+    );
+    await open.click();
+    expect(opened).toEqual([[kept.id, "make"]]);
+  });
+
   it("keeps both copy targets clear when the recording badge appears on the first row (#899)", async () => {
     const { screen, controller, show, copied } = await pane({ kind: "local", project: "home" });
     const view = screen.getByTestId("terminal-host").element().parentElement!;
@@ -541,6 +625,34 @@ describe("a command's block", () => {
     expect(grid.getBoundingClientRect().toJSON()).toEqual(cells.toJSON());
     controller.setRecording(undefined);
     await vi.waitFor(() => expect(bar.element().getBoundingClientRect().right).toBe(before.right));
+  });
+
+  it("keeps both copy targets clickable when Find opens over the toolbar (#910)", async () => {
+    const { screen, controller, show, copied } = await pane();
+    await document.fonts.ready;
+    await show(PROMPT + "echo item\r\n\u001b]133;C\u0007item\r\n\u001b]133;D;0\u0007" + PROMPT);
+    controller.jumpToCommand(-1);
+    const toolbar = screen.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(toolbar).toBeVisible();
+    const initial = toolbar.element().getBoundingClientRect();
+    controller.openFind();
+    const find = screen.getByRole("search");
+    await expect.element(find).toBeVisible();
+    const box = find.element().getBoundingClientRect();
+    expect(initial.right).toBeGreaterThan(box.left);
+    expect(initial.top).toBeLessThan(box.bottom);
+    await vi.waitFor(() => {
+      const moved = toolbar.element().getBoundingClientRect();
+      expect(moved.right <= box.left || moved.top >= box.bottom).toBe(true);
+    });
+    await toolbar.getByRole("button", { name: "Copy command" }).click();
+    await toolbar.getByRole("button", { name: "Copy output" }).click();
+    await vi.waitFor(() => expect(copied).toEqual(["echo item", "item"]));
+    controller.closeFind();
+    await expect.element(find).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(toolbar.element().getBoundingClientRect().right).toBeGreaterThan(box.left),
+    );
   });
 
   it("shows a dense block's exit code on hover and keyboard focus (#899)", async () => {

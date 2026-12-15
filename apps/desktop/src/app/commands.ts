@@ -109,6 +109,7 @@ export function runCommand(command: Command, beforeRun?: () => void): CommandRes
 
 const NO_TAB = "No tab is open";
 const NO_TERMINAL = "No terminal is open";
+const COVERED = "The open file covers the terminal";
 
 /** `undefined` when `have` is there, else the reason a command that needs it cannot run. */
 const missing = (have: unknown, what: string) =>
@@ -416,30 +417,28 @@ export function registerCommands(shell: Workbench): void {
     });
   }
 
-  add(
-    "terminal.copy",
-    "Copy selection",
-    "Terminal & agents",
-    ["clipboard"],
-    () => shell.terminalTools.copySelection(),
-    needTerminal,
-  );
-  add(
-    "terminal.paste",
-    "Paste",
-    "Terminal & agents",
-    ["clipboard"],
-    () => shell.terminalTools.pasteClipboard(),
-    needTerminal,
-  );
-  add(
-    "terminal.clear",
-    "Clear scrollback",
-    "Terminal & agents",
-    ["reset"],
-    () => shell.activeController()?.terminal.clear(),
-    needTerminal,
-  );
+  // In a text field outside the terminal, such as the find bar's, these keys
+  // are the field's: copy and paste its text, and never wipe the scrollback.
+  for (const [id, label, keywords, run] of [
+    ["terminal.copy", "Copy selection", ["clipboard"], () => shell.terminalTools.copySelection()],
+    ["terminal.paste", "Paste", ["clipboard"], () => shell.terminalTools.pasteClipboard()],
+    [
+      "terminal.clear",
+      "Clear scrollback",
+      ["reset"],
+      () => shell.activeController()?.terminal.clear(),
+    ],
+  ] as const) {
+    registry.register({
+      id,
+      label,
+      group: "Terminal & agents",
+      keywords,
+      run,
+      available: needTerminal,
+      keyLeftToFields: true,
+    });
+  }
   const NO_COMMANDS = "This pane has no finished command to move to";
   for (const [id, label, step] of [
     ["terminal.previousCommand", "Go to previous command", -1],
@@ -479,6 +478,26 @@ export function registerCommands(shell: Workbench): void {
       },
     });
   }
+  add(
+    "terminal.find",
+    "Find in terminal",
+    "Terminal & agents",
+    ["search", "find", "match"],
+    () => shell.activeController()?.openFind(),
+    // Not into a pane out of sight under the editor.
+    () => (shell.workAreaCovered() ? COVERED : needTerminal()),
+  );
+  registry.register({
+    id: "terminal.openOutput",
+    label: "Open command output",
+    group: "Terminal & agents",
+    keywords: ["block", "full", "output", "log", "scrollback", "result"],
+    available: () =>
+      shell.activeController()?.outputTarget ? undefined : "No command here kept its full output",
+    run: () => {
+      shell.terminalTools.openLastOutput();
+    },
+  });
   for (const [id, label, step] of [
     ["terminal.zoomIn", "Increase terminal font size", 1],
     ["terminal.zoomOut", "Decrease terminal font size", -1],
