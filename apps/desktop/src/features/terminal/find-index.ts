@@ -84,6 +84,8 @@ export class LineIndex {
   #mutableFrom = 0;
   // Only the rows still open to writes need their text checked before painting.
   #screen = new Map<number, string>();
+  // The cell of each unit of those rows past ASCII, whose units and cells differ.
+  #cells = new Map<number, readonly number[]>();
   // Keep the worker's row offsets for wrapped lines so a redraw can skip offscreen text.
   #starts: number[] = [];
   #breaks: (number[] | undefined)[] = [];
@@ -103,6 +105,16 @@ export class LineIndex {
     return this.#screen;
   }
 
+  /**
+   * For the rows `screen` holds that are past ASCII, the column of each
+   * UTF-16 unit of their text as read; in an ASCII row, unit and column
+   * are one. Output can rewrite a row after the read, so a match found in
+   * that text keeps its cell through it.
+   */
+  get cells(): ReadonlyMap<number, readonly number[]> {
+    return this.#cells;
+  }
+
   /** Lines held, for tests. */
   get size(): number {
     return this.#starts.length - this.#first;
@@ -119,6 +131,7 @@ export class LineIndex {
   release(): void {
     this.invalidate();
     this.#screen.clear();
+    this.#cells.clear();
     this.#starts = [];
     this.#breaks = [];
     this.#lengths = [];
@@ -276,9 +289,16 @@ export class LineIndex {
   #read(buffer: IndexBuffer, row: number, trimmed: number): IndexedLine[] {
     const lines: IndexedLine[] = [];
     this.#screen = new Map();
+    this.#cells = new Map();
     const read = (at: number) => {
       const text = rowText(buffer.getLine(at));
-      if (at >= buffer.baseY) this.#screen.set(at + trimmed, text);
+      if (at >= buffer.baseY) {
+        this.#screen.set(at + trimmed, text);
+        // O(cols), only for a screen row past ASCII.
+        if (NOT_ASCII.test(text)) {
+          this.#cells.set(at + trimmed, linePlaces(buffer, at, 1).map((place) => place.col));
+        }
+      }
       return text;
     };
     let at = Math.max(0, row);

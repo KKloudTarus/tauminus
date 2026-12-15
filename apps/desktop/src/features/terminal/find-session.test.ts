@@ -833,6 +833,45 @@ describe("a terminal's find", () => {
     expect([...columns, current()]).toEqual([4, 0, 4]);
   });
 
+  it("keeps the first hit's cell when a held refresh returns after a rewrite (#910)", async () => {
+    const { term, find, runner, write, live } = setup();
+    const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+    await write("xxhit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(current()).toBe(2));
+    runner.hold();
+    await write("!");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    // The held reply read "xxhit hit!": its first hit is at text offset 2, now 1.
+    await write("\r漢");
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("漢hit hit!");
+    runner.release();
+    runner.hold();
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    runner.release();
+    const columns = [current()];
+    find.step(1);
+    columns.push(current());
+    find.step(1);
+    expect([...columns, current()]).toEqual([2, 6, 2]);
+  });
+
+  it("keeps a match inside a combined cell through output (#910)", async () => {
+    const { find, write } = setup();
+    // NFC keeps the acute apart from q: two units, one cell.
+    await write("q́z");
+    find.open("");
+    find.setQuery({ term: ".", regex: true });
+    await vi.waitFor(() => expect(find.state.count).toBe(3));
+    find.step(1);
+    expect(find.state.spoken).toBe("2 of 3");
+    await write("\r\n!");
+    await vi.waitFor(() => expect(find.state.count).toBe(4));
+    expect(find.state.index).toBe(1);
+    find.step(1);
+    expect(find.state.spoken).toBe("3 of 4");
+  });
+
   it("tracks a surviving wrapped prefix through a trim and reflow before refresh (#910)", async () => {
     const { term, find, runner, write, live } = setup();
     const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;

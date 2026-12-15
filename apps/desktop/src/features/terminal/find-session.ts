@@ -254,6 +254,8 @@ export class TerminalFind {
   #hits: readonly FindHit[] = [];
   /** The screen the accepted hits describe, even while the next reply is pending. */
   #screen: ReadonlyMap<number, string> = new Map();
+  /** The cells of those rows' units, for rows past ASCII; read with them. */
+  #cells: ReadonlyMap<number, readonly number[]> = new Map();
   #visible: FoundPage["visible"];
   #before = 0;
   #hitsTrimmed = 0;
@@ -277,11 +279,12 @@ export class TerminalFind {
         row: IMarker | undefined;
         at: number;
         /**
-         * Its first cell's column in its own row. Output can rewrite the
-         * cells before it, as a wide character over two narrow ones, which
-         * moves its text offset there but not its cell.
+         * Its first cell in its own row, as found: its column, and how many
+         * units of that cell's text come before it, as in a combining mark.
+         * Output can rewrite the cells before it, as a wide character over
+         * two narrow ones, which moves its text offset there but not its cell.
          */
-        col: number | undefined;
+        cell: { col: number; unit: number } | undefined;
         /** Width of the row marker's grid, lost on the first reflow. */
         cols: number | undefined;
         tail: { after: IMarker; units: number } | undefined;
@@ -931,6 +934,7 @@ export class TerminalFind {
   #take(reply: Extract<FromFinder, { type: "found" }>, inflight: Inflight): void {
     this.#hits = reply.hits;
     this.#screen = this.#index.screen;
+    this.#cells = this.#index.cells;
     this.#visible = reply.visible;
     this.#before = reply.before;
     this.#hitsTrimmed = inflight.trimmed;
@@ -1013,7 +1017,7 @@ export class TerminalFind {
           start: hit.start,
           row,
           at: hit.at,
-          col: linePlaces(buffer, hit.row - trimmed, 1)[hit.at]?.col,
+          cell: this.#cellOf(hit, trimmed),
           cols: this.#term.cols,
           tail,
           mutable,
@@ -1025,10 +1029,34 @@ export class TerminalFind {
     this.#set({ index });
   }
 
+  /**
+   * The cell `hit` starts in, in the text its search read: output may have
+   * rewritten a screen row since, so those rows' cells come from that
+   * read. Other rows were immutable then and are read now. O(cols).
+   */
+  #cellOf(hit: FindHit, trimmed: number): { col: number; unit: number } | undefined {
+    let columns = this.#cells.get(hit.row);
+    // In an ASCII row, each unit has its own cell.
+    if (!columns && this.#screen.has(hit.row)) return { col: hit.at, unit: 0 };
+    const buffer = this.#term.buffer.active;
+    columns ??= linePlaces(buffer, hit.row - trimmed, 1).map((place) => place.col);
+    const col = columns[hit.at];
+    if (col === undefined) return undefined;
+    let first = hit.at;
+    while (first > 0 && columns[first - 1] === col) first -= 1;
+    return { col, unit: hit.at - first };
+  }
+
+  /** The text offset of `cell` in buffer row `row` now. O(cols). */
+  #offsetOf(row: number, cell: { col: number; unit: number }): number {
+    return rowOffset(this.#term.buffer.active, row, cell.col) + cell.unit;
+  }
+
   /** Lets go of the matches and the current one. */
   #forget(): void {
     this.#hits = [];
     this.#screen = new Map();
+    this.#cells = new Map();
     this.#visible = undefined;
     this.#before = 0;
     this.#covers = { from: 0, to: Number.MAX_SAFE_INTEGER, around: undefined };
@@ -1050,8 +1078,8 @@ export class TerminalFind {
     let next = row.line + anchor.mutable.rows;
     // On the match's own row, from its cell: a rewrite there can move its offset.
     let units =
-      anchor.mutable.rows === 0 && anchor.col !== undefined
-        ? -rowOffset(buffer, row.line, anchor.col)
+      anchor.mutable.rows === 0 && anchor.cell
+        ? -this.#offsetOf(row.line, anchor.cell)
         : anchor.mutable.units;
     do {
       units += buffer.getLine(next)?.translateToString(true).normalize("NFC").length ?? 0;
@@ -1102,7 +1130,7 @@ export class TerminalFind {
     for (let row = from; row < own; row += 1) {
       start += buffer.getLine(row - gone)?.translateToString(true).normalize("NFC").length ?? 0;
     }
-    start += anchor.col === undefined ? hit.at : rowOffset(buffer, anchor.row.line, anchor.col);
+    start += anchor.cell ? this.#offsetOf(anchor.row.line, anchor.cell) : hit.at;
     const marker = this.#term.registerMarker(-(buffer.baseY + buffer.cursorY));
     if (marker) {
       anchor.marker = marker;
@@ -1126,10 +1154,7 @@ export class TerminalFind {
     // match in the same write. Its cell gives its offset in that row now.
     const own = anchor.row ?? anchor.marker;
     if (!own.isDisposed && anchor.cols === this.#term.cols) {
-      const at =
-        anchor.col === undefined
-          ? anchor.at
-          : rowOffset(this.#term.buffer.active, own.line, anchor.col);
+      const at = anchor.cell ? this.#offsetOf(own.line, anchor.cell) : anchor.at;
       return { row: own.line + trimmed, at };
     }
     if (!anchor.marker.isDisposed && anchor.start !== undefined)
