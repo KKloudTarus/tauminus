@@ -7,6 +7,8 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import { opensToNetwork } from "./rules.ts";
 
 const isLocal = (host: string) => ["localhost", "loopback", "127.0.0.1", "::1"].includes(host);
+/** A listener on every address, spelled as the word or as an unspecified IP. */
+const isWildcard = (bind: string) => ["any", "0.0.0.0", "::"].includes(bind);
 export const endpoint = (name: string, port: number) =>
   (name.includes(":") ? "[" + name + "]" : name) + ":" + port;
 
@@ -34,8 +36,9 @@ export function tunnelUrl(rule: ForwardSpec, state?: ForwardState) {
   const shape = state.running ?? rule;
   if (shape.kind === "dynamic" || (shape.kind === "remote" && !opensToNetwork(shape.bind)))
     return undefined;
-  if (shape.kind === "remote" && ["any", "0.0.0.0", "::"].includes(shape.bind)) return undefined;
-  const host = isLocal(shape.bind) || shape.bind === "any" ? "localhost" : shape.bind;
+  if (shape.kind === "remote" && isWildcard(shape.bind)) return undefined;
+  // A wildcard listener on this device also listens on loopback.
+  const host = isLocal(shape.bind) || isWildcard(shape.bind) ? "localhost" : shape.bind;
   return "http://" + endpoint(host, state.port);
 }
 
