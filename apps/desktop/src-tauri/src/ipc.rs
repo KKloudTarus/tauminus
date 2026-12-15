@@ -4,6 +4,8 @@
 //! Wire types between the webview and the use cases. Domain types stay free of
 //! serde and specta; these types translate at the boundary.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use specta::datatype::DataType;
@@ -72,6 +74,11 @@ pub(crate) struct SessionExit {
     /// The connection went away before the remote side ended; connecting
     /// again may find the shell, or its tmux session, still there.
     pub(crate) lost: bool,
+    /// Total bytes sent on this session's output channel before exit.
+    // Export a non-null JS number. Serde still sends the full u64 count,
+    // including sessions that have already delivered more than 4 GiB.
+    #[specta(type = u32)]
+    pub(crate) output_bytes: u64,
 }
 
 /// Session id as the webview sees it. A `u32` keeps it a plain JavaScript
@@ -267,8 +274,27 @@ impl From<SessionError> for CommandError {
 
 /// Delivers a session's output and exit to the webview over two IPC channels.
 pub(crate) struct ChannelSink {
-    pub(crate) output: Channel<TerminalFrame>,
-    pub(crate) exit: Channel<SessionExit>,
+    output: Channel<TerminalFrame>,
+    exit: Channel<SessionExit>,
+    sent: AtomicU64,
+}
+
+impl ChannelSink {
+    pub(crate) fn new(output: Channel<TerminalFrame>, exit: Channel<SessionExit>) -> Self {
+        Self {
+            output,
+            exit,
+            sent: AtomicU64::new(0),
+        }
+    }
+
+    fn report_exit(&self, exit_code: Option<u32>, lost: bool) {
+        let _ = self.exit.send(SessionExit {
+            exit_code,
+            lost,
+            output_bytes: self.sent.load(Ordering::Relaxed),
+        });
+    }
 }
 
 impl std::fmt::Debug for ChannelSink {
@@ -282,24 +308,21 @@ impl std::fmt::Debug for ChannelSink {
 
 impl OutputSink for ChannelSink {
     fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
+        let bytes = batch.len() as u64;
         self.output
             .send(TerminalFrame::Bytes(batch))
-            .map_err(|_| SinkClosed)
+            .map_err(|_| SinkClosed)?;
+        // The pump calls output and exit sequentially for each sink.
+        self.sent.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     fn send_exit(&self, code: Option<u32>) {
-        // The view may already be gone; nothing else can be told.
-        let _ = self.exit.send(SessionExit {
-            exit_code: code,
-            lost: false,
-        });
+        self.report_exit(code, false);
     }
 
     fn send_lost(&self) {
-        let _ = self.exit.send(SessionExit {
-            exit_code: None,
-            lost: true,
-        });
+        self.report_exit(None, true);
     }
 
     fn send_screen(&self, snapshot: tauminus_app::ScreenSnapshot) -> bool {
@@ -328,6 +351,42 @@ impl OutputSink for ChannelSink {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn exit_reports_only_the_bytes_accepted_by_its_output_channel() {
+        for (lost, prior) in [(false, 0), (true, u64::from(u32::MAX))] {
+            let (send, reports) = std::sync::mpsc::channel();
+            let sink = ChannelSink::new(
+                Channel::new(|body| match body {
+                    InvokeResponseBody::Raw(bytes) if bytes.len() < 8 => Ok(()),
+                    _ => Err(std::io::Error::other("output closed").into()),
+                }),
+                Channel::new(move |body| {
+                    let InvokeResponseBody::Json(json) = body else {
+                        panic!("expected an exit report");
+                    };
+                    send.send(serde_json::from_str::<serde_json::Value>(&json).unwrap())
+                        .unwrap();
+                    Ok(())
+                }),
+            );
+            // Cross the u32 boundary without allocating gigabytes of output.
+            sink.sent.store(prior, Ordering::Relaxed);
+            sink.send_output(vec![0; 3]).unwrap();
+            sink.send_drawn();
+            sink.send_output(vec![0; 5]).unwrap();
+            assert!(sink.send_output(vec![0; 8]).is_err());
+            if lost {
+                sink.send_lost();
+            } else {
+                sink.send_exit(Some(3));
+            }
+            let report = reports.try_recv().unwrap();
+            assert_eq!(report["outputBytes"], prior + 8);
+            assert_eq!(report["lost"], lost);
+            assert_eq!(report["exitCode"], serde_json::json!((!lost).then_some(3)));
+        }
+    }
 
     #[test]
     fn handle_round_trips_through_session_id() {

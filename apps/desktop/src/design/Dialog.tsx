@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useUiText } from "@/app/language.ts";
-import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { IconButton, Button } from "./Button.tsx";
@@ -129,6 +137,10 @@ export function Dialog({
   });
   const backReason = backBlocked ?? dismissBlocked;
   const t = useUiText();
+  // A pointer press on Back or Close leaves focus where it is until the click
+  // is handled, so a field is not left, and does not save on blur, by an exit
+  // that may still ask Keep editing or Discard. Tab still reaches both.
+  const keepFocus = (e: MouseEvent) => e.preventDefault();
   const tryClose = () => {
     if (dirty || !dismissBlocked) leave(onClose);
   };
@@ -251,6 +263,7 @@ export function Dialog({
                 icon={<ArrowLeft />}
                 disabled={Boolean(backBlocked) || (!dirty && Boolean(dismissBlocked))}
                 {...(backReason && { reason: backReason })}
+                onMouseDown={keepFocus}
                 onClick={onBack ?? tryClose}
               />
               <div className="tm-dialog-titles">
@@ -263,6 +276,7 @@ export function Dialog({
                 icon={<Close />}
                 disabled={!dirty && Boolean(dismissBlocked)}
                 {...(dismissBlocked && { reason: dismissBlocked })}
+                onMouseDown={keepFocus}
                 onClick={tryClose}
               />
             </div>

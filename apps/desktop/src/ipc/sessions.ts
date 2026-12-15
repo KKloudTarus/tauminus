@@ -302,7 +302,7 @@ export interface SessionEvents {
    * Called once when the session ends. `lost` says the connection went
    * away first: the remote shell may still be there to connect to again.
    */
-  onExit(exitCode: number | null, lost?: boolean): void;
+  onExit(exitCode: number | null, lost?: boolean, outputBytes?: number): void;
   /** This desktop's host-verified right to write and resize this session. */
   onGrid?: (size: GridSize) => void;
   onScreenGap?: () => void;
@@ -507,7 +507,7 @@ export const tauriSessions: SessionClient = {
       const exit = new Channel<SessionExit>();
       exit.onmessage = (event) => {
         ended = true;
-        events.onExit(event.exitCode, event.lost);
+        events.onExit(event.exitCode, event.lost, event.outputBytes);
       };
       return [output, exit] as const;
     };

@@ -737,6 +737,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                   <div className="min-h-0 flex-1">
                     <PaneTree
                       key={active.id}
+                      covered={editing && !suspended}
                       workspace={workspace}
                       broadcast={shell.terminalInput.broadcast}
                       tab={active}
