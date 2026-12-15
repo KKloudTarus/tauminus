@@ -1345,7 +1345,7 @@ runtime reports):
   device that connects to it. Settings says which ones are stored on the host,
   and they can be changed only while the host is connected. The default
   runtime is stored on the host; screen-rule overrides wait for their editor
-  (#810). A device that kept its own value for a host before this change
+  (#986). A device that kept its own value for a host before this change
   moves it to the host the first time it reads a host that has never held
   the setting, unless another device stored a value or a removal there
   first. A value removed on the host is cleared on every device.
