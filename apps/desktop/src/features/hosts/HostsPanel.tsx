@@ -102,6 +102,7 @@ import { orderHosts } from "./reorder.ts";
 import { hostTag } from "./host-tag.ts";
 import { searchHosts } from "./search.ts";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
+import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { SIDEBAR_ROW_FILL } from "@/features/sidebar/sidebar-style.ts";
 
 /** Why Reveal active tab is unavailable. */
@@ -617,8 +618,11 @@ export function HostsPanel({
 
     const connection = connectionOf(link);
     const disabled = connection?.kind === "disabled";
-    const user = view.target?.destination.user || view.settings.user;
-    const address = user ? `${user}@${view.address}` : view.address;
+    // The resolved destination holds the port the host connects on, which a
+    // group may set; formatEndpoint adds it when it is not 22.
+    const user = view.settings.user;
+    const plain = user ? `${user}@${view.address}` : view.address;
+    const address = view.target ? formatEndpoint(view.target.destination) : plain;
     // The reference's order: what to open, the connection, then the host itself
     // with Delete last. Every item has its mark, so the labels line up.
     const group = state.view.groups.find((g) => g.id === view.group);

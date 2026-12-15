@@ -15,6 +15,7 @@ import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
 import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
+import type { TextClipboard } from "@/ipc/clipboard.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -254,6 +255,8 @@ interface Options {
   address?: string;
   /** Gives the shell a settings client, so Settings can open. */
   settings?: boolean;
+  /** The clipboard the shell writes to; none by default. */
+  clipboard?: TextClipboard;
   /** Wraps the saved hosts' client, such as to hold a delete. */
   hostsClient?: (client: HostsClient) => HostsClient;
 }
@@ -315,7 +318,7 @@ async function setup(options: Options = {}): Promise<Setup> {
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
-    clipboard: undefined,
+    clipboard: options.clipboard,
     // Show repository avatars is read from the settings, on by default.
     ...((options.repo || options.settings) && { settings: fakeSettings() }),
   });
@@ -348,6 +351,13 @@ async function frames(count: number): Promise<void> {
 const isWaiting = (name: string | null) =>
   name?.startsWith("Unassigned") === true || name?.startsWith("tmux session ") === true;
 const item = (name: string) => page.getByRole("treeitem", { name, exact: true });
+
+/** Chooses Copy address in web's row menu. */
+async function copyAddressOfWeb() {
+  await page.getByRole("button", { name: "More actions for web" }).click();
+  await page.getByRole("menuitem", { name: "Copy address" }).click();
+}
+
 /** The link status mark of the host web. */
 const webStatus = () => item("web").element().querySelector("[data-status]");
 const names = () =>
@@ -1314,6 +1324,33 @@ describe("HostsPanel", () => {
     await page.getByRole("menuitem", { name: "Edit group" }).click();
     expect(app.getState().hostTools).toEqual({ host: web.id, edit: false, group: prod.id });
     expect(page.getByRole("dialog").elements()).toHaveLength(0);
+  });
+
+  it("copies the address with the port the host connects on, when it is not 22", async () => {
+    const copied: string[] = [];
+    const clipboard: TextClipboard = {
+      readText: () => Promise.resolve(""),
+      writeText: (text) => {
+        copied.push(text);
+        return Promise.resolve();
+      },
+    };
+    const { app, web } = await setup({ clipboard });
+    await show(app);
+    await copyAddressOfWeb();
+    await app.hosts.saveHost({
+      id: web.id,
+      label: "web",
+      address: "web.test",
+      settings: { user: "root", port: 1000 },
+    });
+    await copyAddressOfWeb();
+    // A port the host inherits from its group.
+    await app.hosts.saveGroup({ name: "lab", parent: null, settings: { port: 2222 } });
+    const lab = app.hosts.getSnapshot().view.groups[0]!;
+    await app.hosts.saveHost({ id: web.id, label: "web", address: "::1", group: lab.id });
+    await copyAddressOfWeb();
+    await expect.poll(() => copied).toEqual(["me@web.test", "root@web.test:1000", "me@[::1]:2222"]);
   });
 
   it("connects and edits a host from its menu", async () => {
