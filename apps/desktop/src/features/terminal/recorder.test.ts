@@ -1024,6 +1024,16 @@ describe("CommandRecorder", () => {
     { marks: false, prompt: PROMPT, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
     { marks: false, prompt: "dev% ", last: "progress 100% ", output: "first\nprogress 100%" },
     { marks: false, prompt: "% ", last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: false, prompt: "dev% ", last: "device 100% ", output: "first\ndevice 100%" },
+    { marks: false, prompt: "dev% ", last: "dev/tmp% ", output: "first\ndev/tmp%" },
+    { marks: false, prompt: "alice@mac ~ % ", last: "alice@mac /tmp % ", output: "first" },
+    {
+      marks: false,
+      prompt: "alice@mac ~ % ",
+      last: "alice@mac 100% ",
+      output: "first\nalice@mac 100%",
+    },
+    { marks: false, prompt: "~ % ", last: "/tmp % ", output: "first\n/tmp %" },
     { marks: true, prompt: PROMPT, last: "progress 100% ", output: "first\nprogress 100%" },
     { marks: true, prompt: PROMPT, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
   ])(

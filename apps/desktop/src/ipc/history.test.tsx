@@ -273,11 +273,24 @@ describe("History on session exit", () => {
         marks ? "\x1b]133;A\x07" + shell + "\x1b]133;B\x07" : shell,
       );
       const space = trailing ? " " : "";
-      const command = `exec printf 'first\\nprogress 100%%${space}'`;
+      // At `dev% `, a status can also start with the prompt's letters.
+      const status = shell === "dev% " ? "device 100%" : "progress 100%";
+      const command = `exec printf 'first\\n${status}%${space}'`;
       await send(command + "\r");
       await show(command + "\r\n" + (marks ? "\x1b]133;C\x07" : ""));
-      await exitBefore("first\r\nprogress 100%" + space);
-      expect(entries).toMatchObject([{ command, output: "first\nprogress 100%", exit: null }]);
+      await exitBefore("first\r\n" + status + space);
+      expect(entries).toMatchObject([{ command, output: "first\n" + status, exit: null }]);
+    },
+  );
+
+  it.each(["local", "host", "telnet"] as const)(
+    "still leaves out a %s prompt redrawn after a cd without shell marks",
+    async (kind) => {
+      const { entries, show, send, exitBefore } = await open(kind, "user@box:~$ ");
+      await send("check\r");
+      await show("check\r\n");
+      await exitBefore("first\r\nuser@box:/tmp$ ");
+      expect(entries).toMatchObject([{ command: "check", output: "first", exit: null }]);
     },
   );
 

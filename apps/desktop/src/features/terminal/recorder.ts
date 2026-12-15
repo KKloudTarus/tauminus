@@ -53,6 +53,9 @@ const SEARCH = /\((?:reverse|bck|fwd)-i-search\)`[^']*': ?(.*)$/u;
 const RIGHT_PROMPT = /\s{4,}\S(?:.*\S)?$/u;
 /** The last character of a shell's prompt: `$`, `#`, `%`, `>`, and common themes. */
 const PROMPT_END = /[$#%>❯➜λ»]\s*$/u;
+/** A working directory as a prompt shows it: `~`, `~/src` or `/tmp`. */
+const PROMPT_PATHS = /(?:~|\/)[^\s\])$#%>❯➜λ»]*/gu;
+const PROMPT_PATH = /^(?:~|\/)[^\s\])$#%>❯➜λ»]*$/u;
 /**
  * Prompts of programs that are not shells: Python, IPython, irb, pry, SQL
  * clients, Redis, Mongo, Scala, GHCi, Node. Lines typed there are not
@@ -643,17 +646,27 @@ export class CommandRecorder {
   }
 
   /**
-   * Whether a final unmarked line is the shell's prompt redrawn after a cd:
-   * it ends as the known prompt does and starts as it does too
+   * Whether a final unmarked line is the shell's prompt redrawn after a cd.
+   * The known prompt must show a directory with fixed text on both sides,
+   * and the line must keep that text around another directory
    * (`user@box:~$`, then `user@box:/tmp$`). Dropping the line drops output,
-   * so the ending alone is not enough: `progress 100% ` at a `dev% ` prompt
-   * is output, and a prompt that is only its sigil can only repeat exactly.
+   * so shared letters are not enough: `device 100% ` at a `dev% ` prompt is
+   * output, and a prompt without a directory can only repeat exactly.
    */
   #changedPrompt(line: string): boolean {
     const last = this.#lastPrompt?.trim() ?? "";
     const now = line.trim();
-    const head = Math.min(4, last.length - 1);
-    return head > 0 && this.#samePrompt(now) && now.slice(0, head) === last.slice(0, head);
+    const path = [...last.matchAll(PROMPT_PATHS)].at(-1);
+    // No directory, or nothing before it that identifies this prompt.
+    if (!path?.index) return false;
+    const before = last.slice(0, path.index);
+    const after = last.slice(path.index + path[0].length);
+    return (
+      now.length > before.length + after.length &&
+      now.startsWith(before) &&
+      now.endsWith(after) &&
+      PROMPT_PATH.test(now.slice(before.length, now.length - after.length))
+    );
   }
 
   /** Freeze the safe prefix before the terminal can echo, wrap or move an answer. */
