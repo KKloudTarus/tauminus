@@ -149,6 +149,34 @@ describe("Quick connect", () => {
     expect(applyQuick(edited, "vinh@build-03.internal").name).toBe("Build box");
   });
 
+  it("gives back the port it wrote once the text names none", () => {
+    let form = emptyForm();
+    const typed = "root@server:2222";
+    for (let i = 1; i <= typed.length; i += 1) form = applyQuick(form, typed.slice(0, i));
+    expect(form.port).toBe("2222");
+    // Backspace through ":2222": "root@server:" is not a destination yet.
+    for (let i = typed.length - 1; i >= "root@server".length; i -= 1) {
+      form = applyQuick(form, typed.slice(0, i));
+    }
+    expect(form).toMatchObject({ quick: "root@server", user: "root", port: "22" });
+  });
+
+  it("gives back the user it wrote, and the person's own port and user", () => {
+    const start = { ...emptyForm(), user: "ops", port: "2200" };
+    const named = applyQuick(start, "root@db.example.com:2222");
+    expect(named).toMatchObject({ user: "root", port: "2222" });
+    expect(applyQuick(named, "db.example.com")).toMatchObject({ user: "ops", port: "2200" });
+  });
+
+  it("keeps a port or user typed over the one it wrote", () => {
+    const named = applyQuick(emptyForm(), "root@db.example.com:2222");
+    const typed = { ...named, user: "deploy", port: "2022" };
+    expect(applyQuick(typed, "db.example.com")).toMatchObject({ user: "deploy", port: "2022" });
+    // And goes back to that typed value, not the one before it.
+    const again = applyQuick(applyQuick(typed, "db.example.com:2300"), "db.example.com");
+    expect(again.port).toBe("2022");
+  });
+
   it("leaves the form as it is while the text is not a destination yet", () => {
     const start = applyQuick(emptyForm(), "vinh@build-01.internal");
     const typing = applyQuick(start, "vinh@build-01.internal:");

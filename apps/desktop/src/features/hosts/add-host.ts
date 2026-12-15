@@ -73,6 +73,14 @@ export interface HostForm {
   timeout: string;
   /** Other options, one `Name value` per line: see {@link parseOptions}. */
   options: string;
+  /** The user and port Quick connect wrote, with what each field held before. */
+  fromQuick?: { user?: Written | undefined; port?: Written | undefined } | undefined;
+}
+
+/** A value Quick connect wrote into a field, and the field's value before it. */
+interface Written {
+  wrote: string;
+  before: string;
 }
 
 /** A field that can be wrong, so its message shows at it (4.4-R4). */
@@ -457,9 +465,10 @@ function isIpv6(text: string): boolean {
 
 /**
  * Fills the form from Quick connect: `user@host[:port]`, a bare address, or
- * an IPv6 address in brackets. A part the text leaves out keeps what the
- * form had. The name follows the host until the person types their own.
- * Text that is not a destination yet only updates Quick connect. O(n).
+ * an IPv6 address in brackets. A user or port the text leaves out is the
+ * one the field had before Quick connect wrote one there, or the person's
+ * own. The name follows the host until the person types their own. Text
+ * that is not a destination yet only updates Quick connect. O(n).
  */
 export function applyQuick(form: HostForm, quick: string): HostForm {
   const next = { ...form, quick };
@@ -468,13 +477,34 @@ export function applyQuick(form: HostForm, quick: string): HostForm {
   if (!parsed.ok) return next;
   const { user, host, port } = parsed.value;
   const followsHost = form.name === "" || form.name === shortName(form.host);
+  const [userValue, userWritten] = follow(form.user, form.fromQuick?.user, user || undefined);
+  const [portValue, portWritten] = follow(
+    form.port,
+    form.fromQuick?.port,
+    port === 0 ? undefined : String(port),
+  );
   return {
     ...next,
     host,
-    user: user === "" ? form.user : user,
-    port: port === 0 ? form.port : String(port),
+    user: userValue,
+    port: portValue,
     name: followsHost ? shortName(host) : form.name,
+    fromQuick: { user: userWritten, port: portWritten },
   };
+}
+
+/**
+ * A field's value once Quick connect names `named` or, when undefined, none,
+ * with what Quick connect then wrote. A field still showing what Quick
+ * connect wrote goes back to its value before; one edited since keeps the edit.
+ */
+function follow(
+  current: string,
+  written: Written | undefined,
+  named: string | undefined,
+): [string, Written | undefined] {
+  const own = written !== undefined && current === written.wrote ? written.before : current;
+  return named === undefined ? [own, undefined] : [named, { wrote: named, before: own }];
 }
 
 /** `build-01.internal` → `build-01`; an IP address stays whole. */
