@@ -201,3 +201,54 @@ it("draws output before a resize at the width it ran at", async () => {
   // drawn at 20, it would sit at the end of the first row.
   expect(rows()[0]?.textContent).not.toContain("X");
 });
+
+it("keeps the first lines of a long output, and finds both ends", async () => {
+  // More lines than the viewer's scrollback holds at once.
+  const lines = [
+    "FIRST-LINE",
+    ...Array.from({ length: 60_000 }, (_, n) => `row ${n}`),
+    "LAST-LINE",
+  ];
+  const text = new TextEncoder().encode(lines.map((line) => `${line}\r\n`).join(""));
+  const records = [frame(1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 10, 0])];
+  for (let at = 0; at < text.length; at += 60_000) {
+    records.push(frame(2, [...text.subarray(at, at + 60_000)]));
+  }
+  records.push(frame(5, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]));
+  const screen = await render(
+    <OutputViewer
+      client={client({
+        read: async (_id, _format, onChunk) => {
+          for (const record of records) onChunk(record);
+          return true;
+        },
+      })}
+      output={{ ...OUTPUT, bytes: text.length }}
+      title="seq"
+      copy={async () => {}}
+      onUnlock={() => {}}
+      onClose={() => {}}
+    />,
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  const rows = () => screen.container.ownerDocument.querySelector(".xterm-rows")?.textContent ?? "";
+  // The start is drawn, not pushed out by what came after it.
+  await expect.poll(rows).toContain("FIRST-LINE");
+  await expect.element(page.getByText(/part 1 of \d+/u)).toBeVisible();
+  // Find goes on to the part that has the end.
+  await field.fill("last-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.element(page.getByText(/part (\d+) of \1$/u)).toBeVisible();
+  // And round again to the start.
+  await field.fill("first-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("FIRST-LINE");
+  await expect.element(page.getByText(/part 1 of \d+$/u)).toBeVisible();
+  expect(said()).not.toBe("No match");
+  // The parts go one by one too.
+  await page.getByRole("button", { name: "Later part" }).click();
+  await expect.element(page.getByText(/part 2 of \d+$/u)).toBeVisible();
+  await expect.poll(rows).toContain("row 9999");
+});

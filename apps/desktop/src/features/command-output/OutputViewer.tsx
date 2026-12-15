@@ -8,7 +8,17 @@ import { useEffect, useRef, useState } from "react";
 
 import { Spinner } from "@/design/Button.tsx";
 import { Button, Dialog, IconButton } from "@/design/index.ts";
-import { ArrowDown, ArrowUp, Copy, Download, KeyMark, Locked, Search } from "@/design/icons.tsx";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Copy,
+  Download,
+  KeyMark,
+  Locked,
+  Search,
+} from "@/design/icons.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   DEFAULT_TERMINAL_CONFIG,
@@ -25,10 +35,11 @@ import {
   SessionCommandError,
 } from "@/ipc/index.ts";
 
+import { Parts, partText } from "./pages.ts";
 import { type OutputRecord, RecordReader, omissionText, sizeText } from "./records.ts";
 import "./output-viewer.css";
 
-/** Lines the viewer keeps; Save has the rest. */
+/** Lines the viewer keeps of one part; a part is made to fit in them. */
 const VIEW_LINES = 50_000;
 /** Most text Copy puts on the clipboard. */
 const MAX_COPY = 32 * 1024 * 1024;
@@ -66,7 +77,8 @@ interface Props {
 
 /**
  * A command's full output, drawn as the terminal drew it, at the width it
- * ran at. Find, Copy (up to 32 MiB of text), and Save as text or as a
+ * ran at, one part at a time so a long one keeps its first lines. Find goes
+ * from part to part; Copy (up to 32 MiB of text), and Save as text or as a
  * terminal log. Reading needs the vault open.
  */
 export function OutputViewer({
@@ -84,7 +96,15 @@ export function OutputViewer({
   const findField = useRef<HTMLInputElement>(null);
   const search = useRef<SearchAddon | undefined>(undefined);
   const terminal = useRef<Terminal | undefined>(undefined);
+  const parts = useRef<Parts | undefined>(undefined);
+  /** Draws part `index`; resolves once it is drawn. */
+  const showPart = useRef<((index: number) => Promise<void>) | undefined>(undefined);
+  /** Which parts have the text Find looks for, as it was last asked. */
+  const hits = useRef<{ query: string; has: Map<number, boolean> }>({ query: "", has: new Map() });
   const [shown, setShown] = useState<Shown>({ kind: "loading" });
+  const [part, setPart] = useState(0);
+  const [partCount, setPartCount] = useState(1);
+  const [drawing, setDrawing] = useState(false);
   const [find, setFind] = useState("");
   const [noMatch, setNoMatch] = useState(false);
   const [said, setSaid] = useState("");
@@ -123,75 +143,77 @@ export function OutputViewer({
     // As many rows as the dialog has room for; the lines above scroll.
     const fit = (rows: number) =>
       Math.max(4, Math.min(rows, Math.floor((window.innerHeight * 0.55) / ROW_PX)));
-    let alive = true;
     const reader = new RecordReader();
-    /**
-     * Records read and not yet given to the terminal, in order, from
-     * `head`: taking one is O(1), where `shift` would copy the rest.
-     */
-    let queue: OutputRecord[] = [];
-    let head = 0;
-    const take = () => {
-      head += 1;
-      // Drops what was taken once it is most of the array.
-      if (head >= 1024 && head * 2 >= queue.length) {
-        queue = queue.slice(head);
-        head = 0;
-      }
-    };
+    const pager = new Parts();
+    parts.current = pager;
+    hits.current = { query: "", has: new Map() };
+    /** Reading or drawing stopped: the view went, or the read failed. */
+    let stopped = false;
+    /** The part drawn, and its next record to give the terminal. */
+    let current = 0;
+    let next = 0;
     let unparsed = 0;
     let exit: number | null | undefined;
     /** Whether the read ended whole; unset until it ends. */
     let ended: boolean | undefined;
+    /** The part shown is drawn, and the whole output read. */
+    let settled = false;
+    let drawn: (() => void) | undefined;
     const fail = (failure: unknown) => {
-      if (!alive) return;
-      alive = false;
-      queue = [];
-      head = 0;
+      if (stopped) return;
+      stopped = true;
       if (failure instanceof SessionCommandError && failure.code === "vault_locked")
         setShown({ kind: "locked" });
       else if (failure instanceof SessionCommandError && failure.code === "not_found")
         setShown({ kind: "gone" });
       else setShown({ kind: "failed", text: messageOf(failure) });
     };
-    const finish = () => {
-      alive = false;
+    const settle = () => {
+      if (settled || ended === undefined) return;
+      settled = true;
       setShown({
         kind: "ready",
         complete: ended === true,
         exit,
         clipped: term.buffer.active.length >= VIEW_LINES + term.rows,
       });
-      term.scrollToTop();
+      setPartCount(pager.parts.length);
+      setPart(current);
+      setDrawing(false);
+      const done = drawn;
+      drawn = undefined;
+      if (done) done();
+      else term.scrollToTop();
     };
     const written = (length: number) => () => {
       unparsed -= length;
       pump();
     };
     /**
-     * Gives the terminal what it may take: output while under the bound,
-     * and a size only once the output before it is parsed, so each part
-     * is drawn at the width it ran at.
+     * Gives the terminal what it may take of the part shown: output while
+     * under the bound, and a size only once the output before it is
+     * parsed, so each part is drawn at the width it ran at.
      */
     const pump = () => {
-      if (!alive) return;
-      for (let record = queue[head]; record; record = queue[head]) {
+      if (stopped) return;
+      const records = pager.parts[current]?.records ?? [];
+      for (let record = records[next]; record; record = records[next]) {
         if (record.kind === "bytes") {
           if (unparsed > 0 && unparsed + record.bytes.length > MAX_UNPARSED) return;
-          take();
+          next += 1;
           unparsed += record.bytes.length;
           term.write(record.bytes, written(record.bytes.length));
           continue;
         }
         if ((record.kind === "begin" || record.kind === "resize") && unparsed > 0) return;
-        take();
+        next += 1;
         switch (record.kind) {
           case "begin":
             term.resize(Math.max(2, record.cols), fit(record.rows));
             break;
           case "resize":
             // Of sizes with no output between them, only the last is drawn at.
-            if (queue[head]?.kind !== "resize") term.resize(Math.max(2, record.cols), term.rows);
+            if (records[next]?.kind !== "resize") term.resize(Math.max(2, record.cols), term.rows);
             break;
           case "omitted": {
             const note = `\u001b[0m\r\n\u001b[2m${omissionText(record.why, record.bytes)}\u001b[0m\r\n`;
@@ -200,35 +222,59 @@ export function OutputViewer({
             break;
           }
           case "end":
-            exit = record.exit;
             break;
         }
       }
-      if (unparsed === 0 && ended !== undefined) finish();
+      if (unparsed === 0) settle();
     };
+    showPart.current = (index: number) =>
+      new Promise<void>((resolve) => {
+        const target = pager.parts[index];
+        // One part at a time, and only once the one shown is drawn.
+        if (stopped || !settled || !target || index === current) {
+          resolve();
+          return;
+        }
+        settled = false;
+        drawn = resolve;
+        current = index;
+        next = 0;
+        setDrawing(true);
+        term.reset();
+        if (target.cols !== undefined) term.resize(Math.max(2, target.cols), term.rows);
+        pump();
+      });
     setShown({ kind: "loading" });
+    const read: OutputRecord[] = [];
     client
       .read(output.id, "records", (chunk) => {
-        if (!alive) return;
+        if (stopped) return;
         try {
-          reader.push(chunk, queue);
+          reader.push(chunk, read);
         } catch (failure) {
           fail(failure);
           return;
         }
+        for (const record of read) {
+          if (record.kind === "end") exit = record.exit;
+          pager.add(record);
+        }
+        read.length = 0;
         pump();
       })
       .then((complete) => {
-        if (!alive) return;
+        if (stopped) return;
         ended = complete;
         pump();
       }, fail);
     return () => {
-      alive = false;
-      queue = [];
-      head = 0;
+      stopped = true;
+      drawn?.();
+      drawn = undefined;
       search.current = undefined;
       terminal.current = undefined;
+      parts.current = undefined;
+      showPart.current = undefined;
       term.dispose();
     };
   }, [client, output.id, fontFamily, fontSize]);
@@ -297,15 +343,62 @@ export function OutputViewer({
       return complete ? "Saved output" : "Saved output; it ends early";
     });
 
-  const findNext = (back: boolean) => {
-    if (!find) return;
+  /** Whether part `index` has `query`, lower-cased; worked out once per query. */
+  const partHas = (index: number, query: string): boolean => {
+    const pager = parts.current;
+    const target = pager?.parts[index];
+    if (!target) return false;
+    if (hits.current.query !== query) hits.current = { query, has: new Map() };
+    let has = hits.current.has.get(index);
+    if (has === undefined) {
+      has = partText(target).includes(query);
+      hits.current.has.set(index, has);
+    }
+    return has;
+  };
+
+  /**
+   * Finds the next or the previous match in the part shown, and past its
+   * last one, in the next part that has the text, round to the first.
+   */
+  const findNext = async (back: boolean) => {
+    const term = terminal.current;
+    const finder = search.current;
+    const count = parts.current?.parts.length ?? 1;
+    if (!find || drawing || !term || !finder) return;
     const options = { caseSensitive: false };
-    const found = back
-      ? search.current?.findPrevious(find, options)
-      : search.current?.findNext(find, options);
+    const before = term.getSelectionPosition();
+    let found = back ? finder.findPrevious(find, options) : finder.findNext(find, options);
+    const after = term.getSelectionPosition();
+    // Past the part's last match, the search goes round to its first.
+    const wrapped =
+      found &&
+      before !== undefined &&
+      after !== undefined &&
+      (back ? !isBefore(after.start, before.start) : !isBefore(before.start, after.start));
+    if (count > 1 && (!found || wrapped)) {
+      const query = find.toLowerCase();
+      for (let step = 1; step < count; step += 1) {
+        const index = (part + (back ? count - step : step)) % count;
+        if (!partHas(index, query)) continue;
+        // oxlint-disable-next-line no-await-in-loop -- one part is drawn at a time
+        await showPart.current?.(index);
+        if (terminal.current !== term) return;
+        term.clearSelection();
+        found = back ? finder.findPrevious(find, options) : finder.findNext(find, options);
+        if (found) break;
+      }
+    }
     setNoMatch(!found);
     if (!found) say("No match");
     else showSelection();
+  };
+
+  /** Shows the part before or after the one shown, from its top. */
+  const movePart = async (by: -1 | 1) => {
+    if (drawing) return;
+    await showPart.current?.(part + by);
+    terminal.current?.scrollToTop();
   };
 
   /** Scrolls a wide output sideways to the match Find selected. */
@@ -327,6 +420,7 @@ export function OutputViewer({
   if (ready && shown.exit !== undefined && shown.exit !== null) meta.push(`exit ${shown.exit}`);
   if (output.cut) meta.push("some left out");
   if (ready && !shown.complete) meta.push("ended early");
+  if (ready && partCount > 1) meta.push(`part ${part + 1} of ${partCount}`);
   if (ready && shown.clipped) meta.push(`last ${VIEW_LINES.toLocaleString()} lines shown`);
   return (
     <Dialog
@@ -354,7 +448,7 @@ export function OutputViewer({
             onKeyDown={(event) => {
               if (event.key !== "Enter") return;
               event.preventDefault();
-              findNext(event.shiftKey);
+              void findNext(event.shiftKey);
             }}
           />
         </span>
@@ -362,18 +456,36 @@ export function OutputViewer({
           size="sm"
           label="Previous match"
           icon={<ArrowUp />}
-          disabled={!ready || !find}
-          onClick={() => findNext(true)}
+          disabled={!ready || !find || drawing}
+          onClick={() => void findNext(true)}
         />
         <IconButton
           size="sm"
           label="Next match"
           icon={<ArrowDown />}
-          disabled={!ready || !find}
-          onClick={() => findNext(false)}
+          disabled={!ready || !find || drawing}
+          onClick={() => void findNext(false)}
         />
         {noMatch && <span className="tm-ov-nomatch">No match</span>}
         <span className="tm-tt-push" />
+        {partCount > 1 && (
+          <>
+            <IconButton
+              size="sm"
+              label="Earlier part"
+              icon={<ArrowLeft />}
+              disabled={!ready || drawing || part === 0}
+              onClick={() => void movePart(-1)}
+            />
+            <IconButton
+              size="sm"
+              label="Later part"
+              icon={<ArrowRight />}
+              disabled={!ready || drawing || part === partCount - 1}
+              onClick={() => void movePart(1)}
+            />
+          </>
+        )}
         <IconButton
           size="sm"
           label="Copy output"
@@ -439,6 +551,11 @@ export function OutputViewer({
       </output>
     </Dialog>
   );
+}
+
+/** Whether `a` comes before `b` in the buffer. */
+function isBefore(a: { x: number; y: number }, b: { x: number; y: number }): boolean {
+  return a.y < b.y || (a.y === b.y && a.x < b.x);
 }
 
 /** A file name from the command: letters, digits, dots and dashes. */
