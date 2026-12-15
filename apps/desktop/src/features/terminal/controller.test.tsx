@@ -26,6 +26,7 @@ import type { ZmodemClient, ZmodemView } from "@/ipc/zmodem.ts";
 // them a pane takes its size from the terminal inside it.
 import "@/app/styles.css";
 
+import { observedAt } from "@/features/hosts/host-status.ts";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
@@ -2724,6 +2725,17 @@ describe("a cached runtime pane on a host link", () => {
     await view.getByTestId("terminal-host").click();
     return { links, sessions, controller, view };
   }
+
+  it("says when the screen was cached as Host tools does", async () => {
+    const { controller, view } = await cachedPane();
+    const { status } = controller;
+    if (status.kind !== "cached") throw new Error("The pane is not cached");
+    const bar = view.getByTestId("cached-terminal");
+    await expect.element(bar).toBeVisible();
+    expect(bar.element().textContent).toContain(
+      `Cached at ${observedAt(status.since, Date.now())}. Input is locked`,
+    );
+  });
 
   it("keeps the Cached bar and the lock through a greeting, and opens on the first screen's mark", async () => {
     const { links, sessions, controller, view } = await cachedPane();
