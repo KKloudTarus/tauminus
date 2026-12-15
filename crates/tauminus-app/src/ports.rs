@@ -142,6 +142,9 @@ impl Drop for WriteDecision {
 
 struct DeliveryState {
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The count in `pending` was given back: when an explicit send is
+    /// complete, else when the last clone of the delivery drops.
+    released: std::sync::atomic::AtomicBool,
     /// An interrupt: also skipped behind a reply a shared writer awaits.
     nonblocking: bool,
     decision: Option<Arc<WriteDecision>>,
@@ -149,18 +152,30 @@ struct DeliveryState {
     completion: std::sync::Mutex<Option<(usize, ReportComplete)>>,
 }
 
-impl Drop for DeliveryState {
-    fn drop(&mut self) {
-        let counted = self.decision.as_ref().is_none_or(|d| match &d.check {
+impl DeliveryState {
+    /// Whether the write holds a count in `pending`: a controller write that
+    /// was not counted when queued takes one only once it is admitted.
+    fn counted(&self) -> bool {
+        self.decision.as_ref().is_none_or(|d| match &d.check {
             WriteCheck::Controller(peer) => {
                 peer.counted_at_enqueue || d.allowed.get() == Some(&true)
             }
             WriteCheck::Prompt { .. } => true,
-        });
-        if counted {
-            self.pending
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        })
+    }
+
+    /// Gives the write's count in `pending` back, once.
+    fn release(&self) {
+        use std::sync::atomic::Ordering;
+        if self.counted() && !self.released.swap(true, Ordering::AcqRel) {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+}
+
+impl Drop for DeliveryState {
+    fn drop(&mut self) {
+        self.release();
         // A writer that started the write and saw no failure.
         if let Some(decision) = &self.decision
             && decision.allowed.get() == Some(&true)
@@ -240,6 +255,7 @@ impl InputDelivery {
         Self(
             Arc::new(DeliveryState {
                 pending: Arc::clone(pending),
+                released: std::sync::atomic::AtomicBool::new(false),
                 nonblocking,
                 completion: std::sync::Mutex::new(complete.map(|report| (1, report))),
                 decision: check.map(|check| {
@@ -540,7 +556,11 @@ impl InputDelivery {
         receive
     }
 
-    /// Report one complete native write. Tmux may require several.
+    /// Report one complete native write. Tmux may require several. After the
+    /// last one the write no longer counts as pending, before the caller is
+    /// told: the writer and the reader of the replies may still hold clones
+    /// for a moment, and a caller that writes again on the report must not
+    /// find its session busy with the send it was told is complete.
     pub fn finished(&self) {
         if self
             .0
@@ -567,6 +587,7 @@ impl InputDelivery {
             }
         };
         if let Some(report) = report {
+            self.0.release();
             report(true);
         }
     }
@@ -5333,5 +5354,73 @@ mod exec_request_tests {
         assert_eq!(request.env, [("GH_TOKEN".to_owned(), String::new())]);
         assert_eq!(request.stdin.as_deref(), Some(&[][..]));
         assert_eq!(request.argv, ["gh"], "only the secrets are wiped");
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
+
+    use super::{BeginWrite, InputDelivery, ReportWrite};
+
+    fn check() -> (BeginWrite, ReportWrite) {
+        (
+            Box::new(|start| matches!(start(), Poll::Ready(true))),
+            Box::new(|_| {}),
+        )
+    }
+
+    /// The writer and the reader of tmux's replies still hold the delivery
+    /// for a moment after its last reply: the caller told of the complete send
+    /// can write again at once, and the count is given back only once.
+    #[test]
+    fn a_complete_send_frees_its_session_before_the_caller_hears() {
+        let pending = Arc::new(AtomicUsize::new(0));
+        let heard = Arc::new(Mutex::new(None));
+        let next = Arc::new(Mutex::new(None));
+        let delivery = InputDelivery::reserve_with_completion(
+            &pending,
+            false,
+            Some(check()),
+            Some(Box::new({
+                let pending = Arc::clone(&pending);
+                let heard = Arc::clone(&heard);
+                let next = Arc::clone(&next);
+                move |ok| {
+                    let again = InputDelivery::reserve_with_completion(
+                        &pending,
+                        false,
+                        Some(check()),
+                        None,
+                    );
+                    *heard.lock().unwrap() = Some((ok, again.is_some()));
+                    *next.lock().unwrap() = again;
+                }
+            })),
+        )
+        .unwrap();
+        let held = delivery.clone();
+        assert!(delivery.expect_writes(2));
+        assert_eq!(
+            delivery.poll_start(|| Poll::Ready(()), |()| true),
+            Poll::Ready(Some(()))
+        );
+        assert!(
+            InputDelivery::reserve_with_completion(&pending, false, Some(check()), None).is_none()
+        );
+        delivery.finished();
+        assert_eq!(*heard.lock().unwrap(), None);
+        delivery.finished();
+        assert_eq!(*heard.lock().unwrap(), Some((true, true)));
+        // The write the caller made on the report has its count; the complete
+        // one gave its own back, and its clones dropping change nothing.
+        assert_eq!(pending.load(Ordering::Acquire), 1);
+        drop(delivery);
+        drop(held);
+        assert_eq!(pending.load(Ordering::Acquire), 1);
+        drop(next.lock().unwrap().take());
+        assert_eq!(pending.load(Ordering::Acquire), 0);
     }
 }
