@@ -30,14 +30,17 @@ async function run(page: Page, command: string, shows: string) {
   await expect(screen(page)).toContainText(shows);
 }
 
-/** Opens the history once a row for `command` offers its full output. */
-async function openHistoryWith(page: Page, command: string) {
+/**
+ * Opens the history once a row for `command` shows: one offering its full
+ * output, unless `withOutput` is false.
+ */
+async function openHistoryWith(page: Page, command: string, withOutput = true) {
   const dialog = history(page);
   await expect(async () => {
     if ((await dialog.count()) > 0) await dialog.getByRole("button", { name: "Close" }).click();
     await page.keyboard.press("Control+Shift+R");
     const row = dialog.getByRole("listitem").filter({ hasText: command });
-    await expect(OutputViewerPage.inRow(row)).toBeVisible({ timeout: 1000 });
+    await expect(withOutput ? OutputViewerPage.inRow(row) : row).toBeVisible({ timeout: 1000 });
   }).toPass();
   return dialog.getByRole("listitem").filter({ hasText: command });
 }
@@ -97,7 +100,7 @@ test("the history opens a kept output, and Settings deletes all of it", async ({
   await page.keyboard.press("Escape");
 
   // The entry no longer names an output: it offers none.
-  row = await openHistoryWith(page, "echo kept for later");
+  row = await openHistoryWith(page, "echo kept for later", false);
   await expect(OutputViewerPage.inRow(row)).toHaveCount(0);
 });
 
