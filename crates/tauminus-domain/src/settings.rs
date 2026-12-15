@@ -406,6 +406,18 @@ impl SettingsDoc {
     }
 }
 
+/// Settings that belong to the host itself (spec 22.2): a host's own value
+/// lives on that host and every device that connects to it reads the same
+/// one. It changes only while the host is connected. The App value stays on
+/// the device, as the value for hosts that hold none.
+pub const STORED_ON_HOST: &[&str] = &["agents.defaultRuntime"];
+
+/// Whether a host's own value of `id` is stored on the host. O(1).
+#[must_use]
+pub fn stored_on_host(id: &str) -> bool {
+    STORED_ON_HOST.contains(&id)
+}
+
 /// Ids that have a reader in the app.
 pub const READERS: &[&str] = &[
     "agents.defaultRuntime",
@@ -1181,6 +1193,18 @@ mod tests {
         for (_, id) in LEGACY_KEYS {
             assert!(r.get(id).is_some(), "{id}");
         }
+    }
+
+    #[test]
+    fn settings_stored_on_the_host_are_per_host_and_shared_by_devices() {
+        let r = Registry::builtin();
+        for id in STORED_ON_HOST {
+            let def = r.get(id).unwrap();
+            assert!(def.host && !def.device, "{id}");
+            assert!(stored_on_host(id));
+        }
+        assert!(!stored_on_host("agents.claudeArgs"));
+        assert!(!stored_on_host("appearance.theme"));
     }
 
     #[test]

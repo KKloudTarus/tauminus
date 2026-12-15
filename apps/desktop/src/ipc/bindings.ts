@@ -2153,7 +2153,12 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable" | "unsupported_codex_approval";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable" | "unsupported_codex_approval" | 
+/**
+ *  No connection to the host is open, so a setting stored on the host
+ *  cannot change. Nothing was saved.
+ */
+"host_offline";
 
 /**
  *  The source of the latest report that changed or confirmed the status.
@@ -4255,6 +4260,11 @@ export type SettingView_Deserialize = {
 	device: boolean,
 	/**  A device-specific value may also live in the per-host settings file. */
 	localOnly: boolean,
+	/**
+	 *  A host's own value lives on that host, shared by every device that
+	 *  connects to it, and changes only while the host is connected.
+	 */
+	storedOnHost: boolean,
 	default: SettingValueSpec,
 	value: SettingValueSpec,
 	source: SettingSourceSpec,
@@ -4275,6 +4285,11 @@ export type SettingView_Serialize = {
 	device: boolean,
 	/**  A device-specific value may also live in the per-host settings file. */
 	localOnly?: boolean,
+	/**
+	 *  A host's own value lives on that host, shared by every device that
+	 *  connects to it, and changes only while the host is connected.
+	 */
+	storedOnHost?: boolean,
 	default: SettingValueSpec,
 	value: SettingValueSpec,
 	source: SettingSourceSpec,

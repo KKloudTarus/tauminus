@@ -31,6 +31,7 @@ pub mod history;
 mod host_access;
 pub mod host_install;
 pub mod host_links;
+pub mod host_settings;
 mod hosts;
 pub mod inventory;
 pub mod layout;

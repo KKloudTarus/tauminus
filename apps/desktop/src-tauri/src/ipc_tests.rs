@@ -3400,6 +3400,32 @@ fn settings_commands_run_against_the_managed_state() {
     .unwrap_err();
     assert_eq!(refused["code"], "invalid_argument");
 
+    // The default runtime is stored on the host, and this one is not
+    // connected: the change is refused and nothing is saved on this device.
+    let offline = call(
+        &app,
+        "settings_override",
+        json!({"host": host, "id": "agents.defaultRuntime", "value": {"text": "tmux"}}),
+    )
+    .unwrap_err();
+    assert_eq!(offline["code"], "host_offline");
+    let cleared = call(
+        &app,
+        "settings_clear_override",
+        json!({"host": host, "id": "agents.defaultRuntime"}),
+    )
+    .unwrap_err();
+    assert_eq!(cleared["code"], "host_offline");
+    let list = call(&app, "settings_list", json!({"host": host})).unwrap();
+    let runtime = setting(&list, "agents.defaultRuntime");
+    assert_eq!(runtime["source"], "default");
+    assert_eq!(runtime["storedOnHost"], true);
+    assert!(
+        setting(&list, "agents.claudeArgs")
+            .get("storedOnHost")
+            .is_none()
+    );
+
     let report = call(
         &app,
         "settings_import_legacy",

@@ -215,6 +215,9 @@ pub(crate) enum ErrorCode {
     FolderUnavailable,
     // Local Windows planning refused supervised Codex before any process started.
     UnsupportedCodexApproval,
+    /// No connection to the host is open, so a setting stored on the host
+    /// cannot change. Nothing was saved.
+    HostOffline,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
