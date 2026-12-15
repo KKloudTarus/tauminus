@@ -113,6 +113,26 @@ async function dismiss(how: "Escape" | "a press outside") {
   scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
 }
 
+/** Stages a change that waits for Apply, so the dialog asks before it closes. */
+async function stagePending(screen: Awaited<ReturnType<typeof render>>) {
+  await screen.getByRole("button", { name: "Workspace & navigation" }).click();
+  await screen.getByRole("button", { name: "On launch" }).click();
+  await screen.getByRole("option", { name: "New local terminal" }).click();
+  await expect.element(screen.getByText("Not applied yet")).toBeVisible();
+}
+
+/** Runs `body` as on a webview whose elements have no checkVisibility, as WebKitGTK 2.40. */
+async function withoutCheckVisibility(body: () => Promise<void>) {
+  const own = Object.getOwnPropertyDescriptor(Element.prototype, "checkVisibility");
+  Reflect.deleteProperty(Element.prototype, "checkVisibility");
+  try {
+    expect("checkVisibility" in document.body).toBe(false);
+    await body();
+  } finally {
+    if (own) Object.defineProperty(Element.prototype, "checkVisibility", own);
+  }
+}
+
 describe("SettingsDialog structure", () => {
   it("saves literal agent arguments for just the selected host after a valid edit", async () => {
     const client = fakeSettings();
@@ -488,11 +508,7 @@ describe("when a change takes effect", () => {
 
       it(`writes no half-typed ${edit.label} when ${how} asks to discard first`, async () => {
         const { client, writes, screen } = await closable();
-        // A change that waits for Apply makes the dialog ask before it closes.
-        await screen.getByRole("button", { name: "Workspace & navigation" }).click();
-        await screen.getByRole("button", { name: "On launch" }).click();
-        await screen.getByRole("option", { name: "New local terminal" }).click();
-        await expect.element(screen.getByText("Not applied yet")).toBeVisible();
+        await stagePending(screen);
         await screen.getByRole("button", { name: edit.groupLabel }).click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await userEvent.click(field);
@@ -540,21 +556,81 @@ describe("when a change takes effect", () => {
       }
     });
 
-    it(`still writes ${edit.label} once on Tab after Keep editing`, async () => {
+    it(`writes no half-typed ${edit.label} when Close is clicked`, async () => {
+      const { client, writes, screen } = await closable(edit.group);
+      const field = screen.getByRole("textbox", { name: edit.label });
+      await userEvent.click(field);
+      await userEvent.keyboard(`{End}${edit.keys}`);
+      await expect.element(field).toHaveValue(edit.shows);
+      // A real press: the button must not take focus from the field before the click.
+      await screen.getByRole("button", { name: "Close", exact: true }).click();
+      await expect
+        .element(screen.getByRole("dialog", { name: "Settings" }))
+        .not.toBeInTheDocument();
+      expect(writes).toEqual([]);
+      expect(await value(client, edit.id)).toBe(edit.stored);
+    });
+
+    it(`writes no half-typed ${edit.label} when Close asks to discard first`, async () => {
       const { client, writes, screen } = await closable();
-      await screen.getByRole("button", { name: "Workspace & navigation" }).click();
-      await screen.getByRole("button", { name: "On launch" }).click();
-      await screen.getByRole("option", { name: "New local terminal" }).click();
+      await stagePending(screen);
       await screen.getByRole("button", { name: edit.groupLabel }).click();
       const field = screen.getByRole("textbox", { name: edit.label });
       await userEvent.click(field);
       await userEvent.keyboard(`{End}${edit.keys}`);
-      await userEvent.keyboard("{Escape}");
-      await screen.getByRole("button", { name: "Keep editing" }).click();
-      await expect.element(field).toHaveFocus();
-      await userEvent.keyboard("0{Tab}");
-      await expect.poll(() => value(client, edit.id)).toBe(Number(`${edit.shows}0`));
-      expect(writes).toEqual([edit.id]);
+      await expect.element(field).toHaveValue(edit.shows);
+      await screen.getByRole("button", { name: "Close", exact: true }).click();
+      await expect.element(screen.getByText("Discard unsaved input?")).toBeVisible();
+      expect(writes).toEqual([]);
+      await screen.getByRole("button", { name: "Discard", exact: true }).last().click();
+      await expect
+        .element(screen.getByRole("dialog", { name: "Settings" }))
+        .not.toBeInTheDocument();
+      expect(writes).toEqual([]);
+      expect(await value(client, edit.id)).toBe(edit.stored);
+    });
+
+    it(`writes no half-typed ${edit.label} when Back is clicked on a phone`, async () => {
+      try {
+        await page.viewport(390, 844);
+        const { client, writes, screen } = await closable(edit.group);
+        const field = screen.getByRole("textbox", { name: edit.label });
+        await userEvent.click(field);
+        await userEvent.keyboard(`{End}${edit.keys}`);
+        await expect.element(field).toHaveValue(edit.shows);
+        await screen.getByRole("button", { name: "Back", exact: true }).click();
+        await expect.element(screen.getByRole("button", { name: edit.groupLabel })).toHaveFocus();
+        expect(writes).toEqual([]);
+        await screen.getByRole("button", { name: "Close", exact: true }).click();
+        await expect
+          .element(screen.getByRole("dialog", { name: "Settings" }))
+          .not.toBeInTheDocument();
+        expect(writes).toEqual([]);
+        expect(await value(client, edit.id)).toBe(edit.stored);
+      } finally {
+        await page.viewport(1280, 900);
+      }
+    });
+
+    it(`writes ${edit.label} once on Tab after Keep editing, without checkVisibility`, async () => {
+      await withoutCheckVisibility(async () => {
+        const { client, writes, screen } = await closable();
+        await stagePending(screen);
+        await screen.getByRole("button", { name: edit.groupLabel }).click();
+        const field = screen.getByRole("textbox", { name: edit.label });
+        await userEvent.click(field);
+        await userEvent.keyboard(`{End}${edit.keys}`);
+        await expect.element(field).toHaveValue(edit.shows);
+        // The question hides the field and takes focus: no write, and no error.
+        await userEvent.keyboard("{Escape}");
+        await expect.element(screen.getByRole("button", { name: "Keep editing" })).toHaveFocus();
+        expect(writes).toEqual([]);
+        await screen.getByRole("button", { name: "Keep editing" }).click();
+        await expect.element(field).toHaveFocus();
+        await userEvent.keyboard("0{Tab}");
+        await expect.poll(() => value(client, edit.id)).toBe(Number(`${edit.shows}0`));
+        expect(writes).toEqual([edit.id]);
+      });
     });
   }
 

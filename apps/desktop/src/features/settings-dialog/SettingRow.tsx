@@ -3,7 +3,7 @@
 
 import { type CSSProperties, useId, useState } from "react";
 
-import { composing } from "@/design/focus.ts";
+import { composing, shown as onScreen } from "@/design/focus.ts";
 import { Button, Select, Switch, TextInput } from "@/design/index.ts";
 import type { SelectOption } from "@/design/index.ts";
 import {
@@ -305,7 +305,7 @@ function TextControl({
             // Focus also leaves when the field is hidden under it, as when the
             // dialog shows its Discard question or a phone goes back to the
             // groups. Only a blur that leaves the field on screen finishes.
-            else if (e.currentTarget.checkVisibility()) finish();
+            else if (onScreen(e.currentTarget)) finish();
           }}
           onKeyDown={(e) => {
             // The Enter that confirms an input method candidate can come with
