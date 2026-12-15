@@ -378,6 +378,37 @@ function hasUserInputEvent(service: unknown): service is {
   );
 }
 
+/** Observe each rendered run before the next parser operation can edit it.
+ * xterm 6 exposes only a batch-level onWriteParsed. Its buffer service
+ * also reports wraps that WebKit viewport sync coalesces. */
+function observeHistory(terminal: Terminal, recorder: CommandRecorder, scroll: () => void): void {
+  const core: unknown = Reflect.get(terminal, "_core");
+  const service: unknown = core && typeof core === "object" && Reflect.get(core, "_bufferService");
+  if (
+    service &&
+    typeof service === "object" &&
+    "onScroll" in service &&
+    typeof service.onScroll === "function"
+  )
+    service.onScroll(scroll);
+  else terminal.onScroll(scroll);
+
+  const handler: unknown = core && typeof core === "object" && Reflect.get(core, "_inputHandler");
+  if (
+    handler &&
+    typeof handler === "object" &&
+    "print" in handler &&
+    typeof handler.print === "function"
+  ) {
+    const print = handler.print.bind(handler);
+    handler.print = (data: Uint32Array, start: number, end: number) => {
+      recorder.beforePrint();
+      print(data, start, end);
+      recorder.printed(end - start, terminal.cols);
+    };
+  } else recorder.disableEchoTracking();
+}
+
 const CANCEL: AnswerSpec = { kind: "cancel" };
 
 /** Hands `request` out once: a copied spec never starts a second process. */
@@ -613,6 +644,7 @@ export class TerminalController {
   /** Bytes of the current session given to xterm, and those it parsed. */
   #sessionWritten = 0;
   #sessionParsed = 0;
+  #finalOutput: { bytes: number; finish: () => void } | undefined;
   /**
    * Where the current session's first screen ends: the bytes written before
    * the backend's mark that it was complete. `undefined` before the mark.
@@ -701,8 +733,6 @@ export class TerminalController {
    * output by this number (ADR 0048). Made anew with each session.
    */
   #outputCounter = new MarkCounter();
-  /** The open whose session ended with output xterm had not read: the recorder flushes once it has. */
-  #flushWaits: number | undefined;
   /** Each kept full output, by the open it came from and its command's number. */
   readonly #keptOutputs = new Map<string, FullOutputSpec>();
   readonly #watchOutputs: ((session: number, size: GridSize) => void) | undefined;
@@ -1022,11 +1052,12 @@ export class TerminalController {
         const first = this.#outputEpochs[0];
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
-          this.#checkDrawn();
-          if (this.#flushWaits === this.#openEpoch && this.outputSettled) {
-            this.#flushWaits = undefined;
-            this.#recorder?.flush();
+          if (this.#finalOutput && this.#sessionParsed >= this.#finalOutput.bytes) {
+            const { finish } = this.#finalOutput;
+            this.#finalOutput = undefined;
+            finish();
           }
+          this.#checkDrawn();
           // A short-lived process can report exit before xterm finishes its diagnostic.
           if (
             this.#status.kind === "exited" &&
@@ -1139,11 +1170,15 @@ export class TerminalController {
     this.#recorder = beginRecord
       ? new CommandRecorder({
           screen: () => this.terminal.buffer.active,
-          mark: () => this.terminal.registerMarker(0),
+          mark: (offset) => this.terminal.registerMarker(offset),
           beginRecord: () => this.#beginRecord(beginRecord),
           now: () => Date.now(),
         })
       : undefined;
+    if (this.#recorder)
+      observeHistory(this.terminal, this.#recorder, () =>
+        this.#recorder?.scroll(this.#config.scrollback),
+      );
     // Shell integration (OSC 133): where prompts, commands, and output start,
     // and how each command ended. Other handlers still see the sequence.
     const mark = () => this.terminal.registerMarker(0);
@@ -1922,6 +1957,7 @@ export class TerminalController {
   /** Whether the pane can accept user input now. */
   get inputLocked(): boolean {
     return (
+      this.#finalOutput !== undefined ||
       this.#screenLocked ||
       (this.#status.kind !== "running" && sessionHost(this.#spec) !== undefined)
     );
@@ -3922,7 +3958,8 @@ export class TerminalController {
     this.#highlighter?.dispose();
     this.#watcher?.dispose();
     // A tab closed with a command running keeps what it printed so far.
-    this.#recorder?.flush({ parsed: this.#flushWaits === undefined && this.outputSettled });
+    // Output left unread may hold its end: then it claims no full output.
+    this.#recorder?.flush("dispose", this.#finalOutput === undefined && this.outputSettled);
     this.#recorder?.dispose();
     this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
@@ -3997,9 +4034,6 @@ export class TerminalController {
     this.#initialDirectoryHost = undefined;
     this.#nextDirectory = undefined;
     this.#promptDirectory = undefined;
-    // A session that ended with output unread: its last command claims nothing.
-    if (this.#flushWaits !== undefined) this.#recorder?.flush({ parsed: false });
-    this.#flushWaits = undefined;
     const epoch = ++this.#openEpoch;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
     /** This session already ended, perhaps before `open` returned. */
@@ -4019,6 +4053,7 @@ export class TerminalController {
     // The new session's first screen is its own to mark.
     this.#sessionWritten = 0;
     this.#sessionParsed = 0;
+    this.#finalOutput = undefined;
     this.#drawnAt = undefined;
     this.#screenDrawn = false;
     this.#ptyAttach = false;
@@ -4085,36 +4120,50 @@ export class TerminalController {
             this.#write(data);
           }
         },
-        onExit: (code, lost) => {
+        onExit: (code, lost, outputBytes) => {
+          if (ended || !current()) return;
           ended = true;
-          if (!current()) return;
           this.#session = undefined;
           this.#foreground?.reset();
           this.#clipboardSkipped = undefined;
-          // The last command ends where the session's output does, once
-          // xterm has read it all: its end mark may still be queued.
-          if (this.outputSettled) this.#recorder?.flush();
-          else this.#flushWaits = epoch;
-          if (
-            lost &&
-            (this.#savedLinkHost ||
-              this.spec.kind === "telnet" ||
-              (this.spec.kind === "plain-agent" && this.spec.hostId !== null))
-          ) {
-            this.#lost();
-          } else {
-            this.#afterLoss = false;
+          const finish = () => {
+            this.#recorder?.flush(lost ? "disconnect" : "exit");
             if (
-              !lost &&
-              this.#spec.kind === "plain-agent" &&
-              (this.#spec.hostId === null || code !== null)
+              lost &&
+              (this.#savedLinkHost ||
+                this.spec.kind === "telnet" ||
+                (this.spec.kind === "plain-agent" && this.spec.hostId !== null))
             ) {
-              this.#setSpec({ ...this.#spec, exited: true });
-              this.#specChanged?.();
+              this.#lost();
+            } else {
+              this.#afterLoss = false;
+              if (
+                !lost &&
+                this.#spec.kind === "plain-agent" &&
+                (this.#spec.hostId === null || code !== null)
+              ) {
+                this.#setSpec({ ...this.#spec, exited: true });
+                this.#specChanged?.();
+              }
+              const hostLinkLost = lost && this.spec.kind === "mosh";
+              this.#setStatus({ kind: "exited", code, ...(hostLinkLost ? { lost: true } : {}) });
             }
-            const hostLinkLost = lost && this.spec.kind === "mosh";
-            this.#setStatus({ kind: "exited", code, ...(hostLinkLost ? { lost: true } : {}) });
-          }
+          };
+          const finalBytes = outputBytes ?? this.#sessionWritten;
+          if (
+            this.#recorder &&
+            (this.spec.kind === "local" ||
+              this.spec.kind === "host" ||
+              this.spec.kind === "telnet") &&
+            this.#sessionParsed < finalBytes
+          ) {
+            // Separate IPC channels can deliver exit before the last batch.
+            // Keep the recorder and its screen until xterm parses that batch.
+            this.#finalOutput = { bytes: finalBytes, finish };
+            const held = this.#held;
+            this.#held = undefined;
+            for (const chunk of held ?? []) this.#write(chunk);
+          } else finish();
         },
       })
       .then(async (opened) => {

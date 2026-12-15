@@ -40,10 +40,7 @@ pub(crate) async fn telnet_connect(
         .await
         .map_err(|e| CommandError::new(ErrorCode::NotFound, e.to_string()))?;
     gate.check(&hosts, &id).await?;
-    let sink = ChannelSink {
-        output: on_output,
-        exit: on_exit,
-    };
+    let sink = ChannelSink::new(on_output, on_exit);
     let session = telnet.open(&target, size.try_into()?, sink).await?;
     // Its session does not carry the host; keeping full output follows
     // the host's history rules all the same.
