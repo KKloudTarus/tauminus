@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type CSSProperties, useEffect, useEffectEvent, useId, useState } from "react";
+import { type CSSProperties, useId, useState } from "react";
 
+import { composing } from "@/design/focus.ts";
 import { Button, Select, Switch, TextInput } from "@/design/index.ts";
 import type { SelectOption } from "@/design/index.ts";
 import {
@@ -266,7 +267,11 @@ function TextControl({
   value: SettingValue;
   unit: string | undefined;
   disabled: boolean;
-  /** Write once the edit is done (blur, Enter, or the field going away), not per keystroke. */
+  /**
+   * Write once the edit is done (blur, or Enter outside input method composition),
+   * not per keystroke. A field that goes away with an edit in it, as when Escape or
+   * a press outside closes the dialog, drops the edit: it was never confirmed.
+   */
   whenDone: boolean;
   onChange: (value: SettingValue) => void;
 }) {
@@ -282,12 +287,6 @@ function TextControl({
     if (done !== value) onChange(done);
     setDraft(undefined);
   };
-  // The field can go with an edit in it and no blur, as when Escape or a click
-  // outside closes the dialog. That finishes the edit too.
-  const finishOnLeave = useEffectEvent(() => {
-    if (whenDone) finish();
-  });
-  useEffect(() => () => finishOnLeave(), []);
   return (
     <span className="tm-set-num">
       <span className="tm-set-field" style={unit ? unitWidth(unit) : undefined}>
@@ -301,7 +300,9 @@ function TextControl({
           aria-invalid={invalid ? true : undefined}
           onBlur={whenDone ? finish : () => setDraft(undefined)}
           onKeyDown={(e) => {
-            if (whenDone && e.key === "Enter" && !e.nativeEvent.isComposing) finish();
+            // The Enter that confirms an input method candidate can come with
+            // isComposing false and keyCode 229; only an ordinary Enter finishes.
+            if (whenDone && e.key === "Enter" && !composing(e.nativeEvent)) finish();
           }}
           onChange={(e) => {
             const text = e.currentTarget.value;

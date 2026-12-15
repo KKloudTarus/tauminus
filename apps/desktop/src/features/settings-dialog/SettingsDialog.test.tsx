@@ -379,25 +379,104 @@ describe("when a change takes effect", () => {
     ]);
   });
 
-  it("keeps a finished instant edit when the dialog closes without a blur", async () => {
+  it("writes on an ordinary Enter, not on the Enter that confirms an input method candidate", async () => {
     const client = fakeSettings();
-    function Closing() {
-      const [open, setOpen] = useState(true);
-      return open ? (
-        <SettingsDialog
-          client={client}
-          hosts={HOSTS}
-          group="history"
-          onClose={() => setOpen(false)}
-        />
-      ) : null;
+    const writes: [string, unknown][] = [];
+    const watched = {
+      ...client,
+      set: (id: string, next: Parameters<typeof client.set>[1]) => {
+        writes.push([id, next]);
+        return client.set(id, next);
+      },
+    };
+    const screen = await render(
+      <SettingsDialog client={watched} hosts={HOSTS} group="history" onClose={() => undefined} />,
+    );
+    const field = screen.getByRole("textbox", { name: "Retention" });
+    await expect.element(field).toHaveValue("365");
+    await userEvent.click(field);
+    // 365 on the way to 30 stops at 3.
+    await userEvent.keyboard("{End}{Backspace}{Backspace}");
+    await expect.element(field).toHaveValue("3");
+    // An input method can confirm a candidate with either signal on the Enter.
+    const input = field.element();
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }),
+      );
     }
-    const screen = await render(<Closing />);
-    await userEvent.click(screen.getByRole("textbox", { name: "Retention" }));
-    await userEvent.keyboard("{End}{Backspace}{Backspace}0{Escape}");
-    await expect.element(screen.getByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    await expect.element(field).toHaveValue("3");
+    expect(writes).toEqual([]);
+    expect(await value(client, "history.retentionDays")).toBe(365);
+    await userEvent.keyboard("0{Enter}");
     await expect.poll(() => value(client, "history.retentionDays")).toBe(30);
+    expect(writes).toEqual([["history.retentionDays", 30]]);
   });
+
+  const halfTyped = [
+    {
+      group: "history",
+      label: "Retention",
+      id: "history.retentionDays",
+      // 365 on the way to 30.
+      keys: "{Backspace}{Backspace}",
+      shows: "3",
+      stored: 365,
+    },
+    {
+      group: "files",
+      label: "Queue history",
+      id: "files.historyKeep",
+      // 200 on the way to 50.
+      keys: "{Backspace}{Backspace}{Backspace}5",
+      shows: "5",
+      stored: 200,
+    },
+  ] as const;
+  for (const edit of halfTyped) {
+    for (const how of ["Escape", "a press outside"] as const) {
+      it(`drops a half-typed ${edit.label} when ${how} closes the dialog`, async () => {
+        const client = fakeSettings();
+        const writes: string[] = [];
+        const watched = {
+          ...client,
+          set: (id: string, next: Parameters<typeof client.set>[1]) => {
+            writes.push(id);
+            return client.set(id, next);
+          },
+        };
+        function Closing() {
+          const [open, setOpen] = useState(true);
+          return open ? (
+            <SettingsDialog
+              client={watched}
+              hosts={HOSTS}
+              group={edit.group}
+              onClose={() => setOpen(false)}
+            />
+          ) : null;
+        }
+        const screen = await render(<Closing />);
+        const field = screen.getByRole("textbox", { name: edit.label });
+        await expect.element(field).toHaveValue(String(edit.stored));
+        await userEvent.click(field);
+        await userEvent.keyboard(`{End}${edit.keys}`);
+        await expect.element(field).toHaveValue(edit.shows);
+        if (how === "Escape") await userEvent.keyboard("{Escape}");
+        else {
+          const scrim = document.body.querySelector<HTMLElement>(".tm-scrim");
+          if (!scrim) throw new Error("no scrim");
+          // The dialog can cover the whole test frame: press the scrim directly.
+          scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        }
+        await expect
+          .element(screen.getByRole("dialog", { name: "Settings" }))
+          .not.toBeInTheDocument();
+        expect(writes).toEqual([]);
+        expect(await value(client, edit.id)).toBe(edit.stored);
+      });
+    }
+  }
 
   it("shows an unavailable choice with its reason and does not pick it", async () => {
     const client = fakeSettings();
