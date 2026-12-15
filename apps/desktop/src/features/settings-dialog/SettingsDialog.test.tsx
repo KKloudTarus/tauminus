@@ -80,6 +80,39 @@ function dialogs(): number {
   return document.querySelectorAll('[role="dialog"]').length;
 }
 
+/** A dialog that goes away when closed, over a store that logs the id of each write. */
+async function closable(group?: "history" | "files") {
+  const client = fakeSettings();
+  const writes: string[] = [];
+  const watched = {
+    ...client,
+    set: (id: string, next: Parameters<typeof client.set>[1]) => {
+      writes.push(id);
+      return client.set(id, next);
+    },
+  };
+  function Closing() {
+    const [open, setOpen] = useState(true);
+    return open ? (
+      <SettingsDialog client={watched} hosts={HOSTS} group={group} onClose={() => setOpen(false)} />
+    ) : null;
+  }
+  const screen = await render(<Closing />);
+  return { client, writes, screen };
+}
+
+/** Dismisses the dialog with Escape or with a press on the scrim. */
+async function dismiss(how: "Escape" | "a press outside") {
+  if (how === "Escape") {
+    await userEvent.keyboard("{Escape}");
+    return;
+  }
+  const scrim = document.body.querySelector<HTMLElement>(".tm-scrim");
+  if (!scrim) throw new Error("no scrim");
+  // The dialog can cover the whole test frame: press the scrim directly.
+  scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+}
+
 describe("SettingsDialog structure", () => {
   it("saves literal agent arguments for just the selected host after a valid edit", async () => {
     const client = fakeSettings();
@@ -416,6 +449,7 @@ describe("when a change takes effect", () => {
   const halfTyped = [
     {
       group: "history",
+      groupLabel: "History & recordings",
       label: "Retention",
       id: "history.retentionDays",
       // 365 on the way to 30.
@@ -425,6 +459,7 @@ describe("when a change takes effect", () => {
     },
     {
       group: "files",
+      groupLabel: "Files & transfers",
       label: "Queue history",
       id: "files.historyKeep",
       // 200 on the way to 50.
@@ -433,42 +468,47 @@ describe("when a change takes effect", () => {
       stored: 200,
     },
   ] as const;
+
   for (const edit of halfTyped) {
     for (const how of ["Escape", "a press outside"] as const) {
       it(`drops a half-typed ${edit.label} when ${how} closes the dialog`, async () => {
-        const client = fakeSettings();
-        const writes: string[] = [];
-        const watched = {
-          ...client,
-          set: (id: string, next: Parameters<typeof client.set>[1]) => {
-            writes.push(id);
-            return client.set(id, next);
-          },
-        };
-        function Closing() {
-          const [open, setOpen] = useState(true);
-          return open ? (
-            <SettingsDialog
-              client={watched}
-              hosts={HOSTS}
-              group={edit.group}
-              onClose={() => setOpen(false)}
-            />
-          ) : null;
-        }
-        const screen = await render(<Closing />);
+        const { client, writes, screen } = await closable(edit.group);
         const field = screen.getByRole("textbox", { name: edit.label });
         await expect.element(field).toHaveValue(String(edit.stored));
         await userEvent.click(field);
         await userEvent.keyboard(`{End}${edit.keys}`);
         await expect.element(field).toHaveValue(edit.shows);
-        if (how === "Escape") await userEvent.keyboard("{Escape}");
-        else {
-          const scrim = document.body.querySelector<HTMLElement>(".tm-scrim");
-          if (!scrim) throw new Error("no scrim");
-          // The dialog can cover the whole test frame: press the scrim directly.
-          scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-        }
+        await dismiss(how);
+        await expect
+          .element(screen.getByRole("dialog", { name: "Settings" }))
+          .not.toBeInTheDocument();
+        expect(writes).toEqual([]);
+        expect(await value(client, edit.id)).toBe(edit.stored);
+      });
+
+      it(`writes no half-typed ${edit.label} when ${how} asks to discard first`, async () => {
+        const { client, writes, screen } = await closable();
+        // A change that waits for Apply makes the dialog ask before it closes.
+        await screen.getByRole("button", { name: "Workspace & navigation" }).click();
+        await screen.getByRole("button", { name: "On launch" }).click();
+        await screen.getByRole("option", { name: "New local terminal" }).click();
+        await expect.element(screen.getByText("Not applied yet")).toBeVisible();
+        await screen.getByRole("button", { name: edit.groupLabel }).click();
+        const field = screen.getByRole("textbox", { name: edit.label });
+        await userEvent.click(field);
+        await userEvent.keyboard(`{End}${edit.keys}`);
+        await expect.element(field).toHaveValue(edit.shows);
+        // The question takes focus from the field, which hides: that is no finished edit.
+        await dismiss(how);
+        await expect.element(screen.getByText("Discard unsaved input?")).toBeVisible();
+        expect(writes).toEqual([]);
+        // Keep editing returns to the edit as it was, still not written.
+        await screen.getByRole("button", { name: "Keep editing" }).click();
+        await expect.element(field).toHaveValue(edit.shows);
+        await expect.element(field).toHaveFocus();
+        expect(writes).toEqual([]);
+        await dismiss(how);
+        await screen.getByRole("button", { name: "Discard", exact: true }).last().click();
         await expect
           .element(screen.getByRole("dialog", { name: "Settings" }))
           .not.toBeInTheDocument();
@@ -476,6 +516,46 @@ describe("when a change takes effect", () => {
         expect(await value(client, edit.id)).toBe(edit.stored);
       });
     }
+
+    it(`writes no half-typed ${edit.label} when Escape goes back on a phone`, async () => {
+      try {
+        await page.viewport(390, 844);
+        const { client, writes, screen } = await closable(edit.group);
+        const field = screen.getByRole("textbox", { name: edit.label });
+        await userEvent.click(field);
+        await userEvent.keyboard(`{End}${edit.keys}`);
+        await expect.element(field).toHaveValue(edit.shows);
+        // Back hides the group and moves focus to its button in the list.
+        await userEvent.keyboard("{Escape}");
+        await expect.element(screen.getByRole("button", { name: edit.groupLabel })).toHaveFocus();
+        expect(writes).toEqual([]);
+        await userEvent.keyboard("{Escape}");
+        await expect
+          .element(screen.getByRole("dialog", { name: "Settings" }))
+          .not.toBeInTheDocument();
+        expect(writes).toEqual([]);
+        expect(await value(client, edit.id)).toBe(edit.stored);
+      } finally {
+        await page.viewport(1280, 900);
+      }
+    });
+
+    it(`still writes ${edit.label} once on Tab after Keep editing`, async () => {
+      const { client, writes, screen } = await closable();
+      await screen.getByRole("button", { name: "Workspace & navigation" }).click();
+      await screen.getByRole("button", { name: "On launch" }).click();
+      await screen.getByRole("option", { name: "New local terminal" }).click();
+      await screen.getByRole("button", { name: edit.groupLabel }).click();
+      const field = screen.getByRole("textbox", { name: edit.label });
+      await userEvent.click(field);
+      await userEvent.keyboard(`{End}${edit.keys}`);
+      await userEvent.keyboard("{Escape}");
+      await screen.getByRole("button", { name: "Keep editing" }).click();
+      await expect.element(field).toHaveFocus();
+      await userEvent.keyboard("0{Tab}");
+      await expect.poll(() => value(client, edit.id)).toBe(Number(`${edit.shows}0`));
+      expect(writes).toEqual([edit.id]);
+    });
   }
 
   it("shows an unavailable choice with its reason and does not pick it", async () => {

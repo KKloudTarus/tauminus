@@ -268,9 +268,11 @@ function TextControl({
   unit: string | undefined;
   disabled: boolean;
   /**
-   * Write once the edit is done (blur, or Enter outside input method composition),
-   * not per keystroke. A field that goes away with an edit in it, as when Escape or
-   * a press outside closes the dialog, drops the edit: it was never confirmed.
+   * Write once the edit is done (leaving the field, or Enter outside input method
+   * composition), not per keystroke. A field hidden or removed with an edit in it
+   * was not left by the user, so the edit is not written: Escape or a press outside
+   * closing the dialog drops it, and while the dialog asks Keep editing or Discard,
+   * or a phone layout goes back to the group list, it stays a draft.
    */
   whenDone: boolean;
   onChange: (value: SettingValue) => void;
@@ -298,7 +300,13 @@ function TextControl({
           inputMode={kind.type === "int" ? "numeric" : undefined}
           aria-describedby={invalid ? `${describedBy} ${errorId}` : describedBy}
           aria-invalid={invalid ? true : undefined}
-          onBlur={whenDone ? finish : () => setDraft(undefined)}
+          onBlur={(e) => {
+            if (!whenDone) setDraft(undefined);
+            // Focus also leaves when the field is hidden under it, as when the
+            // dialog shows its Discard question or a phone goes back to the
+            // groups. Only a blur that leaves the field on screen finishes.
+            else if (e.currentTarget.checkVisibility()) finish();
+          }}
           onKeyDown={(e) => {
             // The Enter that confirms an input method candidate can come with
             // isComposing false and keyCode 229; only an ordinary Enter finishes.
