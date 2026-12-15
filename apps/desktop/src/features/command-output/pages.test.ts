@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { PART_BYTES, PART_LINES, PART_MAX_BYTES, Parts, partText } from "./pages.ts";
+import { PART_BYTES, PART_MAX_BYTES, PART_MAX_ROWS, PART_ROWS, Parts, partText } from "./pages.ts";
 import type { OutputRecord } from "./records.ts";
 
 const bytes = (text: string): OutputRecord => ({
@@ -25,14 +25,14 @@ describe("parts of a kept output", () => {
   it("end at a line end once they hold their lines, and keep every byte in order", () => {
     const parts = new Parts();
     parts.add({ kind: "begin", cols: 100, rows: 10 });
-    const lines = Array.from({ length: 2 * PART_LINES + 5 }, (_, n) => `line ${n}\r\n`);
+    const lines = Array.from({ length: 2 * PART_ROWS + 5 }, (_, n) => `line ${n}\r\n`);
     // Records that do not end at a line end, as the file splits them.
     const all = lines.join("");
     for (let at = 0; at < all.length; at += 7777) parts.add(bytes(all.slice(at, at + 7777)));
     parts.add({ kind: "end", exit: 0, cut: false });
-    expect(parts.parts.map((part) => part.lines)).toEqual([PART_LINES, PART_LINES, 5]);
+    expect(parts.parts.map((part) => part.rows)).toEqual([PART_ROWS, PART_ROWS, 5]);
     expect(texts(parts).join("")).toBe(all);
-    expect(texts(parts)[1]?.startsWith(`line ${PART_LINES}\r\n`)).toBe(true);
+    expect(texts(parts)[1]?.startsWith(`line ${PART_ROWS}\r\n`)).toBe(true);
     // Each part after the first starts at the width the output had.
     expect(parts.parts.map((part) => part.cols)).toEqual([undefined, 100, 100]);
     expect(parts.parts.at(-1)?.records.at(-1)?.kind).toBe("end");
@@ -53,9 +53,43 @@ describe("parts of a kept output", () => {
 
   it("start no empty part after one that ended with its record", () => {
     const parts = new Parts();
-    parts.add(bytes("a\n".repeat(PART_LINES)));
+    parts.add(bytes("a\n".repeat(PART_ROWS)));
     parts.add({ kind: "end", exit: null, cut: false });
     expect(parts.parts).toHaveLength(1);
+  });
+
+  it("end by the rows a long line wraps to at a narrow width", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 10 });
+    // 60,000 rows at 32 columns, in one line.
+    const all = `FIRST-LINE\r\n${"x".repeat(1_920_000)}\r\nLAST-LINE\r\n`;
+    parts.add(bytes(all));
+    expect(parts.parts.length).toBeGreaterThan(1);
+    for (const part of parts.parts) expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS);
+    expect(texts(parts).join("")).toBe(all);
+    expect(texts(parts)[0]?.startsWith("FIRST-LINE\r\n")).toBe(true);
+  });
+
+  it("count wide characters and escapes high, never low", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 10, rows: 10 });
+    // Ten wide characters take two rows of ten columns; each escape may scroll one.
+    parts.add(bytes(`${"界".repeat(10)}\u001bD\u001bD`));
+    expect(parts.parts[0]?.rows).toBeGreaterThanOrEqual(1 + 2);
+  });
+
+  it("start a new part at a new width, which it is drawn at", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 100, rows: 10 });
+    parts.add(bytes("wide\r\n"));
+    parts.add({ kind: "resize", cols: 40, rows: 10 });
+    parts.add(bytes("narrow\r\n"));
+    // The same width again changes nothing.
+    parts.add({ kind: "resize", cols: 40, rows: 12 });
+    parts.add(bytes("same\r\n"));
+    expect(parts.parts.map((part) => part.cols)).toEqual([undefined, 40]);
+    expect(parts.parts[1]?.records[0]).toEqual({ kind: "resize", cols: 40, rows: 10 });
+    expect(texts(parts)).toEqual(["wide\r\n", "narrow\r\nsame\r\n"]);
   });
 
   it("read for Find without their sequences, lower-cased", () => {

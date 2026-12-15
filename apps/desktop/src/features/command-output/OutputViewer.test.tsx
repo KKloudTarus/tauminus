@@ -21,7 +21,7 @@ const said = () => document.querySelector("output")?.textContent;
 
 const OUTPUT: FullOutputSpec = { id: "b".repeat(32), bytes: 21, cut: false, kept: true };
 
-function frame(tag: number, payload: number[]): Uint8Array {
+function frame(tag: number, payload: number[]): Uint8Array<ArrayBuffer> {
   const len = payload.length;
   return Uint8Array.from([tag, len & 0xff, len >> 8, 0, 0, ...payload]);
 }
@@ -202,19 +202,19 @@ it("draws output before a resize at the width it ran at", async () => {
   expect(rows()[0]?.textContent).not.toContain("X");
 });
 
-it("keeps the first lines of a long output, and finds both ends", async () => {
-  // More lines than the viewer's scrollback holds at once.
-  const lines = [
-    "FIRST-LINE",
-    ...Array.from({ length: 60_000 }, (_, n) => `row ${n}`),
-    "LAST-LINE",
-  ];
-  const text = new TextEncoder().encode(lines.map((line) => `${line}\r\n`).join(""));
-  const records = [frame(1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 10, 0])];
-  for (let at = 0; at < text.length; at += 60_000) {
-    records.push(frame(2, [...text.subarray(at, at + 60_000)]));
+/** A whole output of `text`, drawn at `cols`, as records in pieces of the size a channel sends. */
+function recordsOf(text: string, cols: number): Uint8Array<ArrayBuffer>[] {
+  const bytes = new TextEncoder().encode(text);
+  const records = [frame(1, [1, 0, 0, 0, 0, 0, 0, 0, 0, cols, 0, 10, 0])];
+  for (let at = 0; at < bytes.length; at += 60_000) {
+    records.push(frame(2, [...bytes.subarray(at, at + 60_000)]));
   }
   records.push(frame(5, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]));
+  return records;
+}
+
+/** The viewer over `records`, and the text of the rows it shows. */
+async function viewing(records: Uint8Array<ArrayBuffer>[]) {
   const screen = await render(
     <OutputViewer
       client={client({
@@ -223,16 +223,44 @@ it("keeps the first lines of a long output, and finds both ends", async () => {
           return true;
         },
       })}
-      output={{ ...OUTPUT, bytes: text.length }}
+      output={{ ...OUTPUT, bytes: records.reduce((n, record) => n + record.length, 0) }}
       title="seq"
       copy={async () => {}}
       onUnlock={() => {}}
       onClose={() => {}}
     />,
   );
+  const rows = () => screen.container.ownerDocument.querySelector(".xterm-rows")?.textContent ?? "";
+  return rows;
+}
+
+it("keeps the first line of a line that wraps past the scrollback in a narrow pane", async () => {
+  // At 32 columns the long line takes 60,000 rows.
+  const rows = await viewing(
+    recordsOf(`FIRST-LINE\r\n${"x".repeat(1_920_000)}\r\nLAST-LINE\r\n`, 32),
+  );
   const field = page.getByRole("searchbox", { name: "Find in output" });
   await expect.element(field).toHaveFocus();
-  const rows = () => screen.container.ownerDocument.querySelector(".xterm-rows")?.textContent ?? "";
+  await expect.poll(rows).toContain("FIRST-LINE");
+  await field.fill("last-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("LAST-LINE");
+  await field.fill("first-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("FIRST-LINE");
+  expect(said()).not.toBe("No match");
+});
+
+it("keeps the first lines of a long output, and finds both ends", async () => {
+  // More lines than the viewer's scrollback holds at once.
+  const lines = [
+    "FIRST-LINE",
+    ...Array.from({ length: 60_000 }, (_, n) => `row ${n}`),
+    "LAST-LINE",
+  ];
+  const rows = await viewing(recordsOf(lines.map((line) => `${line}\r\n`).join(""), 100));
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
   // The start is drawn, not pushed out by what came after it.
   await expect.poll(rows).toContain("FIRST-LINE");
   await expect.element(page.getByText(/part 1 of \d+/u)).toBeVisible();
