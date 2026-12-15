@@ -4,6 +4,7 @@
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
+import type { NamedSplits } from "@/features/workspace/pane-ratios.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import {
   HOME_PROJECT,
@@ -13,6 +14,7 @@ import {
   type Placement,
 } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { SessionCommandError } from "@/ipc/index.ts";
 import type {
   LoadedWorkspaceView,
   PaneLaunchSpec,
@@ -21,6 +23,7 @@ import type {
   RecentsClient,
   SessionSpec,
   SessionKeyView,
+  WorkspaceSpec,
   WorkspacesClient,
 } from "@/ipc/index.ts";
 import type { WorkspaceAction, WindowState, WorkbenchOptions } from "@/app/window-state.ts";
@@ -854,6 +857,19 @@ export class SavedWorkspaces {
     return result(true);
   }
 
+  #workspaceSpec(splits?: NamedSplits): WorkspaceSpec {
+    const { workspace, runtimeTabs } = this.#app;
+    return workspaceSpecOf(
+      workspace.getSharedSnapshot(),
+      (pane) => workspace.terminal(pane)?.spec,
+      (pane) => runtimeTabs.isDetached(pane),
+      // A tmux control client saves one attachment. Another window may be
+      // first on reattach, so a window's name stays with its live pane.
+      (pane) => (workspace.terminal(pane)?.tmuxControlPane ? undefined : workspace.paneName(pane)),
+      splits,
+    );
+  }
+
   /**
    * Saves the open tabs on every change, from now on. Called once a restore
    * is settled and only when something usable is open: a snapshot held for
@@ -863,14 +879,20 @@ export class SavedWorkspaces {
   #startSaving(client: WorkspacesClient): void {
     this.#stopSaving?.();
     this.#stopSaving = undefined;
-    const saver = new WorkspaceSaver(client, () =>
-      workspaceSpecOf(
-        this.#app.workspace.getSharedSnapshot(),
-        (pane) => this.#app.workspace.terminal(pane)?.spec,
-        (pane) => this.#app.runtimeTabs.isDetached(pane),
-      ),
+    const saver = new WorkspaceSaver(
+      client,
+      () => this.#workspaceSpec(),
+      (error) => {
+        if (this.#drainWorkspace !== drain) return;
+        this.#app.toast(
+          error instanceof SessionCommandError && error.code === "limit_reached"
+            ? "The workspace is too large to save. Shorten a pane name or close a pane to retry."
+            : "Workspace changes could not be saved. The next change will retry the save.",
+        );
+      },
     );
-    this.#drainWorkspace = () => saver.drain();
+    const drain = () => saver.drain();
+    this.#drainWorkspace = drain;
     const stop = this.#app.workspace.subscribe(() => saver.changed());
     this.paneSpecChanged = () => saver.changed();
     this.#app.runtimeTabs.onKeptChange = this.paneSpecChanged;
@@ -901,15 +923,14 @@ export class SavedWorkspaces {
   }
 
   async saveNamedWorkspace(name: string): Promise<void> {
-    if (!this.#workspaceClient) throw new Error("Workspace storage is unavailable.");
-    await this.#workspaceClient.saveNamed(
-      name,
-      workspaceSpecOf(
-        this.#app.workspace.getSharedSnapshot(),
-        (pane) => this.#app.workspace.terminal(pane)?.spec,
-        (pane) => this.#app.runtimeTabs.isDetached(pane),
-      ),
+    const client = this.#workspaceClient;
+    if (!client) throw new Error("Workspace storage is unavailable.");
+    const splits: NamedSplits = new Map();
+    const snapshot = this.#workspaceSpec(splits);
+    await this.#app.workspace.captureNamedRatios(splits, snapshot.tabs, (pane) =>
+      this.#app.runtimeTabs.windowKey(pane),
     );
+    await client.saveNamed(name, snapshot);
   }
 
   #switchingNamed = false;
@@ -977,6 +998,7 @@ export class SavedWorkspaces {
       this.#stopSaving?.();
       this.#heldWorkspace = undefined;
       this.#app.workspace.leaveLayout(keepTerminalOnSwitch);
+      this.#app.workspace.restoreNamedRatios(loaded.workspace.tabs);
       const result = this.#openSaved(loaded, undefined, reuse);
       if (result.saving) this.#startSaving(client);
       this.#app.start.setRestore({ kind: "open" });

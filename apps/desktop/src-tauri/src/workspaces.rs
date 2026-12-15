@@ -209,12 +209,22 @@ pub(crate) enum PaneLaunchSpec {
 pub(crate) enum PaneTreeSpec {
     Pane {
         launch: PaneLaunchSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Split {
         direction: SplitDirectionSpec,
         #[serde(default, rename = "focusedChild")]
         focused_child: u8,
         sizes: Vec<f64>,
+        #[serde(
+            default,
+            rename = "desktopSizes",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        desktop_sizes: Vec<f64>,
+        #[serde(default, rename = "phoneSizes", skip_serializing_if = "Vec::is_empty")]
+        phone_sizes: Vec<f64>,
         children: Vec<PaneTreeSpec>,
     },
 }
@@ -234,6 +244,8 @@ pub(crate) struct SavedTabSpec {
     #[serde(default)]
     pub(crate) folder: Option<String>,
     pub(crate) tree: PaneTreeSpec,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) window_ratios: std::collections::BTreeMap<String, Vec<f64>>,
 }
 
 /// The tab selected in one project.
@@ -399,11 +411,16 @@ fn launch_of(spec: PaneLaunchSpec) -> Result<PaneLaunch, CommandError> {
 /// bounds what reaches here.
 fn tree_of(spec: PaneTreeSpec) -> Result<PaneTree, CommandError> {
     Ok(match spec {
-        PaneTreeSpec::Pane { launch } => PaneTree::Pane(launch_of(launch)?),
+        PaneTreeSpec::Pane { launch, name } => PaneTree::Pane {
+            launch: launch_of(launch)?,
+            name,
+        },
         PaneTreeSpec::Split {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => PaneTree::Split {
             direction: match direction {
@@ -412,6 +429,8 @@ fn tree_of(spec: PaneTreeSpec) -> Result<PaneTree, CommandError> {
             },
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children: children
                 .into_iter()
                 .map(tree_of)
@@ -441,6 +460,7 @@ fn doc_of(spec: WorkspaceSpec) -> Result<WorkspaceDoc, CommandError> {
                 },
                 folder: tab.folder,
                 tree: tree_of(tab.tree)?,
+                window_ratios: tab.window_ratios,
             })
         })
         .collect::<Result<_, CommandError>>()?;
@@ -545,13 +565,16 @@ fn launch_spec(launch: PaneLaunch) -> PaneLaunchSpec {
 
 fn tree_spec(tree: PaneTree) -> PaneTreeSpec {
     match tree {
-        PaneTree::Pane(launch) => PaneTreeSpec::Pane {
+        PaneTree::Pane { launch, name } => PaneTreeSpec::Pane {
             launch: launch_spec(launch),
+            name,
         },
         PaneTree::Split {
             direction,
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children,
         } => PaneTreeSpec::Split {
             direction: match direction {
@@ -560,6 +583,8 @@ fn tree_spec(tree: PaneTree) -> PaneTreeSpec {
             },
             focused_child,
             sizes,
+            desktop_sizes,
+            phone_sizes,
             children: children.into_iter().map(tree_spec).collect(),
         },
     }
@@ -586,6 +611,7 @@ fn workspace_spec(doc: WorkspaceDoc) -> WorkspaceSpec {
                 },
                 folder: tab.folder,
                 tree: tree_spec(tab.tree),
+                window_ratios: tab.window_ratios,
             })
             .collect(),
         active_tab: doc.active_tab,
@@ -800,7 +826,7 @@ mod tests {
             "id": "t1", "title": "api", "hostId": "web", "projectId": "alpha",
             "kind": "agent",
             "tree": {"kind": "split", "direction": "row", "focusedChild": 1, "sizes": [1, 1], "children": [
-              {"kind": "pane", "launch": {"kind": "session", "hostId": "web",
+              {"kind": "pane", "name": "Build", "launch": {"kind": "session", "hostId": "web",
                 "instance": "tmux:1:1", "runtimeId": "$2", "witness": 5, "detached": true,
                 "conversation": {"cli":"codex","id":"thread-7","hostId":"web"}}},
               {"kind": "pane", "launch": {"kind": "unavailable", "label": "x",
@@ -815,7 +841,10 @@ mod tests {
         let back = workspace_spec(doc.clone());
         let persisted = serde_json::to_value(&back).unwrap();
         assert_eq!(persisted["tabs"][0]["tree"]["focusedChild"], 1);
-        let launch = &persisted["tabs"][0]["tree"]["children"][0]["launch"];
+        let panes = &persisted["tabs"][0]["tree"]["children"];
+        assert_eq!(panes[0]["name"], "Build");
+        assert!(panes[1].get("name").is_none());
+        let launch = &panes[0]["launch"];
         assert_eq!(
             launch["conversation"],
             serde_json::json!({"cli":"codex","id":"thread-7","hostId":"web"})

@@ -819,6 +819,8 @@ pub(crate) enum LifecycleEvent {
     QuitRequested,
     /// The user clicked the native notification for this agent session.
     AgentNoticeOpened { key: crate::agents::AgentKeyView },
+    /// An agent registered a worktree. Read the project's current list from Git.
+    TaskWorktreesChanged { project_id: String },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
@@ -1780,9 +1782,9 @@ mod tests {
         let saved = tauri::async_runtime::block_on(open().load()).unwrap().doc;
         assert_eq!(saved.active_tab.as_deref(), Some("build"));
         assert!(matches!(saved.tabs.as_slice(), [tab] if matches!(&tab.tree,
-            tauminus_domain::workspace::PaneTree::Pane(tauminus_domain::workspace::PaneLaunch::Session {
+            tauminus_domain::workspace::PaneTree::Pane { launch: tauminus_domain::workspace::PaneLaunch::Session {
                 host, instance, runtime_id, witness:789, detached:false, conversation: None
-            }) if host == "dev-box" && instance == "tmux:123:456" && runtime_id == "$7")));
+            }, .. } if host == "dev-box" && instance == "tmux:123:456" && runtime_id == "$7")));
     }
 
     fn capture_channel() -> (Channel<LifecycleEvent>, Arc<Mutex<Vec<LifecycleEvent>>>) {
