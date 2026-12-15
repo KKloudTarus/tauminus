@@ -1465,9 +1465,9 @@ fn batches_of_one_byte_never_outgrow_the_framing() {
     assert_eq!(kept.len(), total);
 }
 
-/// The output an archiver keeps of the commands in `chunks`, each chunk
-/// one batch of the pane.
-fn archived(chunks: &[&[u8]]) -> Vec<u8> {
+/// The output an archiver keeps of each command in `chunks`, in the order
+/// the commands ran, each chunk one batch of the pane.
+fn archived(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
     let (shared, received) = shared();
     let session = SessionId::new(1);
     lock(&shared.table).insert(session, Kept::default());
@@ -1481,35 +1481,106 @@ fn archived(chunks: &[&[u8]]) -> Vec<u8> {
     for chunk in chunks {
         archiver.output(chunk);
     }
-    let mut written = Vec::new();
-    drain(&shared, &received, &mut written);
-    let mut records = Vec::new();
-    RecordDecoder::new().push(&written, &mut records).unwrap();
-    records
+    // Each file's records, as its own file holds them.
+    let mut files: Vec<(OutputId, Vec<u8>)> = Vec::new();
+    while let Ok(job) = received.try_recv() {
+        if let Job::File(job) = job {
+            shared.taken(&job);
+            match files.iter_mut().find(|(id, _)| *id == job.id) {
+                Some((_, written)) => written.extend_from_slice(&job.records),
+                None => files.push((job.id.clone(), job.records.to_vec())),
+            }
+        }
+    }
+    files
         .into_iter()
-        .filter_map(|record| match record {
-            OutputRecord::Bytes(bytes) => Some(bytes),
-            _ => None,
+        .map(|(_, written)| {
+            let mut records = Vec::new();
+            let mut decoder = RecordDecoder::new();
+            decoder.push(&written, &mut records).unwrap();
+            assert!(decoder.ended());
+            records
+                .into_iter()
+                .filter_map(|record| match record {
+                    OutputRecord::Bytes(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
         })
-        .flatten()
         .collect()
 }
 
-#[test]
-fn a_mark_split_between_batches_is_never_kept_as_output() {
-    // C and D ended by ESC and its ST, by BEL, and by the C1 ST; an OSC that
-    // is no mark is output.
-    let whole: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x1b\\one\r\n\x1b[1mtwo\
-        \x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;B\x07x\r\n\xc2\x9d133;C\xc2\x9cthree\
-        \x1b]0;t\x07\x1b]133;D;1\x07\x1b]133;A\x07$ ";
-    let expected: &[u8] = b"one\r\n\x1b[1mtwothree\x1b]0;t\x07";
-    assert_eq!(archived(&[whole]), expected);
+/// `whole` keeps `expected` however the pane's batches split it: in two
+/// anywhere, and byte by byte.
+fn kept_at_every_split(whole: &[u8], expected: &[&[u8]]) {
+    assert_eq!(archived(&[whole]), expected, "whole");
     for cut in 0..=whole.len() {
         let (head, tail) = whole.split_at(cut);
         assert_eq!(archived(&[head, tail]), expected, "cut at {cut}");
     }
     let singles: Vec<&[u8]> = whole.chunks(1).collect();
     assert_eq!(archived(&singles), expected, "byte by byte");
+}
+
+#[test]
+fn a_mark_split_between_batches_is_never_kept_as_output() {
+    // C and D ended by ESC and its ST, by BEL, and by the C1 ST; an OSC that
+    // is no mark is output.
+    kept_at_every_split(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x1b\\one\r\n\x1b[1mtwo\
+        \x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;B\x07x\r\n\xc2\x9d133;C\xc2\x9cthree\
+        \x1b]0;t\x07\x1b]133;D;1\x07\x1b]133;A\x07$ ",
+        &[&b"one\r\n\x1b[1mtwo"[..], &b"three\x1b]0;t\x07"[..]],
+    );
+}
+
+#[test]
+fn a_mark_inside_a_command_s_output_is_kept_whole_however_split() {
+    // A second C and a secondary prompt within one command are its output,
+    // with their STs.
+    kept_at_every_split(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07one\x1b]133;C\x1b\\two\
+        \x1b]133;A;k=s\x1b\\three\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        &[&b"one\x1b]133;C\x1b\\two\x1b]133;A;k=s\x1b\\three"[..]],
+    );
+}
+
+#[tokio::test]
+async fn forgetting_waits_for_outputs_the_table_no_longer_holds() {
+    let h = harness(quick()).await;
+    let (id, events, _) = h.watched().await;
+    // The disk stops on the first file while more commands end, and are
+    // named, than a table holds.
+    h.store.hold(true);
+    let total = u32::try_from(FINISHED_PER_SESSION).unwrap() + 2;
+    let mut named = Vec::new();
+    for n in 1..=total {
+        send(&events, &command("ls")).await;
+        send(&events, b"x").await;
+        send(&events, &done(0)).await;
+        wait_for(|| {
+            lock(&h.outputs.shared.table)[&id]
+                .finished
+                .iter()
+                .any(|f| f.ordinal == n)
+        })
+        .await;
+        named.push(h.outputs.claim(id, n, Some(0)).unwrap().id);
+    }
+    // The first two left the table; the second's file is not made yet.
+    assert_eq!(h.finished(id), FINISHED_PER_SESSION);
+    assert!(h.store.file(&named[1]).is_none());
+    let links = h.outputs.links();
+    let forgotten = named[..2].to_vec();
+    let forgetting = tokio::task::spawn_blocking(move || links.forgotten(forgotten));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.store.hold(false);
+    forgetting.await.unwrap();
+    // Neither is there, nor made after the forget.
+    wait_for(|| named[2..].iter().all(|n| h.store.finished(n))).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(named[..2].iter().all(|n| h.store.file(n).is_none()));
 }
 
 #[tokio::test]

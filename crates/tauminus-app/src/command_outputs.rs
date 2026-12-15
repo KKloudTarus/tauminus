@@ -238,6 +238,8 @@ enum Job {
     /// Delete every output but those of commands still running, once all
     /// queued before this is written, and say how many went.
     Clear(SyncSender<Result<usize, String>>),
+    /// Say when all queued before this is written.
+    Barrier(SyncSender<()>),
 }
 
 /// One finished output in a session's table.
@@ -327,6 +329,16 @@ impl Shared {
 
     fn doom(&self, id: OutputId, pipe: Option<Arc<Pipe>>) {
         lock(&self.doomed).push((id, pipe));
+    }
+
+    /// Waits until the writer has written all queued before now, a file's
+    /// last job set aside included. Never on the writer, nor under a lock
+    /// it takes.
+    fn settle(&self) {
+        let (reply, answer) = sync_channel(1);
+        if self.jobs.send(Job::Barrier(reply)).is_ok() {
+            let _ = answer.recv();
+        }
     }
 
     /// Wakes the writer; when the queue is full it is awake anyway.
@@ -790,10 +802,14 @@ struct Links {
 }
 
 impl OutputLinks for Links {
-    /// Outputs still in a table may still be written: the writer deletes
-    /// them once it is done. The rest were written long since, and go
-    /// here, off the writer. O(table + ids).
+    /// Waits for the writer to write what was queued before, since an
+    /// output that left its table may still be queued. Outputs still in a
+    /// table go once the writer is done with them; the rest go here, off
+    /// the writer. O(table + ids).
     fn forgotten(&self, ids: Vec<OutputId>) {
+        // A command's output may have left the table while its jobs, the
+        // one that makes its file included, still wait: those go first.
+        self.shared.settle();
         let mut now = Vec::new();
         {
             let table = lock(&self.shared.table);
@@ -1282,6 +1298,9 @@ struct ArchiverState {
     /// What was undecided outgrew [`HELD`] and went as output: until the
     /// scanner decides it, the rest goes too.
     spilled: bool,
+    /// The last mark was kept as output, as one inside a command's output
+    /// is: its ST, split from it, is output too.
+    mark_output: bool,
     /// Keeps nothing more: the session ended, or the counts may have
     /// parted.
     done: bool,
@@ -1318,6 +1337,7 @@ impl Archiver {
                 events: Vec::new(),
                 held: Zeroizing::new(Vec::new()),
                 spilled: false,
+                mark_output: false,
                 done: false,
                 ended: false,
             }),
@@ -1488,7 +1508,13 @@ impl OutputTap for Archiver {
         let mut at = 0;
         match carry {
             Carry::Output => Self::pass(state, &carried),
-            Carry::St { end } => at = end,
+            Carry::St { end } => {
+                if state.mark_output {
+                    Self::pass(state, &carried);
+                    Self::pass(state, &bytes[..end]);
+                }
+                at = end;
+            }
             Carry::Nothing | Carry::Event | Carry::Pending => {}
         }
         if carry != Carry::Pending {
@@ -1503,6 +1529,7 @@ impl OutputTap for Archiver {
                     let start = start.max(at);
                     Self::pass(state, &bytes[at..start]);
                     let was = state.capture.is_some();
+                    state.mark_output = false;
                     match state.counter.on_mark(mark) {
                         Some(Segment::Begin { ordinal }) => self.begin(state, ordinal),
                         Some(Segment::End { exit, .. }) => {
@@ -1520,6 +1547,7 @@ impl OutputTap for Archiver {
                                 Self::pass(state, &carried);
                             }
                             Self::pass(state, &bytes[start..end]);
+                            state.mark_output = true;
                         }
                         None => {}
                     }
@@ -1662,6 +1690,11 @@ impl Writer {
                 }
                 Ok(Job::Clear(reply)) => {
                     let _ = reply.send(self.clear(&strong));
+                    false
+                }
+                Ok(Job::Barrier(reply)) => {
+                    self.take_late(&strong);
+                    let _ = reply.send(());
                     false
                 }
                 Ok(Job::Nudge) | Err(RecvTimeoutError::Timeout) => false,
