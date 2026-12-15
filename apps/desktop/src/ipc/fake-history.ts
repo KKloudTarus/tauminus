@@ -4,7 +4,12 @@
 // The history in memory for end-to-end tests, following the shared fake
 // vault: searching needs it open, as the real one does.
 
-import { fakeClaimOutput, fakeDiscardOutput, fakeOutputKept } from "./fake-command-outputs.ts";
+import {
+  fakeClaimOutput,
+  fakeDiscardOutput,
+  fakeOutputKept,
+  onFakeOutputsUnlinked,
+} from "./fake-command-outputs.ts";
 import { sharedFakeVault } from "./fake-vault.ts";
 import type { HistoryClient, HistoryHitSpec } from "./history.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -35,6 +40,10 @@ function mark(output: string, words: readonly string[]): string {
 export function fakeHistory(enabled: () => boolean = () => true): HistoryClient {
   const rows: Row[] = [];
   let next = 1;
+  // Delete all full output: entries stop naming theirs.
+  onFakeOutputsUnlinked(() => {
+    for (const row of rows) row.fullOutput = null;
+  });
   return {
     async recentCommands(host) {
       open();

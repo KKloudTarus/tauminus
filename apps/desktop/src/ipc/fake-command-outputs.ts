@@ -88,6 +88,13 @@ export function fakeOutputKept(id: string): boolean {
   return files.has(id);
 }
 
+/** Told when Delete all runs: the history stops naming outputs first, as the desktop's does. */
+const unlinkers = new Set<() => void>();
+
+export function onFakeOutputsUnlinked(unlink: () => void): void {
+  unlinkers.add(unlink);
+}
+
 /** One record as the backend encodes it: tag, u32 LE length, payload. */
 function recordOf(tag: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(5 + payload.length);
@@ -151,6 +158,7 @@ export function fakeCommandOutputs(enabled: () => boolean): CommandOutputsClient
       return { files: files.size, bytes };
     },
     async clear() {
+      for (const unlink of unlinkers) unlink();
       const count = files.size;
       files.clear();
       return count;

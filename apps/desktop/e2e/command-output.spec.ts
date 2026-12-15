@@ -96,8 +96,9 @@ test("the history opens a kept output, and Settings deletes all of it", async ({
   await expect(form.dialog.getByText("0 commands · 0 B")).toBeVisible();
   await page.keyboard.press("Escape");
 
+  // The entry no longer names an output: it offers none.
   row = await openHistoryWith(page, "echo kept for later");
-  await expect(OutputViewerPage.inRow(row)).toHaveAttribute("aria-disabled", "true");
+  await expect(OutputViewerPage.inRow(row)).toHaveCount(0);
 });
 
 test("with keeping off, a new session's commands keep no full output", async ({ page }) => {
