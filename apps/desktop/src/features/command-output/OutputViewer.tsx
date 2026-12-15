@@ -25,7 +25,7 @@ import {
   fontStack,
 } from "@/features/terminal/config.ts";
 import { themeFrom } from "@/features/terminal/controller.ts";
-import { UNAVAILABLE } from "@/features/terminal/find-session.ts";
+import { type MakeRunner, UNAVAILABLE } from "@/features/terminal/find-session.ts";
 import { hardenParser } from "@/features/terminal/repeat-guard.ts";
 import "@/features/snippets/term-tools.css";
 import {
@@ -74,6 +74,8 @@ interface Props {
   /** Opens the vault, then shows the output again. */
   onUnlock: () => void;
   onClose: () => void;
+  /** Where Find searches; the pane's find worker unless a test gives another. */
+  findRunner?: MakeRunner;
 }
 
 /**
@@ -90,6 +92,7 @@ export function OutputViewer({
   copy,
   onUnlock,
   onClose,
+  findRunner,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const screen = useRef<HTMLElement>(null);
@@ -101,6 +104,15 @@ export function OutputViewer({
   const finder = useRef<OutputFind | undefined>(undefined);
   /** A Find runs: the next waits for it. */
   const seeking = useRef(false);
+  /** A Find asked for while one ran, and which way: it runs next. */
+  const again = useRef<boolean | undefined>(undefined);
+  /**
+   * The query as typed, and how many times it changed: an answer for an
+   * older one applies nothing.
+   */
+  const asked = useRef({ text: "", changes: 0 });
+  /** The part shown, as the last drawing settled it. */
+  const partShown = useRef(0);
   const terminal = useRef<Terminal | undefined>(undefined);
   const parts = useRef<Parts | undefined>(undefined);
   /** Draws part `index`; resolves once it is drawn. */
@@ -183,6 +195,7 @@ export function OutputViewer({
       });
       setPartCount(pager.parts.length);
       setPart(current);
+      partShown.current = current;
       setDrawing(false);
       const done = drawn;
       drawn = undefined;
@@ -231,7 +244,7 @@ export function OutputViewer({
       }
       if (unparsed === 0) settle();
     };
-    const outputFind = new OutputFind();
+    const outputFind = new OutputFind(findRunner ? { runner: findRunner } : {});
     finder.current = outputFind;
     showPart.current = (index: number) =>
       new Promise<void>((resolve) => {
@@ -288,7 +301,7 @@ export function OutputViewer({
       showPart.current = undefined;
       term.dispose();
     };
-  }, [client, output.id, fontFamily, fontSize]);
+  }, [client, output.id, fontFamily, fontSize, findRunner]);
 
   const ready = shown.kind === "ready";
   const locked = shown.kind === "locked";
@@ -378,10 +391,15 @@ export function OutputViewer({
 
   const seek = async (term: Terminal, search: OutputFind, back: boolean) => {
     const count = parts.current?.parts.length ?? 1;
-    const origin = part;
-    const first = await search.find(term, find, found.current, back);
+    const origin = partShown.current;
+    const { text, changes } = asked.current;
+    if (!text) return;
+    // The viewer closed, or the query changed, while it searched: the
+    // answer is for something no longer asked.
+    const gone = () => terminal.current !== term || asked.current.changes !== changes;
+    const first = await search.find(term, text, found.current, back);
     // Another part was drawn while it searched: its answer is not this part's.
-    if (first === "stale" || terminal.current !== term) return;
+    if (first === "stale" || gone()) return;
     if (first === "failed") {
       unavailable(term);
       return;
@@ -394,14 +412,14 @@ export function OutputViewer({
       let other: typeof result;
       for (let step = 1; step < count; step += 1) {
         const index = (origin + (back ? count - step : step)) % count;
-        if (!partHas(index, find.toLowerCase())) continue;
+        if (!partHas(index, text.toLowerCase())) continue;
         // oxlint-disable-next-line no-await-in-loop -- one part is drawn at a time
         await showPart.current?.(index);
-        if (terminal.current !== term) return;
+        if (gone()) return;
         shownAt = index;
         // oxlint-disable-next-line no-await-in-loop -- each part is searched once drawn
-        const there = await search.find(term, find, undefined, back);
-        if (there === "stale" || terminal.current !== term) return;
+        const there = await search.find(term, text, undefined, back);
+        if (there === "stale" || gone()) return;
         if (there === "failed") {
           unavailable(term);
           return;
@@ -415,7 +433,7 @@ export function OutputViewer({
       else if (shownAt !== origin) {
         // No other part draws it: back to the part the search began in.
         await showPart.current?.(origin);
-        if (terminal.current !== term) return;
+        if (gone()) return;
       }
     }
     found.current = result && { line: result.hit.line, start: result.hit.start };
@@ -431,15 +449,26 @@ export function OutputViewer({
 
   /**
    * Finds the next or the previous match in the part shown, and past its
-   * last one, in the next part that has the text, round to the first.
+   * last one, in the next part that has the text, round to the first. One
+   * asked for while another runs runs after it, for the query as it is then.
    */
   const findNext = async (back: boolean) => {
     const term = terminal.current;
     const search = finder.current;
-    if (!find || drawing || !term || !search || seeking.current) return;
+    if (!asked.current.text || drawing || !term || !search) return;
+    if (seeking.current) {
+      again.current = back;
+      return;
+    }
     seeking.current = true;
     try {
-      await seek(term, search, back);
+      let next: boolean | undefined = back;
+      while (next !== undefined) {
+        again.current = undefined;
+        // oxlint-disable-next-line no-await-in-loop -- one Find at a time, the latest last
+        await seek(term, search, next);
+        next = again.current;
+      }
     } finally {
       seeking.current = false;
     }
@@ -494,6 +523,10 @@ export function OutputViewer({
             disabled={!ready}
             onChange={(event) => {
               setFind(event.target.value);
+              asked.current = {
+                text: event.target.value,
+                changes: asked.current.changes + 1,
+              };
               found.current = undefined;
               setNoMatch(false);
             }}

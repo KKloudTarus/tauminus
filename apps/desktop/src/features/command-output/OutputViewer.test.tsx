@@ -6,6 +6,8 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import "@/app/styles.css";
+import type { MakeRunner } from "@/features/terminal/find-session.ts";
+import { FinderCore } from "@/features/terminal/find-worker-core.ts";
 import {
   type CommandOutputsClient,
   type FullOutputSpec,
@@ -96,6 +98,46 @@ it("draws the output at its width, says what was left out, and finds and copies"
   await page.getByRole("button", { name: "Copy output" }).click();
   await expect.poll(() => announced).toBe(1);
   watcher.disconnect();
+});
+
+it("applies only the Find for the query as it is when the worker answers", async () => {
+  // The worker's code in this thread, its answers to searches held.
+  const core = new FinderCore();
+  const held: (() => void)[] = [];
+  const searches: string[] = [];
+  const runner: MakeRunner = (reply) => ({
+    post: (message) => {
+      if (message.type === "search") {
+        searches.push(message.source);
+        held.push(() => core.handle(message, reply));
+      } else core.handle(message, reply);
+    },
+    terminate: () => {},
+  });
+  await render(
+    <OutputViewer
+      client={client()}
+      output={OUTPUT}
+      title="make"
+      copy={async () => {}}
+      onUnlock={() => {}}
+      onClose={() => {}}
+      findRunner={runner}
+    />,
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await field.fill("needle");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => searches.length).toBe(1);
+  // The query changes, and is asked for, before the worker answers.
+  await field.fill("absent");
+  await userEvent.keyboard("{Enter}");
+  for (const answer of held.splice(0)) answer();
+  // The answer for "needle" applies nothing; the latest query runs.
+  await expect.poll(() => searches).toEqual(["needle", "absent"]);
+  for (const answer of held.splice(0)) answer();
+  await expect.poll(said).toBe("No match");
 });
 
 it("says when the clipboard refused the output", async () => {
@@ -279,6 +321,23 @@ it("keeps the first line when cursor moves wrap it past the scrollback", async (
   // To column 32 of 32, then two characters, the second wrapping: 60,000 rows.
   const rows = await viewing(
     recordsOf(`FIRST\r\n${"\u001b[32Gxx".repeat(60_000)}\r\nLAST-LINE\r\n`, 32),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await expect.poll(rows).toContain("FIRST");
+  await field.fill("last-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("LAST-LINE");
+  await field.fill("first");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("FIRST");
+  expect(said()).not.toBe("No match");
+});
+
+it("keeps the first line when tabs past cleared stops wrap it past the scrollback", async () => {
+  // Stops cleared: each tab goes to column 32 of 32, and the second x wraps.
+  const rows = await viewing(
+    recordsOf(`FIRST\r\n${"\u001b[3g\r\txx".repeat(60_000)}\r\nLAST-LINE\r\n`, 32),
   );
   const field = page.getByRole("searchbox", { name: "Find in output" });
   await expect.element(field).toHaveFocus();
