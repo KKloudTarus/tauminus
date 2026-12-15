@@ -37,7 +37,7 @@ const SUBSTITUTE = 0x1a;
 const ESC = 0x1b;
 /** The lead byte of U+0080 to U+00BF: with 0x80 to 0x9F after it, a C1 control. */
 const C1_LEAD = 0xc2;
-/** Columns a tab may move, at most. */
+/** Columns between the terminal's tab stops until a program sets its own. */
 const TAB_COLUMNS = 8;
 /**
  * CSI finals that can move the cursor right, or to anywhere on its row:
@@ -57,7 +57,9 @@ export interface Part {
   /**
    * Rows the part's output takes at its width, never fewer than the
    * terminal draws: a character past ASCII as two columns, a repeat as the
-   * cells it draws, and each line feed, index and scroll as a row.
+   * cells it draws, a move along the row or a tab past the stops a program
+   * set as reaching the last column, and each line feed, index and scroll
+   * as a row.
    */
   rows: number;
   /** The column the next character goes in. */
@@ -80,6 +82,8 @@ interface Scan {
   first: number | undefined;
   /** The columns of the last character drawn, which a repeat draws again. */
   last: number;
+  /** A program set or cleared tab stops: a tab may go to the last column. */
+  tabsSet: boolean;
 }
 
 /** Splits records into parts as they are read. O(bytes) in all. */
@@ -90,7 +94,7 @@ export class Parts {
   #full = false;
   /** Sizes for the next part, which starts with them. */
   #deferred: OutputRecord[] = [];
-  readonly #scan: Scan = { mode: "ground", param: 0, first: undefined, last: 1 };
+  readonly #scan: Scan = { mode: "ground", param: 0, first: undefined, last: 1, tabsSet: false };
 
   add(record: OutputRecord): void {
     if (record.kind === "begin" || record.kind === "resize") {
@@ -198,8 +202,8 @@ function step(part: Part, scan: Scan, byte: number, width: number): boolean {
       scan.mode = "escape";
       return step(part, scan, byte, width);
     default:
-      if (byte < 0x20) control(part, scan, byte);
-      else if (scan.mode === "escape") escape(part, scan, byte);
+      if (byte < 0x20) control(part, scan, byte, width);
+      else if (scan.mode === "escape") escape(part, scan, byte, width);
       else if (scan.mode === "intermediate") {
         if (byte >= 0x30) scan.mode = "ground";
       } else csi(part, scan, byte, width);
@@ -217,7 +221,7 @@ function ground(part: Part, scan: Scan, byte: number, width: number): boolean {
   if (byte === RETURN) part.column = 0;
   else if (byte === ESC) scan.mode = "escape";
   else if (byte === C1_LEAD) scan.mode = "c1";
-  else if (byte === TAB) draw(part, scan, TAB_COLUMNS, width);
+  else if (byte === TAB) tab(part, scan, width);
   else if (byte >= 0x20 && byte < 0x7f) draw(part, scan, 1, width);
   // The lead byte of a character that may be wide.
   else if (byte >= 0xc0) draw(part, scan, 2, width);
@@ -225,14 +229,30 @@ function ground(part: Part, scan: Scan, byte: number, width: number): boolean {
 }
 
 /** A C0 control inside a sequence: run, as xterm.js runs it. */
-function control(part: Part, scan: Scan, byte: number): void {
+function control(part: Part, scan: Scan, byte: number, width: number): void {
   if (byte === CANCEL || byte === SUBSTITUTE) scan.mode = "ground";
   else if (byte === ESC) scan.mode = "escape";
   else if (byte === NEWLINE || byte === VERTICAL_TAB || byte === FORM_FEED) part.rows += 1;
   else if (byte === RETURN) part.column = 0;
+  else if (byte === TAB) tab(part, scan, width);
 }
 
-function escape(part: Part, scan: Scan, byte: number): void {
+/**
+ * A tab: to the next stop, never past the last column. With the
+ * terminal's own stops, every eighth column; once a program set or
+ * cleared any, taken as the last column, the farthest a stop can be.
+ */
+function tab(part: Part, scan: Scan, width: number): void {
+  const last = width - 1;
+  part.column = scan.tabsSet
+    ? Math.max(part.column, last)
+    : Math.max(
+        part.column,
+        Math.min(last, (Math.floor(part.column / TAB_COLUMNS) + 1) * TAB_COLUMNS),
+      );
+}
+
+function escape(part: Part, scan: Scan, byte: number, width: number): void {
   if (byte === 0x5b) startCsi(scan);
   else if (byte === 0x5d || byte === 0x50 || byte === 0x58 || byte === 0x5e || byte === 0x5f)
     scan.mode = "string";
@@ -244,6 +264,8 @@ function escape(part: Part, scan: Scan, byte: number): void {
     if (byte === 0x45) part.column = 0;
     // A saved cursor can be restored anywhere along its row.
     if (byte === 0x38) part.column = width;
+    // HTS sets a tab stop.
+    if (byte === 0x48) scan.tabsSet = true;
   }
 }
 
@@ -255,7 +277,7 @@ function c1(part: Part, scan: Scan, code: number): void {
   else if (code === 0x84 || code === 0x85) {
     part.rows += 1;
     if (code === 0x85) part.column = 0;
-  }
+  } else if (code === 0x88) scan.tabsSet = true;
 }
 
 function startCsi(scan: Scan): void {
@@ -285,6 +307,8 @@ function csi(part: Part, scan: Scan, byte: number, width: number): void {
   // A move along the row, or to a place, can leave the cursor at the
   // last column: taken as there, the next character wraps.
   else if (MOVES_ALONG.has(byte)) part.column = width;
+  // TBC clears tab stops; CTC and DECST8C set or clear them.
+  else if (byte === 0x67 || byte === 0x57) scan.tabsSet = true;
 }
 
 /** One character of `columns`, wrapping at `width` as the terminal does. */

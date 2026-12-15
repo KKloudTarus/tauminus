@@ -110,6 +110,42 @@ describe("parts of a kept output", () => {
     expect(texts(parts).join("")).toBe(all);
   });
 
+  it("take a restored cursor for the last column, where the next character wraps", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 4 });
+    // Saved at column 32; each restore and two characters: the second wraps.
+    const all = `FIRST\r\n\u001b[32G\u001b7\r${"\u001b8xx".repeat(60_000)}\r\nLAST\r\n`;
+    parts.add(bytes(all));
+    expect(parts.parts.length).toBeGreaterThan(1);
+    expect(parts.parts.reduce((sum, part) => sum + part.rows, 0)).toBeGreaterThan(59_000);
+    for (const part of parts.parts) {
+      expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS + MAX_SCREEN_ROWS);
+    }
+    expect(texts(parts).join("")).toBe(all);
+  });
+
+  it("take a tab to the last column once a program changed the tab stops", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 4 });
+    // All stops cleared: each tab goes to column 32, and the second x wraps.
+    const all = `FIRST\r\n${"\u001b[3g\r\txx".repeat(60_000)}\r\nLAST\r\n`;
+    parts.add(bytes(all));
+    expect(parts.parts.length).toBeGreaterThan(1);
+    expect(parts.parts.reduce((sum, part) => sum + part.rows, 0)).toBeGreaterThan(59_000);
+    for (const part of parts.parts) {
+      expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS + MAX_SCREEN_ROWS);
+    }
+    expect(texts(parts).join("")).toBe(all);
+  });
+
+  it("move a tab to the terminal's own stops while no program set any", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 4 });
+    parts.add(bytes("a\tb\t\t\t\tc"));
+    // Columns 1, 8 and 9; then 16, 24, and 31 (the last) twice; and c in it.
+    expect(parts.parts[0]).toMatchObject({ rows: 0, column: 32 });
+  });
+
   it("count wide characters and escapes high, never low", () => {
     const parts = new Parts();
     parts.add({ kind: "begin", cols: 10, rows: 10 });
