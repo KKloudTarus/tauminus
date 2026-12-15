@@ -18,6 +18,7 @@ import {
 } from "@/ipc/index.ts";
 import {
   formatEndpoint,
+  isHostName,
   isUserName,
   parseDestination,
   parseJumps,
@@ -409,53 +410,6 @@ export function jumpsProblem(hops: readonly string[], proxyCommand: boolean): st
 }
 
 /**
- * As the backend's `HostName::parse` takes a new name: an IPv6 literal, or
- * labels of letters, digits, `-` and `_` joined by dots. O(n).
- */
-export function isHostName(host: string): boolean {
-  if (host === "" || host.length > 253) return false;
-  if (host.includes(":")) return isIpv6(host);
-  if (!/^[\w.-]+$/.test(host)) return false;
-  return host
-    .replace(/\.+$/, "")
-    .split(".")
-    .every((label) => label !== "" && label.length <= 63 && !/^-|-$/.test(label));
-}
-
-const HEX_GROUP = /^[\dA-Fa-f]{1,4}$/;
-const OCTET = /^(0|[1-9]\d{0,2})$/;
-
-/** An IPv4 address as the standard library reads one: four octets, no leading zero. */
-function isIpv4(text: string): boolean {
-  const octets = text.split(".");
-  return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
-}
-
-/** An IP address as Rust's `IpAddr::from_str` reads one, with no brackets or zone. O(n). */
-export function isIpAddress(text: string): boolean {
-  return text.includes(":") ? isIpv6(text) : isIpv4(text);
-}
-
-/**
- * An IPv6 literal as the standard library reads one: eight groups, or
- * fewer around a single `::`, the last two maybe an IPv4 address. No zone
- * (`%eth0`): `%` starts a `ProxyCommand` token. O(n).
- */
-function isIpv6(text: string): boolean {
-  let groups = text;
-  const v4 = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
-  if (v4) {
-    if (!isIpv4(v4[2] ?? "")) return false;
-    groups = `${v4[1] ?? ""}0:0`;
-  }
-  const halves = groups.split("::");
-  if (halves.length > 2) return false;
-  const all = halves.flatMap((half) => (half === "" ? [] : half.split(":")));
-  if (!all.every((group) => HEX_GROUP.test(group))) return false;
-  return halves.length === 2 ? all.length <= 7 : all.length === 8;
-}
-
-/**
  * Fills the form from Quick connect: `user@host[:port]`, a bare address, or
  * an IPv6 address in brackets. A part the text leaves out keeps what the
  * form had. The name follows the host until the person types their own.
@@ -502,6 +456,17 @@ function parseProxy(
   };
 }
 
+/**
+ * The port in a Port field: 1 to 5 digits after trimming, 1 to 65535, or
+ * undefined. No sign, decimal point, exponent or `0x`, `0o`, `0b` prefix.
+ */
+export function portOf(text: string): number | undefined {
+  const value = text.trim();
+  if (!/^\d{1,5}$/.test(value)) return undefined;
+  const port = Number(value);
+  return port >= 1 && port <= 65_535 ? port : undefined;
+}
+
 function seconds(text: string, min: number, max: number): boolean {
   const value = text.trim();
   return value === "" || (/^\d{1,4}$/.test(value) && Number(value) >= min && Number(value) <= max);
@@ -532,7 +497,7 @@ export function validate(
   const port = form.port.trim();
   if (port === "" && inherits && inherits.port == null) {
     // Empty, as saved: the host keeps the port it inherits.
-  } else if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65_535) {
+  } else if (portOf(port) === undefined) {
     errors.port = "Port must be 1 to 65535";
   }
   const user = form.user.trim();
