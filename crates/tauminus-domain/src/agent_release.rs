@@ -81,11 +81,15 @@ fn numbers(text: &str) -> Option<(Vec<u64>, bool)> {
 /// How `installed` stands against `latest`: `Less` when a newer release
 /// exists. Missing trailing numbers count as zero, and a pre-release comes
 /// before the release of the same numbers. `None` when either has no release
-/// numbers, or both are pre-releases of the same numbers, whose tags are not
-/// compared.
+/// numbers, or both are pre-releases, which are not ordered against each
+/// other.
 #[must_use]
 pub fn compare(installed: &str, latest: &str) -> Option<Ordering> {
     let ((a, a_pre), (b, b_pre)) = (numbers(installed)?, numbers(latest)?);
+    // Two pre-releases are not ordered here, whatever their numbers.
+    if a_pre && b_pre {
+        return None;
+    }
     let len = a.len().max(b.len());
     let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
     match (0..len)
@@ -93,7 +97,6 @@ pub fn compare(installed: &str, latest: &str) -> Option<Ordering> {
         .find(|o| o.is_ne())
     {
         Some(order) => Some(order),
-        None if a_pre && b_pre => None,
         // A pre-release is older than its release: `false` (release) sorts after.
         None => Some(b_pre.cmp(&a_pre)),
     }
@@ -160,5 +163,7 @@ mod tests {
         assert_eq!(compare("2.1.4", "2.1.4+build.9"), Some(Ordering::Equal));
         // Two pre-releases of the same numbers: their tags are not compared.
         assert_eq!(compare("1.0.0-beta (build 7)", "1.0.0-beta.2"), None);
+        assert_eq!(compare("codex-cli 0.47.0-alpha.2", "0.48.0-beta.1"), None);
+        assert_eq!(compare("0.48.0-beta.1", "0.47.0-alpha.2"), None);
     }
 }

@@ -494,11 +494,13 @@ impl HostInstalls {
             }
         };
         let (result, answers) = tokio::join!(facts, self.npm_answers());
-        // A Posix host whose facts could not be read stores nothing of this check's reads:
-        // its install sources, and so which answers apply, are unknown. The earlier reads
-        // stay stored but no longer match a probe, so no row uses them.
+        // A Posix host whose facts were not read, or whose read could not trust its own
+        // tools (`bootstrap bad`, which stops before the agent paths), stores nothing of this
+        // check's reads: its install sources, and so which answers apply, are unknown. The
+        // earlier reads stay stored but no longer match a probe, so no row uses them.
+        let sources_read = result.as_ref().is_ok_and(|facts| facts.bootstrap_ok);
         let releases = answers
-            .filter(|_| lease.family != OsFamily::Posix || result.is_ok())
+            .filter(|_| lease.family != OsFamily::Posix || sources_read)
             .map(|answers| latest_releases(answers, result.as_ref().ok(), at));
         let probe_server = result.as_ref().is_ok_and(|facts| !facts.tmux.is_empty());
         let server = if probe_server {

@@ -708,6 +708,8 @@ async fn a_windows_host_with_no_facts_read_keeps_every_answer() {
     assert_eq!(
         checked.agent_latest["claude"].version.as_deref(),
         Some("2.1.5")
+    );
+}
 
 #[test]
 fn a_clean_negative_probe_says_not_installed_only_in_its_state() {
@@ -743,4 +745,29 @@ async fn an_owned_package_whose_comparison_is_inconclusive_reads_as_installed() 
         tmux.reason.as_deref(),
         Some("Could not tell whether a newer tmux exists.")
     );
+}
+
+#[tokio::test]
+async fn a_facts_read_that_distrusts_its_own_tools_keeps_no_new_reads() {
+    let (_, wired) = registry();
+    let r = rig_with(&facts("3.4-1", "3.4-1", "equal"), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    let first = r.installs.check_dependencies(&r.web).await.unwrap();
+    // The script stops at `bootstrap bad`, before it looks at any agent path: a Nix or
+    // Homebrew copy would look like one with no source.
+    r.clock.0.store(2_000_000, Ordering::SeqCst);
+    r.host
+        .set_facts(&format!("{FACTS_APT_USER}bootstrap\tbad\t\n"));
+    let second = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(second.agent_latest, first.agent_latest);
+    let rows = dependencies(&second);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(
+        claude.status,
+        DependencyStatus::Installed,
+        "never compared with a read its sources could not back"
+    );
+    assert_eq!(claude.available_version, None);
 }
