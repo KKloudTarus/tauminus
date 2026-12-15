@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { Terminal } from "@xterm/xterm";
+import { type IMarker, Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
 
 import { Spinner } from "@/design/Button.tsx";
@@ -113,6 +113,8 @@ export function OutputViewer({
   const asked = useRef({ text: "", changes: 0 });
   /** The part shown, as the last drawing settled it. */
   const partShown = useRef(0);
+  /** The buffer row the part shown starts on: the rows above are the parts before. */
+  const partTop = useRef<() => number>(() => 0);
   const terminal = useRef<Terminal | undefined>(undefined);
   const parts = useRef<Parts | undefined>(undefined);
   /** Draws part `index`; resolves once it is drawn. */
@@ -168,6 +170,13 @@ export function OutputViewer({
     /** The part drawn. */
     let current = 0;
     /**
+     * Where the part drawn starts in the buffer. The parts before stay
+     * above it, as the terminal kept them, and only the scrollback's bound
+     * trims them: a part never fills it, so its own rows are never trimmed.
+     */
+    let start: IMarker | undefined = term.registerMarker(0);
+    partTop.current = () => (start && !start.isDisposed ? start.line : 0);
+    /**
      * What the terminal is given, in order: the parts before the one drawn
      * when it is drawn anew, for the state they leave (tab stops, modes,
      * colours, where the cursor is), then the part drawn. Each list is a
@@ -200,7 +209,8 @@ export function OutputViewer({
         kind: "ready",
         complete: ended === true,
         exit,
-        clipped: term.buffer.active.length >= VIEW_LINES + term.rows,
+        // Its first row went with the scrollback's bound.
+        clipped: start?.isDisposed ?? false,
       });
       setPartCount(pager.parts.length);
       setPart(current);
@@ -209,7 +219,12 @@ export function OutputViewer({
       const done = drawn;
       drawn = undefined;
       if (done) done();
-      else term.scrollToTop();
+      else term.scrollToLine(partTop.current());
+    };
+    /** The part drawn starts at the cursor's row. */
+    const begin = () => {
+      start?.dispose();
+      start = term.registerMarker(0);
     };
     const written = (length: number) => () => {
       unparsed -= length;
@@ -222,13 +237,13 @@ export function OutputViewer({
      */
     const pump = () => {
       if (stopped) return;
-      // The parts before the one drawn leave their state, not their rows:
-      // once read, the buffer is cleared down to the cursor's line.
+      // The parts before the one drawn are read for the state they leave;
+      // the part drawn starts where they end.
       while (list < plan.length - 1 && next >= (plan[list]?.length ?? 0)) {
         if (unparsed > 0) return;
         list += 1;
         next = 0;
-        if (list === plan.length - 1) term.clear();
+        if (list === plan.length - 1) begin();
       }
       const records = plan[list] ?? [];
       for (let record = records[next]; record; record = records[next]) {
@@ -282,17 +297,18 @@ export function OutputViewer({
         outputFind.drawn();
         setDrawing(true);
         if (index === current + 1) {
-          // The next part goes on from the state the part shown ends in.
-          term.clear();
+          // The next part goes on from the terminal as the part shown left it.
           plan = [target.records];
         } else {
-          // Any other is drawn anew, after what comes before it.
+          // Any other is drawn anew, after the parts before it, as the
+          // terminal drew them all: the same state, its saved cursor too.
           term.reset();
           plan = pager.parts.slice(0, index + 1).map((before) => before.records);
         }
         current = index;
         list = 0;
         next = 0;
+        if (plan.length === 1) begin();
         pump();
       });
     setShown({ kind: "loading" });
@@ -426,7 +442,7 @@ export function OutputViewer({
     // The viewer closed, or the query changed, while it searched: the
     // answer is for something no longer asked.
     const gone = () => terminal.current !== term || asked.current.changes !== changes;
-    const first = await search.find(term, text, found.current, back);
+    const first = await search.find(term, text, found.current, back, partTop.current());
     // Another part was drawn while it searched: its answer is not this part's.
     if (first === "stale" || gone()) return;
     if (first === "failed") {
@@ -447,7 +463,7 @@ export function OutputViewer({
         if (gone()) return;
         shownAt = index;
         // oxlint-disable-next-line no-await-in-loop -- each part is searched once drawn
-        const there = await search.find(term, text, undefined, back);
+        const there = await search.find(term, text, undefined, back, partTop.current());
         if (there === "stale" || gone()) return;
         if (there === "failed") {
           unavailable(term);
@@ -507,7 +523,7 @@ export function OutputViewer({
   const movePart = async (by: -1 | 1) => {
     if (drawing) return;
     await showPart.current?.(part + by);
-    terminal.current?.scrollToTop();
+    terminal.current?.scrollToLine(partTop.current());
   };
 
   /** Scrolls a wide output sideways to the match Find selected. */

@@ -375,6 +375,37 @@ it("draws a later part in the state the parts before leave, tab stops included",
   await expect.poll(rows).toContain("UNIQUE");
 });
 
+it("restores a cursor saved in an earlier part as the terminal did", async () => {
+  // Saved on the row before the last of the first part. The second part
+  // writes UNIQUE on the bottom row and restores the cursor to the row
+  // above it for xxxxxx: on the wrong row, xxxxxx would overwrite UNIQUE.
+  const rows = await viewing(
+    recordsOf(
+      `${"\r\n".repeat(9_999)}\u001b7\r\n\u001b[10;1HUNIQUE\u001b8xxxxxx${"\r\n".repeat(10_001)}END\r\n`,
+      32,
+    ),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await expect.element(page.getByText(/part 1 of 3$/u)).toBeVisible();
+  // Drawn on from the part before.
+  await field.fill("unique");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  await expect.poll(rows).toContain("UNIQUE");
+  expect(said()).not.toBe("No match");
+  // Drawn anew, after the part before it is read again.
+  await page.getByRole("button", { name: "Later part" }).click();
+  await expect.element(page.getByText(/part 3 of 3$/u)).toBeVisible();
+  await page.getByRole("button", { name: "Earlier part" }).click();
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  await expect.poll(rows).toContain("UNIQUE");
+  await field.fill("unique");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("UNIQUE");
+  expect(said()).not.toBe("No match");
+});
+
 it("keeps the first lines of a long output, and finds both ends", async () => {
   // More lines than the viewer's scrollback holds at once.
   const lines = [

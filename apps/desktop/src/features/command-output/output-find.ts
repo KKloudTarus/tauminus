@@ -44,10 +44,10 @@ function rowText(buffer: IndexBuffer, row: number): string {
   return NOT_ASCII.test(text) ? text.normalize("NFC") : text;
 }
 
-/** The buffer's logical lines, wrapped rows joined. O(rows × cols). */
-function readLines(buffer: IndexBuffer): IndexedLine[] {
+/** The buffer's logical lines from row `top` down, wrapped rows joined. O(rows × cols). */
+function readLines(buffer: IndexBuffer, top: number): IndexedLine[] {
   const lines: IndexedLine[] = [];
-  let at = 0;
+  let at = Math.max(0, top);
   while (at < buffer.length) {
     const start = at;
     const breaks: number[] = [];
@@ -103,15 +103,17 @@ export class OutputFind {
 
   /**
    * The next match of `text`, ignoring case, after `from` (or before it,
-   * `back`), or the first (last) without one, in the part `term` shows.
-   * `"stale"` when another part was drawn before the answer came, and
-   * `"failed"` when the worker could not answer. Reads the part once.
+   * `back`), or the first (last) without one, in the part `term` shows,
+   * which starts on buffer row `top`: the rows above it are the parts
+   * before. `"stale"` when another part was drawn before the answer came,
+   * and `"failed"` when the worker could not answer. Reads the part once.
    */
   async find(
     term: FoundTerminal,
     text: string,
     from: FoundAt | undefined,
     back: boolean,
+    top = 0,
   ): Promise<Found | "stale" | "failed"> {
     const pattern = compileQuery({ term: text, matchCase: false, regex: false });
     if (!pattern || "error" in pattern) return undefined;
@@ -124,7 +126,7 @@ export class OutputFind {
         reset: true,
         dropBefore: 0,
         dropFrom: 0,
-        lines: readLines(buffer),
+        lines: readLines(buffer, top),
       });
       this.#synced = part;
     }
@@ -139,7 +141,7 @@ export class OutputFind {
       id,
       source: pattern.source,
       flags: pattern.flags,
-      from: 0,
+      from: Math.max(0, top),
       fromAt: 0,
       to: Math.max(0, buffer.length - 1),
       toAt: undefined,
