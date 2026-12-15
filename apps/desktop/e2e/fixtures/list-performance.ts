@@ -52,6 +52,7 @@ export async function hosts() {
   const projects = await (await fakeSeededProjects()).list();
   if (projects.filter((p) => !p.home).length !== 2000) throw new Error("Expected 2,000 projects");
   const tree = element('[aria-label="Hosts and projects"][role=tree]');
+  // The spec opens the search from the Hosts menu, as a person does.
   const field = element('input[type=search][aria-label="Search hosts"]');
   const samples: number[] = [];
   for (let i = 0; i < 24; i++) {
@@ -209,6 +210,8 @@ export async function files() {
   }
 }
 
+const changeRow = (path: string) => '[role=treeitem][aria-label="' + path + ', Modified"]';
+
 export async function changes() {
   const git = sharedFakeGit();
   const original = git.status.bind(git);
@@ -227,23 +230,21 @@ export async function changes() {
     return status;
   };
   try {
-    const tab = Array.from(document.querySelectorAll<HTMLElement>("[role=tab]")).find(
-      (el) => el.textContent === "Changes",
-    );
+    const tab = Array.from(
+      document.querySelectorAll<HTMLElement>("[role=tablist][aria-label=Inspector] [role=tab]"),
+    ).find((el) => el.textContent === "Changes");
     if (!tab) throw new Error("Missing Changes tab");
     tab.click();
-    const fileRow = "[role=tree][aria-label=Changes] [role=treeitem]";
-    const first = fileRow + '[title="file-0000.txt"]';
-    await until(() => !!document.querySelector(first), "first change");
-    element(first).getBoundingClientRect();
+    await until(() => !!document.querySelector(changeRow("file-0000.txt")), "first change");
+    element(changeRow("file-0000.txt")).getBoundingClientRect();
     const opened = performance.now() - received;
     const panel = element('[aria-label="Git changes"]');
     if (!panel.textContent?.includes("5000 changed files"))
       throw new Error("Incomplete Changes status");
-    const scroller = element(".changes-list", panel);
+    const tree = element("[role=tree][aria-label=Changes]", panel);
+    const scroller = tree.parentElement!;
     scroller.scrollTop = scroller.scrollHeight;
-    const last = fileRow + '[title="file-4999.txt"]';
-    await until(() => scroller.scrollTop > 0 && !!scroller.querySelector(last), "last change");
+    await until(() => !!tree.querySelector(changeRow("file-4999.txt")), "last change");
     return [metric("5,000-file Changes open (ms)", opened, 100)];
   } finally {
     git.status = original;

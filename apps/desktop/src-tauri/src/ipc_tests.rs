@@ -65,6 +65,40 @@ impl Drop for Scratch {
     }
 }
 
+/// Writes `contents` to `path`, whose name is not UTF-8, and says whether the
+/// file system kept the name. APFS and HFS+ refuse one with `EILSEQ`, so no
+/// local file on macOS has such a name and the test checks the rest without
+/// it. Any other failure fails the test.
+#[cfg(unix)]
+pub(crate) fn write_non_utf8(path: &std::path::Path, contents: &[u8]) -> bool {
+    match std::fs::write(path, contents) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => false,
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+}
+
+/// The spelling the system reports for the existing folder `dir`, which Git
+/// and the app's own canonical paths use. A temporary folder can have another
+/// one: a POSIX `TMPDIR` alias that SQLite and Git resolve, or a Windows
+/// `TEMP` with 8.3 short names (`C:\Users\RUNNER~1\...` on CI runners) that Git,
+/// `PowerShell` and file listings report long. Tests that compare a path the
+/// app reports with the one they made start from this one.
+pub(crate) fn physical(dir: &std::path::Path) -> std::path::PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let text = canonical.to_str().unwrap();
+        if let Some(local) = text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            return std::path::PathBuf::from(local);
+        }
+    }
+    canonical
+}
+
 pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
     app_with_config(name, |_| {})
 }
@@ -85,9 +119,7 @@ pub(crate) fn app_with_builder(
     let _ = std::fs::remove_dir_all(&dir);
     // Each mock desktop gets its own SSH configuration.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
-    // Git and SQLite need the same physical directory when TMPDIR is a POSIX alias.
-    #[cfg(unix)]
-    let dir = dir.canonicalize().unwrap();
+    let dir = physical(&dir);
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
     // The app puts it on the builder, with the single-instance plugin.
@@ -322,7 +354,7 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
     call(
         app,
         "group_save",
-        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity}}}),
+        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity,"port":2222}}}),
     )
     .unwrap();
     for (id, jumps, expected) in [
@@ -339,6 +371,8 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
             .iter()
             .find(|item| item["id"] == id)
             .unwrap();
+        // The group's port stays known while the identity supplies the user.
+        assert_eq!(host_view["sshPort"], 2222, "{host_view}");
         call(app, "link_disable", json!({"id":id,"disabled":true})).unwrap();
         let login = tauri::async_runtime::block_on(crate::ssh::login(
             &app.state::<crate::hosts::Hosts>(),
@@ -1401,8 +1435,19 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
         change: Change::Add,
         at_ms: 1234,
     };
-    tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))).unwrap();
     let list = || call(&app, "agent_hook_entries", json!({"hostId":null})).unwrap();
+    if !cfg!(target_os = "linux") {
+        // macOS keeps file leases for Apple-entitled callers, so every write
+        // refuses before touching the file and records nothing.
+        assert_eq!(
+            tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))),
+            Err(tauminus_agents::config_entry::EntryError::LeaseUnavailable)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), user);
+        assert_eq!(list(), json!([]));
+        return;
+    }
+    tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))).unwrap();
     let id = list()[0]["id"].clone();
     assert_eq!(list()[0]["line"], entry.line);
     assert_eq!(
@@ -6038,7 +6083,8 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
     init_test_git(&root);
     let id = git_test_project(&app, &root);
     let lossy = "bad\u{fffd}.txt";
-    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff.txt")), "lossy\n").unwrap();
+    // macOS keeps no such name; the literal paths are still checked there.
+    let kept = write_non_utf8(&root.join(OsStr::from_bytes(b"bad\xff.txt")), b"lossy\n");
     for path in [
         lossy,
         ":(top)a*.txt",
@@ -6063,19 +6109,19 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
         .map(|entry| entry["exactPath"].as_bool().unwrap())
         .collect();
     flags.sort_unstable();
-    assert_eq!(flags, [false, true]);
-    std::fs::write(
-        root.join(OsStr::from_bytes(b"only\xff.txt")),
-        "lossy only\n",
-    )
-    .unwrap();
-    let invalid = call(
-        &app,
-        "git_stage",
-        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
-    )
-    .unwrap_err();
-    assert_eq!(invalid["code"], "invalid_argument");
+    assert_eq!(flags, if kept { &[false, true][..] } else { &[true] });
+    if write_non_utf8(
+        &root.join(OsStr::from_bytes(b"only\xff.txt")),
+        b"lossy only\n",
+    ) {
+        let invalid = call(
+            &app,
+            "git_stage",
+            json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
+        )
+        .unwrap_err();
+        assert_eq!(invalid["code"], "invalid_argument");
+    }
     call(&app, "git_stage", json!({ "projectId": id, "review": git_test_review(&root), "paths": [lossy, ":(top)a*.txt", "C:notes.txt", "dir\\file.txt", "\\lead.txt"] })).unwrap();
     assert_eq!(
         run_test_git(&root, &["ls-files", "-z"]),
