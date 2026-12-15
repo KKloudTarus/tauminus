@@ -1,6 +1,6 @@
 use crate::Anchor;
 use crate::buffer::{Buffer, EraseMode};
-use crate::cell::{Cell, Occupancy};
+use crate::cell::{Cell, Occupancy, Overflow};
 use crate::charset::Charset;
 use crate::line::{CellBudget, Line};
 use crate::parser::{
@@ -28,6 +28,9 @@ pub(crate) struct Engine {
     primary_buffer: Buffer,
     alternate_buffer: Option<Buffer>,
     budget: Option<Arc<CellBudget>>,
+    /// Combining marks past a cell's inline slots. A reset or a rebuild
+    /// replaces the engine, which frees them with every cell.
+    overflow: Overflow,
     active: ScreenKind,
     scrollback_limit: Option<usize>,
     cursor: Cursor,
@@ -225,6 +228,7 @@ impl Engine {
             primary_buffer,
             alternate_buffer,
             budget,
+            overflow: Overflow::default(),
             active: ScreenKind::Primary,
             scrollback_limit,
             tabs: Tabs::new(cols),
@@ -853,7 +857,10 @@ impl Engine {
             if self.active_buffer()[row].cell_at(col).occupancy() == Occupancy::WideTail {
                 col -= 1;
             }
-            if !self.active_buffer_mut()[row].cells[col].combine(ch) {
+            let mut overflow = std::mem::take(&mut self.overflow);
+            let kept = self.active_buffer_mut()[row].cells[col].combine(ch, &mut overflow);
+            self.overflow = overflow;
+            if !kept {
                 self.checkpoint_available = false;
             }
             observer.dirty(row..row + 1);

@@ -288,6 +288,52 @@ fn feed(emulator: &mut avt::Terminal, pending: &mut String, prefix: &mut Vec<u8>
 mod tests {
     use super::*;
 
+    /// `base`, seven fixed marks, then `eighth` and `ninth`: nine marks, so
+    /// the last two leave the cell's inline slots.
+    fn nine_marks(base: char, eighth: char, ninth: char) -> String {
+        let mut cluster = String::from(base);
+        cluster.extend(('\u{300}'..='\u{306}').chain([eighth, ninth]));
+        cluster
+    }
+
+    fn assert_recovers(history: &mut ScreenHistory, cluster: &str) {
+        history.output(format!("{cluster}!").as_bytes());
+        let checkpoint = history.snapshot().unwrap();
+        let mut restored = avt::Terminal::new(80, 24).unwrap();
+        restored.feed(checkpoint.contents.as_str());
+        let line = restored.screen().line(0).unwrap();
+        assert_eq!(line.cell_at(0).chars().collect::<String>(), cluster);
+        assert_eq!(line.cell_at(1).char(), '!');
+        assert_eq!(restored.cursor().position(), Some((2, 0)));
+    }
+
+    #[test]
+    fn a_session_that_fills_its_mark_store_leaves_other_sessions_recoverable() {
+        let mut busy = ScreenHistory::default();
+        // 112 distinct eighth marks by 64 distinct ninth marks need more
+        // overflow nodes than one terminal may hold.
+        for eighth in '\u{300}'..='\u{36f}' {
+            let row: String = ('\u{300}'..='\u{33f}')
+                .map(|ninth| nine_marks('x', eighth, ninth))
+                .collect();
+            busy.output(format!("{row}\r\n").as_bytes());
+        }
+        assert!(matches!(
+            busy.snapshot(),
+            Err(SessionError::ScreenCheckpointUnavailable)
+        ));
+
+        // A second session, while the first is still open, keeps an unseen
+        // nine-mark cluster and its checkpoint.
+        let mut second = ScreenHistory::default();
+        assert_recovers(&mut second, &nine_marks('y', '\u{20d0}', '\u{20d1}'));
+
+        // Closing the first session frees its marks for the next one.
+        drop(busy);
+        let mut third = ScreenHistory::default();
+        assert_recovers(&mut third, &nine_marks('z', '\u{20d2}', '\u{20d3}'));
+    }
+
     #[test]
     fn combining_cells_survive_a_checkpoint_and_the_following_write() {
         let mut history = ScreenHistory::default();

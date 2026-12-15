@@ -6,14 +6,17 @@
 The screen checkpoint uses the same Unicode 11 widths as the desktop.
 A printed cell retains up to 32 combining scalars alongside its base
 (`MAX_COMBINING_MARKS`). Eight fit in the cell. When a cluster grows past
-them, the last slot holds a plane 15 private use scalar that names a node
-in a process-wide overflow store. Each node keeps one mark and its
-predecessor, so equal clusters share nodes and stay equal, hashable cells.
-Private use scalars have width 1 and are never stored as marks. The store
-holds at most 4096 nodes of 8 bytes and is never emptied, because copies of
-a cell can outlive its terminal. Editing, scrolling and resizing move the
-whole cell. Dumps emit the original scalars and leave untouched trailing
-cells empty. A mark beyond 32, or one that finds the store full, is dropped
+them, the last slot holds a plane 15 or 16 private use scalar that names a
+node in its terminal's own overflow store. Each node keeps one mark and its
+predecessor, so a terminal's equal clusters share nodes; cells with
+overflow compare and hash by the marks they name. Private use scalars have
+width 1 and are never stored as marks. A terminal claims one of 64 slots
+on its first overflow mark and holds at most 2048 nodes of 8 bytes. A reset
+or the end of the terminal frees the slot and its nodes, so one session
+cannot exhaust another's. Cells must not be read after their terminal is
+dropped. Editing, scrolling and resizing move the whole cell. Dumps emit the
+original scalars and leave untouched trailing cells empty. A mark beyond 32,
+or one that finds its terminal's store full or no slot free, is dropped
 and the host declines the checkpoint until RIS.
 
 Checkpoints restore xterm's bracketed paste, focus reporting, mouse tracking
