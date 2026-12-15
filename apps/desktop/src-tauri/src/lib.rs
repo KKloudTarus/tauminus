@@ -4,6 +4,7 @@
 //! Composition root: builds the adapters, hands them to the use cases, and
 //! exposes the use cases to the webview as IPC commands.
 
+mod agent_tokens;
 mod agents;
 #[cfg(feature = "bench-terminal-trace")]
 mod bench_echo;
@@ -53,6 +54,7 @@ mod telnet;
 mod triggers;
 mod update;
 mod vault;
+mod windows_shells;
 mod workspaces;
 mod zmodem;
 
@@ -63,7 +65,10 @@ use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
 };
 use tauminus_domain::{HostPath, OsFamily};
-use tauminus_pty::{LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder};
+use tauminus_pty::{
+    IntegratedPtyLauncher, LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder,
+    ShellIntegration,
+};
 use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector, SshHostFs};
 use tauminus_store::vault::VaultFile;
 use tauminus_store::{
@@ -80,7 +85,7 @@ use tracing_subscriber::{
 macro_rules! registered_commands {
     ($registry:ident) => {
         $registry![
-            commands::session_open,
+            commands::session_open::<tauri::Wry>,
             commands::local_shells,
             device_view::device_view_list,
             device_view::device_view_capture,
@@ -167,23 +172,41 @@ macro_rules! registered_commands {
             projects::project_remove,
             projects::project_move,
             projects::project_move_relative,
+            projects::project_open_folder,
             projects::project_check,
             projects::project_task_worktrees,
             projects::project_create_worktree,
+            projects::project_worktree_setup,
+            projects::project_create_worktree_with_setup,
+            projects::project_orchestrated_create_worktree,
             projects::project_remove_worktree,
+            projects::project_task_status,
+            projects::project_task_port_in_use,
+            projects::project_task_diff,
+            projects::project_task_committed_diff,
+            projects::project_task_committed_file,
+            projects::project_task_branch_action,
+            projects::project_task_conflict_resolution::<tauri::Wry>,
+            projects::project_task_pull_request_text,
             projects::project_forge,
             projects::forge_avatar,
             projects::project_browse,
+            projects::project_choose_local_folder::<tauri::Wry>,
             projects::project_check_path,
             projects::project_connect,
             agents::agent_capabilities,
             hook_entries::agent_hook_entries,
             hook_entries::agent_hook_remove,
-            agents::agent_start,
+            agents::agent_start::<tauri::Wry>,
+            agents::agent_orchestration_active,
+            agents::agent_orchestration_grant,
+            agents::agent_orchestration_revoke,
+            agents::agent_orchestration_end_run,
+            agents::agent_orchestration_spawn_worker,
             agents::agent_host_mode,
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
-            agents::plain::agent_open_plain,
+            agents::plain::agent_open_plain::<tauri::Wry>,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,
@@ -199,8 +222,6 @@ macro_rules! registered_commands {
             guard::guard_helper_status,
             guard::guard_helper_login,
             guard::guard_helper_install,
-            guard::guard_reply,
-            guard::guard_approvals,
             workspaces::workspace_load,
             workspaces::workspace_named_list,
             workspaces::workspace_named_save,
@@ -248,6 +269,7 @@ macro_rules! registered_commands {
             import::hosts_import_from::<tauri::Wry>,
             import::csv_preview::csv_preview::<tauri::Wry>,
             import::csv_preview::moba_preview::<tauri::Wry>,
+            import::csv_preview::putty_preview,
             import::csv_preview::csv_remap,
             import::csv_preview::csv_import_chosen,
             import::csv_preview::csv_discard,
@@ -319,7 +341,6 @@ macro_rules! registered_commands {
             files::transfers_clear_history,
             files::transfers_ack,
             drops::file_drops,
-            hosts::guard_check,
             links::open_link,
             clipboard::clipboard_read_text,
             clipboard::clipboard_write_text,
@@ -343,6 +364,9 @@ macro_rules! registered_commands {
             vault::identity_save,
             vault::identity_delete::<tauri::Wry>,
             ssh::identity_install,
+            agent_tokens::agent_token_review,
+            agent_tokens::agent_token_copy,
+            agent_tokens::agent_token_cancel,
             history::history_record,
             history::history_recent_commands,
             history::history_search,
@@ -406,10 +430,12 @@ macro_rules! registered_commands {
             git::git_unstage,
             git::git_select_commit_tree,
             git::git_commit,
+            git::git_commit_tree_changes,
             git::git_push,
             git::git_rollback,
             git::git_head_message,
             git::git_ignored,
+            git::git_pull_request_text,
             lifecycle::app_lifecycle_status::<tauri::Wry>,
             lifecycle::app_lifecycle_watch,
             lifecycle::app_window_minimize::<tauri::Wry>,
@@ -542,6 +568,12 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
     ));
     let registry = tauminus_domain::settings::Registry::builtin();
     let device = store.clone();
+    let inventories = store.as_ref().ok().map(|state| {
+        Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
+            state,
+        ))) as Arc<dyn tauminus_app::preflight::InventoryStore>
+    });
+    app.manage(preflight::InventoryCache(inventories));
     app.manage(settings::StateDb { store, notice });
     let opened = tauri::async_runtime::block_on(async {
         match device {
@@ -678,6 +710,7 @@ fn manage_projects_unavailable<R: tauri::Runtime>(app: &tauri::App<R>, reason: &
         assignments: None,
         access: None,
     });
+    app.manage(agent_tokens::AgentTokensState(None));
     app.manage(projects::ProjectsState::Unavailable(format!(
         "the saved hosts could not be read: {reason}"
     )));
@@ -774,16 +807,12 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     )));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(
+    manage_guard(app, &saved);
+    manage_agent_tokens(
         app,
-        &saved,
-        &hosts,
-        tauminus_store::SealedGuardAudit::new(
-            vault,
-            Arc::new(tauminus_store::FileGuardEventStore::new(
-                config_dir.join("guard-events"),
-            )),
-        ),
+        vault,
+        Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>,
+        Arc::clone(&hosts),
     );
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
@@ -795,6 +824,29 @@ fn manage_projects<R: tauri::Runtime>(
     app.manage(project_state(opened, &git));
     app.manage(git);
     Some(saved)
+}
+
+/// Agent tokens go to a host only through the reviewed copy and the system
+/// dialog (spec 27-R9). A consent a test managed before `install` stands.
+fn manage_agent_tokens<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    vault: Arc<Vault>,
+    exec: Arc<dyn tauminus_app::ports::HostExec>,
+    hosts: Arc<HostBook>,
+) {
+    app.manage::<agent_tokens::CopyConsentState>(Arc::new(agent_tokens::CopyDialog(
+        app.handle().clone(),
+    )));
+    let consent = Arc::clone(app.state::<agent_tokens::CopyConsentState>().inner());
+    app.manage(agent_tokens::AgentTokensState(Some(Arc::new(
+        tauminus_app::agent_tokens::AgentTokens::new(
+            vault,
+            exec,
+            hosts,
+            consent,
+            Arc::new(rand::random),
+        ),
+    ))));
 }
 
 fn project_state(
@@ -824,19 +876,12 @@ fn project_state(
     }
 }
 
-/// The guard broker and the helper install of the saved hosts. They need the
-/// state database for the install record and the device id, so a build whose
-/// state database did not open has none and says so. Nothing here starts a
-/// broker or writes to a host: the install is a click, and the broker starts
-/// when the launch plan asks for it (`M6-06`).
-fn manage_guard<R: tauri::Runtime>(
-    app: &tauri::App<R>,
-    saved: &Arc<tauminus_app::SshHosts>,
-    hosts: &Arc<HostBook>,
-    audit: tauminus_store::SealedGuardAudit,
-) {
-    // A test's saved hosts, when it manages them, carry the guard too: the
-    // helper status, the install and the broker read them as the agents do.
+/// The helper install of the saved hosts. It needs the state database for the
+/// install record, so a build whose state database did not open has none and
+/// says so. Nothing here writes to a host: the install is a click.
+fn manage_guard<R: tauri::Runtime>(app: &tauri::App<R>, saved: &Arc<tauminus_app::SshHosts>) {
+    // A test's saved hosts, when it manages them, carry the helper too: the
+    // helper status and the install read them as the agents do.
     #[cfg(test)]
     let test_hosts = app
         .try_state::<TestHosts>()
@@ -844,8 +889,7 @@ fn manage_guard<R: tauri::Runtime>(
     #[cfg(test)]
     let saved = test_hosts.as_ref().unwrap_or(saved);
     let state = app.state::<settings::StateDb>().store.clone().ok();
-    let parts = state.and_then(|state| {
-        let device = tauri::async_runtime::block_on(guard::device_id(&state))?;
+    let parts = state.map(|state| {
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
                 new_nonce: rand::random,
@@ -861,43 +905,13 @@ fn manage_guard<R: tauri::Runtime>(
                 records: Arc::new(tauminus_store::guard_records::StateGuardRecords::new(
                     Arc::clone(&state),
                 )),
-                guard: Arc::new(runtime_install::Guard {
-                    book: Arc::clone(hosts),
-                }),
                 clock: Arc::new(tauminus_app::ports::SystemClock),
                 bindings: Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
             },
         );
-        let helpers = Arc::new(helpers);
-        let broker = tauminus_app::guard_broker::GuardBroker::new(
-            tauminus_app::guard_broker::GuardDeps {
-                transport: Arc::new(tauminus_app::SshBroker::new(Arc::clone(saved), &device)),
-                policy: Arc::new(guard::BookPolicy(Arc::clone(hosts))),
-                audit: Arc::new(audit),
-                helper: Arc::clone(&helpers) as Arc<dyn tauminus_app::guard_broker::ExpectedHelper>,
-                jitter: Arc::new(guard::jitter),
-                stable: tauminus_app::guard_broker::STABLE_RUN,
-            },
-            guard::run_seed(),
-        );
-        #[cfg(test)]
-        let broker = app
-            .try_state::<Arc<tauminus_app::guard_broker::GuardBroker>>()
-            .map_or(broker, |fixture| Arc::clone(fixture.inner()));
-        // A policy edit, from any source, reaches every broker that runs: each
-        // reads its host's policy again and writes the snapshot when the
-        // revision is higher, which ends the calls it holds.
-        let mut changes = hosts.changes();
-        let watched = Arc::downgrade(&broker);
-        tauri::async_runtime::spawn(async move {
-            while changes.changed().await.is_ok() {
-                let Some(broker) = watched.upgrade() else {
-                    break;
-                };
-                broker.policy_changed_all();
-            }
-        });
-        Some(Arc::new(guard::Guard::new(broker, helpers)))
+        Arc::new(guard::Guard {
+            installer: Arc::new(helpers),
+        })
     });
     app.manage(guard::GuardState(parts));
 }
@@ -911,13 +925,12 @@ fn manage_host_discovery<R: tauri::Runtime>(
 ) {
     let state_db = app.state::<settings::StateDb>();
     let state_store = state_db.store.as_ref().ok();
-    let preflight = state_store.map(|state| {
+    let cache = app.state::<preflight::InventoryCache>();
+    let preflight = cache.0.as_ref().map(|inventory| {
         (
             Arc::new(tauminus_app::preflight::Preflight::new(
                 Arc::clone(access) as Arc<dyn tauminus_app::ports::HostExec>,
-                Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
-                    state,
-                ))),
+                Arc::clone(inventory),
                 Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
             )),
             Arc::clone(access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -934,7 +947,7 @@ fn manage_host_discovery<R: tauri::Runtime>(
                         saved: Arc::clone(saved),
                         local: Arc::clone(&access.local) as Arc<dyn tauminus_app::ports::HostExec>,
                     }),
-                    Arc::new(runtime_install::Guard {
+                    Arc::new(runtime_install::Labels {
                         book: Arc::clone(hosts),
                     }),
                     Arc::clone(preflight),
@@ -1052,10 +1065,12 @@ fn manage_agents<R: tauri::Runtime>(
         || Arc::new(agents::NoHelperKnown) as Arc<dyn tauminus_app::ports::HelperLocator>,
         |saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::HelperLocator>,
     );
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let helper: Arc<dyn tauminus_app::ports::HelperLocator> = Arc::new(agents::AgentHelpers {
         saved: helper,
         resources: app.path().resource_dir().ok(),
+        #[cfg(windows)]
+        native_image: std::sync::OnceLock::new(),
     });
     let sources = agents::Sources {
         process: saved.map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::ProcessCheck>),
@@ -1070,13 +1085,18 @@ fn manage_agents<R: tauri::Runtime>(
     let sources = test_sources(app, sources);
     let helper = Arc::clone(&sources.helper);
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
-        (Some(saved), Some(preflight)) => Arc::new(
-            tauminus_agents::TmuxAgentRuntime::new(
-                Arc::new(agents::PreflightInventory(preflight)),
-                Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+        (Some(saved), Some(preflight)) => {
+            let inventory: Arc<dyn tauminus_app::ports::AgentInventory> =
+                Arc::new(agents::PreflightInventory(preflight));
+            app.manage(Arc::clone(&inventory));
+            Arc::new(
+                tauminus_agents::TmuxAgentRuntime::new(
+                    inventory,
+                    Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+                )
+                .with_journal(Arc::clone(&helper), watched.clone()),
             )
-            .with_journal(Arc::clone(&helper), watched.clone()),
-        ),
+        }
         _ => Arc::new(agents::Offline(
             "the saved hosts or their checks could not be read".into(),
         )),
@@ -1092,106 +1112,25 @@ fn manage_agents<R: tauri::Runtime>(
         ) as Arc<dyn tauminus_app::ports::AgentRuntime>,
         _ => runtime,
     };
-    // A guarded host asks the guard broker before it starts, and one whose guard
-    // state cannot be read starts nothing.
-    let launch = launch_guard(app);
-    let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match &*app.state::<hosts::Hosts>() {
-        hosts::Hosts::Ready(book) => {
-            let gate = agents::GuardedHostGate::new(
-                runtime,
-                Arc::clone(book) as Arc<dyn agents::HostGuards>,
-            );
-            Arc::new(match &launch {
-                Some(launch) => gate.with_launch(Arc::clone(launch)),
-                None => gate,
-            })
-        }
-        hosts::Hosts::Unavailable(_) => runtime,
-    };
     // What an agent pane shows becomes its status: the screen rules, over the
     // built-in rule sets.
     let screens = Arc::new(tauminus_agents::AgentScreens::new(
         tauminus_agents::rules::RuleBook::built_in(),
         tauri::async_runtime::handle().inner().clone(),
     ));
-    let agent_sessions = Arc::new(tauminus_app::agents::AgentSessions::new(
-        runtime,
-        Arc::clone(sessions),
-        agents::now,
-    ));
-    if let Some(guard) = &app.state::<guard::GuardState>().0 {
-        tauri::async_runtime::spawn(guard.broker.follow_permissions(&agent_sessions));
-    }
-    // The broker of a host stops with the last session that used it.
-    if let Some(launch) = &launch {
-        tauri::async_runtime::spawn(
-            Arc::clone(launch).follow(agent_sessions.subscribe(), Arc::downgrade(&agent_sessions)),
-        );
-    }
-    // Watch host edits so tagging a host guarded (e.g. `prod`) while a
-    // full-access session runs immediately marks it and unregisters its guard
-    // token.
-    if let hosts::Hosts::Ready(book) = &*app.state::<hosts::Hosts>() {
-        let mut changes = book.changes();
-        let book = Arc::clone(book);
-        let watched_sessions = Arc::downgrade(&agent_sessions);
-        let broker = app
-            .state::<guard::GuardState>()
-            .0
-            .as_ref()
-            .map(|guard| Arc::clone(&guard.broker));
-        tauri::async_runtime::spawn(async move {
-            while changes.changed().await.is_ok() {
-                let Some(sessions) = watched_sessions.upgrade() else {
-                    break;
-                };
-                let saved_hosts: std::collections::HashSet<tauminus_domain::HostId> = sessions
-                    .rows()
-                    .into_iter()
-                    .filter_map(|row| match row.key.host {
-                        tauminus_domain::HostRef::Saved(id) => Some(id),
-                        tauminus_domain::HostRef::Local => None,
-                    })
-                    .collect();
-                if saved_hosts.is_empty() {
-                    continue;
-                }
-                let guarded_ids: Vec<tauminus_domain::HostId> = {
-                    let reading = book.reading().await;
-                    saved_hosts
-                        .into_iter()
-                        .filter(|id| reading.guarded(id).unwrap_or(true))
-                        .collect()
-                };
-                for id in guarded_ids {
-                    let tokens =
-                        sessions.host_became_guarded(&tauminus_domain::HostRef::Saved(id.clone()));
-                    if let Some(broker) = &broker {
-                        for token in tokens {
-                            broker.unregister(&id, token.as_str());
-                        }
-                    }
-                }
-            }
-        });
-    }
-    let consent: Arc<dyn agents::FullAccessConsent> = {
-        #[cfg(test)]
-        {
-            app.try_state::<Arc<dyn agents::FullAccessConsent>>()
-                .map_or_else(
-                    || {
-                        Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
-                            as Arc<dyn agents::FullAccessConsent>
-                    },
-                    |c| Arc::clone(&c),
-                )
-        }
-        #[cfg(not(test))]
-        {
-            Arc::new(agents::DialogFullAccessConsent(app.handle().clone()))
-        }
-    };
+    let agent_sessions = Arc::new(
+        tauminus_app::agents::AgentSessions::new(runtime, Arc::clone(sessions), agents::now)
+            .with_recordings(
+                app.state::<Arc<tauminus_app::recording::Recordings>>()
+                    .inner(),
+            ),
+    );
+    let consent: Arc<dyn agents::AgentConsent> =
+        Arc::new(agents::DialogAgentConsent(app.handle().clone()));
+    #[cfg(test)]
+    let consent = app
+        .try_state::<Arc<dyn agents::AgentConsent>>()
+        .map_or(consent, |injected| Arc::clone(&injected));
     let state_store = app
         .state::<settings::StateDb>()
         .store
@@ -1199,25 +1138,10 @@ fn manage_agents<R: tauri::Runtime>(
         .ok()
         .cloned();
     app.manage(
-        agents::AgentsState::new(agent_sessions, screens, sources, launch)
+        agents::AgentsState::new(agent_sessions, screens, sources)
             .with_consent(consent)
             .with_state_store(state_store),
     );
-}
-
-/// What a launch on a guarded host asks of the guard broker. `None` for a build
-/// without the guard (the state database did not open) or without saved links.
-/// Each CLI's admission is decided only after the broker reports readiness.
-fn launch_guard<R: tauri::Runtime>(
-    app: &tauri::App<R>,
-) -> Option<Arc<tauminus_app::guard_broker::LaunchGuard>> {
-    let broker = Arc::clone(&app.state::<guard::GuardState>().0.as_ref()?.broker);
-    let links = Arc::clone(&*app.try_state::<Arc<host_links::SavedLinks>>()?);
-    Some(tauminus_app::guard_broker::LaunchGuard::new(
-        broker,
-        links,
-        guard::hook_in_plan,
-    ))
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
@@ -1229,6 +1153,21 @@ fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<S
         sessions,
         settings_book,
     )));
+}
+
+/// The cloud services, and the expiry of the machines they launched.
+fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
+    app.manage(cloud::Cloud::new(tauminus_cloud::Clis::new()));
+    app.manage(cloud::managed::Managed::configured(
+        config_dir.join("managed-worktree-machines"),
+    ));
+    app.manage(cloud::azure::Azure::new(
+        config_dir,
+        tauminus_cloud::Clis::new(),
+    ));
+    let machines = cloud::machines::Machines::new(config_dir, tauminus_cloud::Clis::new());
+    machines.start_expiry();
+    app.manage(machines);
 }
 
 /// Builds every adapter and use case and hands them to Tauri as state. The
@@ -1249,26 +1188,24 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         .set_transfer_host(Arc::clone(&transfers) as Arc<dyn tauminus_app::ports::TransferHost>);
     app.manage(transfers);
     app.manage(zmodem::Choosing::default());
-    app.manage(cloud::Cloud::new(tauminus_cloud::Clis::new()));
-    app.manage(cloud::managed::Managed::configured(
-        config_dir.join("managed-worktree-machines"),
-    ));
-    app.manage(cloud::azure::Azure::new(
-        &config_dir,
-        tauminus_cloud::Clis::new(),
-    ));
-    let machines = cloud::machines::Machines::new(&config_dir, tauminus_cloud::Clis::new());
-    machines.start_expiry();
-    app.manage(machines);
+    manage_cloud(app, &config_dir);
     app.manage(zmodem::ReceiveRoot(
         downloads
             .or_else(|| home.as_ref().map(|home| home.join("Downloads")))
             .unwrap_or_else(|| config_dir.join("received"))
             .join("Tauminus"),
     ));
+    app.manage(windows_shells::WindowsShells::new(Arc::new(
+        NativeShellFinder,
+    )));
     app.manage(
-        LocalShells::new(Arc::new(NativePtyLauncher), Arc::clone(&sessions))
-            .with_finder(Arc::new(NativeShellFinder)),
+        LocalShells::new(
+            Arc::new(IntegratedPtyLauncher::new(ShellIntegration::new(
+                local_data_dir.join("shell-integration"),
+            ))),
+            Arc::clone(&sessions),
+        )
+        .with_finder(Arc::new(NativeShellFinder)),
     );
     app.manage(Arc::new(ssh::PromptBroker::default()));
     app.manage(clipboard::Clipboard::default());
@@ -1324,8 +1261,6 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         home.as_deref(),
         Arc::clone(&connections),
     );
-    // The links come first: a launch on a guarded host keys its broker by the
-    // incarnation of the host's link.
     host_links::manage(app, connections, Arc::clone(&vault), saved_access.clone());
     manage_agents(app, &sessions, saved_access.as_ref());
     app.manage(vault);
@@ -1509,7 +1444,6 @@ fn manage_sync<R: tauri::Runtime>(
     };
     let state = sync::SyncState::new(service);
     sync::schedule(&state);
-    app.manage(lifecycle::LifecycleState::default());
     app.manage(state);
     saved
 }
@@ -1573,7 +1507,9 @@ fn init_logging() {
 pub fn run() -> anyhow::Result<()> {
     init_logging();
 
-    let app = ipc_bounds::configure(tauri::Builder::default());
+    // First, as the plugin asks: a second launch hands over to this process and
+    // exits before it opens state.db, which only one process may hold.
+    let app = ipc_bounds::configure(lifecycle::single_instance(tauri::Builder::default()));
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
@@ -1589,6 +1525,15 @@ pub fn run() -> anyhow::Result<()> {
         .setup(|app| {
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
+            // Before anything in the data folder is opened: another desktop
+            // session of this account can run a Tauminus the single-instance
+            // plugin cannot reach.
+            if !lifecycle::take_data_folder(app.handle(), &paths.config_dir) {
+                return Ok(());
+            }
+            // Only now: a page is what reaches the app's state, so a launch
+            // refused above has none.
+            lifecycle::open_main_window(app)?;
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());
@@ -1603,7 +1548,6 @@ pub fn run() -> anyhow::Result<()> {
                 .set_show(Box::new(move |title, body, sound| {
                     notices::activity::native(&notifier, &title, &body, sound)
                         .show()
-                        .map(|_| ())
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {

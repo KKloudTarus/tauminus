@@ -16,6 +16,8 @@ use tauri::{App, Manager as _};
 use super::{Scratch, SecretFlowCanaries, app_with_builder, attach_terminal, call};
 
 #[cfg(unix)]
+mod agent_timeline;
+#[cfg(unix)]
 mod snippet;
 
 const PRIVATE: &str = "fixture-228-private-playback-input";
@@ -47,10 +49,15 @@ fn recording_app_with(
 
 fn cast_output(app: &App<MockRuntime>, chunks: &Chunks, callback: u32) -> String {
     let mut bytes = Vec::new();
+    let mut ended = false;
     for (id, chunk) in chunks.try_iter() {
         assert_eq!(id, callback);
-        bytes.extend(chunk.expect("recording_read must send raw bytes"));
+        assert!(!ended, "recording data followed the end marker");
+        let chunk = chunk.expect("recording_read must send raw bytes");
+        ended = chunk.is_empty();
+        bytes.extend(chunk);
     }
+    assert!(ended, "recording_read must end the ordered channel");
     app.state::<SecretFlowCanaries>()
         .check("recording_read", &bytes);
     let cast = std::str::from_utf8(&bytes).unwrap();

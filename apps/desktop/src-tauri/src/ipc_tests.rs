@@ -16,10 +16,12 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, invoke_handler};
 
+mod agent_tokens;
 mod broadcast;
 #[cfg(target_os = "linux")]
 mod clipboard;
 mod diff_note_delivery;
+#[cfg(target_os = "linux")]
 #[cfg(target_os = "linux")]
 mod git_sync;
 mod herdr_attach;
@@ -35,17 +37,66 @@ mod s3_sync;
 mod saved_host_status;
 #[cfg(target_os = "linux")]
 mod session_discovery;
+// The owned loopback sshd and key generator the M3/M4 transport tests use,
+// loaded once for every command test that needs a real server.
+#[cfg(target_os = "linux")]
+#[path = "../../../../crates/tauminus-ssh/tests/support/mod.rs"]
+mod sshd;
 mod status_subscriptions;
 mod task_worktrees;
 mod transfer_recovery;
 mod workbench;
 
-pub(crate) struct Scratch(std::path::PathBuf);
+/// A scratch folder, removed when dropped. For a mock desktop it also holds the
+/// desktop's command history and waits for its background open and prune first: SQLCipher
+/// frees its state in an exit handler, and a test process that exits while a blocking
+/// thread is inside it dies with SIGSEGV after its assertions.
+pub(crate) struct Scratch(
+    std::path::PathBuf,
+    Option<Arc<tauminus_app::history::History>>,
+);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if let Some(history) = self.1.take() {
+            tauri::async_runtime::block_on(history.settle());
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Writes `contents` to `path`, whose name is not UTF-8, and says whether the
+/// file system kept the name. APFS and HFS+ refuse one with `EILSEQ`, so no
+/// local file on macOS has such a name and the test checks the rest without
+/// it. Any other failure fails the test.
+#[cfg(unix)]
+pub(crate) fn write_non_utf8(path: &std::path::Path, contents: &[u8]) -> bool {
+    match std::fs::write(path, contents) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => false,
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+}
+
+/// The spelling the system reports for the existing folder `dir`, which Git
+/// and the app's own canonical paths use. A temporary folder can have another
+/// one: a POSIX `TMPDIR` alias that SQLite and Git resolve, or a Windows
+/// `TEMP` with 8.3 short names (`C:\Users\RUNNER~1\...` on CI runners) that Git,
+/// `PowerShell` and file listings report long. Tests that compare a path the
+/// app reports with the one they made start from this one.
+pub(crate) fn physical(dir: &std::path::Path) -> std::path::PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let text = canonical.to_str().unwrap();
+        if let Some(local) = text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            return std::path::PathBuf::from(local);
+        }
+    }
+    canonical
 }
 
 pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
@@ -68,19 +119,21 @@ pub(crate) fn app_with_builder(
     let _ = std::fs::remove_dir_all(&dir);
     // Each mock desktop gets its own SSH configuration.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
-    // Git and SQLite need the same physical directory when TMPDIR is a POSIX alias.
-    #[cfg(unix)]
-    let dir = dir.canonicalize().unwrap();
+    let dir = physical(&dir);
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
+    // The app puts it on the builder, with the single-instance plugin.
     let app = builder
+        .manage(crate::lifecycle::LifecycleState::default())
         .invoke_handler(crate::bounded_invoke_handler(invoke_handler()))
         .build(mock_context(noop_assets()))
         .unwrap();
     // In place of the system's dialog, which the mock runtime has not.
     let consent = Arc::new(TestConsent::default());
     tauri::Manager::manage(&app, Arc::clone(&consent));
-    tauri::Manager::manage::<crate::secrets::Consent>(&app, consent);
+    tauri::Manager::manage::<crate::secrets::Consent>(&app, consent.clone());
+    // The agent token copy asks the same test dialog.
+    tauri::Manager::manage::<crate::agent_tokens::CopyConsentState>(&app, consent);
     // The system ssh reads the OS user's home even when the mock desktop has another home.
     let home = dir.join("home");
     app.manage(crate::hosts::SshConfig(Some(
@@ -96,7 +149,10 @@ pub(crate) fn app_with_builder(
             downloads: Some(dir.join("downloads")),
         },
     );
-    (app, Scratch(dir))
+    let history = app
+        .try_state::<Arc<tauminus_app::history::History>>()
+        .map(|history| Arc::clone(history.inner()));
+    (app, Scratch(dir, history))
 }
 
 #[test]
@@ -298,7 +354,7 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
     call(
         app,
         "group_save",
-        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity}}}),
+        json!({"group":{"id":"vault-group","name":"Vault group","settings":{"identity":identity,"port":2222}}}),
     )
     .unwrap();
     for (id, jumps, expected) in [
@@ -315,6 +371,8 @@ fn check_vault_user_and_jumps(app: &App<tauri::test::MockRuntime>, local: Option
             .iter()
             .find(|item| item["id"] == id)
             .unwrap();
+        // The group's port stays known while the identity supplies the user.
+        assert_eq!(host_view["sshPort"], 2222, "{host_view}");
         call(app, "link_disable", json!({"id":id,"disabled":true})).unwrap();
         let login = tauri::async_runtime::block_on(crate::ssh::login(
             &app.state::<crate::hosts::Hosts>(),
@@ -522,6 +580,12 @@ fn history_storage_returns_the_configured_directory_after_install() {
 struct TestConsent {
     allow: std::sync::atomic::AtomicBool,
     asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl tauminus_app::agent_tokens::CopyConsent for TestConsent {
+    fn confirm(&self, question: String) -> tauminus_app::ports::BoxFuture<'_, bool> {
+        crate::secrets::ReferenceConsent::approve(self, question)
+    }
 }
 
 impl crate::secrets::ReferenceConsent for TestConsent {
@@ -1340,7 +1404,12 @@ fn chosen_ssh_alias_reaches_the_saved_book_without_the_vault_credentials() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one hook through install, refused removals and a final removal"
+)]
 fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
+    use std::os::unix::fs::PermissionsExt as _;
     use tauminus_agents::config_entry::{Answer, Change, ConfigEntry, Consent};
     use tauminus_domain::{HostRef, agent_launch::AgentCli};
     let Some((app, dir)) = app_with_saved_credentials(
@@ -1366,8 +1435,19 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
         change: Change::Add,
         at_ms: 1234,
     };
-    tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))).unwrap();
     let list = || call(&app, "agent_hook_entries", json!({"hostId":null})).unwrap();
+    if !cfg!(target_os = "linux") {
+        // macOS keeps file leases for Apple-entitled callers, so every write
+        // refuses before touching the file and records nothing.
+        assert_eq!(
+            tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))),
+            Err(tauminus_agents::config_entry::EntryError::LeaseUnavailable)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), user);
+        assert_eq!(list(), json!([]));
+        return;
+    }
+    tauri::async_runtime::block_on(service.add(&HostRef::Local, &entry, Some(&consent))).unwrap();
     let id = list()[0]["id"].clone();
     assert_eq!(list()[0]["line"], entry.line);
     assert_eq!(
@@ -1390,7 +1470,6 @@ fn settings_removes_only_a_registered_hook_through_the_actual_local_adapter() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), ambiguous);
     assert_eq!(list().as_array().unwrap().len(), 1);
     std::fs::write(&file, format!("{original}later = user")).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
     let held = file.with_extension("held");
     std::fs::rename(&file, &held).unwrap();
@@ -1525,7 +1604,6 @@ fn a_deleted_host_takes_its_guard_helper_noexec_mark_with_it() {
 
 #[test]
 fn fresh_shell_resolves_inherited_and_pinned_startup_against_the_selected_body() {
-    use std::io::Write as _;
     fn legacy(body: Option<&str>) -> Vec<u8> {
         let entries: Vec<_> = body
             .into_iter()
@@ -1542,6 +1620,7 @@ fn fresh_shell_resolves_inherited_and_pinned_startup_against_the_selected_body()
     let read = || call(&app, "host_startup", json!({"host":"remote"})).unwrap();
     #[cfg(unix)]
     let shell = |text: &str| {
+        use std::io::Write as _;
         use std::process::{Command, Stdio};
         let mut child = Command::new("/bin/sh")
             .stdin(Stdio::piped())
@@ -1824,6 +1903,256 @@ fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_blocked_windows_path_scan_is_shared_and_leaves_the_validated_profile_usable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tauminus_app::ports::{FoundShell, ShellFinder};
+    use tauminus_app::state::InventoryCacheRecord;
+
+    struct Blocked {
+        calls: AtomicUsize,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ShellFinder for Blocked {
+        fn shells(&self) -> Vec<FoundShell> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.release.lock().unwrap().recv();
+            Vec::new()
+        }
+    }
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let finder = Arc::new(Blocked {
+        calls: AtomicUsize::new(0),
+        release: std::sync::Mutex::new(wait),
+    });
+    let builder = mock_builder().manage(crate::windows_shells::WindowsShells::new(finder.clone()));
+    let (app, _dir) = app_with_builder("blocked-windows-shell-discovery", |_| {}, builder);
+    let cmd = std::env::var("ComSpec").unwrap();
+    let stored = json!({"version":1,"default_shell":null,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd.exe","path":cmd,"version":null,"signed_in":"unknown","login":true,"args":[]
+        }]
+    }]});
+    let state = app.state::<crate::settings::StateDb>();
+    tauri::async_runtime::block_on(state.store.as_ref().unwrap().put_inventory(
+        "local".into(),
+        InventoryCacheRecord {
+            payload: stored.to_string(),
+            fetched_ms: 1,
+        },
+    ))
+    .unwrap();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let offered = call(&app, "local_shells", json!({})).unwrap();
+        // Allow for the scheduler and mock IPC around the 500 ms discovery deadline.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "list took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(offered[0]["path"], cmd);
+        assert_eq!(offered[0]["default"], true);
+    }
+    let started = Instant::now();
+    let id = call(
+        &app,
+        "session_open",
+        json!({
+            "project":"home","shell":null,"size":{"cols":80,"rows":24},
+            "onOutput":"__CHANNEL__:11","onExit":"__CHANNEL__:12"
+        }),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "open took {:?}",
+        started.elapsed()
+    );
+    call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
+    call(&app, "session_close", json!({"id":id})).unwrap();
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    drop(release);
+}
+
+#[cfg(windows)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "says which shell the Windows runner started, for a failure to read"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one project whose sibling shells are started and checked in turn"
+)]
+fn local_siblings_start_the_same_windows_shell_in_the_project_after_preflight() {
+    use tauminus_app::ports::{FoundShell, ShellFinder};
+    use tauminus_app::state::InventoryCacheRecord;
+    use tauminus_pty::NativeShellFinder;
+
+    struct DelayedOptional {
+        native_path: std::sync::OnceLock<String>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ShellFinder for DelayedOptional {
+        fn shells(&self) -> Vec<FoundShell> {
+            let mut result = Vec::new();
+            self.visit_shells(&mut |shell| result.push(shell));
+            result
+        }
+        fn visit_shells(&self, found: &mut dyn FnMut(FoundShell)) {
+            NativeShellFinder.visit_shells(&mut |shell| {
+                let first = shell.default;
+                if first {
+                    self.native_path.get_or_init(|| shell.path.clone());
+                }
+                found(shell);
+                if first {
+                    // The native default was verified. Keep optional PATH enumeration open.
+                    let _ = self
+                        .release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(45));
+                }
+            });
+        }
+    }
+    let (release, wait) = std::sync::mpsc::channel();
+    let finder = Arc::new(DelayedOptional {
+        native_path: std::sync::OnceLock::new(),
+        release: std::sync::Mutex::new(wait),
+    });
+    let builder = mock_builder().manage(crate::windows_shells::WindowsShells::new(finder.clone()));
+    let (app, dir) = app_with_builder("windows-split-shell", |_| {}, builder);
+    let project = dir.0.join("local project");
+    std::fs::create_dir(&project).unwrap();
+    let added = call(&app, "project_add", json!({"input": {"path": project}})).unwrap();
+    let project_id = &added["added"]["id"];
+    let list = || call(&app, "local_shells", json!({})).unwrap();
+    let open = |shell: Option<&str>, folder: Option<&std::path::Path>| {
+        let id = call(
+            &app,
+            "session_open",
+            json!({
+                "project": project_id, "folder": folder, "size": {"cols": 100, "rows": 30}, "shell": shell,
+                "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
+            }),
+        )
+        .unwrap();
+        // ConPTY waits for the cursor report that xterm.js sends on startup.
+        call(&app, "session_write", json!({"id":id,"data":"\u{1b}[1;1R"})).unwrap();
+        id
+    };
+    let original = open(None, None);
+    let native = finder
+        .native_path
+        .get()
+        .expect("the native default was published")
+        .clone();
+    let name = std::path::Path::new(&native)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+
+    let cmd = std::env::var("ComSpec").unwrap();
+    let stored = json!({"version":1,"default_shell":null,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd.exe","path":cmd,"version":null,"signed_in":"unknown","login":true,"args":[]
+        }]
+    }]});
+    let state = app.state::<crate::settings::StateDb>();
+    tauri::async_runtime::block_on(state.store.as_ref().unwrap().put_inventory(
+        "local".into(),
+        InventoryCacheRecord {
+            payload: stored.to_string(),
+            fetched_ms: 1,
+        },
+    ))
+    .unwrap();
+    let inventory = call(&app, "inventory_get", json!({"hostId": null})).unwrap();
+    assert_eq!(inventory["probes"][0]["data"][0]["login"], true);
+    let offered = list();
+    assert!(
+        offered[0]["path"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case(&native)
+    );
+    assert_eq!(offered[0]["default"], true);
+
+    let right = open(None, None);
+    let down = open(None, None);
+    let restored = open(None, Some(&project));
+    let saved = call(
+        &app,
+        "host_default_shell_set",
+        json!({"hostId":null,"path":cmd}),
+    )
+    .unwrap();
+    assert_eq!(saved["defaultShell"], cmd);
+    let configured = open(None, None);
+    let selected = open(Some(&native), None);
+    let cleared = call(
+        &app,
+        "host_default_shell_set",
+        json!({"hostId":null,"path":null}),
+    )
+    .unwrap();
+    assert!(cleared["defaultShell"].is_null());
+    let automatic = open(None, None);
+    for (id, marker, expected) in [
+        (&original, "original", name.as_str()),
+        (&right, "right", name.as_str()),
+        (&down, "down", name.as_str()),
+        (&restored, "restored", name.as_str()),
+        (&selected, "selected", name.as_str()),
+        (&configured, "configured", "cmd"),
+        (&automatic, "automatic", name.as_str()),
+    ] {
+        let command = if expected == "cmd" {
+            format!("echo %COMSPEC%>{marker}\r")
+        } else {
+            format!(
+                "'{{0}} {{1}}' -f (Get-Process -Id $PID).ProcessName,$PSVersionTable.PSVersion | Set-Content -Encoding ascii {marker}\r"
+            )
+        };
+        call(&app, "session_write", json!({"id":id,"data":command})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let path = project.join(marker);
+        let actual = loop {
+            if let Ok(actual) = std::fs::read_to_string(&path)
+                && !actual.trim().is_empty()
+            {
+                break actual;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{expected} did not write {path:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let actual = actual.trim();
+        eprintln!("{marker} in {} reported {actual}", project.display());
+        if expected == "cmd" {
+            assert!(actual.eq_ignore_ascii_case(&cmd), "{actual}");
+        } else {
+            let (process, _version) = actual.split_once(' ').unwrap();
+            assert!(process.eq_ignore_ascii_case(expected), "{actual}");
+        }
+        call(&app, "session_close", json!({"id": id})).unwrap();
+    }
+    drop(release);
+}
+
 #[test]
 fn an_unreadable_inventory_never_blocks_a_local_terminal_launch() {
     use tauminus_app::state::InventoryCacheRecord;
@@ -1842,7 +2171,14 @@ fn an_unreadable_inventory_never_blocks_a_local_terminal_launch() {
             },
         ))
         .unwrap();
-        // Only the inventory command reports the damaged document.
+        // Clearing a preference must not overwrite a document this build cannot read.
+        let clear = call(
+            &app,
+            "host_default_shell_set",
+            json!({"hostId":null,"path":null}),
+        )
+        .unwrap_err();
+        assert_eq!(clear["code"], "store_failed");
         let inventory = call(&app, "inventory_get", json!({"hostId": null})).unwrap_err();
         assert_eq!(inventory["code"], "store_failed", "{name}: {inventory}");
         // The launcher still lists shells, from the native discovery.
@@ -2027,13 +2363,105 @@ fn host_test_refuses_what_it_cannot_try_before_connecting_and_saves_nothing() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "says which shell the Windows runner started, for a failure to read"
+)]
+fn home_opens_its_saved_local_shell_when_the_host_file_is_unreadable() {
+    use tauminus_app::state::{InventoryCacheRecord, StateStore};
+
+    let cmd = std::env::var("ComSpec").unwrap();
+    let payload = json!({"version":1,"default_shell":cmd,"probes":[{
+        "group":"shells","status":"found","reason":null,"checked_ms":1,"data":[{
+            "name":"cmd","path":cmd,"version":null,"signed_in":"unknown","login":false,"args":[]
+        }]
+    }]})
+    .to_string();
+    let (app, scratch) = app_with_config("home-shell-broken-hosts", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        std::fs::write(config.join("hosts.json"), b"{ not json").unwrap();
+        let db = tauminus_store::state::SqliteStateStore::open(config)
+            .unwrap()
+            .store;
+        tauri::async_runtime::block_on(db.put_inventory(
+            "local".into(),
+            InventoryCacheRecord {
+                payload: payload.clone(),
+                fetched_ms: 1,
+            },
+        ))
+        .unwrap();
+    });
+    assert_eq!(
+        call(&app, "hosts_list", json!({})).unwrap_err()["code"],
+        "store_failed"
+    );
+    let listed = call(&app, "local_shells", json!({})).unwrap();
+    assert_eq!(listed[0]["path"], cmd);
+    assert_eq!(listed[0]["default"], true);
+    let id = call(
+        &app,
+        "session_open",
+        json!({
+            "project":"home","shell":null,"size":{"cols":80,"rows":24},
+            "onOutput":"__CHANNEL__:1","onExit":"__CHANNEL__:2"
+        }),
+    )
+    .unwrap();
+    call(
+        &app,
+        "session_write",
+        json!({"id":id, "data":"\u{1b}[1;1R"}),
+    )
+    .unwrap();
+    let marker = scratch.0.join("home-shell.txt");
+    call(
+        &app,
+        "session_write",
+        json!({"id":id, "data":format!("echo %COMSPEC%>\"{}\"\r",marker.display())}),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Ok(actual) = std::fs::read_to_string(&marker)
+            && actual.trim().eq_ignore_ascii_case(&cmd)
+        {
+            eprintln!("Home with unreadable hosts.json reported {}", actual.trim());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Home CMD did not write {marker:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    call(&app, "session_close", json!({"id":id})).unwrap();
+    let state = app.state::<crate::settings::StateDb>();
+    let retained =
+        tauri::async_runtime::block_on(state.store.as_ref().unwrap().inventory("local".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(retained.payload, payload);
+    assert_eq!(retained.fetched_ms, 1);
+    assert_eq!(
+        std::fs::read(scratch.0.join("config/hosts.json")).unwrap(),
+        b"{ not json"
+    );
+}
+
 #[test]
 fn an_unreadable_host_file_is_reported_and_left_alone() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-broken-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::write(dir.join("config/hosts.json"), "{ not json").unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
@@ -2081,7 +2509,7 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
         ]}"#,
     )
     .unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
@@ -2312,26 +2740,13 @@ fn share_a_host(a: &App<tauri::test::MockRuntime>, target: &Value) -> String {
     host
 }
 
-/// What an open session on a host waiting for review gets: the guard on,
-/// and no history.
+/// What an open session on a host waiting for review gets: no history.
 fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
-    // An open session on it keeps the safe values until then: the guard
-    // on, and no history.
+    // An open session on it keeps the safe values until then: no history.
     let duplicate = call(b, "host_duplicate", json!({"id": host})).unwrap_err();
     assert_eq!(duplicate["code"], "needs_review", "{duplicate}");
     let hosts = call(b, "hosts_list", json!({})).unwrap();
     assert_eq!(hosts["hosts"].as_array().unwrap().len(), 1);
-    let verdict = call(
-        b,
-        "guard_check",
-        json!({"id": host, "lines": ["rm -rf /srv"]}),
-    )
-    .unwrap();
-    assert_eq!(
-        verdict["findings"].as_array().unwrap().len(),
-        1,
-        "{verdict}"
-    );
     let recorded = call(
         b,
         "history_record",
@@ -2376,6 +2791,10 @@ fn project_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str)
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two synced devices followed through one review"
+)]
 fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     const REJECTED: &str = "fixture-228-rejected-sync-passphrase";
     let canaries = SecretFlowCanaries(vec![
@@ -2392,7 +2811,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     let shared = std::env::temp_dir().join(format!("tauminus-ipc-shared-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     std::fs::create_dir_all(&shared).unwrap();
-    let _shared = Scratch(shared.clone());
+    let _shared = Scratch(shared.clone(), None);
     let target = json!({"kind": "folder", "address": shared.to_string_lossy()});
     for app in [&a, &b] {
         app.manage(canaries.clone());
@@ -2461,13 +2880,6 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
         json!({"seen": [{"host": host, "fingerprint": review["fingerprint"]}]}),
     );
     assert_eq!(stale.unwrap(), json!([]));
-    let verdict = call(
-        &b,
-        "guard_check",
-        json!({"id": host, "lines": ["rm -rf /srv"]}),
-    )
-    .unwrap();
-    assert_eq!(verdict["findings"], json!([]), "not a prod host");
     // The user's own edit after accepting is no change to review.
     call(
         &b,
@@ -2528,12 +2940,6 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     check().unwrap();
     check().unwrap();
     let publish = tauminus_app::SaveGate::admission(&pending);
-    let marks = b
-        .state::<crate::hosts::Hosts>()
-        .book()
-        .unwrap()
-        .policy_marks();
-    let guard_before = marks.revision(&id);
     let snippet = call(&a, "snippets_list", json!({})).unwrap()[0]["id"].clone();
     call(
         &a,
@@ -2548,7 +2954,6 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
         page["reviews"][0]["startup"], "",
         "the old selection never approves the edited body"
     );
-    assert_eq!(marks.revision(&id), guard_before);
     assert!(
         publish().is_err(),
         "a pending save must honour the new review"
@@ -2595,12 +3000,16 @@ fn check_shared_identity_delivery(
     let canaries = device.state::<SecretFlowCanaries>();
     for name in objects {
         let bytes = folder.get(&name, MAX_OBJECT).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, Vec::<u8>::new());
         canaries.check(&name, &bytes);
     }
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two synced devices followed through one review"
+)]
 fn a_shared_identity_syncs_and_its_change_waits_for_review() {
     const FIRST_PASSWORD: &str = "fixture-228-shared-login-initial";
     const NEXT_PASSWORD: &str = "fixture-228-shared-login-replacement";
@@ -2620,7 +3029,7 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
     let shared = std::env::temp_dir().join(format!("tauminus-ipc-ids-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     std::fs::create_dir_all(&shared).unwrap();
-    let _shared = Scratch(shared.clone());
+    let _shared = Scratch(shared.clone(), None);
     let target = json!({"kind": "folder", "address": shared.to_string_lossy()});
     for (device, password) in [(&a, SYNC_MASTER_A), (&b, SYNC_MASTER_B)] {
         assert!(device.manage(canaries.clone()));
@@ -2892,7 +3301,7 @@ fn shared_settings_syncs_through_the_vault_and_holds_clipboard_access_for_review
         .unwrap();
     let answer = json!({"id": conflict["id"], "useRemote": true});
     let after = call(&b, "sync_resolve", answer.clone()).unwrap();
-    assert!(after["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(after["conflicts"].as_array().unwrap(), &Vec::<Value>::new());
     assert!(call(&b, "sync_resolve", answer).is_err());
     let list = call(&b, "settings_list", json!({})).unwrap();
     assert_eq!(
@@ -3146,6 +3555,7 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
 
     let dir = Scratch(
         std::env::temp_dir().join(format!("tauminus-300-ssh-project-{}", std::process::id())),
+        None,
     );
     let config = dir.0.join("config");
     std::fs::create_dir_all(&config).unwrap();
@@ -3242,7 +3652,7 @@ fn home_opens_a_shell_when_the_projects_cannot_be_read() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::write(dir.join("config/projects.json"), "{ not json").unwrap();
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = projects_with(&dir, Some(dir.join("home")));
     assert!(matches!(
         &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
@@ -3265,7 +3675,7 @@ fn home_opens_a_shell_when_the_projects_cannot_be_read() {
 fn home_opens_a_shell_when_no_home_folder_is_known() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-nohome-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let _cleanup = Scratch(dir.clone());
+    let _cleanup = Scratch(dir.clone(), None);
     let app = projects_with(&dir, None);
     assert!(matches!(
         &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
@@ -3468,7 +3878,7 @@ fn unreadable_settings_turn_avatars_off() {
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     std::fs::write(dir.join("config/settings.json"), "{ not json").unwrap();
-    let scratch = Scratch(dir.clone());
+    let scratch = Scratch(dir.clone(), None);
     let app = mock_builder()
         .invoke_handler(invoke_handler())
         .build(mock_context(noop_assets()))
@@ -3809,19 +4219,16 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
 }
 
 #[test]
-fn project_order_syncs_to_disk_after_a_host_policy_revision_advances() {
-    use tauminus_app::ports::{HostStore, ProjectStore};
-    use tauminus_domain::{HostId, PolicyRevision};
-    use tauminus_store::{JsonHostStore, JsonProjectStore};
+fn project_order_syncs_to_disk_after_a_local_host_edit() {
+    use tauminus_app::ports::ProjectStore;
+    use tauminus_store::JsonProjectStore;
 
-    if sync_pair_canaries()
-        .checked_child(project_order_syncs_to_disk_after_a_host_policy_revision_advances)
-    {
+    if sync_pair_canaries().checked_child(project_order_syncs_to_disk_after_a_local_host_edit) {
         return;
     }
     let (a, _dir_a, b, dir_b) = synced_project_pair("project-policy-rev");
 
-    // Advance the saved host's local guard policy revision on receiving device B.
+    // Edit a saved host on receiving device B.
     call(
         &b,
         "host_save",
@@ -3835,19 +4242,9 @@ fn project_order_syncs_to_disk_after_a_host_policy_revision_advances() {
         }),
     )
     .unwrap();
-    let (hosts_b, _) = tauri::async_runtime::block_on(
-        JsonHostStore::new(dir_b.0.join("config/hosts.json")).load(),
-    )
-    .unwrap();
-    assert!(
-        hosts_b
-            .policy_revision(&HostId::parse("saved").unwrap())
-            .unwrap()
-            > PolicyRevision::FIRST
-    );
 
     // Reorder projects on device A, sync A, then sync B: B must save and adopt the new project
-    // order rather than retrying to Busy because of its device-local host policy revision.
+    // order after its local host edit.
     call(
         &a,
         "project_move_relative",
@@ -4474,11 +4871,227 @@ fn reviewed_commit_retry_pushes_one_tree_and_leaves_the_other_hunk_unstaged() {
         run_test_git(&root, &["show", ":both.txt"]),
         reviewed.as_bytes()
     );
-    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        run_test_git(&root, &["diff", "--cached", "--name-only"]),
+        Vec::<u8>::new()
+    );
     assert_eq!(std::fs::read(file).unwrap(), work.as_bytes());
 }
 
+/// Previews the commit of `stage` and lists what it changes against HEAD,
+/// checking that neither call writes the repository's index.
+fn draft_changes(
+    app: &App<tauri::test::MockRuntime>,
+    root: &std::path::Path,
+    project: &str,
+    stage: &[&str],
+) -> Vec<(String, Option<String>, String)> {
+    let shown = call(
+        app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let staged = run_test_git(root, &["diff", "--cached", "--name-status"]);
+    let trees = call(
+        app,
+        "git_select_commit_tree",
+        json!({"projectId": project, "review": shown["branch"],
+            "selection": {"stage": stage, "unstage": [], "statusId": shown["reviewId"], "expected": null}}),
+    )
+    .unwrap();
+    let changes = call(
+        app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": trees["after"], "parent": shown["branch"]["oid"]}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        run_test_git(root, &["diff", "--cached", "--name-status"]),
+        staged
+    );
+    let mut out: Vec<_> = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["staged"], true);
+            assert_eq!(entry["exactPath"], true);
+            (
+                entry["path"].as_str().unwrap().to_owned(),
+                entry["origPath"].as_str().map(str::to_owned),
+                entry["state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 #[test]
+fn commit_draft_names_only_files_the_proposed_tree_changes() {
+    let (app, scratch) = app("git-draft-tree");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(path), "base\n").unwrap();
+    }
+    run_test_git(&root, &["add", "a.txt", "b.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(path), "staged\n").unwrap();
+    }
+    run_test_git(&root, &["add", "a.txt", "b.txt"]);
+    // The working copy of a.txt goes back to HEAD; its staged edit stays.
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    // a.txt is fully checked, so the commit takes its working copy.
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["a.txt"]),
+        [("b.txt".to_owned(), None, "modified".to_owned())]
+    );
+    // Left alone, a.txt goes in with its staged part.
+    assert_eq!(
+        draft_changes(&app, &root, &project, &[]),
+        [
+            ("a.txt".to_owned(), None, "modified".to_owned()),
+            ("b.txt".to_owned(), None, "modified".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn commit_draft_refuses_a_tree_compared_with_a_newer_head() {
+    let (app, scratch) = app("git-draft-moved");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    for path in ["b.txt", "c.txt"] {
+        std::fs::write(root.join(path), "base\n").unwrap();
+    }
+    run_test_git(&root, &["add", "b.txt", "c.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    std::fs::write(root.join("b.txt"), "selected\n").unwrap();
+    let shown = call(
+        &app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    let trees = call(
+        &app,
+        "git_select_commit_tree",
+        json!({"projectId": project, "review": shown["branch"],
+            "selection": {"stage": ["b.txt"], "unstage": [], "statusId": shown["reviewId"], "expected": null}}),
+    )
+    .unwrap();
+    // Another terminal commits c.txt between the preview and the comparison.
+    std::fs::write(root.join("c.txt"), "elsewhere\n").unwrap();
+    run_test_git(&root, &["commit", "-qm", "c only", "--", "c.txt"]);
+    let compare = || {
+        call(
+            &app,
+            "git_commit_tree_changes",
+            json!({"projectId": project, "tree": trees["after"], "parent": shown["branch"]["oid"]}),
+        )
+    };
+    let moved = compare().unwrap_err();
+    assert_eq!(moved["code"], "unavailable", "{moved}");
+    assert_eq!(
+        moved["message"], "The branch moved. Refresh and draft again.",
+        "{moved}"
+    );
+    // Back on the reviewed commit, the same tree names only b.txt.
+    run_test_git(&root, &["reset", "-q", "--soft", "HEAD~1"]);
+    let same = compare().unwrap();
+    assert_eq!(same.as_array().unwrap().len(), 1, "{same}");
+    assert_eq!(same[0]["path"], "b.txt");
+    assert_eq!(same[0]["state"], "modified");
+}
+
+#[test]
+fn commit_draft_compares_an_unborn_branch_with_the_empty_tree() {
+    let (app, scratch) = app("git-draft-unborn");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    let project = git_test_project(&app, &root);
+    std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+    run_test_git(&root, &["add", "staged.txt"]);
+    std::fs::write(root.join("first.txt"), "hello\n").unwrap();
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["first.txt"]),
+        [
+            ("first.txt".to_owned(), None, "added".to_owned()),
+            ("staged.txt".to_owned(), None, "added".to_owned()),
+        ]
+    );
+    // A parent that is not HEAD is refused on an unborn branch too.
+    let shown = call(
+        &app,
+        "git_status",
+        json!({"projectId": project, "trigger": "manual"}),
+    )
+    .unwrap();
+    assert!(shown["branch"]["oid"].is_null(), "{shown}");
+    let moved = call(
+        &app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "parent": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        moved["message"],
+        "The branch moved. Refresh and draft again."
+    );
+}
+
+#[test]
+fn commit_draft_names_added_deleted_and_renamed_files() {
+    let (app, scratch) = app("git-draft-kinds");
+    let root = scratch.0.join("repo");
+    init_test_git(&root);
+    run_test_git(&root, &["config", "core.autocrlf", "false"]);
+    let body = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    std::fs::write(root.join("old.txt"), body).unwrap();
+    std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
+    run_test_git(&root, &["add", "old.txt", "gone.txt"]);
+    run_test_git(&root, &["commit", "-qm", "fixture"]);
+    let project = git_test_project(&app, &root);
+    run_test_git(&root, &["mv", "old.txt", "moved.txt"]);
+    run_test_git(&root, &["rm", "-q", "gone.txt"]);
+    std::fs::write(root.join("new.txt"), "hello\n").unwrap();
+    assert_eq!(
+        draft_changes(&app, &root, &project, &["new.txt"]),
+        [
+            ("gone.txt".to_owned(), None, "deleted".to_owned()),
+            (
+                "moved.txt".to_owned(),
+                Some("old.txt".to_owned()),
+                "renamed".to_owned()
+            ),
+            ("new.txt".to_owned(), None, "added".to_owned()),
+        ]
+    );
+    let bad = call(
+        &app,
+        "git_commit_tree_changes",
+        json!({"projectId": project, "tree": "HEAD", "parent": null}),
+    )
+    .unwrap_err();
+    assert_eq!(bad["code"], "invalid_argument", "{bad}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one repository followed through each refused staging change"
+)]
 fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree() {
     let (app, scratch) = app("git-selected-tree");
     let root = scratch.0.join("repo");
@@ -4522,13 +5135,16 @@ fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree
         assert!(
             err["message"].as_str().unwrap().contains("review again"),
             "{err}"
-        )
+        );
     };
     std::fs::write(root.join("a.txt"), "reviewed A\n").unwrap();
     std::fs::write(root.join("b.txt"), "external B\n").unwrap();
     let shown = show();
     let trees = select(&shown, &Value::Null).unwrap();
-    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        run_test_git(&root, &["diff", "--cached", "--name-only"]),
+        Vec::<u8>::new()
+    );
     run_test_git(&root, &["add", "b.txt"]);
     stale(select(&shown, &trees).unwrap_err());
     assert_eq!(run_test_git(&root, &["show", ":b.txt"]), b"external B\n");
@@ -4549,7 +5165,10 @@ fn git_commit_selection_refuses_external_staging_and_preserves_the_reviewed_tree
     let trees = select(&shown, &Value::Null).unwrap();
     std::fs::write(root.join("a.txt"), "changed after review\n").unwrap();
     stale(select(&shown, &trees).unwrap_err());
-    assert!(run_test_git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        run_test_git(&root, &["diff", "--cached", "--name-only"]),
+        Vec::<u8>::new()
+    );
     std::fs::write(root.join("a.txt"), "reviewed A\n").unwrap();
     assert_eq!(select(&shown, &trees).unwrap(), trees);
     run_test_git(&root, &["add", "b.txt"]);
@@ -4751,6 +5370,66 @@ fn git_ipc_round_trips_unborn_index_diffs_and_commit() {
     );
 }
 
+#[test]
+fn pull_request_text_tracks_only_committed_branch_changes() {
+    let Some((app, scratch)) = app_with_saved_credentials(
+        "git-pr-draft",
+        pull_request_text_tracks_only_committed_branch_changes,
+    ) else {
+        return;
+    };
+    let root = scratch.0.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Tauminus test"],
+        &["config", "user.email", "tauminus@example.test"],
+        &["config", "commit.gpgSign", "false"],
+        &["commit", "--allow-empty", "-m", "base"],
+        &["switch", "-c", "topic"],
+    ] {
+        run_test_git(&root, args);
+    }
+    let id = git_test_project(&app, &root);
+    let draft = |base: &str| {
+        call(
+            &app,
+            "git_pull_request_text",
+            json!({"projectId":id,"base":base}),
+        )
+    };
+    assert!(draft("main").is_err());
+    std::fs::write(root.join("included.txt"), "new line\n").unwrap();
+    run_test_git(&root, &["add", "included.txt"]);
+    run_test_git(&root, &["commit", "-m", "add included"]);
+    run_test_git(&root, &["switch", "main"]);
+    std::fs::write(root.join("base-only.txt"), "unrelated\n").unwrap();
+    run_test_git(&root, &["add", "base-only.txt"]);
+    run_test_git(&root, &["commit", "-m", "advance base"]);
+    run_test_git(&root, &["switch", "topic"]);
+    std::fs::write(root.join("staged-only.txt"), "private\n").unwrap();
+    run_test_git(&root, &["add", "staged-only.txt"]);
+    let before = run_test_git(&root, &["status", "--porcelain"]);
+    let result = draft("main").unwrap();
+    let text = result.as_str().unwrap();
+    assert!(text.contains("included.txt  (+1, -0)"));
+    assert!(
+        !text.contains("staged-only") && !text.contains("base-only") && !text.contains("private")
+    );
+    run_test_git(&root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    run_test_git(&root, &["pack-refs", "--all", "--prune"]);
+    let remote = draft("refs/remotes/origin/main").unwrap();
+    let remote = remote.as_str().unwrap();
+    assert!(remote.contains("Base: refs/remotes/origin/main"));
+    assert!(remote.contains("included.txt  (+1, -0)"));
+    assert!(!remote.contains("staged-only") && !remote.contains("base-only"));
+    assert!(draft("main~1").is_err());
+    assert!(draft("missing").is_err());
+    assert_eq!(before, run_test_git(&root, &["status", "--porcelain"]));
+    run_test_git(&root, &["checkout", "--detach"]);
+    assert!(draft("main").is_err());
+}
+
 fn git_test_review(root: &std::path::Path) -> Value {
     let raw = run_test_git(
         root,
@@ -4766,7 +5445,7 @@ fn git_test_review(root: &std::path::Path) -> Value {
     json!(crate::git::GitBranchView::from(status.branch))
 }
 
-fn run_test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
+pub(crate) fn run_test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let result = tauri::async_runtime::block_on(async {
         tokio::process::Command::new("git")
             .arg("-C")
@@ -4803,10 +5482,10 @@ fn git_test_project(app: &App<tauri::test::MockRuntime>, root: &std::path::Path)
 fn agent_upload_rejects_a_saved_windows_project_before_opening_the_picker() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
-    let picked = Arc::clone(&calls);
+    let opens = Arc::clone(&calls);
     let picker: crate::inspector::AgentUploadPicker<tauri::test::MockRuntime> =
         Box::new(move |_| {
-            picked.fetch_add(1, Ordering::SeqCst);
+            opens.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         });
     let (app, _scratch) = app_with_builder(
@@ -4843,10 +5522,14 @@ fn agent_upload_rejects_a_saved_windows_project_before_opening_the_picker() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
 fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
-    const PRIVATE_PARENT: &str = "private-picked-source-directory";
+    const PRIVATE_PARENT: &str = "private-opens-source-directory";
     const PAYLOAD: &str = "fixture-228-selected-file-contents";
     const MASTER: &str = "fixture-228-upload-master";
     const PASSWORD: &str = r"fixture-228\upload-password";
@@ -4855,12 +5538,12 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
         return;
     }
     let selected = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
-    let picked = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::new(AtomicUsize::new(0));
     let picker: crate::inspector::AgentUploadPicker<tauri::test::MockRuntime> = {
         let selected = Arc::clone(&selected);
-        let picked = Arc::clone(&picked);
+        let opens = Arc::clone(&opens);
         Box::new(move |_| {
-            picked.fetch_add(1, Ordering::SeqCst);
+            opens.fetch_add(1, Ordering::SeqCst);
             Ok(Some(selected.get().unwrap().clone()))
         })
     };
@@ -4877,7 +5560,7 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     let request = json!({ "projectId": project, "host": null });
     assert!(!request.to_string().contains(PRIVATE_PARENT));
     let reply = call(&app, "agent_upload_file", request.clone()).unwrap();
-    assert_eq!(picked.load(Ordering::SeqCst), 1);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
     assert!(!reply.to_string().contains(PRIVATE_PARENT));
     let id = reply[0].as_u64().unwrap();
     let path = std::path::Path::new(reply[1].as_str().unwrap());
@@ -4908,7 +5591,7 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     std::fs::remove_dir(path.parent().unwrap()).unwrap();
     std::fs::remove_file(source).unwrap();
     let error = call(&app, "agent_upload_file", request).unwrap_err();
-    assert_eq!(picked.load(Ordering::SeqCst), 2);
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
     assert!(
         error["message"]
             .as_str()
@@ -4918,15 +5601,46 @@ fn agent_upload_ipc_picks_natively_and_keeps_the_source_path_private() {
     assert!(!error.to_string().contains(PRIVATE_PARENT));
 }
 
-fn init_test_git(root: &std::path::Path) {
+pub(crate) fn init_test_git(root: &std::path::Path) {
     std::fs::create_dir_all(root).unwrap();
+    run_test_git(root, &["init", "--quiet", "-b", "main"]);
+    configure_test_git(root);
+}
+
+fn configure_test_git(root: &std::path::Path) {
     for args in [
-        &["init", "--quiet", "-b", "main"][..],
         &["config", "user.name", "Tauminus test"],
         &["config", "user.email", "tauminus@example.test"],
         &["config", "commit.gpgSign", "false"],
     ] {
         run_test_git(root, args);
+    }
+}
+
+pub(crate) fn orchestration_test_project(
+    app: &App<tauri::test::MockRuntime>,
+    scratch: &Scratch,
+) -> Value {
+    let root = scratch.0.join("project");
+    init_test_git(&root);
+    run_test_git(
+        &root,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "tauminus.worktreeSetup",
+            orchestration_test_setup(),
+        ],
+    );
+    call(app, "project_add", json!({"input":{"path":root}})).unwrap()["added"].clone()
+}
+
+pub(crate) const fn orchestration_test_setup() -> &'static str {
+    if cfg!(windows) {
+        r#"["C:/Windows/System32/where.exe","git"]"#
+    } else {
+        r#"["/bin/echo","ready"]"#
     }
 }
 
@@ -5369,7 +6083,8 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
     init_test_git(&root);
     let id = git_test_project(&app, &root);
     let lossy = "bad\u{fffd}.txt";
-    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff.txt")), "lossy\n").unwrap();
+    // macOS keeps no such name; the literal paths are still checked there.
+    let kept = write_non_utf8(&root.join(OsStr::from_bytes(b"bad\xff.txt")), b"lossy\n");
     for path in [
         lossy,
         ":(top)a*.txt",
@@ -5394,19 +6109,19 @@ fn git_ipc_distinguishes_lossy_names_and_stages_only_the_exact_literal_path() {
         .map(|entry| entry["exactPath"].as_bool().unwrap())
         .collect();
     flags.sort_unstable();
-    assert_eq!(flags, [false, true]);
-    std::fs::write(
-        root.join(OsStr::from_bytes(b"only\xff.txt")),
-        "lossy only\n",
-    )
-    .unwrap();
-    let invalid = call(
-        &app,
-        "git_stage",
-        json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
-    )
-    .unwrap_err();
-    assert_eq!(invalid["code"], "invalid_argument");
+    assert_eq!(flags, if kept { &[false, true][..] } else { &[true] });
+    if write_non_utf8(
+        &root.join(OsStr::from_bytes(b"only\xff.txt")),
+        b"lossy only\n",
+    ) {
+        let invalid = call(
+            &app,
+            "git_stage",
+            json!({ "projectId": id, "review": git_test_review(&root), "paths": ["only\u{fffd}.txt"] }),
+        )
+        .unwrap_err();
+        assert_eq!(invalid["code"], "invalid_argument");
+    }
     call(&app, "git_stage", json!({ "projectId": id, "review": git_test_review(&root), "paths": [lossy, ":(top)a*.txt", "C:notes.txt", "dir\\file.txt", "\\lead.txt"] })).unwrap();
     assert_eq!(
         run_test_git(&root, &["ls-files", "-z"]),
@@ -5949,7 +6664,7 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
 }
 
 #[test]
-fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
+fn an_automatic_save_runs_on_a_prod_host_and_stops_once_the_host_is_removed() {
     let (app, _dir) = app_with_builder("auto-save-gate", |_| {}, mock_builder());
     let save = |host: Value| {
         let saved = call(&app, "host_save", json!({ "host": host })).unwrap();
@@ -5966,11 +6681,6 @@ fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
     };
     let plain = save(json!({ "label": "plain", "address": "plain.internal" }));
     let web = save(json!({ "label": "web", "address": "web.internal", "tags": ["prod"] }));
-    let db = save(json!({
-        "label": "db",
-        "address": "db.internal",
-        "settings": { "guard": { "enabled": true } }
-    }));
     let gate = |id: &str| {
         crate::inspector::AutoSaveGate::new(
             app.handle().clone(),
@@ -5981,54 +6691,32 @@ fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
         tauri::async_runtime::block_on(tauminus_app::SaveGate::check(gate))
     };
 
-    assert_eq!(
-        check(&gate(&web)).unwrap_err(),
-        "Auto save is off on a production host. Save by hand"
-    );
-    assert_eq!(
-        check(&gate(&db)).unwrap_err(),
-        "Auto save is off on a guarded host. Save by hand"
-    );
+    // A host tagged `prod` saves automatically as any other host does.
+    assert_eq!(check(&gate(&web)), Ok(()));
     let local =
         crate::inspector::AutoSaveGate::new(app.handle().clone(), tauminus_domain::HostRef::Local);
     assert_eq!(check(&local), Ok(()));
 
-    // Allowed at the first check; the policy changes before the second.
+    // Allowed at the first check; the host is removed before the second.
     let pending = gate(&plain);
     assert_eq!(check(&pending), Ok(()));
-    assert_eq!(check(&pending), Ok(()), "an unchanged policy passes again");
-    // The last word, asked with nothing awaited, passes while it is as it was
-    // and refuses once a policy change was published, though no check ran.
+    assert_eq!(check(&pending), Ok(()), "an unchanged host passes again");
+    // The last word, asked with nothing awaited, passes while the host is as
+    // it was and refuses once its removal was published, though no check ran.
     let word = tauminus_app::SaveGate::admission(&pending);
     let late = tauminus_app::SaveGate::admission(&pending);
     assert_eq!(word(), Ok(()));
     let never_checked = gate(&plain);
     assert!(tauminus_app::SaveGate::admission(&never_checked)().is_err());
     assert_eq!(tauminus_app::SaveGate::admission(&local)(), Ok(()));
-    save(json!({
-        "id": plain,
-        "label": "plain",
-        "address": "plain.internal",
-        "settings": { "guard": { "allow": ["ls *"] } }
-    }));
+    call(&app, "host_delete", json!({ "id": plain })).unwrap();
     assert_eq!(
         late().unwrap_err(),
         "The host's policy changed during the save, so it did not finish. Save by hand"
     );
     assert_eq!(
         check(&pending).unwrap_err(),
-        "The host's policy changed during the save, so it did not finish. Save by hand"
-    );
-    // The host turns guarded: a new save is refused from its first check.
-    save(json!({
-        "id": plain,
-        "label": "plain",
-        "address": "plain.internal",
-        "settings": { "guard": { "enabled": true } }
-    }));
-    assert_eq!(
-        check(&gate(&plain)).unwrap_err(),
-        "Auto save is off on a guarded host. Save by hand"
+        "The host's policy could not be read, so auto save did not run. Save by hand"
     );
 }
 
@@ -6276,6 +6964,7 @@ fn keys_page_ipc_exposes_only_public_metadata() {
             "publicKey",
             "certificateValidity",
             "sync",
+            "deviceOnly",
             "references"
         ])
     );
@@ -6291,6 +6980,10 @@ fn keys_page_ipc_exposes_only_public_metadata() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one imported identity checked through every IPC command that shows it"
+)]
 fn imported_identity_exposes_only_public_metadata_over_ipc() {
     // A synthetic Ed25519 key encrypted with the fixture passphrase.
     const PRIVATE: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
@@ -6343,6 +7036,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
         json!([{
             "id":id, "name":"imported", "user":"fixture-user", "hasPassword":true,
             "hasKey":true, "publicKey":PUBLIC, "certificateValidity":null, "sync":false,
+            "deviceOnly":false,
             "references":{"passwordRef":null,"privateKeyRef":null,"passphraseRef":null}
         }])
     );
@@ -6399,7 +7093,7 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
     let config = dir.0.join("config");
     let vault_path = config.join("vault.json");
     let before_rotation = std::fs::read(&vault_path).unwrap();
-    assert!(!before_rotation.is_empty());
+    assert_ne!(before_rotation, Vec::<u8>::new());
     let canaries = app.state::<SecretFlowCanaries>();
     canaries.check(vault_path.display(), &before_rotation);
     rotate(MASTER).unwrap();
@@ -6417,7 +7111,16 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
             if kind.is_dir() {
                 directories.push(entry.path());
             } else if kind.is_file() {
-                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+                let path = entry.path();
+                // Windows refuses to read a file another handle has locked, and
+                // the app locks state.db.lock while it runs. Lock files hold no bytes.
+                let bytes = if path.extension().is_some_and(|ext| ext == "lock") {
+                    assert_eq!(entry.metadata().unwrap().len(), 0, "{}", path.display());
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).unwrap()
+                };
+                files.insert(path, bytes);
             }
         }
     }
@@ -6431,8 +7134,8 @@ JBsteC4ctdUiiHHujHHraMdiSrWNKA==
         assert_eq!(row["name"], "repo");
         assert_eq!(row["path"].as_str(), Some(submitted_path.as_str()));
     }
-    assert!(!files[&config.join("vault.json")].is_empty());
-    assert!(!files[&config.join("history.db")].is_empty());
+    assert_ne!(files[&config.join("vault.json")], Vec::<u8>::new());
+    assert_ne!(files[&config.join("history.db")], Vec::<u8>::new());
     assert!(files[&config.join("state.db")].starts_with(b"SQLite format 3\0"));
     let contains =
         |bytes: &[u8], marker: &str| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());

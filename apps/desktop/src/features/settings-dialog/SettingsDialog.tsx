@@ -3,6 +3,7 @@
 
 import { ManagedServiceSettings } from "./ManagedServiceSettings.tsx";
 import { AboutDiagnostics } from "./AboutDiagnostics.tsx";
+import { AppearancePreview } from "./AppearancePreview.tsx";
 import {
   HighlightSettings,
   type HighlightDraft,
@@ -13,26 +14,12 @@ import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import type { Workbench } from "@/app/workbench.ts";
 import { HookEntries } from "./HookEntries.tsx";
 import type { AgentsClient } from "@/ipc/agents.ts";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Dialog, Select, TextInput } from "@/design/index.ts";
+import { Search, Undo } from "@/design/icons.tsx";
 import {
-  AgentMark,
-  BellMark,
-  Download,
-  Folder,
-  History,
-  Info,
-  KeyboardMark,
-  Locked,
-  PaletteMark,
-  Search,
-  Server,
-  StartScreen,
-  TerminalMark,
-  Undo,
-} from "@/design/icons.tsx";
-import {
+  type IdentityView,
   type InstallClient,
   type PreflightClient,
   type SettingValue,
@@ -56,36 +43,22 @@ import { AppUpdateSection } from "@/features/updates/AppUpdateSection.tsx";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ConnectionActions } from "./ConnectionActions.tsx";
 import { AgentInventory } from "./AgentInventory.tsx";
+import { tmuxUnavailable, useAgentInventory } from "./use-agent-inventory.ts";
 import { LocalAgentDefault } from "./LocalAgentDefault.tsx";
 import { EnvironmentPanel } from "./EnvironmentPanel.tsx";
-import { SectionHead } from "./parts.tsx";
 
 import { SecurityCards } from "./SecurityCards.tsx";
 import { CATALOG, catalogForTray, type Entry, GROUPS, type GroupId } from "./catalog.ts";
 import { readKeymap } from "./readers.ts";
 import { groupLabel, searchEntries, SUGGESTIONS } from "./search.ts";
 import { SettingRow } from "./SettingRow.tsx";
+import { AgentRuntimeSetting } from "./AgentRuntimeSetting.tsx";
 import { type ShortcutsSetup, ShortcutsPage } from "./ShortcutsPage.tsx";
 import { isStale, runSettled } from "./write.ts";
 import { TAG_COLOR_SETTING, TAG_SETTING } from "@/features/hosts/host-tag.ts";
+import { isProd } from "@/features/hosts/hosts-store.ts";
 import { TagEditor } from "./TagEditor.tsx";
 import "./settings-dialog.css";
-
-/** Each group's icon in the nav. */
-const GROUP_ICON: Record<GroupId, ReactNode> = {
-  appearance: <PaletteMark aria-hidden="true" />,
-  workspace: <StartScreen aria-hidden="true" />,
-  terminal: <TerminalMark aria-hidden="true" />,
-  connections: <Server aria-hidden="true" />,
-  agents: <AgentMark aria-hidden="true" />,
-  files: <Folder aria-hidden="true" />,
-  notifications: <BellMark aria-hidden="true" />,
-  shortcuts: <KeyboardMark aria-hidden="true" />,
-  security: <Locked aria-hidden="true" />,
-  history: <History aria-hidden="true" />,
-  updates: <Download aria-hidden="true" />,
-  about: <Info aria-hidden="true" />,
-};
 
 export interface HostChoice {
   id: string;
@@ -103,6 +76,7 @@ interface SettingsDialogProps {
   client: SettingsClient;
   /** The hosts the Scope picker offers. */
   hosts: readonly HostChoice[];
+  identities?: readonly IdentityView[] | undefined;
   /** Where to open: a group, and a host for Host scope. */
   group?: GroupId | undefined;
   host?: string | undefined;
@@ -204,6 +178,7 @@ export function SettingsDialog({
   backToMore,
   client,
   hosts,
+  identities,
   group: initialGroup,
   host: initialHost,
   onClose,
@@ -252,6 +227,21 @@ export function SettingsDialog({
   const askKey = `${hostId ?? ""}\u0000${group}`;
   const asking = askingFor === askKey;
   const setAsking = (on: boolean) => setAskingFor(on ? askKey : undefined);
+  const cancelResetOnEscape = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setAsking(false);
+    }
+  };
+  const cancelReset = useRef<HTMLButtonElement>(null);
+  const resetButton = useRef<HTMLButtonElement>(null);
+  const previousReset = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (asking) cancelReset.current?.focus();
+    else if (previousReset.current === askKey) resetButton.current?.focus();
+    previousReset.current = asking ? askKey : undefined;
+  }, [asking, askKey]);
 
   // Opening Settings again while it is open moves to the group and host asked for.
   const [seen, setSeen] = useState({ group: initialGroup, host: initialHost });
@@ -454,13 +444,15 @@ export function SettingsDialog({
     );
   };
 
-  const override = (entry: Entry) => {
+  const override = (entry: Entry, initial?: SettingValue) => {
     const view = byId.get(entry.id);
     if (!view || hostId === undefined) return;
     const key = pendKey(hostId, entry.id);
     clearError(key);
     const forHost = hostId;
-    send(forHost, () => client.override(forHost, entry.id, settingFromSpec(view.value))).then(
+    send(forHost, () =>
+      client.override(forHost, entry.id, initial ?? settingFromSpec(view.value)),
+    ).then(
       (list) => {
         if (list.find((v) => v.id === entry.id)?.source !== "host") {
           fail(key, new Error("the store was busy and did not take the change"));
@@ -511,10 +503,11 @@ export function SettingsDialog({
       .then(() => send(forHost, () => client.clearOverride(forHost, TAG_COLOR_SETTING)))
       .catch((error: unknown) => fail(key, error));
   };
-  const hostProd = (id: string): boolean =>
-    host?.prod ??
-    historyShell?.hosts.getSnapshot().view.hosts.find((h) => h.id === id)?.guarded ??
-    false;
+  const hostProd = (id: string): boolean => {
+    if (host?.prod !== undefined) return host.prod;
+    const saved = historyShell?.hosts.getSnapshot().view.hosts.find((h) => h.id === id);
+    return saved !== undefined && isProd(saved);
+  };
 
   const entriesOf = (g: GroupId) => catalog.filter((e) => e.group === g);
   const keymapText = views && hostId === undefined ? readKeymap(views) : undefined;
@@ -558,10 +551,19 @@ export function SettingsDialog({
     const results = await Promise.all(
       batch.map(async ([key, p]) => {
         try {
-          const list = await send(p.host, () => write(p.id, p.value, p.host));
+          const list = await send(p.host, async () => {
+            if (p.host !== undefined && p.id === "agents.defaultRuntime" && p.value === "tmux") {
+              const reason = tmuxUnavailable(
+                await agentInventory.preflight?.readRuntimeInventory(p.host),
+              );
+              if (reason) throw new Error(reason);
+            }
+            return write(p.id, p.value, p.host);
+          });
           if (stored(list, p.id) !== p.value) {
             throw new Error("the store was busy and did not take the change");
           }
+          clearError(key);
           const view = list.find((v) => v.id === p.id);
           if (view?.apply === "restart") notes.add("restart Tauminus");
           if (view?.apply === "reconnect") notes.add("reconnect");
@@ -660,23 +662,42 @@ export function SettingsDialog({
   const matches = useMemo(() => searchEntries(catalog, query), [catalog, query]);
   const shownMatches = matches.filter(scopable);
   const hiddenMatches = matches.length - shownMatches.length;
+  const showsAgentInventory = searching
+    ? hostScope !== undefined &&
+      host?.ssh !== false &&
+      shownMatches.some((entry) => entry.id === "agents.defaultRuntime")
+    : group === "agents";
+  const agentInventory = useAgentInventory(
+    preflight,
+    hostId ?? null,
+    Boolean(views && showsAgentInventory),
+  );
 
   const row = (entry: Entry) => {
     const key = pendKey(hostId, entry.id);
-    return (
-      <SettingRow
-        key={entry.id}
-        entry={entry}
-        view={byId.get(entry.id)}
-        host={hostScope}
-        pending={pending[key]?.value}
-        error={errors[key]}
-        fontAvailable={fontAvailable}
-        onChange={(v) => change(entry, v)}
-        onOverride={() => override(entry)}
-        onUseApp={() => clearHostOverride(entry)}
-      />
-    );
+    const props = {
+      entry,
+      view: byId.get(entry.id),
+      host: hostScope,
+      pending: pending[key]?.value,
+      error: errors[key],
+      fontAvailable,
+      onChange: (v: SettingValue) => change(entry, v),
+      onOverride: () => override(entry),
+      onUseApp: () => clearHostOverride(entry),
+    };
+    if (entry.id === "agents.defaultRuntime") {
+      return (
+        <AgentRuntimeSetting
+          key={entry.id}
+          {...props}
+          ssh={host?.ssh}
+          check={agentInventory}
+          overridePlain={() => override(entry, "plain")}
+        />
+      );
+    }
+    return <SettingRow key={entry.id} {...props} identities={identities} />;
   };
 
   const goto = (g: GroupId) => {
@@ -784,16 +805,31 @@ export function SettingsDialog({
         <div className="tm-set-head">
           <div>
             <h2>{groupLabel(group)}</h2>
-            {hostScope ? <p>Host scope: {hostScope.name}</p> : null}
+            <p>
+              {hostScope
+                ? // A page whose settings are all app-wide has nothing inherited: it says so below.
+                  `Host scope for ${hostScope.name}.${listed.length > 0 ? " Values marked Inherited come from the app." : ""}`
+                : "App scope. Hosts inherit these values unless overridden."}
+            </p>
           </div>
           {all.length > 0 && listed.length > 0 ? (
             asking ? (
               <fieldset className="tm-set-confirm" aria-label="Confirm reset">
                 <span>{what}?</span>
-                <Button size="sm" data-autofocus onClick={() => setAsking(false)}>
+                <Button
+                  size="sm"
+                  ref={cancelReset}
+                  onKeyDown={cancelResetOnEscape}
+                  onClick={() => setAsking(false)}
+                >
                   Cancel
                 </Button>
-                <Button size="sm" variant="danger" onClick={() => resetGroup(group)}>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onKeyDown={cancelResetOnEscape}
+                  onClick={() => resetGroup(group)}
+                >
                   Reset
                 </Button>
               </fieldset>
@@ -802,6 +838,7 @@ export function SettingsDialog({
                 size="sm"
                 variant="ghost"
                 className="tm-set-reset"
+                ref={resetButton}
                 icon={<Undo />}
                 disabled={n === 0}
                 {...(n === 0 ? { reason: "Nothing changed in this group" } : {})}
@@ -813,79 +850,6 @@ export function SettingsDialog({
           ) : null}
         </div>
         {group === "about" && historyShell && <AboutDiagnostics shell={historyShell} />}
-        {group === "security" && historyShell && (
-          <SecurityCards
-            vault={historyShell.vault}
-            openVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
-            openKnownHosts={() =>
-              leave.current?.(() => historyShell.hostActions.openVault("Known hosts"))
-            }
-          />
-        )}
-        {group === "security" && historyShell?.sync && (
-          <SyncSettings
-            store={historyShell.sync}
-            shell={historyShell}
-            onOpenVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
-            onReviewed={(ids) => historyShell.hostActions.syncReviewed(ids)}
-          />
-        )}
-        {group === "notifications" && historyShell?.triggers && (
-          <HighlightSettings
-            key={hostId ?? ""}
-            store={historyShell.triggers}
-            hosts={historyShell.hosts}
-            hostId={hostId}
-            draft={highlightDraft}
-            setDraft={setHighlightDraft}
-            leaveEditor={(then) => {
-              if (highlightDirty) leave.current?.(then);
-              else then();
-            }}
-          />
-        )}
-        {group === "agents" && (
-          <>
-            <p className="tm-set-hint">Tauminus starts an agent only from New tab.</p>
-            {agents && hostId === undefined && <LocalAgentDefault agents={agents} />}
-            <HookEntries
-              key={hostId ?? ""}
-              agents={agents}
-              host={hostId ?? null}
-              label={hostScope?.name ?? "This computer"}
-            />
-            <section aria-label="Attach and restore">
-              <SectionHead
-                title="Attach and restore"
-                tip="Restore checks for the original runtime session before attaching. Start a replacement from New tab. A plain PTY agent ends when its terminal closes."
-              />
-            </section>
-            {preflight && (
-              <AgentInventory
-                key={hostId ?? "local"}
-                client={preflight}
-                agents={agents}
-                host={hostId ?? null}
-                online={host?.ssh !== false && host?.online !== false}
-              />
-            )}
-          </>
-        )}
-        {group === "terminal" && preflight ? (
-          hostScope && host?.ssh === false ? (
-            <p className="tm-set-note">
-              Shell checks cover This computer and SSH hosts. {hostScope.name} is not an SSH host.
-            </p>
-          ) : (
-            <EnvironmentPanel
-              client={preflight}
-              installs={installs}
-              host={hostScope ? hostScope.id : null}
-              label={hostScope ? hostScope.name : "This computer"}
-              notify={notify}
-            />
-          )
-        ) : null}
         {group === "updates" && updates ? (
           <AppUpdateSection
             store={updates}
@@ -927,6 +891,82 @@ export function SettingsDialog({
         ) : (
           <div className="tm-set-rows">{listed.map(row)}</div>
         )}
+        {/* As the reference: the settings first, then the vault, keys and sync. */}
+        {group === "security" && historyShell && (
+          <SecurityCards
+            vault={historyShell.vault}
+            openVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
+            openKnownHosts={() =>
+              leave.current?.(() => historyShell.hostActions.openVault("Known hosts"))
+            }
+          />
+        )}
+        {group === "security" && historyShell?.sync && (
+          <SyncSettings
+            store={historyShell.sync}
+            shell={historyShell}
+            onOpenVault={() => leave.current?.(() => historyShell.hostActions.openVault())}
+            onReviewed={(ids) => historyShell.hostActions.syncReviewed(ids)}
+          />
+        )}
+        {/* After the settings, as the reference ends Terminal with each host's shell. */}
+        {group === "terminal" && agentInventory.preflight ? (
+          hostScope && host?.ssh === false ? (
+            <p className="tm-set-note">
+              Shell checks cover This computer and SSH hosts. {hostScope.name} is not an SSH host.
+            </p>
+          ) : (
+            <EnvironmentPanel
+              client={agentInventory.preflight}
+              installs={installs}
+              host={hostScope ? hostScope.id : null}
+              label={hostScope ? hostScope.name : "This computer"}
+              notify={notify}
+            />
+          )
+        ) : null}
+        {group === "appearance" && !hostScope && <AppearancePreview />}
+        {group === "agents" && (
+          <>
+            {agents && hostId === undefined && <LocalAgentDefault agents={agents} />}
+            <HookEntries
+              key={hostId ?? ""}
+              agents={agents}
+              host={hostId ?? null}
+              label={hostScope?.name ?? "This computer"}
+            />
+            {preflight && (
+              <AgentInventory
+                key={`inventory-${hostId ?? ""}`}
+                check={agentInventory}
+                agents={agents}
+                online={host?.ssh !== false && host?.online !== false}
+              />
+            )}
+            <p className="tm-set-desc tm-set-block">
+              Tauminus starts an agent only when you choose it in New tab. It never launches or
+              chains agents by itself.
+            </p>
+            <p className="tm-set-desc">
+              Restore attaches only to the original session. When it is gone, start a new one from
+              New tab.
+            </p>
+          </>
+        )}
+        {group === "notifications" && historyShell?.triggers && (
+          <HighlightSettings
+            key={hostId ?? ""}
+            store={historyShell.triggers}
+            hosts={historyShell.hosts}
+            hostId={hostId}
+            draft={highlightDraft}
+            setDraft={setHighlightDraft}
+            leaveEditor={(then) => {
+              if (highlightDirty) leave.current?.(then);
+              else then();
+            }}
+          />
+        )}
         {/* After the settings, as the reference orders them: location, export, deletion. */}
         {group === "history" && historyShell && (
           <HistoryStorage key={hostId ?? ""} shell={historyShell} hostId={hostId} />
@@ -951,7 +991,7 @@ export function SettingsDialog({
               <ConnectionActions
                 host={hostScope.id}
                 label={hostScope.name}
-                preflight={preflight}
+                preflight={agentInventory.preflight}
                 checkReason={
                   host?.ssh === false
                     ? `${hostScope.name} is not an SSH host, so there is nothing to check.`
@@ -963,7 +1003,10 @@ export function SettingsDialog({
               />
             </>
           ) : (
-            <p className="tm-set-note">Pick a host in Scope to override these for it.</p>
+            <p className="tm-set-desc tm-set-block">
+              Pick a host in Scope to override these for one host, re-run its preflight or open it
+              in Host tools.
+            </p>
           )
         ) : null}
       </div>
@@ -1076,7 +1119,6 @@ export function SettingsDialog({
                 data-on={here || undefined}
                 onClick={() => goto(g.id)}
               >
-                {GROUP_ICON[g.id]}
                 <span className="tm-set-trunc">{g.label}</span>
                 {n > 0 ? (
                   <span

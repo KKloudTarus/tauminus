@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
+  agentKeyId,
   agentsClient,
   type AgentsClient,
   type GuardClient,
@@ -23,14 +24,13 @@ import { loadKeymap } from "@/features/keymap/editing.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
 import { TabNames } from "@/features/workspace/tab-names.ts";
+import { isLive } from "@/features/workspace/close-tab.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import type { Workspace } from "@/features/workspace/workspace.ts";
 import { type Opened } from "@/features/workspace/workspace.ts";
 import { HostsStore } from "@/features/hosts/hosts-store.ts";
 import { CloudMachinesStore } from "@/features/hosts/cloud-machines-store.ts";
 import { InventoryStore } from "@/features/hosts/inventory-store.ts";
-import { agentKeyId } from "@/ipc/agents.ts";
-import { HeldCalls } from "@/features/agents/held-calls.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { HostSystems } from "@/features/hosts/host-systems.ts";
@@ -125,31 +125,7 @@ export class Workbench {
     this.agentSessions = options.agentSessions
       ? new AgentsStore(options.agentSessions, options.initialLayoutClass)
       : undefined;
-    this.heldCalls = new HeldCalls(
-      this.guard,
-      (reason) => this.toast(reason),
-      (call) => {
-        const row = this.agentSessions
-          ?.backendRows()
-          .find((agent) => agent.key.hostId === call.hostId && agent.agent === call.agent);
-        const key = row && agentKeyId(row.key);
-        if (key && (this.agentActivity.shownAgent === key || this.agentSessions?.isCancelling(key)))
-          return;
-        const scope = JSON.stringify([
-          "held tool call",
-          call.hostId,
-          row?.projectId ?? key ?? call.agent,
-        ]);
-        if (this.terminalTools.notices.allow(scope, Date.now()) === true)
-          this.toast("An agent needs permission to run a tool call.");
-      },
-    );
-    if (this.agentSessions) {
-      const agents = this.agentSessions;
-      this.heldCalls.subscribe(() => agents.setHeldCalls(this.heldCalls.getSnapshot()));
-      this.heldCalls.start();
-      agents.start();
-    }
+    this.agentSessions?.start();
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
     // Each list the backend sends drops the avatars of projects and paths
@@ -284,6 +260,8 @@ export class Workbench {
         options.initialLayoutClass,
       );
     this.runtimeTabs = new RuntimeTabs({
+      refreshAgentCheckout: (host, selection) =>
+        this.projects.refreshAgentCheckout(host, selection),
       workspace: this.workspace,
       client: this.runtime,
       notify: (message) => this.hosts.notify(message),
@@ -299,7 +277,11 @@ export class Workbench {
       ? new MigrationNoticeStore(options.migrationNotice)
       : undefined;
     void this.migration?.load();
-    this.tabNames = new TabNames(this.workspace);
+    this.tabNames = new TabNames(this.workspace, (terminal) => {
+      const spec = terminal.spec;
+      if (spec.kind !== "plain-agent") return undefined;
+      return spec.key && isLive(terminal.getStatus().kind) ? agentKeyId(spec.key) : null;
+    });
     this.agentActivity.watchSessions();
     this.workspace.subscribe(() => this.tabs.syncWatched());
     this.terminalTools.watchHistoryPolicy();
@@ -342,8 +324,6 @@ export class Workbench {
    * the tab strip reads a tab's live status through.
    */
   readonly agentSessions: AgentsStore | undefined;
-
-  readonly heldCalls: HeldCalls;
 
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
@@ -413,7 +393,7 @@ export class Workbench {
   /** The agent client factory the tab strip reads an agent tab's live status through. */
   readonly agents: () => Promise<AgentsClient>;
 
-  /** The guard of guarded hosts: the helper's status and its install. */
+  /** The guard helper: its status on each host and its install. */
   readonly guard: () => Promise<GuardClient>;
 
   readonly dependencies: HostDependenciesClient | undefined;
@@ -460,7 +440,7 @@ export class Workbench {
   /** Runs the action bound to a key event. Returns true when it handled the key. */
   handleKey(event: KeyboardEvent): boolean {
     const action = this.keymap.match(event);
-    if (!action) {
+    if (!action || this.commands.passesKey(action, event.target)) {
       return false;
     }
     event.preventDefault();
@@ -519,7 +499,6 @@ export class Workbench {
     this.#stopHostSystems();
     this.inventory?.dispose();
     this.agentActivity.dispose();
-    this.heldCalls.dispose();
     this.agentSessions?.dispose();
     this.tabNames.dispose();
     this.workspace.dispose();

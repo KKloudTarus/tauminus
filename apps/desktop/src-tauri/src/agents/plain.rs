@@ -6,18 +6,15 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use specta::Type;
-use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
+use tauminus_agents::{LaunchError, LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
-use tauminus_app::ports::AgentRuntimeError;
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
-use tauminus_domain::agent_launch::AgentCli;
+use tauminus_domain::agent_launch::{AgentCli, AgentMode};
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{Manager as _, State};
 
-use super::{
-    AgentKeyView, AgentStartView, AgentsState, HostGuards, PreflightInventory, guarded_start,
-};
+use super::{AgentKeyView, AgentStartView, AgentsState, PreflightInventory};
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
@@ -117,41 +114,10 @@ fn start_of(
             args: argv.collect(),
             cwd: folder.map(Into::into),
             env,
+            integration: false,
         },
         stop,
     ))
-}
-
-async fn check_plain_host(
-    agents: &AgentsState,
-    hosts: &crate::hosts::Hosts,
-    host: &HostRef,
-    cli: AgentCli,
-) -> Result<(), CommandError> {
-    if let HostRef::Saved(id) = host
-        && hosts
-            .book()?
-            .guarded(id)
-            .await
-            .map_err(|_| AgentError::Runtime(guarded_start()))?
-    {
-        if cli == AgentCli::ClaudeCode
-            && let Some(guard) = &agents.launch_guard
-        {
-            guard
-                .admit(id, cli)
-                .await
-                .map_err(|why| AgentError::Runtime(AgentRuntimeError::Unavailable(why)))?;
-        }
-        if cli == AgentCli::Codex {
-            return Err(AgentError::Runtime(AgentRuntimeError::Unavailable(
-                "Guarded Codex requires a tmux session.".into(),
-            ))
-            .into());
-        }
-        return Err(AgentError::Runtime(guarded_start()).into());
-    }
-    Ok(())
 }
 
 impl Start {
@@ -161,6 +127,7 @@ impl Start {
         preflight: &crate::preflight::PreflightState,
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
+        checkout: Option<tauminus_app::ports::TaskAgentPin>,
         size: TerminalSize,
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
@@ -170,7 +137,33 @@ impl Start {
             Self::Local(process, stop) => {
                 let local = shells.clone();
                 let mut stream = tauri::async_runtime::spawn_blocking(move || {
-                    local.launch_agent(&process, size)
+                    #[cfg(windows)]
+                    let (process, admission) = if let Some(pin) = checkout {
+                        let mut process = process;
+                        let folder = process
+                            .cwd
+                            .as_deref()
+                            .ok_or_else(|| launch_error("Missing task folder."))?;
+                        let (cwd, guards) = tauminus_pty::hold_task_agent_directory(folder, &pin)
+                            .map_err(launch_error)?;
+                        process.cwd = Some(cwd);
+                        let receipt = windows::task_start_receipt(&mut process, &pin)?;
+                        (process, Some((guards, receipt, pin)))
+                    } else {
+                        (process, None)
+                    };
+                    #[cfg(not(windows))]
+                    let _ = checkout;
+                    let stream = local
+                        .launch_agent(&process, size)
+                        .map_err(CommandError::from)?;
+                    #[cfg(windows)]
+                    if let Some((_guards, receipt, pin)) = admission {
+                        return tauri::async_runtime::block_on(windows::confirm_task_start(
+                            receipt, stream, &pin,
+                        ));
+                    }
+                    Ok::<_, CommandError>(stream)
                 })
                 .await
                 .map_err(launch_error)??;
@@ -200,12 +193,13 @@ impl Start {
 #[specta::specta]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Tauri injects separate services and terminal channels"
+    clippy::too_many_lines,
+    reason = "Tauri injects separate services and terminal channels, and the open checks each before the launch"
 )]
-pub(crate) async fn agent_open_plain(
+pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     agents: State<'_, AgentsState>,
     sessions: State<'_, Arc<SessionManager>>,
-    shells: State<'_, LocalShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
     hosts: State<'_, crate::hosts::Hosts>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
@@ -214,11 +208,18 @@ pub(crate) async fn agent_open_plain(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
+    let shells = app.state::<LocalShells>();
+    let selection = request.task_checkout.clone();
     let mut request: StartRequest = request.try_into()?;
-    let size = TerminalSize::try_from(size)?;
+    if request.orchestration.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::NotAllowed,
+            "Orchestration requires a tmux session that can confirm the parent process and checkout.",
+        ));
+    }
     let host = request.host.clone();
-    let link = super::launch_link(&hosts, &links, &host).await?;
-    check_plain_host(&agents, &hosts, &host, request.cli).await?;
+    let mut link = super::launch_link(&hosts, &links, &host).await?;
+    let size = TerminalSize::try_from(size)?;
     request.mode = super::resolved_host_mode(agents.state_store.as_ref(), &host).await;
     let (preflight_book, folders) = preflight
         .0
@@ -253,14 +254,53 @@ pub(crate) async fn agent_open_plain(
             },
         )
         .await
-        .map_err(launch_error)?;
+        .map_err(|error| {
+            if host == HostRef::Local
+                && family == OsFamily::Windows
+                && request.cli == AgentCli::Codex
+                && request.mode == AgentMode::Supervised
+                && matches!(
+                    error,
+                    LaunchError::UnsupportedCodexApproval(_) | LaunchError::NotPosixSupervisedCodex
+                )
+            {
+                CommandError::new(ErrorCode::UnsupportedCodexApproval, error.to_string())
+            } else {
+                launch_error(error)
+            }
+        })?;
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
+    let selected = if let Some(selection) = selection {
+        Some(
+            selection
+                .agent_target(&app.state::<crate::projects::ProjectsState>(), &request)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let pin = selected.as_ref().map(|(_, pin)| pin.clone());
+    if let Some(link) = &mut link {
+        link.1.clone_from(&pin);
+    }
+    let mut plan = plan;
+    if let Some(pin) = &pin
+        && family == OsFamily::Posix
+    {
+        plan.argv = pin.posix_argv(&plan.argv);
+    }
+    if pin.is_some() && family == OsFamily::Windows && host != HostRef::Local {
+        return Err(launch_error("Remote Windows task agents are unavailable."));
+    }
+    // Local command planning uses the selected folder to classify network batch
+    // launchers. The wrapper inherits the cwd opened under the registration handles.
     let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), size)
+        .open(&shells, &preflight, &host, link.as_ref(), pin, size)
         .await?;
+    drop(selected);
     meta.agent = true;
     let (sink, handle) = agents.sessions.sink(ChannelSink {
         output: on_output,
@@ -306,7 +346,7 @@ pub(crate) async fn agent_open_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tauminus_domain::agent_launch::AgentCli;
+    #[cfg(unix)]
     use tauminus_domain::agent_status::Source;
 
     /// Exercise the foreground IPC command with an inert helper. Its stdout
@@ -314,6 +354,7 @@ mod tests {
     #[test]
     fn the_foreground_command_uses_the_supervised_policy_for_the_host_family() {
         use crate::ipc_tests::{app_with_builder, call};
+        use tauminus_agents::LaunchError::{NotPosixSupervisedCodex, UnsupportedCodexApproval};
         use tauminus_app::ports::{BoxFuture, HelperLocator};
         use tauminus_app::preflight::InventoryStore;
         use tauminus_domain::preflight::{
@@ -340,7 +381,7 @@ mod tests {
         let (app, _scratch) = app_with_builder("foreground-supervised-codex", |_| {}, builder);
         let db = app.state::<crate::settings::StateDb>();
         let store = tauminus_store::preflight::StateInventory::new(db.store.clone().unwrap());
-        let inventory = HostInventory {
+        let mut inventory = HostInventory {
             probes: vec![ProbeResult {
                 group: "codex".into(),
                 status: CheckStatus::Found,
@@ -360,25 +401,46 @@ mod tests {
             }],
             ..HostInventory::default()
         };
-        tauri::async_runtime::block_on(store.put(&HostRef::Local, &inventory, 1)).unwrap();
-        let args = serde_json::json!({
-            "request": {"hostId": null, "cli": "codex", "args": ["resume", "--last"]},
-            "size": {"cols": 80, "rows": 24}, "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
-        });
-        let result = call(&app, "agent_open_plain", args);
+        let open = |args: &[&str]| {
+            let input = serde_json::json!({
+                "request": {"hostId": null, "cli": "codex", "args": args},
+                "size": {"cols": 80, "rows": 24},
+                "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2"
+            });
+            call(&app, "agent_open_plain", input)
+        };
         if cfg!(windows) {
-            let error = result.unwrap_err();
-            assert_eq!(error["code"], "launch_failed");
-            assert!(
-                error["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("requires a POSIX host"),
-                "{error}"
-            );
+            // Exhaust the slots required by PTY open. Planning must refuse first.
+            let sessions = app.state::<Arc<SessionManager>>();
+            let slots: Vec<_> = std::iter::from_fn(|| sessions.reserve().ok()).collect();
+            assert!(!slots.is_empty());
+            let resume: &[&str] = &["resume", "00112233-4455-4677-8899-aabbccddeeff"];
+
+            // Missing inventory is still an ordinary launch failure.
+            assert_eq!(open(resume).unwrap_err()["code"], "launch_failed");
+
+            inventory.probes[0].data[0].path = r"C:\Tools\codex.exe".into();
+            let unverified = "0.177.4";
+            for (stamp, version, reason) in [
+                (1, "0.174.0", NotPosixSupervisedCodex),
+                (2, unverified, UnsupportedCodexApproval(unverified.into())),
+            ] {
+                inventory.probes[0].data[0].version = Some(version.into());
+                tauri::async_runtime::block_on(store.put(&HostRef::Local, &inventory, stamp))
+                    .unwrap();
+                for argv in [resume, &[]] {
+                    let refused = open(argv).unwrap_err();
+                    assert_eq!(refused["code"], "unsupported_codex_approval", "{refused}");
+                    assert_eq!(refused["message"], reason.to_string(), "{version} {argv:?}");
+                    assert_eq!(sessions.open_count(), 0);
+                    assert!(app.state::<AgentsState>().sessions.rows().is_empty());
+                    assert!(output.try_recv().is_err());
+                }
+            }
             return;
         }
-        result.unwrap();
+        tauri::async_runtime::block_on(store.put(&HostRef::Local, &inventory, 1)).unwrap();
+        open(&["resume", "--last"]).unwrap();
         let mut bytes = Vec::new();
         while !bytes.contains(&b'\n') {
             bytes.extend(
@@ -405,7 +467,7 @@ mod tests {
         };
         let request = LaunchRequest {
             cli: AgentCli::Codex,
-            mode: tauminus_domain::agent_launch::AgentMode::Supervised,
+            mode: AgentMode::Supervised,
             args: vec!["resume".into(), "--last".into()],
             agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
             session: None,
@@ -449,7 +511,7 @@ mod tests {
             "/bin/echo",
             &LaunchRequest {
                 cli,
-                mode: tauminus_domain::agent_launch::AgentMode::Supervised,
+                mode: AgentMode::Supervised,
                 args,
                 agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
                 session: None,

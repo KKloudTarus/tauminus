@@ -77,6 +77,15 @@ test.describe("saved hosts", () => {
     await expect(focusedScreen(page)).toContainText("$");
   });
 
+  test("the Hosts header tooltip leaves the first host's menu clickable", async ({ page }) => {
+    const header = sidebar(page).getByRole("button", { name: "More host actions" });
+    const local = sidebar(page).getByRole("button", { name: "More actions for This computer" });
+    await header.hover();
+    await expect(page.getByRole("tooltip")).toHaveText("More host actions");
+    await local.click({ timeout: 3000 });
+    await expect(page.getByRole("menuitem", { name: "New terminal" })).toBeVisible();
+  });
+
   test("the first-launch hint imports ~/.ssh/config", async ({ page }) => {
     const hint = page.getByRole("region", { name: "Getting started" });
     await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
@@ -120,6 +129,59 @@ test.describe("saved hosts", () => {
     await expect(sidebar(page).getByRole("status")).toHaveText(
       /skipped 2: .*moba-web \(already saved\)/,
     );
+  });
+
+  test("reviews local PuTTY sessions and imports a host through its group's SOCKS5 proxy", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      window.tauminusSeed = {
+        groups: [
+          {
+            id: "putty",
+            name: "PuTTY",
+            settings: { route: { kind: "socks5", host: "gateway.example", port: 1080 } },
+          },
+        ],
+        hosts: [],
+        projects: [],
+      };
+    });
+    await page.reload();
+    await palettePage(page).runFromHeader("Import hosts from PuTTY on this computer");
+    const dialog = frame(page).addHostDialog;
+    await expect(dialog.getByRole("tab", { name: "File or cloud" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await dialog.getByRole("button", { name: "PuTTY on this computer" }).click();
+    const preview = dialog.getByRole("region", { name: "PuTTY import preview" });
+    const inherited = preview.getByRole("checkbox", { name: /^Item 1: putty-web,/ });
+    const relayed = preview.getByRole("checkbox", {
+      name: /putty-web.*SSH route: ops@relay\.example:2222.*ProxyPassword omitted/,
+    });
+    await expect(inherited).toHaveAccessibleName(
+      "Item 1: putty-web, web.putty.internal:22, SSH route: SOCKS5 gateway.example:1080",
+    );
+    await expect(inherited).toBeChecked();
+    await expect(relayed).not.toBeChecked();
+    await relayed.check();
+    await expect(inherited).not.toBeChecked();
+    await inherited.check();
+    await expect(relayed).not.toBeChecked();
+    await expect(preview.getByRole("checkbox", { name: /kitty-db/ })).toBeChecked();
+    await expect(frame(page).host("kitty-db")).toHaveCount(0);
+    await preview.getByRole("button", { name: "Import selected hosts" }).click();
+    const report =
+      "Imported 2 hosts from PuTTY; skipped 2: putty-web (item 3: duplicate name), " +
+      "serial-console (item 4: a serial session, not SSH). Ignored fields: private key for item 2 (kitty-db)";
+    await expect(dialog.getByRole("alert")).toHaveText(report);
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(frame(page).host("kitty-db")).toBeVisible();
+    const editor = await frame(page).editHost("putty-web");
+    await expect(
+      editor.getByText("Inherited from PuTTY: SOCKS5 proxy gateway.example:1080", { exact: true }),
+    ).toBeVisible();
   });
 
   test("imports a cloud account after showing what would change", async ({ page }) => {
@@ -254,17 +316,15 @@ test.describe("saved hosts", () => {
     await expect(sidebar(page)).toBeVisible();
   });
 
-  test("marks a prod host's pane and tab, and asks before a dangerous command", async ({
+  test("marks a prod host's pane and tab, and runs its commands as on any host", async ({
     page,
   }) => {
     await connectProd(page);
-    await expect(frame(page).focusedPane).toHaveAttribute("data-guarded", "true");
+    await expect(frame(page).focusedPane).toHaveAttribute("data-prod-host", "true");
     const strip = frame(page).tab({ name: "db", exact: true });
     await expect(strip).toBeVisible();
     // The strip's tab says prod too, by text and by name.
-    await expect(strip).toHaveAccessibleDescription(
-      "Production host, commands are checked before they run",
-    );
+    await expect(strip).toHaveAccessibleDescription("Production host");
     await expect(strip.getByText("prod", { exact: true })).toBeVisible();
     // The work area's 2 px line marks production; no pane gets a frame.
     const line = page.getByTestId("prod-line");
@@ -292,76 +352,36 @@ test.describe("saved hosts", () => {
     await expect(tab).toHaveAttribute("aria-current", "page");
     await expect(frame(page).host("db").getByText("prod", { exact: true })).toBeVisible();
 
+    // A command runs at Enter without a question.
     await page.keyboard.type("rm -rf /srv");
     await expect(focusedScreen(page)).toContainText("$ rm -rf /srv");
     await page.keyboard.press("Enter");
-    const dialog = dialogs(page).named("Confirm production command");
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId("guard-text")).toHaveText("rm -rf /srv");
-    await expect(dialog.getByTestId("guard-findings")).toContainText("Deletes files recursively");
-    // The pane's session is in no project of its Home tab, so no folder is named.
-    await expect(dialog).toContainText("It will run on db. This can stop");
-    const run = dialog.getByRole("button", { name: "Run on db" });
-    await expect(run).toHaveAttribute("aria-disabled", "true");
-
-    // A reflexive Enter runs nothing, and neither does a name in the wrong case.
-    await page.keyboard.press("Enter");
-    await page.keyboard.type("DB");
-    await expect(run).toHaveAttribute("aria-disabled", "true");
-    await run.click({ force: true });
-    await expect(dialog).toBeVisible();
-    await expect(focusedScreen(page)).not.toContainText("command not found");
-
-    // Escape asks before it drops the typed name; the line stays.
-    await page.keyboard.press("Escape");
-    await dialog.getByRole("button", { name: "Discard" }).click();
-    await expect(dialog).toHaveCount(0);
-    await expect(focusedScreen(page)).toContainText("$ rm -rf /srv");
-    await expect(focusedScreen(page)).not.toContainText("command not found");
-
-    await page.keyboard.press("Enter");
-    await expect(dialog).toBeVisible();
-    await page.keyboard.type("db");
-    await run.click();
     await expect(focusedScreen(page)).toContainText("rm: command not found");
 
     // A harmless line runs without a question.
     await page.keyboard.type("echo fine");
     await page.keyboard.press("Enter");
     await expect(focusedScreen(page)).toContainText(/^.*fine\s*\$/m);
-    await expect(dialogs(page).named(/^Run |^Confirm production/)).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
-  test("asks before a multi-line paste into a prod host", async ({ page, context }) => {
+  test("asks before a multi-line paste into a prod host as into any host", async ({
+    page,
+    context,
+  }) => {
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await connectProd(page);
     await page.evaluate(() => navigator.clipboard.writeText("echo one\necho two\n"));
     await page.keyboard.press("Control+Shift+V");
-    const dialog = dialogs(page).named("Paste 2 lines into db?");
+    const dialog = dialogs(page).named("Paste 2 lines?");
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId("guard-text")).toHaveText("echo one\necho two");
+    await expect(dialog.getByTestId("paste-text")).toHaveText("echo one\necho two");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(focusedScreen(page)).not.toContainText("one");
 
     await page.keyboard.press("Control+Shift+V");
     await dialog.getByRole("button", { name: "Paste" }).click();
     await expect(focusedScreen(page)).toContainText("two");
-  });
-
-  test("turning the guard off in the editor stops the checks", async ({ page }) => {
-    await connectProd(page);
-    const editor = await frame(page).editHost("db");
-    await editor.getByText("Prod guard").click();
-    await choose(editor, "Check commands before they run", "off");
-    await editor.getByRole("button", { name: "Save" }).click();
-    await frame(page).closeHostTools();
-    await expect(frame(page).focusedPane).toHaveAttribute("data-guarded", "false");
-    // The prod tag still marks the work area.
-    await expect(page.getByTestId("prod-line")).toBeVisible();
-    await frame(page).focusedPane.click();
-    await page.keyboard.type("rm -rf /srv");
-    await page.keyboard.press("Enter");
-    await expect(focusedScreen(page)).toContainText("rm: command not found");
   });
 
   test("sets agent forwarding and environment variables, with a warning", async ({ page }) => {

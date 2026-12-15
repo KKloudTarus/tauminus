@@ -4,7 +4,7 @@
 import "@/app/styles.css";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type Locator, page, userEvent } from "vitest/browser";
+import { cdp, type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
@@ -150,9 +150,9 @@ async function split(app: Workbench, direction: "row" | "column") {
 
 /**
  * A tab on the production host "live", split with a local shell that has
- * focus: the guarded pane is the one that would be hidden.
+ * focus: the production pane is the one that would be hidden.
  */
-async function guardedSplit() {
+async function prodSplit() {
   // The fake signs in to vault.test with the shared vault.
   const vault = sharedFakeVault();
   if (!vault.unlocked()) await vault.create("correct horse");
@@ -177,7 +177,86 @@ async function guardedSplit() {
 
 const prodLine = () => document.querySelector<HTMLElement>('[data-testid="prod-line"]');
 
+function buttonAtCenter(button: Element) {
+  const box = button.getBoundingClientRect();
+  return button.ownerDocument
+    .elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    ?.closest("button");
+}
+
+async function hoverCopy(toolbar: Locator, name: string) {
+  const button = toolbar.getByRole("button", { name });
+  await userEvent.hover(button);
+  await new Promise<void>((done) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done())),
+  );
+  await expect.element(button).toBeVisible();
+  expect(buttonAtCenter(button.element())).toBe(button.element());
+}
+
 describe("the look of a split", () => {
+  it.each(["short", "dense"])(
+    "keeps copy targets clear of pane controls with %s output (#899)",
+    async (kind) => {
+      const { app } = await opened();
+      await split(app, "row");
+      const [left] = paneIds(tab(app).root);
+      const pane = section(left!);
+      const controller = app.workspace.terminal(left!)!;
+      const term = controller.terminal;
+      await document.fonts.ready;
+      term.options.letterSpacing = Math.floor(
+        (7 - controller.cellSize().width) * window.devicePixelRatio,
+      );
+      pane.style.width = "320px";
+      const grid = pane.querySelector(".xterm-screen")!;
+      await vi.waitFor(() =>
+        expect(Math.abs(320 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+      );
+      expect(pane.getBoundingClientRect().width).toBe(320);
+      const header = "QA_PS_PROFILE> ";
+      const command = kind === "short" ? "echo report" : "a".repeat(term.cols - header.length - 1);
+      const output = kind === "short" ? "report" : "x".repeat(term.cols - 1);
+      const marked = "\u001b]133;A\u0007" + header + "\u001b]133;B\u0007";
+      await new Promise<void>((done) =>
+        term.write(
+          "\u001bc" +
+            marked +
+            command +
+            "\r\n\u001b]133;C\u0007" +
+            output +
+            "\r\n\u001b]133;D;7\u0007" +
+            marked,
+          done,
+        ),
+      );
+      await userEvent.hover(pane);
+      const corner = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
+      await vi.waitFor(() => expect(getComputedStyle(corner).pointerEvents).toBe("auto"));
+      const cells = grid.getBoundingClientRect();
+      grid.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: cells.left + 5,
+          clientY: cells.top + controller.cellSize().height / 2,
+        }),
+      );
+      const toolbar = page.getByRole("toolbar", { name: /^Command/u });
+      await expect.element(toolbar).toBeVisible();
+      for (const name of ["Copy command", "Copy output", "Maximize pane", "Close pane"]) {
+        const button = pane.querySelector("button[aria-label='" + name + "']")!;
+        expect(buttonAtCenter(button)).toBe(button);
+      }
+      const box = toolbar.element().getBoundingClientRect();
+      const controls = corner.getBoundingClientRect();
+      expect(
+        box.right <= controls.left || box.top >= controls.bottom || box.bottom <= controls.top,
+      ).toBe(true);
+      await hoverCopy(toolbar, "Copy command");
+      await hoverCopy(toolbar, "Copy output");
+    },
+  );
+
   it("draws no line and dims nothing while the tab holds one pane", async () => {
     const { app } = await opened();
     const [only] = paneIds(tab(app).root);
@@ -220,9 +299,9 @@ describe("the look of a split", () => {
     expect(section(left!).classList.contains("pane-dim")).toBe(false);
   });
 
-  it("puts no frame and no bar on a guarded pane", async () => {
-    const { app, live } = await guardedSplit();
-    await expect.poll(() => section(live).dataset["guarded"]).toBe("true");
+  it("puts no frame and no bar on a production pane", async () => {
+    const { app, live } = await prodSplit();
+    await expect.poll(() => section(live).dataset["prodHost"]).toBe("true");
     expect(section(live).className).not.toMatch(/ring|border|outline/u);
     expect(getComputedStyle(section(live)).boxShadow).toBe("none");
     // Nothing is drawn into the terminal area (7.1-R6): the work area's line says it.
@@ -232,7 +311,7 @@ describe("the look of a split", () => {
   });
 
   it("draws the 2 px production line over the work area while a prod pane has focus", async () => {
-    const { app, live } = await guardedSplit();
+    const { app, live } = await prodSplit();
     // The new local pane has focus: no line.
     expect(prodLine()).toBeNull();
     app.workspace.focusPane(live);
@@ -624,6 +703,178 @@ describe("maximise and restore", () => {
     expect(app.getState().maximized).toBeUndefined();
   });
 
+  it("keeps a short receiving pane's broadcast indicator clear of its controls (#921)", async () => {
+    const { app } = await opened();
+    app.windowLayout.setSidebarForm("rail");
+    await split(app, "row");
+    await split(app, "row");
+    app.workspace.focusPane(paneIds(tab(app).root)[0]!);
+    await split(app, "column");
+    await split(app, "column");
+    const ids = paneIds(tab(app).root);
+    expect(ids).toHaveLength(5);
+    app.terminalInput.broadcast.set(ids);
+    const pane = section(ids[0]!);
+    await document.fonts.ready;
+    container().style.width = "760px";
+    container().style.height = "332px";
+    const resize = async (direction: "row" | "column", keys: string) => {
+      const separator = container().querySelector<HTMLElement>(
+        `[role="separator"][aria-label="${SEPARATOR_LABEL[direction]}"]`,
+      )!;
+      await expect
+        .poll(() => separator.getAttribute("aria-valuemin"))
+        .toBe(fallbackMinimum(3).slice(0, -1));
+      separator.focus();
+      await userEvent.keyboard(keys);
+    };
+    await resize("row", "{Home}{ArrowRight}{ArrowRight}{ArrowRight}");
+    await resize("column", "{Home}{ArrowDown}{ArrowDown}");
+    const box = pane.getBoundingClientRect();
+    expect(box.width).toBeGreaterThan(160);
+    expect(box.width).toBeLessThan(192);
+    expect(box.height).toBeGreaterThan(54);
+    expect(box.height).toBeLessThan(60);
+    const status = pane.querySelector<HTMLElement>('[data-testid="broadcast-badge"]')!;
+    await expect.element(status).toBeVisible();
+    const badge = status.getBoundingClientRect();
+    const controls = pane.querySelector("[data-pane-controls]")!.getBoundingClientRect();
+    expect(badge.left).toBeGreaterThanOrEqual(box.left);
+    expect(badge.right).toBeLessThanOrEqual(box.right);
+    expect(badge.top).toBeGreaterThanOrEqual(box.top);
+    expect(badge.bottom).toBeLessThanOrEqual(box.bottom);
+    expect(badge.right <= controls.left || badge.top >= controls.bottom).toBe(true);
+    expect(status.textContent).toBe("Broadcast");
+    await expect.element(status.querySelector("svg")!).toBeVisible();
+
+    // At both 8% minimums the controls can fill the entire row.
+    await resize("row", "{Home}");
+    await resize("column", "{Home}");
+    const tiny = pane.getBoundingClientRect();
+    expect(tiny.width).toBeLessThan(62);
+    expect(tiny.height).toBeLessThan(28);
+    const mark = status.getBoundingClientRect();
+    expect(mark.width).toBeGreaterThanOrEqual(12);
+    expect(mark.height).toBeGreaterThanOrEqual(3);
+    expect(mark.left).toBeGreaterThanOrEqual(tiny.left);
+    expect(mark.right).toBeLessThanOrEqual(tiny.right);
+    expect(mark.bottom).toBeLessThanOrEqual(
+      pane.querySelector("[data-pane-controls]")!.getBoundingClientRect().top,
+    );
+    expect(mark.top).toBeGreaterThanOrEqual(tiny.top);
+    expect(mark.bottom).toBeLessThanOrEqual(tiny.bottom);
+
+    const chrome = cdp();
+    try {
+      await chrome.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+      await expect.poll(() => matchMedia("(pointer: coarse)").matches).toBe(true);
+      // Keep the 8% column and give the first row 18% of 284 px.
+      container().style.height = "292px";
+      await expect.poll(() => container().clientHeight).toBe(292);
+      await resize("column", "{Home}{ArrowDown}{ArrowDown}");
+      const touchPane = pane.getBoundingClientRect();
+      const bar = pane.querySelector("[data-pane-controls]")!.getBoundingClientRect();
+      expect(touchPane.width).toBeCloseTo(60, 0);
+      expect(touchPane.height).toBeCloseTo(51, 0);
+      expect(bar.height).toBeGreaterThanOrEqual(40);
+      expect(bar.left).toBeLessThan(touchPane.left);
+      const live = status.getBoundingClientRect();
+      expect(live.width).toBeGreaterThanOrEqual(12);
+      expect(live.height).toBeGreaterThanOrEqual(3);
+      expect(live.left).toBeGreaterThanOrEqual(touchPane.left);
+      expect(live.right).toBeLessThanOrEqual(touchPane.right);
+      expect(live.top).toBeGreaterThanOrEqual(touchPane.top);
+      expect(live.bottom).toBeLessThanOrEqual(bar.top);
+    } finally {
+      await chrome.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  it("keeps the active broadcast status on a pane resized to the fallback minimum (#921)", async () => {
+    const { app } = await opened();
+    app.windowLayout.setSidebarForm("rail");
+    await split(app, "row");
+    await split(app, "row");
+    const ids = paneIds(tab(app).root);
+    expect(ids).toHaveLength(3);
+    app.terminalInput.broadcast.set(ids);
+    const pane = section(ids[0]!);
+    await document.fonts.ready;
+    container().style.width = "760px";
+    await expect.poll(() => container().clientWidth).toBe(760);
+    const separator = container().querySelector<HTMLElement>('[role="separator"]')!;
+    await expect
+      .poll(() => separator.getAttribute("aria-valuemin"))
+      .toBe(fallbackMinimum(3).slice(0, -1));
+    separator.focus();
+    await userEvent.keyboard("{Home}");
+    await expect.poll(() => pane.getBoundingClientRect().width).toBeLessThan(62);
+    const label = pane.querySelector<HTMLElement>('[data-testid="broadcast-badge"]')!;
+    await expect.element(label).toBeVisible();
+    const box = pane.getBoundingClientRect();
+    const badge = label.getBoundingClientRect();
+    await expect.element(label.querySelector("svg")!).toBeVisible();
+    expect(badge.top).toBeGreaterThanOrEqual(
+      pane.querySelector("[data-pane-controls]")!.getBoundingClientRect().bottom,
+    );
+    expect(badge.bottom).toBeLessThanOrEqual(box.bottom);
+    expect(badge.left).toBeGreaterThanOrEqual(box.left);
+    expect(badge.right).toBeLessThanOrEqual(box.right);
+    expect(label.scrollWidth).toBeLessThanOrEqual(label.clientWidth);
+    expect(label.textContent).toBe("Broadcast");
+  });
+
+  it.each([404, 760])(
+    "keeps broadcast status clear of pane controls at %ipx (#921)",
+    async (width) => {
+      const { app } = await opened();
+      await split(app, "column");
+      const [left, right] = paneIds(tab(app).root);
+      const pane = section(right!);
+      container().style.width = width + "px";
+      app.terminalInput.broadcast.set([left!, right!]);
+      await document.fonts.ready;
+      await expect.poll(() => pane.getBoundingClientRect().width).toBe(width);
+
+      async function checkStatus(caption: string, action: string, extra: Element[] = []) {
+        const status = pane.querySelector<HTMLElement>('[data-testid="broadcast-badge"]')!;
+        const controls = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
+        await expect.element(status).toBeVisible();
+        expect(status.textContent).toBe(caption);
+        expect(status.querySelector("svg")?.getBoundingClientRect().width ?? 0).toBe(0);
+        await userEvent.hover(pane);
+        await vi.waitFor(() => expect(getComputedStyle(controls).pointerEvents).toBe("auto"));
+        const buttons = Array.from(controls.querySelectorAll("button"));
+        expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([action, "Close pane"]);
+        const box = pane.getBoundingClientRect();
+        const label = status.getBoundingClientRect();
+        expect(label.left).toBeGreaterThanOrEqual(box.left);
+        expect(label.right).toBeLessThanOrEqual(box.right);
+        expect(label.top).toBeGreaterThanOrEqual(box.top);
+        expect(label.bottom).toBeLessThanOrEqual(box.bottom);
+        expect(status.scrollWidth).toBeLessThanOrEqual(status.clientWidth);
+        for (const button of [...buttons, ...extra]) {
+          const other = button.getBoundingClientRect();
+          expect(buttonAtCenter(button)).toBe(button);
+          expect(
+            label.right <= other.left ||
+              label.left >= other.right ||
+              label.top >= other.bottom ||
+              label.bottom <= other.top,
+          ).toBe(true);
+        }
+      }
+
+      await checkStatus("Broadcast", "Maximize pane");
+      app.tabs.toggleMaximize();
+      await expect.poll(() => pane.dataset["maximized"]).toBe("true");
+      app.workspace.terminal(left!)!.terminal.write("\u0007");
+      const alert = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
+      await expect.element(alert).toBeVisible();
+      await checkStatus("Broadcast paused", "Restore panes", [alert.element()]);
+    },
+  );
+
   it("types into the shown pane only while broadcasting", async () => {
     const { app, sessions, left, right } = await maximisedSplit();
     app.windowLayout.setSidebarForm("rail");
@@ -676,22 +927,73 @@ describe("maximise and restore", () => {
     expect(document.querySelector("[data-hidden-mark]")).toBeNull();
   });
 
+  it("keeps both copy targets clear when a hidden pane rings during paused broadcast (#899)", async () => {
+    const { app, left, right } = await maximisedSplit();
+    app.terminalInput.broadcast.set([left, right]);
+    app.tabs.toggleMaximize();
+    const pane = section(right);
+    const grid = pane.querySelector(".xterm-screen")!;
+    const controller = app.workspace.terminal(right)!;
+    await document.fonts.ready;
+    container().style.width = "404px";
+    await expect
+      .poll(() => pane.querySelector('[data-testid="broadcast-badge"]')?.textContent)
+      .toBe("Broadcast paused");
+    await vi.waitFor(() =>
+      expect(Math.abs(404 - grid.getBoundingClientRect().width)).toBeLessThan(55),
+    );
+    const prompt = "\u001b]133;A\u0007$ \u001b]133;B\u0007";
+    await new Promise<void>((done) =>
+      controller.terminal.write(
+        "\u001bc" +
+          prompt +
+          "echo report\r\n\u001b]133;C\u0007report\r\n\u001b]133;D;0\u0007" +
+          prompt,
+        done,
+      ),
+    );
+    const cells = grid.getBoundingClientRect();
+    grid.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: cells.left + 5,
+        clientY: cells.top + controller.cellSize().height / 2,
+      }),
+    );
+    const toolbar = page.getByRole("toolbar", { name: /^Command/u });
+    await expect.element(toolbar).toBeVisible();
+    app.workspace.terminal(left)!.terminal.write("\u0007");
+    const mark = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
+    await expect.element(mark).toBeVisible();
+    const badge = mark.element().getBoundingClientRect();
+    await vi.waitFor(() => {
+      const box = toolbar.element().getBoundingClientRect();
+      expect(box.right <= badge.left || box.left >= badge.right || box.top >= badge.bottom).toBe(
+        true,
+      );
+    });
+    await hoverCopy(toolbar, "Copy command");
+    await hoverCopy(toolbar, "Copy output");
+    await mark.click();
+    expect(app.getState().maximized).toBeUndefined();
+  });
+
   it("counts new output in hidden panes apart from what needs the user", () => {
     expect(hiddenLabel("unread", 2)).toBe("New output in 2 hidden panes");
     expect(hiddenLabel("error", 2)).toBe("2 hidden panes need you");
   });
 
-  it("shows every pane when a hidden one asks a production question", async () => {
-    const { app, live } = await guardedSplit();
+  it("shows every pane when a hidden one asks to paste", async () => {
+    const { app, live } = await prodSplit();
     app.tabs.toggleMaximize();
     expect(app.getState().maximized).toBe(tab(app).id);
     await expect.poll(() => section(live).hasAttribute("inert")).toBe(true);
-    // The hidden pane is on the production host: a broadcast or a trigger types a delete.
-    app.workspace.terminal(live)!.type("rm -rf /srv\r");
+    // The hidden pane gets a multi-line paste, as a broadcast would type it.
+    app.workspace.terminal(live)!.type("echo a\necho b\n", { paste: true });
     await expect.poll(() => app.getState().maximized).toBeUndefined();
     // The question is a modal over the app, named for the pane's host.
     const dialog = document.querySelector<HTMLElement>(
-      '[role="dialog"] [data-testid="guard-dialog"]',
+      '[role="dialog"] [data-testid="paste-dialog"]',
     );
     expect(dialog).not.toBeNull();
     await expect.element(dialog!).toBeVisible();
@@ -699,10 +1001,10 @@ describe("maximise and restore", () => {
   });
 
   it("does not hide a pane that waits for an answer", async () => {
-    const { app, live } = await guardedSplit();
+    const { app, live } = await prodSplit();
     const [, local] = paneIds(tab(app).root);
-    app.workspace.terminal(live)!.type("rm -rf /srv\r");
-    await expect.poll(() => app.workspace.terminal(live)!.getGuardRequest()).toBeDefined();
+    app.workspace.terminal(live)!.type("echo a\necho b\n", { paste: true });
+    await expect.poll(() => app.workspace.terminal(live)!.getPasteRequest()).toBeDefined();
     // The question took focus; the user goes back to the local pane and maximises it.
     app.workspace.focusPane(local!);
     app.tabs.toggleMaximize();
@@ -710,34 +1012,34 @@ describe("maximise and restore", () => {
     await expect.element(toast("Another pane in this tab is waiting for an answer")).toBeVisible();
   });
 
-  it("keeps the tab marked as production while the guarded pane is hidden", async () => {
-    const { app, live } = await guardedSplit();
+  it("keeps the tab marked as production while the production pane is hidden", async () => {
+    const { app, live } = await prodSplit();
     app.tabs.toggleMaximize();
     await expect.poll(() => section(live).hasAttribute("inert")).toBe(true);
     const wrap = document.querySelector<HTMLElement>(`[data-tab-wrap="${tab(app).id}"]`)!;
-    expect(wrap.dataset["guarded"]).toBe("true");
+    expect(wrap.dataset["prodHost"]).toBe("true");
   });
 });
 
-/** The text of the production question open now, or undefined. */
+/** Where the paste question open now says the paste lands, or undefined. */
 const question = () =>
-  document.querySelector<HTMLElement>('[role="dialog"] [data-testid="guard-dialog"]')
+  document.querySelector<HTMLElement>('[role="dialog"] [data-testid="paste-target"]')
     ?.textContent ?? undefined;
 
 /**
- * Sends a delete to `paneId`, as a broadcast or a trigger would, reads the
- * sentence that names where it lands, and cancels it.
+ * Pastes two lines into `paneId`, as a broadcast would, reads the line that
+ * names where they land, and cancels it.
  */
 async function asked(app: Workbench, paneId: string) {
-  app.workspace.terminal(paneId)!.type("rm -rf /srv\r");
-  await expect.poll(question).toContain("This can stop or remove live data");
+  app.workspace.terminal(paneId)!.type("echo a\necho b\n", { paste: true });
+  await expect.poll(question).toContain("Target:");
   const text = question()!;
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect.poll(question).toBeUndefined();
   return text;
 }
 
-describe("the production question in a split", () => {
+describe("the paste question in a split", () => {
   it("names the project of the pane that asks, never the tab's", async () => {
     const vault = sharedFakeVault();
     if (!vault.unlocked()) await vault.create("correct horse");
@@ -799,17 +1101,17 @@ describe("the production question in a split", () => {
     await expect.element(status.getByText("app", { exact: true })).not.toBeInTheDocument();
 
     const onLive = await asked(app, first!);
-    expect(onLive).toContain("into live (/srv/app).");
+    expect(onLive).toContain("Target: live / /srv/app");
     const onEdge = await asked(app, second);
     // edge's session runs in no project of this tab: no folder is named.
-    expect(onEdge).toContain("into edge.");
+    expect(onEdge).toContain("Target: edge");
     expect(onEdge).not.toContain("/srv/app");
   });
 
   it("names no folder for a production pane in a tab of This computer", async () => {
-    const { app, live } = await guardedSplit();
+    const { app, live } = await prodSplit();
     const text = await asked(app, live);
-    expect(text).toContain("into live.");
+    expect(text).toContain("Target: live");
     expect(text).not.toContain("/home/me");
   });
 });

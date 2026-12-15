@@ -102,6 +102,7 @@ import { orderHosts } from "./reorder.ts";
 import { hostTag } from "./host-tag.ts";
 import { searchHosts } from "./search.ts";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
+import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { SIDEBAR_ROW_FILL } from "@/features/sidebar/sidebar-style.ts";
 
 /** Why Reveal active tab is unavailable. */
@@ -136,6 +137,8 @@ interface HostsPanelProps {
   onConnect: (host: HostView) => void;
   /** Runs after the tree opened or showed a tab, so a sheet can put itself away. */
   onDone?: () => void;
+  /** Shows the terminal opened by the Add host wizard. */
+  onHostOpened?: () => void;
   onOpenVault?: () => void;
   onOpenSync?: () => void;
   /** Opens a host's files; without it the host menu has no Files. */
@@ -160,6 +163,7 @@ export function HostsPanel({
   shell,
   onConnect,
   onDone = noop,
+  onHostOpened = onDone,
   onOpenVault,
   onOpenSync,
   onFiles,
@@ -193,7 +197,7 @@ export function HostsPanel({
   const openKeys = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getKeys);
   const ownTag = useSyncExternalStore(shell.settings.subscribeTags, shell.settings.getTagLookup);
   const tagOf = useCallback(
-    (host: HostNode) => hostTag(host.guarded, host.id === null ? undefined : ownTag(host.id)),
+    (host: HostNode) => hostTag(host.prod, host.id === null ? undefined : ownTag(host.id)),
     [ownTag],
   );
   const tabSessions = useSyncExternalStore(
@@ -218,8 +222,25 @@ export function HostsPanel({
   };
   const toggleRegion = () => setRegion(!regionOpen);
   const [taskProject, setTaskProject] = useState<ProjectView>();
-  const [selectedTask, setSelectedTask] = useState<TaskWorktreeView>();
+  const [selectedTask, setSelectedTask] = useState<{
+    project: ProjectView;
+    task: TaskWorktreeView;
+  }>();
   const taskTrees = useTaskWorktrees(shell, projects.projects);
+  if (
+    selectedTask &&
+    !taskTrees
+      .get(selectedTask.project.id)
+      ?.some(
+        (task) =>
+          task.path === selectedTask.task.path &&
+          task.branch === selectedTask.task.branch &&
+          task.identity === selectedTask.task.identity,
+      )
+  )
+    setSelectedTask(undefined);
+  const openTask = (project: ProjectView, task: TaskWorktreeView) =>
+    setSelectedTask({ project, task });
   const [showMachines, setShowMachines] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [sessionDialog, setSessionDialog] = useState<{
@@ -597,8 +618,15 @@ export function HostsPanel({
 
     const connection = connectionOf(link);
     const disabled = connection?.kind === "disabled";
-    const user = view.target?.destination.user || view.settings.user;
-    const address = user ? `${user}@${view.address}` : view.address;
+    // An SSH host keeps the port it connects on, which a group may set, even
+    // while an identity still has to supply the user; formatEndpoint adds it
+    // when it is not 22. Telnet's address is copied as saved.
+    const user = view.target?.destination.user ?? "";
+    const saved = view.settings.user ? `${view.settings.user}@${view.address}` : view.address;
+    const address =
+      view.protocol === "telnet"
+        ? saved
+        : formatEndpoint({ user, host: view.address, port: view.sshPort });
     // The reference's order: what to open, the connection, then the host itself
     // with Delete last. Every item has its mark, so the labels line up.
     const group = state.view.groups.find((g) => g.id === view.group);
@@ -799,12 +827,14 @@ export function HostsPanel({
             <IconButton
               size="sm"
               label="Collapse all hosts and projects"
+              data-tip-side="top"
               icon={<CollapseAll />}
               onClick={() => shell.tree.collapseAll()}
             />
             <IconButton
               size="sm"
               label="More host actions"
+              data-tip-side="top"
               icon={<More />}
               {...headerMenu.buttonProps}
             />
@@ -880,7 +910,7 @@ export function HostsPanel({
               projects={treeProjects}
               tabs={tabRefs}
               worktrees={taskTrees}
-              onOpenWorktree={setSelectedTask}
+              onOpenWorktree={openTask}
               tree={shell.tree}
               avatars={shell.avatars}
               sessionTabs={sessionTabs}
@@ -967,6 +997,7 @@ export function HostsPanel({
                     key={project.id}
                     shell={shell}
                     project={project}
+                    hostLabel={host.label}
                     menu={props}
                     onOpenTerminal={() => newTerminal(project)}
                     onRename={() => setProjectDialog({ kind: "rename", project })}
@@ -1110,7 +1141,7 @@ export function HostsPanel({
             projects={treeProjects}
             tabs={tabRefs}
             worktrees={taskTrees}
-            onOpenWorktree={setSelectedTask}
+            onOpenWorktree={openTask}
             sessionTabs={sessionTabs}
             projectsReady={projectsReady}
             inspector={inspector}
@@ -1140,7 +1171,17 @@ export function HostsPanel({
       )}
       {hostReconnect.prompt}
       {selectedTask && (
-        <TaskWorktreeDetails task={selectedTask} onClose={() => setSelectedTask(undefined)} />
+        <TaskWorktreeDetails
+          key={JSON.stringify([
+            selectedTask.project.id,
+            selectedTask.task.path,
+            selectedTask.task.identity,
+          ])}
+          shell={shell}
+          project={selectedTask.project}
+          task={selectedTask.task}
+          onClose={() => setSelectedTask(undefined)}
+        />
       )}
       {taskProject && (
         <TaskWorktreesDialog
@@ -1230,6 +1271,7 @@ export function HostsPanel({
           identities={identities}
           mode={adding}
           onClose={closeAdd}
+          onOpened={onHostOpened}
         />
       )}
       {checking && (
@@ -1238,6 +1280,7 @@ export function HostsPanel({
           identities={identities}
           host={checking}
           onClose={() => setChecking(undefined)}
+          onOpened={onHostOpened}
         />
       )}
       {verifying && (
@@ -1253,6 +1296,7 @@ export function HostsPanel({
             hostReconnect.reconnect(verifying.id).catch(() => {});
           }}
           onClose={() => setVerifying(undefined)}
+          onOpened={onHostOpened}
         />
       )}
     </aside>

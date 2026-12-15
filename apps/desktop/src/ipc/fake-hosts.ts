@@ -8,9 +8,6 @@
 import type {
   CsvField,
   CsvPreview,
-  GuardClass,
-  GuardFinding,
-  GuardVerdict,
   GroupInput,
   GroupView,
   HostInput,
@@ -26,6 +23,8 @@ import type {
 import { fakeHostTest } from "./fake-host-test.ts";
 import { readSeed } from "./fake-seed.ts";
 import { SessionCommandError } from "./sessions.ts";
+import { hostPort } from "@/features/hosts/add-host.ts";
+import { isHostName } from "@/features/ssh/destination.ts";
 
 /** The methods a host tries when neither it nor a group sets any. */
 export const DEFAULT_LOGIN_METHODS: HostLoginView["methods"] = [
@@ -98,15 +97,10 @@ export function fakeHostAddress(id: string): string | undefined {
 
 const ORDER_KEY = "e2e.tauminus.hostOrder";
 
-/** Both levels' patterns, sorted and each once, as `GuardSettings::inherit` keeps them. */
-function mergedPatterns(mine: readonly string[], theirs: readonly string[]): string[] {
-  return [...new Set([...mine, ...theirs])].toSorted();
-}
-
 /**
  * A child's settings with what it got from `parent` written in, as the
  * domain's `inherit` does when a group is deleted: a field the child leaves
- * unset takes the parent's, variables and patterns add up, the child's value
+ * unset takes the parent's, variables add up, the child's value
  * winning, and jump hosts and route come as one choice.
  */
 function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpec {
@@ -134,13 +128,6 @@ function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpe
     if (parent.jumps != null) out.jumps = parent.jumps;
     if (parent.route != null) out.route = parent.route;
   }
-  if (parent.guard) {
-    out.guard = {
-      enabled: child.guard?.enabled ?? parent.guard.enabled ?? null,
-      allow: mergedPatterns(child.guard?.allow ?? [], parent.guard.allow ?? []),
-      deny: mergedPatterns(child.guard?.deny ?? [], parent.guard.deny ?? []),
-    };
-  }
   const triggers = [
     ...(child.triggers ?? []),
     ...(parent.triggers ?? []).filter((t) => !(child.triggers ?? []).includes(t)),
@@ -149,16 +136,29 @@ function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpe
   return out;
 }
 
+function previewTransport(route: SettingsSpec["route"]): string | null {
+  if (!route || route.kind === "direct") return null;
+  if (route.kind === "proxyCommand") return "Proxy command";
+  if (
+    !isHostName(route.host) ||
+    !Number.isInteger(route.port) ||
+    route.port < 1 ||
+    route.port > 65_535
+  )
+    throw new Error("invalid proxy endpoint");
+  return `${route.kind === "socks5" ? "SOCKS5" : "HTTP CONNECT"} ${hostPort(route.host, route.port)}`;
+}
+
 export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly string[] } {
   let groups: GroupView[] = [];
-  let hosts: Omit<HostView, "target" | "problem" | "guarded" | "forwardsAgent">[] = [];
+  let hosts: Omit<HostView, "target" | "sshPort" | "problem" | "forwardsAgent">[] = [];
   let order: string[] = readStoredOrder(storage);
   let next = 1;
   const id = () => `id${next++}`;
   let csvToken = 0;
   let fileGroup = "CSV import";
   let csvList: CsvPreview | null = null;
-  let fileSettings: SettingsSpec[] = [];
+  let fileEntries: { settings: SettingsSpec; proxyCommand: string | undefined }[] = [];
   const observeCsv = (fields: (CsvField | null)[]): CsvPreview => {
     fileGroup = "CSV import";
     const credentials = [
@@ -177,7 +177,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         locked: credentials.includes(name),
       }),
     );
-    fileSettings = [];
+    fileEntries = [];
     const rows = [
       ["web", "first.example", "ops", "2222", "prod/eu"],
       ["web", "second.example", "dev", "2200", "lab"],
@@ -189,8 +189,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       const group = get("group").split("/").filter(Boolean);
       const port = Number(get("port")) || 22;
       const settings = { user: get("user") || null, port: port === 22 ? null : port };
-      fileSettings.push(settings);
-      const { identity, user, port: savedPort } = fileLogin(group, settings);
+      const { identity, user, port: savedPort, jumps, transport } = previewLogin(group, settings);
       return {
         sourceItem: i + 1,
         address,
@@ -198,10 +197,13 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         identity,
         user,
         port: savedPort,
+        jumps,
+        transport,
         group,
         folderAvailable: true,
         folderShortened: false,
         keyOmitted: false,
+        proxyPasswordOmitted: false,
         problem: !address
           ? "no host name is set"
           : hosts.some((h) => h.label === name)
@@ -212,6 +214,41 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
     csvList = { previewId: ++csvToken, columns, rows, omittedColumns: 0, omittedRows: 0 };
     return csvList;
   };
+  function sessionPreview(
+    group: string,
+    sessions: {
+      name: string;
+      address: string;
+      folder?: string[];
+      settings?: SettingsSpec;
+      keyOmitted?: boolean;
+      proxyPasswordOmitted?: boolean;
+      folderShortened?: boolean;
+      problem?: string;
+    }[],
+  ): CsvPreview {
+    fileGroup = group;
+    fileEntries = [];
+    const rows = sessions.map((session, at) => {
+      const folder = session.folder ?? [];
+      return {
+        sourceItem: at + 1,
+        name: session.name,
+        address: session.address,
+        ...previewLogin(folder, session.settings ?? {}),
+        group: folder,
+        folderAvailable: true,
+        folderShortened: session.folderShortened ?? false,
+        keyOmitted: session.keyOmitted ?? false,
+        proxyPasswordOmitted: session.proxyPasswordOmitted ?? false,
+        problem:
+          session.problem ??
+          (hosts.some((host) => host.label === session.name) ? "already saved" : null),
+      };
+    });
+    csvList = { previewId: ++csvToken, columns: [], rows, omittedColumns: 0, omittedRows: 0 };
+    return csvList;
+  }
   let cloudToken = 0;
   let configToken = 0;
 
@@ -243,29 +280,29 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
 
   function fileLogin(folder: string[], settings: SettingsSpec = {}) {
     let parent: string | null = null;
+    let inherited: SettingsSpec = {};
     for (const name of [fileGroup, ...folder]) {
       const child = groups.find((group) => group.name === name && group.parent === parent);
       if (!child) break;
+      inherited = inheritSettings(child.settings, inherited);
       parent = child.id;
     }
+    const login = inheritSettings(settings, inherited);
     return {
-      port: nearest(parent, settings.port, "port") ?? 22,
-      user: nearest(parent, settings.user, "user") ?? null,
-      identity: nearest(parent, settings.identity, "identity") ?? null,
+      port: login.port ?? 22,
+      user: login.user ?? null,
+      identity: login.identity ?? null,
+      jumps: [...(login.jumps ?? [])],
+      transport: previewTransport(login.route),
+      proxyCommand: login.route?.kind === "proxyCommand" ? login.route.command : undefined,
     };
   }
 
-  /** The nearest level that turns the guard on or off; else the `prod` tag. */
-  const guarded = (host: (typeof hosts)[number]) => {
-    let enabled = host.settings.guard?.enabled;
-    let group = groups.find((g) => g.id === host.group);
-    while (enabled == null && group) {
-      enabled = group.settings.guard?.enabled;
-      const parent = group.parent;
-      group = groups.find((g) => g.id === parent);
-    }
-    return enabled ?? host.tags.includes("prod");
-  };
+  function previewLogin(folder: string[], settings: SettingsSpec) {
+    const { proxyCommand, ...preview } = fileLogin(folder, settings);
+    fileEntries.push({ settings, proxyCommand });
+    return preview;
+  }
 
   const forwardsAgent = (host: (typeof hosts)[number]) => {
     let forward = host.settings.forwardAgent;
@@ -295,13 +332,14 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
   };
   const list = (): Omit<HostsView, "revision"> => ({
     groups: structuredClone(groups),
-    hosts: fallbackHosts().map((h) =>
-      Object.assign(structuredClone(h), {
+    hosts: fallbackHosts().map((h) => {
+      const port = nearest(h.group, h.settings.port, "port") ?? 22;
+      return Object.assign(structuredClone(h), {
         target: {
           destination: {
             user: nearest(h.group, h.settings.user, "user") ?? ME,
             host: h.address,
-            port: nearest(h.group, h.settings.port, "port") ?? 22,
+            port,
           },
           jumps: [],
           route: { kind: "direct" as const },
@@ -309,11 +347,11 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
           identityFiles: [],
           identitiesOnly: false,
         },
+        sshPort: port,
         problem: null,
-        guarded: guarded(h),
         forwardsAgent: forwardsAgent(h),
-      }),
-    ),
+      });
+    }),
     order: [...order],
   });
 
@@ -564,20 +602,6 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       return view();
     },
     configAliases: async () => CONFIG.length,
-    checkCommand: async (hostId, lines) => {
-      const host = hosts.find((h) => h.id === hostId);
-      if (!host) throw new Error(`no host ${hostId}`);
-      if (!guarded(host)) return { findings: [], incomplete: false, class: "clean" };
-      const verdicts = lines.map(fakeVerdict);
-      const findings = verdicts.flatMap((v) => v.findings);
-      const unique = findings.filter(
-        (f, at) => findings.findIndex((g) => g.rule === f.rule && g.command === f.command) === at,
-      );
-      // As the domain classes a verdict: any finding on a prod host is high impact.
-      const level: GuardClass =
-        unique.length === 0 ? "clean" : host.tags.includes("prod") ? "highImpact" : "ask";
-      return { findings: unique, incomplete: verdicts[0]?.incomplete ?? false, class: level };
-    },
     importFrom: async (kind) => {
       const name = IMPORT_GROUPS[kind];
       let group = groups.find((g) => g.name === name);
@@ -604,45 +628,31 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       };
     },
     csvPreview: async () => observeCsv(["name", null, "user", "port", "group", null]),
-    mobaPreview: async () => {
-      fileGroup = "MobaXterm";
-      fileSettings = [];
-      const sessions = [
-        ["moba-web", "web.moba.internal"],
-        ["moba-db", "db.moba.internal"],
-        ["moba-web", "second.moba.internal"],
-        ["desk", ""],
-      ] as const;
-      const rows = sessions.map(([name, address], at) => {
-        const folderShortened = name === "moba-db";
-        const group = folderShortened
-          ? ["a", "b", "c", "d"].map((part) => part.repeat(128))
-          : at === 2
-            ? ["Build"]
-            : [];
-        const { identity, user, port } = fileLogin(group);
-        return {
-          sourceItem: at + 1,
-          name,
-          address,
-          identity,
-          user,
-          port,
-          group,
-          folderAvailable: true,
-          folderShortened,
-          keyOmitted: name === "moba-db",
-          problem:
-            name === "desk"
-              ? "a RDP session, not SSH"
-              : hosts.some((host) => host.label === name)
-                ? "already saved"
-                : null,
-        };
-      });
-      csvList = { previewId: ++csvToken, columns: [], rows, omittedColumns: 0, omittedRows: 0 };
-      return csvList;
-    },
+    mobaPreview: async () =>
+      sessionPreview("MobaXterm", [
+        { name: "moba-web", address: "web.moba.internal" },
+        {
+          name: "moba-db",
+          address: "db.moba.internal",
+          keyOmitted: true,
+          folderShortened: true,
+          folder: ["a", "b", "c", "d"].map((part) => part.repeat(128)),
+        },
+        { name: "moba-web", address: "second.moba.internal", folder: ["Build"] },
+        { name: "desk", address: "", problem: "a RDP session, not SSH" },
+      ]),
+    puttyPreview: async () =>
+      sessionPreview("PuTTY", [
+        { name: "putty-web", address: "web.putty.internal" },
+        { name: "kitty-db", address: "db.kitty.internal", keyOmitted: true },
+        {
+          name: "putty-web",
+          address: "web.putty.internal",
+          settings: { jumps: ["ops@relay.example:2222"] },
+          proxyPasswordOmitted: true,
+        },
+        { name: "serial-console", address: "", problem: "a serial session, not SSH" },
+      ]),
     csvRemap: async (token, fields) => {
       if (fileGroup !== "CSV import" || !csvList || csvList.previewId !== token)
         throw new Error("this CSV preview has changed");
@@ -653,7 +663,10 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       return observeCsv(fields);
     },
     csvDiscard: async (token) => {
-      if (csvList?.previewId === token) csvList = null;
+      if (csvList?.previewId === token) {
+        csvList = null;
+        fileEntries = [];
+      }
     },
     csvImport: async (token, chosen) => {
       if (!csvList || csvList.previewId !== token) throw new Error("this CSV preview has changed");
@@ -675,7 +688,19 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
               ? "already saved"
               : null);
         if (!reason) {
-          const login = fileLogin(row.group, fileSettings[i]);
+          const entry = fileEntries[i];
+          const login = fileLogin(row.group, entry?.settings);
+          if (
+            fileGroup === "PuTTY" &&
+            (login.transport !== row.transport ||
+              login.proxyCommand !== entry?.proxyCommand ||
+              login.jumps.length !== row.jumps.length ||
+              login.jumps.some((hop, at) => hop !== row.jumps[at]))
+          ) {
+            throw new Error(
+              "the SSH jump route changed since preview; review the selected hosts again",
+            );
+          }
           if (login.identity !== row.identity) {
             reason = "SSH identity changed since preview; review this row again";
           } else if (login.user !== row.user || login.port !== row.port) {
@@ -712,7 +737,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
             label: row.name,
             address: row.address,
             group: parent,
-            settings: fileSettings[i] ?? {},
+            settings: fileEntries[i]?.settings ?? {},
             forwards: [],
           },
           false,
@@ -720,6 +745,9 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         added += 1;
         if (row.keyOmitted) {
           ignoredFields.push(`private key for item ${row.sourceItem} (${row.name})`);
+        }
+        if (row.proxyPasswordOmitted) {
+          ignoredFields.push(`ProxyPassword for item ${row.sourceItem} (${row.name})`);
         }
         if (row.folderShortened) {
           const actual = [fileGroup, ...row.group].join("/");
@@ -730,6 +758,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         }
       }
       csvList = null;
+      fileEntries = [];
       return {
         result: {
           added,
@@ -866,35 +895,6 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       };
     },
   };
-}
-
-/**
- * A stand-in for the backend's guard, enough to drive the dialog: flags
- * `rm -r…`, `reboot`, and `drop table`; a trailing `\` or an odd number of
- * single quotes makes the line incomplete.
- */
-function fakeVerdict(line: string): Omit<GuardVerdict, "class"> {
-  const joined = line.replaceAll("\\\n", "");
-  const findings: GuardFinding[] = [];
-  const rm = /\brm\s+-\w*r\w*(\s+\S+)*/.exec(joined);
-  if (rm)
-    findings.push({
-      rule: "recursive-delete",
-      reason: "deletes files recursively",
-      command: rm[0],
-    });
-  if (/\breboot\b/.test(joined)) {
-    findings.push({
-      rule: "power-off",
-      reason: "shuts down or reboots the machine",
-      command: "reboot",
-    });
-  }
-  if (/\bdrop\s+table\b/i.test(joined)) {
-    findings.push({ rule: "drop-data", reason: "drops a database object", command: joined.trim() });
-  }
-  const quotes = (joined.match(/'/g) ?? []).length;
-  return { findings, incomplete: joined.endsWith("\\") || quotes % 2 === 1 };
 }
 
 function readStoredOrder(storage: Storage | undefined): string[] {

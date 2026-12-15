@@ -17,6 +17,33 @@ const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 const PHONE = { width: 390, height: 844 };
 
+test("the terminal grid fits inside its padded pane after maximizing and restoring", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const host = page.getByTestId("terminal-host").first();
+  const checkSize = async (width: number, height: number) => {
+    await page.setViewportSize({ width, height });
+    await expect
+      .poll(() =>
+        host.evaluate((el) => {
+          const screen = el.querySelector(".xterm-screen")?.getBoundingClientRect();
+          if (!screen?.height) return false;
+          const bounds = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return (
+            screen.bottom <= bounds.bottom - parseFloat(style.paddingBottom) + 1 &&
+            screen.right <= bounds.right - parseFloat(style.paddingRight) + 1
+          );
+        }),
+      )
+      .toBe(true);
+  };
+  await checkSize(996, 712);
+  await checkSize(1707, 912);
+  await checkSize(996, 712);
+});
+
 async function noSideScroll(page: Page) {
   expect(await frame(page).sideOverflow()).toBeLessThanOrEqual(0);
 }
@@ -102,7 +129,7 @@ test("a narrow desktop window gives the Appearance switch a 44 px hit target", a
   await phoneTab(page, "More").click();
   await page.getByRole("main", { name: "More" }).getByRole("button", { name: "Settings" }).click();
   const settings = dialogs(page).named("Settings");
-  await settings.getByRole("button", { name: "Appearance", exact: true }).click();
+  await settings.getByRole("button", { name: "Appearance & preferences", exact: true }).click();
   const avatars = settings.getByRole("switch", { name: "Show repository avatars" });
   await expect(avatars).toBeChecked();
   await avatars.scrollIntoViewIfNeeded();

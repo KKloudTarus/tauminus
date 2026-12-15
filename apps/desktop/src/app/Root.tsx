@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { HeldCallNotice } from "@/features/agents/HeldCallNotice.tsx";
 import {
   lazy,
   Suspense,
@@ -25,17 +24,19 @@ import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { Button } from "@/design/Button.tsx";
 import { type MenuEntry } from "@/design/Menu.tsx";
 import {
+  CommandKey,
   Power,
   Preferences,
+  Server,
   Settings,
   StartScreen,
   TerminalMark,
+  TerminalTab,
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
 import { layerOpen } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
-import { GuardQuestion } from "@/features/terminal/GuardQuestion.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
@@ -86,7 +87,6 @@ import type { PhoneTab } from "./PhoneFrame.tsx";
 import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { useBranch } from "./use-branch.ts";
-import { Icon } from "./icons.tsx";
 import { type Workbench } from "@/app/workbench.ts";
 import { paneProjectPath, sessionHost } from "@/features/workspace/session-place.ts";
 import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
@@ -121,6 +121,13 @@ export function Root({
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
+  const showWorkspace = () => {
+    shell.tabs.closeTabLauncher(false);
+    setPhoneTab("Terminal");
+    shell.windowLayout.setNavSheet(false);
+    shell.savedWorkspaces.closeStart(false);
+    shell.focusActivePane();
+  };
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const inspectorRequest = useSyncExternalStore(
     shell.inspectorRequests.subscribe,
@@ -278,9 +285,8 @@ export function Root({
     return undefined;
   }, [projectId, editor, phone]);
   const openPath = fileDoc?.path;
-  // A file opened is the preview tab, unless it is kept already; edited or
-  // saved, it is kept.
-  const keepIt = fileDoc !== undefined && (fileDoc.dirty || fileDoc.savedAt !== undefined);
+  const keepIt =
+    fileDoc !== undefined && (fileDoc.keepTab || fileDoc.dirty || fileDoc.savedAt !== undefined);
   useEffect(() => {
     if (projectId && openPath !== undefined)
       shell.tabs.fileTab(projectId, openPath, keepIt ? "keep" : "preview");
@@ -403,13 +409,10 @@ export function Root({
         }
       : statusHostOf(focusedSpec);
   const prod = currentHost !== undefined && isProd(currentHost);
-  // Each pane names its own project in the guard's question: a split can
+  // Each pane names its own project in the paste question: a split can
   // hold panes of other projects. O(P) per pane that renders.
   const projectOf = (pane: PaneId) =>
     active ? paneProjectPath(workspace.terminal(pane)?.spec, active, projects.projects) : undefined;
-  // The focused pane's project branch, for every pane in that project.
-  const branchOf = (pane: PaneId) =>
-    statusProject && projectOf(pane) === statusProject.path ? statusBranch : undefined;
   const retained = useSyncExternalStore(workspace.subscribe, workspace.getRetainedTerminals);
   const shutdownImpact = computeQuitImpact({
     tabs,
@@ -440,8 +443,8 @@ export function Root({
         name: h.label,
         ssh: h.protocol === "ssh",
         online: connectionOf(hostLinks.get(h.id))?.kind === "connected",
-        endpoint: JSON.stringify([h.protocol, h.target, h.guarded]),
-        prod: h.guarded,
+        endpoint: JSON.stringify([h.protocol, h.target]),
+        prod: isProd(h),
       })),
     [hostSnapshot.view.hosts, hostLinks],
   );
@@ -484,7 +487,6 @@ export function Root({
             )}
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
-            <HeldCallNotice shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
             <NeedsInputButton shell={shell} phone={phone} />
             {clipboardSkipped && (
@@ -586,7 +588,14 @@ export function Root({
         }
         banner={<>{shell.migration && <MigrationBanner store={shell.migration} />}</>}
         cover={startOpen ? <Start shell={shell} /> : undefined}
-        sidebar={<HostSidebar shell={shell} inspector={inspector} editor={editor} />}
+        sidebar={
+          <HostSidebar
+            shell={shell}
+            inspector={inspector}
+            editor={editor}
+            onShowWorkspace={showWorkspace}
+          />
+        }
         rail={<Rail shell={shell} />}
       >
         {/* The work area never scrolls sideways; only the tab strip does. */}
@@ -611,8 +620,13 @@ export function Root({
           <FirstLaunchHint shell={shell} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
-          {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does. */}
-          <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden px-2 pb-2">
+          {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does.
+              The card reaches the status bar, as the Inspector's tree does; on a phone it
+              keeps the gutter above the input row. */}
+          <div
+            data-work-area
+            className={`relative min-h-0 min-w-0 flex-1 overflow-hidden px-2${phone ? " pb-2" : ""}`}
+          >
             {/* Under an open file the sessions keep running, out of reach of focus. */}
             <div className="contents" inert={editing && !suspended}>
               {tabs
@@ -734,7 +748,6 @@ export function Root({
                           })}
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
-                      branchOf={branchOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
                       onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
                       {...(shell.sync
@@ -789,6 +802,7 @@ export function Root({
           controller={shell.settings.controller}
           client={shell.settings.client}
           hosts={settingsHosts}
+          identities={vault.identities}
           historyShell={shell}
           preflight={shell.preflight}
           agents={shell.agents}
@@ -829,6 +843,7 @@ export function Root({
           initialSnippet={hostTools.snippet}
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.hostActions.closeHostTools()}
+          onShowWorkspace={showWorkspace}
         />
       )}
       <DeleteHostQuestion shell={shell} />
@@ -934,13 +949,19 @@ function HostSidebar({
   shell,
   inspector,
   editor,
+  onShowWorkspace,
 }: {
   shell: Workbench;
   inspector: InspectorStore | undefined;
   editor: EditorStore | undefined;
+  onShowWorkspace: () => void;
 }) {
   const { dismiss, phone } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
+  const showAgentsRegion = useSyncExternalStore(
+    shell.settings.subscribeApp,
+    () => shell.settings.agentsRegion,
+  );
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
   const settingsChord = keymap.chords("app.settings")[0];
@@ -1015,6 +1036,7 @@ function HostSidebar({
         dismiss();
       }}
       onDone={dismiss}
+      onHostOpened={onShowWorkspace}
       onOpenVault={() => shell.hostActions.openVault()}
       {...(shell.sync ? { onOpenSync: () => shell.settings.open({ group: "security" }) } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.hostActions.openFiles(host) } : {})}
@@ -1054,7 +1076,7 @@ function HostSidebar({
         </>
       }
       onRegionOpenChange={setHostsOpen}
-      {...(agents && !phone
+      {...(agents && !phone && showAgentsRegion
         ? {
             below,
             hostsFlex: collapsed ? "1 1 0%" : `${100 - share} 1 0%`,
@@ -1126,19 +1148,19 @@ function EmptyState({
   const rows = [
     {
       label: "New local terminal",
-      icon: "terminal",
+      Icon: TerminalTab,
       hint: chord("tab.new"),
       run: "tab.new",
     },
     {
       label: "Add host",
-      icon: "server",
+      Icon: Server,
       hint: chord("hosts.add"),
       run: "hosts.add",
     },
     {
       label: "All commands",
-      icon: "command",
+      Icon: CommandKey,
       hint: chord("palette.open"),
       run: "palette.open",
     },
@@ -1163,7 +1185,7 @@ function EmptyState({
               onClick={() => shell.commands.run(row.run)}
               className="group flex h-11 items-center gap-3 rounded-lg border border-line bg-surface-1 px-3 text-left text-[13px] font-medium transition-colors hover:border-line-strong hover:bg-surface-2"
             >
-              <Icon name={row.icon} className="size-4 text-muted group-hover:text-accent" />
+              <row.Icon className="size-4 text-muted group-hover:text-accent" />
               <span className="flex-1">{row.label}</span>
               {row.hint && (
                 <kbd className="inline-flex h-5 min-w-5 items-center rounded border border-line-strong px-1 text-xs text-muted">
@@ -1186,7 +1208,7 @@ function ShellToasts({ shell }: { shell: Workbench }) {
 }
 
 /**
- * Renders command-guard or paste confirmations for background panes whose
+ * Renders paste confirmations for background panes whose
  * `<PaneTree>` is currently unmounted (for example while viewing a diff tab).
  */
 function UnmountedPanePrompts({
@@ -1235,7 +1257,7 @@ function UnmountedPanePrompts({
         if (mountedPanes.has(id)) continue;
         const controller = workspace.terminal(id);
         if (!controller) continue;
-        if (controller.getGuardRequest() || controller.getPasteRequest()) {
+        if (controller.getPasteRequest()) {
           return `${tab.id}:${id}`;
         }
       }
@@ -1249,20 +1271,9 @@ function UnmountedPanePrompts({
   const tab = workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
   const controller = workspace.terminal(paneId);
   if (!tab || !controller) return null;
-  const guardRequest = controller.getGuardRequest();
   const pasteRequest = controller.getPasteRequest();
   const projectPath = paneProjectPath(controller.spec, tab, projects);
   const tabTitle = names.get(tab.id) ?? tab.name;
-  if (guardRequest) {
-    return (
-      <GuardQuestion
-        request={guardRequest}
-        project={projectPath}
-        tab={tabTitle}
-        onAnswer={(run) => controller.answerGuard(run)}
-      />
-    );
-  }
   if (pasteRequest) {
     return (
       <PasteConfirmDialog

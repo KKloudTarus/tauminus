@@ -19,7 +19,9 @@
 //      it showed before (the backend reads it back from tmux).
 
 import { SessionCommandError } from "@/ipc/index.ts";
-import type { TerminalController } from "@/features/terminal/controller.ts";
+import type { TerminalController, TerminalRuntimeEvents } from "@/features/terminal/controller.ts";
+import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
+import type { AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
@@ -30,7 +32,6 @@ import type {
   PromptHandler,
   RuntimeAttached,
   RuntimeClient,
-  RuntimeEvents,
   SessionKeyView,
   SessionSpec,
   TabWindowView,
@@ -68,6 +69,10 @@ type EndOutcome =
 
 /** What the tabs ask of the app around them. */
 interface RuntimeTabsHost {
+  refreshAgentCheckout(
+    hostId: string,
+    original: TaskCheckoutSelection,
+  ): Promise<TaskCheckoutSelection | undefined>;
   readonly workspace: Workspace_;
   readonly client: RuntimeClient | undefined;
   notify(message: string): void;
@@ -84,6 +89,9 @@ interface Record {
   witness: number;
   /** The agent of this witnessed session, retained while only another window is shown. */
   conversation?: ConversationSpec | undefined;
+  taskCheckout?: TaskCheckoutSelection | undefined;
+  verifiedCheckout?: TaskCheckoutSelection | undefined;
+  checkoutRead?: Promise<void> | undefined;
   /** The pane that opened the session. */
   primary: PaneId;
   control: number | undefined;
@@ -193,6 +201,11 @@ function settled(terminal: TerminalController): Promise<void> {
 export class RuntimeTabs {
   readonly #host: RuntimeTabsHost;
   readonly #byKey = new Map<string, Record>();
+  /** A task session can keep running on its host after its last tab closes. */
+  readonly #detachedTaskCheckouts = new Map<
+    string,
+    { witness: number; checkout: TaskCheckoutSelection }
+  >();
   readonly #ending = new Map<string, Promise<EndOutcome>>();
   readonly #listeners = new Set<() => void>();
   #bars: RuntimeBars = new Map();
@@ -449,6 +462,51 @@ export class RuntimeTabs {
     this.#publish();
   }
 
+  /** Keep the launched checkout on the witnessed tmux session across client replacement. */
+  rememberTaskCheckout(
+    hostId: string,
+    key: SessionKeyView,
+    witness: number,
+    selection: TaskCheckoutSelection,
+  ): void {
+    const record = this.#byKey.get(keyText(hostId, key));
+    if (record && !record.ended && !record.detached && record.witness === witness) {
+      record.taskCheckout = selection;
+      record.verifiedCheckout = selection;
+    }
+  }
+
+  taskCheckoutFor(paneId: PaneId, key: AgentKeyView): TaskCheckoutSelection | undefined {
+    if (!key.hostId) return undefined;
+    const record = this.#byKey.get(keyText(key.hostId, key));
+    if (
+      !record?.verifiedCheckout ||
+      record.ended ||
+      record.detached ||
+      record.control === undefined
+    )
+      return undefined;
+    const terminal = this.#host.workspace.terminal(paneId);
+    if (!terminal) return undefined;
+    const spec = terminal.spec;
+    if (
+      spec.kind !== "runtime" ||
+      spec.hostId !== key.hostId ||
+      spec.key.instance !== key.instance ||
+      spec.key.runtimeId !== key.runtimeId ||
+      spec.witness !== record.witness
+    )
+      return undefined;
+    // Only the window whose current control maps this workspace pane to the live tmux pane.
+    if (
+      !record.windows.some(
+        (window) => window.pane === terminal.tmuxPane && record.shown.get(window.window) === paneId,
+      )
+    )
+      return undefined;
+    return record.verifiedCheckout;
+  }
+
   /** A pane moved from another session keeps its own agent identity in the Agents list. */
   rememberConversation(pane: PaneId, key: SessionKeyView, conversation: ConversationSpec): void {
     const record = this.#recordOf(pane);
@@ -480,7 +538,7 @@ export class RuntimeTabs {
   }
 
   /** What a pane that opens a session hears. */
-  events(paneId: PaneId, spec: RuntimeSpec | RuntimeNewSpec): RuntimeEvents {
+  events(paneId: PaneId, spec: RuntimeSpec | RuntimeNewSpec): TerminalRuntimeEvents {
     // The control client belongs to the session's record from the moment it
     // attached. Switching the window bar replaces the pane that opened it, so
     // later changes are found through the record and never through the pane.
@@ -490,10 +548,19 @@ export class RuntimeTabs {
     // replacement may attach in between: what an old client says is applied
     // only while it is still the record's own, never to the replacement.
     let control: number | undefined;
+    let restoringFocus: Promise<void> | undefined;
     return {
+      get restoringFocus() {
+        return restoringFocus;
+      },
       attached: (info) => {
         control = info.path === "control" ? info.control : undefined;
         owned = this.#attached(paneId, spec, info);
+        // A PTY contributes no window key, but can be the last session to
+        // confirm the set of windows in a mixed named tab.
+        restoringFocus = this.#host.workspace
+          .restoreWindowRatios(paneId, (pane) => this.windowKey(pane))
+          .catch((error: unknown) => this.#host.notify(String(error)));
       },
       // The opening pane keeps the identity itself, for its retry.
       created: () => undefined,
@@ -521,6 +588,23 @@ export class RuntimeTabs {
   #owns(record: Record): boolean {
     for (const known of this.#byKey.values()) if (known === record) return true;
     return false;
+  }
+
+  /** Use the verified window, including the primary pane whose spec only holds the session. */
+  windowKey(paneId: PaneId): string | undefined {
+    const record = this.#recordOf(paneId);
+    if (record?.control === undefined) return undefined;
+    for (const [window, pane] of record.shown) {
+      if (pane === paneId)
+        return JSON.stringify([
+          record.hostId,
+          record.key.instance,
+          record.key.runtimeId,
+          record.witness,
+          window,
+        ]);
+    }
+    return undefined;
   }
 
   /** Whether `paneId` is an extra control-mode window split beside the session's primary pane. */
@@ -564,9 +648,19 @@ export class RuntimeTabs {
     record.shown = new Map();
     for (const pane of stale) this.#host.workspace.closePane(pane);
     record.reattaching = undefined;
-    if (record.witness !== info.witness) record.conversation = undefined;
+    if (record.witness !== info.witness) {
+      record.conversation = undefined;
+      record.taskCheckout = undefined;
+    }
+    const detached = this.#detachedTaskCheckouts.get(text);
+    if (detached) {
+      this.#detachedTaskCheckouts.delete(text);
+      if (detached.witness === info.witness) record.taskCheckout ??= detached.checkout;
+    }
     record.key = info.key;
     record.witness = info.witness;
+    record.verifiedCheckout = undefined;
+    record.checkoutRead = undefined;
     record.primary = paneId;
     record.ended = false;
     record.endedByUs = false;
@@ -593,6 +687,9 @@ export class RuntimeTabs {
       const kept = info.windows.find((w) => w.window === record.active);
       record.active = (kept ?? first)?.window;
       this.#reconcile(record);
+      if (record.taskCheckout) {
+        void this.#refreshCheckout(record, record.taskCheckout, info.control, info.witness);
+      }
     }
     this.#publish();
     const landing = this.#landing;
@@ -601,6 +698,81 @@ export class RuntimeTabs {
       void this.#land(record, landing.pane);
     }
     return record;
+  }
+
+  async #refreshCheckout(
+    record: Record,
+    original: TaskCheckoutSelection,
+    control: number,
+    witness: number,
+  ): Promise<void> {
+    if (record.checkoutRead) return record.checkoutRead;
+    const read = this.#readCheckout(record, original, control, witness);
+    record.checkoutRead = read;
+    await read;
+    if (record.checkoutRead === read) record.checkoutRead = undefined;
+  }
+
+  /** A new review may retry a busy lookup without opening another control client. */
+  async retryTaskCheckout(hostId: string, selection: TaskCheckoutSelection): Promise<void> {
+    const attachments = Array.from(this.#byKey.values(), (record) => ({
+      record,
+      taskCheckout: record.taskCheckout,
+      control: record.control,
+      witness: record.witness,
+    }));
+    for (const { record, taskCheckout, control, witness } of attachments) {
+      if (
+        record.hostId !== hostId ||
+        !taskCheckout ||
+        control === undefined ||
+        record.ended ||
+        record.detached ||
+        record.verifiedCheckout?.identity === selection.identity ||
+        taskCheckout.projectId !== selection.projectId ||
+        taskCheckout.projectPath !== selection.projectPath ||
+        taskCheckout.path !== selection.path ||
+        taskCheckout.branch !== selection.branch
+      )
+        continue;
+      // Join the attach-time read first. A rejection there still leaves this review one retry.
+      // oxlint-disable-next-line no-await-in-loop -- avoid competing with other commands for SSH slots.
+      if (record.checkoutRead) await record.checkoutRead;
+      if (
+        this.#byKey.get(keyText(hostId, record.key)) === record &&
+        record.taskCheckout === taskCheckout &&
+        record.control === control &&
+        record.witness === witness &&
+        !record.ended &&
+        !record.detached &&
+        record.verifiedCheckout?.identity !== selection.identity
+      )
+        // oxlint-disable-next-line no-await-in-loop -- verify one attached agent at a time.
+        await this.#refreshCheckout(record, taskCheckout, control, witness);
+    }
+  }
+
+  async #readCheckout(
+    record: Record,
+    original: TaskCheckoutSelection,
+    control: number,
+    witness: number,
+  ): Promise<void> {
+    try {
+      const current = await this.#host.refreshAgentCheckout(record.hostId, original);
+      if (
+        this.#byKey.get(keyText(record.hostId, record.key)) === record &&
+        record.taskCheckout === original &&
+        record.witness === witness &&
+        record.control === control &&
+        !record.ended &&
+        !record.detached
+      ) {
+        record.verifiedCheckout = current;
+      }
+    } catch {
+      // A disconnected host or an unreadable checkout has no verified recipient.
+    }
   }
 
   #topology(record: Record, hostId: string, event: TopologyView): void {
@@ -1412,6 +1584,12 @@ export class RuntimeTabs {
     for (const [text, record] of this.#byKey) {
       const panes = [record.primary, ...record.shown.values()];
       if (panes.some((pane) => workspace.terminal(pane))) continue;
+      if (record.taskCheckout && !record.endedByUs && (!record.ended || record.detached)) {
+        this.#detachedTaskCheckouts.set(text, {
+          witness: record.witness,
+          checkout: record.taskCheckout,
+        });
+      }
       this.#byKey.delete(text);
       const { control } = record;
       if (control !== undefined && !record.ended) {

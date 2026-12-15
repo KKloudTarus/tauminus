@@ -111,6 +111,22 @@ function relativeTime(changedMs: number | null, now: number): string {
 
 type InventorySession = SessionInventoryView["sessions"][number];
 
+/** The Agents list and Needs input show the same name for a session. */
+export function agentSessionName(
+  shell: Workbench,
+  row: AgentRowView,
+  listed: InventorySession | undefined,
+  plainNames: ReadonlyMap<string, string>,
+): string {
+  const key = row.key;
+  return (
+    listed?.name ??
+    plainNames.get(agentKeyId(key)) ??
+    (key.hostId === null ? undefined : shell.runtimeTabs.openTab(key.hostId, key)?.name) ??
+    key.runtimeId
+  );
+}
+
 function listedSession(inventory: InventorySnapshot | undefined, row: AgentRowView) {
   const { hostId, instance, runtimeId } = row.key;
   return hostId === null
@@ -160,27 +176,6 @@ export function labelsOf(
   };
 }
 
-/**
- * Buttons at a row's end. They show at rest on every pointer (D18): a row a
- * person scans shows its menu button before any hover or focus.
- */
-function RowActions({ children, float = false }: { children: React.ReactNode; float?: boolean }) {
-  return (
-    <span
-      data-row-actions
-      className={cx(
-        "flex shrink-0 items-center",
-        // An agent row shows its menu button over its end on hover or focus, as the reference does.
-        float
-          ? "absolute top-1 right-2 rounded-sm bg-hover opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100"
-          : "ml-auto",
-      )}
-    >
-      {children}
-    </span>
-  );
-}
-
 export interface OpenRow {
   readonly row: AgentRowView;
   readonly session: string;
@@ -217,7 +212,7 @@ function linkWord(link: LinkView | undefined): string {
  * never changes and the row is not highlighted; on success the sheet
  * dismisses.
  */
-export function useOpenRow(shell: Workbench, dismiss: () => void, dismissForApproval = dismiss) {
+export function useOpenRow(shell: Workbench, dismiss: () => void) {
   const [opening, setOpening] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
@@ -232,14 +227,6 @@ export function useOpenRow(shell: Workbench, dismiss: () => void, dismissForAppr
   const open = async (target: OpenRow, accept?: () => boolean) => {
     if (busy.current || herdr || (accept && !accept())) return;
     const { row } = target;
-    const call = shell.heldCalls
-      .getSnapshot()
-      .find((item) => item.hostId === row.key.hostId && item.agent === row.agent);
-    if (call) {
-      dismissForApproval();
-      shell.heldCalls.open(call);
-      return;
-    }
     const hostId = row.key.hostId;
     const key = { instance: row.key.instance, runtimeId: row.key.runtimeId };
     // a. A live tab for the key, even when the row is stale: the agent's own
@@ -455,11 +442,10 @@ function AgentRow({
       (hostId === null ? undefined : shell.runtimeTabs.openTab(hostId, key)?.id) ??
       shell.agentActivity.plainAgentPane(row.key)?.tab.id,
   );
-  const tabName = useSyncExternalStore(
-    shell.tabNames.subscribe,
-    () => tabId && shell.tabNames.nameOf(tabId),
+  const plainNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
+  const session = useSyncExternalStore(subscribeTabs, () =>
+    agentSessionName(shell, row, listed, plainNames),
   );
-  const session = listed?.name ?? (tabName || row.key.runtimeId);
   const activate = () => open({ row, session, place });
   const nameParts = [session, `${cli}, ${place}`, statusLabel(row)];
   if (row.unseen) nameParts.push("Not opened yet");
@@ -537,7 +523,7 @@ function AgentRow({
       className={cx(
         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         // The reference's row: two lines, the time at the end of the second.
-        !phone && "min-h-[42px] items-start rounded-sm px-2 py-[5px] hover:bg-hover",
+        !phone && "min-h-[42px] items-start rounded-sm px-2 py-[5px]",
         phone && "items-center",
       )}
     >
@@ -620,16 +606,19 @@ function AgentRow({
       </PhoneAgentRow>
     );
   return (
-    <li className="group relative flex items-center px-1">
+    <li className="group mx-1 flex items-center rounded-sm hover:bg-hover">
       {content}
-      <RowActions float>
+      <span
+        data-row-actions
+        className="mt-1 flex shrink-0 items-center self-start opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:mt-0 pointer-coarse:self-center pointer-coarse:opacity-100"
+      >
         <IconButton
           size="sm"
           label={`Actions for ${session}`}
           icon={<More />}
           {...menu.buttonProps}
         />
-      </RowActions>
+      </span>
       {menu.at && (
         <Menu
           {...(menuId ? { id: menuId } : {})}

@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod worktrees;
-pub use worktrees::{TaskWorktree, TaskWorktreeError};
+pub(crate) use worktrees::SavedProjectBinding;
+pub use worktrees::{
+    OrchestratedTaskWorktree, OrchestrationCheckout, TaskCheckout, TaskWorktree, TaskWorktreeError,
+};
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
@@ -531,6 +534,20 @@ impl Projects {
             complete: scan.complete,
             links_skipped: scan.links_skipped,
         }
+    }
+
+    /// Where the system's folder dialog may open on This computer: `path`
+    /// when it parses, names no network share and the host reads it as a
+    /// folder, checked the same guarded way as a project folder, so nothing
+    /// here makes the system contact a share. `None` lets the dialog choose.
+    pub async fn local_start(&self, path: &str) -> Option<HostPath> {
+        let family = self.folders.family(&HostRef::Local).await.ok()?;
+        let path = HostPath::parse(family, path).ok()?;
+        if path.is_network() {
+            return None;
+        }
+        self.folders.probe(&HostRef::Local, &path).await.ok()?;
+        Some(path)
     }
 
     /// Checks a typed folder for a new project of `host`: valid for the

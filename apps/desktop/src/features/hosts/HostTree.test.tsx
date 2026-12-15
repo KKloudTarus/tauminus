@@ -28,17 +28,17 @@ import { HostTree, type HostTreeProps, PLACE_LABEL, VIRTUAL_AT } from "./HostTre
 import { type MoveOutcome, reorder } from "./reorder.ts";
 import { TreeState, hostKey, projectKey } from "./tree-state.ts";
 
-const LOCAL: HostNode = { id: null, label: "This computer", guarded: false, saved: undefined };
+const LOCAL: HostNode = { id: null, label: "This computer", prod: false, saved: undefined };
 const WEB: HostNode = {
   id: "web",
   label: "web",
-  guarded: true,
+  prod: true,
   saved: savedView("web", "web.test", "ops"),
 };
 const DB: HostNode = {
   id: "db",
   label: "db",
-  guarded: false,
+  prod: false,
   saved: savedView("db", "db.test", "ops"),
 };
 
@@ -136,8 +136,8 @@ function savedView(label: string, address: string, user: string): HostView {
       identityFiles: [],
       identitiesOnly: false,
     },
+    sshPort: 22,
     problem: null,
-    guarded: false,
     forwardsAgent: false,
     forwards: [],
     startup: [],
@@ -157,6 +157,9 @@ const tabStops = () =>
     .getByRole("treeitem")
     .elements()
     .filter((el) => el.tabIndex === 0);
+
+/** An element's computed fill. */
+const fill = (el: Element) => getComputedStyle(el).backgroundColor;
 
 const item = (name: string | RegExp) => page.getByRole("treeitem", { name, exact: true });
 const names = () =>
@@ -301,9 +304,7 @@ describe("HostTree", () => {
     const tag = () => item("web").element().querySelector<HTMLElement>(".tm-host-tag");
     expect(tag()?.textContent).toBe("prod");
     expect(tag()?.dataset["color"]).toBe("neutral");
-    expect(tag()?.dataset["tip"]).toBe(
-      "Production host: the prod guard checks commands and agent tool calls",
-    );
+    expect(tag()?.dataset["tip"]).toBe("Production host");
     const style = getComputedStyle(tag()!);
     expect(style.fontFamily).toContain("JetBrains Mono");
     expect([style.fontSize, style.fontWeight]).toEqual(["11px", "500"]);
@@ -367,6 +368,8 @@ describe("HostTree", () => {
     expect(actions()).toBe("0");
     await web.hover();
     expect(actions()).toBe("1");
+    const end = web.element().querySelector("[data-row-actions]")!.parentElement!;
+    expect(getComputedStyle(end).backgroundColor).toBe("rgba(0, 0, 0, 0)");
     await page.getByText("db", { exact: true }).hover();
     expect(actions()).toBe("0");
     const addProject = page.getByRole("button", { name: "Add project on web" });
@@ -531,7 +534,7 @@ describe("HostTree", () => {
     const gone: HostNode = {
       id: "lost",
       label: "old-box",
-      guarded: false,
+      prod: false,
       saved: undefined,
       gone: "This saved host was deleted",
     };
@@ -613,6 +616,18 @@ describe("HostTree", () => {
     coarse = true;
     for (const query of queries) query.dispatchEvent(new Event("change"));
     await expect.poll(() => tree.element().getBoundingClientRect().height).toBe(2000 * 44);
+  });
+
+  it("keeps one fill on a project row while its Show tabs arrow is hovered", async () => {
+    await show();
+    const row = item("api").element();
+    const arrow = page.getByRole("button", { name: "Show tabs in api" });
+    await page.getByText("api", { exact: true }).hover();
+    await expect.poll(() => fill(row)).not.toBe("rgba(0, 0, 0, 0)");
+    const hovered = fill(row);
+    await arrow.hover();
+    await expect.poll(() => fill(arrow.element())).toBe("rgba(0, 0, 0, 0)");
+    expect(fill(row)).toBe(hovered);
   });
 
   it("hides the arrows at rest and shows one only on its hovered or focused row", async () => {
@@ -1496,7 +1511,7 @@ describe("HostTree reordering", () => {
       ...Array.from({ length: 12 }, (_, i): HostNode => {
         const id = `h-${i + 1}`;
         const label = `host-${i + 1}`;
-        return { id, label, guarded: false, saved: savedView(id, `${label}.test`, "ops") };
+        return { id, label, prod: false, saved: savedView(id, `${label}.test`, "ops") };
       }),
     ];
     await render(<StatefulTree initialHosts={manyHosts} initialProjects={[]} boxHeight={240} />);

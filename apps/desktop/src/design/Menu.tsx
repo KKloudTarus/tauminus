@@ -26,11 +26,15 @@ export interface MenuItem {
   run?: () => void;
   /** Disclosure items change the menu in place. */
   expanded?: boolean;
+  /** An independent checkbox that stays open while the user picks a command. */
+  toggled?: boolean;
   /** Why the item is unavailable. Shown beside the label, together with `hint`. */
   reason?: string;
   danger?: boolean;
   /** Text at the right edge, such as a shortcut. */
   hint?: string;
+  /** An additional description already rendered by the menu's caller. */
+  descriptionId?: string;
   /**
    * One choice of a set, such as a layout: a radio item, checked when it is
    * the current one, with a check mark at the right edge.
@@ -179,8 +183,14 @@ export function Menu({
       <button
         key={keys[i]}
         type="button"
-        role={it.checked === undefined ? "menuitem" : "menuitemradio"}
-        aria-checked={it.checked}
+        role={
+          it.toggled !== undefined
+            ? "menuitemcheckbox"
+            : it.checked !== undefined
+              ? "menuitemradio"
+              : "menuitem"
+        }
+        aria-checked={it.toggled ?? it.checked}
         className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
         aria-expanded={it.expanded}
         aria-disabled={off || undefined}
@@ -188,12 +198,13 @@ export function Menu({
         aria-describedby={describedBy(
           reason ? `${baseId}-${i}` : undefined,
           it.hint ? `${baseId}-h${i}` : undefined,
+          it.descriptionId,
         )}
         tabIndex={-1}
         data-reason={it.reason}
         onClick={() => {
           if (off) return;
-          if (it.expanded === undefined) onClose(true);
+          if (it.expanded === undefined && it.toggled === undefined) onClose(true);
           it.run?.();
         }}
       >

@@ -38,20 +38,6 @@
 //!     -- --ignored --exact --test-threads=1
 //! ```
 //!
-//! To check that Allow in the packaged phone layout reaches the native guard
-//! broker, run these commands from the workspace root on Linux with D-Bus,
-//! WebKitGTK and Xvfb. The list check must find the exact ignored test before
-//! the shell starts it. Cargo can otherwise report success with zero matches.
-//!
-//! ```sh
-//! pnpm --dir apps/desktop exec vite build &&
-//! phone=preview::native::phone_guard::phone_allow_reaches_the_native_guard_broker &&
-//! cargo test --locked -p tauminus-desktop --lib --features tauri/custom-protocol \
-//!     "$phone" -- --ignored --exact --list | grep -Fx "$phone: test" &&
-//! dbus-run-session -- cargo test --locked -p tauminus-desktop --lib \
-//!     --features tauri/custom-protocol "$phone" -- --ignored --exact --test-threads=1
-//! ```
-//!
 //! The fixture page runs its checks inside the preview and posts the result
 //! to the fixture server, which hands it to the test. The test builds the
 //! view with [`TauriPreviewHost`], the code the app ships, on the real
@@ -122,8 +108,6 @@ mod admission;
 mod diagnostics;
 #[cfg(not(dev))]
 mod main_csp;
-#[cfg(not(dev))]
-mod phone_guard;
 #[cfg(not(dev))]
 mod session_mode;
 
@@ -322,7 +306,7 @@ fn serve(
         (_, "/design-test") => (
             "200 OK",
             page(
-                r##"<main style="position:absolute;inset:0;color:rgb(12,34,56)" onclick="void 'event-sample'">Visible content<span hidden>hidden-sample</span><!--comment-sample--><input value="field-sample"><section style="position:absolute;top:100px">
+                r#"<main style="position:absolute;inset:0;color:rgb(12,34,56)" onclick="void 'event-sample'">Visible content<span hidden>hidden-sample</span><!--comment-sample--><input value="field-sample"><section style="position:absolute;top:100px">
 <details><summary>Visible summary</summary>collapsed-text<span>collapsed-child</span><summary>extra-summary</summary></details>
 <details open><summary>Expanded</summary>visible-expanded-content</details>
 <div contenteditable="true" role="textbox"><span>editable-sample</span></div>
@@ -369,7 +353,7 @@ fetch('/report?who=design-ready',{method:'POST',body:'true'});
 </script></main>
 <dialog id="settings" aria-label="Settings" style="margin:0;left:470px;top:5px;padding:0;border:0">
 <iframe title="Settings form" style="width:120px;height:60px;border:0" src="/design-frame"></iframe>
-</dialog>"##,
+</dialog>"#,
             ),
         ),
         (_, "/probe") => ("200 OK", page(&format!("probe{}", probe_script(names)))),
@@ -819,6 +803,8 @@ fn native_app(dir: &Path) -> App<Wry> {
     native_app_with(dir, tauri::generate_context!(test = true), |_| {})
 }
 
+/// The app as `run()` builds it, with `setup` run before the services are
+/// installed, for a check that needs its own connector or plugin there.
 fn native_app_with(
     dir: &Path,
     context: tauri::Context<Wry>,
@@ -836,6 +822,8 @@ fn native_app_with(
         .invoke_handler(crate::bounded_invoke_handler(invoke_handler()))
         .setup(move |app| {
             crate::ipc_bounds::attach(app.handle());
+            // As `run()`: the main window is not built with the app.
+            crate::lifecycle::open_main_window(app)?;
             setup(app);
             install(app, paths);
             Ok(())
@@ -1389,7 +1377,7 @@ fn design_pick_returns_only_visible_element_context_after_a_trusted_click() {
                     payload["html"].as_str().unwrap().contains(visible),
                     "{payload}"
                 );
-                assert!(!payload["styles"]["color"].as_str().unwrap().is_empty());
+                assert_ne!(payload["styles"]["color"].as_str().unwrap(), "");
             }
             for (x, y, reason) in [
                 (160.0, 66.0, "protected"),
