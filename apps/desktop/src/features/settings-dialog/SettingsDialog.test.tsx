@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -337,6 +338,65 @@ describe("when a change takes effect", () => {
     await screen.getByRole("option", { name: "Dark" }).click();
     await expect.element(screen.getByText("Not saved. the file is read only")).toBeVisible();
     expect(document.documentElement.classList.contains("dark")).toBe(false);
+  });
+
+  it("saves an instant number once the edit is done, never a half-typed one", async () => {
+    const client = fakeSettings();
+    const writes: [string, unknown][] = [];
+    const watched = {
+      ...client,
+      set: (id: string, next: Parameters<typeof client.set>[1]) => {
+        writes.push([id, next]);
+        return client.set(id, next);
+      },
+    };
+    const screen = await render(
+      <SettingsDialog client={watched} hosts={HOSTS} group="history" onClose={() => undefined} />,
+    );
+    const field = screen.getByRole("textbox", { name: "Retention" });
+    await expect.element(field).toHaveValue("365");
+    await userEvent.click(field);
+    // 365 to 30 passes through 36 and 3; each would prune the history at once.
+    await userEvent.keyboard("{End}{Backspace}{Backspace}0");
+    await expect.element(field).toHaveValue("30");
+    expect(writes).toEqual([]);
+    await userEvent.keyboard("{Tab}");
+    await expect.poll(() => value(client, "history.retentionDays")).toBe(30);
+    expect(writes).toEqual([["history.retentionDays", 30]]);
+    // Enter finishes an edit too, and keeps the field focused.
+    await userEvent.click(field);
+    await userEvent.keyboard("{End}{Backspace}{Backspace}90{Enter}");
+    await expect.poll(() => value(client, "history.retentionDays")).toBe(90);
+    await expect.element(field).toHaveFocus();
+    // A value left invalid or unchanged writes nothing.
+    await userEvent.keyboard("{End}{Backspace}{Backspace}x{Tab}");
+    await expect.element(field).toHaveValue("90");
+    await userEvent.click(field);
+    await userEvent.keyboard("{End}{Backspace}0{Tab}");
+    expect(writes).toEqual([
+      ["history.retentionDays", 30],
+      ["history.retentionDays", 90],
+    ]);
+  });
+
+  it("keeps a finished instant edit when the dialog closes without a blur", async () => {
+    const client = fakeSettings();
+    function Closing() {
+      const [open, setOpen] = useState(true);
+      return open ? (
+        <SettingsDialog
+          client={client}
+          hosts={HOSTS}
+          group="history"
+          onClose={() => setOpen(false)}
+        />
+      ) : null;
+    }
+    const screen = await render(<Closing />);
+    await userEvent.click(screen.getByRole("textbox", { name: "Retention" }));
+    await userEvent.keyboard("{End}{Backspace}{Backspace}0{Escape}");
+    await expect.element(screen.getByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    await expect.poll(() => value(client, "history.retentionDays")).toBe(30);
   });
 
   it("shows an unavailable choice with its reason and does not pick it", async () => {

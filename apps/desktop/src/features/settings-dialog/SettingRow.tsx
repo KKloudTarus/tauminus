@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type CSSProperties, useId, useState } from "react";
+import { type CSSProperties, useEffect, useEffectEvent, useId, useState } from "react";
 
 import { Button, Select, Switch, TextInput } from "@/design/index.ts";
 import type { SelectOption } from "@/design/index.ts";
@@ -192,6 +192,9 @@ export function SettingRow({
         placeholder={entry.placeholder}
         validateText={entry.validateText}
         disabled={inherited}
+        // An instant setting takes effect on each write (a shorter retention deletes
+        // history), so it waits until the edit is done; a pending one waits for Apply.
+        whenDone={view.apply === "now"}
         onChange={onChange}
       />
     );
@@ -252,6 +255,7 @@ function TextControl({
   unit,
   placeholder,
   disabled,
+  whenDone,
   onChange,
 }: {
   id: string;
@@ -262,13 +266,28 @@ function TextControl({
   value: SettingValue;
   unit: string | undefined;
   disabled: boolean;
+  /** Write once the edit is done (blur, Enter, or the field going away), not per keystroke. */
+  whenDone: boolean;
   onChange: (value: SettingValue) => void;
 }) {
-  // The text typed while it is not a valid value. Otherwise the value shows.
+  // The text typed and not written: while it is not a valid value, or, when the
+  // write waits until the edit is done, until then. Otherwise the value shows.
   const [draft, setDraft] = useState<string>();
   const errorId = `${id}-error`;
   const validate = (text: string) => problem(kind, text) ?? validateText?.(text);
   const invalid = draft === undefined ? undefined : validate(draft);
+  const parse = (text: string): SettingValue => (kind.type === "int" ? Number(text) : text);
+  const finish = () => {
+    const done = draft !== undefined && !disabled && !validate(draft) ? parse(draft) : value;
+    if (done !== value) onChange(done);
+    setDraft(undefined);
+  };
+  // The field can go with an edit in it and no blur, as when Escape or a click
+  // outside closes the dialog. That finishes the edit too.
+  const finishOnLeave = useEffectEvent(() => {
+    if (whenDone) finish();
+  });
+  useEffect(() => () => finishOnLeave(), []);
   return (
     <span className="tm-set-num">
       <span className="tm-set-field" style={unit ? unitWidth(unit) : undefined}>
@@ -280,15 +299,18 @@ function TextControl({
           inputMode={kind.type === "int" ? "numeric" : undefined}
           aria-describedby={invalid ? `${describedBy} ${errorId}` : describedBy}
           aria-invalid={invalid ? true : undefined}
-          onBlur={() => setDraft(undefined)}
+          onBlur={whenDone ? finish : () => setDraft(undefined)}
+          onKeyDown={(e) => {
+            if (whenDone && e.key === "Enter" && !e.nativeEvent.isComposing) finish();
+          }}
           onChange={(e) => {
             const text = e.currentTarget.value;
-            if (validate(text)) {
+            if (whenDone || validate(text)) {
               setDraft(text);
               return;
             }
             setDraft(undefined);
-            onChange(kind.type === "int" ? Number(text) : text);
+            onChange(parse(text));
           }}
         />
         {unit ? <span className="tm-set-unit">{unit}</span> : null}
