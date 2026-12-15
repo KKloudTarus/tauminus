@@ -778,6 +778,11 @@ pub enum ConnectError {
     FolderUnavailable(&'static str),
     #[error("SSH protocol error: {0}")]
     Protocol(String),
+    /// Signed in, and the server cannot do what was asked: OpenSSH for
+    /// Windows has no POSIX `sh` to run a script. Trying again does the
+    /// same, so the view offers no retry for that host.
+    #[error("{0}")]
+    Unsupported(&'static str),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// A password manager held a secret this sign-in needed, and did

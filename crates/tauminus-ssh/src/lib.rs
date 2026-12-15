@@ -281,8 +281,8 @@ impl RusshConnector {
         // a POSIX default shell writes where sshd may not read: it takes an
         // administrator's keys from `administrators_authorized_keys`.
         if connection.is_windows_server() {
-            return Err(ConnectError::Protocol(
-                "the server runs OpenSSH for Windows, which cannot run this POSIX sh script".into(),
+            return Err(ConnectError::Unsupported(
+                "the server runs OpenSSH for Windows, which cannot run this POSIX sh script",
             ));
         }
         let last = connection.last();

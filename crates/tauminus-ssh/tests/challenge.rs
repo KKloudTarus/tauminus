@@ -475,7 +475,7 @@ async fn a_script_is_refused_on_openssh_for_windows_before_it_runs() {
         )
         .await;
     assert!(
-        matches!(&result, Err(ConnectError::Protocol(message)) if message.contains("OpenSSH for Windows")),
+        matches!(&result, Err(ConnectError::Unsupported(message)) if message.contains("OpenSSH for Windows")),
         "{result:?}"
     );
     assert_eq!(EXECS.load(std::sync::atomic::Ordering::Relaxed), 0);
