@@ -822,6 +822,30 @@ exec {real} "$@"
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_file_that_cannot_be_opened_refuses_the_write_and_leaves_nothing() {
+        for locker in lockers() {
+            let machine = Machine::new(&[locker]);
+            let (settings, _) = machine.device(None);
+            // A folder where the lock file belongs: opening it fails.
+            std::fs::create_dir_all(machine.folder().join(".host-settings.flock")).unwrap();
+            let book = device().await;
+            for _ in 0..2 {
+                let refused = settings
+                    .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(refused, HostSettingsError::Unwritable(_)),
+                    "{locker}: {refused}"
+                );
+            }
+            assert_eq!(machine.saved(), None, "{locker}");
+            assert_eq!(machine.written(), 0, "{locker}: no new file is left");
+            assert_eq!(runtime(&book).1, ValueSource::Default, "{locker}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_host_without_flock_or_perl_refuses_to_write_unlocked() {
         let machine = Machine::new(&[]);
         let (settings, _) = machine.device(None);

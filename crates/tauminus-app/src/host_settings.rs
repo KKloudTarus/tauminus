@@ -101,9 +101,12 @@ pub(crate) const READ: &str = concat!(
 /// when locking fails, it exits [`NO_LOCK`]. Neither writes anything.
 pub(crate) const WRITE: &str = concat!(
     r#"umask 077; d="$HOME/.config/tauminus"; f="$d/host-settings.json"; "#,
-    r#"mkdir -p -- "$d" || exit 1; t="$d/.host-settings.json.$$"; "#,
+    r#"mkdir -p -- "$d" || exit 1; "#,
+    // Opened before anything is staged: a shell such as dash exits at once
+    // when the redirection of `exec` fails, before any cleanup could run.
+    r#"exec 9>>"$d/.host-settings.flock" || exit 77; "#,
+    r#"t="$d/.host-settings.json.$$"; "#,
     r#"cat > "$t" || { rm -f -- "$t"; exit 1; }; "#,
-    r#"exec 9>>"$d/.host-settings.flock" || { rm -f -- "$t"; exit 77; }; "#,
     r#"if command -v flock >/dev/null 2>&1; then k=flock; "#,
     r#"elif command -v perl >/dev/null 2>&1; then k=perl; "#,
     r#"else rm -f -- "$t"; exit 77; fi; "#,
@@ -354,7 +357,7 @@ impl HostSettings {
                 // Never written unlocked.
                 Some(NO_LOCK) => {
                     return Err(HostSettingsError::Unwritable(
-                        "the host cannot lock the file: it has neither flock nor perl".to_owned(),
+                        "the host could not lock the file: it needs flock or perl".to_owned(),
                     ));
                 }
                 _ => {
