@@ -114,7 +114,7 @@ tauminus-fido.workspace = true
 
 # Wayland sessions need the data-control protocol; X11 works without it.
 # x11rb checks the `_NET_SYSTEM_TRAY_S<n>` selection owner for legacy XEmbed
-# trays without unsafe code; already in the tree (MIT OR Apache-2.0).
+# trays without unsafe code (MIT OR Apache-2.0). `arboard` still uses 0.13.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.28", default-features = false, features = ["inotify"] }
 
