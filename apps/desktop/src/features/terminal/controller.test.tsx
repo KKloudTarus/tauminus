@@ -290,6 +290,27 @@ describe("TerminalController with TerminalView", () => {
     await expect.poll(() => sessions.session.write.mock.calls).toEqual([["fresh"]]);
   });
 
+  it("finishes a recorded exit whose byte count includes output a screen gap discarded", async () => {
+    const record = vi.fn<(entry: RecordedCommand) => void>();
+    const { sessions, controller } = setup({ beginRecord: () => record });
+    const view = await mount(controller);
+    const events = sessions.events;
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const first = bytesOf("A");
+    const queued = bytes(ACK_THRESHOLD_BYTES);
+    events.onOutput(first);
+    events.onGrid?.({ cols: 110, rows: 40 });
+    events.onOutput(queued);
+    for (let i = 0; i < 256; i++) events.onGrid?.({ cols: i % 2 ? 80 : 120, rows: 40 });
+    const discarded = bytesOf("DISCARDED");
+    events.onOutput(discarded);
+    await expect.element(view.getByRole("alert")).toBeVisible();
+    // The host counts every byte it sent, including those the gap dropped.
+    events.onExit(0, false, first.length + queued.length + discarded.length);
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ kind: "exited", code: 0 }));
+  });
+
   it("can resume new output on the original session when the host cannot restore a lost screen", async () => {
     const { sessions, controller } = setup();
     const view = await mount(controller);
