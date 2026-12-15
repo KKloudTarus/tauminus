@@ -856,6 +856,31 @@ describe("a terminal's find", () => {
     expect([...columns, current()]).toEqual([2, 6, 2]);
   });
 
+  it("keeps the first hit when a resize follows a reply for a rewritten row (#910)", async () => {
+    const { term, find, runner, write, live } = setup();
+    const current = () => live().find((d) => d.backgroundColor === COLOURS.active)?.x;
+    await write("xxhit hit");
+    find.open("hit");
+    await vi.waitFor(() => expect(current()).toBe(2));
+    runner.hold();
+    await write("!");
+    await vi.waitFor(() => expect(runner.waiting()).toBe(1));
+    // The cursor leaves the row, so the resize cannot keep its cells.
+    await write("\r漢\r\n!");
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("漢hit hit!");
+    const searches = runner.searches();
+    runner.release();
+    term.resize(20, 10);
+    await vi.waitFor(() => expect(runner.searches()).toBeGreaterThan(searches));
+    // The resize settles and its refresh replies.
+    await pause(150);
+    const columns = [current()];
+    find.step(1);
+    columns.push(current());
+    find.step(1);
+    expect([...columns, current()]).toEqual([2, 6, 2]);
+  });
+
   it("keeps a match inside a combined cell through output (#910)", async () => {
     const { find, write } = setup();
     // NFC keeps the acute apart from q: two units, one cell.

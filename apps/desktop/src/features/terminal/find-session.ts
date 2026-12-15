@@ -1022,8 +1022,10 @@ export class TerminalFind {
           tail,
           mutable,
         };
-        // Output may have arrived while the reply was on its way.
+        // Output may have arrived while the reply was on its way, and
+        // rewritten the match's row: its offset follows its cell.
         if (this.#searchTimer !== undefined || this.#queued || this.#inflight) this.#refreshTail();
+        this.#syncStart();
       } else row?.dispose();
     }
     this.#set({ index });
@@ -1099,43 +1101,60 @@ export class TerminalFind {
     }
   }
 
-  /** A write can trim the start of a wrapped line and extend its end.
-   * Before a resize moves the surviving row, mark its new line start and
-   * subtract only the prefix that went, using the old grid's offsets for
-   * rows the last read found immutable. Rows it found on screen may have
-   * been rewritten since, so they and the match's own row up to its cell
-   * are read again: at most a screen of rows. */
+  /** After each write, as a resize that moves the rows may come next. */
   #rebaseAnchor(): void {
     this.#refreshTail();
+    this.#syncStart();
+  }
+
+  /**
+   * Keeps the current match's offset from its line start in step with the
+   * buffer while the grid holds, as a reflow needs it and loses the rows.
+   * A write can trim the line's first rows, and it can rewrite rows that
+   * were on screen at the last read, as a wide character over two cells.
+   * Rows the read found immutable keep their old offsets; the rest, and
+   * the match's own row up to its cell, are read again: at most a screen
+   * of rows. A trim moves the line start to the top row, marked anew.
+   */
+  #syncStart(): void {
     const anchor = this.#anchor;
     const hit = this.#current;
+    const own = anchor?.row ?? anchor?.marker;
     if (
-      !anchor?.marker.isDisposed ||
+      !anchor ||
+      !own ||
+      own.isDisposed ||
       anchor.start === undefined ||
-      !anchor.row ||
-      anchor.row.isDisposed ||
       anchor.cols !== this.#term.cols ||
       !hit
     )
       return;
-    const own = hit.row - hit.line;
-    const gone = own - anchor.row.line;
-    const breaks = this.#index.line(hit.line)?.breaks;
-    const cut = breaks?.[gone - 1];
-    if (!breaks || cut === undefined) return;
-    const buffer = this.#term.buffer.active;
     const top = this.#index.screen.keys().next().value ?? Infinity;
-    const from = Math.min(own, Math.max(gone, top - hit.line));
-    let start = (breaks[from - 1] ?? cut) - cut;
-    for (let row = from; row < own; row += 1) {
-      start += buffer.getLine(row - gone)?.translateToString(true).normalize("NFC").length ?? 0;
+    const cutLine = anchor.marker.isDisposed;
+    // Neither trimmed nor open to writes since the read: the offset holds.
+    if (!cutLine && hit.row < top) return;
+    const rowInLine = hit.row - hit.line;
+    const gone = cutLine ? rowInLine - own.line : 0;
+    if (cutLine && gone < 1) return;
+    const breaks = this.#index.line(hit.line)?.breaks;
+    const cut = gone === 0 ? 0 : breaks?.[gone - 1];
+    const from = Math.min(rowInLine, Math.max(gone, top - hit.line));
+    const before = from === 0 ? 0 : breaks?.[from - 1];
+    if (cut === undefined || before === undefined) return;
+    const buffer = this.#term.buffer.active;
+    const lineRow = cutLine ? 0 : anchor.marker.line;
+    let start = before - cut;
+    for (let row = from; row < rowInLine; row += 1) {
+      const text = buffer.getLine(lineRow + row - gone)?.translateToString(true);
+      start += text?.normalize("NFC").length ?? 0;
     }
-    start += anchor.cell ? this.#offsetOf(anchor.row.line, anchor.cell) : hit.at;
-    const marker = this.#term.registerMarker(-(buffer.baseY + buffer.cursorY));
-    if (marker) {
+    start += anchor.cell ? this.#offsetOf(own.line, anchor.cell) : hit.at;
+    if (cutLine) {
+      const marker = this.#term.registerMarker(-(buffer.baseY + buffer.cursorY));
+      if (!marker) return;
       anchor.marker = marker;
-      anchor.start = start;
     }
+    anchor.start = start;
   }
 
   /**
