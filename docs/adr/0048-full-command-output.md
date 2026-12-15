@@ -159,6 +159,8 @@ look each, not the folder. The viewer draws the records in a read-only
 xterm.js at the width the command ran at, writing at most 2 MiB ahead of the
 parser and resizing only once the output before a size is drawn; Find, Copy
 (up to 32 MiB of text) and Save as text or terminal log work from there.
+Save downloads the file as Session logs saves a recording, with no native
+save dialog, so it needs no new capability.
 Settings show how much is kept and delete all of it.
 
 Not in this change: a link from the sticky header, Copy output taking the full

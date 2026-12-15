@@ -113,6 +113,8 @@ export function OutputViewer({
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
     hardenParser(term);
+    // Find moves to the pane's find worker once #910 lands, which drops
+    // @xterm/addon-search from the app.
     const finder = new SearchAddon();
     term.loadAddon(finder);
     search.current = finder;
