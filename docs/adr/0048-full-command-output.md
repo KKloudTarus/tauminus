@@ -181,15 +181,19 @@ of the scrollback. Parts are measured in the rows the output draws at its
 width, never fewer: the count reads control sequences as xterm.js does,
 draws a character past ASCII as two columns, a repeat (`CSI n b`) as the
 cells it draws (at most a screenful, as the viewer drops more, its screen
-being at most 200 rows), a move along the row or to a place as reaching the
-last column, and each line feed, index or scroll as a row. A part
+being at most 200 rows), a move along the row or to a place, or a restored
+cursor, as reaching the last column, a tab as reaching the next of the
+terminal's own stops until a program sets or clears any and the last column
+after, and each line feed, index or scroll as a row. A part
 ends at a line end after 10,000 rows or 1 MiB, and inside a line, between
 characters and outside any sequence, after 40,000 rows or 2 MiB. A new width
 starts a new part, so no part reflows past its rows. Find runs in the pane's find worker (`find-worker-core.ts`): the part
 shown no longer changes once drawn, so its lines are sent once, at its first
 search, and an answer that comes after another part was drawn is dropped.
 Past the part's last match it goes on to the next part that has the text,
-and back to the first part when no other draws it. Find, Copy
+and back to the first part when no other draws it. A Find asked for while
+one runs runs after it, and an answer for a query since changed applies
+nothing. Find, Copy
 (up to 32 MiB of text) and Save as text or terminal log work from there.
 Save downloads the file as Session logs saves a recording, with no native
 save dialog, so it needs no new capability.
