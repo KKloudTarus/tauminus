@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
@@ -35,6 +34,7 @@ import {
   SessionCommandError,
 } from "@/ipc/index.ts";
 
+import { type FoundAt, findIn, selectHit } from "./output-find.ts";
 import { MAX_SCREEN_ROWS, Parts, partText } from "./pages.ts";
 import { type OutputRecord, RecordReader, omissionText, sizeText } from "./records.ts";
 import "./output-viewer.css";
@@ -94,7 +94,8 @@ export function OutputViewer({
   const screen = useRef<HTMLElement>(null);
   const lockedState = useRef<HTMLDivElement>(null);
   const findField = useRef<HTMLInputElement>(null);
-  const search = useRef<SearchAddon | undefined>(undefined);
+  /** The match Find last selected in the part shown. */
+  const found = useRef<FoundAt | undefined>(undefined);
   const terminal = useRef<Terminal | undefined>(undefined);
   const parts = useRef<Parts | undefined>(undefined);
   /** Draws part `index`; resolves once it is drawn. */
@@ -133,11 +134,6 @@ export function OutputViewer({
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
     hardenParser(term);
-    // Find moves to the pane's find worker once #910 lands, which drops
-    // @xterm/addon-search from the app.
-    const finder = new SearchAddon();
-    term.loadAddon(finder);
-    search.current = finder;
     terminal.current = term;
     term.open(element);
     // As many rows as the dialog has room for; the lines above scroll.
@@ -241,6 +237,7 @@ export function OutputViewer({
         settled = false;
         drawn = resolve;
         current = index;
+        found.current = undefined;
         next = 0;
         setDrawing(true);
         term.reset();
@@ -274,7 +271,7 @@ export function OutputViewer({
       stopped = true;
       drawn?.();
       drawn = undefined;
-      search.current = undefined;
+      found.current = undefined;
       terminal.current = undefined;
       parts.current = undefined;
       showPart.current = undefined;
@@ -366,20 +363,11 @@ export function OutputViewer({
    */
   const findNext = async (back: boolean) => {
     const term = terminal.current;
-    const finder = search.current;
     const count = parts.current?.parts.length ?? 1;
-    if (!find || drawing || !term || !finder) return;
-    const options = { caseSensitive: false };
-    const before = term.getSelectionPosition();
-    let found = back ? finder.findPrevious(find, options) : finder.findNext(find, options);
-    const after = term.getSelectionPosition();
+    if (!find || drawing || !term) return;
+    let result = findIn(term, find, found.current, back);
     // Past the part's last match, the search goes round to its first.
-    const wrapped =
-      found &&
-      before !== undefined &&
-      after !== undefined &&
-      (back ? !isBefore(after.start, before.start) : !isBefore(before.start, after.start));
-    if (count > 1 && (!found || wrapped)) {
+    if (count > 1 && (!result || result.wrapped)) {
       const query = find.toLowerCase();
       for (let step = 1; step < count; step += 1) {
         const index = (part + (back ? count - step : step)) % count;
@@ -387,14 +375,22 @@ export function OutputViewer({
         // oxlint-disable-next-line no-await-in-loop -- one part is drawn at a time
         await showPart.current?.(index);
         if (terminal.current !== term) return;
-        term.clearSelection();
-        found = back ? finder.findPrevious(find, options) : finder.findNext(find, options);
-        if (found) break;
+        const there = findIn(term, find, undefined, back);
+        if (there) {
+          result = there;
+          break;
+        }
       }
     }
-    setNoMatch(!found);
-    if (!found) say("No match");
-    else showSelection();
+    found.current = result && { line: result.hit.line, start: result.hit.start };
+    setNoMatch(!result);
+    if (!result) {
+      term.clearSelection();
+      say("No match");
+      return;
+    }
+    selectHit(term, result.hit);
+    showSelection();
   };
 
   /** Shows the part before or after the one shown, from its top. */
@@ -446,6 +442,7 @@ export function OutputViewer({
             disabled={!ready}
             onChange={(event) => {
               setFind(event.target.value);
+              found.current = undefined;
               setNoMatch(false);
             }}
             onKeyDown={(event) => {
@@ -554,11 +551,6 @@ export function OutputViewer({
       </output>
     </Dialog>
   );
-}
-
-/** Whether `a` comes before `b` in the buffer. */
-function isBefore(a: { x: number; y: number }, b: { x: number; y: number }): boolean {
-  return a.y < b.y || (a.y === b.y && a.x < b.x);
 }
 
 /** A file name from the command: letters, digits, dots and dashes. */
