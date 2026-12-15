@@ -475,7 +475,9 @@ for agent in claude codex opencode gemini; do
         if resolve "$p"; then
           # Read to its file: what follows names its layout, or that none is known.
           rec inspected "$agent" "$p"
-          rec target "$agent" "$RES"
+          # A target the record cannot hold (a tab, a newline) is left out: the CLI then goes
+          # uncompared, and the install facts stay readable.
+          case $RES in *[[:cntrl:]]*) ;; *) rec target "$agent" "$RES";; esac
           case "$RES" in
             # A store's own copy first: a Node package it wraps follows the store, not npm.
             /nix/store/*) rec "$agent" "$p" 'Nix store';;
@@ -3234,6 +3236,25 @@ mod tests {
             &PACKAGE_SH[start..end]
         );
         Sandbox::new("agent-layout").run(&script)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_the_record_cannot_hold_is_left_out() {
+        let line = PACKAGE_SH
+            .lines()
+            .find(|line| line.contains("case $RES in *[[:cntrl:]]*)"))
+            .unwrap();
+        for (res, kept) in [
+            ("/opt/claude/bin/claude", true),
+            ("/opt/a\tb/claude", false),
+        ] {
+            let script = format!(
+                "rec() {{ printf '%s|%s|%s' \"$1\" \"$2\" \"$3\"; }}\nagent=claude\nRES=$(printf '{res}')\n{line}\n"
+            );
+            let out = Sandbox::new("agent-target").run(&script);
+            assert_eq!(out.contains("target|claude|"), kept, "{res:?}: {out:?}");
+        }
     }
 
     #[cfg(unix)]

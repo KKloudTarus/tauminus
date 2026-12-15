@@ -904,3 +904,78 @@ async fn an_answer_whose_link_still_leads_to_the_same_copy_is_kept() {
     assert_eq!(claude.status, DependencyStatus::UpdateAvailable);
     assert_eq!(claude.available_version.as_deref(), Some("2.1.5"));
 }
+
+#[tokio::test]
+async fn an_answer_is_saved_only_once_its_link_is_verified() {
+    for cancel in [false, true] {
+        let (_, wired) = registry();
+        let r = rig_with(&facts_inspecting(&["claude"]), wired);
+        r.host.set_runtimes(Ok(TMUX_34));
+        r.host
+            .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+        // The first facts read sets the gate, so the second one (the recheck after the
+        // probe) waits on it.
+        let gate = Arc::new(Notify::new());
+        let held = Arc::clone(&gate);
+        let host = Arc::downgrade(&r.host);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        r.host.during_facts(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                *locked(&host.upgrade().unwrap().facts_gate) = Some(Arc::clone(&held));
+            }
+        });
+        let installs = Arc::clone(&r.installs);
+        let web = r.web.clone();
+        let check = tokio::spawn(async move { installs.check_dependencies(&web).await });
+        r.host.reading_facts.notified().await;
+        // While the link is being verified, a reopened host shows no npm answer.
+        let saved = r.installs.dependency_inventory(&r.web).await.unwrap();
+        assert!(
+            !saved.agent_latest.contains_key("claude"),
+            "cancel={cancel}"
+        );
+        let claude = dependencies(&saved).remove(2);
+        assert_eq!(
+            claude.status,
+            DependencyStatus::Installed,
+            "cancel={cancel}"
+        );
+        if cancel {
+            check.abort();
+            let _ = check.await;
+            let saved = r.installs.dependency_inventory(&r.web).await.unwrap();
+            assert!(
+                !saved.agent_latest.contains_key("claude"),
+                "nothing left behind"
+            );
+        } else {
+            gate.notify_one();
+            check.await.unwrap().unwrap();
+            let saved = r.installs.dependency_inventory(&r.web).await.unwrap();
+            assert!(saved.agent_latest.contains_key("claude"));
+            let claude = dependencies(&saved).remove(2);
+            assert_eq!(claude.status, DependencyStatus::UpdateAvailable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_link_whose_target_the_record_cannot_hold_leaves_the_cli_uncompared() {
+    // The script leaves out a target with a tab in it: only `inspected` arrives.
+    let (_, wired) = registry();
+    let text = format!(
+        "{}inspected\tclaude\t/usr/local/bin/claude\n",
+        facts("3.4-1", "3.4-1", "equal")
+    );
+    let r = rig_with(&text, wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    let package = checked.tmux_package.as_ref().unwrap();
+    assert!(!package.failed, "the install facts were read");
+    assert!(!checked.agent_latest.contains_key("claude"));
+    let claude = dependencies(&checked).remove(2);
+    assert_eq!(claude.status, DependencyStatus::Installed);
+}

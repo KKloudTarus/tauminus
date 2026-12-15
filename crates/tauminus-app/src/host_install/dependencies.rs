@@ -171,19 +171,11 @@ fn record_releases(
     releases: Option<&[(String, Option<LatestRelease>)]>,
 ) {
     for (cli, read) in releases.into_iter().flatten() {
-        // A read kept for one copy never applies to another: the probe of this same check
-        // may find a different executable (the inspected one removed meanwhile, another
-        // later on PATH), whose layout was never read.
-        let same_copy = |read: &LatestRelease| {
-            read.path.as_deref().is_none_or(|path| {
-                inventory
-                    .probe(cli)
-                    .and_then(|p| p.data.iter().find(|d| d.name == *cli))
-                    .is_some_and(|found| found.path == path)
-            })
-        };
         match read {
-            Some(read) if same_copy(read) => {
+            // Kept at once only where no link needs checking (no facts read: Windows). An
+            // answer read through a link waits for `verify_releases`, so the stored inventory
+            // never holds an answer that was not verified, even while the check runs.
+            Some(read) if read.path.is_none() => {
                 inventory.agent_latest.insert(cli.clone(), read.clone());
             }
             _ => {
@@ -556,7 +548,15 @@ impl HostInstalls {
             .map_err(|_| Refusal::ProbeFailed)?;
         let first = result.as_ref().ok();
         Ok(self
-            .recheck_targets(host, &lease, first, binding, at, inventory)
+            .verify_releases(
+                host,
+                &lease,
+                first,
+                releases.as_deref(),
+                binding,
+                at,
+                inventory,
+            )
             .await)
     }
 
@@ -580,62 +580,75 @@ impl HostInstalls {
         tokio::join!(facts, self.npm_answers())
     }
 
-    /// An npm answer kept for a CLI holds only while the link the facts read resolved
-    /// still leads where it did. The probe that read the version ran after that read, so
-    /// the link is resolved again now, after the probe: an answer whose target changed, or
-    /// can no longer be read, is dropped. Only a check that kept such an answer pays for
-    /// the second read.
-    async fn recheck_targets(
+    /// An answer read through a link is kept only for the copy that link still leads to.
+    /// The probe that read the version ran after the facts read, so the answer must be for
+    /// the executable that probe found (a later copy on PATH is another file), and the
+    /// link is resolved again now, after the probe: an answer whose target changed, or
+    /// can't be read, is dropped. Only then is it saved, under the writer lock, to the
+    /// check's own stored row. Only a check holding such an answer pays for the second read.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the check's own host, lease, reads, binding and time"
+    )]
+    async fn verify_releases(
         &self,
         host: &HostRef,
         lease: &InstallLease,
         first: Option<&HostFacts>,
+        releases: Option<&[(String, Option<LatestRelease>)]>,
         binding: Option<String>,
         at: i64,
         inventory: HostInventory,
     ) -> HostInventory {
-        let Some(first) = first else {
+        let (Some(first), Some(releases)) = (first, releases) else {
             return inventory;
         };
-        let kept: Vec<String> = inventory
-            .agent_latest
+        let found = |inventory: &HostInventory, cli: &str, path: &str| {
+            inventory
+                .probe(cli)
+                .filter(|p| p.checked_ms == at)
+                .and_then(|p| p.data.iter().find(|d| d.name == cli))
+                .is_some_and(|d| d.path == path)
+        };
+        let pending: Vec<(String, LatestRelease)> = releases
             .iter()
-            .filter(|(_, read)| read.checked_ms == at && read.path.is_some())
-            .map(|(cli, _)| cli.clone())
+            .filter_map(|(cli, read)| {
+                let read = read.as_ref()?;
+                let path = read.path.as_deref()?;
+                found(&inventory, cli, path).then(|| (cli.clone(), read.clone()))
+            })
             .collect();
-        if kept.is_empty() {
+        if pending.is_empty() {
             return inventory;
         }
         let again = self.read_facts(host, lease).await.ok();
-        let moved: Vec<String> = kept
+        let verified: Vec<(String, LatestRelease)> = pending
             .into_iter()
-            .filter(|cli| {
+            .filter(|(cli, _)| {
                 let before = first.agent_targets.get(cli);
                 let after = again.as_ref().and_then(|f| f.agent_targets.get(cli));
-                before.is_none() || before != after
+                before.is_some() && before == after
             })
             .collect();
-        if moved.is_empty() {
+        if verified.is_empty() {
             return inventory;
         }
-        let drop = |inventory: &mut HostInventory| {
-            for cli in &moved {
-                inventory.agent_latest.remove(cli);
+        let add = |inventory: &mut HostInventory| {
+            for (cli, read) in &verified {
+                if read
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| found(inventory, cli, path))
+                {
+                    inventory.agent_latest.insert(cli.clone(), read.clone());
+                }
             }
         };
-        let mut fallback = inventory;
-        // The stored copy is changed under the writer lock; what the caller gets matches it.
-        match self
-            .preflight
-            .amend(host, binding.as_deref(), &drop, at)
+        // Not saved (the host changed, the write failed): the caller gets what is stored.
+        self.preflight
+            .amend(host, binding.as_deref(), &add, at)
             .await
-        {
-            Ok(stored) => stored,
-            Err(_) => {
-                drop(&mut fallback);
-                fallback
-            }
-        }
+            .unwrap_or(inventory)
     }
 
     /// The newest release of every agent CLI's npm package, asked of all four on every
