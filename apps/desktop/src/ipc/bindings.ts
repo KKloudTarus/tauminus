@@ -1881,7 +1881,9 @@ export type CsvRow = {
 
 export type DependencyActionView = "install" | "update";
 
-export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailable" | "unsupported" | "unknown" | "checkFailed";
+export type DependencyStatusView = "notChecked" | "notInstalled" | "installed" | "upToDate" | "updateAvailable" | "unsupported" | "checkFailed" | 
+/**  Checked before an install was interrupted; its result now needs a new check. */
+"unconfirmed";
 
 export type DiffNoteSideSpec = "old" | "new";
 
@@ -2145,7 +2147,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable" | "unsupported_codex_approval";
 
 /**
  *  The source of the latest report that changed or confirmed the status.
@@ -2836,6 +2838,11 @@ export type HostView = {
 	 *  when this is null. A problem prevents opening the terminal.
 	 */
 	target: SshTargetSpec | null,
+	/**
+	 *  The SSH port the host connects on: its own, else the nearest group's,
+	 *  else 22. Known even when `target` is null.
+	 */
+	sshPort: number,
 	problem: string | null,
 	/**  The agent is forwarded, by the host's setting or a group's. */
 	forwardsAgent: boolean,
@@ -3175,6 +3182,8 @@ export type LifecycleEvent =
 { kind: "quitRequested" } | 
 /**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**  An agent registered a worktree. Read the project's current list from Git. */
+{ kind: "taskWorktreesChanged"; projectId: string } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
