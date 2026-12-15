@@ -758,6 +758,39 @@ describe("CommandRecorder", () => {
     },
   );
 
+  it("keeps a hidden login's result when the next unmarked command starts", () => {
+    const { screen, recorder, recorded, type, run } = setup();
+    type("sudo id");
+    recorder.input("\r");
+    screen.print("\n[sudo] password for alice: ");
+    recorder.input("482601\r");
+    screen.print("\nuid=0(root)\n" + PROMPT);
+    type("pwd");
+    run("/work");
+    recorder.flush("exit");
+    expect(recorded).toMatchObject([
+      { command: "sudo id", output: "[sudo] password for alice: •••\nuid=0(root)" },
+      { command: "pwd", output: "/work" },
+    ]);
+  });
+
+  it.each(["482601", "again: 482601"])(
+    "does not resume at the next unmarked prompt after a delayed hidden echo %s",
+    (echo) => {
+      const { screen, recorder, recorded, type, run } = setup();
+      type("sudo id");
+      recorder.input("\r");
+      screen.print("\n[sudo] password for alice: ");
+      recorder.input("482601\r");
+      screen.print("\nuid=0(root)\n" + echo + "\n" + PROMPT);
+      type("pwd");
+      run("/work");
+      expect(recorded).toMatchObject([
+        { command: "sudo id", output: "[sudo] password for alice: •••" },
+      ]);
+    },
+  );
+
   it("never restarts at row zero if the command and output markers disappear", () => {
     const { screen, recorder, recorded, type } = setup();
     screen.print("private\nprivate heading\n" + PROMPT);
@@ -969,6 +1002,26 @@ describe("CommandRecorder", () => {
     recorder.flush(reason);
     expect(recorded).toMatchObject([{ command: "check", output: "first" }]);
   });
+
+  it.each([
+    { marks: false, last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: false, last: "user@box:/tmp$ ", output: "first" },
+    { marks: true, last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: true, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
+  ])(
+    "checks the known prompt before dropping $last on exit (marks $marks)",
+    ({ marks, last, output }) => {
+      const { screen, recorder, recorded, type } = setup();
+      if (marks) recorder.shellMark("B");
+      type("check");
+      recorder.input("\r");
+      screen.print("\n");
+      if (marks) recorder.shellMark("C");
+      screen.print("first\n" + last);
+      recorder.flush("exit");
+      expect(recorded).toMatchObject([{ command: "check", output }]);
+    },
+  );
 
   it("an empty Enter ends the output of the command before it", () => {
     const { recorder, recorded, type, run } = setup();

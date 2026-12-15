@@ -670,8 +670,12 @@ export class CommandRecorder {
     }
     if (previous) {
       // Don't turn a late echo into the next question. A known hidden password
-      // prompt can also advance to another distinct question without an echo.
-      const nextQuestion = SECRET_PROMPT.test(prompt) && hiddenAnswerEnded(previous, screen);
+      // prompt can also advance without an echo, to another distinct question
+      // or, without shell marks, back to a prompt that ends as the shell's does.
+      // Its verified rows then stay in the snapshot taken before this input.
+      const shellPrompt = !this.#integrated && isShellPrompt(prompt) && this.#samePrompt(prompt);
+      const nextQuestion =
+        (SECRET_PROMPT.test(prompt) || shellPrompt) && hiddenAnswerEnded(previous, screen);
       if (!hasEcho(previous, screen) && !nextQuestion) {
         previous.state = "closed";
         return;
@@ -849,8 +853,11 @@ export class CommandRecorder {
         SECRET_PROMPT.test(line) ||
         REPL_PROMPT.test(line) ||
         line === this.#lastPrompt?.trimEnd() ||
-        // A matching sigil alone is also ordinary output, e.g. "100%".
-        (raw !== line && isShellPrompt(line));
+        // A sigil alone is also ordinary output, e.g. "progress 100% " after a
+        // `$ ` prompt. Only an unmarked shell's prompt that ends as the known
+        // prompt does can replace it, as after a cd. With marks, A says where
+        // the shell's prompt is, and it records the command first.
+        (!this.#integrated && raw !== line && isShellPrompt(line) && this.#samePrompt(line));
     return screen.cursorX > 0 && !this.#anchor && !prompt
       ? this.#output(running, screen, row + 1, screen.cursorX)
       : this.#output(running, screen, done ? row : start);

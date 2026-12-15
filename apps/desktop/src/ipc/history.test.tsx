@@ -251,17 +251,51 @@ describe("History on session exit", () => {
     expect(entries).toMatchObject([{ command: "check", output: question + " •••\n" + output }]);
   });
 
-  it("keeps a final percentage at a percent prompt without D or newline", async () => {
-    const { entries, show, send, exitBefore } = await open(
-      "local",
-      "\x1b]133;A\x07dev% \x1b]133;B\x07",
-    );
-    const command = "exec printf 'progress 100%%'";
-    await send(command + "\r");
-    await show(command + "\r\n\x1b]133;C\x07");
-    await exitBefore("progress 100%");
-    expect(entries).toMatchObject([{ command, output: "progress 100%", exit: null }]);
-  });
+  it.each(
+    (["local", "host", "telnet"] as const).flatMap((kind) =>
+      ["$ ", "dev% "].flatMap((shell) =>
+        [false, true].map((trailing) => ({ kind, shell, trailing, quoted: JSON.stringify(shell) })),
+      ),
+    ),
+  )(
+    "keeps a held final percentage at a $quoted prompt ($kind, trailing space $trailing)",
+    async ({ kind, shell, trailing }) => {
+      const { entries, show, send, exitBefore } = await open(
+        kind,
+        "\x1b]133;A\x07" + shell + "\x1b]133;B\x07",
+      );
+      const space = trailing ? " " : "";
+      const command = `exec printf 'first\\nprogress 100%%${space}'`;
+      await send(command + "\r");
+      await show(command + "\r\n\x1b]133;C\x07");
+      await exitBefore("first\r\nprogress 100%" + space);
+      expect(entries).toMatchObject([{ command, output: "first\nprogress 100%", exit: null }]);
+    },
+  );
+
+  it.each(["local", "host", "telnet"] as const)(
+    "keeps a hidden login's result when the next %s command starts without shell marks",
+    async (kind) => {
+      const { entries, show, send } = await open(kind, "$ ");
+      await send("sudo id\r");
+      await show("sudo id\r\n[sudo] password for alice: ");
+      await send("482601\r");
+      await show("\r\nuid=0(root)\r\n$ ");
+      await send("pwd\r");
+      await vi.waitFor(() => expect(entries).toHaveLength(1));
+      await show("pwd\r\n/work\r\n$ ");
+      await send("true\r");
+      await vi.waitFor(() => expect(entries).toHaveLength(2));
+      expect(entries).toMatchObject([
+        {
+          command: "sudo id",
+          output: "[sudo] password for alice: •••\nuid=0(root)",
+          exit: null,
+        },
+        { command: "pwd", output: "/work", exit: null },
+      ]);
+    },
+  );
 
   it.each(["local", "host", "telnet"] as const)(
     "keeps a wrapped final percentage whose last %s row matches the prompt",
