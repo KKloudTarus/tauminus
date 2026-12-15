@@ -275,6 +275,23 @@ it("keeps the first line when repeats wrap it past the scrollback in a narrow pa
   expect(said()).not.toBe("No match");
 });
 
+it("keeps the first line when cursor moves wrap it past the scrollback", async () => {
+  // To column 32 of 32, then two characters, the second wrapping: 60,000 rows.
+  const rows = await viewing(
+    recordsOf(`FIRST\r\n${"\u001b[32Gxx".repeat(60_000)}\r\nLAST-LINE\r\n`, 32),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await expect.poll(rows).toContain("FIRST");
+  await field.fill("last-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("LAST-LINE");
+  await field.fill("first");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("FIRST");
+  expect(said()).not.toBe("No match");
+});
+
 it("keeps the first lines of a long output, and finds both ends", async () => {
   // More lines than the viewer's scrollback holds at once.
   const lines = [

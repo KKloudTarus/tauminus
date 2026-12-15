@@ -25,6 +25,7 @@ import {
   fontStack,
 } from "@/features/terminal/config.ts";
 import { themeFrom } from "@/features/terminal/controller.ts";
+import { UNAVAILABLE } from "@/features/terminal/find-session.ts";
 import { hardenParser } from "@/features/terminal/repeat-guard.ts";
 import "@/features/snippets/term-tools.css";
 import {
@@ -34,7 +35,7 @@ import {
   SessionCommandError,
 } from "@/ipc/index.ts";
 
-import { type FoundAt, findIn, selectHit } from "./output-find.ts";
+import { type FoundAt, OutputFind, selectHit } from "./output-find.ts";
 import { MAX_SCREEN_ROWS, Parts, partText } from "./pages.ts";
 import { type OutputRecord, RecordReader, omissionText, sizeText } from "./records.ts";
 import "./output-viewer.css";
@@ -96,6 +97,10 @@ export function OutputViewer({
   const findField = useRef<HTMLInputElement>(null);
   /** The match Find last selected in the part shown. */
   const found = useRef<FoundAt | undefined>(undefined);
+  /** Find, in the pane's find worker; made with the terminal. */
+  const finder = useRef<OutputFind | undefined>(undefined);
+  /** A Find runs: the next waits for it. */
+  const seeking = useRef(false);
   const terminal = useRef<Terminal | undefined>(undefined);
   const parts = useRef<Parts | undefined>(undefined);
   /** Draws part `index`; resolves once it is drawn. */
@@ -226,6 +231,8 @@ export function OutputViewer({
       }
       if (unparsed === 0) settle();
     };
+    const outputFind = new OutputFind();
+    finder.current = outputFind;
     showPart.current = (index: number) =>
       new Promise<void>((resolve) => {
         const target = pager.parts[index];
@@ -238,6 +245,8 @@ export function OutputViewer({
         drawn = resolve;
         current = index;
         found.current = undefined;
+        // Any search on its way was for the part going.
+        outputFind.drawn();
         next = 0;
         setDrawing(true);
         term.reset();
@@ -272,6 +281,8 @@ export function OutputViewer({
       drawn?.();
       drawn = undefined;
       found.current = undefined;
+      outputFind.dispose();
+      finder.current = undefined;
       terminal.current = undefined;
       parts.current = undefined;
       showPart.current = undefined;
@@ -357,29 +368,54 @@ export function OutputViewer({
     return has;
   };
 
-  /**
-   * Finds the next or the previous match in the part shown, and past its
-   * last one, in the next part that has the text, round to the first.
-   */
-  const findNext = async (back: boolean) => {
-    const term = terminal.current;
+  /** The find worker could not answer: nothing is selected, and that is said. */
+  const unavailable = (term: Terminal) => {
+    found.current = undefined;
+    term.clearSelection();
+    setNoMatch(true);
+    say(UNAVAILABLE);
+  };
+
+  const seek = async (term: Terminal, search: OutputFind, back: boolean) => {
     const count = parts.current?.parts.length ?? 1;
-    if (!find || drawing || !term) return;
-    let result = findIn(term, find, found.current, back);
-    // Past the part's last match, the search goes round to its first.
+    const origin = part;
+    const first = await search.find(term, find, found.current, back);
+    // Another part was drawn while it searched: its answer is not this part's.
+    if (first === "stale" || terminal.current !== term) return;
+    if (first === "failed") {
+      unavailable(term);
+      return;
+    }
+    let result = first;
+    // Past the part's last match, the search goes on in the next part with
+    // the text, round to the first.
     if (count > 1 && (!result || result.wrapped)) {
-      const query = find.toLowerCase();
+      let shownAt = origin;
+      let other: typeof result;
       for (let step = 1; step < count; step += 1) {
-        const index = (part + (back ? count - step : step)) % count;
-        if (!partHas(index, query)) continue;
+        const index = (origin + (back ? count - step : step)) % count;
+        if (!partHas(index, find.toLowerCase())) continue;
         // oxlint-disable-next-line no-await-in-loop -- one part is drawn at a time
         await showPart.current?.(index);
         if (terminal.current !== term) return;
-        const there = findIn(term, find, undefined, back);
+        shownAt = index;
+        // oxlint-disable-next-line no-await-in-loop -- each part is searched once drawn
+        const there = await search.find(term, find, undefined, back);
+        if (there === "stale" || terminal.current !== term) return;
+        if (there === "failed") {
+          unavailable(term);
+          return;
+        }
         if (there) {
-          result = there;
+          other = there;
           break;
         }
+      }
+      if (other) result = other;
+      else if (shownAt !== origin) {
+        // No other part draws it: back to the part the search began in.
+        await showPart.current?.(origin);
+        if (terminal.current !== term) return;
       }
     }
     found.current = result && { line: result.hit.line, start: result.hit.start };
@@ -391,6 +427,22 @@ export function OutputViewer({
     }
     selectHit(term, result.hit);
     showSelection();
+  };
+
+  /**
+   * Finds the next or the previous match in the part shown, and past its
+   * last one, in the next part that has the text, round to the first.
+   */
+  const findNext = async (back: boolean) => {
+    const term = terminal.current;
+    const search = finder.current;
+    if (!find || drawing || !term || !search || seeking.current) return;
+    seeking.current = true;
+    try {
+      await seek(term, search, back);
+    } finally {
+      seeking.current = false;
+    }
   };
 
   /** Shows the part before or after the one shown, from its top. */
