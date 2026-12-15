@@ -758,31 +758,46 @@ describe("CommandRecorder", () => {
     },
   );
 
-  it("keeps a hidden login's result when the next unmarked command starts", () => {
-    const { screen, recorder, recorded, type, run } = setup();
-    type("sudo id");
-    recorder.input("\r");
-    screen.print("\n[sudo] password for alice: ");
-    recorder.input("482601\r");
-    screen.print("\nuid=0(root)\n" + PROMPT);
-    type("pwd");
-    run("/work");
-    recorder.flush("exit");
-    expect(recorded).toMatchObject([
-      { command: "sudo id", output: "[sudo] password for alice: •••\nuid=0(root)" },
-      { command: "pwd", output: "/work" },
-    ]);
-  });
+  it.each([false, true])(
+    "keeps a hidden login's result when the next unmarked command starts (wrapped %s)",
+    (wrapped) => {
+      const { screen, recorder, recorded, type, run } = setup();
+      const result = "uid=0(root) gid=0(root)";
+      type("sudo id");
+      recorder.input("\r");
+      screen.print("\n[sudo] password for alice: ");
+      recorder.input("482601\r");
+      screen.print("\n" + result);
+      // Rows of 10 split the result inside words, never at its space.
+      if (wrapped) screen.wrap(10);
+      screen.print("\n" + PROMPT);
+      type("pwd");
+      run("/work");
+      recorder.flush("exit");
+      expect(recorded).toMatchObject([
+        { command: "sudo id", output: "[sudo] password for alice: •••\n" + result },
+        { command: "pwd", output: "/work" },
+      ]);
+    },
+  );
 
-  it.each(["482601", "again: 482601"])(
-    "does not resume at the next unmarked prompt after a delayed hidden echo %s",
-    (echo) => {
+  it.each([
+    { echo: "482601", wrap: undefined },
+    { echo: "again: 482601", wrap: undefined },
+    { echo: "....482601", wrap: 7 },
+    { echo: "uid=0(root) 482601", wrap: 15 },
+  ])(
+    "does not resume at the next unmarked prompt after a delayed hidden echo $echo (wrap $wrap)",
+    ({ echo, wrap }) => {
       const { screen, recorder, recorded, type, run } = setup();
       type("sudo id");
       recorder.input("\r");
       screen.print("\n[sudo] password for alice: ");
       recorder.input("482601\r");
-      screen.print("\nuid=0(root)\n" + echo + "\n" + PROMPT);
+      screen.print("\nuid=0(root)\n" + echo);
+      // The copy spans the wrap: no single row holds the whole answer.
+      if (wrap) screen.wrap(wrap);
+      screen.print("\n" + PROMPT);
       type("pwd");
       run("/work");
       expect(recorded).toMatchObject([
@@ -989,29 +1004,32 @@ describe("CommandRecorder", () => {
   });
 
   it.each([
-    { mark: "D;0", reason: "dispose" },
-    { mark: undefined, reason: "exit" },
-  ] as const)("still excludes the cursor line on $reason with $mark", ({ mark, reason }) => {
+    { mark: "D;0", reason: "dispose", last: "possible prompt$ " },
+    { mark: undefined, reason: "exit", last: "user@box:/tmp$ " },
+  ] as const)("still excludes the cursor line on $reason with $mark", ({ mark, reason, last }) => {
     const { screen, recorder, recorded, type } = setup();
     type("check");
     recorder.input("\r");
     screen.print("\n");
     recorder.shellMark("C");
-    screen.print("first\npossible prompt$ ");
+    screen.print("first\n" + last);
     if (mark) recorder.shellMark(mark);
     recorder.flush(reason);
     expect(recorded).toMatchObject([{ command: "check", output: "first" }]);
   });
 
   it.each([
-    { marks: false, last: "progress 100% ", output: "first\nprogress 100%" },
-    { marks: false, last: "user@box:/tmp$ ", output: "first" },
-    { marks: true, last: "progress 100% ", output: "first\nprogress 100%" },
-    { marks: true, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
+    { marks: false, prompt: PROMPT, last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: false, prompt: PROMPT, last: "user@box:/tmp$ ", output: "first" },
+    { marks: false, prompt: PROMPT, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
+    { marks: false, prompt: "dev% ", last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: false, prompt: "% ", last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: true, prompt: PROMPT, last: "progress 100% ", output: "first\nprogress 100%" },
+    { marks: true, prompt: PROMPT, last: "total: 5 $ ", output: "first\ntotal: 5 $" },
   ])(
-    "checks the known prompt before dropping $last on exit (marks $marks)",
-    ({ marks, last, output }) => {
-      const { screen, recorder, recorded, type } = setup();
+    "checks the known prompt $prompt before dropping $last on exit (marks $marks)",
+    ({ marks, prompt, last, output }) => {
+      const { screen, recorder, recorded, type } = setup(prompt);
       if (marks) recorder.shellMark("B");
       type("check");
       recorder.input("\r");

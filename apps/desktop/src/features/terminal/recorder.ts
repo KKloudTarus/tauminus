@@ -642,6 +642,20 @@ export class CommandRecorder {
     return now.slice(-1) !== ">" || now.slice(0, 4) === last.slice(0, 4);
   }
 
+  /**
+   * Whether a final unmarked line is the shell's prompt redrawn after a cd:
+   * it ends as the known prompt does and starts as it does too
+   * (`user@box:~$`, then `user@box:/tmp$`). Dropping the line drops output,
+   * so the ending alone is not enough: `progress 100% ` at a `dev% ` prompt
+   * is output, and a prompt that is only its sigil can only repeat exactly.
+   */
+  #changedPrompt(line: string): boolean {
+    const last = this.#lastPrompt?.trim() ?? "";
+    const now = line.trim();
+    const head = Math.min(4, last.length - 1);
+    return head > 0 && this.#samePrompt(now) && now.slice(0, head) === last.slice(0, head);
+  }
+
   /** Freeze the safe prefix before the terminal can echo, wrap or move an answer. */
   #beforeInput(screen: Screen): void {
     const running = this.#running;
@@ -853,11 +867,10 @@ export class CommandRecorder {
         SECRET_PROMPT.test(line) ||
         REPL_PROMPT.test(line) ||
         line === this.#lastPrompt?.trimEnd() ||
-        // A sigil alone is also ordinary output, e.g. "progress 100% " after a
-        // `$ ` prompt. Only an unmarked shell's prompt that ends as the known
-        // prompt does can replace it, as after a cd. With marks, A says where
-        // the shell's prompt is, and it records the command first.
-        (!this.#integrated && raw !== line && isShellPrompt(line) && this.#samePrompt(line));
+        // A sigil alone is also ordinary output, e.g. "progress 100% " at a
+        // `$ ` or `dev% ` prompt. With marks, A says where the shell's prompt
+        // is, and it records the command first.
+        (!this.#integrated && raw !== line && isShellPrompt(line) && this.#changedPrompt(line));
     return screen.cursorX > 0 && !this.#anchor && !prompt
       ? this.#output(running, screen, row + 1, screen.cursorX)
       : this.#output(running, screen, done ? row : start);
@@ -1291,12 +1304,23 @@ function hiddenLogin(answer: Answer, screen: Screen): boolean {
 function hiddenAnswerEnded(answer: Answer, screen: Screen): boolean {
   const at = answer.marker?.line ?? -1;
   const end = lineStart(screen);
-  if (!answer.echo || !hiddenLogin(answer, screen) || end - at > MAX_OUTPUT_ROWS) return false;
+  const echo = answer.echo;
+  if (!echo || !hiddenLogin(answer, screen) || end - at > MAX_OUTPUT_ROWS) return false;
+  // A row that continues the question's line is where the answer would echo.
+  if (screen.getLine(at + 1)?.isWrapped) return false;
+  // A result can wrap, and a delayed copy of the answer can span the wrap.
+  // Check each complete logical line, including the cursor's.
+  let text = "";
   for (let row = at + 1; row <= end; row += 1) {
     const line = screen.getLine(row);
-    if (!line || line.isWrapped || answer.echo.contains(line.translateToString(true))) return false;
+    if (!line) return false;
+    if (!line.isWrapped) {
+      if (echo.contains(text)) return false;
+      text = "";
+    }
+    text += line.translateToString(true);
   }
-  return true;
+  return !echo.contains(withContinuation(screen, text, end + 1));
 }
 
 /**

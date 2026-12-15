@@ -254,33 +254,56 @@ describe("History on session exit", () => {
   it.each(
     (["local", "host", "telnet"] as const).flatMap((kind) =>
       ["$ ", "dev% "].flatMap((shell) =>
-        [false, true].map((trailing) => ({ kind, shell, trailing, quoted: JSON.stringify(shell) })),
+        [true, false].flatMap((marks) =>
+          [false, true].map((trailing) => ({
+            kind,
+            shell,
+            marks,
+            trailing,
+            quoted: JSON.stringify(shell),
+          })),
+        ),
       ),
     ),
   )(
-    "keeps a held final percentage at a $quoted prompt ($kind, trailing space $trailing)",
-    async ({ kind, shell, trailing }) => {
+    "keeps a held final percentage at a $quoted prompt ($kind, marks $marks, space $trailing)",
+    async ({ kind, shell, marks, trailing }) => {
       const { entries, show, send, exitBefore } = await open(
         kind,
-        "\x1b]133;A\x07" + shell + "\x1b]133;B\x07",
+        marks ? "\x1b]133;A\x07" + shell + "\x1b]133;B\x07" : shell,
       );
       const space = trailing ? " " : "";
       const command = `exec printf 'first\\nprogress 100%%${space}'`;
       await send(command + "\r");
-      await show(command + "\r\n\x1b]133;C\x07");
+      await show(command + "\r\n" + (marks ? "\x1b]133;C\x07" : ""));
       await exitBefore("first\r\nprogress 100%" + space);
       expect(entries).toMatchObject([{ command, output: "first\nprogress 100%", exit: null }]);
     },
   );
 
-  it.each(["local", "host", "telnet"] as const)(
-    "keeps a hidden login's result when the next %s command starts without shell marks",
-    async (kind) => {
-      const { entries, show, send } = await open(kind, "$ ");
+  it.each(
+    (["local", "host", "telnet"] as const).flatMap((kind) =>
+      [
+        { wrapped: false, echo: false },
+        { wrapped: true, echo: false },
+        { wrapped: true, echo: true },
+      ].map((options) => ({ kind, ...options })),
+    ),
+  )(
+    "keeps a hidden login's result at the next unmarked $kind prompt (wrap $wrapped, copy $echo)",
+    async ({ kind, wrapped, echo }) => {
+      const { pane, entries, show, send } = await open(kind, "$ ");
+      const cols = pane.terminal.cols;
+      // No spaces: a wrap never falls where trimming could change the line.
+      const result = wrapped
+        ? "uid=0(root)" + ",groups=0(root)".repeat(Math.ceil(cols / 15) + 1)
+        : "uid=0(root)";
       await send("sudo id\r");
       await show("sudo id\r\n[sudo] password for alice: ");
       await send("482601\r");
-      await show("\r\nuid=0(root)\r\n$ ");
+      // A delayed copy of the answer spans the wrap and is left out.
+      const copy = echo ? ".".repeat(cols - 3) + "482601\r\n" : "";
+      await show("\r\n" + result + "\r\n" + copy + "$ ");
       await send("pwd\r");
       await vi.waitFor(() => expect(entries).toHaveLength(1));
       await show("pwd\r\n/work\r\n$ ");
@@ -289,7 +312,7 @@ describe("History on session exit", () => {
       expect(entries).toMatchObject([
         {
           command: "sudo id",
-          output: "[sudo] password for alice: •••\nuid=0(root)",
+          output: "[sudo] password for alice: •••\n" + result,
           exit: null,
         },
         { command: "pwd", output: "/work", exit: null },
