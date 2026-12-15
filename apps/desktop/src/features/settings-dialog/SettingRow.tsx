@@ -217,7 +217,15 @@ export function SettingRow({
           {source ? (
             <span className={view.source === "host" ? "tm-set-over" : undefined}>{view.source === "host" ? source : t(source)}</span>
           ) : null}
-          <span>{t(view.device || view.localOnly ? "This device only" : "Syncs")}</span>
+          <span>
+            {t(
+              host && view.storedOnHost
+                ? "Stored on the host"
+                : view.device || view.localOnly
+                  ? "This device only"
+                  : "Syncs",
+            )}
+          </span>
           {effect ? <span>{t(effect)}</span> : null}
           {pending !== undefined ? <span className="tm-set-pending">Not applied yet</span> : null}
           {missing ? (

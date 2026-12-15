@@ -65,6 +65,7 @@ const vietnamese: Readonly<Record<string, string>> = {
   "Applies after restarting Tauminus": "Có hiệu lực khi khởi động lại Tauminus",
   Syncs: "Được đồng bộ",
   "This device only": "Chỉ trên thiết bị này",
+  "Stored on the host": "Lưu trên máy chủ",
   "Set in App": "Đã đặt cho ứng dụng",
   "Set on this device": "Đã đặt trên thiết bị này",
   "Inherited from App": "Kế thừa từ ứng dụng",
