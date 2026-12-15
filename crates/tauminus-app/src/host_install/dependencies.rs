@@ -127,7 +127,10 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
 }
 
 /// What each CLI keeps of the registry's answer: a copy on its own channel (Nix store,
-/// Homebrew formula) keeps nothing, and its earlier read is dropped.
+/// Homebrew formula) keeps nothing, and its earlier read is dropped. So does a copy the
+/// facts read did not resolve to its file (a space in its path, for one): its layout is
+/// unknown, and it may be such a copy. With no facts read at all (Windows) every CLI
+/// follows npm.
 fn latest_releases(
     answers: Vec<(&'static str, Result<String, String>)>,
     facts: Option<&HostFacts>,
@@ -139,7 +142,8 @@ fn latest_releases(
             let source = facts
                 .and_then(|f| f.agent_sources.get(cli))
                 .map(|(_, layout)| layout.as_str());
-            if agent_release::package_for(cli, source).is_none() {
+            let inspected = facts.is_none_or(|f| f.agent_inspected.contains(cli));
+            if !inspected || agent_release::package_for(cli, source).is_none() {
                 return (cli.to_owned(), None);
             }
             let (version, failed) = match answer.as_deref().map(agent_release::release) {

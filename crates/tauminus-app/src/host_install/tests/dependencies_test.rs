@@ -504,7 +504,7 @@ impl crate::ports::ReleaseRegistry for Releases {
 async fn a_check_compares_each_found_cli_with_its_newest_npm_release_and_keeps_it() {
     let releases = Arc::new(Releases::default());
     let r = rig_with(
-        &facts("3.4-1", "3.4-1", "equal"),
+        &facts_inspecting(&["claude", "codex", "opencode"]),
         Some(Arc::clone(&releases) as Arc<dyn crate::ports::ReleaseRegistry>),
     );
     r.host.set_runtimes(Ok(TMUX_34));
@@ -552,12 +552,9 @@ async fn a_check_compares_each_found_cli_with_its_newest_npm_release_and_keeps_i
         row("codex").reason.as_deref(),
         Some("Could not read the newest release: npm timed out.")
     );
-    // Not found: a registry answer, plain or not, changes nothing.
+    // Not found, so never resolved: its answer is asked for and dropped.
     assert_eq!(row("gemini").status, DependencyStatus::NotInstalled);
-    assert_eq!(
-        saved.agent_latest["gemini"].failed.as_deref(),
-        Some("the registry gave no plain version")
-    );
+    assert!(!saved.agent_latest.contains_key("gemini"));
 }
 
 #[tokio::test]
@@ -605,7 +602,7 @@ async fn a_copy_on_its_own_channel_is_still_asked_for_and_its_answer_dropped() {
 async fn a_copy_newer_than_the_registry_says_is_not_called_up_to_date() {
     let releases = Arc::new(Releases::default());
     let r = rig_with(
-        &facts("3.4-1", "3.4-1", "equal"),
+        &facts_inspecting(&["opencode"]),
         Some(Arc::clone(&releases) as Arc<dyn crate::ports::ReleaseRegistry>),
     );
     r.host.set_runtimes(Ok(TMUX_34));
@@ -630,18 +627,28 @@ fn registry() -> (
 
 fn codex_from(layout: &str) -> String {
     format!(
-        "{}codex\t/usr/local/bin/codex\t{layout}\n",
+        "{}inspected\tcodex\t\ncodex\t/usr/local/bin/codex\t{layout}\n",
         facts("3.4-1", "3.4-1", "equal")
     )
+}
+
+/// The facts read, having resolved each of `clis` to its file with no known layout.
+fn facts_inspecting(clis: &[&str]) -> String {
+    let mut text = facts("3.4-1", "3.4-1", "equal");
+    for cli in clis {
+        text.push_str(&format!("inspected\t{cli}\t\n"));
+    }
+    text
 }
 
 #[tokio::test]
 async fn a_copy_found_since_by_a_connect_check_is_not_judged_by_an_older_read() {
     let (_, wired) = registry();
-    let r = rig_with(&facts("3.4-1", "3.4-1", "equal"), wired);
+    let r = rig_with(&facts_inspecting(&["gemini"]), wired);
     r.host.set_runtimes(Ok(TMUX_34));
+    r.host.has_cli("gemini", "/usr/local/bin/gemini", "0.70.0");
     r.installs.check_dependencies(&r.web).await.unwrap();
-    // Gemini arrives after the check; a reconnect's ordinary check finds it.
+    // A newer copy arrives after the check; a reconnect's ordinary check reads it.
     r.host.has_cli("gemini", "/usr/local/bin/gemini", "0.72.0");
     let later = r
         .preflight
@@ -682,7 +689,7 @@ async fn a_copy_that_moves_to_its_own_channel_loses_its_earlier_read() {
 #[tokio::test]
 async fn a_failed_facts_read_keeps_the_reads_of_the_last_check() {
     let (releases, wired) = registry();
-    let r = rig_with(&facts("3.4-1", "3.4-1", "equal"), wired);
+    let r = rig_with(&facts_inspecting(&["claude"]), wired);
     r.host.set_runtimes(Ok(TMUX_34));
     r.host
         .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
@@ -769,5 +776,27 @@ async fn a_facts_read_that_distrusts_its_own_tools_keeps_no_new_reads() {
         DependencyStatus::Installed,
         "never compared with a read its sources could not back"
     );
+    assert_eq!(claude.available_version, None);
+}
+
+#[tokio::test]
+async fn a_copy_the_facts_read_could_not_resolve_is_not_compared_with_npm() {
+    // A space in the PATH entry: the read skips the copy before resolving it, so it
+    // may be a Nix or Homebrew copy behind a link. Preflight still finds it.
+    let (releases, wired) = registry();
+    let r = rig_with(&facts_inspecting(&[]), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host.has_cli(
+        "claude",
+        "/home/me/Agent Tools/claude",
+        "2.1.4 (Claude Code)",
+    );
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    // Still asked for, so the requests say nothing about the host.
+    assert_eq!(locked(&releases.asked).len(), 4);
+    assert!(!checked.agent_latest.contains_key("claude"));
+    let rows = dependencies(&checked);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.status, DependencyStatus::Installed);
     assert_eq!(claude.available_version, None);
 }

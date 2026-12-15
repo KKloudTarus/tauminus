@@ -8,7 +8,7 @@
 //! can find with the manager that owns it. Its output is a closed set of tab-separated records;
 //! a line that is not one of them fails the whole read, which refuses the plan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tauminus_domain::host_install::{InstallRuntime, MANUAL_HOMEBREW, PackageManager, Refusal};
 
 /// Output of the read, in bytes. A longer answer is a failed read.
@@ -473,6 +473,8 @@ for agent in claude codex opencode gemini; do
       if [ -f "$p" ] && [ -x "$p" ]; then
         case "$p" in *[[:space:][:cntrl:]]*) break;; esac
         if resolve "$p"; then
+          # Read to its file: what follows names its layout, or that none is known.
+          rec inspected "$agent" ''
           case "$RES" in
             # A store's own copy first: a Node package it wraps follows the store, not npm.
             /nix/store/*) rec "$agent" "$p" 'Nix store';;
@@ -739,6 +741,10 @@ pub(super) struct TmuxCopy {
 )]
 pub(super) struct HostFacts {
     pub(super) agent_sources: BTreeMap<String, (String, String)>,
+    /// The agent CLIs whose copy the read resolved to its file. A CLI missing here was
+    /// skipped (a space in its path, a link that would not resolve) or not found: its layout
+    /// is unknown, not merely unlisted.
+    pub(super) agent_inspected: BTreeSet<String>,
     pub(super) candidate: Option<String>,
     pub(super) installed: Option<String>,
     pub(super) newer: Option<bool>,
@@ -1040,6 +1046,7 @@ fn found_path(text: &str) -> Option<String> {
 )]
 struct Draft {
     agent_sources: BTreeMap<String, (String, String)>,
+    agent_inspected: BTreeSet<String>,
     candidate: Option<String>,
     installed: Option<String>,
     newer: Option<bool>,
@@ -1105,6 +1112,13 @@ impl Draft {
         match kind {
             "codex" | "claude" | "opencode" | "gemini" | "candidate" | "package" => {
                 return self.dependency_record(kind, a, b);
+            }
+            "inspected"
+                if b.is_empty() && matches!(a, "claude" | "codex" | "opencode" | "gemini") =>
+            {
+                if !self.agent_inspected.insert(a.to_owned()) {
+                    return None;
+                }
             }
             "uid" if self.uid.is_none() && b.is_empty() => self.uid = Some(a.parse().ok()?),
             "user" if self.user.is_none() && b.is_empty() => self.user = Some(label(a)?),
@@ -1242,6 +1256,7 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
     }
     Some(HostFacts {
         agent_sources: draft.agent_sources,
+        agent_inspected: draft.agent_inspected,
         candidate: draft.candidate,
         installed: draft.installed,
         newer: draft.newer,
@@ -1728,6 +1743,7 @@ mod tests {
     fn facts(os: Os, uid: u32, sudo: Sudo, managers: &[(PackageManager, &str)]) -> HostFacts {
         HostFacts {
             agent_sources: BTreeMap::new(),
+            agent_inspected: BTreeSet::new(),
             candidate: None,
             installed: None,
             newer: None,
