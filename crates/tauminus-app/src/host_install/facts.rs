@@ -475,6 +475,7 @@ for agent in claude codex opencode gemini; do
         if resolve "$p"; then
           # Read to its file: what follows names its layout, or that none is known.
           rec inspected "$agent" "$p"
+          rec target "$agent" "$RES"
           case "$RES" in
             # A store's own copy first: a Node package it wraps follows the store, not npm.
             /nix/store/*) rec "$agent" "$p" 'Nix store';;
@@ -745,6 +746,9 @@ pub(super) struct HostFacts {
     /// A CLI missing here was skipped (a space in its path, a link that would not resolve)
     /// or not found: its layout is unknown, not merely unlisted.
     pub(super) agent_inspected: BTreeMap<String, String>,
+    /// Where each inspected copy's link led when it was read, to check later that it still
+    /// leads there.
+    pub(super) agent_targets: BTreeMap<String, String>,
     pub(super) candidate: Option<String>,
     pub(super) installed: Option<String>,
     pub(super) newer: Option<bool>,
@@ -1047,6 +1051,7 @@ fn found_path(text: &str) -> Option<String> {
 struct Draft {
     agent_sources: BTreeMap<String, (String, String)>,
     agent_inspected: BTreeMap<String, String>,
+    agent_targets: BTreeMap<String, String>,
     candidate: Option<String>,
     installed: Option<String>,
     newer: Option<bool>,
@@ -1083,9 +1088,14 @@ impl Draft {
                 if !matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") {
                     return None;
                 }
+                // An optional CLI's path the check refuses leaves that CLI without a source;
+                // it never costs the install facts.
+                let Some(path) = found_path(a) else {
+                    return Some(());
+                };
                 if self
                     .agent_sources
-                    .insert(kind.to_owned(), (found_path(a)?, b.to_owned()))
+                    .insert(kind.to_owned(), (path, b.to_owned()))
                     .is_some()
                 {
                     return None;
@@ -1121,6 +1131,16 @@ impl Draft {
                     return Some(());
                 };
                 if self.agent_inspected.insert(a.to_owned(), path).is_some() {
+                    return None;
+                }
+            }
+            "target" if matches!(a, "claude" | "codex" | "opencode" | "gemini") => {
+                // A target the check refuses cannot be compared later: none is kept, and the
+                // CLI's answer is then dropped as unverifiable.
+                let Some(target) = found_path(b) else {
+                    return Some(());
+                };
+                if self.agent_targets.insert(a.to_owned(), target).is_some() {
                     return None;
                 }
             }
@@ -1261,6 +1281,7 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
     Some(HostFacts {
         agent_sources: draft.agent_sources,
         agent_inspected: draft.agent_inspected,
+        agent_targets: draft.agent_targets,
         candidate: draft.candidate,
         installed: draft.installed,
         newer: draft.newer,
@@ -1748,6 +1769,7 @@ mod tests {
         HostFacts {
             agent_sources: BTreeMap::new(),
             agent_inspected: BTreeMap::new(),
+            agent_targets: BTreeMap::new(),
             candidate: None,
             installed: None,
             newer: None,

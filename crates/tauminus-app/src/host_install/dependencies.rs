@@ -507,14 +507,7 @@ impl HostInstalls {
         if lease.binding != attempted {
             return Err(Refusal::HostChanged);
         }
-        let facts = async {
-            if lease.family == OsFamily::Posix {
-                self.read_facts(host, &lease).await
-            } else {
-                Err(Refusal::NoMethod)
-            }
-        };
-        let (result, answers) = tokio::join!(facts, self.npm_answers());
+        let (result, answers) = self.read_sources(host, &lease).await;
         // A Posix host whose facts were not read, or whose read could not trust its own
         // tools (`bootstrap bad`, which stops before the agent paths), stores nothing of this
         // check's reads: its install sources, and so which answers apply, are unknown. The
@@ -529,12 +522,14 @@ impl HostInstalls {
         } else {
             None
         };
-        self.preflight
+        let binding = lease.binding.clone();
+        let inventory = self
+            .preflight
             .run_gated(
                 host,
                 lease.family,
                 at,
-                lease.binding,
+                lease.binding.clone(),
                 &*lease.exec,
                 &|inventory| {
                     let prior_server = inventory
@@ -558,7 +553,89 @@ impl HostInstalls {
             )
             .await
             .map(|(inventory, _)| inventory)
-            .map_err(|_| Refusal::ProbeFailed)
+            .map_err(|_| Refusal::ProbeFailed)?;
+        let first = result.as_ref().ok();
+        Ok(self
+            .recheck_targets(host, &lease, first, binding, at, inventory)
+            .await)
+    }
+
+    /// The host's facts, read while npm is asked for every CLI's newest release: the
+    /// requests need nothing from the host.
+    async fn read_sources(
+        &self,
+        host: &HostRef,
+        lease: &InstallLease,
+    ) -> (
+        Result<HostFacts, Refusal>,
+        Option<Vec<(&'static str, Result<String, String>)>>,
+    ) {
+        let facts = async {
+            if lease.family == OsFamily::Posix {
+                self.read_facts(host, lease).await
+            } else {
+                Err(Refusal::NoMethod)
+            }
+        };
+        tokio::join!(facts, self.npm_answers())
+    }
+
+    /// An npm answer kept for a CLI holds only while the link the facts read resolved
+    /// still leads where it did. The probe that read the version ran after that read, so
+    /// the link is resolved again now, after the probe: an answer whose target changed, or
+    /// can no longer be read, is dropped. Only a check that kept such an answer pays for
+    /// the second read.
+    async fn recheck_targets(
+        &self,
+        host: &HostRef,
+        lease: &InstallLease,
+        first: Option<&HostFacts>,
+        binding: Option<String>,
+        at: i64,
+        inventory: HostInventory,
+    ) -> HostInventory {
+        let Some(first) = first else {
+            return inventory;
+        };
+        let kept: Vec<String> = inventory
+            .agent_latest
+            .iter()
+            .filter(|(_, read)| read.checked_ms == at && read.path.is_some())
+            .map(|(cli, _)| cli.clone())
+            .collect();
+        if kept.is_empty() {
+            return inventory;
+        }
+        let again = self.read_facts(host, lease).await.ok();
+        let moved: Vec<String> = kept
+            .into_iter()
+            .filter(|cli| {
+                let before = first.agent_targets.get(cli);
+                let after = again.as_ref().and_then(|f| f.agent_targets.get(cli));
+                before.is_none() || before != after
+            })
+            .collect();
+        if moved.is_empty() {
+            return inventory;
+        }
+        let drop = |inventory: &mut HostInventory| {
+            for cli in &moved {
+                inventory.agent_latest.remove(cli);
+            }
+        };
+        let mut fallback = inventory;
+        // The stored copy is changed under the writer lock; what the caller gets matches it.
+        match self
+            .preflight
+            .amend(host, binding.as_deref(), &drop, at)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(_) => {
+                drop(&mut fallback);
+                fallback
+            }
+        }
     }
 
     /// The newest release of every agent CLI's npm package, asked of all four on every

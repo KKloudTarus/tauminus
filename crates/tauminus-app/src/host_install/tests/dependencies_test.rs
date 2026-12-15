@@ -627,17 +627,19 @@ fn registry() -> (
 
 fn codex_from(layout: &str) -> String {
     format!(
-        "{}inspected\tcodex\t/usr/local/bin/codex\ncodex\t/usr/local/bin/codex\t{layout}\n",
+        "{}inspected\tcodex\t/usr/local/bin/codex\ntarget\tcodex\t/opt/codex/bin/codex\ncodex\t/usr/local/bin/codex\t{layout}\n",
         facts("3.4-1", "3.4-1", "equal")
     )
 }
 
 /// The facts read, having resolved each of `clis` at `/usr/local/bin/<cli>` to its file
-/// with no known layout.
+/// `/opt/<cli>/bin/<cli>`, with no known layout.
 fn facts_inspecting(clis: &[&str]) -> String {
     let mut text = facts("3.4-1", "3.4-1", "equal");
     for cli in clis {
-        text.push_str(&format!("inspected\t{cli}\t/usr/local/bin/{cli}\n"));
+        text.push_str(&format!(
+            "inspected\t{cli}\t/usr/local/bin/{cli}\ntarget\t{cli}\t/opt/{cli}/bin/{cli}\n"
+        ));
     }
     text
 }
@@ -830,8 +832,9 @@ async fn an_answer_kept_for_one_copy_never_applies_to_another_found_in_the_same_
 async fn an_inspected_path_the_read_cannot_keep_leaves_only_that_cli_uncompared() {
     // A no-break space passes the script's C-locale check but not the path check.
     let (_, wired) = registry();
+    // Both records the script writes for that copy: inspected, and its layout's source.
     let text = format!(
-        "{}inspected\tclaude\t/home/me/Agent\u{a0}Tools/claude\n",
+        "{}inspected\tclaude\t/home/me/Agent\u{a0}Tools/claude\nclaude\t/home/me/Agent\u{a0}Tools/claude\tHomebrew Cellar\n",
         facts("3.4-1", "3.4-1", "equal")
     );
     let r = rig_with(&text, wired);
@@ -850,4 +853,54 @@ async fn an_inspected_path_the_read_cannot_keep_leaves_only_that_cli_uncompared(
     let rows = dependencies(&checked);
     let claude = rows.iter().find(|row| row.id == "claude").unwrap();
     assert_eq!(claude.status, DependencyStatus::Installed);
+}
+
+#[tokio::test]
+async fn an_answer_is_dropped_when_the_link_it_was_read_through_now_leads_elsewhere() {
+    // `/usr/local/bin/claude` led to an npm copy when the facts were read, and to a Nix copy
+    // by the time the probe ran it: same entry, new target.
+    let (_, wired) = registry();
+    let r = rig_with(&facts_inspecting(&["claude"]), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let host = Arc::downgrade(&r.host);
+    let counted = Arc::clone(&reads);
+    r.host.during_facts(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+            let moved = facts_inspecting(&["claude"]).replace(
+                "/opt/claude/bin/claude",
+                "/nix/store/abc-claude-2.1.4/bin/claude",
+            );
+            host.upgrade().unwrap().set_facts(&moved);
+        }
+    });
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "the link was read again after the probe"
+    );
+    assert!(!checked.agent_latest.contains_key("claude"));
+    let saved = r.installs.dependency_inventory(&r.web).await.unwrap();
+    assert!(!saved.agent_latest.contains_key("claude"));
+    let rows = dependencies(&saved);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.status, DependencyStatus::Installed);
+    assert_eq!(claude.available_version, None);
+}
+
+#[tokio::test]
+async fn an_answer_whose_link_still_leads_to_the_same_copy_is_kept() {
+    let (_, wired) = registry();
+    let r = rig_with(&facts_inspecting(&["claude"]), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    let rows = dependencies(&checked);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.status, DependencyStatus::UpdateAvailable);
+    assert_eq!(claude.available_version.as_deref(), Some("2.1.5"));
 }
