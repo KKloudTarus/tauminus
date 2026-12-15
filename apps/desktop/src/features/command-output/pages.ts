@@ -114,12 +114,14 @@ export class Parts {
     let bytes = record.bytes;
     while (bytes.length > 0) {
       if (this.#full) {
+        // The viewer draws the next part on from the state this one ends
+        // in: the cursor stays in its column, past the last at a new width.
         this.parts.push({
           cols: this.#cols,
           records: this.#deferred,
           bytes: 0,
           rows: 0,
-          column: 0,
+          column: Math.min(this.#last().column, Math.max(1, this.#cols ?? 80)),
         });
         this.#deferred = [];
         this.#full = false;

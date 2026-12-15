@@ -165,8 +165,17 @@ export function OutputViewer({
     hits.current = { query: "", has: new Map() };
     /** Reading or drawing stopped: the view went, or the read failed. */
     let stopped = false;
-    /** The part drawn, and its next record to give the terminal. */
+    /** The part drawn. */
     let current = 0;
+    /**
+     * What the terminal is given, in order: the parts before the one drawn
+     * when it is drawn anew, for the state they leave (tab stops, modes,
+     * colours, where the cursor is), then the part drawn. Each list is a
+     * part's own, which grows while the output is read.
+     */
+    let plan: OutputRecord[][] = [pager.parts[0]?.records ?? []];
+    /** The list being given, and its next record. */
+    let list = 0;
     let next = 0;
     let unparsed = 0;
     let exit: number | null | undefined;
@@ -213,7 +222,15 @@ export function OutputViewer({
      */
     const pump = () => {
       if (stopped) return;
-      const records = pager.parts[current]?.records ?? [];
+      // The parts before the one drawn leave their state, not their rows:
+      // once read, the buffer is cleared down to the cursor's line.
+      while (list < plan.length - 1 && next >= (plan[list]?.length ?? 0)) {
+        if (unparsed > 0) return;
+        list += 1;
+        next = 0;
+        if (list === plan.length - 1) term.clear();
+      }
+      const records = plan[list] ?? [];
       for (let record = records[next]; record; record = records[next]) {
         if (record.kind === "bytes") {
           if (unparsed > 0 && unparsed + record.bytes.length > MAX_UNPARSED) return;
@@ -242,6 +259,10 @@ export function OutputViewer({
             break;
         }
       }
+      if (list < plan.length - 1) {
+        pump();
+        return;
+      }
       if (unparsed === 0) settle();
     };
     const outputFind = new OutputFind(findRunner ? { runner: findRunner } : {});
@@ -256,14 +277,22 @@ export function OutputViewer({
         }
         settled = false;
         drawn = resolve;
-        current = index;
         found.current = undefined;
         // Any search on its way was for the part going.
         outputFind.drawn();
-        next = 0;
         setDrawing(true);
-        term.reset();
-        if (target.cols !== undefined) term.resize(Math.max(2, target.cols), term.rows);
+        if (index === current + 1) {
+          // The next part goes on from the state the part shown ends in.
+          term.clear();
+          plan = [target.records];
+        } else {
+          // Any other is drawn anew, after what comes before it.
+          term.reset();
+          plan = pager.parts.slice(0, index + 1).map((before) => before.records);
+        }
+        current = index;
+        list = 0;
+        next = 0;
         pump();
       });
     setShown({ kind: "loading" });

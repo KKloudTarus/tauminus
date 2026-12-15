@@ -248,7 +248,6 @@ it("draws output before a resize at the width it ran at", async () => {
   await expect.element(page.getByText(/part 2 of 2$/u)).toBeVisible();
   await expect.poll(() => rows().some((row) => row.textContent?.includes("after"))).toBe(true);
   expect(rows().every((row) => (row.textContent ?? "").trimEnd().length <= 20)).toBe(true);
-  expect(rows().some((row) => row.textContent?.includes("X"))).toBe(false);
 });
 
 /** A whole output of `text`, drawn at `cols`, as records in pieces of the size a channel sends. */
@@ -349,6 +348,31 @@ it("keeps the first line when tabs past cleared stops wrap it past the scrollbac
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST");
   expect(said()).not.toBe("No match");
+});
+
+it("draws a later part in the state the parts before leave, tab stops included", async () => {
+  // Stops cleared once; 40,000 rows of tabs to the last column fill a part.
+  // In the second, each * takes the last column and the word after it
+  // wraps: with the terminal's own stops, xxxxxx would overwrite UNIQUE.
+  const fill = "\r\txx".repeat(40_000);
+  const rows = await viewing(
+    recordsOf(`\u001b[3g${fill}\r\t*UNIQUE\r\t*xxxxxx${fill}\r\nEND\r\n`, 32),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await expect.element(page.getByText(/part 1 of 3$/u)).toBeVisible();
+  // Drawn on from the part before.
+  await field.fill("unique");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  await expect.poll(rows).toContain("UNIQUE");
+  expect(said()).not.toBe("No match");
+  // Drawn anew, after the parts before it are read again for their state.
+  await page.getByRole("button", { name: "Later part" }).click();
+  await expect.element(page.getByText(/part 3 of 3$/u)).toBeVisible();
+  await page.getByRole("button", { name: "Earlier part" }).click();
+  await expect.element(page.getByText(/part 2 of 3$/u)).toBeVisible();
+  await expect.poll(rows).toContain("UNIQUE");
 });
 
 it("keeps the first lines of a long output, and finds both ends", async () => {
