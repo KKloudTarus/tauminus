@@ -46,8 +46,18 @@ and the view's test plays each case into xterm.js itself.
 A command's output is the bytes between its C and its D, as the view got
 them. Output on the alternate screen, a full-screen program's, is left out and
 counted. Past 63 MiB, only the last 1 MiB is kept, and the file says how much
-was cut between them. Records other than output go in the head only while
-there is room for them, so a file never outgrows the bound its reader sets.
+was cut between them. The 64 MiB counts output only: records' headers and
+records other than output take at most 64 KiB besides. Each batch's output
+goes as a record of its own while that leaves room for sizes and notes; past
+that, small batches are joined into whole 64 KiB records, so a file never
+outgrows the bound its reader sets, however the output came. A size or note
+with no room left goes at the end.
+
+Bytes a batch ends with that may yet begin a mark, or the ST of a mark the
+batch ended with an ESC, wait for the next batch to decide them (at most a
+mark's longest payload, 4 KiB): a mark split between batches is never kept
+as output. A sequence that outgrows that goes as output, as the view shows
+it.
 
 ### One writer thread, never waited on
 
@@ -113,15 +123,20 @@ any of them changes.
 At most 30 days, 2 GiB and 20,000 files, oldest first; settings may lower
 them, but not the age below an hour. A prune runs on a thread of its own, off
 the writer: when the writer starts, after every 200 files or an eighth of the
-size cap written, at least hourly while it runs, and on request. Forgetting
+size cap written, at least hourly while it runs, and on request. The saved
+retention is given before the writer starts, so its first prune keeps to it;
+settings that would not read prune nothing. Forgetting
 history deletes the outputs its commands name: the deleting statement itself
 returns them (`DELETE … RETURNING`), so none is missed, and they are deleted
 on the forget's blocking thread, not the writer. After each history prune, a
 file no command names and over an hour old is deleted; no such sweep runs
 while a command naming an output waits in `history.pending` with the vault
 open, until the next unlock imports it. "Delete all full
-output" unlinks them from the history first, then deletes the files, so a
-failure leaves files for that sweep rather than entries naming nothing.
+output" unlinks them from the history first, so a failure leaves files for
+that sweep rather than entries naming nothing. The writer then deletes the
+output of every command that has ended, claimed or not, once all queued before
+the request is written: none it is still writing or has yet to make outlives
+it. Commands still running keep theirs.
 
 ### In the desktop and the view
 
@@ -157,7 +172,10 @@ as text with the escapes taken out, or as the raw bytes, each with what was
 left out said in place. The search checks the files of its own hits, one
 look each, not the folder. The viewer draws the records in a read-only
 xterm.js at the width the command ran at, writing at most 2 MiB ahead of the
-parser and resizing only once the output before a size is drawn; Find, Copy
+parser and resizing only once the output before a size is drawn. A long
+output is drawn one part at a time, each ending at a line end after 10,000
+lines or 1 MiB, so its first lines are never pushed out of the scrollback;
+Find goes on to the next part that has the text. Find, Copy
 (up to 32 MiB of text) and Save as text or terminal log work from there.
 Save downloads the file as Session logs saves a recording, with no native
 save dialog, so it needs no new capability.
@@ -179,14 +197,13 @@ how many bytes the session sent, a change to every transport's exit.
   own.
 - A full output is the host's raw bytes, unredacted, as a recording is. It is
   never synced or exported (ADR 0030) and never in the clear index or logs.
-- A D mark split across two batches leaves its first bytes at the end of
-  the output, as an unfinished sequence; replaying the output into a terminal
-  shows nothing for it. An ST split from its ESC across batches is kept as
-  output the same way.
+- A command's last bytes that may begin a mark wait for the next batch, so
+  they reach the writer a batch later.
 - The view's counter must also count from the session's first byte, and
   reopening a view must not restart it. The exit check catches most slips,
   not all.
 - On the alternate screen past the head, what was left out is counted with
   the size cut rather than on its own.
 - Pane output under heavy load costs one extra copy per batch inside a
-  command and one scan outside, on the pump task.
+  command and one scan outside, on the pump task; output joined into whole
+  records is copied once more.
