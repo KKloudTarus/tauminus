@@ -39,6 +39,12 @@ const ESC = 0x1b;
 const C1_LEAD = 0xc2;
 /** Columns a tab may move, at most. */
 const TAB_COLUMNS = 8;
+/**
+ * CSI finals that can move the cursor right, or to anywhere on its row:
+ * forward (CUF), to a column (CHA, HPA), forward by (HPR), to a row and
+ * column (CUP, HVP), to the next tab stop (CHT), and restore (SCORC).
+ */
+const MOVES_ALONG = new Set([0x43, 0x47, 0x60, 0x61, 0x48, 0x66, 0x49, 0x75]);
 /** Larger parameters change nothing the count needs. */
 const MAX_PARAM = 1_000_000_000;
 
@@ -236,6 +242,8 @@ function escape(part: Part, scan: Scan, byte: number): void {
     // Index and next line scroll at the bottom.
     if (byte === 0x44 || byte === 0x45) part.rows += 1;
     if (byte === 0x45) part.column = 0;
+    // A saved cursor can be restored anywhere along its row.
+    if (byte === 0x38) part.column = width;
   }
 }
 
@@ -274,6 +282,9 @@ function csi(part: Part, scan: Scan, byte: number, width: number): void {
   // A repeat draws the last character again; a scroll may push rows up.
   if (byte === 0x62) repeat(part, scan, Math.min(count, width * MAX_SCREEN_ROWS), width);
   else if (byte === 0x53) part.rows += Math.min(count, MAX_SCREEN_ROWS);
+  // A move along the row, or to a place, can leave the cursor at the
+  // last column: taken as there, the next character wraps.
+  else if (MOVES_ALONG.has(byte)) part.column = width;
 }
 
 /** One character of `columns`, wrapping at `width` as the terminal does. */

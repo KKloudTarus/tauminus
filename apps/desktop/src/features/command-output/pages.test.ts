@@ -3,7 +3,15 @@
 
 import { describe, expect, it } from "vitest";
 
-import { PART_BYTES, PART_MAX_BYTES, PART_MAX_ROWS, PART_ROWS, Parts, partText } from "./pages.ts";
+import {
+  MAX_SCREEN_ROWS,
+  PART_BYTES,
+  PART_MAX_BYTES,
+  PART_MAX_ROWS,
+  PART_ROWS,
+  Parts,
+  partText,
+} from "./pages.ts";
 import type { OutputRecord } from "./records.ts";
 
 const bytes = (text: string): OutputRecord => ({
@@ -86,6 +94,20 @@ describe("parts of a kept output", () => {
     expect(texts(parts).join("")).toBe(all);
     // Not between a character and the repeat that draws it again.
     expect(texts(parts)[1]?.startsWith("x\u001b[127b")).toBe(true);
+  });
+
+  it("take a move along the row for the last column, where the next character wraps", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 4 });
+    // To column 32, then two characters: the second wraps, each time.
+    const all = `FIRST\r\n${"\u001b[32Gxx".repeat(60_000)}\r\nLAST\r\n`;
+    parts.add(bytes(all));
+    expect(parts.parts.length).toBeGreaterThan(1);
+    expect(parts.parts.reduce((sum, part) => sum + part.rows, 0)).toBeGreaterThan(59_000);
+    for (const part of parts.parts) {
+      expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS + MAX_SCREEN_ROWS);
+    }
+    expect(texts(parts).join("")).toBe(all);
   });
 
   it("count wide characters and escapes high, never low", () => {
