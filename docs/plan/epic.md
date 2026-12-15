@@ -741,7 +741,7 @@ Issue [#233](https://github.com/KKloudTarus/tauminus/issues/233) tracks the 73 d
 | 19-R12 | Admin-enforced guard rules come back with the prod guard. | Moved to #814 | #814 |
 | 20-R2 (field mapping for file imports), 20-R4 | SSH config import has a preview (`M3-08`). Other imports keep their report. Export is unscheduled before the Hub. | Hub, teams and automations | #692 |
 | 22.1-R3 (language) | Appearance switches the settings catalog and main navigation between English and Vietnamese. Additional screens still use English (D25). | Daemon, relay and phone apps | #810 |
-| 22.2-R2 | Needs a process on the host. Default runtime and rule overrides are host-scope settings on the device here. | Daemon, relay and phone apps | #810 |
+| 22.2-R2 | The default runtime of a saved host lives in `~/.config/tauminus/host-settings.json` on that host, read and replaced over an open connection only; an offline change is refused (`host_offline`). Screen-rule overrides have no editor or store yet, so they join the file when one exists. | Daemon, relay and phone apps | #810 (screen-rule overrides) |
 | 23-R7 (voice, device file picker), 23-R8, 23-R9, 23-R10 | Need the native apps. | Daemon, relay and phone apps | #810 |
 | 27-R9 | Tauminus stores and copies no agent token in this EPIC, so the rule holds by absence. | Worktrees and the task loop | Shipped in 0.1.0 (#689) |
 | 8-R9 (production paste), 11-R13 (guarded and production save), 25.4, 25.8 (guard clause), 27-R3 to 27-R6, 27-R10 | Issue #815 takes the prod guard out of the first release. | #814 | #814. The phone approval of 27-R4 also needs the relay (31-R10, #810). |

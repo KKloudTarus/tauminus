@@ -1330,7 +1330,9 @@ runtime reports):
 - **Stored on the host:** some settings belong to the host itself (the
   default runtime, overridden agent screen rules) and are shared by every
   device that connects to it. Settings says which ones are stored on the host,
-  and they can be changed only while the host is connected. Deferred to #810.
+  and they can be changed only while the host is connected. The default
+  runtime is stored on the host; screen-rule overrides wait for their editor
+  (#810).
 - Settings shows where each value comes from and which settings apply to the
   whole app or to one device. A font missing on a device uses its fallback and
   says so.
