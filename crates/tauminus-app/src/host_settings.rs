@@ -33,13 +33,15 @@
 //! holds now, so neither a value nor a removal written meanwhile is lost.
 //!
 //! The compare and the rename happen under one lock on the host, so no other
-//! writer commits between them: a symbolic link next to the file, created
-//! atomically by `ln -s` and naming the shell that holds it. Every host has
-//! `ln -s` and `readlink`, macOS included, which has no `flock`. A link left
-//! by a writer that died (its connection dropped mid-write) names a process
-//! that no longer runs; the next writer takes it away and goes on. A writer
-//! that cannot take the lock within [`LOCK_WAIT`] gives up without writing,
-//! and the change is read and made again like a moved file.
+//! writer commits between them. It is a kernel advisory lock (`flock(2)`) on
+//! `.host-settings.flock`, held by the writing shell's open descriptor, so
+//! the system releases it when that shell ends, however it ends: there is no
+//! stale lock to recover, and nothing a waiter does can take a live writer's
+//! lock. `flock(1)` takes it where the host has it (Linux), else `perl`
+//! (macOS, which has no `flock(1)`, and nearly every Linux); a host with
+//! neither refuses the write rather than write unlocked. A writer that
+//! cannot take the lock within [`LOCK_WAIT`] gives up without writing, and
+//! the change is read and made again like a moved file.
 //!
 //! Complexity: one exec per read, two per change (read, then write), each
 //! bounded by [`TIMEOUT`] and [`MAX_FILE`] bytes; a change retried because
@@ -72,6 +74,9 @@ const MOVED: i32 = 75;
 /// The exit code of [`WRITE`] when another writer held the lock throughout
 /// [`LOCK_WAIT`].
 const BUSY: i32 = 76;
+/// The exit code of [`WRITE`] when the host cannot lock the file: it has
+/// neither `flock` nor `perl`, or locking failed. Nothing is written.
+const NO_LOCK: i32 = 77;
 /// How long [`WRITE`] waits for the lock, in tries a second apart; well
 /// within [`TIMEOUT`]. A writer holds it for a few milliseconds.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -87,31 +92,30 @@ pub(crate) const READ: &str = concat!(
 /// still has the checksum given as `$1` ([`NO_FILE`] for none): otherwise it
 /// exits [`MOVED`] and changes nothing.
 ///
-/// The checksum is compared and the file renamed while the shell holds the
-/// lock: `.host-settings.lock`, a link to its own process id, made with
-/// `ln -s`, which fails while the link exists. A link to a process that is
-/// gone is stale: it is renamed away (only one waiter wins that rename) and
-/// removed, or put back if it turned out to be a live writer's. After
-/// [`LOCK_WAIT`] the shell exits [`BUSY`] without writing. The link is
-/// removed on exit, and on a hangup or termination, if it is still its own.
+/// The checksum is compared and the file renamed while the shell holds an
+/// exclusive `flock(2)` lock on `.host-settings.flock` through descriptor 9.
+/// `flock -n 9`, or `perl` locking the same inherited descriptor, takes it
+/// and exits; the lock stays with the shell's descriptor until the shell
+/// ends, when the kernel drops it. A busy lock is tried again each second;
+/// after [`LOCK_WAIT`] the shell exits [`BUSY`]. Without either tool, or
+/// when locking fails, it exits [`NO_LOCK`]. Neither writes anything.
 pub(crate) const WRITE: &str = concat!(
     r#"umask 077; d="$HOME/.config/tauminus"; f="$d/host-settings.json"; "#,
-    r#"l="$d/.host-settings.lock"; "#,
     r#"mkdir -p -- "$d" || exit 1; t="$d/.host-settings.json.$$"; "#,
     r#"cat > "$t" || { rm -f -- "$t"; exit 1; }; "#,
+    r#"exec 9>>"$d/.host-settings.flock" || { rm -f -- "$t"; exit 77; }; "#,
+    r#"if command -v flock >/dev/null 2>&1; then k=flock; "#,
+    r#"elif command -v perl >/dev/null 2>&1; then k=perl; "#,
+    r#"else rm -f -- "$t"; exit 77; fi; "#,
     r#"n=0; "#,
-    r#"until ln -s "$$" "$l" 2>/dev/null; do "#,
-    r#"n=$((n + 1)); if [ "$n" -gt 5 ]; then rm -f -- "$t"; exit 76; fi; "#,
-    r#"p=$(readlink "$l" 2>/dev/null) || p=; "#,
-    r#"if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then "#,
-    r#"if mv -f -- "$l" "$l.$$" 2>/dev/null; then "#,
-    r#"q=$(readlink "$l.$$" 2>/dev/null) || q=; "#,
-    r#"if [ -n "$q" ] && [ "$q" != "$p" ]; then ln -s "$q" "$l" 2>/dev/null; fi; "#,
-    r#"rm -f -- "$l.$$"; fi; continue; fi; "#,
+    r#"while :; do "#,
+    r#"if [ "$k" = flock ]; then flock -n 9; "#,
+    r#"else perl -MFcntl=:flock -e 'open(my $h, ">>&=", 9) or exit 2; flock($h, LOCK_EX | LOCK_NB) or exit 1'; fi; "#,
+    r#"r=$?; if [ "$r" -eq 0 ]; then break; fi; "#,
+    r#"if [ "$r" -ne 1 ]; then rm -f -- "$t"; exit 77; fi; "#,
+    r#"n=$((n + 1)); if [ "$n" -ge 5 ]; then rm -f -- "$t"; exit 76; fi; "#,
     r#"sleep 1; "#,
     r#"done; "#,
-    r#"trap '[ "$(readlink "$l" 2>/dev/null)" = "$$" ] && rm -f -- "$l"' EXIT; "#,
-    r#"trap 'exit 1' HUP INT TERM; "#,
     r#"if [ -f "$f" ]; then c=$(cksum < "$f") || { rm -f -- "$t"; exit 1; }; else c=none; fi; "#,
     r#"if [ "$c" != "$1" ]; then rm -f -- "$t"; exit 75; fi; "#,
     r#"if mv -f -- "$t" "$f"; then exit 0; fi; "#,
@@ -347,6 +351,12 @@ impl HostSettings {
                 Some(0) => return Ok(()),
                 // Changed since the read, or never free: read it again.
                 Some(MOVED | BUSY) => {}
+                // Never written unlocked.
+                Some(NO_LOCK) => {
+                    return Err(HostSettingsError::Unwritable(
+                        "the host cannot lock the file: it has neither flock nor perl".to_owned(),
+                    ));
+                }
                 _ => {
                     return Err(HostSettingsError::Unwritable(
                         "the host could not replace the file".to_owned(),

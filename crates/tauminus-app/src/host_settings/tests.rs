@@ -442,14 +442,16 @@ async fn a_write_keeps_a_setting_another_device_stored_after_its_read() {
 
 #[test]
 fn the_write_script_matches_its_constants() {
-    assert!(WRITE.contains(&format!("exit {MOVED};")), "{WRITE}");
-    assert!(WRITE.contains(&format!("exit {BUSY};")), "{WRITE}");
-    let tries = format!(r#"[ "$n" -gt {} ]"#, LOCK_WAIT.as_secs());
+    for code in [MOVED, BUSY, NO_LOCK] {
+        assert!(WRITE.contains(&format!("exit {code};")), "{code}: {WRITE}");
+    }
+    let tries = format!(r#"[ "$n" -ge {} ]"#, LOCK_WAIT.as_secs());
     assert!(WRITE.contains(&tries), "{WRITE}");
 }
 
-/// The real scripts, run by `sh` on this machine as on a host: two writers
-/// that overlap, and a lock left by a writer that died.
+/// The real scripts, run by `sh` on this machine as on a host, once with
+/// each lock tool the machine has: writers that overlap, a lock holder
+/// killed with SIGKILL, and a host with no lock tool.
 #[cfg(unix)]
 mod on_a_shell {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -461,56 +463,76 @@ mod on_a_shell {
 
     use super::*;
 
-    /// The tools the scripts run.
-    const TOOLS: &[&str] = &[
-        "sh", "cat", "cksum", "mkdir", "mv", "rm", "ln", "readlink", "sleep",
-    ];
+    /// The tools the scripts run, besides the lock tool.
+    const TOOLS: &[&str] = &["sh", "cat", "cksum", "mkdir", "mv", "rm", "sleep"];
 
-    fn system(tool: &str) -> PathBuf {
-        ["/bin", "/usr/bin"]
+    fn find(tool: &str) -> Option<PathBuf> {
+        ["/bin", "/usr/bin", "/usr/local/bin"]
             .iter()
             .map(|dir| Path::new(dir).join(tool))
             .find(|path| path.exists())
-            .unwrap_or_else(|| panic!("{tool} is not in /bin or /usr/bin"))
+    }
+
+    fn system(tool: &str) -> PathBuf {
+        find(tool).unwrap_or_else(|| panic!("{tool} is not on this machine"))
+    }
+
+    /// The lock tools this machine has: each test runs once with each.
+    fn lockers() -> Vec<&'static str> {
+        let lockers: Vec<_> = ["flock", "perl"]
+            .into_iter()
+            .filter(|tool| find(tool).is_some())
+            .collect();
+        assert!(
+            !lockers.is_empty(),
+            "this machine has neither flock nor perl"
+        );
+        lockers
     }
 
     /// Runs `tool`, but stops the first writer that reaches `when` until
-    /// the test creates `$TM_STOP/go`: `mv` onto the settings file (between
-    /// the checksum check and the rename), or `cat` from standard input
-    /// (before the writer takes the lock).
+    /// the test creates `$TM_STOP/go`, or ends it with `$TM_STOP/drop`:
+    /// `mv` onto the settings file (holding the lock, between the checksum
+    /// check and the rename), or `cat` from standard input (before the
+    /// lock). The stopped wrapper closes the lock's descriptor, so only the
+    /// writer's shell holds the lock, and writes the shell's id to
+    /// `$TM_STOP/holder`.
     fn wrapper(tool: &str, when: &str) -> String {
-        let (sh, mkdir, sleep) = (system("sh"), system("mkdir"), system("sleep"));
         format!(
             r#"#!{sh}
 if [ "${{TM_STOP_AT:-}}" = {tool} ] && {when}; then
   if {mkdir} "$TM_STOP/taken" 2>/dev/null; then
+    exec 9>&-
+    echo "$PPID" > "$TM_STOP/holder"
     : > "$TM_STOP/stopped"
-    while [ ! -e "$TM_STOP/go" ]; do {sleep} 0.05; done
+    while [ ! -e "$TM_STOP/go" ]; do
+      if [ -e "$TM_STOP/drop" ]; then exit 1; fi
+      {sleep} 0.05
+    done
   fi
 fi
 exec {real} "$@"
 "#,
-            sh = sh.display(),
-            mkdir = mkdir.display(),
-            sleep = sleep.display(),
+            sh = system("sh").display(),
+            mkdir = system("mkdir").display(),
+            sleep = system("sleep").display(),
             real = system(tool).display(),
         )
     }
 
     /// A host on this machine: its home, and a PATH with only the tools the
-    /// scripts use.
+    /// scripts use and the lock tools given.
     struct Machine {
         dir: tempfile::TempDir,
     }
 
     impl Machine {
-        fn new() -> Self {
+        fn new(lockers: &[&str]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(dir.path().join("home")).unwrap();
-            std::fs::create_dir_all(dir.path().join("stop")).unwrap();
-            for tool in TOOLS {
+            for tool in TOOLS.iter().chain(lockers) {
                 let path = bin.join(tool);
                 let when = match *tool {
                     "mv" => {
@@ -528,19 +550,24 @@ exec {real} "$@"
             Self { dir }
         }
 
-        fn settings(&self, stop_at: &'static str) -> Arc<HostSettings> {
-            Arc::new(HostSettings::new(Arc::new(Shell {
+        /// A device's way to the host; `stop` names the tool its first
+        /// writer stops at, and the stop's folder.
+        fn device(&self, stop: Option<(&'static str, &str)>) -> (Arc<HostSettings>, Stop) {
+            let folder = self
+                .dir
+                .path()
+                .join("stops")
+                .join(stop.map_or("none", |s| s.1));
+            std::fs::create_dir_all(&folder).unwrap();
+            let shell = Shell {
                 root: self.dir.path().to_owned(),
-                stop_at,
-            })))
+                stop: stop.map(|s| (s.0, folder.clone())),
+            };
+            (Arc::new(HostSettings::new(Arc::new(shell))), Stop(folder))
         }
 
         fn folder(&self) -> PathBuf {
             self.dir.path().join("home/.config/tauminus")
-        }
-
-        fn lock(&self) -> PathBuf {
-            self.folder().join(".host-settings.lock")
         }
 
         fn saved(&self) -> Option<Json> {
@@ -549,6 +576,7 @@ exec {real} "$@"
             Some(doc["settings"].clone())
         }
 
+        /// New files written and not yet renamed.
         fn written(&self) -> usize {
             std::fs::read_dir(self.folder()).map_or(0, |entries| {
                 entries
@@ -559,31 +587,49 @@ exec {real} "$@"
                     .count()
             })
         }
+    }
 
-        async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
-            let start = Instant::now();
-            while !done(self) {
-                assert!(
-                    start.elapsed() < Duration::from_secs(20),
-                    "waited for {what}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "waited for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
 
-        fn stopped(&self) -> bool {
-            self.dir.path().join("stop/stopped").exists()
+    /// Where one device's first writer stops.
+    struct Stop(PathBuf);
+
+    impl Stop {
+        async fn reached(&self) {
+            until("the stop", || self.0.join("stopped").exists()).await;
         }
 
         fn go(&self) {
-            std::fs::write(self.dir.path().join("stop/go"), b"").unwrap();
+            std::fs::write(self.0.join("go"), b"").unwrap();
+        }
+
+        /// Kills the stopped writer's shell with SIGKILL, so nothing of it
+        /// runs again, and ends the wrapper that stopped it.
+        async fn kill(&self) {
+            let pid = std::fs::read_to_string(self.0.join("holder")).unwrap();
+            let killed = tokio::process::Command::new(system("sh"))
+                .args(["-c", r#"kill -9 "$1""#, "sh", pid.trim()])
+                .status()
+                .await
+                .unwrap();
+            assert!(killed.success());
+            std::fs::write(self.0.join("drop"), b"").unwrap();
         }
     }
 
     /// Runs each request with `sh` on this machine, in the machine's home.
     struct Shell {
         root: PathBuf,
-        stop_at: &'static str,
+        stop: Option<(&'static str, PathBuf)>,
     }
 
     impl HostExec for Shell {
@@ -594,19 +640,20 @@ exec {real} "$@"
         ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
             Box::pin(async move {
                 let bin = self.root.join("bin");
-                let mut child = tokio::process::Command::new(bin.join(&request.argv[0]))
+                let mut command = tokio::process::Command::new(bin.join(&request.argv[0]));
+                command
                     .args(&request.argv[1..])
                     .env_clear()
                     .env("HOME", self.root.join("home"))
                     .env("PATH", &bin)
-                    .env("TM_STOP", self.root.join("stop"))
-                    .env("TM_STOP_AT", self.stop_at)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .unwrap();
+                    .kill_on_drop(true);
+                if let Some((tool, folder)) = &self.stop {
+                    command.env("TM_STOP_AT", tool).env("TM_STOP", folder);
+                }
+                let mut child = command.spawn().unwrap();
                 let mut stdin = child.stdin.take().unwrap();
                 stdin
                     .write_all(request.stdin.as_deref().unwrap_or_default())
@@ -623,100 +670,172 @@ exec {real} "$@"
         }
     }
 
+    fn add(
+        settings: &Arc<HostSettings>,
+        key: &'static str,
+    ) -> tokio::task::JoinHandle<Result<(), HostSettingsError>> {
+        let settings = Arc::clone(settings);
+        tokio::spawn(async move {
+            settings
+                .change(&id(), |file| {
+                    file.insert(key.to_owned(), Json::from(key));
+                    true
+                })
+                .await
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_writer_between_its_check_and_its_rename_holds_off_another_and_neither_is_lost() {
-        let machine = Machine::new();
-        let settings = machine.settings("mv");
-        let change = |key: &'static str| {
-            let settings = Arc::clone(&settings);
-            tokio::spawn(async move {
-                settings
-                    .change(&id(), |file| {
-                        file.insert(key.to_owned(), Json::from(key));
-                        true
-                    })
-                    .await
-            })
-        };
-        let first = change("first");
-        machine
-            .until("the first writer's rename", Machine::stopped)
-            .await;
-        // Both read a host with no file. The second has its file ready
-        // while the first, past its check, has not renamed yet.
-        let second = change("second");
-        machine
-            .until("the second writer's file", |m| m.written() == 2)
-            .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(machine.saved(), None, "nothing commits under the lock");
-        machine.go();
-        first.await.unwrap().unwrap();
-        second.await.unwrap().unwrap();
-        let saved = machine.saved().unwrap();
-        assert_eq!(saved["first"], "first");
-        assert_eq!(
-            saved["second"], "second",
-            "the second is made again on the first"
-        );
-        assert!(
-            std::fs::symlink_metadata(machine.lock()).is_err(),
-            "the lock is gone"
-        );
-        assert_eq!(machine.written(), 0, "no temporary file is left");
+        for locker in lockers() {
+            let machine = Machine::new(&[locker]);
+            let (stopped, stop) = machine.device(Some(("mv", "first")));
+            let (other, _) = machine.device(None);
+            let first = add(&stopped, "first");
+            stop.reached().await;
+            // Both read a host with no file. The second has its file ready
+            // while the first, past its check, has not renamed yet.
+            let second = add(&other, "second");
+            until("the second writer's file", || machine.written() == 2).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                machine.saved(),
+                None,
+                "{locker}: nothing commits under the lock"
+            );
+            stop.go();
+            first.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+            let saved = machine.saved().unwrap();
+            assert_eq!(saved["first"], "first", "{locker}");
+            assert_eq!(
+                saved["second"], "second",
+                "{locker}: made again on the first"
+            );
+            assert_eq!(machine.written(), 0, "{locker}: no new file is left");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_clear_committed_while_a_move_writes_stays_in_the_file_and_the_movers_book() {
-        let machine = Machine::new();
-        let settings = machine.settings("cat");
-        let (mover, other) = (Arc::new(device().await), device().await);
-        mover
-            .write(&Scope::Host(id()), RUNTIME, Value::Text("tmux".into()))
-            .await
-            .unwrap();
-        // The move read a host that has never held the setting, and its
-        // write is on its way when another device's clear commits.
-        let moving = tokio::spawn({
-            let (settings, mover) = (Arc::clone(&settings), Arc::clone(&mover));
-            async move { settings.refresh(&mover, &id()).await }
-        });
-        machine.until("the move's write", Machine::stopped).await;
-        settings.write(&other, &id(), RUNTIME, None).await.unwrap();
-        assert!(machine.saved().unwrap()[RUNTIME].is_null());
-        machine.go();
-        moving.await.unwrap().unwrap();
-        assert!(
-            machine.saved().unwrap()[RUNTIME].is_null(),
-            "the clear stays"
-        );
-        assert_eq!(
-            runtime(&mover),
-            (Value::Text("plain".into()), ValueSource::Default),
-            "the mover's book takes the clear"
-        );
-        assert!(std::fs::symlink_metadata(machine.lock()).is_err());
+    async fn a_lock_holder_killed_with_sigkill_frees_the_lock_at_once() {
+        for locker in lockers() {
+            let machine = Machine::new(&[locker]);
+            let (holder, stop) = machine.device(Some(("mv", "holder")));
+            let (next, _) = machine.device(None);
+            let held = add(&holder, "killed");
+            stop.reached().await;
+            stop.kill().await;
+            assert!(
+                held.await.unwrap().is_err(),
+                "{locker}: the killed write failed"
+            );
+            // The kernel dropped the lock with the shell: the next writer
+            // takes it on its first try, with no wait and no recovery.
+            let start = Instant::now();
+            add(&next, "next").await.unwrap().unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{locker}: waited for the lock"
+            );
+            let saved = machine.saved().unwrap();
+            assert_eq!(saved["next"], "next", "{locker}");
+            assert!(
+                saved.get("killed").is_none(),
+                "{locker}: the killed write never landed"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_lock_left_by_a_writer_that_died_is_taken_over() {
-        let machine = Machine::new();
-        let settings = machine.settings("none");
-        // A shell that has ended: its process id names no running process.
-        let ended = tokio::process::Command::new(system("sh"))
-            .args(["-c", "echo $$"])
-            .output()
-            .await
-            .unwrap();
-        let pid = String::from_utf8(ended.stdout).unwrap();
-        std::fs::create_dir_all(machine.folder()).unwrap();
-        symlink(pid.trim(), machine.lock()).unwrap();
+    async fn two_writers_waiting_on_a_killed_holder_both_commit() {
+        for locker in lockers() {
+            let machine = Machine::new(&[locker]);
+            let (holder, stop) = machine.device(Some(("mv", "holder")));
+            let (one, _) = machine.device(None);
+            let (two, _) = machine.device(None);
+            let held = add(&holder, "killed");
+            stop.reached().await;
+            let waiting = [add(&one, "one"), add(&two, "two")];
+            until("both waiters' files", || machine.written() == 3).await;
+            stop.kill().await;
+            assert!(held.await.unwrap().is_err(), "{locker}");
+            for waiter in waiting {
+                waiter.await.unwrap().unwrap();
+            }
+            let saved = machine.saved().unwrap();
+            assert_eq!(saved["one"], "one", "{locker}");
+            assert_eq!(saved["two"], "two", "{locker}");
+            assert!(saved.get("killed").is_none(), "{locker}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clear_committed_after_a_holder_died_survives_a_move_in_flight() {
+        for locker in lockers() {
+            let machine = Machine::new(&[locker]);
+            let (holder, holding) = machine.device(Some(("mv", "holder")));
+            let (moving, move_stop) = machine.device(Some(("cat", "move")));
+            let (clearing, _) = machine.device(None);
+            let (mover, other) = (Arc::new(device().await), device().await);
+            mover
+                .write(&Scope::Host(id()), RUNTIME, Value::Text("tmux".into()))
+                .await
+                .unwrap();
+            // A writer holds the lock. A device moving its old override has
+            // read a host that never held the setting, and its write is on
+            // its way; another device's clear waits for the lock.
+            let held = add(&holder, "killed");
+            holding.reached().await;
+            let move_done = tokio::spawn({
+                let mover = Arc::clone(&mover);
+                async move { moving.refresh(&mover, &id()).await }
+            });
+            move_stop.reached().await;
+            let clear =
+                tokio::spawn(async move { clearing.write(&other, &id(), RUNTIME, None).await });
+            until("the clear's file", || machine.written() == 3).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                machine.saved(),
+                None,
+                "{locker}: nothing commits under the lock"
+            );
+            // The holder dies; the clear commits first.
+            holding.kill().await;
+            assert!(held.await.unwrap().is_err(), "{locker}");
+            clear.await.unwrap().unwrap();
+            assert!(machine.saved().unwrap()[RUNTIME].is_null(), "{locker}");
+            move_stop.go();
+            move_done.await.unwrap().unwrap();
+            let saved = machine.saved().unwrap();
+            assert!(
+                saved[RUNTIME].is_null(),
+                "{locker}: the clear stays in the file"
+            );
+            assert!(saved.get("killed").is_none(), "{locker}");
+            assert_eq!(
+                runtime(&mover),
+                (Value::Text("plain".into()), ValueSource::Default),
+                "{locker}: the mover's book takes the clear"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_without_flock_or_perl_refuses_to_write_unlocked() {
+        let machine = Machine::new(&[]);
+        let (settings, _) = machine.device(None);
         let book = device().await;
-        settings
+        let refused = settings
             .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
             .await
-            .unwrap();
-        assert_eq!(machine.saved().unwrap()[RUNTIME], "tmux");
-        assert!(std::fs::symlink_metadata(machine.lock()).is_err());
+            .unwrap_err();
+        assert!(
+            matches!(refused, HostSettingsError::Unwritable(_)),
+            "{refused}"
+        );
+        assert_eq!(machine.saved(), None);
+        assert_eq!(machine.written(), 0);
+        assert_eq!(runtime(&book).1, ValueSource::Default);
     }
 }
