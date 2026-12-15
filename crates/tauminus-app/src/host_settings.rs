@@ -31,8 +31,15 @@
 //! replaces the file only while it still has that checksum. A file another
 //! device changed in between is read again and the change made on what it
 //! holds now, so neither a value nor a removal written meanwhile is lost.
-//! The compare and the rename are two steps of one shell on the host, with
-//! no network round trip between them.
+//!
+//! The compare and the rename happen under one lock on the host, so no other
+//! writer commits between them: a symbolic link next to the file, created
+//! atomically by `ln -s` and naming the shell that holds it. Every host has
+//! `ln -s` and `readlink`, macOS included, which has no `flock`. A link left
+//! by a writer that died (its connection dropped mid-write) names a process
+//! that no longer runs; the next writer takes it away and goes on. A writer
+//! that cannot take the lock within [`LOCK_WAIT`] gives up without writing,
+//! and the change is read and made again like a moved file.
 //!
 //! Complexity: one exec per read, two per change (read, then write), each
 //! bounded by [`TIMEOUT`] and [`MAX_FILE`] bytes; a change retried because
@@ -62,6 +69,12 @@ pub const ATTEMPTS: usize = 3;
 const NO_FILE: &str = "none";
 /// The exit code of [`WRITE`] when the file no longer has the checksum read.
 const MOVED: i32 = 75;
+/// The exit code of [`WRITE`] when another writer held the lock throughout
+/// [`LOCK_WAIT`].
+const BUSY: i32 = 76;
+/// How long [`WRITE`] waits for the lock, in tries a second apart; well
+/// within [`TIMEOUT`]. A writer holds it for a few milliseconds.
+pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Prints the file's checksum on a line of its own, then the file; or only
 /// [`NO_FILE`] when the host has none yet.
@@ -73,10 +86,32 @@ pub(crate) const READ: &str = concat!(
 /// same folder, so a reader never sees half of it, and only while the file
 /// still has the checksum given as `$1` ([`NO_FILE`] for none): otherwise it
 /// exits [`MOVED`] and changes nothing.
+///
+/// The checksum is compared and the file renamed while the shell holds the
+/// lock: `.host-settings.lock`, a link to its own process id, made with
+/// `ln -s`, which fails while the link exists. A link to a process that is
+/// gone is stale: it is renamed away (only one waiter wins that rename) and
+/// removed, or put back if it turned out to be a live writer's. After
+/// [`LOCK_WAIT`] the shell exits [`BUSY`] without writing. The link is
+/// removed on exit, and on a hangup or termination, if it is still its own.
 pub(crate) const WRITE: &str = concat!(
     r#"umask 077; d="$HOME/.config/tauminus"; f="$d/host-settings.json"; "#,
+    r#"l="$d/.host-settings.lock"; "#,
     r#"mkdir -p -- "$d" || exit 1; t="$d/.host-settings.json.$$"; "#,
     r#"cat > "$t" || { rm -f -- "$t"; exit 1; }; "#,
+    r#"n=0; "#,
+    r#"until ln -s "$$" "$l" 2>/dev/null; do "#,
+    r#"n=$((n + 1)); if [ "$n" -gt 5 ]; then rm -f -- "$t"; exit 76; fi; "#,
+    r#"p=$(readlink "$l" 2>/dev/null) || p=; "#,
+    r#"if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then "#,
+    r#"if mv -f -- "$l" "$l.$$" 2>/dev/null; then "#,
+    r#"q=$(readlink "$l.$$" 2>/dev/null) || q=; "#,
+    r#"if [ -n "$q" ] && [ "$q" != "$p" ]; then ln -s "$q" "$l" 2>/dev/null; fi; "#,
+    r#"rm -f -- "$l.$$"; fi; continue; fi; "#,
+    r#"sleep 1; "#,
+    r#"done; "#,
+    r#"trap '[ "$(readlink "$l" 2>/dev/null)" = "$$" ] && rm -f -- "$l"' EXIT; "#,
+    r#"trap 'exit 1' HUP INT TERM; "#,
     r#"if [ -f "$f" ]; then c=$(cksum < "$f") || { rm -f -- "$t"; exit 1; }; else c=none; fi; "#,
     r#"if [ "$c" != "$1" ]; then rm -f -- "$t"; exit 75; fi; "#,
     r#"if mv -f -- "$t" "$f"; then exit 0; fi; "#,
@@ -310,7 +345,8 @@ impl HostSettings {
                 .map_err(|error| failed(&error, HostSettingsError::Unwritable))?;
             match output.code {
                 Some(0) => return Ok(()),
-                Some(MOVED) => {}
+                // Changed since the read, or never free: read it again.
+                Some(MOVED | BUSY) => {}
                 _ => {
                     return Err(HostSettingsError::Unwritable(
                         "the host could not replace the file".to_owned(),

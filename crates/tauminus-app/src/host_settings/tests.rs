@@ -439,3 +439,284 @@ async fn a_write_keeps_a_setting_another_device_stored_after_its_read() {
         (Value::Text("tmux".into()), ValueSource::Host)
     );
 }
+
+#[test]
+fn the_write_script_matches_its_constants() {
+    assert!(WRITE.contains(&format!("exit {MOVED};")), "{WRITE}");
+    assert!(WRITE.contains(&format!("exit {BUSY};")), "{WRITE}");
+    let tries = format!(r#"[ "$n" -gt {} ]"#, LOCK_WAIT.as_secs());
+    assert!(WRITE.contains(&tries), "{WRITE}");
+}
+
+/// The real scripts, run by `sh` on this machine as on a host: two writers
+/// that overlap, and a lock left by a writer that died.
+#[cfg(unix)]
+mod on_a_shell {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    /// The tools the scripts run.
+    const TOOLS: &[&str] = &[
+        "sh", "cat", "cksum", "mkdir", "mv", "rm", "ln", "readlink", "sleep",
+    ];
+
+    fn system(tool: &str) -> PathBuf {
+        ["/bin", "/usr/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(tool))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("{tool} is not in /bin or /usr/bin"))
+    }
+
+    /// Runs `tool`, but stops the first writer that reaches `when` until
+    /// the test creates `$TM_STOP/go`: `mv` onto the settings file (between
+    /// the checksum check and the rename), or `cat` from standard input
+    /// (before the writer takes the lock).
+    fn wrapper(tool: &str, when: &str) -> String {
+        let (sh, mkdir, sleep) = (system("sh"), system("mkdir"), system("sleep"));
+        format!(
+            r#"#!{sh}
+if [ "${{TM_STOP_AT:-}}" = {tool} ] && {when}; then
+  if {mkdir} "$TM_STOP/taken" 2>/dev/null; then
+    : > "$TM_STOP/stopped"
+    while [ ! -e "$TM_STOP/go" ]; do {sleep} 0.05; done
+  fi
+fi
+exec {real} "$@"
+"#,
+            sh = sh.display(),
+            mkdir = mkdir.display(),
+            sleep = sleep.display(),
+            real = system(tool).display(),
+        )
+    }
+
+    /// A host on this machine: its home, and a PATH with only the tools the
+    /// scripts use.
+    struct Machine {
+        dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(dir.path().join("home")).unwrap();
+            std::fs::create_dir_all(dir.path().join("stop")).unwrap();
+            for tool in TOOLS {
+                let path = bin.join(tool);
+                let when = match *tool {
+                    "mv" => {
+                        r#"{ for last; do :; done; case "$last" in */host-settings.json) true;; *) false;; esac; }"#
+                    }
+                    "cat" => r#"[ "$#" -eq 0 ]"#,
+                    _ => {
+                        symlink(system(tool), &path).unwrap();
+                        continue;
+                    }
+                };
+                std::fs::write(&path, wrapper(tool, when)).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self { dir }
+        }
+
+        fn settings(&self, stop_at: &'static str) -> Arc<HostSettings> {
+            Arc::new(HostSettings::new(Arc::new(Shell {
+                root: self.dir.path().to_owned(),
+                stop_at,
+            })))
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.dir.path().join("home/.config/tauminus")
+        }
+
+        fn lock(&self) -> PathBuf {
+            self.folder().join(".host-settings.lock")
+        }
+
+        fn saved(&self) -> Option<Json> {
+            let text = std::fs::read(self.folder().join("host-settings.json")).ok()?;
+            let doc: Json = serde_json::from_slice(&text).unwrap();
+            Some(doc["settings"].clone())
+        }
+
+        fn written(&self) -> usize {
+            std::fs::read_dir(self.folder()).map_or(0, |entries| {
+                entries
+                    .filter(|e| {
+                        let name = e.as_ref().unwrap().file_name();
+                        name.to_string_lossy().starts_with(".host-settings.json.")
+                    })
+                    .count()
+            })
+        }
+
+        async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+            let start = Instant::now();
+            while !done(self) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "waited for {what}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn stopped(&self) -> bool {
+            self.dir.path().join("stop/stopped").exists()
+        }
+
+        fn go(&self) {
+            std::fs::write(self.dir.path().join("stop/go"), b"").unwrap();
+        }
+    }
+
+    /// Runs each request with `sh` on this machine, in the machine's home.
+    struct Shell {
+        root: PathBuf,
+        stop_at: &'static str,
+    }
+
+    impl HostExec for Shell {
+        fn run<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            request: ExecRequest,
+        ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+            Box::pin(async move {
+                let bin = self.root.join("bin");
+                let mut child = tokio::process::Command::new(bin.join(&request.argv[0]))
+                    .args(&request.argv[1..])
+                    .env_clear()
+                    .env("HOME", self.root.join("home"))
+                    .env("PATH", &bin)
+                    .env("TM_STOP", self.root.join("stop"))
+                    .env("TM_STOP_AT", self.stop_at)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                stdin
+                    .write_all(request.stdin.as_deref().unwrap_or_default())
+                    .await
+                    .unwrap();
+                drop(stdin);
+                let output = child.wait_with_output().await.unwrap();
+                Ok(ExecOutput {
+                    code: output.status.code(),
+                    stderr: output.stderr,
+                    ..finished(output.stdout)
+                })
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_between_its_check_and_its_rename_holds_off_another_and_neither_is_lost() {
+        let machine = Machine::new();
+        let settings = machine.settings("mv");
+        let change = |key: &'static str| {
+            let settings = Arc::clone(&settings);
+            tokio::spawn(async move {
+                settings
+                    .change(&id(), |file| {
+                        file.insert(key.to_owned(), Json::from(key));
+                        true
+                    })
+                    .await
+            })
+        };
+        let first = change("first");
+        machine
+            .until("the first writer's rename", Machine::stopped)
+            .await;
+        // Both read a host with no file. The second has its file ready
+        // while the first, past its check, has not renamed yet.
+        let second = change("second");
+        machine
+            .until("the second writer's file", |m| m.written() == 2)
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(machine.saved(), None, "nothing commits under the lock");
+        machine.go();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let saved = machine.saved().unwrap();
+        assert_eq!(saved["first"], "first");
+        assert_eq!(
+            saved["second"], "second",
+            "the second is made again on the first"
+        );
+        assert!(
+            std::fs::symlink_metadata(machine.lock()).is_err(),
+            "the lock is gone"
+        );
+        assert_eq!(machine.written(), 0, "no temporary file is left");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clear_committed_while_a_move_writes_stays_in_the_file_and_the_movers_book() {
+        let machine = Machine::new();
+        let settings = machine.settings("cat");
+        let (mover, other) = (Arc::new(device().await), device().await);
+        mover
+            .write(&Scope::Host(id()), RUNTIME, Value::Text("tmux".into()))
+            .await
+            .unwrap();
+        // The move read a host that has never held the setting, and its
+        // write is on its way when another device's clear commits.
+        let moving = tokio::spawn({
+            let (settings, mover) = (Arc::clone(&settings), Arc::clone(&mover));
+            async move { settings.refresh(&mover, &id()).await }
+        });
+        machine.until("the move's write", Machine::stopped).await;
+        settings.write(&other, &id(), RUNTIME, None).await.unwrap();
+        assert!(machine.saved().unwrap()[RUNTIME].is_null());
+        machine.go();
+        moving.await.unwrap().unwrap();
+        assert!(
+            machine.saved().unwrap()[RUNTIME].is_null(),
+            "the clear stays"
+        );
+        assert_eq!(
+            runtime(&mover),
+            (Value::Text("plain".into()), ValueSource::Default),
+            "the mover's book takes the clear"
+        );
+        assert!(std::fs::symlink_metadata(machine.lock()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_left_by_a_writer_that_died_is_taken_over() {
+        let machine = Machine::new();
+        let settings = machine.settings("none");
+        // A shell that has ended: its process id names no running process.
+        let ended = tokio::process::Command::new(system("sh"))
+            .args(["-c", "echo $$"])
+            .output()
+            .await
+            .unwrap();
+        let pid = String::from_utf8(ended.stdout).unwrap();
+        std::fs::create_dir_all(machine.folder()).unwrap();
+        symlink(pid.trim(), machine.lock()).unwrap();
+        let book = device().await;
+        settings
+            .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
+            .await
+            .unwrap();
+        assert_eq!(machine.saved().unwrap()[RUNTIME], "tmux");
+        assert!(std::fs::symlink_metadata(machine.lock()).is_err());
+    }
+}
