@@ -522,7 +522,7 @@ fn xembed_tray_status() -> XEmbedTray {
     if std::env::var_os("DISPLAY").is_none() {
         return XEmbedTray::Absent;
     }
-    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+    let Some((conn, screen_num)) = connect_x11_display() else {
         return XEmbedTray::Absent;
     };
     let atom_name = format!("_NET_SYSTEM_TRAY_S{screen_num}");
@@ -575,6 +575,77 @@ fn xembed_tray_status() -> XEmbedTray {
     }
 
     XEmbedTray::Standalone
+}
+
+/// Opens the X11 connection the tray probe queries.
+///
+/// x11rb 0.14, like current libxcb, tries only the display's filesystem
+/// socket and TCP. A desktop whose private `/tmp` hides `/tmp/.X11-unix/X<n>`
+/// can still reach its X server through the abstract socket of the same
+/// name, which x11rb 0.13 tried first. Fall back to that socket so a
+/// standalone tray stays visible to the probe on such a desktop.
+#[cfg(target_os = "linux")]
+fn connect_x11_display() -> Option<(x11rb::rust_connection::RustConnection, usize)> {
+    x11rb::connect(None)
+        .ok()
+        .or_else(|| connect_x11_abstract(None))
+}
+
+/// Connects to the X server of `dpy_name` (or `DISPLAY`) through the
+/// abstract Unix socket named after each of its local socket paths, with the
+/// same `Xauthority` lookup x11rb uses for a local connection.
+#[cfg(target_os = "linux")]
+fn connect_x11_abstract(
+    dpy_name: Option<&str>,
+) -> Option<(x11rb::rust_connection::RustConnection, usize)> {
+    use x11rb::reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth};
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    let display = parse_display(dpy_name).ok()?;
+    let screen = usize::from(display.screen);
+    x11_unix_socket_paths(&display)
+        .into_iter()
+        .find_map(|path| {
+            let stream = connect_abstract_unix(&path)?;
+            let (stream, (family, address)) = DefaultStream::from_unix_stream(stream).ok()?;
+            let (auth_name, auth_data) = get_auth(family, &address, display.display)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
+                .ok()
+                .map(|conn| (conn, screen))
+        })
+}
+
+/// The local socket paths x11rb would try for `display`, in its order.
+#[cfg(target_os = "linux")]
+fn x11_unix_socket_paths(
+    display: &x11rb::reexports::x11rb_protocol::parse_display::ParsedDisplay,
+) -> Vec<String> {
+    use x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress;
+
+    display
+        .connect_instruction()
+        .filter_map(|address| {
+            if let ConnectAddress::Socket(path) = address {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Connects to the abstract Unix socket `name` (the address gets the leading
+/// NUL byte), which a private `/tmp` or other mount namespace does not hide.
+#[cfg(target_os = "linux")]
+fn connect_abstract_unix(name: &str) -> Option<std::os::unix::net::UnixStream> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
+    UnixStream::connect_addr(&address).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -1815,6 +1886,86 @@ mod tests {
             decide_close(CloseSetting::Tray, false),
             CloseAction::MinimizeFallback
         );
+    }
+
+    /// A desktop with only a standalone `XEmbed` tray (no `StatusNotifier`
+    /// watcher) keeps default Close hiding to that tray. The probe reaches the
+    /// tray's X server through the abstract socket when the filesystem socket
+    /// is hidden; see the Linux tests below.
+    #[test]
+    fn default_close_hides_to_a_standalone_xembed_tray_without_a_watcher() {
+        let tray_available = detect_tray_host_available(
+            true,
+            SniWatcherState::Absent,
+            XEmbedTray::Standalone,
+            false,
+        );
+        assert_eq!(
+            decide_close(CloseSetting::Tray, tray_available),
+            CloseAction::HideToTray
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tray_probe_tries_each_local_socket_path_of_the_display() {
+        use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
+
+        let local = parse_display(Some(":1.0")).unwrap();
+        assert_eq!(x11_unix_socket_paths(&local), ["/tmp/.X11-unix/X1"]);
+        let remote = parse_display(Some("example.org:0")).unwrap();
+        assert!(x11_unix_socket_paths(&remote).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tray_probe_reaches_a_socket_that_exists_only_in_the_abstract_namespace() {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let name = format!("/tmp/.X11-unix/tauminus-tray-{}", std::process::id());
+        assert!(!std::path::Path::new(&name).exists());
+        assert!(connect_abstract_unix(&name).is_none());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&address).unwrap();
+        let stream = connect_abstract_unix(&name).expect("the abstract socket is reachable");
+        let (_peer, _) = listener.accept().unwrap();
+        drop(stream);
+    }
+
+    /// With `DISPLAY` naming a display whose `/tmp/.X11-unix/X<n>` does not
+    /// exist, the probe still sends the X11 setup request over the abstract
+    /// socket of that name. The fake server closes after reading it, so the
+    /// connection itself fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tray_probe_sends_its_x11_setup_over_the_abstract_socket() {
+        use std::io::Read as _;
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let display = 50_000 + std::process::id() % 10_000;
+        let name = format!("/tmp/.X11-unix/X{display}");
+        assert!(!std::path::Path::new(&name).exists());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&address).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let _server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut header = [0_u8; 12];
+            peer.read_exact(&mut header).unwrap();
+            sent.send(header).unwrap();
+        });
+
+        assert!(connect_x11_abstract(Some(&format!(":{display}"))).is_none());
+        let header = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Byte order, then protocol major version 11 in that byte order.
+        let major = match header[0] {
+            b'l' => u16::from_le_bytes([header[2], header[3]]),
+            b'B' => u16::from_be_bytes([header[2], header[3]]),
+            other => panic!("unexpected byte order {other}"),
+        };
+        assert_eq!(major, 11);
     }
 
     #[test]
