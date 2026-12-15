@@ -177,11 +177,14 @@ look each, not the folder. The viewer draws the records in a read-only
 xterm.js at the width the command ran at, writing at most 2 MiB ahead of the
 parser and resizing only once the output before a size is drawn. A long
 output is drawn one part at a time, so its first lines are never pushed out
-of the scrollback. Parts are measured in the rows the output wraps to at its
-width, counted high (a character past ASCII as two columns, an escape as a
-row it may scroll): a part ends at a line end after 10,000 rows or 1 MiB, and
-inside a line after 40,000 rows or 2 MiB. A new width starts a new part, so
-no part reflows past its rows. Find goes on to the next part that has the
+of the scrollback. Parts are measured in the rows the output draws at its
+width, never fewer: the count reads control sequences as xterm.js does,
+draws a character past ASCII as two columns, a repeat (`CSI n b`) as the
+cells it draws (at most a screenful, as the viewer drops more, its screen
+being at most 200 rows), and each line feed, index or scroll as a row. A part
+ends at a line end after 10,000 rows or 1 MiB, and inside a line, between
+characters and outside any sequence, after 40,000 rows or 2 MiB. A new width
+starts a new part, so no part reflows past its rows. Find goes on to the next part that has the
 text. Find, Copy
 (up to 32 MiB of text) and Save as text or terminal log work from there.
 Save downloads the file as Session logs saves a recording, with no native
@@ -190,12 +193,13 @@ Settings show how much is kept and delete all of it.
 
 Not in this change: a link from the sticky header, Copy output taking the full
 output when the block's top has left the scrollback, and a throughput bench
-for the tap. Nor is the case where a session's exit reaches the view before
-its last output batch: Tauri sends a large batch and the small exit on
-separate channels, so the exit can come first. The view then ends the last
-command without its end mark, the backend's status differs, and that
-command's output is deleted, failing closed. Ordering them needs the exit to say
-how many bytes the session sent, a change to every transport's exit.
+for the tap.
+
+A session's exit can reach the view before its last output batch, on
+separate channels. The exit says how many bytes the session sent (#935), and
+the view records the last command, with the number and status its marks
+gave, only once it has parsed them all. A tab closed with output still
+unread claims no full output for its last command, failing closed.
 
 ## Consequences
 
