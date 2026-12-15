@@ -59,6 +59,12 @@ describe("queueSummary", () => {
     );
     expect(queueSummary([view({ total: null })]).text).toContain("Progress unknown");
   });
+  it("reads 100% only once every byte is done", () => {
+    const left = (done: number) => queueSummary([view({ total: 10_000_000_000, done })]).text;
+    expect(left(9_960_000_000)).toBe("1 transfer, 99%, Measuring rate");
+    expect(left(10_000_000_000)).toBe("1 transfer, 100%, Measuring rate");
+    expect(queueSummary([view({ total: 100, done: 29 })]).text).toContain(", 29%,");
+  });
   it("uses the transfer's destination host and preserves colons in paths", () => {
     expect(
       transferDestination(
@@ -79,6 +85,13 @@ describe("statusText", () => {
     expect(statusText(view({ status: { kind: "completed" } }))).toBe("Completed");
     expect(statusText(view({ status: { kind: "cancelled" } }))).toBe("Cancelled");
     expect(statusText(view({ status: { kind: "failed", reason: "" } }))).toBe("Failed");
+  });
+
+  it("reads 100% only once every byte is done", () => {
+    expect(statusText(view({ total: 10_000_000_000, done: 9_960_000_000 }))).toBe("99%");
+    expect(statusText(view({ total: 10_000_000_000, done: 9_999_999_999 }))).toBe("99%");
+    expect(statusText(view({ total: 1000, done: 1000 }))).toBe("100%");
+    expect(statusText(view({ total: 100, done: 29 }))).toBe("29%");
   });
 
   it("shows speed and time left only when the backend has them", () => {
