@@ -1066,7 +1066,10 @@ export const commands = {
 	syncChooseFolder: () => typedError<string | null, CommandError>(__TAURI_INVOKE("sync_choose_folder")),
 	/**
 	 *  Every setting with its value for the App scope, or for the host `host`
-	 *  names (its override, else the App value, else the default).
+	 *  names (its override, else the App value, else the default). For a host
+	 *  that is connected, the settings stored on it are read from the host
+	 *  first, so this device shows what another device saved there; otherwise
+	 *  they are the values this device read last.
 	 */
 	settingsList: (host: string | null) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_list", { host })),
 	/**
