@@ -142,7 +142,9 @@ fn latest_releases(
             let source = facts
                 .and_then(|f| f.agent_sources.get(cli))
                 .map(|(_, layout)| layout.as_str());
-            let inspected = facts.is_none_or(|f| f.agent_inspected.contains(cli));
+            // The copy the read resolved, if any. With no facts read every CLI follows npm.
+            let path = facts.map(|f| f.agent_inspected.get(cli));
+            let inspected = path.is_none_or(|path| path.is_some());
             if !inspected || agent_release::package_for(cli, source).is_none() {
                 return (cli.to_owned(), None);
             }
@@ -155,6 +157,7 @@ fn latest_releases(
                 version,
                 failed,
                 checked_ms: at,
+                path: path.flatten().cloned(),
             };
             (cli.to_owned(), Some(read))
         })
@@ -168,10 +171,24 @@ fn record_releases(
     releases: Option<&[(String, Option<LatestRelease>)]>,
 ) {
     for (cli, read) in releases.into_iter().flatten() {
-        if let Some(read) = read {
-            inventory.agent_latest.insert(cli.clone(), read.clone());
-        } else {
-            inventory.agent_latest.remove(cli);
+        // A read kept for one copy never applies to another: the probe of this same check
+        // may find a different executable (the inspected one removed meanwhile, another
+        // later on PATH), whose layout was never read.
+        let same_copy = |read: &LatestRelease| {
+            read.path.as_deref().is_none_or(|path| {
+                inventory
+                    .probe(cli)
+                    .and_then(|p| p.data.iter().find(|d| d.name == *cli))
+                    .is_some_and(|found| found.path == path)
+            })
+        };
+        match read {
+            Some(read) if same_copy(read) => {
+                inventory.agent_latest.insert(cli.clone(), read.clone());
+            }
+            _ => {
+                inventory.agent_latest.remove(cli);
+            }
         }
     }
 }

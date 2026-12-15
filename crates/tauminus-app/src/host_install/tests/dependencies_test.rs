@@ -627,16 +627,17 @@ fn registry() -> (
 
 fn codex_from(layout: &str) -> String {
     format!(
-        "{}inspected\tcodex\t\ncodex\t/usr/local/bin/codex\t{layout}\n",
+        "{}inspected\tcodex\t/usr/local/bin/codex\ncodex\t/usr/local/bin/codex\t{layout}\n",
         facts("3.4-1", "3.4-1", "equal")
     )
 }
 
-/// The facts read, having resolved each of `clis` to its file with no known layout.
+/// The facts read, having resolved each of `clis` at `/usr/local/bin/<cli>` to its file
+/// with no known layout.
 fn facts_inspecting(clis: &[&str]) -> String {
     let mut text = facts("3.4-1", "3.4-1", "equal");
     for cli in clis {
-        text.push_str(&format!("inspected\t{cli}\t\n"));
+        text.push_str(&format!("inspected\t{cli}\t/usr/local/bin/{cli}\n"));
     }
     text
 }
@@ -757,11 +758,15 @@ async fn an_owned_package_whose_comparison_is_inconclusive_reads_as_installed() 
 #[tokio::test]
 async fn a_facts_read_that_distrusts_its_own_tools_keeps_no_new_reads() {
     let (_, wired) = registry();
-    let r = rig_with(&facts("3.4-1", "3.4-1", "equal"), wired);
+    let r = rig_with(&facts_inspecting(&["claude"]), wired);
     r.host.set_runtimes(Ok(TMUX_34));
     r.host
         .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
     let first = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert!(
+        first.agent_latest.contains_key("claude"),
+        "the first check kept its answer"
+    );
     // The script stops at `bootstrap bad`, before it looks at any agent path: a Nix or
     // Homebrew copy would look like one with no source.
     r.clock.0.store(2_000_000, Ordering::SeqCst);
@@ -794,6 +799,26 @@ async fn a_copy_the_facts_read_could_not_resolve_is_not_compared_with_npm() {
     let checked = r.installs.check_dependencies(&r.web).await.unwrap();
     // Still asked for, so the requests say nothing about the host.
     assert_eq!(locked(&releases.asked).len(), 4);
+    assert!(!checked.agent_latest.contains_key("claude"));
+    let rows = dependencies(&checked);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.status, DependencyStatus::Installed);
+    assert_eq!(claude.available_version, None);
+}
+
+#[tokio::test]
+async fn an_answer_kept_for_one_copy_never_applies_to_another_found_in_the_same_check() {
+    // The facts read resolves an npm claude first on PATH; by the time the probe runs it
+    // is gone, and the probe finds a Nix copy later on PATH, whose layout was never read.
+    let (_, wired) = registry();
+    let r = rig_with(&facts_inspecting(&["claude"]), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host.has_cli(
+        "claude",
+        "/home/me/Agent Tools/claude",
+        "2.1.4 (Claude Code)",
+    );
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
     assert!(!checked.agent_latest.contains_key("claude"));
     let rows = dependencies(&checked);
     let claude = rows.iter().find(|row| row.id == "claude").unwrap();

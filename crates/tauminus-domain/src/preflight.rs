@@ -126,6 +126,9 @@ pub struct LatestRelease {
     pub version: Option<String>,
     pub failed: Option<String>,
     pub checked_ms: i64,
+    /// The executable the facts read resolved when the answer was kept; `None` where no
+    /// facts are read (Windows). The answer applies only to that copy.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

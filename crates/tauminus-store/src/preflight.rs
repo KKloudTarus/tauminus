@@ -48,6 +48,8 @@ struct Latest {
     version: Option<String>,
     failed: Option<String>,
     checked_ms: i64,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,6 +287,7 @@ mod tests {
                     version: Some("0.9.1".into()),
                     failed: None,
                     checked_ms: 42,
+                    path: Some("/usr/bin/codex".into()),
                 },
             )]
             .into(),
