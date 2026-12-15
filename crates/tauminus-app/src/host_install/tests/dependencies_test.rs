@@ -825,3 +825,29 @@ async fn an_answer_kept_for_one_copy_never_applies_to_another_found_in_the_same_
     assert_eq!(claude.status, DependencyStatus::Installed);
     assert_eq!(claude.available_version, None);
 }
+
+#[tokio::test]
+async fn an_inspected_path_the_read_cannot_keep_leaves_only_that_cli_uncompared() {
+    // A no-break space passes the script's C-locale check but not the path check.
+    let (_, wired) = registry();
+    let text = format!(
+        "{}inspected\tclaude\t/home/me/Agent\u{a0}Tools/claude\n",
+        facts("3.4-1", "3.4-1", "equal")
+    );
+    let r = rig_with(&text, wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host.has_cli(
+        "claude",
+        "/home/me/Agent\u{a0}Tools/claude",
+        "2.1.4 (Claude Code)",
+    );
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    // The rest of the facts still count: the tmux package was read.
+    let package = checked.tmux_package.as_ref().unwrap();
+    assert!(!package.failed);
+    assert_eq!(package.installed.as_deref(), Some("3.4-1"));
+    assert!(!checked.agent_latest.contains_key("claude"));
+    let rows = dependencies(&checked);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.status, DependencyStatus::Installed);
+}

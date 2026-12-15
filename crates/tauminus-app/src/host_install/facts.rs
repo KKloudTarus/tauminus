@@ -1114,11 +1114,13 @@ impl Draft {
                 return self.dependency_record(kind, a, b);
             }
             "inspected" if matches!(a, "claude" | "codex" | "opencode" | "gemini") => {
-                if self
-                    .agent_inspected
-                    .insert(a.to_owned(), found_path(b)?)
-                    .is_some()
-                {
+                // A path the read cannot keep (one the shell let through, such as a no-break
+                // space, that the path check refuses) only leaves that CLI uncompared: it
+                // never costs the rest of the facts.
+                let Some(path) = found_path(b) else {
+                    return Some(());
+                };
+                if self.agent_inspected.insert(a.to_owned(), path).is_some() {
                     return None;
                 }
             }
