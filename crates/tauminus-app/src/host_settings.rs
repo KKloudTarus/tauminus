@@ -26,12 +26,17 @@
 //! than dropping it; a `null` clears the device's copy instead.
 //!
 //! Ids this build does not know stay in the file as read, so an older device
-//! never erases a value that a newer one saved. Two devices that change the
-//! file at the same moment race on the rename: the last one wins, and each
-//! keeps the value it wrote until its next refresh.
+//! never erases a value that a newer one saved. Every write is a
+//! compare-and-set: the read reports the file's checksum, and the host
+//! replaces the file only while it still has that checksum. A file another
+//! device changed in between is read again and the change made on what it
+//! holds now, so neither a value nor a removal written meanwhile is lost.
+//! The compare and the rename are two steps of one shell on the host, with
+//! no network round trip between them.
 //!
 //! Complexity: one exec per read, two per change (read, then write), each
-//! bounded by [`TIMEOUT`] and [`MAX_FILE`] bytes.
+//! bounded by [`TIMEOUT`] and [`MAX_FILE`] bytes; a change retried because
+//! the file moved under it takes at most [`ATTEMPTS`] of those pairs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,16 +55,31 @@ pub const MAX_FILE: usize = 64 * 1024;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// The version this build writes, and the newest it reads.
 const VERSION: u64 = 1;
+/// How many times a change reads and writes the file when another device
+/// keeps changing it in between.
+pub const ATTEMPTS: usize = 3;
+/// The checksum line that stands for a host with no file yet.
+const NO_FILE: &str = "none";
+/// The exit code of [`WRITE`] when the file no longer has the checksum read.
+const MOVED: i32 = 75;
 
-/// Prints the file, or nothing when the host has none yet.
-pub(crate) const READ: &str =
-    r#"f="$HOME/.config/tauminus/host-settings.json"; if [ -f "$f" ]; then cat -- "$f"; fi"#;
+/// Prints the file's checksum on a line of its own, then the file; or only
+/// [`NO_FILE`] when the host has none yet.
+pub(crate) const READ: &str = concat!(
+    r#"f="$HOME/.config/tauminus/host-settings.json"; "#,
+    r#"if [ -f "$f" ]; then cksum < "$f" && cat -- "$f"; else echo none; fi"#,
+);
 /// Replaces the file with standard input, through a temporary file in the
-/// same folder, so a reader never sees half of it.
+/// same folder, so a reader never sees half of it, and only while the file
+/// still has the checksum given as `$1` ([`NO_FILE`] for none): otherwise it
+/// exits [`MOVED`] and changes nothing.
 pub(crate) const WRITE: &str = concat!(
-    r#"umask 077; d="$HOME/.config/tauminus"; mkdir -p -- "$d" || exit 1; "#,
-    r#"t="$d/.host-settings.json.$$"; "#,
-    r#"if cat > "$t" && mv -f -- "$t" "$d/host-settings.json"; then exit 0; fi; "#,
+    r#"umask 077; d="$HOME/.config/tauminus"; f="$d/host-settings.json"; "#,
+    r#"mkdir -p -- "$d" || exit 1; t="$d/.host-settings.json.$$"; "#,
+    r#"cat > "$t" || { rm -f -- "$t"; exit 1; }; "#,
+    r#"if [ -f "$f" ]; then c=$(cksum < "$f") || { rm -f -- "$t"; exit 1; }; else c=none; fi; "#,
+    r#"if [ "$c" != "$1" ]; then rm -f -- "$t"; exit 75; fi; "#,
+    r#"if mv -f -- "$t" "$f"; then exit 0; fi; "#,
     r#"rm -f -- "$t"; exit 1"#,
 );
 
@@ -112,37 +132,37 @@ impl HostSettings {
         book: &SettingsBook,
         host: &HostId,
     ) -> Result<(), HostSettingsError> {
-        let file = self.read(host).await?;
+        let (_, file) = self.read(host).await?;
         let mut unmoved = Vec::new();
         for id in STORED_ON_HOST {
-            let (current, source) = book.get(id, Some(host)).map_err(SettingsBookError::from)?;
-            match file.get(*id) {
-                // Never held by the host: the device's own value moves there.
-                None if source == ValueSource::Host => unmoved.push((*id, current)),
-                None => {}
-                Some(Json::Null) if source == ValueSource::Host => {
-                    book.clear_override(host, id).await?;
-                }
-                Some(Json::Null) => {}
-                Some(json) => match decode(book, id, json) {
-                    Some(value) if source != ValueSource::Host || current != value => {
-                        book.write(&Scope::Host(host.clone()), id, value).await?;
-                    }
-                    _ => {}
-                },
+            if let Some(value) = apply(book, host, id, file.get(*id)).await? {
+                unmoved.push((*id, value));
             }
         }
-        if !unmoved.is_empty() {
-            // Another device may have stored or removed it since the read:
-            // what the host holds then wins.
-            self.change(host, |file| {
-                for (id, value) in &unmoved {
-                    if !file.contains_key(*id) {
+        if unmoved.is_empty() {
+            return Ok(());
+        }
+        // The device's value moves only while the host still holds none, in
+        // the file the write replaces: a value or a removal another device
+        // stored since the first read wins, and the book takes it instead.
+        let mut held = Vec::new();
+        self.change(host, |file| {
+            held.clear();
+            let mut moved = false;
+            for (id, value) in &unmoved {
+                match file.get(*id) {
+                    None => {
                         file.insert((*id).to_owned(), encode(value));
+                        moved = true;
                     }
+                    Some(json) => held.push((*id, json.clone())),
                 }
-            })
-            .await?;
+            }
+            moved
+        })
+        .await?;
+        for (id, json) in held {
+            apply(book, host, id, Some(&json)).await?;
         }
         Ok(())
     }
@@ -178,6 +198,7 @@ impl HostSettings {
             // A removal stays as null, so other devices clear their copy.
             let json = value.as_ref().map_or(Json::Null, encode);
             file.insert(id.to_owned(), json);
+            true
         })
         .await?;
         match value {
@@ -215,6 +236,7 @@ impl HostSettings {
             for id in &ids {
                 file.insert((*id).to_owned(), Json::Null);
             }
+            true
         })
         .await?;
         for id in ids {
@@ -223,10 +245,11 @@ impl HostSettings {
         Ok(())
     }
 
-    /// The host's settings object, empty when the host has no file yet.
-    async fn read(&self, host: &HostId) -> Result<Map<String, Json>, HostSettingsError> {
+    /// The file's checksum as the host reports it, and the host's settings
+    /// object, empty when the host has no file yet.
+    async fn read(&self, host: &HostId) -> Result<(String, Map<String, Json>), HostSettingsError> {
         let output = self
-            .run(host, READ, None)
+            .run(host, READ, &[], None)
             .await
             .map_err(|error| failed(&error, HostSettingsError::Unreadable))?;
         if output.code != Some(0) || output.truncated || output.stopped_at_cap {
@@ -236,48 +259,82 @@ impl HostSettings {
                 "the host could not read the file".to_owned()
             }));
         }
-        parse(&output.stdout)
+        let unreadable =
+            || HostSettingsError::Unreadable("the host's answer is not valid".to_owned());
+        let at = output
+            .stdout
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or_else(unreadable)?;
+        let (sum, text) = output.stdout.split_at(at);
+        let sum = std::str::from_utf8(sum).map_err(|_| unreadable())?.trim();
+        if sum.is_empty() {
+            return Err(unreadable());
+        }
+        let text = &text[1..];
+        if sum == NO_FILE && !text.is_empty() {
+            return Err(unreadable());
+        }
+        Ok((sum.to_owned(), parse(text)?))
     }
 
-    /// Reads the host's file, changes it with `edit`, and writes it back.
+    /// Reads the host's file, changes it with `edit`, and writes it back
+    /// while the host still holds the file read. `edit` returns whether it
+    /// changed anything; a file it leaves alone is not written. A file that
+    /// changed in between is read again and edited again, up to
+    /// [`ATTEMPTS`] times.
     async fn change(
         &self,
         host: &HostId,
-        edit: impl FnOnce(&mut Map<String, Json>),
+        mut edit: impl FnMut(&mut Map<String, Json>) -> bool,
     ) -> Result<(), HostSettingsError> {
-        let mut file = self.read(host).await?;
-        edit(&mut file);
-        let mut doc = Map::new();
-        doc.insert("version".to_owned(), Json::from(VERSION));
-        doc.insert("settings".to_owned(), Json::Object(file));
-        let bytes = serde_json::to_vec_pretty(&Json::Object(doc))
-            .map_err(|error| HostSettingsError::Unwritable(error.to_string()))?;
-        if bytes.len() > MAX_FILE {
-            return Err(HostSettingsError::Unwritable(format!(
-                "the file would be larger than {} KiB",
-                MAX_FILE / 1024
-            )));
+        for _ in 0..ATTEMPTS {
+            let (sum, mut file) = self.read(host).await?;
+            if !edit(&mut file) {
+                return Ok(());
+            }
+            let mut doc = Map::new();
+            doc.insert("version".to_owned(), Json::from(VERSION));
+            doc.insert("settings".to_owned(), Json::Object(file));
+            let bytes = serde_json::to_vec_pretty(&Json::Object(doc))
+                .map_err(|error| HostSettingsError::Unwritable(error.to_string()))?;
+            if bytes.len() > MAX_FILE {
+                return Err(HostSettingsError::Unwritable(format!(
+                    "the file would be larger than {} KiB",
+                    MAX_FILE / 1024
+                )));
+            }
+            let output = self
+                .run(host, WRITE, &[sum], Some(bytes))
+                .await
+                .map_err(|error| failed(&error, HostSettingsError::Unwritable))?;
+            match output.code {
+                Some(0) => return Ok(()),
+                Some(MOVED) => {}
+                _ => {
+                    return Err(HostSettingsError::Unwritable(
+                        "the host could not replace the file".to_owned(),
+                    ));
+                }
+            }
         }
-        let output = self
-            .run(host, WRITE, Some(bytes))
-            .await
-            .map_err(|error| failed(&error, HostSettingsError::Unwritable))?;
-        if output.code != Some(0) {
-            return Err(HostSettingsError::Unwritable(
-                "the host could not replace the file".to_owned(),
-            ));
-        }
-        Ok(())
+        Err(HostSettingsError::Unwritable(
+            "another device kept changing the file".to_owned(),
+        ))
     }
 
     async fn run(
         &self,
         host: &HostId,
         script: &str,
+        operands: &[String],
         stdin: Option<Vec<u8>>,
     ) -> Result<crate::ports::ExecOutput, ExecError> {
-        let mut request = ExecRequest::new(vec!["sh".into(), "-c".into(), script.into()])
-            .limited(MAX_FILE, TIMEOUT)
+        let mut argv = vec!["sh".into(), "-c".into(), script.into(), "sh".into()];
+        argv.extend_from_slice(operands);
+        // The checksum line comes before the file.
+        let mut request = ExecRequest::new(argv)
+            .limited(MAX_FILE + 64, TIMEOUT)
             .with_stderr(1024);
         if let Some(stdin) = stdin {
             request = request.with_stdin(stdin);
@@ -287,6 +344,32 @@ impl HostSettings {
         request.live_only = true;
         self.exec.run(&HostRef::Saved(host.clone()), request).await
     }
+}
+
+/// Brings `book`'s copy of `id` in line with what the host holds for it,
+/// `json`, or `None` when the host has never held it. Returns the device's
+/// own value to move to the host in that last case, when the book has one.
+async fn apply(
+    book: &SettingsBook,
+    host: &HostId,
+    id: &str,
+    json: Option<&Json>,
+) -> Result<Option<Value>, HostSettingsError> {
+    let (current, source) = book.get(id, Some(host)).map_err(SettingsBookError::from)?;
+    match json {
+        // Never held by the host: the device's own value moves there.
+        None if source == ValueSource::Host => return Ok(Some(current)),
+        // A removal clears the device's copy.
+        Some(Json::Null) if source == ValueSource::Host => book.clear_override(host, id).await?,
+        None | Some(Json::Null) => {}
+        Some(json) => match decode(book, id, json) {
+            Some(value) if source != ValueSource::Host || current != value => {
+                book.write(&Scope::Host(host.clone()), id, value).await?;
+            }
+            _ => {}
+        },
+    }
+    Ok(None)
 }
 
 /// An exec error as the caller's kind: a host with no open connection is

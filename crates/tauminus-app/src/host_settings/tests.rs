@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tauminus_domain::settings::Registry;
 
@@ -15,15 +16,48 @@ const RUNTIME: &str = "agents.defaultRuntime";
 
 /// One saved host: its settings file, and whether a connection to it is
 /// open. It answers only the two scripts of this module, and only over an
-/// open connection, as `live_only` asks.
+/// open connection, as `live_only` asks. A write replaces the file only
+/// while it still has the checksum the writer read, as the script does.
 #[derive(Default)]
 struct Host {
     file: Mutex<Option<Vec<u8>>>,
     offline: AtomicBool,
     requests: Mutex<Vec<ExecRequest>>,
+    /// Reads answered so far.
+    reads: AtomicUsize,
+    /// Another device's writes: after the read numbered first (from 1), the
+    /// file becomes the bytes.
+    others: Mutex<Vec<(usize, Vec<u8>)>>,
+}
+
+/// What `cksum` stands for in the fake: any value that changes with the file.
+fn checksum(file: Option<&[u8]>) -> String {
+    file.map_or_else(
+        || NO_FILE.to_owned(),
+        |bytes| {
+            let mut hasher = DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            format!("{} {}", hasher.finish(), bytes.len())
+        },
+    )
 }
 
 impl Host {
+    /// Another device stores `settings` on the host right after read `after`.
+    fn other_writes_after(&self, after: usize, settings: &str) {
+        let bytes = format!(r#"{{"version":1,"settings":{settings}}}"#).into_bytes();
+        self.others.lock().unwrap().push((after, bytes));
+    }
+
+    fn writes(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.argv.get(2).map(String::as_str) == Some(WRITE))
+            .count()
+    }
+
     fn file(&self) -> Option<String> {
         self.file
             .lock()
@@ -61,11 +95,27 @@ impl HostExec for Exec {
             }
             let script = request.argv.get(2).map(String::as_str);
             match script {
-                Some(READ) => Ok(finished(
-                    self.0.file.lock().unwrap().clone().unwrap_or_default(),
-                )),
+                Some(READ) => {
+                    let mut file = self.0.file.lock().unwrap();
+                    let mut out = checksum(file.as_deref()).into_bytes();
+                    out.push(b'\n');
+                    out.extend(file.clone().unwrap_or_default());
+                    let read = self.0.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut others = self.0.others.lock().unwrap();
+                    if let Some(at) = others.iter().position(|(after, _)| *after == read) {
+                        *file = Some(others.remove(at).1);
+                    }
+                    Ok(finished(out))
+                }
                 Some(WRITE) => {
-                    *self.0.file.lock().unwrap() = request.stdin.clone();
+                    let mut file = self.0.file.lock().unwrap();
+                    if request.argv.get(4) != Some(&checksum(file.as_deref())) {
+                        return Ok(ExecOutput {
+                            code: Some(MOVED),
+                            ..finished(Vec::new())
+                        });
+                    }
+                    *file = request.stdin.clone();
                     Ok(finished(Vec::new()))
                 }
                 other => panic!("unexpected script {other:?}"),
@@ -296,4 +346,96 @@ async fn a_refresh_that_moves_an_override_while_offline_keeps_it_on_the_device()
         (Value::Text("tmux".into()), ValueSource::Host)
     );
     assert_eq!(host.file(), None);
+}
+
+/// A device with its own override from before settings moved to the host,
+/// on a host that has never held the setting.
+async fn upgraded(value: &str) -> (Arc<Host>, HostSettings, SettingsBook) {
+    let host = Arc::new(Host::default());
+    let settings = HostSettings::new(Arc::new(Exec(Arc::clone(&host))));
+    let book = device().await;
+    book.write(&Scope::Host(id()), RUNTIME, Value::Text(value.into()))
+        .await
+        .unwrap();
+    (host, settings, book)
+}
+
+#[tokio::test]
+async fn a_clear_between_the_reads_of_a_move_wins_over_the_device_override() {
+    let (host, settings, book) = upgraded("tmux").await;
+    // Another device clears the setting after the refresh's first read and
+    // before the read the move is made on.
+    host.other_writes_after(1, r#"{"agents.defaultRuntime":null}"#);
+    settings.refresh(&book, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&book),
+        (Value::Text("plain".into()), ValueSource::Default),
+        "the same refresh drops the override"
+    );
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert!(saved["settings"][RUNTIME].is_null());
+    assert_eq!(host.writes(), 0, "nothing was moved, so nothing is written");
+}
+
+#[tokio::test]
+async fn a_value_stored_between_the_reads_of_a_move_wins_over_the_device_override() {
+    let (host, settings, book) = upgraded("tmux").await;
+    host.other_writes_after(1, r#"{"agents.defaultRuntime":"plain"}"#);
+    settings.refresh(&book, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&book),
+        (Value::Text("plain".into()), ValueSource::Host)
+    );
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert_eq!(saved["settings"][RUNTIME], "plain");
+    assert_eq!(host.writes(), 0);
+}
+
+#[tokio::test]
+async fn a_clear_between_the_last_read_and_the_write_of_a_move_still_wins() {
+    let (host, settings, book) = upgraded("tmux").await;
+    // The move reads a host with no value, and another device clears it
+    // before the write lands: the host refuses the write, and the read
+    // after it finds the clear.
+    host.other_writes_after(2, r#"{"agents.defaultRuntime":null}"#);
+    settings.refresh(&book, &id()).await.unwrap();
+    assert_eq!(
+        runtime(&book),
+        (Value::Text("plain".into()), ValueSource::Default)
+    );
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert!(saved["settings"][RUNTIME].is_null());
+    assert_eq!(host.writes(), 1, "the one write was refused");
+}
+
+#[tokio::test]
+async fn a_write_keeps_a_setting_another_device_stored_after_its_read() {
+    let host = Arc::new(Host::default());
+    let settings = HostSettings::new(Arc::new(Exec(Arc::clone(&host))));
+    let book = device().await;
+    host.other_writes_after(1, r#"{"agents.future":7}"#);
+    settings
+        .write(&book, &id(), RUNTIME, Some(Value::Text("tmux".into())))
+        .await
+        .unwrap();
+    let saved: Json = serde_json::from_str(&host.file().unwrap()).unwrap();
+    assert_eq!(saved["settings"]["agents.future"], 7);
+    assert_eq!(saved["settings"][RUNTIME], "tmux");
+    assert_eq!(host.writes(), 2);
+
+    // A host that changes under every attempt refuses the change, and the
+    // device keeps what it had.
+    let done = host.reads.load(Ordering::SeqCst);
+    for after in done + 1..=done + ATTEMPTS {
+        host.other_writes_after(after, &format!(r#"{{"agents.future":{after}}}"#));
+    }
+    let busy = settings
+        .write(&book, &id(), RUNTIME, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(busy, HostSettingsError::Unwritable(_)), "{busy}");
+    assert_eq!(
+        runtime(&book),
+        (Value::Text("tmux".into()), ValueSource::Host)
+    );
 }
