@@ -601,7 +601,8 @@ describe("when a change takes effect", () => {
         await screen.getByRole("button", { name: "Back", exact: true }).click();
         await expect.element(screen.getByRole("button", { name: edit.groupLabel })).toHaveFocus();
         expect(writes).toEqual([]);
-        await screen.getByRole("button", { name: "Close", exact: true }).click();
+        // A phone hides Close; Back on the group list closes the dialog.
+        await screen.getByRole("button", { name: "Back", exact: true }).click();
         await expect
           .element(screen.getByRole("dialog", { name: "Settings" }))
           .not.toBeInTheDocument();
