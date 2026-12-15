@@ -265,6 +265,105 @@ fn other_oscs_are_not_buffered() {
     assert_eq!(scanner.payload.capacity(), 0);
 }
 
+/// What a reader that holds each chunk's undecided bytes until the next
+/// one decides them takes for output: every byte but those of the marks
+/// and switches, as the full output keeps it.
+fn output_of(chunks: &[&[u8]]) -> Vec<u8> {
+    let mut scanner = MarkScanner::new();
+    let mut events = Vec::new();
+    let mut held = Vec::new();
+    let mut shown = Vec::new();
+    for chunk in chunks {
+        events.clear();
+        let mut at = 0;
+        match scanner.scan(chunk, &mut events) {
+            Carry::Output => shown.append(&mut held),
+            // Part of the first event, or of the last chunk's mark.
+            Carry::Event => held.clear(),
+            Carry::St { end } => {
+                held.clear();
+                at = end;
+            }
+            Carry::Nothing | Carry::Pending => {}
+        }
+        for event in &events {
+            let (ScanEvent::Mark { start, end, .. } | ScanEvent::AltScreen { start, end, .. }) =
+                *event;
+            shown.extend_from_slice(&chunk[at..start.max(at)]);
+            at = end;
+        }
+        let until = scanner.undecided().map_or(chunk.len(), |from| from.max(at));
+        shown.extend_from_slice(&chunk[at..until]);
+        held.extend_from_slice(&chunk[until..]);
+    }
+    shown.append(&mut held);
+    shown
+}
+
+#[test]
+fn undecided_bytes_are_output_only_once_they_are_no_mark() {
+    // Marks ended by BEL, by ESC with its ST, and by the C1 ST; a switch of
+    // the alternate screen; and an OSC that is no mark, which is output.
+    let whole: &[u8] = b"$ ls\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ x\r\n\
+        \x1b]133;C\x1b\\two\xc2\x9d133;D;1\xc2\x9c\x1b[?1049hfull\x1b[?1049lend\x1b]0;t\x1b\\";
+    let expected: &[u8] = b"$ ls\r\none\r\n$ x\r\ntwofullend\x1b]0;t\x1b\\";
+    assert_eq!(output_of(&[whole]), expected);
+    for cut in 0..=whole.len() {
+        let (head, tail) = whole.split_at(cut);
+        assert_eq!(output_of(&[head, tail]), expected, "cut at {cut}");
+        for second in cut..=whole.len() {
+            let (middle, rest) = tail.split_at(second - cut);
+            assert_eq!(
+                output_of(&[head, middle, rest]),
+                expected,
+                "cut at {cut} and {second}"
+            );
+        }
+    }
+    let singles: Vec<&[u8]> = whole.chunks(1).collect();
+    assert_eq!(output_of(&singles), expected, "byte by byte");
+}
+
+#[test]
+fn an_st_split_from_the_esc_that_ended_its_mark_is_the_mark_s() {
+    let mut scanner = MarkScanner::new();
+    let mut out = Vec::new();
+    assert_eq!(scanner.scan(b"x\x1b]133;C\x1b", &mut out), Carry::Nothing);
+    assert_eq!(
+        out,
+        [ScanEvent::Mark {
+            mark: Mark::Output,
+            start: 1,
+            end: 8
+        }]
+    );
+    // The ESC may start the mark's ST: only the next chunk can say.
+    assert_eq!(scanner.undecided(), Some(8));
+    out.clear();
+    assert_eq!(scanner.scan(b"\\out", &mut out), Carry::St { end: 1 });
+    assert_eq!(out, []);
+    assert_eq!(scanner.undecided(), None);
+    // Followed by anything else, the ESC is output.
+    scanner.scan(b"\x1b]133;C\x1b", &mut out);
+    out.clear();
+    assert_eq!(scanner.scan(b"[1mbold", &mut out), Carry::Output);
+    // A sequence that spans a chunk is undecided as a whole.
+    out.clear();
+    assert_eq!(scanner.scan(b"\x1b]13", &mut out), Carry::Nothing);
+    assert_eq!(scanner.undecided(), Some(0));
+    assert_eq!(scanner.scan(b"3;", &mut out), Carry::Pending);
+    assert_eq!(scanner.undecided(), Some(0));
+    assert_eq!(scanner.scan(b"D;0\x07", &mut out), Carry::Event);
+    assert!(matches!(
+        out[..],
+        [ScanEvent::Mark {
+            start: 0,
+            end: 4,
+            ..
+        }]
+    ));
+}
+
 #[test]
 fn plain_text_leaves_the_scanner_idle() {
     let mut scanner = MarkScanner::new();

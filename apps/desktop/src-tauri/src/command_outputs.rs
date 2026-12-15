@@ -151,6 +151,9 @@ pub(crate) fn manage<R: tauri::Runtime>(
     sessions: &Arc<SessionManager>,
     history: &History,
 ) {
+    // The saved retention from the start: the writer's first prune keeps
+    // to it. Settings that would not read prune nothing.
+    let saved = app.state::<Settings>().book().ok().map(retention);
     let kept = CommandOutputs::new(
         Arc::new(tauminus_store::FileOutputStore::new(
             local_data_dir.join("outputs"),
@@ -158,6 +161,7 @@ pub(crate) fn manage<R: tauri::Runtime>(
         Arc::clone(vault),
         Arc::clone(sessions),
         Timing::default(),
+        saved,
     )
     .map(Arc::new)
     .map_err(|e| {
@@ -166,9 +170,6 @@ pub(crate) fn manage<R: tauri::Runtime>(
     });
     if let Ok(outputs) = &kept {
         history.link_outputs(outputs.links());
-        if let Ok(book) = app.state::<Settings>().book() {
-            outputs.set_retention(retention(book));
-        }
     }
     app.manage(Outputs {
         inner: kept,

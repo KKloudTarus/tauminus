@@ -29,11 +29,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::command_output::{
-    FullOutput, KeepOutput, MAX_RECORD, NotKept, OUTPUT_HEAD, OUTPUT_TAIL, Omitted, OutputId,
-    OutputRecord, RecordDecoder, encode_output, encode_record, encoded_output_len,
-    keeps_full_output, pane_keeps_output,
+    FullOutput, KeepOutput, MAX_COMMAND_OUTPUT, MAX_OUTPUT_FILE, MAX_RECORD, NotKept, OUTPUT_HEAD,
+    OUTPUT_TAIL, Omitted, OutputId, OutputRecord, RecordDecoder, encode_output, encode_record,
+    encoded_output_len, keeps_full_output, pane_keeps_output,
 };
-use tauminus_domain::shell_marks::{CommandCounter, MarkScanner, ScanEvent, Segment};
+use tauminus_domain::shell_marks::{
+    Carry, CommandCounter, MAX_MARK_PAYLOAD, MarkScanner, ScanEvent, Segment,
+};
 use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
 use thiserror::Error;
 use tracing::warn;
@@ -63,6 +65,26 @@ const _: () = assert!(TAIL as u64 == OUTPUT_TAIL);
 const RECORD_HEADER: usize = encoded_output_len(1) - 1;
 /// Room any record but output takes, header included.
 const RECORD_ROOM: usize = 32;
+/// Bytes a file may spend on records' headers and on records other than
+/// output, beside the output itself: the output never pays for them.
+const FRAMING: u64 = MAX_OUTPUT_FILE - MAX_COMMAND_OUTPUT;
+/// Framing kept back for what the end writes: the tail's headers, what
+/// was left out, a size and the end itself.
+const END_ROOM: u64 = 256;
+/// Framing an output record shorter than [`MAX_RECORD`] may not take, so
+/// sizes and full-screen notes still have room: past it, small batches
+/// are joined into whole records.
+const SHORT_FLOOR: u64 = 4096;
+const _: () = assert!(
+    RECORD_ROOM as u64
+        + OUTPUT_HEAD.div_ceil(MAX_RECORD as u64) * RECORD_HEADER as u64
+        + END_ROOM
+        + SHORT_FLOOR
+        <= FRAMING
+);
+/// Most bytes of a sequence held back while the next batch decides
+/// whether it is a mark: a mark's longest payload and its frame.
+const HELD: usize = MAX_MARK_PAYLOAD + 64;
 /// The shortest age a retention may set: younger files may still be
 /// waiting to be claimed.
 const MIN_AGE_MS: i64 = 60 * 60 * 1000;
@@ -185,14 +207,6 @@ fn reserve(records: &mut Zeroizing<Vec<u8>>, extra: usize) {
     }
 }
 
-/// The most of `len` output bytes whose records fit in `room` bytes. O(1).
-fn fitting(len: usize, room: usize) -> usize {
-    // Whole records, then what is left past one more header.
-    let whole = MAX_RECORD + RECORD_HEADER;
-    let fits = room / whole * MAX_RECORD + (room % whole).saturating_sub(RECORD_HEADER);
-    fits.min(len)
-}
-
 /// What is queued for one file. The writer counts down what it took.
 #[derive(Debug, Default)]
 struct Pipe {
@@ -221,6 +235,9 @@ enum Job {
     File(FileJob),
     /// Something changed that the writer should look at.
     Nudge,
+    /// Delete every output but those of commands still running, once all
+    /// queued before this is written, and say how many went.
+    Clear(SyncSender<Result<usize, String>>),
 }
 
 /// One finished output in a session's table.
@@ -257,7 +274,9 @@ struct Shared {
     /// Outputs of commands still running, or ending: from their first
     /// job until they are in the table or doomed.
     open: Mutex<HashSet<OutputId>>,
-    retention: Mutex<OutputRetention>,
+    /// `None` until the settings say it: nothing is pruned by a policy
+    /// the person did not set.
+    retention: Mutex<Option<OutputRetention>>,
     /// A prune runs.
     pruning: AtomicBool,
     timing: Timing,
@@ -393,6 +412,9 @@ impl std::fmt::Debug for CommandOutputs {
 impl CommandOutputs {
     /// Starts the writer thread and gives every session attached from now
     /// on that may keep output an archiver. Made before any pane opens.
+    /// `retention` is the saved one, which the writer's first prune keeps
+    /// to; `None` when the settings would not read, and nothing is pruned
+    /// until [`Self::set_retention`].
     ///
     /// # Errors
     /// When the thread cannot start.
@@ -401,6 +423,7 @@ impl CommandOutputs {
         vault: Arc<Vault>,
         sessions: Arc<SessionManager>,
         timing: Timing,
+        retention: Option<OutputRetention>,
     ) -> Result<Self, OutputError> {
         let (jobs, received) = sync_channel(JOBS);
         let shared = Arc::new(Shared {
@@ -410,7 +433,7 @@ impl CommandOutputs {
             late: Mutex::default(),
             doomed: Mutex::default(),
             open: Mutex::default(),
-            retention: Mutex::default(),
+            retention: Mutex::new(retention.map(at_least_an_hour)),
             pruning: AtomicBool::new(false),
             timing,
         });
@@ -442,10 +465,7 @@ impl CommandOutputs {
 
     /// The retention from now on; an age under an hour counts as an hour.
     pub fn set_retention(&self, retention: OutputRetention) {
-        *lock(&self.shared.retention) = OutputRetention {
-            max_age_ms: retention.max_age_ms.max(MIN_AGE_MS),
-            ..retention
-        };
+        *lock(&self.shared.retention) = Some(at_least_an_hour(retention));
     }
 
     /// Starts keeping `session`'s commands' output, from the next command
@@ -650,26 +670,26 @@ impl CommandOutputs {
         blocking(move || prune(store.as_ref(), &shared, now_ms())).await
     }
 
-    /// Deletes every kept output but those being written or waiting to
-    /// be claimed; how many went. The history's entries still name them:
+    /// Deletes every kept output of a command that has ended, claimed or
+    /// not, and is no longer claimable; how many went. The writer does it
+    /// once everything queued before is written, so no output it is still
+    /// writing, or has yet to make, outlives the clear. Commands still
+    /// running keep theirs. The history's entries still name them:
     /// [`crate::history::History::unlink_outputs`] forgets that, and goes
     /// first, so a failure here leaves files for the sweep rather than
     /// entries naming nothing.
     ///
     /// # Errors
-    /// The folder would not list, or a file would not go.
+    /// The folder would not list, a file would not go, or the writer
+    /// stopped.
     pub async fn clear(&self) -> Result<usize, OutputError> {
-        let store = Arc::clone(&self.store);
         let shared = Arc::clone(&self.shared);
         blocking(move || {
-            let listed = store.list()?;
-            let busy = shared.busy();
-            let ids: Vec<OutputId> = listed
-                .into_iter()
-                .map(|f| f.id)
-                .filter(|id| !busy.contains(id))
-                .collect();
-            store.delete(&ids)
+            let stopped = || "the full output writer stopped".to_owned();
+            let (reply, answer) = sync_channel(1);
+            // Waits for room: everything queued before it goes first.
+            shared.jobs.send(Job::Clear(reply)).map_err(|_| stopped())?;
+            answer.recv().map_err(|_| stopped())?
         })
         .await
     }
@@ -692,10 +712,20 @@ async fn blocking<T: Send + 'static>(
         .map_err(OutputError::Store)
 }
 
+fn at_least_an_hour(retention: OutputRetention) -> OutputRetention {
+    OutputRetention {
+        max_age_ms: retention.max_age_ms.max(MIN_AGE_MS),
+        ..retention
+    }
+}
+
 /// Deletes files older than the retention's age, then the oldest until
-/// the rest fit its size and count, leaving busy ones. O(files log files).
+/// the rest fit its size and count, leaving busy ones; none before the
+/// retention is known. O(files log files).
 fn prune(store: &dyn OutputFileStore, shared: &Shared, now_ms: i64) -> Result<usize, String> {
-    let retention = *lock(&shared.retention);
+    let Some(retention) = *lock(&shared.retention) else {
+        return Ok(0);
+    };
     let mut files: Vec<OutputFile> = store.list()?;
     let busy = shared.busy();
     files.sort_by_key(|f| f.modified_ms);
@@ -879,6 +909,12 @@ impl Tail {
 }
 
 /// The command whose output is being kept.
+///
+/// Its file holds at most [`MAX_COMMAND_OUTPUT`] of output, the first
+/// [`OUTPUT_HEAD`] and the last [`OUTPUT_TAIL`], and at most [`FRAMING`]
+/// besides: records' headers and records other than output never take the
+/// output's room. Short records are written while they leave framing for
+/// the rest; past that, small batches are joined into whole records.
 struct Capture {
     ordinal: u32,
     id: OutputId,
@@ -891,19 +927,24 @@ struct Capture {
     dead: bool,
     /// Records not yet queued.
     records: Zeroizing<Vec<u8>>,
+    /// Head output not yet in a record, shorter than [`MAX_RECORD`].
+    held: Zeroizing<Vec<u8>>,
     /// Output bytes in `records`.
     pending: u64,
     /// Bytes that `records` say were left out.
     omitted: u64,
     /// Output bytes queued.
     sent: u64,
-    /// Bytes of records counted against [`OUTPUT_HEAD`].
+    /// Output bytes taken into the head, in records or held.
     head: u64,
+    /// Bytes of records' headers and of records other than output.
+    framing: u64,
     /// Alternate-screen bytes left out and not yet recorded.
     alt: u64,
     tail: Option<Tail>,
-    /// The size last set once in the tail.
-    tail_size: Option<TerminalSize>,
+    /// A size not recorded where it changed, as the head was full or had
+    /// no framing left: recorded at the end, before the tail.
+    late_size: Option<TerminalSize>,
     /// Output bytes lost once the writer fell behind; nothing more is
     /// queued but the end.
     behind: Option<u64>,
@@ -928,13 +969,15 @@ impl Capture {
             created: false,
             dead: false,
             records: Zeroizing::new(Vec::new()),
+            held: Zeroizing::new(Vec::new()),
             pending: 0,
             omitted: 0,
             sent: 0,
             head: 0,
+            framing: 0,
             alt: 0,
             tail: None,
-            tail_size: None,
+            late_size: None,
             behind: None,
         };
         capture.record(&OutputRecord::Begin {
@@ -944,21 +987,51 @@ impl Capture {
         capture
     }
 
-    /// Head bytes left.
+    /// Head output bytes left.
     fn room(&self) -> u64 {
         OUTPUT_HEAD.saturating_sub(self.head)
     }
 
-    /// A record other than output, in the head. Only called with
-    /// [`RECORD_ROOM`] left, so the head stays within [`OUTPUT_HEAD`].
+    /// Framing the head's output may still take, what is held included:
+    /// a header for each record, the records as full as they can be.
+    fn reserved(&self) -> u64 {
+        (self.room() + self.held.len() as u64).div_ceil(MAX_RECORD as u64) * RECORD_HEADER as u64
+    }
+
+    /// Whether `extra` more framing leaves room for the head's output
+    /// and for the end. O(1).
+    fn affords(&self, extra: u64) -> bool {
+        self.framing + extra + self.reserved() + END_ROOM <= FRAMING
+    }
+
+    /// A record other than output. In the head, callers ask
+    /// [`Self::affords`] first; the end has [`END_ROOM`].
     fn record(&mut self, record: &OutputRecord) {
         reserve(&mut self.records, RECORD_ROOM);
         let before = self.records.len();
         encode_record(record, &mut self.records);
-        self.head += (self.records.len() - before) as u64;
+        self.framing += (self.records.len() - before) as u64;
     }
 
-    /// Output the view got. O(bytes.len()): one copy.
+    /// `bytes` of output as records. O(bytes.len()): one copy.
+    fn encode(&mut self, bytes: &[u8]) {
+        reserve(&mut self.records, encoded_output_len(bytes.len()));
+        let before = self.records.len();
+        encode_output(bytes, &mut self.records);
+        self.framing += (self.records.len() - before - bytes.len()) as u64;
+        self.pending += bytes.len() as u64;
+    }
+
+    /// The held output as a record, before anything recorded after it.
+    fn release(&mut self) {
+        if !self.held.is_empty() {
+            let held = std::mem::replace(&mut self.held, Zeroizing::new(Vec::new()));
+            self.encode(&held);
+        }
+    }
+
+    /// Output the view got. O(bytes.len()): whole records are copied
+    /// once, the rest of a batch twice.
     fn output(&mut self, bytes: &[u8]) {
         if bytes.is_empty() || self.dead {
             return;
@@ -967,19 +1040,32 @@ impl Capture {
             *lost += bytes.len() as u64;
             return;
         }
-        self.alt_ended();
+        self.alt_ended(false);
         if let Some(tail) = &mut self.tail {
             tail.push(bytes);
             return;
         }
         let room = usize::try_from(self.room()).unwrap_or(usize::MAX);
-        let (head, rest) = bytes.split_at(fitting(bytes.len(), room));
-        if !head.is_empty() {
-            reserve(&mut self.records, encoded_output_len(head.len()));
-            let before = self.records.len();
-            encode_output(head, &mut self.records);
-            self.head += (self.records.len() - before) as u64;
-            self.pending += head.len() as u64;
+        let (mut head, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head += head.len() as u64;
+        if !self.held.is_empty() {
+            // The held record fills first, and goes once whole.
+            let n = (MAX_RECORD - self.held.len()).min(head.len());
+            reserve(&mut self.held, n);
+            self.held.extend_from_slice(&head[..n]);
+            head = &head[n..];
+            if self.held.len() == MAX_RECORD {
+                self.release();
+            }
+        }
+        // Whole records go as they are; the rest is held.
+        let whole = head.len() / MAX_RECORD * MAX_RECORD;
+        if whole > 0 {
+            self.encode(&head[..whole]);
+        }
+        if whole < head.len() {
+            reserve(&mut self.held, head.len() - whole);
+            self.held.extend_from_slice(&head[whole..]);
         }
         if !rest.is_empty() {
             self.tail.get_or_insert_with(Tail::new).push(rest);
@@ -997,32 +1083,41 @@ impl Capture {
     }
 
     /// Records the alternate-screen output left out since the last
-    /// output, in the head; past it, it counts with what was cut.
-    fn alt_ended(&mut self) {
+    /// output; past the head, it counts with what was cut. With no
+    /// framing to spare it waits for more output, or for the end, which
+    /// `last` says this is.
+    fn alt_ended(&mut self, last: bool) {
         if self.alt == 0 || self.behind.is_some() {
             return;
         }
-        let bytes = std::mem::take(&mut self.alt);
-        if self.tail.is_none() && self.room() >= RECORD_ROOM as u64 {
-            self.record(&OutputRecord::Omitted {
-                why: Omitted::AltScreen,
-                bytes,
-            });
-            self.omitted += bytes;
-        } else {
-            self.tail.get_or_insert_with(Tail::new).dropped += bytes;
+        if let Some(tail) = &mut self.tail {
+            tail.dropped += std::mem::take(&mut self.alt);
+            return;
         }
+        if !last && !self.affords((RECORD_HEADER + RECORD_ROOM) as u64) {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.alt);
+        self.release();
+        self.record(&OutputRecord::Omitted {
+            why: Omitted::AltScreen,
+            bytes,
+        });
+        self.omitted += bytes;
     }
 
     fn resize(&mut self, size: TerminalSize) {
         if self.dead || self.behind.is_some() {
             return;
         }
-        if self.tail.is_none() && self.room() >= RECORD_ROOM as u64 {
+        if self.tail.is_none()
+            && self.room() > 0
+            && self.affords((RECORD_HEADER + RECORD_ROOM) as u64)
+        {
+            self.release();
             self.record(&OutputRecord::Resize(size));
         } else {
-            self.tail.get_or_insert_with(Tail::new);
-            self.tail_size = Some(size);
+            self.late_size = Some(size);
         }
     }
 
@@ -1040,7 +1135,15 @@ impl Capture {
     /// Queues what this batch added. A file never made is given up; one
     /// made falls behind.
     fn flush(&mut self, shared: &Shared) {
-        if self.dead || self.behind.is_some() || (self.created && self.records.is_empty()) {
+        if self.dead || self.behind.is_some() {
+            return;
+        }
+        // A short record only while it leaves framing for sizes and
+        // notes: past that, held output waits to fill a whole one.
+        if !self.held.is_empty() && self.affords(RECORD_HEADER as u64 + SHORT_FLOOR) {
+            self.release();
+        }
+        if self.created && self.records.is_empty() {
             return;
         }
         let job = self.job(None);
@@ -1055,8 +1158,12 @@ impl Capture {
             Err(_) => {
                 warn!("full output cut: the disk could not keep up");
                 let tail = self.tail.take().map_or(0, |t| t.len() as u64 + t.dropped);
+                let held = std::mem::replace(&mut self.held, Zeroizing::new(Vec::new()));
                 self.behind = Some(
-                    std::mem::take(&mut self.pending) + std::mem::take(&mut self.omitted) + tail,
+                    std::mem::take(&mut self.pending)
+                        + std::mem::take(&mut self.omitted)
+                        + tail
+                        + held.len() as u64,
                 );
             }
         }
@@ -1080,21 +1187,24 @@ impl Capture {
             }
             return None;
         }
-        self.alt_ended();
+        self.alt_ended(true);
+        self.release();
         let mut cut = false;
-        if let Some(tail) = self.tail.take() {
-            // Past the head but within the cap, nothing went.
-            if tail.dropped > 0 {
-                self.record(&OutputRecord::Omitted {
-                    why: Omitted::Cap,
-                    bytes: tail.dropped,
-                });
-                self.omitted += tail.dropped;
-                cut = true;
-            }
-            if let Some(size) = self.tail_size {
-                self.record(&OutputRecord::Resize(size));
-            }
+        let tail = self.tail.take();
+        // Past the head but within the cap, nothing went.
+        if let Some(dropped) = tail.as_ref().map(|t| t.dropped).filter(|d| *d > 0) {
+            self.record(&OutputRecord::Omitted {
+                why: Omitted::Cap,
+                bytes: dropped,
+            });
+            self.omitted += dropped;
+            cut = true;
+        }
+        // The size the tail was drawn at, or one there was no room for.
+        if let Some(size) = self.late_size {
+            self.record(&OutputRecord::Resize(size));
+        }
+        if let Some(tail) = tail {
             tail.encode(&mut self.records);
             self.pending += tail.len() as u64;
         }
@@ -1166,6 +1276,12 @@ struct ArchiverState {
     capture: Option<Capture>,
     /// Reused for each batch's marks.
     events: Vec<ScanEvent>,
+    /// The bytes the last batch ended with that the scanner left
+    /// undecided: a mark's are not output, so they wait for the next.
+    held: Zeroizing<Vec<u8>>,
+    /// What was undecided outgrew [`HELD`] and went as output: until the
+    /// scanner decides it, the rest goes too.
+    spilled: bool,
     /// Keeps nothing more: the session ended, or the counts may have
     /// parted.
     done: bool,
@@ -1200,6 +1316,8 @@ impl Archiver {
                 ticket: 0,
                 capture: None,
                 events: Vec::new(),
+                held: Zeroizing::new(Vec::new()),
+                spilled: false,
                 done: false,
                 ended: false,
             }),
@@ -1352,7 +1470,9 @@ impl Archiver {
 
 impl OutputTap for Archiver {
     /// One pass over `bytes` for the marks, one copy of a command's
-    /// output. O(bytes.len()); never waits on the writer.
+    /// output. O(bytes.len()); never waits on the writer. Bytes that may
+    /// begin a mark wait for the batch that decides them, so a mark split
+    /// between batches is never kept as output.
     fn output(&self, bytes: &[u8]) {
         let mut guard = lock(&self.state);
         let state = &mut *guard;
@@ -1361,9 +1481,23 @@ impl OutputTap for Archiver {
         }
         let mut events = std::mem::take(&mut state.events);
         events.clear();
-        state.scanner.scan(bytes, &mut events);
+        let carry = state.scanner.scan(bytes, &mut events);
+        // What the last batch held back: output, part of this batch's
+        // first event, or the ST of the mark the last batch ended with.
+        let carried = std::mem::replace(&mut state.held, Zeroizing::new(Vec::new()));
         let mut at = 0;
+        match carry {
+            Carry::Output => Self::pass(state, &carried),
+            Carry::St { end } => at = end,
+            Carry::Nothing | Carry::Event | Carry::Pending => {}
+        }
+        if carry != Carry::Pending {
+            state.spilled = false;
+        }
+        let mut first = carry == Carry::Event;
         for event in &events {
+            // Only the first event can be what was held back.
+            let mine = std::mem::take(&mut first);
             match *event {
                 ScanEvent::Mark { mark, start, end } => {
                     let start = start.max(at);
@@ -1381,7 +1515,12 @@ impl OutputTap for Archiver {
                             break;
                         }
                         // A mark inside a command's output is output.
-                        None if was => Self::pass(state, &bytes[start..end]),
+                        None if was => {
+                            if mine {
+                                Self::pass(state, &carried);
+                            }
+                            Self::pass(state, &bytes[start..end]);
+                        }
                         None => {}
                     }
                     at = end;
@@ -1391,8 +1530,14 @@ impl OutputTap for Archiver {
                     if on && !state.alt {
                         Self::pass(state, &bytes[at..start]);
                         state.alt = true;
+                        if mine {
+                            Self::pass(state, &carried);
+                        }
                         Self::pass(state, &bytes[start..end]);
                     } else {
+                        if mine {
+                            Self::pass(state, &carried);
+                        }
                         Self::pass(state, &bytes[at..end]);
                         state.alt = on;
                     }
@@ -1401,7 +1546,28 @@ impl OutputTap for Archiver {
             }
         }
         if !state.done {
-            Self::pass(state, &bytes[at..]);
+            let until = match state.scanner.undecided() {
+                Some(from) if !state.spilled => from.max(at),
+                _ => bytes.len(),
+            };
+            Self::pass(state, &bytes[at..until]);
+            let rest = &bytes[until..];
+            // Undecided as a whole, this batch goes on what was held.
+            let mut held = if carry == Carry::Pending {
+                carried
+            } else {
+                Zeroizing::new(Vec::new())
+            };
+            if held.len() + rest.len() > HELD {
+                // Too long for a mark's: output, as the view shows it.
+                Self::pass(state, &held);
+                Self::pass(state, rest);
+                state.spilled = true;
+            } else {
+                reserve(&mut held, rest.len());
+                held.extend_from_slice(rest);
+                state.held = held;
+            }
             if let Some(capture) = &mut state.capture {
                 capture.flush(&self.shared);
             }
@@ -1426,15 +1592,21 @@ impl OutputTap for Archiver {
     }
 
     /// The session ended: a command still running is kept as far as it
-    /// got, with no status.
+    /// got, with no status, and what was held back as a possible mark is
+    /// output after all.
     fn end(&self) {
-        let mut state = lock(&self.state);
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        if !state.done {
+            let held = std::mem::replace(&mut state.held, Zeroizing::new(Vec::new()));
+            Self::pass(state, &held);
+        }
         if let Some(open) = state.capture.take() {
             self.close(open, None, true);
         }
         state.done = true;
         state.ended = true;
-        drop(state);
+        drop(guard);
         if let Some(kept) = lock(&self.shared.table).get_mut(&self.session) {
             kept.ended = Some(Instant::now());
         }
@@ -1488,6 +1660,10 @@ impl Writer {
                     self.take(job, &strong);
                     true
                 }
+                Ok(Job::Clear(reply)) => {
+                    let _ = reply.send(self.clear(&strong));
+                    false
+                }
                 Ok(Job::Nudge) | Err(RecvTimeoutError::Timeout) => false,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
@@ -1500,9 +1676,9 @@ impl Writer {
             }
             // By files made, by bytes written and by time: retention holds
             // whatever the commands are like.
-            let grown = wrote
-                && (self.made >= PRUNE_EVERY
-                    || self.written >= (lock(&strong.retention).max_bytes / 8).max(PRUNE_BYTES));
+            let cap = lock(&strong.retention).map_or(u64::MAX, |r| r.max_bytes);
+            let grown =
+                wrote && (self.made >= PRUNE_EVERY || self.written >= (cap / 8).max(PRUNE_BYTES));
             if grown || pruned.elapsed() >= timing.prune_every {
                 self.made = 0;
                 self.written = 0;
@@ -1595,12 +1771,13 @@ impl Writer {
         }
     }
 
-    /// Deletes doomed files nothing is queued for or written to. Those are
-    /// a table's worth at most: bulk deletes happen off the writer.
-    fn delete_doomed(&self, shared: &Shared) {
+    /// Deletes doomed files nothing is queued for or written to, and says
+    /// how many went. Those are a table's worth at most, or what a clear
+    /// doomed: other bulk deletes happen off the writer.
+    fn delete_doomed(&self, shared: &Shared) -> usize {
         let mut doomed = std::mem::take(&mut *lock(&shared.doomed));
         if doomed.is_empty() {
-            return;
+            return 0;
         }
         let late: HashSet<OutputId> = lock(&shared.late).iter().map(|j| j.id.clone()).collect();
         let (ready, waiting): (Vec<_>, Vec<_>) = doomed.drain(..).partition(|(id, pipe)| {
@@ -1612,9 +1789,42 @@ impl Writer {
         });
         lock(&shared.doomed).extend(waiting);
         let ids: Vec<OutputId> = ready.into_iter().map(|(id, _)| id).collect();
-        if let Err(error) = self.store.delete(&ids) {
+        self.store.delete(&ids).unwrap_or_else(|error| {
             warn!(%error, "could not delete full outputs");
+            0
+        })
+    }
+
+    /// Deletes every output but those of commands still running. Runs in
+    /// the queue's order, so whatever was queued for an ended command
+    /// before the clear is written first; one whose last job is still
+    /// coming goes once that is written, as a doomed one does.
+    fn clear(&mut self, shared: &Shared) -> Result<usize, String> {
+        self.take_late(shared);
+        {
+            // Ended commands are no longer claimable: the history forgot
+            // them all.
+            let mut table = lock(&shared.table);
+            for kept in table.values_mut() {
+                for finished in kept.finished.drain(..) {
+                    shared.doom(finished.output.id, Some(finished.pipe));
+                }
+            }
         }
+        let mut removed = self.delete_doomed(shared);
+        let mut spared: HashSet<OutputId> = lock(&shared.open).clone();
+        spared.extend(self.files.keys().cloned());
+        spared.extend(lock(&shared.late).iter().map(|job| job.id.clone()));
+        spared.extend(lock(&shared.doomed).iter().map(|(id, _)| id.clone()));
+        let ids: Vec<OutputId> = self
+            .store
+            .list()?
+            .into_iter()
+            .map(|f| f.id)
+            .filter(|id| !spared.contains(id))
+            .collect();
+        removed += self.store.delete(&ids)?;
+        Ok(removed)
     }
 
     fn flush(&mut self) {

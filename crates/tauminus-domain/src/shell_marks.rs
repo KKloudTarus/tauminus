@@ -77,6 +77,23 @@ pub enum ScanEvent {
     AltScreen { on: bool, start: usize, end: usize },
 }
 
+/// What became of the bytes the chunk before left undecided (see
+/// [`MarkScanner::undecided`]), as [`MarkScanner::scan`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carry {
+    /// The chunk before left nothing undecided.
+    Nothing,
+    /// They begin this chunk's first event, whose `start` is 0.
+    Event,
+    /// With this chunk's bytes before `end`, they are the ST of the mark
+    /// the chunk before ended with an ESC: neither output nor a mark.
+    St { end: usize },
+    /// They are no mark or switch: output, before this chunk's first byte.
+    Output,
+    /// This chunk did not decide them either: it is undecided as a whole.
+    Pending,
+}
+
 /// Where the scanner stands between bytes; the states of xterm.js's parser
 /// that matter here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +122,21 @@ enum Mode {
     DcsBody,
     /// SOS, PM or APC.
     Sos,
+}
+
+impl Mode {
+    /// Whether the sequence being read may still turn out a mark or a
+    /// switch of the alternate screen.
+    fn open(self) -> bool {
+        matches!(
+            self,
+            Self::Escape
+                | Self::CsiEntry
+                | Self::CsiPrivate(_)
+                | Self::OscId(_)
+                | Self::OscPayload { mark: true }
+        )
+    }
 }
 
 /// The parameters of a `CSI ?` sequence, as far as they are read: the
@@ -142,6 +174,11 @@ pub struct MarkScanner {
     payload: Vec<u8>,
     /// The OSC 133 payload went past [`MAX_MARK_PAYLOAD`].
     overflow: bool,
+    /// Where the last chunk's undecided bytes start: see
+    /// [`MarkScanner::undecided`].
+    undecided: Option<usize>,
+    /// The last code read was an ESC that ended a mark: its ST may follow.
+    mark_esc: bool,
 }
 
 impl Default for MarkScanner {
@@ -164,6 +201,8 @@ impl MarkScanner {
             c1_lead: false,
             payload: Vec::new(),
             overflow: false,
+            undecided: None,
+            mark_esc: false,
         }
     }
 
@@ -172,31 +211,58 @@ impl MarkScanner {
         self.mode == Mode::Ground && !self.c1_lead
     }
 
+    /// Where, in the chunk last scanned, the bytes start that only what
+    /// follows decides: a sequence still being read that may yet be a mark
+    /// or a switch of the alternate screen, or the ESC that ended a mark,
+    /// which may start the mark's ST. 0 when they began in an earlier
+    /// chunk; `None` when every byte is decided. The next
+    /// [`Self::scan`] says what they were.
+    pub fn undecided(&self) -> Option<usize> {
+        self.undecided
+    }
+
     /// Appends the marks and switches that end in `chunk` to `out`, in
-    /// output order.
-    pub fn scan(&mut self, chunk: &[u8], out: &mut Vec<ScanEvent>) {
+    /// output order, and says what became of the bytes the chunk before
+    /// left undecided.
+    pub fn scan(&mut self, chunk: &[u8], out: &mut Vec<ScanEvent>) -> Carry {
+        let mut carry = if self.undecided.take().is_some() {
+            Carry::Pending
+        } else {
+            Carry::Nothing
+        };
         let mut at = 0;
-        // Where the sequence being read started in this chunk; 0 when it
-        // started before it.
-        let mut start = 0;
+        // Where the sequence being read started in this chunk; `None` when
+        // it started before it.
+        let mut start = None;
         if self.c1_lead {
             self.c1_lead = false;
             match chunk.first() {
                 None => {
                     self.c1_lead = true;
-                    return;
+                    self.undecided = Some(0);
+                    return carry;
                 }
                 Some(&next @ 0x80..=0x9f) => {
-                    self.step(Code::C1(next), 0, 1, &mut start, out);
+                    let events = out.len();
+                    self.step(Code::C1(next), 0, 1, &mut start, out, &mut carry);
+                    // The C1 began with the last byte of the chunk before.
+                    start = None;
+                    if carry == Carry::Pending {
+                        if out.len() > events {
+                            carry = Carry::Event;
+                        } else if !self.mode.open() {
+                            carry = Carry::Output;
+                        }
+                    }
                     at = 1;
                 }
-                Some(_) => self.step(Code::Byte(C1_LEAD), 0, 0, &mut start, out),
+                Some(_) => self.advance(Code::Byte(C1_LEAD), 0, 0, &mut start, out, &mut carry),
             }
         }
         while at < chunk.len() {
             if self.mode == Mode::Ground {
                 let Some(found) = memchr2(ESC, C1_LEAD, &chunk[at..]) else {
-                    return;
+                    break;
                 };
                 at += found;
             }
@@ -205,18 +271,48 @@ impl MarkScanner {
                 match chunk.get(at + 1) {
                     None => {
                         self.c1_lead = true;
-                        return;
+                        break;
                     }
                     Some(&next @ 0x80..=0x9f) => {
-                        self.step(Code::C1(next), at, at + 2, &mut start, out);
+                        self.advance(Code::C1(next), at, at + 2, &mut start, out, &mut carry);
                         at += 2;
                         continue;
                     }
                     Some(_) => {}
                 }
             }
-            self.step(Code::Byte(byte), at, at + 1, &mut start, out);
+            self.advance(Code::Byte(byte), at, at + 1, &mut start, out, &mut carry);
             at += 1;
+        }
+        self.undecided = if self.mode.open() {
+            Some(start.unwrap_or(0))
+        } else if self.c1_lead {
+            Some(chunk.len() - 1)
+        } else {
+            None
+        };
+        carry
+    }
+
+    /// Reads one code, and decides what the chunk before left undecided
+    /// once this code does: it ends in an event, or as no mark or switch.
+    fn advance(
+        &mut self,
+        code: Code,
+        at: usize,
+        next: usize,
+        start: &mut Option<usize>,
+        out: &mut Vec<ScanEvent>,
+        carry: &mut Carry,
+    ) {
+        let events = out.len();
+        self.step(code, at, next, start, out, carry);
+        if *carry == Carry::Pending {
+            if out.len() > events {
+                *carry = Carry::Event;
+            } else if start.is_some() || !self.mode.open() {
+                *carry = Carry::Output;
+            }
         }
     }
 
@@ -226,9 +322,12 @@ impl MarkScanner {
         code: Code,
         at: usize,
         next: usize,
-        start: &mut usize,
+        start: &mut Option<usize>,
         out: &mut Vec<ScanEvent>,
+        carry: &mut Carry,
     ) {
+        // Whether this code comes right after an ESC that ended a mark.
+        let after_mark = std::mem::take(&mut self.mark_esc);
         let byte = match code {
             Code::C1(c1) => {
                 self.c1(c1, at, next, start, out);
@@ -246,22 +345,24 @@ impl MarkScanner {
                 if let Mode::OscPayload { mark: true } = self.mode {
                     // An ESC ends an OSC as ST does, then starts what
                     // follows it.
-                    self.dispatch(*start, at, out);
+                    let events = out.len();
+                    self.dispatch(start.unwrap_or(0), at, out);
+                    self.mark_esc = out.len() > events;
                 }
                 self.mode = Mode::Escape;
-                *start = at;
+                *start = Some(at);
                 return;
             }
             _ => {}
         }
         // The ST right after the ESC that ended a mark is the mark's: it
-        // does nothing, and is not output.
-        if self.mode == Mode::Escape
-            && byte == b'\\'
-            && let Some(ScanEvent::Mark { end, .. }) = out.last_mut()
-            && *end + 1 == at
-        {
-            *end = next;
+        // does nothing, and is not output. When that ESC ended the chunk
+        // before, the carry says so.
+        if after_mark && self.mode == Mode::Escape && byte == b'\\' {
+            match out.last_mut() {
+                Some(ScanEvent::Mark { end, .. }) if at > 0 => *end = next,
+                _ => *carry = Carry::St { end: next },
+            }
         }
         // C0 controls other than BEL run or are dropped and leave the state
         // as it is.
@@ -290,7 +391,7 @@ impl MarkScanner {
             Mode::OscPayload { mark } => match byte {
                 BEL => {
                     if mark {
-                        self.dispatch(*start, next, out);
+                        self.dispatch(start.unwrap_or(0), next, out);
                     }
                     Mode::Ground
                 }
@@ -306,7 +407,7 @@ impl MarkScanner {
                 BEL => Mode::Ground,
                 _ => Mode::OscAborted,
             },
-            mode => next_mode(mode, byte, *start, next, out),
+            mode => next_mode(mode, byte, start.unwrap_or(0), next, out),
         };
     }
 
@@ -316,15 +417,15 @@ impl MarkScanner {
         code: u8,
         at: usize,
         next: usize,
-        start: &mut usize,
+        start: &mut Option<usize>,
         out: &mut Vec<ScanEvent>,
     ) {
         if code == 0x9c
             && let Mode::OscPayload { mark: true } = self.mode
         {
-            self.dispatch(*start, next, out);
+            self.dispatch(start.unwrap_or(0), next, out);
         }
-        *start = at;
+        *start = Some(at);
         self.mode = match code {
             0x9d => Mode::OscId(None),
             0x9b => Mode::CsiEntry,

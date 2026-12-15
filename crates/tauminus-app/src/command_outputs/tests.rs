@@ -3,7 +3,7 @@
 
 use std::sync::Condvar;
 
-use tauminus_domain::command_output::{MAX_COMMAND_OUTPUT, RecordDecoder};
+use tauminus_domain::command_output::{MAX_COMMAND_OUTPUT, MAX_OUTPUT_FILE, RecordDecoder};
 use tauminus_domain::shell_marks::MAX_MARK_PAYLOAD;
 use tauminus_domain::{SessionMeta, Watermarks};
 use tokio::sync::mpsc;
@@ -249,6 +249,7 @@ async fn harness(timing: Timing) -> Harness {
         Arc::clone(&vault),
         Arc::clone(&sessions),
         timing,
+        Some(OutputRetention::default()),
     )
     .unwrap();
     Harness {
@@ -726,6 +727,7 @@ async fn a_pane_opened_before_outputs_were_kept_is_not_watched() {
             Arc::clone(&vault),
             Arc::new(SessionManager::new(SessionConfig::default())),
             quick(),
+            None,
         )
         .unwrap(),
     };
@@ -735,6 +737,7 @@ async fn a_pane_opened_before_outputs_were_kept_is_not_watched() {
         vault,
         sessions,
         quick(),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -797,6 +800,7 @@ async fn without_a_key_nothing_is_kept_and_reading_needs_the_vault_open() {
         Arc::clone(&vault),
         Arc::clone(&sessions),
         quick(),
+        None,
     )
     .unwrap();
     let h = Harness {
@@ -969,9 +973,46 @@ async fn pruning_keeps_to_the_retention_and_spares_what_is_unclaimed() {
             bytes: 2 * one
         }
     );
-    // Delete all spares it too.
-    assert_eq!(h.outputs.clear().await.unwrap(), 1);
-    assert_eq!(h.store.ids(), [unclaimed]);
+    // Delete all takes it too: the history it would join forgot them all.
+    assert_eq!(h.outputs.clear().await.unwrap(), 2);
+    assert_eq!(h.store.ids(), Vec::<OutputId>::new());
+    assert_eq!(h.outputs.claim(id, 4, Some(0)), None);
+}
+
+#[tokio::test]
+async fn delete_all_waits_for_the_writer_and_leaves_no_ended_output() {
+    let h = harness(quick()).await;
+    let (id, events, _) = h.watched().await;
+    // The disk stops while three commands run and end.
+    h.store.hold(true);
+    for _ in 0..3 {
+        send(&events, &command("make")).await;
+        send(&events, b"out").await;
+        send(&events, &done(0)).await;
+    }
+    wait_for(|| h.finished(id) == 3).await;
+    // The history names two; the writer has made the first file at most.
+    let named: Vec<OutputId> = (1..=2)
+        .map(|n| h.outputs.claim(id, n, Some(0)).unwrap().id)
+        .collect();
+    assert!(h.store.ids().len() <= 1);
+    // A command still running keeps its output.
+    send(&events, &command("tail -f log")).await;
+    send(&events, b"running").await;
+    wait_for(|| lock(&h.outputs.shared.open).len() == 1).await;
+    let running = lock(&h.outputs.shared.open).iter().next().cloned().unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.store.hold(false);
+    };
+    let (cleared, ()) = tokio::join!(h.outputs.clear(), release);
+    assert_eq!(cleared.unwrap(), 3);
+    wait_for(|| h.store.ids() == [running.clone()]).await;
+    // Nothing queued before the clear makes a file after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.store.ids(), [running]);
+    assert!(named.iter().all(|n| h.store.file(n).is_none()));
+    assert_eq!(h.outputs.claim(id, 3, Some(0)), None);
 }
 
 /// A shared state whose queue the test drains.
@@ -1025,7 +1066,7 @@ fn past_the_cap_the_head_and_the_last_mebibyte_are_kept() {
     let mut decoder = RecordDecoder::new();
     decoder.push(&written, &mut records).unwrap();
     assert!(decoder.ended());
-    assert!(written.len() as u64 <= MAX_COMMAND_OUTPUT + 1024);
+    assert!(written.len() as u64 <= MAX_OUTPUT_FILE);
     let mut head = Vec::new();
     let mut tail = Vec::new();
     let mut cut = None;
@@ -1043,7 +1084,7 @@ fn past_the_cap_the_head_and_the_last_mebibyte_are_kept() {
     let cut = usize::try_from(cut.unwrap()).unwrap();
     assert_eq!(tail.len(), TAIL);
     assert_eq!(head.len() + cut + tail.len(), total);
-    assert!(head.len() as u64 > OUTPUT_HEAD - 8192);
+    assert_eq!(head.len() as u64, OUTPUT_HEAD);
     assert!(head.iter().enumerate().all(|(n, b)| *b == byte(n)));
     assert!(
         tail.iter()
@@ -1123,32 +1164,6 @@ fn a_writer_with_nothing_to_wait_for_is_quiet() {
     assert!(!shared.quiet());
 }
 
-#[test]
-fn what_fits_in_the_head_never_runs_past_it() {
-    for room in 0..=12 {
-        for len in [0, 1, 4, 5, 6, 64 * 1024, 64 * 1024 + 1, 200 * 1024] {
-            let fits = fitting(len, room);
-            assert!(fits <= len, "{room} {len}");
-            assert!(encoded_output_len(fits) <= room, "{room} {len}");
-        }
-    }
-    // The most that fits, not just some.
-    for room in [
-        0,
-        5,
-        6,
-        64 * 1024 + 5,
-        64 * 1024 + 6,
-        3 * (64 * 1024 + 5) + 7,
-    ] {
-        let fits = fitting(usize::MAX / 2, room);
-        assert!(encoded_output_len(fits) <= room, "{room}");
-        assert!(encoded_output_len(fits + 1) > room, "{room}");
-    }
-    assert_eq!(fitting(10, 15), 10);
-    assert_eq!(fitting(10, 14), 9);
-}
-
 /// What a capture queued, decoded: the output kept, what it says was left
 /// out, and the file's length.
 fn decoded(shared: &Shared, received: &Receiver<Job>, mut written: Vec<u8>) -> (u64, u64, usize) {
@@ -1224,18 +1239,21 @@ async fn the_retention_keeps_an_hour_at_least() {
     store.create(&recent, &[0; 32]).unwrap();
     let now = now_ms();
     lock(&store.files).get_mut(&old).unwrap().modified_ms = now - 2 * MIN_AGE_MS;
-    *lock(&shared.retention) = OutputRetention {
+    *lock(&shared.retention) = Some(OutputRetention {
         max_age_ms: MIN_AGE_MS,
         max_bytes: u64::MAX,
         max_files: 1,
-    };
+    });
     // Too many files: the oldest goes either way.
     let outputs = harness(quick()).await.outputs;
     outputs.set_retention(OutputRetention {
         max_age_ms: -1,
         ..OutputRetention::default()
     });
-    assert_eq!(lock(&outputs.shared.retention).max_age_ms, MIN_AGE_MS);
+    assert_eq!(
+        lock(&outputs.shared.retention).map(|r| r.max_age_ms),
+        Some(MIN_AGE_MS)
+    );
     assert_eq!(prune(store.as_ref(), &shared, now), Ok(1));
     assert_eq!(store.ids(), [recent]);
 }
@@ -1343,4 +1361,195 @@ fn an_end_set_aside_with_a_tail_counts_every_byte() {
     assert_eq!(kept, output.bytes);
     assert_eq!(kept + omitted, printed);
     assert!(output.cut);
+}
+
+/// `total` bytes of output in batches of `piece`, each queued as the pump
+/// queues a batch: what the history names, the records, and the file's
+/// length.
+fn captured(
+    total: usize,
+    piece: usize,
+    byte: impl Fn(usize) -> u8,
+) -> (FullOutput, Vec<OutputRecord>, usize) {
+    let (shared, received) = shared();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let mut capture = Capture::new(1, OutputId::from_random([4; 16]), [0; 32], &queued, size());
+    let mut written = Vec::new();
+    let mut batch = Vec::with_capacity(piece);
+    let mut at = 0;
+    while at < total {
+        let len = (total - at).min(piece);
+        batch.clear();
+        batch.extend((at..at + len).map(&byte));
+        capture.output(&batch);
+        capture.flush(&shared);
+        drain(&shared, &received, &mut written);
+        at += len;
+    }
+    let output = capture.finish(&shared, Some(0), true).unwrap();
+    drain(&shared, &received, &mut written);
+    let mut records = Vec::new();
+    let mut decoder = RecordDecoder::new();
+    decoder.push(&written, &mut records).unwrap();
+    assert!(decoder.ended());
+    (output, records, written.len())
+}
+
+/// The output records hold, before and after a cut, and how much the cut
+/// says went.
+fn split_at_cut(records: &[OutputRecord]) -> (Vec<u8>, Option<u64>, Vec<u8>) {
+    let (mut head, mut cut, mut tail) = (Vec::new(), None, Vec::new());
+    for record in records {
+        match record {
+            OutputRecord::Bytes(b) if cut.is_none() => head.extend_from_slice(b),
+            OutputRecord::Bytes(b) => tail.extend_from_slice(b),
+            OutputRecord::Omitted {
+                why: Omitted::Cap,
+                bytes,
+            } => cut = Some(*bytes),
+            OutputRecord::Omitted { .. } => panic!("only the cap leaves output out"),
+            _ => {}
+        }
+    }
+    (head, cut, tail)
+}
+
+#[test]
+fn up_to_the_cap_every_byte_is_kept_however_small_the_batches() {
+    let byte = |n: usize| u8::try_from(n % 251).unwrap();
+    let total = usize::try_from(MAX_COMMAND_OUTPUT).unwrap();
+    // One short record per batch would outgrow the framing: past its
+    // floor, batches are joined into whole records.
+    let (output, records, len) = captured(total, 1000, byte);
+    assert!(!output.cut);
+    assert_eq!(output.bytes, MAX_COMMAND_OUTPUT);
+    assert!(len as u64 <= MAX_OUTPUT_FILE, "{len}");
+    let (kept, cut, rest) = split_at_cut(&records);
+    assert_eq!(cut, None);
+    assert!(rest.is_empty());
+    assert_eq!(kept.len(), total);
+    assert!(kept.iter().enumerate().all(|(n, b)| *b == byte(n)));
+}
+
+#[test]
+fn past_the_cap_exactly_the_head_and_the_tail_are_kept() {
+    let byte = |n: usize| u8::try_from(n % 241).unwrap();
+    let total = usize::try_from(MAX_COMMAND_OUTPUT).unwrap() + 777;
+    let (output, records, len) = captured(total, 1000, byte);
+    assert!(output.cut);
+    assert!(len as u64 <= MAX_OUTPUT_FILE, "{len}");
+    let (head, cut, tail) = split_at_cut(&records);
+    let head_len = usize::try_from(OUTPUT_HEAD).unwrap();
+    assert_eq!(head.len(), head_len);
+    assert!(head.iter().enumerate().all(|(n, b)| *b == byte(n)));
+    assert_eq!(cut, Some(777));
+    assert_eq!(tail.len(), TAIL);
+    assert!(
+        tail.iter()
+            .enumerate()
+            .all(|(n, b)| *b == byte(total - TAIL + n))
+    );
+    assert_eq!(output.bytes, MAX_COMMAND_OUTPUT);
+}
+
+#[test]
+fn batches_of_one_byte_never_outgrow_the_framing() {
+    let total = 200_000;
+    let byte = |n: usize| b'a' + u8::try_from(n % 7).unwrap();
+    let (output, records, len) = captured(total, 1, byte);
+    assert_eq!(output.bytes, total as u64);
+    assert!(len as u64 <= total as u64 + FRAMING, "{len}");
+    let (kept, cut, _) = split_at_cut(&records);
+    assert_eq!(cut, None);
+    assert!(kept.iter().enumerate().all(|(n, b)| *b == byte(n)));
+    assert_eq!(kept.len(), total);
+}
+
+/// The output an archiver keeps of the commands in `chunks`, each chunk
+/// one batch of the pane.
+fn archived(chunks: &[&[u8]]) -> Vec<u8> {
+    let (shared, received) = shared();
+    let session = SessionId::new(1);
+    lock(&shared.table).insert(session, Kept::default());
+    let store = Arc::new(MemoryStore::default());
+    let archiver = Archiver::new(
+        session,
+        store as Arc<dyn OutputFileStore>,
+        Arc::clone(&shared),
+    );
+    lock(&archiver.state).public = Some([0; 32]);
+    for chunk in chunks {
+        archiver.output(chunk);
+    }
+    let mut written = Vec::new();
+    drain(&shared, &received, &mut written);
+    let mut records = Vec::new();
+    RecordDecoder::new().push(&written, &mut records).unwrap();
+    records
+        .into_iter()
+        .filter_map(|record| match record {
+            OutputRecord::Bytes(bytes) => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn a_mark_split_between_batches_is_never_kept_as_output() {
+    // C and D ended by ESC and its ST, by BEL, and by the C1 ST; an OSC that
+    // is no mark is output.
+    let whole: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x1b\\one\r\n\x1b[1mtwo\
+        \x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;B\x07x\r\n\xc2\x9d133;C\xc2\x9cthree\
+        \x1b]0;t\x07\x1b]133;D;1\x07\x1b]133;A\x07$ ";
+    let expected: &[u8] = b"one\r\n\x1b[1mtwothree\x1b]0;t\x07";
+    assert_eq!(archived(&[whole]), expected);
+    for cut in 0..=whole.len() {
+        let (head, tail) = whole.split_at(cut);
+        assert_eq!(archived(&[head, tail]), expected, "cut at {cut}");
+    }
+    let singles: Vec<&[u8]> = whole.chunks(1).collect();
+    assert_eq!(archived(&singles), expected, "byte by byte");
+}
+
+#[tokio::test]
+async fn the_first_prune_keeps_to_the_saved_retention() {
+    let day: i64 = 24 * 60 * 60 * 1000;
+    let now = now_ms();
+    let store = Arc::new(MemoryStore::default());
+    let made = |days: i64| {
+        let id = store.new_id();
+        store.create(&id, &[0; 32]).unwrap();
+        lock(&store.files).get_mut(&id).unwrap().modified_ms = now - days * day;
+        id
+    };
+    // Past the default 30 days, within the saved 90.
+    let forty = made(40);
+    let hundred = made(100);
+    let (_, vault) = vault();
+    let _outputs = CommandOutputs::new(
+        Arc::clone(&store) as Arc<dyn OutputFileStore>,
+        Arc::clone(&vault),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        quick(),
+        Some(OutputRetention {
+            max_age_ms: 90 * day,
+            ..OutputRetention::default()
+        }),
+    )
+    .unwrap();
+    // The prune the writer starts with ran once the older one went.
+    wait_for(|| store.file(&hundred).is_none()).await;
+    assert!(store.file(&forty).is_some());
+    // With no saved retention, nothing is pruned.
+    let unknown = CommandOutputs::new(
+        Arc::clone(&store) as Arc<dyn OutputFileStore>,
+        vault,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        quick(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unknown.prune().await.unwrap(), 0);
+    assert!(store.file(&forty).is_some());
 }
