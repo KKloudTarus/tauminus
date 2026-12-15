@@ -102,11 +102,13 @@ export function actionsFor(
 }
 
 /**
- * Whole percent of `done` in `total`, rounded down so that a transfer with
- * bytes still to go never reads 100%.
+ * Whole percent of an unfinished transfer's `done` in `total`, rounded down
+ * and held at 99%: a copy can still fail after its last byte, while the
+ * source is checked and the destination published. Only the completed state
+ * says the transfer is done.
  */
 function shareText(done: number, total: number): string {
-  return `${Math.min(100, Math.floor((100 * done) / total))}%`;
+  return `${Math.min(99, Math.floor((100 * done) / total))}%`;
 }
 
 /** Active, queued and paused jobs contribute their actual bytes to the summary. */
