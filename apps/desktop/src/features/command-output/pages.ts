@@ -12,22 +12,35 @@ import type { OutputRecord } from "./records.ts";
 /** Rows in one part, past which it ends at the next line end. */
 export const PART_ROWS = 10_000;
 /**
- * A part ends here even inside a line, at a character's start: with the
- * screen's rows, well inside the viewer's scrollback of 50,000.
+ * A part ends here even inside a line, between characters: with a repeat
+ * and the screen's rows, well inside the viewer's scrollback of 50,000.
  */
 export const PART_MAX_ROWS = 40_000;
 /** Output bytes in one part, past which it ends at the next line end. */
 export const PART_BYTES = 1024 * 1024;
-/** A part ends here even inside a line, at a character's start. */
+/** A part ends here even inside a line, between characters. */
 export const PART_MAX_BYTES = 2 * PART_BYTES;
+/**
+ * Most rows the viewer's screen has. A repeat (`CSI n b`) of more than a
+ * screenful is dropped, so one repeat draws at most this many rows.
+ */
+export const MAX_SCREEN_ROWS = 200;
 
+const BELL = 0x07;
 const TAB = 0x09;
 const NEWLINE = 0x0a;
+const VERTICAL_TAB = 0x0b;
 const FORM_FEED = 0x0c;
 const RETURN = 0x0d;
+const CANCEL = 0x18;
+const SUBSTITUTE = 0x1a;
 const ESC = 0x1b;
+/** The lead byte of U+0080 to U+00BF: with 0x80 to 0x9F after it, a C1 control. */
+const C1_LEAD = 0xc2;
 /** Columns a tab may move, at most. */
 const TAB_COLUMNS = 8;
+/** Larger parameters change nothing the count needs. */
+const MAX_PARAM = 1_000_000_000;
 
 export interface Part {
   /** The width output is drawn at in the part; unset before the first size. */
@@ -36,12 +49,31 @@ export interface Part {
   records: OutputRecord[];
   bytes: number;
   /**
-   * Rows the part's output takes at its width, counted high: a character
-   * past ASCII as two columns, and each escape as a row it may scroll.
+   * Rows the part's output takes at its width, never fewer than the
+   * terminal draws: a character past ASCII as two columns, a repeat as the
+   * cells it draws, and each line feed, index and scroll as a row.
    */
   rows: number;
   /** The column the next character goes in. */
   column: number;
+}
+
+/** Where the count stands in the output's control sequences, as xterm.js reads them. */
+interface Scan {
+  mode:
+    | "ground"
+    | "c1"
+    | "escape"
+    | "intermediate"
+    | "csi"
+    | "string"
+    | "stringEscape"
+    | "stringC1";
+  /** The CSI parameter being read, and the first one once it is read. */
+  param: number;
+  first: number | undefined;
+  /** The columns of the last character drawn, which a repeat draws again. */
+  last: number;
 }
 
 /** Splits records into parts as they are read. O(bytes) in all. */
@@ -52,6 +84,7 @@ export class Parts {
   #full = false;
   /** Sizes for the next part, which starts with them. */
   #deferred: OutputRecord[] = [];
+  readonly #scan: Scan = { mode: "ground", param: 0, first: undefined, last: 1 };
 
   add(record: OutputRecord): void {
     if (record.kind === "begin" || record.kind === "resize") {
@@ -82,10 +115,12 @@ export class Parts {
         this.#full = false;
       }
       const part = this.#last();
-      const cut = cutAt(part, bytes, Math.max(1, this.#cols ?? 80));
+      const cut = cutAt(part, bytes, Math.max(1, this.#cols ?? 80), this.#scan);
       const piece = cut < 0 ? bytes : bytes.subarray(0, cut);
-      part.records.push({ kind: "bytes", bytes: piece });
-      part.bytes += piece.length;
+      if (piece.length > 0) {
+        part.records.push({ kind: "bytes", bytes: piece });
+        part.bytes += piece.length;
+      }
       if (cut < 0) break;
       this.#full = true;
       bytes = bytes.subarray(cut);
@@ -100,44 +135,170 @@ export class Parts {
 
 /**
  * Counts `bytes` into `part`'s rows at `width` columns, and says where the
- * part is full within them, or -1 when all of them fit.
+ * part is full within them, or -1 when all of them fit. A part ends after
+ * a line feed, or between characters outside any sequence, so each part
+ * draws on its own.
  */
-function cutAt(part: Part, bytes: Uint8Array, width: number): number {
+function cutAt(part: Part, bytes: Uint8Array, width: number, scan: Scan): number {
   for (let at = 0; at < bytes.length; at++) {
     const byte = bytes[at] ?? 0;
-    const size = part.bytes + at + 1;
-    let columns = 0;
-    if (byte === NEWLINE || byte === 0x0b || byte === FORM_FEED) {
-      part.rows += 1;
-      part.column = 0;
-      if (byte === NEWLINE && (part.rows >= PART_ROWS || size >= PART_BYTES)) return at + 1;
-    } else if (byte === RETURN) {
-      part.column = 0;
-    } else if (byte === ESC) {
-      part.rows += 1;
-    } else if (byte === TAB) {
-      columns = TAB_COLUMNS;
-    } else if (byte >= 0x20 && byte < 0x7f) {
-      columns = 1;
-    } else if (byte >= 0xc0) {
-      // The lead byte of a character that may be wide.
-      columns = 2;
-    }
-    if (columns > 0) {
-      if (part.column + columns > width) {
-        part.rows += 1;
-        part.column = 0;
-      }
-      part.column += columns;
-    }
-    if (part.rows >= PART_MAX_ROWS || size >= PART_MAX_BYTES) {
-      // Not inside a character: back to the start of the one that follows.
-      let cut = at + 1;
-      while (cut > 1 && cut < bytes.length && ((bytes[cut] ?? 0) & 0xc0) === 0x80) cut -= 1;
-      return cut;
-    }
+    // Before a sequence only past a margin: a repeat there draws the
+    // character before it, which the next part would not have.
+    const margin = byte === ESC ? 1 : 0;
+    if (
+      scan.mode === "ground" &&
+      (byte & 0xc0) !== 0x80 &&
+      (part.rows >= PART_MAX_ROWS + margin * MAX_SCREEN_ROWS ||
+        part.bytes + at >= PART_MAX_BYTES + margin * PART_MAX_BYTES)
+    )
+      return at;
+    if (
+      step(part, scan, byte, width) &&
+      (part.rows >= PART_ROWS || part.bytes + at + 1 >= PART_BYTES)
+    )
+      return at + 1;
   }
   return -1;
+}
+
+/** Counts one byte; whether it was a line feed outside any sequence. */
+function step(part: Part, scan: Scan, byte: number, width: number): boolean {
+  switch (scan.mode) {
+    case "ground":
+      return ground(part, scan, byte, width);
+    case "c1":
+      scan.mode = "ground";
+      if (byte >= 0x80 && byte <= 0x9f) {
+        c1(part, scan, byte);
+        return false;
+      }
+      // U+00A0 to U+00BF, or a lone lead byte xterm.js draws as one.
+      draw(part, scan, 2, width);
+      return (byte & 0xc0) === 0x80 ? false : ground(part, scan, byte, width);
+    case "string":
+      if (byte === BELL || byte === CANCEL || byte === SUBSTITUTE) scan.mode = "ground";
+      else if (byte === ESC) scan.mode = "stringEscape";
+      else if (byte === C1_LEAD) scan.mode = "stringC1";
+      return false;
+    case "stringC1":
+      scan.mode = byte === 0x9c ? "ground" : "string";
+      return false;
+    case "stringEscape":
+      if (byte === 0x5c) {
+        scan.mode = "ground";
+        return false;
+      }
+      // The ESC ended the string and starts what follows.
+      scan.mode = "escape";
+      return step(part, scan, byte, width);
+    default:
+      if (byte < 0x20) control(part, scan, byte);
+      else if (scan.mode === "escape") escape(part, scan, byte);
+      else if (scan.mode === "intermediate") {
+        if (byte >= 0x30) scan.mode = "ground";
+      } else csi(part, scan, byte, width);
+      return false;
+  }
+}
+
+/** A byte outside any sequence. */
+function ground(part: Part, scan: Scan, byte: number, width: number): boolean {
+  if (byte === NEWLINE || byte === VERTICAL_TAB || byte === FORM_FEED) {
+    // A line feed keeps the column, as the viewer's terminal does.
+    part.rows += 1;
+    return byte === NEWLINE;
+  }
+  if (byte === RETURN) part.column = 0;
+  else if (byte === ESC) scan.mode = "escape";
+  else if (byte === C1_LEAD) scan.mode = "c1";
+  else if (byte === TAB) draw(part, scan, TAB_COLUMNS, width);
+  else if (byte >= 0x20 && byte < 0x7f) draw(part, scan, 1, width);
+  // The lead byte of a character that may be wide.
+  else if (byte >= 0xc0) draw(part, scan, 2, width);
+  return false;
+}
+
+/** A C0 control inside a sequence: run, as xterm.js runs it. */
+function control(part: Part, scan: Scan, byte: number): void {
+  if (byte === CANCEL || byte === SUBSTITUTE) scan.mode = "ground";
+  else if (byte === ESC) scan.mode = "escape";
+  else if (byte === NEWLINE || byte === VERTICAL_TAB || byte === FORM_FEED) part.rows += 1;
+  else if (byte === RETURN) part.column = 0;
+}
+
+function escape(part: Part, scan: Scan, byte: number): void {
+  if (byte === 0x5b) startCsi(scan);
+  else if (byte === 0x5d || byte === 0x50 || byte === 0x58 || byte === 0x5e || byte === 0x5f)
+    scan.mode = "string";
+  else if (byte < 0x30) scan.mode = "intermediate";
+  else {
+    scan.mode = "ground";
+    // Index and next line scroll at the bottom.
+    if (byte === 0x44 || byte === 0x45) part.rows += 1;
+    if (byte === 0x45) part.column = 0;
+  }
+}
+
+/** A C1 control, from `C2 xx`. */
+function c1(part: Part, scan: Scan, code: number): void {
+  if (code === 0x9b) startCsi(scan);
+  else if (code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f)
+    scan.mode = "string";
+  else if (code === 0x84 || code === 0x85) {
+    part.rows += 1;
+    if (code === 0x85) part.column = 0;
+  }
+}
+
+function startCsi(scan: Scan): void {
+  scan.mode = "csi";
+  scan.param = 0;
+  scan.first = undefined;
+}
+
+function csi(part: Part, scan: Scan, byte: number, width: number): void {
+  if (byte >= 0x30 && byte <= 0x39) {
+    scan.param = Math.min(MAX_PARAM, scan.param * 10 + byte - 0x30);
+    return;
+  }
+  if (byte === 0x3b || byte === 0x3a) {
+    scan.first ??= scan.param;
+    scan.param = 0;
+    return;
+  }
+  if (byte < 0x40) return;
+  scan.mode = "ground";
+  if (byte > 0x7e) return;
+  const first = scan.first ?? scan.param;
+  const count = first > 0 ? first : 1;
+  // A repeat draws the last character again; a scroll may push rows up.
+  if (byte === 0x62) repeat(part, scan, Math.min(count, width * MAX_SCREEN_ROWS), width);
+  else if (byte === 0x53) part.rows += Math.min(count, MAX_SCREEN_ROWS);
+}
+
+/** One character of `columns`, wrapping at `width` as the terminal does. */
+function draw(part: Part, scan: Scan, columns: number, width: number): void {
+  scan.last = columns;
+  if (part.column + columns > width) {
+    part.rows += 1;
+    part.column = 0;
+  }
+  part.column += columns;
+}
+
+/** The last character, `count` more times. O(1). */
+function repeat(part: Part, scan: Scan, count: number, width: number): void {
+  const columns = scan.last;
+  const perRow = Math.max(1, Math.floor(width / columns));
+  const room = Math.max(0, Math.floor((width - part.column) / columns));
+  if (count <= room) {
+    part.column += count * columns;
+    return;
+  }
+  const rest = count - room;
+  const rows = Math.ceil(rest / perRow);
+  part.rows += rows;
+  part.column = (rest - (rows - 1) * perRow) * columns;
 }
 
 /** Sequences and control characters but line ends: the terminal draws none of them. */

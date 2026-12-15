@@ -41,12 +41,12 @@ describe("parts of a kept output", () => {
   it("end by size at a line end, and inside a line only past twice that", () => {
     const parts = new Parts();
     // One byte, then two-byte characters: the size falls inside one.
-    const long = `y${"é".repeat(PART_MAX_BYTES / 2)}`;
+    const long = `y${"é".repeat(PART_MAX_BYTES / 2 + 1)}`;
     parts.add(bytes(`${"x".repeat(PART_BYTES)}\n${long}`));
     const [first, second, third] = parts.parts;
     expect(first?.bytes).toBe(PART_BYTES + 1);
     // Never inside a character: each part reads whole.
-    expect(second?.bytes).toBe(PART_MAX_BYTES - 1);
+    expect(second?.bytes).toBe(PART_MAX_BYTES + 1);
     expect(third?.bytes).toBe(2);
     expect(texts(parts)).toEqual([`${"x".repeat(PART_BYTES)}\n`, long.slice(0, -1), "é"]);
   });
@@ -65,9 +65,27 @@ describe("parts of a kept output", () => {
     const all = `FIRST-LINE\r\n${"x".repeat(1_920_000)}\r\nLAST-LINE\r\n`;
     parts.add(bytes(all));
     expect(parts.parts.length).toBeGreaterThan(1);
-    for (const part of parts.parts) expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS);
+    for (const part of parts.parts) {
+      expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS + MAX_SCREEN_ROWS);
+    }
     expect(texts(parts).join("")).toBe(all);
     expect(texts(parts)[0]?.startsWith("FIRST-LINE\r\n")).toBe(true);
+  });
+
+  it("count the cells a repeat draws, and end between characters", () => {
+    const parts = new Parts();
+    parts.add({ kind: "begin", cols: 32, rows: 4 });
+    // Each group draws 128 cells: 60,000 rows at 32 columns.
+    const all = `FIRST\r\n${"x\u001b[127b".repeat(15_000)}\r\nLAST\r\n`;
+    parts.add(bytes(all));
+    expect(parts.parts.length).toBeGreaterThan(1);
+    for (const part of parts.parts) {
+      expect(part.rows).toBeLessThanOrEqual(PART_MAX_ROWS + MAX_SCREEN_ROWS);
+    }
+    expect(parts.parts.reduce((sum, part) => sum + part.rows, 0)).toBeGreaterThan(59_000);
+    expect(texts(parts).join("")).toBe(all);
+    // Not between a character and the repeat that draws it again.
+    expect(texts(parts)[1]?.startsWith("x\u001b[127b")).toBe(true);
   });
 
   it("count wide characters and escapes high, never low", () => {

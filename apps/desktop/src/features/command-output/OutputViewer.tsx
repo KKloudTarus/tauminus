@@ -35,7 +35,7 @@ import {
   SessionCommandError,
 } from "@/ipc/index.ts";
 
-import { Parts, partText } from "./pages.ts";
+import { MAX_SCREEN_ROWS, Parts, partText } from "./pages.ts";
 import { type OutputRecord, RecordReader, omissionText, sizeText } from "./records.ts";
 import "./output-viewer.css";
 
@@ -142,7 +142,10 @@ export function OutputViewer({
     term.open(element);
     // As many rows as the dialog has room for; the lines above scroll.
     const fit = (rows: number) =>
-      Math.max(4, Math.min(rows, Math.floor((window.innerHeight * 0.55) / ROW_PX)));
+      Math.max(
+        4,
+        Math.min(rows, MAX_SCREEN_ROWS, Math.floor((window.innerHeight * 0.55) / ROW_PX)),
+      );
     const reader = new RecordReader();
     const pager = new Parts();
     parts.current = pager;

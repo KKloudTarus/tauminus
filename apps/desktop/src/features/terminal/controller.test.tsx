@@ -147,7 +147,11 @@ describe("TerminalController with TerminalView", () => {
   )(
     "keeps the last $spec.kind command when exit overtakes its output (newline $newline)",
     async ({ spec, newline }) => {
-      const record = vi.fn<(entry: RecordedCommand) => void>();
+      // The history keeps the command's full output when its mark claims it.
+      const kept = { id: "c".repeat(32), bytes: 5, cut: false, kept: true };
+      const record = vi.fn((entry: RecordedCommand) =>
+        entry.mark ? Promise.resolve(kept) : undefined,
+      );
       const { sessions, controller } = setup({ spec, beginRecord: () => record });
       await mount(controller);
       sessions.resolveOpen();
@@ -177,9 +181,13 @@ describe("TerminalController with TerminalView", () => {
             command: "make",
             output: "first\n" + line,
             exit: 3,
+            // Claimed once, by its number and the status its end carried.
+            mark: { ordinal: 1, exit: 3 },
           }),
         ),
       );
+      await vi.waitFor(() => expect(controller.outputTarget?.fullOutput).toEqual(kept));
+      expect(record).toHaveBeenCalledOnce();
     },
   );
 

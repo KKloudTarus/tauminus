@@ -196,10 +196,17 @@ it("draws output before a resize at the width it ran at", async () => {
   const rows = () => [
     ...(screen.container.ownerDocument.querySelector(".xterm-rows")?.children ?? []),
   ];
+  // The first part is drawn at 100 columns: the X at column 50, where at
+  // 20 it would sit at the end of the first row.
+  await expect.element(page.getByText(/part 1 of 2$/u)).toBeVisible();
+  await expect.poll(() => rows()[0]?.textContent?.indexOf("X")).toBe(49);
+  expect(rows().some((row) => row.textContent?.includes("after"))).toBe(false);
+  // The new width starts the next part, drawn at it.
+  await page.getByRole("button", { name: "Later part" }).click();
+  await expect.element(page.getByText(/part 2 of 2$/u)).toBeVisible();
   await expect.poll(() => rows().some((row) => row.textContent?.includes("after"))).toBe(true);
-  // Drawn at 100 columns, the X lies past the 20 the pane narrowed to;
-  // drawn at 20, it would sit at the end of the first row.
-  expect(rows()[0]?.textContent).not.toContain("X");
+  expect(rows().every((row) => (row.textContent ?? "").trimEnd().length <= 20)).toBe(true);
+  expect(rows().some((row) => row.textContent?.includes("X"))).toBe(false);
 });
 
 /** A whole output of `text`, drawn at `cols`, as records in pieces of the size a channel sends. */
@@ -248,6 +255,23 @@ it("keeps the first line of a line that wraps past the scrollback in a narrow pa
   await field.fill("first-line");
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST-LINE");
+  expect(said()).not.toBe("No match");
+});
+
+it("keeps the first line when repeats wrap it past the scrollback in a narrow pane", async () => {
+  // Each group draws 128 cells: at 32 columns, 60,000 rows with no line end.
+  const rows = await viewing(
+    recordsOf(`FIRST\r\n${"x\u001b[127b".repeat(15_000)}\r\nLAST-LINE\r\n`, 32),
+  );
+  const field = page.getByRole("searchbox", { name: "Find in output" });
+  await expect.element(field).toHaveFocus();
+  await expect.poll(rows).toContain("FIRST");
+  await field.fill("last-line");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("LAST-LINE");
+  await field.fill("first");
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(rows).toContain("FIRST");
   expect(said()).not.toBe("No match");
 });
 
