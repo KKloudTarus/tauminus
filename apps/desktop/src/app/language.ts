@@ -47,8 +47,6 @@ const vietnamese: Readonly<Record<string, string>> = {
   "Used for menus, labels and dialogs. Separate from the terminal font.":
     "Phông chữ dùng cho menu, nhãn và hộp thoại. Phông chữ dòng lệnh được đặt riêng.",
   "Interface text size": "Cỡ chữ giao diện",
-  "Scales interface text. Terminal size is set under Terminal.":
-    "Thay đổi cỡ chữ giao diện. Cỡ chữ dòng lệnh được đặt trong mục Dòng lệnh.",
   Small: "Nhỏ",
   Default: "Mặc định",
   Large: "Lớn",
@@ -57,14 +55,9 @@ const vietnamese: Readonly<Record<string, string>> = {
     "Chiều cao của hàng và nút điều khiển trong danh sách, thẻ và menu.",
   Compact: "Thu gọn",
   Comfortable: "Rộng rãi",
-  "Reduced motion": "Giảm chuyển động",
-  "System follows the OS accessibility setting.":
-    "Chọn Hệ thống để dùng cài đặt trợ năng của hệ điều hành.",
   Reduce: "Giảm",
   "Full motion": "Đầy đủ",
   "Show repository avatars": "Hiện ảnh đại diện của kho mã",
-  "Shows the GitHub owner's avatar on a project. Tauminus fetches it, so GitHub learns which owners you work with.":
-    "Hiện ảnh đại diện của chủ kho GitHub trên dự án. Khi Tauminus tải ảnh, GitHub biết bạn làm việc với những chủ kho nào.",
   "Applies now": "Có hiệu lực ngay",
   "Applies after Apply": "Có hiệu lực khi nhấn Áp dụng",
   "Applies in new sessions": "Có hiệu lực trong phiên mới",

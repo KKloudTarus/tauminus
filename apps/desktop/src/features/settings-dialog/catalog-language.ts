@@ -6,6 +6,18 @@ import type { Entry } from "./catalog.ts";
 import { groupLabel } from "./search.ts";
 
 const entries: Readonly<Record<string, readonly [string, string]>> = {
+  "appearance.uiSize": [
+    "Cỡ chữ giao diện",
+    "Thay đổi cỡ chữ giao diện. Cỡ chữ dòng lệnh được đặt trong mục Dòng lệnh.",
+  ],
+  "appearance.avatars": [
+    "Hiện ảnh đại diện của kho mã",
+    "Tải ảnh đại diện từ GitHub, nên GitHub biết bạn làm việc với những tổ chức nào.",
+  ],
+  "appearance.motion": [
+    "Giảm chuyển động",
+    "Chọn Hệ thống để dùng cài đặt trợ năng của hệ điều hành.",
+  ],
   "notify.input": ["Cần phản hồi", "Tác nhân đặt câu hỏi hoặc yêu cầu quyền."],
   "notify.completed": ["Hoàn thành", "Tác nhân hoàn thành nhiệm vụ."],
   "notify.failed": ["Thất bại", "Tác nhân xác nhận nhiệm vụ thất bại."],
