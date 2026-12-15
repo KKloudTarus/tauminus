@@ -1262,15 +1262,38 @@ pub(super) fn framed<'a>(text: &'a str, token: &str) -> Option<impl Iterator<Ite
     (closed && !inside.contains(&begin.as_str())).then(|| inside.into_iter())
 }
 
+/// The read's text, decoded a line at a time. A line that is not UTF-8 fails the read,
+/// except a record of an optional agent CLI (its path or link target on a file system that
+/// allows any bytes): that line is left out, and its CLI just goes without it.
+fn readable(bytes: &[u8]) -> Option<String> {
+    const OPTIONAL: [&[u8]; 6] = [
+        b"inspected\t",
+        b"target\t",
+        b"claude\t",
+        b"codex\t",
+        b"opencode\t",
+        b"gemini\t",
+    ];
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(line) => text.push_str(line),
+            Err(_) if OPTIONAL.iter().any(|kind| line.starts_with(kind)) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(text)
+}
+
 /// Reads the output of [`script`]. Any line outside the records above, a repeated fact, or a
 /// missing account fails the read (`None`).
 pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
     if bytes.len() > FACTS_CAP {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = readable(bytes)?;
     let mut draft = Draft::default();
-    for (i, line) in framed(text, token)?.enumerate() {
+    for (i, line) in framed(&text, token)?.enumerate() {
         if i >= MAX_LINES {
             return None;
         }
@@ -1917,6 +1940,33 @@ mod tests {
         assert!(parse(format!("{base}{many}").as_bytes()).is_none());
         assert!(parse(&vec![b'x'; FACTS_CAP + 1]).is_none());
         assert!(parse(b"\xff\xfe").is_none());
+        // An install fact that is not UTF-8 still fails the read, byte for byte.
+        let mut bad = b"tauminus-begin \n".to_vec();
+        bad.extend_from_slice(base.as_bytes());
+        bad.extend_from_slice(b"manager\tapt-get\t/usr/bin/apt-g\xe9t\ntauminus-end \n");
+        assert!(super::parse(&bad, "").is_none());
+    }
+
+    #[test]
+    fn an_optional_cli_record_that_is_not_utf8_is_left_out_and_the_rest_read() {
+        // `/opt/caf\xe9/claude`: one Latin-1 byte, a name Linux allows.
+        let base = "uid\t1\t\nuser\tme\t\nos\tLinux\t\nsudo\tno\t\ntmux\t/usr/bin/tmux\towned\n";
+        // Framed here, not through the lossy test helper, so the raw byte reaches the parser.
+        let mut bytes = b"tauminus-begin \n".to_vec();
+        bytes.extend_from_slice(base.as_bytes());
+        bytes.extend_from_slice(b"inspected\tclaude\t/usr/local/bin/claude\n");
+        bytes.extend_from_slice(b"target\tclaude\t/opt/caf\xe9/claude\n");
+        bytes.extend_from_slice(b"codex\t/opt/x\xe9/codex\tNode package\n");
+        bytes.extend_from_slice(b"tauminus-end \n");
+        let parsed = super::parse(&bytes, "").expect("the install facts are still read");
+        assert_eq!(parsed.uid, 1);
+        assert_eq!(parsed.tmux.len(), 1);
+        assert_eq!(
+            parsed.agent_inspected.get("claude").map(String::as_str),
+            Some("/usr/local/bin/claude")
+        );
+        assert!(!parsed.agent_targets.contains_key("claude"));
+        assert!(!parsed.agent_sources.contains_key("codex"));
     }
 
     #[test]
