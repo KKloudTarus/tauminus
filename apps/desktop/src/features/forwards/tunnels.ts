@@ -37,8 +37,11 @@ export function tunnelUrl(rule: ForwardSpec, state?: ForwardState) {
   if (shape.kind === "dynamic" || (shape.kind === "remote" && !opensToNetwork(shape.bind)))
     return undefined;
   if (shape.kind === "remote" && isWildcard(shape.bind)) return undefined;
-  // A wildcard listener on this device also listens on loopback.
-  const host = isLocal(shape.bind) || isWildcard(shape.bind) ? "localhost" : shape.bind;
+  // `0.0.0.0` and `::` each bind one address family, and another rule may
+  // hold the same port in the other family, so name that family's loopback.
+  if (["0.0.0.0", "::"].includes(shape.bind)) return deviceAddress(shape.bind, state.port);
+  // `any` listens on both families, which include loopback.
+  const host = isLocal(shape.bind) || shape.bind === "any" ? "localhost" : shape.bind;
   return "http://" + endpoint(host, state.port);
 }
 

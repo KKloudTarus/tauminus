@@ -41,8 +41,8 @@ describe("tunnelUrl", () => {
     ["127.0.0.1", "http://localhost:8080"],
     ["::1", "http://localhost:8080"],
     ["any", "http://localhost:8080"],
-    ["0.0.0.0", "http://localhost:8080"],
-    ["::", "http://localhost:8080"],
+    ["0.0.0.0", "http://127.0.0.1:8080"],
+    ["::", "http://[::1]:8080"],
     ["192.168.1.20", "http://192.168.1.20:8080"],
     ["fd00::20", "http://[fd00::20]:8080"],
   ])("copies a reachable URL for a local rule bound to %s", (bind, url) => {
