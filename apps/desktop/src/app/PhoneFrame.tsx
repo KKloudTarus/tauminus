@@ -127,7 +127,11 @@ export function PhoneFrame({
             <button
               key={name}
               type="button"
-              aria-label={count ? `${t("Agents")}, ${count} ${t("need input")}` : t(name)}
+              aria-label={
+                count
+                  ? `${t("Agents")}, ${count} ${t(count === 1 ? "needs input" : "need input")}`
+                  : t(name)
+              }
               aria-current={active === name ? "page" : undefined}
               onClick={() => onNavigate(name)}
             >
