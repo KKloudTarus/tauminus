@@ -13,6 +13,7 @@ pub mod agents;
 pub mod avatars;
 pub mod clipboard;
 pub mod cloud;
+pub mod command_outputs;
 mod connections;
 pub mod copy;
 pub mod diff_notes;
@@ -105,7 +106,7 @@ pub use serial::SerialSessions;
 pub use session::{
     DeviceAccess, DeviceAuthorizer, DeviceSession, DeviceSessionError, RECENT_OUTPUT, ScreenFrame,
     ScreenSnapshot, SessionConfig, SessionError, SessionLease, SessionManager, SessionSlot,
-    TapKind,
+    TapKind, TapMaker,
 };
 pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};
 pub use ssh::{SshOpenError, SshSessions};
