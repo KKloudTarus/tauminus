@@ -1535,8 +1535,6 @@ pub fn run() -> anyhow::Result<()> {
     // First, as the plugin asks: a second launch hands over to this process and
     // exits before it opens state.db, which only one process may hold.
     let app = ipc_bounds::configure(lifecycle::single_instance(tauri::Builder::default()));
-    #[cfg(target_os = "android")]
-    let app = app.plugin(tauri_plugin_picked_document::init());
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]

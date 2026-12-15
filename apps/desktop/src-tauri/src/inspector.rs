@@ -31,23 +31,12 @@ pub(crate) fn pick_upload_file<R: tauri::Runtime>(
         .blocking_pick_file()
 }
 
-fn open_upload_selection<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+/// Opens the picked file. An Android document-provider URI has no local
+/// path: the Android entry point (#990) will open it through
+/// `tauri-plugin-picked-document`, which no shell registers yet.
+fn open_upload_selection(
     selection: tauri_plugin_dialog::FilePath,
 ) -> Result<(std::fs::File, String), CommandError> {
-    #[cfg(target_os = "android")]
-    if let tauri_plugin_dialog::FilePath::Url(uri) = &selection
-        && uri.scheme() == "content"
-    {
-        return tauri_plugin_picked_document::open(
-            app,
-            uri.as_str(),
-            tauminus_app::Files::AGENT_UPLOAD_LIMIT,
-        )
-        .map_err(unavailable);
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
     let path = selection
         .into_path()
         .map_err(|_| unavailable("The selected file has no local path."))?;
@@ -84,9 +73,7 @@ pub(crate) async fn agent_upload_file<R: tauri::Runtime>(
     let picker = app.clone();
     let source = tauri::async_runtime::spawn_blocking(move || {
         let pick = picker.state::<AgentUploadPicker<R>>();
-        pick(&picker)
-            .map(|selection| open_upload_selection(&picker, selection))
-            .transpose()
+        pick(&picker).map(open_upload_selection).transpose()
     })
     .await
     .map_err(|e| unavailable(e.to_string()))??;

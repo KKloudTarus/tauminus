@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Opens the exact Android document selected in the native file picker.
+//!
+//! No shell registers this plugin yet. The desktop shell has no Android
+//! entry point; the one tracked in #990 will register it and route content
+//! URIs from the upload picker here.
 
 #![cfg(target_os = "android")]
 
