@@ -5,7 +5,7 @@
 //! `UserPromptSubmit` hooks.
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+use tauminus_app::{PromptDigest, PromptDigester};
 
 #[derive(Clone)]
 pub(super) struct Receipt {
@@ -34,6 +36,8 @@ pub(super) struct Stop {
 struct Start {
     conversation: String,
     prompt: Option<String>,
+    // The digest of the prompt's text, never the text.
+    text: Option<PromptDigest>,
     cwd: PathBuf,
     transcript: PathBuf,
 }
@@ -50,19 +54,14 @@ struct Receipts {
     latest: Option<Receipt>,
     // A replay may arrive during any later submission on this socket.
     seen: HashMap<String, [u8; 32]>,
-    // Prompts the CLI reported starting, and the latest of them while it
-    // runs. Only its own Stop or a later start ends an identified turn.
-    started: HashSet<String>,
-    current: Option<String>,
 }
 
 impl Receipts {
+    // `ChatInput` pairs starts and Stops by prompt id.
     fn start(&mut self, value: Option<Start>, expected: &str, input: &tauminus_app::ChatInput) {
         let Some(value) = value else {
-            // An unread start is the latest start. Only a Stop for a prompt
-            // the CLI never identified can end it.
-            self.current = None;
-            input.prompt_started();
+            // An unread start is still a start, without an id or a text.
+            input.prompt_started(None, None);
             return;
         };
         if value.conversation != expected
@@ -72,19 +71,7 @@ impl Receipts {
         {
             input.invalidate_raw_turn();
         }
-        if let Some(prompt) = &value.prompt {
-            // A replayed start reports no new turn.
-            if self.started.contains(prompt) {
-                return;
-            }
-            if self.started.len() >= 65_536 {
-                input.invalidate_raw_turn();
-                return;
-            }
-            self.started.insert(prompt.clone());
-        }
-        self.current = value.prompt;
-        input.prompt_started();
+        input.prompt_started(value.prompt.as_deref(), value.text);
     }
 
     fn record(&mut self, mut value: Receipt, expected: &str, input: &tauminus_app::ChatInput) {
@@ -124,21 +111,8 @@ impl Receipts {
         if self.handoff.len() <= tauminus_app::CHAT_TURN_LIMIT {
             self.handoff.push(value.clone());
         }
-        // The CLI runs one turn at a time. A Stop ends the latest turn only
-        // when it names that turn's prompt, or when neither that turn nor
-        // this Stop's prompt was identified. Otherwise it ends an earlier
-        // turn, whose Stop arrived after a later start.
-        let latest = match &self.current {
-            Some(current) => current == &value.prompt,
-            None => !self.started.contains(&value.prompt),
-        };
+        input.prompt_stopped(&value.prompt);
         self.latest = Some(value);
-        if latest {
-            self.current = None;
-            input.acknowledge();
-        } else {
-            input.acknowledge_earlier();
-        }
     }
 }
 
@@ -242,6 +216,7 @@ struct Event {
     hook_event_name: String,
     session_id: String,
     prompt_id: Option<String>,
+    prompt: Option<String>,
     cwd: PathBuf,
     transcript_path: PathBuf,
     last_assistant_message: Option<String>,
@@ -249,14 +224,140 @@ struct Event {
 
 const BODY_LIMIT: usize = 128 * 1024;
 
+// Stands for the content of a string left out, before the index of its digest,
+// as parsed and as written in JSON.
+const LEFT_OUT: &str = "\u{0}long:";
+const LEFT_OUT_JSON: &str = "\\u0000long:";
+
+enum Escape {
+    Start,
+    Unit { value: u16, digits: u8 },
+}
+
+// The content of the open string, decoded as it is read, so a string left
+// out still has its digest.
+#[derive(Default)]
+struct Decoded {
+    digester: PromptDigester,
+    // An unfinished UTF-8 scalar.
+    utf8: Vec<u8>,
+    escape: Option<Escape>,
+    // A high surrogate waiting for its low half.
+    high: Option<u16>,
+    broken: bool,
+}
+
+impl Decoded {
+    fn push(&mut self, byte: u8) {
+        if self.broken {
+            return;
+        }
+        match self.escape.take() {
+            Some(Escape::Start) => {
+                let ch = match byte {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{8}',
+                    b'f' => '\u{c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        self.escape = Some(Escape::Unit {
+                            value: 0,
+                            digits: 0,
+                        });
+                        return;
+                    }
+                    _ => {
+                        self.broken = true;
+                        return;
+                    }
+                };
+                self.scalar(ch);
+            }
+            Some(Escape::Unit { value, digits }) => {
+                let Some(digit) = char::from(byte)
+                    .to_digit(16)
+                    .and_then(|d| u16::try_from(d).ok())
+                else {
+                    self.broken = true;
+                    return;
+                };
+                let value = value << 4 | digit;
+                if digits < 3 {
+                    self.escape = Some(Escape::Unit {
+                        value,
+                        digits: digits + 1,
+                    });
+                } else {
+                    self.unit(value);
+                }
+            }
+            None if byte == b'\\' => self.escape = Some(Escape::Start),
+            None => {
+                self.utf8.push(byte);
+                match std::str::from_utf8(&self.utf8) {
+                    Ok(text) => {
+                        let ch = text.chars().next();
+                        self.utf8.clear();
+                        if let Some(ch) = ch {
+                            self.scalar(ch);
+                        }
+                    }
+                    Err(error) if error.error_len().is_none() && self.utf8.len() < 4 => {}
+                    Err(_) => self.broken = true,
+                }
+            }
+        }
+    }
+
+    fn unit(&mut self, unit: u16) {
+        match (self.high.take(), unit) {
+            (Some(high), 0xdc00..=0xdfff) => {
+                let scalar =
+                    0x10000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(unit) - 0xdc00);
+                match char::from_u32(scalar) {
+                    Some(ch) => self.digester.push(ch),
+                    None => self.broken = true,
+                }
+            }
+            (None, 0xd800..=0xdbff) => self.high = Some(unit),
+            (Some(_), _) | (None, 0xdc00..=0xdfff) => self.broken = true,
+            (None, _) => match char::from_u32(u32::from(unit)) {
+                Some(ch) => self.scalar(ch),
+                None => self.broken = true,
+            },
+        }
+    }
+
+    fn scalar(&mut self, ch: char) {
+        if self.high.is_some() {
+            self.broken = true;
+        } else {
+            self.digester.push(ch);
+        }
+    }
+
+    fn finish(self) -> Option<PromptDigest> {
+        (!self.broken && self.utf8.is_empty() && self.escape.is_none() && self.high.is_none())
+            .then(|| self.digester.finish())
+    }
+}
+
 // Copies a JSON document, leaving out the content of every string longer than
-// `LONG` bytes. The document stays valid, at most `BODY_LIMIT` bytes.
+// `LONG` bytes. Its place keeps an index into the digests of those strings.
+// The document stays valid. An open string may pass `BODY_LIMIT` by up to
+// `LONG` bytes until it is left out.
 #[derive(Default)]
 struct ShortStrings {
     json: Vec<u8>,
     // Where the open string's content starts, and whether it is left out.
     string: Option<(usize, bool)>,
     escaped: bool,
+    decoded: Decoded,
+    left_out: Vec<Option<PromptDigest>>,
 }
 
 impl ShortStrings {
@@ -264,31 +365,83 @@ impl ShortStrings {
 
     fn push(&mut self, bytes: &[u8]) -> Option<()> {
         for &byte in bytes {
-            let Some((start, left_out)) = &mut self.string else {
-                if byte == b'"' {
-                    self.string = Some((self.json.len() + 1, false));
-                }
-                self.json.push(byte);
-                continue;
-            };
-            let closes = !self.escaped && byte == b'"';
-            self.escaped = !self.escaped && byte == b'\\';
-            if closes {
-                self.string = None;
-                self.json.push(byte);
-            } else if !*left_out {
-                self.json.push(byte);
-                if self.json.len() - *start > Self::LONG {
-                    self.json.truncate(*start);
-                    *left_out = true;
-                }
-            }
-            if self.json.len() > BODY_LIMIT {
+            self.push_byte(byte);
+            // Every byte counts, inside a string or not, and so does a
+            // left-out string's marker.
+            if self.json.len() > BODY_LIMIT + Self::LONG {
                 return None;
             }
         }
-        (self.json.len() <= BODY_LIMIT).then_some(())
+        Some(())
     }
+
+    fn push_byte(&mut self, byte: u8) {
+        let Some((start, left_out)) = &mut self.string else {
+            if byte == b'"' {
+                self.string = Some((self.json.len() + 1, false));
+                self.decoded = Decoded::default();
+            }
+            self.json.push(byte);
+            return;
+        };
+        let closes = !self.escaped && byte == b'"';
+        self.escaped = !self.escaped && byte == b'\\';
+        if closes {
+            if *left_out {
+                let index = self.left_out.len();
+                self.left_out
+                    .push(std::mem::take(&mut self.decoded).finish());
+                self.json
+                    .extend_from_slice(format!("{LEFT_OUT_JSON}{index}").as_bytes());
+            }
+            self.string = None;
+            self.json.push(byte);
+            return;
+        }
+        self.decoded.push(byte);
+        if !*left_out {
+            self.json.push(byte);
+            if self.json.len() - *start > Self::LONG {
+                self.json.truncate(*start);
+                *left_out = true;
+            }
+        }
+    }
+
+    fn finish(self) -> Option<(Vec<u8>, Vec<Option<PromptDigest>>)> {
+        (self.string.is_none() && self.json.len() <= BODY_LIMIT)
+            .then_some((self.json, self.left_out))
+    }
+}
+
+// A start's prompt can be any size, and its start needs only the short
+// fields and the prompt's digest. A Stop's body is read whole.
+async fn read_body(
+    io: &mut BufReader<&mut UnixStream>,
+    length: usize,
+    start: bool,
+) -> Option<(Vec<u8>, Vec<Option<PromptDigest>>)> {
+    if !start {
+        if length > BODY_LIMIT {
+            return None;
+        }
+        let mut bytes = vec![0; length];
+        io.read_exact(&mut bytes).await.ok()?;
+        return Some((bytes, Vec::new()));
+    }
+    let mut body = io.take(u64::try_from(length).ok()?);
+    let mut short = ShortStrings::default();
+    let mut chunk = vec![0; 16 * 1024];
+    let mut read = 0;
+    while read < length {
+        let count = body.read(&mut chunk).await.ok()?;
+        if count == 0 {
+            return None;
+        }
+        short.push(&chunk[..count])?;
+        read += count;
+    }
+    short.finish()
 }
 
 // Sets `start` once an authenticated helper has begun a start report.
@@ -341,30 +494,9 @@ async fn receive(stream: &mut UnixStream, curl: &File, start: &mut bool) -> Opti
     if head != "\r\n" {
         return None;
     }
-    let bytes = if *start {
-        // The prompt can be any size. Its start needs only the short fields.
-        let mut body = (&mut io).take(u64::try_from(length).ok()?);
-        let mut short = ShortStrings::default();
-        let mut chunk = vec![0; 16 * 1024];
-        let mut read = 0;
-        while read < length {
-            let count = body.read(&mut chunk).await.ok()?;
-            if count == 0 {
-                return None;
-            }
-            short.push(&chunk[..count])?;
-            read += count;
-        }
-        short.json
-    } else {
-        if length > BODY_LIMIT {
-            return None;
-        }
-        let mut bytes = vec![0; length];
-        io.read_exact(&mut bytes).await.ok()?;
-        bytes
-    };
+    let (bytes, left_out) = read_body(&mut io, length, *start).await?;
     let e: Event = serde_json::from_slice(&bytes).ok()?;
+    let text = prompt_text(e.prompt.as_deref(), &left_out);
     if !tauminus_agents::launch::is_conversation_uuid(&e.session_id)
         || (e.hook_event_name == "Stop") == *start
     {
@@ -377,6 +509,7 @@ async fn receive(stream: &mut UnixStream, curl: &File, start: &mut bool) -> Opti
         "UserPromptSubmit" => Some(Hook::Start(Some(Start {
             conversation: e.session_id,
             prompt,
+            text,
             cwd: e.cwd,
             transcript: e.transcript_path,
         }))),
@@ -395,6 +528,18 @@ async fn receive(stream: &mut UnixStream, curl: &File, start: &mut bool) -> Opti
     }
 }
 
+// The digest of a start's prompt text, if it could be read.
+fn prompt_text(prompt: Option<&str>, left_out: &[Option<PromptDigest>]) -> Option<PromptDigest> {
+    let prompt = prompt?;
+    match prompt.strip_prefix(LEFT_OUT) {
+        Some(index) => left_out
+            .get(index.parse::<usize>().ok()?)
+            .copied()
+            .flatten(),
+        None => Some(PromptDigester::digest(prompt.chars())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +552,7 @@ mod tests {
         Start {
             conversation: CONVERSATION.into(),
             prompt: prompt.map(Into::into),
+            text: None,
             cwd: "/project".into(),
             transcript: "/transcript.jsonl".into(),
         }
@@ -423,30 +569,48 @@ mod tests {
         }
     }
 
+    const THIRD: &str = "2a7d4c1b-9e8f-4a3b-8c6d-5e4f3a2b1c33";
+
     #[test]
     fn a_late_stop_never_ends_a_later_turn() {
-        // Either start may have no prompt id. The later one may also be
-        // unread. Two starts without ids cannot be told apart.
+        // Either start may have no prompt id, and the later one may be unread.
         let later = || [Some(start(Some(SECOND))), Some(start(None)), None];
         for first in [Some(FIRST), None] {
             for (index, later) in later().into_iter().enumerate() {
-                if first.is_none() && index > 0 {
-                    continue;
-                }
                 let input = tauminus_app::ChatInput::default();
                 let mut receipts = Receipts::default();
                 receipts.start(Some(start(first)), CONVERSATION, &input);
                 receipts.start(later, CONVERSATION, &input);
                 receipts.record(stop(FIRST), CONVERSATION, &input);
                 assert!(input.raw_turn().is_none(), "{first:?} {index}");
-                // A replayed start for the first prompt reports no new turn.
                 if first.is_some() {
+                    // A replayed start for the first prompt reports no new turn.
                     receipts.start(Some(start(first)), CONVERSATION, &input);
                 }
+                // A duplicated Stop settles nothing more.
+                receipts.record(stop(FIRST), CONVERSATION, &input);
+                assert!(input.raw_turn().is_none(), "{first:?} {index}");
                 receipts.record(stop(SECOND), CONVERSATION, &input);
                 assert!(input.raw_turn().is_some(), "{first:?} {index}");
             }
         }
+    }
+
+    #[test]
+    fn a_late_stop_for_a_start_without_an_id_never_settles_a_later_prompt() {
+        // A without an id, B with one, B stops, C starts, then A's late Stop
+        // arrives. `chat_input::turn_tests` covers C's Enter before its start.
+        let input = tauminus_app::ChatInput::default();
+        let mut receipts = Receipts::default();
+        receipts.start(Some(start(None)), CONVERSATION, &input);
+        receipts.start(Some(start(Some(SECOND))), CONVERSATION, &input);
+        receipts.record(stop(SECOND), CONVERSATION, &input);
+        assert!(input.raw_turn().is_some());
+        receipts.start(Some(start(Some(THIRD))), CONVERSATION, &input);
+        receipts.record(stop(FIRST), CONVERSATION, &input);
+        assert!(input.raw_turn().is_none(), "C is still running");
+        receipts.record(stop(THIRD), CONVERSATION, &input);
+        assert!(input.raw_turn().is_some());
     }
 
     #[test]
@@ -477,13 +641,57 @@ mod tests {
         for chunk in event.as_bytes().chunks(4093) {
             short.push(chunk).unwrap();
         }
-        assert!(short.json.len() < 1024);
-        let event: Event = serde_json::from_slice(&short.json).unwrap();
+        let (json, left_out) = short.finish().unwrap();
+        assert!(json.len() < 1024);
+        let event: Event = serde_json::from_slice(&json).unwrap();
         assert_eq!(event.prompt_id.as_deref(), Some(FIRST));
         assert_eq!(event.cwd, PathBuf::from("/project"));
+        // The prompt left out keeps the digest of its decoded text.
+        assert_eq!(
+            prompt_text(event.prompt.as_deref(), &left_out),
+            Some(PromptDigester::digest(prompt.chars()))
+        );
+        // A long string after nearly BODY_LIMIT of short ones is left out.
+        let near = vec!["y".repeat(1024); 120];
+        let fits = serde_json::to_string(&(near, "z".repeat(BODY_LIMIT))).unwrap();
+        let mut short = ShortStrings::default();
+        short.push(fits.as_bytes()).unwrap();
+        assert!(short.finish().is_some());
         // Too many short strings still exceed the limit.
         let many = serde_json::to_string(&vec!["y".repeat(1024); 256]).unwrap();
         assert!(ShortStrings::default().push(many.as_bytes()).is_none());
+        // So do bytes outside strings, and the markers of left-out strings.
+        let mut digits = b"[".to_vec();
+        digits.extend_from_slice(&b"1,".repeat(BODY_LIMIT));
+        assert!(ShortStrings::default().push(&digits).is_none());
+        let long = format!("\"{}\",", "x".repeat(ShortStrings::LONG + 1));
+        let mut short = ShortStrings::default();
+        let bounded = (0..20_000).try_for_each(|_| short.push(long.as_bytes()));
+        assert!(bounded.is_none());
+        assert!(short.json.len() <= BODY_LIMIT + ShortStrings::LONG + LEFT_OUT_JSON.len() + 8);
+    }
+
+    #[test]
+    fn a_left_out_prompt_keeps_the_digest_of_its_decoded_text() {
+        // Escapes decode as JSON defines them. A lone surrogate is no text.
+        let long = "x".repeat(ShortStrings::LONG);
+        for (escaped, text) in [
+            (r"\ud83d\ude00\u00e9\n\t\/", Some("😀é\n\t/")),
+            (r"\ud83d", None),
+            (r"\ude00x", None),
+        ] {
+            let body = format!(r#"{{"prompt":"{long}{escaped}","n":1}}"#);
+            let mut short = ShortStrings::default();
+            short.push(body.as_bytes()).unwrap();
+            let (json, left_out) = short.finish().unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(value["n"], 1);
+            assert_eq!(
+                prompt_text(value["prompt"].as_str(), &left_out),
+                text.map(|text| PromptDigester::digest(long.chars().chain(text.chars()))),
+                "{escaped}"
+            );
+        }
     }
 
     #[test]

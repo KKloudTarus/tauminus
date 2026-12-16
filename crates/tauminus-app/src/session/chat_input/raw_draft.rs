@@ -7,6 +7,9 @@ use icu_properties::props::{
 use icu_properties::{CodePointMapData, CodePointSetData};
 use tauminus_domain::TerminalSize;
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use super::prompt_digest::{PromptDigest, PromptDigester, blank};
 
 const DRAFT_WINDOW: usize = 8192;
 const PROMPT_COLUMNS: u16 = 4;
@@ -20,6 +23,20 @@ struct Paste {
     breaks: usize,
     after_cr: bool,
     collapsed: bool,
+}
+
+// Claude runs a slash command, a shell command, a memory note or its help
+// without a model turn, and may report no start for it.
+const COMMAND_SIGNS: [char; 4] = ['/', '!', '#', '?'];
+
+/// An Enter that may have submitted the draft.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Submitted {
+    /// The draft's digest, when the whole draft is known.
+    pub(super) digest: Option<PromptDigest>,
+    /// The draft certainly submitted a prompt the CLI starts a turn for, with
+    /// this very text.
+    pub(super) definite: bool,
 }
 
 fn has_text(symbols: &str) -> bool {
@@ -47,7 +64,7 @@ impl ClippedPrefix {
     }
 }
 
-// Keep editing boundaries and literal backslashes without storing the user's text.
+// Keep editing boundaries and literal backslashes apart from the user's text.
 // Representatives have the same Unicode grapheme-break properties as the input.
 fn edit_symbol(ch: char) -> char {
     use EastAsianWidth as W;
@@ -306,6 +323,14 @@ enum CursorState {
 #[derive(Clone, Default)]
 pub(super) struct RawDraft {
     symbols: String,
+    // The draft's text, one char for each symbol, kept only to digest a
+    // submitted draft.
+    text: Zeroizing<Vec<char>>,
+    // The draft holds pasted text, which the CLI may store differently.
+    pasted: bool,
+    // An Enter may have continued the draft or picked a file instead of
+    // submitting it, so the draft may still hold text from before it.
+    unsure: bool,
     cursor: usize,
     cursor_state: CursorState,
     left_edge: Option<ClippedPrefix>,
@@ -314,6 +339,7 @@ pub(super) struct RawDraft {
     bound: Option<Bound>,
     size: TerminalSize,
     submissions: u64,
+    submitted: Vec<Submitted>,
     application_cursor: bool,
     marker: usize,
     paste: Option<Paste>,
@@ -332,6 +358,94 @@ impl RawDraft {
             self.drop_tail();
         }
         self.size = size;
+    }
+
+    // An Enter that submits the draft. With the whole draft known and typed,
+    // the CLI's prompt has the same text: pasted text may be stored
+    // differently. If that text also starts no command, Enter certainly
+    // starts a turn for it. An `@` may pick a completion instead.
+    fn submit(&mut self) {
+        let exact = self.left_edge.is_none()
+            && self.right_nonblank.is_none()
+            && self.tail.is_none()
+            && self.bound.is_none()
+            && self.cursor_state == CursorState::Exact
+            && !self.unsure;
+        let mention = self.text.contains(&'@');
+        // Enter in the CLI's file menu picks a file and keeps the draft.
+        self.unsure = !exact || mention;
+        let known = exact && !self.pasted;
+        let definite = known
+            && !mention
+            && self
+                .text
+                .iter()
+                .find(|&&ch| !blank(ch))
+                .is_some_and(|first| !COMMAND_SIGNS.contains(first));
+        let digest = known.then(|| PromptDigester::digest(self.text.iter().copied()));
+        self.submissions += 1;
+        self.submitted.push(Submitted { digest, definite });
+        self.clear_symbols();
+    }
+
+    /// The Enters `keys` counted, in order.
+    pub(super) fn take_submitted(&mut self) -> Vec<Submitted> {
+        std::mem::take(&mut self.submitted)
+    }
+
+    /// Nothing was typed since an Enter that may have continued the draft,
+    /// so the CLI's empty input box would prove the whole draft empty.
+    pub(super) fn unsure_and_empty(&self) -> bool {
+        self.unsure
+            && self.symbols.is_empty()
+            && self.left_edge.is_none()
+            && self.right_nonblank.is_none()
+            && self.tail.is_none()
+            && self.bound.is_none()
+            && self.paste.is_none()
+            && self.marker == 0
+    }
+
+    /// The CLI's screen shows its input box empty, drawn after the last input.
+    pub(super) fn confirm_empty(&mut self) {
+        self.unsure = false;
+    }
+
+    fn chars_before(&self, at: usize) -> usize {
+        self.symbols[..at].chars().count()
+    }
+
+    fn clear_symbols(&mut self) {
+        self.symbols.clear();
+        self.text.zeroize();
+        self.pasted = false;
+    }
+
+    fn truncate_symbols(&mut self, at: usize) {
+        let chars = self.chars_before(at);
+        self.text[chars..].zeroize();
+        self.text.truncate(chars);
+        self.symbols.truncate(at);
+    }
+
+    fn drain_symbols(&mut self, range: std::ops::Range<usize>) {
+        let chars = self.chars_before(range.start)..self.chars_before(range.end);
+        self.text[chars.clone()].zeroize();
+        self.text.drain(chars);
+        self.symbols.drain(range);
+    }
+
+    fn push_symbol(&mut self, symbol: char, ch: char) {
+        self.symbols.push(symbol);
+        self.text.push(ch);
+    }
+
+    fn pop_symbol(&mut self) {
+        self.symbols.pop();
+        if let Some(ch) = self.text.last_mut() {
+            ch.zeroize();
+        }
+        self.text.pop();
     }
 
     pub(super) fn forget_prefix(&mut self) {
@@ -358,7 +472,7 @@ impl RawDraft {
     }
 
     fn lose_position(&mut self, nonblank: bool) {
-        self.symbols.clear();
+        self.clear_symbols();
         self.cursor = 0;
         self.cursor_state = CursorState::Exact;
         self.left_edge = Some(ClippedPrefix {
@@ -392,9 +506,20 @@ impl RawDraft {
             .iter()
             .all(|line| line.glyphs(&self.symbols).eq(first.glyphs(&self.symbols)))
         {
-            let text: String = first.glyphs(&self.symbols).collect();
-            self.symbols.truncate(tail.start);
-            self.symbols.push_str(&text);
+            let symbols: String = first.glyphs(&self.symbols).collect();
+            let text: Vec<char> = first
+                .parts
+                .iter()
+                .flat_map(|part| {
+                    self.text[self.chars_before(part.start)..self.chars_before(part.end)]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let text = Zeroizing::new(text);
+            self.truncate_symbols(tail.start);
+            self.symbols.push_str(&symbols);
+            self.text.extend_from_slice(&text);
             self.cursor = self.symbols.len();
             return;
         }
@@ -450,7 +575,7 @@ impl RawDraft {
     // A bound that reaches row 0 proves the line empty.
     fn settle_bound(&mut self, bound: Bound) {
         if bound.end.0 == 0 {
-            self.symbols.truncate(bound.start);
+            self.truncate_symbols(bound.start);
             self.cursor = self.symbols.len();
         } else {
             self.bound = Some(bound);
@@ -469,7 +594,7 @@ impl RawDraft {
     }
 
     // Typing moves the bound by the glyph's widest measure.
-    fn type_at_bound(&mut self, symbol: char) -> bool {
+    fn type_at_bound(&mut self, symbol: char, ch: char) -> bool {
         let Some(bound) = &mut self.bound else {
             return false;
         };
@@ -483,6 +608,7 @@ impl RawDraft {
             return false;
         }
         self.symbols.push(symbol);
+        self.text.push(ch);
         self.cursor = self.symbols.len();
         bound.typed.push((symbol, Some(bound.end)));
         bound.end = advance(bound.end, most, bound.width);
@@ -505,7 +631,7 @@ impl RawDraft {
         if let Some((symbol, Some(_))) = erased
             && self.symbols.ends_with(symbol)
         {
-            self.symbols.pop();
+            self.pop_symbol();
             self.cursor = self.symbols.len();
         }
         let (rows, used) = bound.end;
@@ -529,19 +655,18 @@ impl RawDraft {
             .is_some_and(|&(symbol, _)| symbol == '\\')
         {
             // A typed backslash continues the draft on a new line.
-            self.symbols.pop();
+            self.pop_symbol();
             let nonblank = self.left_edge.as_ref().is_some_and(|edge| edge.nonblank)
                 || has_text(&self.symbols);
-            self.symbols.clear();
+            self.clear_symbols();
             self.cursor = 0;
             self.left_edge = Some(ClippedPrefix {
                 nonblank,
                 line_columns: Some(0),
             });
             self.bound = None;
-        } else if self.nonblank() {
-            self.submissions += 1;
-            self.symbols.clear();
+        } else if self.unsure || self.nonblank() {
+            self.submit();
             self.cursor = 0;
             self.left_edge = None;
             self.right_nonblank = None;
@@ -600,7 +725,7 @@ impl RawDraft {
 
     // Typing after the line appends the glyph to every way it can be.
     // Representatives that can be measured never join an earlier cluster.
-    fn type_at_tail(&mut self, symbol: char) -> bool {
+    fn type_at_tail(&mut self, symbol: char, ch: char) -> bool {
         let Some(tail) = &self.tail else {
             return false;
         };
@@ -615,7 +740,7 @@ impl RawDraft {
         let Some(mut tail) = self.tail.take() else {
             return false;
         };
-        self.symbols.push(symbol);
+        self.push_symbol(symbol, ch);
         self.cursor = self.symbols.len();
         let mut ways = Ways::new();
         for line in std::mem::take(&mut tail.lines) {
@@ -681,7 +806,9 @@ impl RawDraft {
         let Some(tail) = &self.tail else {
             return;
         };
-        let prior = self.left_edge.as_ref().is_some_and(|edge| edge.nonblank)
+        // After an Enter that may have kept the draft, any line may submit.
+        let prior = self.unsure
+            || self.left_edge.as_ref().is_some_and(|edge| edge.nonblank)
             || has_text(&self.symbols[..tail.start]);
         let (mut submits, mut continues, mut stays) = (false, false, false);
         let mut continued_text = prior;
@@ -701,8 +828,7 @@ impl RawDraft {
             }
         }
         if submits {
-            self.submissions += 1;
-            self.symbols.clear();
+            self.submit();
             self.cursor = 0;
             self.left_edge = None;
             self.right_nonblank = None;
@@ -710,7 +836,7 @@ impl RawDraft {
         } else if continues && !stays {
             // Keep the earlier text only as a flag before the new line,
             // whose start is then known.
-            self.symbols.clear();
+            self.clear_symbols();
             self.cursor = 0;
             self.left_edge = Some(ClippedPrefix {
                 nonblank: continued_text,
@@ -822,7 +948,7 @@ impl RawDraft {
 
     fn insert(&mut self, ch: char) {
         let symbol = edit_symbol(ch);
-        if self.type_at_tail(symbol) || self.type_at_bound(symbol) {
+        if self.type_at_tail(symbol, ch) || self.type_at_bound(symbol, ch) {
             return;
         }
         self.drop_tail();
@@ -855,11 +981,13 @@ impl RawDraft {
             if end < self.symbols.len() {
                 *self.right_nonblank.get_or_insert(false) |= has_text(&self.symbols[end..]);
             }
-            self.symbols.truncate(end);
-            self.symbols.drain(..start);
+            self.truncate_symbols(end);
+            self.drain_symbols(0..start);
             self.cursor -= start;
         }
+        let at = self.chars_before(self.cursor);
         self.symbols.insert(self.cursor, symbol);
+        self.text.insert(at, ch);
         self.cursor += symbol.len_utf8();
     }
 
@@ -883,7 +1011,7 @@ impl RawDraft {
             .next_back()
         {
             if erase {
-                self.symbols.drain(at..self.cursor);
+                self.drain_symbols(at..self.cursor);
             }
             self.cursor = at;
         } else if self.left_edge.is_some() {
@@ -961,7 +1089,7 @@ impl RawDraft {
             return;
         };
         if byte == 0x15 {
-            self.symbols.drain(target..self.cursor);
+            self.drain_symbols(target..self.cursor);
         }
         self.cursor = target;
     }
@@ -1062,6 +1190,7 @@ impl RawDraft {
             _ if ch.is_control() => self.forget_prefix(),
             _ => self.insert(ch),
         }
+        self.pasted = true;
         true
     }
 }
@@ -1125,15 +1254,17 @@ impl vte::Perform for RawDraft {
             b'\r' if self.symbols[..self.cursor].ends_with('\\') => {
                 self.symbols
                     .replace_range(self.cursor - 1..self.cursor, "\n");
+                let at = self.chars_before(self.cursor) - 1;
+                self.text[at] = '\n';
             }
             b'\r' => {
                 // The CLI leaves an empty or whitespace-only draft in its editor.
                 // A gap in our bounded window may still contain submitted text.
                 // Claude also treats U+FEFF as blank. Keep its editing boundary
                 // in the draft until Enter, so cursor movement still sees it.
-                if self.nonblank() {
-                    self.submissions += 1;
-                    self.symbols.clear();
+                // After an Enter that may have kept the draft, it may not be.
+                if self.unsure || self.nonblank() {
+                    self.submit();
                     self.cursor = 0;
                     self.left_edge = None;
                     self.right_nonblank = None;

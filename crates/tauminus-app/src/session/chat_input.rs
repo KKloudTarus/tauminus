@@ -4,14 +4,18 @@
 //! A chat handoff may consume a sequence of simple, persisted prompts from this launch.
 use crate::ports::{ReportComplete, TerminalInput};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
 use tauminus_domain::TerminalSize;
 
+mod idle_prompt;
+mod prompt_digest;
 mod raw_draft;
-use raw_draft::RawDraft;
+use idle_prompt::IdlePrompt;
+pub use prompt_digest::{PromptDigest, PromptDigester};
+use raw_draft::{RawDraft, Submitted};
 #[cfg(test)]
 mod turn_tests;
 
@@ -26,12 +30,11 @@ impl std::fmt::Debug for SubmittedPrompt {
 
 pub const CHAT_TURN_LIMIT: usize = 32;
 
-/// How long the CLI may stay idle after a Stop before an Enter recorded
-/// earlier counts as having submitted nothing. The CLI reads input while a
-/// turn runs and starts a waiting prompt as soon as the turn stops. The start
-/// hook runs before that prompt's turn and is killed after its 3 s timeout.
-/// ADR 0037 measured p95 174 ms from Enter to the hook's start.
-pub const QUEUE_SETTLE: Duration = Duration::from_secs(5);
+/// Prompt ids the CLI reported starting or stopping in one launch.
+const TURN_LEDGER: usize = 65_536;
+
+/// Enters that may still wait for a start.
+const ENTER_LIMIT: usize = 1024;
 
 #[derive(Default)]
 enum Phase {
@@ -69,14 +72,7 @@ struct Input {
     turns: Vec<SubmittedPrompt>,
     // Raw note delivery follows completed turns even when editing makes Chat handoff ambiguous.
     raw_epoch: u64,
-    // The CLI reports when each turn starts and stops. Every Enter that may
-    // have submitted holds notes until a start accounts for it: those
-    // recorded before the latest Stop, and those recorded since.
-    stopped_enters: u64,
-    recent_enters: u64,
-    running: bool,
-    // When the latest Stop left no turn reported running.
-    idle_since: Option<Instant>,
+    turn: Turns,
     raw_draft: RawDraft,
     raw_keys: vte::Parser,
     pending_paste: Option<(PasteDelivery, RawDraft)>,
@@ -116,41 +112,16 @@ impl Input {
     fn raw_turn(&self) -> Option<u64> {
         (!self.uncertain
             && !self.raw_draft.pasting()
-            && !self.running
-            && self.unconfirmed() == 0
+            && self.turn.idle()
             && self.raw_epoch != u64::MAX
             && (self.raw_epoch != 0 || !self.touched)
             && !matches!(self.phase, Phase::Retired))
         .then_some(self.raw_epoch)
     }
 
-    fn unconfirmed(&self) -> u64 {
-        self.stopped_enters.saturating_add(self.recent_enters)
-    }
-
-    // A prompt waiting at a Stop reports its start within QUEUE_SETTLE. With
-    // no start by then, the Enters recorded before that Stop submitted
-    // nothing the CLI still has to start: no prompt, a command the CLI runs
-    // without a turn, or prompts it merged into one.
-    fn settle_queue(&mut self, now: Instant) {
-        if !self.running
-            && self
-                .idle_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= QUEUE_SETTLE)
-        {
-            self.stopped_enters = 0;
-            self.idle_since = None;
-        }
-    }
-
-    // The oldest Enter that may have submitted is the one a start or an
-    // unreported turn's Stop accounts for.
-    fn account_for_one(&mut self) {
-        if let Some(stopped) = self.stopped_enters.checked_sub(1) {
-            self.stopped_enters = stopped;
-        } else {
-            self.recent_enters = self.recent_enters.saturating_sub(1);
-        }
+    #[cfg(test)]
+    fn unconfirmed(&self) -> usize {
+        self.turn.waiting(Waiting::Definite) + self.turn.waiting(Waiting::Speculative)
     }
 
     // A Stop counts toward a Chat handoff whichever turn it ends.
@@ -175,6 +146,233 @@ impl Input {
     }
 }
 
+/// When Send notes may paste into the CLI's input, from what the CLI and the
+/// keystrokes prove. Notes are refused while any of these holds:
+///
+/// 1. a definite Enter has not had its own start: the whole draft was known
+///    and plain typed text, so it certainly submitted that prompt;
+/// 2. the latest reported turn lacks the Stop that provably ends it;
+/// 3. a speculative Enter, which may have submitted, has had no start, and
+///    the CLI's screen has not shown its idle, empty prompt since;
+/// 4. the CLI's screen shows a turn's footer offering to interrupt it.
+///
+/// No timer clears anything. An Enter of a known, typed draft keeps the
+/// digest of its text, and a start carries the digest of its prompt's text.
+/// The CLI runs prompts in order, so a
+/// start is the oldest waiting Enter's, unless that Enter sent nothing. If
+/// the oldest Enter's digest matches, the start settles it. Otherwise the
+/// start settles the oldest Enter if it is not definite, or makes it
+/// speculative, since a key that did not reach the CLI's editor can leave a
+/// draft's text wrong. Every definite Enter up to the first one whose digest
+/// matches becomes speculative too, as any of them may be the one that
+/// started, so a repeated draft never settles a later prompt. Speculative
+/// Enters the idle screen cleared stay queued without holding notes, so a
+/// late start of one of them never settles a later Enter. A start whose text
+/// could not be read settles nothing, so the Enters it may belong to wait
+/// for a later prompt's own start, or for the screen if speculative.
+///
+/// A Stop ends the latest turn only if it names that turn's prompt id, or if
+/// that turn's start had no id and every start without an id has had a Stop
+/// whose id no start reported. Any other Stop is ignored for readiness, so a
+/// late Stop never ends a later turn or settles another submission.
+///
+/// This relies on the receiver taking reports in the order the CLI launched
+/// their hooks, so a turn's start arrives before its Stop and starts arrive
+/// in order; on a Stop carrying its start's prompt id; and on the CLI's
+/// screen showing a turn or a queued prompt while either exists.
+#[derive(Default)]
+struct Turns {
+    // Enters in the order the CLI reads them, until their starts.
+    enters: VecDeque<Enter>,
+    // More Enters waited than the queue keeps.
+    saturated: bool,
+    started: HashSet<String>,
+    stopped: HashSet<String>,
+    latest: Option<Latest>,
+    // Starts without an id whose Stop has not arrived.
+    unidentified: u64,
+    screen: Option<IdlePrompt>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Waiting {
+    Definite,
+    Speculative,
+    // A speculative Enter the idle screen cleared. Its start may still come.
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Enter {
+    digest: Option<PromptDigest>,
+    waiting: Waiting,
+}
+
+enum Latest {
+    Identified(String),
+    Unidentified,
+}
+
+impl Turns {
+    fn idle(&self) -> bool {
+        self.latest.is_none()
+            && !self.saturated
+            && !self.screen.as_ref().is_some_and(IdlePrompt::shows_busy)
+            && self
+                .enters
+                .iter()
+                .all(|enter| enter.waiting == Waiting::Cleared)
+    }
+
+    fn ledger_full(&self, prompt: Option<&str>) -> bool {
+        prompt
+            .is_some_and(|prompt| !self.started.contains(prompt) && !self.stopped.contains(prompt))
+            && self.started.len() + self.stopped.len() >= TURN_LEDGER
+    }
+
+    fn reset_screen(&mut self) {
+        if let Some(screen) = &mut self.screen {
+            screen.reset();
+        }
+    }
+
+    fn submit(&mut self, submitted: Vec<Submitted>) {
+        for Submitted { digest, definite } in submitted {
+            if self.enters.len() >= ENTER_LIMIT {
+                // Forget a cleared Enter first. Without one, notes stay held.
+                let Some(at) = self
+                    .enters
+                    .iter()
+                    .position(|enter| enter.waiting == Waiting::Cleared)
+                else {
+                    self.saturated = true;
+                    return;
+                };
+                self.enters.remove(at);
+            }
+            let waiting = if definite {
+                Waiting::Definite
+            } else {
+                Waiting::Speculative
+            };
+            self.enters.push_back(Enter { digest, waiting });
+        }
+    }
+
+    // Whether this reports a new turn.
+    fn start(&mut self, prompt: Option<&str>, text: Option<PromptDigest>) -> bool {
+        if let Some(prompt) = prompt {
+            if !self.started.insert(prompt.to_owned()) {
+                return false;
+            }
+            self.latest = Some(Latest::Identified(prompt.to_owned()));
+        } else {
+            self.unidentified = self.unidentified.saturating_add(1);
+            self.latest = Some(Latest::Unidentified);
+        }
+        self.settle_started(text);
+        self.reset_screen();
+        true
+    }
+
+    fn settle_started(&mut self, text: Option<PromptDigest>) {
+        // A start whose text could not be read may be any Enter's.
+        let Some(text) = text else {
+            return;
+        };
+        let Some(&oldest) = self.enters.front() else {
+            return;
+        };
+        if oldest.digest == Some(text) {
+            self.enters.pop_front();
+            return;
+        }
+        // A later definite Enter whose draft matches may be the one that
+        // started, or still wait for its own start, and so may each definite
+        // Enter before it. Until the screen shows none of them waits, any of
+        // them may be either. A definite Enter after the oldest that matches
+        // nothing keeps waiting for its own start, which a draft read wrong
+        // or merged with another never has; the next prompt's start then
+        // settles it, oldest first.
+        let matched = self
+            .enters
+            .iter()
+            .position(|enter| enter.digest == Some(text))
+            .unwrap_or(0);
+        for enter in self.enters.range_mut(1..=matched) {
+            if enter.waiting == Waiting::Definite {
+                *enter = Enter {
+                    digest: None,
+                    waiting: Waiting::Speculative,
+                };
+            }
+        }
+        if oldest.waiting == Waiting::Definite {
+            self.enters[0] = Enter {
+                digest: None,
+                waiting: Waiting::Speculative,
+            };
+        } else {
+            self.enters.pop_front();
+        }
+    }
+
+    // Whether this is a distinct Stop.
+    fn stop(&mut self, prompt: &str) -> bool {
+        if !self.stopped.insert(prompt.to_owned()) {
+            return false;
+        }
+        let identified = self.started.contains(prompt);
+        if !identified {
+            self.unidentified = self.unidentified.saturating_sub(1);
+        }
+        let ends = match &self.latest {
+            Some(Latest::Identified(latest)) => latest == prompt,
+            Some(Latest::Unidentified) => !identified && self.unidentified == 0,
+            None => false,
+        };
+        if ends {
+            self.latest = None;
+            self.reset_screen();
+        }
+        true
+    }
+
+    // The screen shows the CLI at its idle, empty prompt, drawn after the last
+    // start, Stop and input: no prompt runs or waits, so an Enter that may
+    // have submitted has finished or submitted nothing. A definite Enter is
+    // never cleared this way. Enters the full queue could not keep clear the
+    // same way once no definite Enter waits.
+    fn settle_speculative(&mut self) {
+        if self.latest.is_none()
+            && (self.saturated
+                || self
+                    .enters
+                    .iter()
+                    .any(|enter| enter.waiting == Waiting::Speculative))
+            && self.screen.as_ref().is_some_and(IdlePrompt::shows_idle)
+        {
+            for enter in &mut self.enters {
+                if enter.waiting == Waiting::Speculative {
+                    enter.waiting = Waiting::Cleared;
+                }
+            }
+            self.saturated &= self
+                .enters
+                .iter()
+                .any(|enter| enter.waiting == Waiting::Definite);
+        }
+    }
+
+    #[cfg(test)]
+    fn waiting(&self, waiting: Waiting) -> usize {
+        self.enters
+            .iter()
+            .filter(|enter| enter.waiting == waiting)
+            .count()
+    }
+}
+
 #[derive(Default)]
 pub struct ChatInput {
     // Only producers wait here. Output, Stop and the final handoff claim
@@ -193,7 +391,18 @@ impl ChatInput {
     fn state(&self) -> MutexGuard<'_, Input> {
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         state.settle_paste(false);
-        state.settle_queue(Instant::now());
+        state.turn.settle_speculative();
+        let Input {
+            raw_draft, turn, ..
+        } = &mut *state;
+        if raw_draft.unsure_and_empty()
+            && turn
+                .screen
+                .as_ref()
+                .is_some_and(IdlePrompt::shows_empty_box)
+        {
+            raw_draft.confirm_empty();
+        }
         state
     }
 
@@ -202,6 +411,10 @@ impl ChatInput {
             admission: Arc::default(),
             inner: Mutex::new(Input {
                 raw_draft: RawDraft::new(size),
+                turn: Turns {
+                    screen: Some(IdlePrompt::new(size)),
+                    ..Turns::default()
+                },
                 ..Input::default()
             }),
         }
@@ -210,6 +423,9 @@ impl ChatInput {
     /// The PTY output pump observes queries before exposing their bytes to the view.
     pub(super) fn output(&self, bytes: &[u8]) {
         let mut state = self.state();
+        if let Some(screen) = &mut state.turn.screen {
+            screen.output(bytes);
+        }
         if matches!(state.phase, Phase::Ambiguous | Phase::Retired) {
             return;
         }
@@ -288,6 +504,9 @@ impl ChatInput {
             TerminalInput::Text(v) => v.as_bytes(),
             TerminalInput::Resize(size) => {
                 state.raw_draft.resize(*size);
+                if let Some(screen) = &mut state.turn.screen {
+                    screen.resize(*size);
+                }
                 if let Some((_, before)) = &mut state.pending_paste {
                     before.resize(*size);
                 }
@@ -307,6 +526,9 @@ impl ChatInput {
             .and_then(|s| s.strip_suffix(b"\x1b[201~"));
         if !data.is_empty() {
             state.settle_paste(true);
+            if let Some(screen) = &mut state.turn.screen {
+                screen.reset();
+            }
         }
         let standalone = delivered.is_some() || !state.raw_draft.pasting();
         if let Some(body) = paste.filter(|body| standalone && !body.contains(&0x1b)) {
@@ -324,8 +546,9 @@ impl ChatInput {
                 ..
             } = &mut *state;
             let submissions = raw_draft.keys(raw_keys, data);
+            let submitted = raw_draft.take_submitted();
             state.raw_epoch = state.raw_epoch.saturating_add(submissions);
-            state.recent_enters = state.recent_enters.saturating_add(submissions);
+            state.turn.submit(submitted);
         }
         for &byte in data {
             if matches!(state.phase, Phase::Ambiguous) {
@@ -362,37 +585,52 @@ impl ChatInput {
         true
     }
 
-    /// The CLI reports that a submitted prompt starts a turn. It reads input in
-    /// order and runs one turn at a time, so this turn is for the oldest Enter
-    /// that may have submitted. Any later Enter may still wait behind it, so
-    /// each needs a start of its own.
-    pub fn prompt_started(&self) {
+    /// The CLI reports that a submitted prompt starts a turn, with its prompt
+    /// id and the digest of its text when the report carries them. A repeated
+    /// id reports no new turn.
+    pub fn prompt_started(&self, prompt: Option<&str>, text: Option<PromptDigest>) {
         let mut s = self.state();
-        s.raw_epoch = s.raw_epoch.saturating_add(1);
-        s.running = true;
-        s.idle_since = None;
-        s.account_for_one();
-    }
-
-    /// Account for one distinct launch-scoped Stop that ends the latest turn.
-    /// Without a reported start, the Stop also accounts for one Enter. The CLI
-    /// then starts any prompt that waits, or stays idle.
-    pub fn acknowledge(&self) {
-        let mut s = self.state();
-        s.stopped();
-        if !s.running {
-            s.account_for_one();
+        if s.turn.ledger_full(prompt) {
+            drop(s);
+            self.invalidate_raw_turn();
+            return;
         }
-        s.running = false;
-        s.stopped_enters = s.stopped_enters.saturating_add(s.recent_enters);
-        s.recent_enters = 0;
-        s.idle_since = Some(Instant::now());
+        if s.turn.start(prompt, text) {
+            s.raw_epoch = s.raw_epoch.saturating_add(1);
+        }
     }
 
-    /// A distinct Stop for a turn that started before the latest one. It says
-    /// nothing about the latest turn or any Enter recorded since.
-    pub fn acknowledge_earlier(&self) {
-        self.state().stopped();
+    /// A distinct Stop for the prompt with this id. It counts toward a Chat
+    /// handoff whichever turn it ends, and ends the latest turn only when it
+    /// provably belongs to it.
+    pub fn prompt_stopped(&self, prompt: &str) {
+        let mut s = self.state();
+        if s.turn.ledger_full(Some(prompt)) {
+            drop(s);
+            self.invalidate_raw_turn();
+            return;
+        }
+        if s.turn.stop(prompt) {
+            s.stopped();
+        }
+    }
+
+    /// A test's reported turn for the oldest waiting Enter: one start with its
+    /// text, and its Stop, with a fresh id. A draft whose text is unknown gets
+    /// a text no draft has.
+    #[cfg(test)]
+    pub(crate) fn turn(&self) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = format!("turn-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let known = self
+            .state()
+            .turn
+            .enters
+            .front()
+            .and_then(|enter| enter.digest);
+        let text = known.or_else(|| Some(PromptDigester::digest(id.chars())));
+        self.prompt_started(Some(&id), text);
+        self.prompt_stopped(&id);
     }
 
     /// Conflicting or malformed evidence cannot authorize a paste or a handoff.
@@ -542,7 +780,7 @@ mod tests {
         let input = ChatInput::default();
         let record = |text: &str| input.record(&TerminalInput::Text(text.into()));
         record("verified\r");
-        input.acknowledge();
+        input.turn();
         let idle = input.raw_turn().unwrap();
         record(keys);
         assert_eq!(input.state().unconfirmed(), 0, "idle after {keys:?}");
@@ -551,7 +789,7 @@ mod tests {
         record(keys);
         assert_eq!(input.state().unconfirmed(), 1);
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.turn();
         assert_eq!(input.state().unconfirmed(), 0);
         assert!(input.raw_turn().is_some_and(|turn| turn != idle));
     }
@@ -573,7 +811,7 @@ mod tests {
             let input = ChatInput::default();
             let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
             record("verified\r");
-            input.acknowledge();
+            input.turn();
             let idle = input.raw_turn().unwrap();
             // The queue isolates the paste behind the blocked "s" and queued "c".
             // xterm has already converted the clipboard LF to CR.
@@ -592,13 +830,13 @@ mod tests {
             record("\r");
             assert_eq!(input.state().unconfirmed(), 1);
             assert!(input.with_raw_turn(idle, || ()).is_none());
-            input.acknowledge();
+            input.turn();
             let next = input.raw_turn().unwrap();
             assert_ne!(next, idle);
             assert!(input.with_raw_turn(idle, || ()).is_none());
             record("ordinary\r");
             assert!(input.with_raw_turn(next, || ()).is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
         }
     }
@@ -625,10 +863,10 @@ mod tests {
                     assert!(input.record(&TerminalInput::Data(part.to_vec())));
                 }
                 assert!(input.raw_turn().is_none());
-                input.acknowledge();
+                input.turn();
                 assert_eq!(input.raw_turn().is_none(), submits, "split at {split}");
                 if submits {
-                    input.acknowledge();
+                    input.turn();
                 }
                 assert!(input.raw_turn().is_some());
                 assert!(input.permanently_unavailable());
@@ -642,7 +880,7 @@ mod tests {
         let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
         record("pending\r");
         record("\x1b[200~first\r");
-        input.acknowledge();
+        input.turn();
         assert!(input.raw_turn().is_none());
         let (paste, complete) = queue_paste(&input);
         assert!(input.raw_turn().is_none());
@@ -653,7 +891,7 @@ mod tests {
         assert!(input.raw_turn().is_none());
         record("~\r");
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.turn();
         assert!(input.raw_turn().is_some());
     }
 
@@ -668,24 +906,24 @@ mod tests {
             let input = ChatInput::new(TerminalSize::new(cols, 38).unwrap());
             let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
             record("verified\r");
-            input.acknowledge();
+            input.turn();
             let prior = input.raw_turn().unwrap();
             record(&"x".repeat(count));
             record("\x15\r");
             assert_eq!(input.with_raw_turn(prior, || ()), (!submits).then_some(()));
             record("second\r");
             if submits {
-                input.acknowledge();
+                input.turn();
                 assert!(input.raw_turn().is_none());
                 input.replay_stop();
             }
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
             assert!(input.with_raw_turn(prior, || ()).is_none());
             record("next\r");
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
         }
     }
@@ -695,22 +933,24 @@ mod tests {
         let input = ChatInput::new(TerminalSize::new(120, 38).unwrap());
         let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
         record("verified\r");
-        input.prompt_started();
-        input.acknowledge();
+        input.turn();
         let prior = input.raw_turn().unwrap();
         // Ctrl+U leaves the first row of 116 glyphs, so both Enters submit.
         record(&"x".repeat(117));
         record("\x15\r");
         record("second\r");
-        // The first start is reported only after the second Enter.
-        input.prompt_started();
+        assert_eq!(input.state().turn.waiting(Waiting::Definite), 2);
+        let text = |text: &str| Some(PromptDigester::digest(text.chars()));
+        // The first start is reported only after the second Enter, and the
+        // second start arrives any time later. No timer releases it.
+        input.prompt_started(Some("first"), text(&"x".repeat(116)));
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.prompt_stopped("first");
         assert!(input.raw_turn().is_none(), "the second prompt still waits");
         assert!(input.with_raw_turn(prior, || ()).is_none());
-        input.prompt_started();
+        input.prompt_started(Some("second"), text("second"));
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.prompt_stopped("second");
         let lease = input.raw_turn().unwrap();
         assert_ne!(lease, prior);
         assert_eq!(input.with_raw_turn(lease, || ()), Some(()));
@@ -738,14 +978,16 @@ mod tests {
                 let input = ChatInput::new(TerminalSize::new(120, 38).unwrap());
                 let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
                 record("verified\r");
-                input.acknowledge();
+                input.turn();
                 let prior = input.raw_turn().unwrap();
                 record(draft.as_str());
                 record(edits);
-                assert_eq!(input.state().unconfirmed(), u64::from(submits), "{draft}");
+                assert_eq!(input.state().unconfirmed(), usize::from(submits), "{draft}");
+                // A guess at the rows' widths leaves the draft unknown.
+                let guessed = input.state().raw_draft.unsure_and_empty();
                 assert_eq!(input.with_raw_turn(prior, || ()), (!submits).then_some(()));
                 if submits {
-                    input.acknowledge();
+                    input.turn();
                     assert!(input.with_raw_turn(prior, || ()).is_none());
                 }
                 let lease = input.raw_turn().unwrap();
@@ -756,14 +998,20 @@ mod tests {
                 record(draft.as_str());
                 record("\x15");
                 record("\x15\r");
-                assert_eq!(input.state().unconfirmed(), 1);
+                // After a guessed Enter the draft may have kept its text, so
+                // until the CLI draws its input box empty, even an Enter on
+                // a draft that looks empty may submit.
+                let enters = 1 + usize::from(guessed);
+                assert_eq!(input.state().unconfirmed(), enters, "{draft}");
                 assert!(input.with_raw_turn(lease, || ()).is_none());
-                input.acknowledge();
+                for _ in 0..enters {
+                    input.turn();
+                }
                 let next = input.raw_turn().unwrap();
                 assert_ne!(next, lease);
                 record("ordinary\r");
                 assert!(input.raw_turn().is_none());
-                input.acknowledge();
+                input.turn();
                 assert!(input.raw_turn().is_some_and(|turn| turn != next));
             }
         }
@@ -788,7 +1036,7 @@ mod tests {
             let input = ChatInput::new(TerminalSize::new(120, 38).unwrap());
             let record = |text: &str| assert!(input.record(&TerminalInput::Text(text.into())));
             record("verified\r");
-            input.acknowledge();
+            input.turn();
             let prior = input.raw_turn().unwrap();
             record(&"x".repeat(115));
             record(tail);
@@ -803,11 +1051,11 @@ mod tests {
                 record("\r");
             }
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some_and(|turn| turn != prior));
             record("ordinary\r");
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
         }
     }
@@ -823,18 +1071,18 @@ mod tests {
             record("\x1b[D\x1b[D\x01");
             record("\x1b[D\x05\r");
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             input.replay_stop();
             assert_eq!(input.raw_turn().is_none(), submits);
             if submits {
-                input.acknowledge();
+                input.turn();
             }
             let idle = input.raw_turn().unwrap();
             record("\x1b[200~row-end note\x1b[201~");
             assert_eq!(input.raw_turn(), Some(idle));
             record("\r");
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some_and(|turn| turn != idle));
         }
     }
@@ -844,7 +1092,7 @@ mod tests {
         for (before, after, submits) in [(160, 120, true), (120, 160, false)] {
             let input = ChatInput::new(TerminalSize::new(before, 38).unwrap());
             assert!(input.record(&TerminalInput::Text("prior\r".into())));
-            input.acknowledge();
+            input.turn();
             let prior = input.raw_turn().unwrap();
             let paste = format!("\x1b[200~{}\x1b[201~", "x".repeat(117));
             assert!(input.record(&TerminalInput::Text(paste)));
@@ -861,7 +1109,7 @@ mod tests {
         let input = ChatInput::default();
         let record = |text: &str| input.record(&TerminalInput::Text(text.into()));
         record("verified\r");
-        input.acknowledge();
+        input.turn();
         let idle = input.raw_turn().unwrap();
         record("\r");
         assert_eq!(input.with_raw_turn(idle, || ()), Some(()));
@@ -872,7 +1120,7 @@ mod tests {
         record("\r");
         assert_eq!(input.with_raw_turn(idle, || ()), None);
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.turn();
         assert!(input.raw_turn().is_some_and(|epoch| epoch != idle));
     }
 
@@ -883,7 +1131,7 @@ mod tests {
         assert!(input.record(&TerminalInput::Text("first line\\".into())));
         assert!(input.record(&TerminalInput::Text("\r".into())));
         assert!(input.raw_turn().is_none(), "prior turn is still pending");
-        input.acknowledge();
+        input.turn();
         let verified = input.raw_turn().expect("prior turn completed");
         assert!(input.record(&TerminalInput::Text("next line\\\r".into())));
         assert_eq!(input.raw_turn(), Some(verified));
@@ -891,7 +1139,7 @@ mod tests {
         assert_eq!(input.raw_turn(), Some(verified));
         assert!(input.record(&TerminalInput::Text("\r".into())));
         assert!(input.with_raw_turn(verified, || ()).is_none());
-        input.acknowledge();
+        input.turn();
         assert!(input.raw_turn().is_some());
     }
 
@@ -899,7 +1147,7 @@ mod tests {
     fn a_proven_zero_byte_refusal_preserves_only_the_existing_handoff() {
         let input = ChatInput::default();
         assert!(input.record(&TerminalInput::Text("saved\r".into())));
-        input.acknowledge();
+        input.turn();
         let epoch = input.raw_turn().unwrap();
         let (paste, complete) = queue_paste(&input);
         assert!(!input.has_submission());
@@ -936,7 +1184,7 @@ mod tests {
         for sent in [false, true] {
             let input = ChatInput::default();
             assert!(input.record(&TerminalInput::Text("saved\r".into())));
-            input.acknowledge();
+            input.turn();
             let (paste, complete) = queue_paste(&input);
             complete(sent);
             paste.refused();
@@ -952,7 +1200,7 @@ mod tests {
         assert!(input.record(&TerminalInput::Text("saved\r".into())));
         let (paste, complete) = queue_paste(&input);
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.turn();
         assert!(!input.has_submission());
         paste.refused();
         complete(false);
@@ -967,11 +1215,11 @@ mod tests {
         for stop in [false, true] {
             let input = ChatInput::default();
             assert!(input.record(&TerminalInput::Text("saved\r".into())));
-            input.acknowledge();
+            input.turn();
             let lease = input.raw_turn().unwrap();
             let (paste, complete) = queue_paste(&input);
             if stop {
-                input.acknowledge();
+                input.turn();
             } else {
                 input.invalidate_raw_turn();
             }
@@ -999,7 +1247,7 @@ mod tests {
             let input = ChatInput::new(TerminalSize::new(160, 38).unwrap());
             let record = |keys: &str| assert!(input.record(&TerminalInput::Text(keys.into())));
             record("prior\r");
-            input.acknowledge();
+            input.turn();
             let idle = input.raw_turn().unwrap();
             record(draft);
             let (paste, complete) = queue_paste(&input);
@@ -1013,7 +1261,7 @@ mod tests {
                 record("ordinary\r");
             }
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some_and(|epoch| epoch != idle));
         }
     }
@@ -1023,14 +1271,14 @@ mod tests {
         let input = ChatInput::default();
         let record = |keys: &str| assert!(input.record(&TerminalInput::Text(keys.into())));
         record("prior\r");
-        input.acknowledge();
+        input.turn();
         let (paste, complete) = queue_paste(&input);
         record("later");
         paste.refused();
         complete(false);
         record("\r");
         assert!(input.raw_turn().is_none());
-        input.acknowledge();
+        input.turn();
         assert!(input.raw_turn().is_some());
         assert!(input.permanently_unavailable());
         assert!(!end(&input, |_| panic!("there was an intervening edit")));
@@ -1042,7 +1290,7 @@ mod tests {
         for sent in [false, true] {
             let input = ChatInput::default();
             input.record(&TerminalInput::Text("prior\r".into()));
-            input.acknowledge();
+            input.turn();
             let verified = input.raw_turn();
             let mut complete = None;
             let delivered = ChatInput::paste_completion(text, &mut complete, &mut None);
@@ -1063,12 +1311,12 @@ mod tests {
         ] {
             let input = ChatInput::default();
             input.record(&TerminalInput::Text("prior\r".into()));
-            input.acknowledge();
+            input.turn();
             let prior = input.raw_turn().unwrap();
             input.record(&TerminalInput::Text(data));
             input.record(&TerminalInput::Text("\r".into()));
             assert!(input.with_raw_turn(prior, || ()).is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
         }
     }
@@ -1081,13 +1329,13 @@ mod tests {
             assert!(input.record(&TerminalInput::Text("prior\r".into())));
             assert!(input.record(&TerminalInput::Data(keys[..split].to_vec())));
             assert!(input.record(&TerminalInput::Data(keys[split..].to_vec())));
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
             assert!(input.record(&TerminalInput::Text("next\r".into())));
             assert!(input.raw_turn().is_none());
-            input.acknowledge();
+            input.turn();
             assert!(input.raw_turn().is_some());
         }
     }
@@ -1099,14 +1347,14 @@ mod tests {
         for _ in 0..=CHAT_TURN_LIMIT {
             assert!(input.record(&TerminalInput::Text("editedX\x7f\r".into())));
             assert_eq!(input.raw_turn(), None);
-            input.acknowledge();
+            input.turn();
         }
         let checked = input.raw_turn().unwrap();
         let mut bytes = Vec::new();
         assert_eq!(input.with_raw_turn(checked, || bytes.push(b'A')), Some(()));
         assert!(input.record(&TerminalInput::Text("next\r".into())));
         assert_eq!(input.with_raw_turn(checked, || bytes.push(b'B')), None);
-        input.acknowledge();
+        input.turn();
         assert_eq!(input.with_raw_turn(checked, || bytes.push(b'B')), None);
         let next = input.raw_turn().unwrap();
         input.invalidate_raw_turn();
@@ -1121,7 +1369,7 @@ mod tests {
             assert!(fence.record(&TerminalInput::Text(s.into())));
         }
         assert!(!end(&fence, |_| panic!("must wait for Stop")));
-        fence.acknowledge();
+        fence.turn();
         assert!(!end(&fence, |_| false));
         assert!(end(&fence, |p| p[0].0
             == <[u8; 32]>::from(Sha256::digest(b"Hello world"))));
@@ -1142,11 +1390,11 @@ mod tests {
                     assert!(fence.record_reply(&TerminalInput::Text(reply.into())));
                 }
                 assert!(fence.record(&TerminalInput::Text("First turn\r".into())));
-                fence.acknowledge();
+                fence.turn();
                 for packet in [&unicode[..at], &unicode[at..]] {
                     assert!(fence.record(&TerminalInput::Data(packet.to_vec())));
                 }
-                fence.acknowledge();
+                fence.turn();
                 assert!(end(&fence, |p| p.len() == 2
                     && p[0].0 == <[u8; 32]>::from(Sha256::digest(b"First turn"))
                     && p[1].0
@@ -1169,7 +1417,7 @@ mod tests {
                     assert!(fence.record(&TerminalInput::Text("\r".into())));
                 }
                 if phase > 2 {
-                    fence.acknowledge();
+                    fence.turn();
                 }
                 if queried {
                     fence.output(b"\x1b[6n");
@@ -1199,7 +1447,7 @@ mod tests {
         let fence = ChatInput::default();
         let pending = AtomicUsize::new(0);
         assert!(fence.record(&TerminalInput::Text("Saved\r".into())));
-        fence.acknowledge();
+        fence.turn();
         assert!(!fence.end_if(&pending, |_, claim| {
             fence.replay_stop();
             claim()
@@ -1226,13 +1474,13 @@ mod tests {
         let fence = ChatInput::default();
         let pending = AtomicUsize::new(0);
         assert!(fence.record(&TerminalInput::Text("First\r".into())));
-        fence.acknowledge();
+        fence.turn();
         assert!(!fence.end_if(&pending, |_, claim| {
             assert!(claim(), "the check immediately before the signal succeeds");
             false
         }));
         assert!(fence.record(&TerminalInput::Text("After failed signal\r".into())));
-        fence.acknowledge();
+        fence.turn();
         assert!(fence.end_if(&pending, |turns, claim| turns.len() == 2 && claim()));
         assert!(!fence.record(&TerminalInput::Text("after a successful signal".into())));
     }

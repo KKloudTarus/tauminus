@@ -24,7 +24,7 @@ use crate::ports::{
 
 mod chat_input;
 pub(crate) use chat_input::PasteDelivery;
-pub use chat_input::{CHAT_TURN_LIMIT, ChatInput, QUEUE_SETTLE, SubmittedPrompt};
+pub use chat_input::{CHAT_TURN_LIMIT, ChatInput, PromptDigest, PromptDigester, SubmittedPrompt};
 
 /// Limits and timings for terminal sessions.
 #[derive(Debug, Clone, Copy)]

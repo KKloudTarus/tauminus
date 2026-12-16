@@ -712,10 +712,34 @@ impl Handoff<'_> {
         retained_note
     }
 
+    // The guessed Enter holds notes until the CLI's screen shows its idle,
+    // empty prompt. No timer releases it.
+    fn settle_guessed_enter(&self, raw: &Value, fresh: &Value) -> Result<Value, Value> {
+        let session = &raw["session"];
+        assert!(self.raw_receipt(raw, fresh).is_err());
+        fs::write(self.folder.join("draw-idle-prompt"), []).unwrap();
+        call(
+            &self.app,
+            "session_write",
+            json!({"id":session,"data":"\r"}),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let receipt = loop {
+            std::thread::park_timeout(Duration::from_millis(50));
+            let receipt = self.raw_receipt(raw, fresh);
+            if receipt.is_ok() || std::time::Instant::now() >= deadline {
+                break receipt;
+            }
+        };
+        fs::remove_file(self.folder.join("draw-idle-prompt")).unwrap();
+        receipt
+    }
+
     fn check_idle_enter(&self, raw: &Value, wire: &mut String) {
         let session = &raw["session"];
         let stops = self.folder.join("stopped-prompts");
-        let mut before = fs::read_to_string(&stops).unwrap();
+        let before = fs::read_to_string(&stops).unwrap();
         let retained_note = self.enter_idle_draft(raw, wire);
         if self.scenario == "idle-ctrl-u-paste" {
             assert_eq!(fs::read_to_string(&stops).unwrap(), before);
@@ -736,20 +760,9 @@ impl Handoff<'_> {
         };
         let mut receipt = self.raw_receipt(raw, &fresh);
         if self.scenario == "idle-ctrl-u-utf8-guess" {
-            // The guessed Enter holds notes past the next ordinary turn,
-            // whose start may have been the guessed prompt's, until the CLI
-            // reports no further start for QUEUE_SETTLE after its Stop.
             assert!(receipt.is_err());
             assert_eq!(fs::read_to_string(&stops).unwrap(), before);
-            self.acknowledge(session, "ordinary after a guessed Enter");
-            before = fs::read_to_string(&stops).unwrap();
-            assert_eq!(self.prepare_notes(), fresh);
-            assert!(self.raw_receipt(raw, &fresh).is_err());
-            let quiet = std::time::Instant::now() + tauminus_app::QUEUE_SETTLE;
-            while std::time::Instant::now() < quiet {
-                std::thread::yield_now();
-            }
-            receipt = self.raw_receipt(raw, &fresh);
+            receipt = self.settle_guessed_enter(raw, &fresh);
         }
         if receipt.is_err() {
             assert_eq!(self.prepare_notes(), fresh);

@@ -1178,7 +1178,7 @@ async fn a_refused_paste_orders_the_empty_edit_and_preserves_one_retry_or_chat()
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         write("saved\r").await.unwrap();
         drop(rx.try_recv().unwrap());
-        chat.acknowledge();
+        chat.turn();
         let idle = chat.raw_turn().unwrap();
         let mut sending = std::pin::pin!(paste());
         assert!(sending.as_mut().poll(&mut cx).is_pending());
@@ -1202,7 +1202,7 @@ async fn a_refused_paste_orders_the_empty_edit_and_preserves_one_retry_or_chat()
         }
         if edit == "later" {
             assert!(chat.raw_turn().is_none());
-            chat.acknowledge();
+            chat.turn();
             let pending = world.sessions.chat_pending_writes(id).unwrap();
             assert!(chat.end_if(&pending, |turns, claim| turns.len() == 2 && claim()));
             continue;
@@ -1211,7 +1211,7 @@ async fn a_refused_paste_orders_the_empty_edit_and_preserves_one_retry_or_chat()
         write("ordinary\r").await.unwrap();
         drop(rx.try_recv().unwrap());
         assert!(chat.raw_turn().is_none());
-        chat.acknowledge();
+        chat.turn();
         assert!(chat.raw_turn().is_some_and(|turn| turn != idle));
         let mut retry = std::pin::pin!(paste());
         assert!(retry.as_mut().poll(&mut cx).is_pending());
@@ -1238,7 +1238,7 @@ async fn cancelling_the_caller_leaves_paste_order_with_the_writer_until_the_tail
             .await
             .unwrap();
         drop(rx.try_recv().unwrap());
-        chat.acknowledge();
+        chat.turn();
         let idle = chat.raw_turn().unwrap();
         let mut caller = Box::pin(world.agents.write_user_send(
             id,

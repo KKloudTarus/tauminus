@@ -259,7 +259,7 @@ async fn tracked_resize_and_ctrl_u_reach_the_writer_in_recorded_order() {
         };
         h.sessions.write_text(id, "saved\r".into()).await.unwrap();
         drop(remote.input.try_recv().unwrap());
-        chat.acknowledge();
+        chat.turn();
         let idle = chat.raw_turn().unwrap();
         let draft = "x".repeat(117);
         h.sessions.write_text(id, draft.clone()).await.unwrap();
@@ -291,7 +291,7 @@ async fn tracked_resize_and_ctrl_u_reach_the_writer_in_recorded_order() {
         if submits {
             chat.replay_stop();
             assert!(chat.raw_turn().is_none());
-            chat.acknowledge();
+            chat.turn();
         }
         assert!(chat.raw_turn().is_some());
     }
@@ -303,7 +303,7 @@ async fn cancelling_a_tracked_write_waiting_for_capacity_keeps_the_saved_turn() 
     let (id, chat, mut remote) = h.open_tracked(TerminalSize::default());
     h.sessions.write_text(id, "saved\r".into()).await.unwrap();
     drop(remote.input.try_recv().unwrap());
-    chat.acknowledge();
+    chat.turn();
     let pending = h.sessions.chat_pending_writes(id).unwrap();
     let sender = lock(&h.sessions.sessions)[&id].input.clone();
     let full = sender.reserve_many(sender.max_capacity()).await.unwrap();
@@ -337,7 +337,7 @@ async fn identical_f3_and_cursor_reply_reach_the_pty_but_only_a_requested_reply_
         let (id, fence, mut remote) = h.open_tracked(TerminalSize::default());
         h.sessions.write_text(id, "Hello\r".into()).await.unwrap();
         drop(remote.input.recv().await.unwrap());
-        fence.acknowledge();
+        fence.turn();
         if asked {
             for part in [b"\x1b[".as_slice(), b"6n"] {
                 output(&remote, part).await;
@@ -370,7 +370,7 @@ async fn input_delivered_during_a_valid_handoff_proof_preserves_raw_and_other_pa
         .await
         .unwrap();
     drop(remote_a.input.recv().await.unwrap());
-    fence.acknowledge();
+    fence.turn();
     let pending = h.sessions.chat_pending_writes(a).unwrap();
     let (held, holding) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -404,7 +404,7 @@ async fn input_delivered_during_a_valid_handoff_proof_preserves_raw_and_other_pa
     assert_eq!(received, TerminalInput::Text("Second\r".into()));
     assert!(remote_a.input.try_recv().is_err());
     lease.unwrap().finished();
-    fence.acknowledge();
+    fence.turn();
     assert_eq!(pending.load(Ordering::Acquire), 0);
     assert!(fence.has_submission());
 

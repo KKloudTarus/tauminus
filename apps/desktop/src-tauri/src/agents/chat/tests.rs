@@ -124,6 +124,12 @@ int main(int argc, char **argv) {
                         FILE *idle=fopen("empty-enter-seen","wb");
                         if(!idle || fwrite(input,1,n,idle)!=n || fclose(idle))return 97;
                         cursor=n=0;
+                        // Claude Code's idle, empty input box.
+                        if(access("draw-idle-prompt",F_OK)==0){
+                            const char *rule="\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80";
+                            printf("\r\n%s%s%s\r\n\xe2\x9d\xaf \r\n%s%s%s\r\n  ? for shortcuts\r\n",rule,rule,rule,rule,rule,rule);
+                            fflush(stdout);
+                        }
                         continue;
                     }
                     if(!cursor || input[cursor-1]!='\\')break;
@@ -425,8 +431,10 @@ wrapped_prompt={
 }.get(case)
 # The CLI reports the start of each submitted prompt before running its turn.
 # The held turn's start has no prompt id, so its late Stop matches no start.
+# Two cases also start the later turn without one.
 start=dict(hook_event_name="UserPromptSubmit",session_id=sid,prompt_id=prompt,cwd=cwd,transcript_path=str(transcript),prompt=body)
-if body==wrapped_prompt: del start["prompt_id"]
+if body==wrapped_prompt or (body=="wait for note check" and case in ("wrapped-ctrl-a-e-utf8-overlap","wrapped-ctrl-a-left-e-utf8-overlap")):
+    del start["prompt_id"]
 notify(start)
 if wrapped_prompt is not None and body=="wait for note check":
     held=json.loads(pathlib.Path("held-stop.json").read_text())
