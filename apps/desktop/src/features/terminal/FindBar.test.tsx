@@ -17,6 +17,7 @@ import "@/app/styles.css";
 
 import { TerminalController } from "./controller.ts";
 import type { FromFinder } from "./find-worker-core.ts";
+import type { RendererPreference } from "./renderer.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
 /** One session the test answers for the shell. */
@@ -71,11 +72,17 @@ afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
 
-async function pane(size = "h-[400px] w-[700px]", split = false, spec: SessionSpec = SSH) {
+async function pane(
+  size = "h-[400px] w-[700px]",
+  split = false,
+  spec: SessionSpec = SSH,
+  renderer: RendererPreference = "auto",
+) {
   const sessions = new FakeSessions();
   const copied: string[] = [];
   const controller = new TerminalController(sessions, {
     spec,
+    renderer,
     writeBlockText: async (text) => {
       copied.push(text);
     },
@@ -130,19 +137,29 @@ function selectedRow(controller: TerminalController): number | undefined {
   return controller.terminal.getSelectionPosition()?.start.y;
 }
 
-/** Register before Find so a real worker reply can be delivered after the next user action. */
+/**
+ * Register before Find so a real worker reply can be delivered after the next user action.
+ * A search's `started` is held with its answer: the 1.5 s search deadline runs from it, and in
+ * a busy browser a user action can take longer than that, which stops the search as too slow.
+ */
 function delayResult(timeout = 1000) {
   let holding = false;
   let release: (() => void) | undefined;
   class DelayedWorker extends Worker {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
+      const held: FromFinder[] = [];
       this.addEventListener("message", (event: MessageEvent<FromFinder>) => {
         // A release can itself trigger the next search. Only hold real replies.
-        if (!event.isTrusted || !holding || event.data.type !== "found") return;
+        if (!event.isTrusted || !holding) return;
         event.stopImmediatePropagation();
+        held.push(event.data);
+        if (event.data.type !== "found") return;
         holding = false;
-        release = () => this.dispatchEvent(new MessageEvent("message", { data: event.data }));
+        const replies = held.splice(0);
+        release = () => {
+          for (const data of replies) this.dispatchEvent(new MessageEvent("message", { data }));
+        };
       });
     }
   }
@@ -718,10 +735,20 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     expect(buffer.viewportY).toBe(0);
   });
 
+  // The dense views check which cells Find lights, not how they are drawn.
+  // Without a GPU, as on CI runners, WebGL draws through a software
+  // rasterizer: each full frame of a 102-row view of lit cells holds the
+  // page's thread for about half a second, and the find worker cannot start
+  // until it is free. Two come before the first answer: the output's, and
+  // the one WebGL redraws when the terminal loses the focus to the bar. That
+  // is past the 1 s these waits allow. The DOM renderer, which Linux and
+  // Windows' software driver use, draws them in milliseconds.
+  const DENSE = "dom";
+
   it.each([52, 102])(
     "paints every dense row in a %i-row view, including after F3",
     async (rows) => {
-      const { controller, show, count } = await pane();
+      const { controller, show, count } = await pane(undefined, false, SSH, DENSE);
       await settled(controller);
       const term = controller.terminal;
       term.resize(100, rows);
@@ -755,7 +782,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     async (rows) => {
       // The output debounce includes four times the cost of the first worker search.
       const holdResult = delayResult(5000);
-      const { controller } = await pane();
+      const { controller } = await pane(undefined, false, SSH, DENSE);
       await settled(controller);
       const { terminal, find } = controller;
       terminal.options.scrollback = 200;
