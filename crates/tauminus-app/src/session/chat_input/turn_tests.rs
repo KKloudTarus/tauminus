@@ -144,6 +144,57 @@ fn a_guessed_enter_holds_notes_until_the_screen_shows_the_cli_idle() {
 // Seed 187 of the first random test: a guessed Enter that did submit, its
 // prompt finished and the screen idle, then a definite Enter, then the
 // guessed prompt's late start and Stop.
+// The reviewed partial redraw: output that rewrites only the first row
+// leaves the old idle box unproven, so a pasted Enter waits for the turn.
+#[test]
+fn only_the_input_box_drawn_again_after_an_enter_clears_it() {
+    let input = pane();
+    draw_idle(&input);
+    let idle = input.raw_turn().unwrap();
+    record(&input, "\x1b[200~hello\x1b[201~\r");
+    assert_eq!(input.state().turn.waiting(Waiting::Speculative), 1);
+    input.output(b"\x1b[Hupdated output");
+    assert!(input.raw_turn().is_none());
+    assert!(input.with_raw_turn(idle, || ()).is_none());
+    draw_busy(&input);
+    start(&input, "hello");
+    input.output(b"\x1b[Hmore output");
+    input.prompt_stopped("hello");
+    assert!(
+        input.raw_turn().is_none(),
+        "the turn footer is still on screen"
+    );
+    input.output(b"\x1b[Hfinal output");
+    assert!(input.raw_turn().is_none());
+    assert!(input.with_raw_turn(idle, || ()).is_none());
+    draw_idle(&input);
+    let lease = input.raw_turn().unwrap();
+    assert_ne!(lease, idle);
+    assert_eq!(input.with_raw_turn(lease, || ()), Some(()));
+}
+
+// The reviewed quote: a finished reply that quotes the turn footer's hint
+// above the idle box leaves notes open; the real turn footer does not.
+#[test]
+fn a_reply_quoting_the_turn_footer_leaves_an_idle_pane_open() {
+    let input = pane();
+    record(&input, "hello\r");
+    start(&input, "hello");
+    input.prompt_stopped("hello");
+    let frame = |footer: &str| {
+        format!(
+            "\x1b[H\x1b[2JPress esc to interrupt a turn.\r\none\r\ntwo\r\nthree\r\nfour\r\n\
+             {RULE}\r\n❯\u{a0}\r\n{RULE}\r\n  {footer}"
+        )
+    };
+    input.output(frame("? for shortcuts").as_bytes());
+    assert!(input.raw_turn().is_some());
+    input.output(frame("esc to interrupt").as_bytes());
+    assert!(input.raw_turn().is_none());
+    input.output(frame("? for shortcuts").as_bytes());
+    assert!(input.raw_turn().is_some());
+}
+
 #[test]
 fn a_late_start_for_a_cleared_guess_never_settles_a_later_prompt() {
     let input = pane();
@@ -754,7 +805,17 @@ fn random_turns_and_reports_never_admit_notes_into_a_running_or_waiting_prompt()
                     log.push("finish".into());
                 }
                 6 => cli.next(),
-                _ => {}
+                // Output above the box changes, sometimes quoting the turn
+                // footer's hint.
+                _ => {
+                    let quote = if random.below(2) == 0 {
+                        "esc to interrupt"
+                    } else {
+                        ""
+                    };
+                    input.output(format!("\x1b[Hupdated {quote}").as_bytes());
+                    log.push("output".into());
+                }
             }
             // The CLI shows a queued prompt above its input box.
             if !cli.idle() {

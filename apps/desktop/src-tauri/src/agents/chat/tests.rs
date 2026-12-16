@@ -36,8 +36,16 @@ const RAW_PEER: &str = r#"
 #include <stdio.h>
 #include <unistd.h>
 #include <string.h>
+#include <time.h>
 #include <pango/pango.h>
 #define INPUT_CAPACITY 16384
+// Claude Code's idle, empty input box, drawn while the test asks for it.
+static void draw_idle_prompt(void) {
+    if(access("draw-idle-prompt",F_OK)!=0)return;
+    const char *rule="\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80";
+    printf("\r\n%s%s%s\r\n\xe2\x9d\xaf \r\n%s%s%s\r\n  ? for shortcuts\r\n",rule,rule,rule,rule,rule,rule);
+    fflush(stdout);
+}
 // Use the desktop text stack as an independent editor for the PTY witness.
 static size_t previous_cursor(const char *input, size_t cursor) {
     if(!cursor)return 0;
@@ -124,12 +132,17 @@ int main(int argc, char **argv) {
                         FILE *idle=fopen("empty-enter-seen","wb");
                         if(!idle || fwrite(input,1,n,idle)!=n || fclose(idle))return 97;
                         cursor=n=0;
-                        // Claude Code's idle, empty input box.
-                        if(access("draw-idle-prompt",F_OK)==0){
-                            const char *rule="\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80";
-                            printf("\r\n%s%s%s\r\n\xe2\x9d\xaf \r\n%s%s%s\r\n  ? for shortcuts\r\n",rule,rule,rule,rule,rule,rule);
+                        // Output above the input box, which stays as it was,
+                        // until the test has checked it.
+                        if(access("draw-partial-output",F_OK)==0){
+                            printf("\x1b[s\x1b[Hupdated output\x1b[u");
                             fflush(stdout);
+                            FILE *drawn=fopen("partial-output-drawn","wb");
+                            if(!drawn || fclose(drawn))return 97;
+                            const struct timespec pause={0,10000000};
+                            while(access("draw-partial-output",F_OK)==0)nanosleep(&pause,0);
                         }
+                        draw_idle_prompt();
                         continue;
                     }
                     if(!cursor || input[cursor-1]!='\\')break;
@@ -203,6 +216,8 @@ int main(int argc, char **argv) {
             fclose(received);return 0;
         }
         printf("RAW-ACK:%s",input);fflush(stdout);
+        // The CLI draws its input box again after each turn.
+        draw_idle_prompt();
     }
 }
 "#;

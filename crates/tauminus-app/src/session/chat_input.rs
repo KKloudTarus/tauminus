@@ -153,8 +153,8 @@ impl Input {
 ///    and plain typed text, so it certainly submitted that prompt;
 /// 2. the latest reported turn lacks the Stop that provably ends it;
 /// 3. a speculative Enter, which may have submitted, has had no start, and
-///    the CLI's screen has not shown its idle, empty prompt since;
-/// 4. the CLI's screen shows a turn's footer offering to interrupt it.
+///    the CLI has not written its idle, empty input box and footer since;
+/// 4. the footer right under the CLI's input box offers to interrupt a turn.
 ///
 /// No timer clears anything. An Enter of a known, typed draft keeps the
 /// digest of its text, and a start carries the digest of its prompt's text.
@@ -338,7 +338,7 @@ impl Turns {
         true
     }
 
-    // The screen shows the CLI at its idle, empty prompt, drawn after the last
+    // The CLI wrote its idle, empty input box and footer after the last
     // start, Stop and input: no prompt runs or waits, so an Enter that may
     // have submitted has finished or submitted nothing. A definite Enter is
     // never cleared this way. Enters the full queue could not keep clear the

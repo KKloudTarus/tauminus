@@ -712,11 +712,13 @@ impl Handoff<'_> {
         retained_note
     }
 
-    // The guessed Enter holds notes until the CLI's screen shows its idle,
-    // empty prompt. No timer releases it.
+    // The guessed Enter holds notes until the CLI draws its idle, empty
+    // input box again. No timer releases it. From then on the CLI draws the
+    // box after each turn, as Claude Code does.
     fn settle_guessed_enter(&self, raw: &Value, fresh: &Value) -> Result<Value, Value> {
         let session = &raw["session"];
         assert!(self.raw_receipt(raw, fresh).is_err());
+        fs::write(self.folder.join("draw-partial-output"), []).unwrap();
         fs::write(self.folder.join("draw-idle-prompt"), []).unwrap();
         call(
             &self.app,
@@ -724,16 +726,48 @@ impl Handoff<'_> {
             json!({"id":session,"data":"\r"}),
         )
         .unwrap();
+        self.redraw_above_the_input_box(raw, fresh);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let receipt = loop {
+        loop {
             std::thread::park_timeout(Duration::from_millis(50));
             let receipt = self.raw_receipt(raw, fresh);
             if receipt.is_ok() || std::time::Instant::now() >= deadline {
                 break receipt;
             }
-        };
-        fs::remove_file(self.folder.join("draw-idle-prompt")).unwrap();
-        receipt
+        }
+    }
+
+    // Output that rewrites only a row above the CLI's input box leaves the
+    // old box unproven: no note bytes and the same saved revision. The PTY
+    // draws the idle box once the file that holds it back is gone.
+    fn redraw_above_the_input_box(&self, raw: &Value, fresh: &Value) {
+        let pastes = fs::read(self.folder.join("raw-pastes")).unwrap_or_default();
+        let drawn = self.folder.join("partial-output-drawn");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !drawn.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the PTY did not draw the partial output"
+            );
+            std::thread::yield_now();
+        }
+        // The session takes the output within a few batches.
+        let settled = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < settled {
+            assert!(self.raw_receipt(raw, fresh).is_err());
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+        assert_eq!(self.prepare_notes(), *fresh);
+        assert_eq!(
+            fs::read(self.folder.join("raw-pastes")).unwrap_or_default(),
+            pastes
+        );
+        fs::remove_file(self.folder.join("draw-partial-output")).unwrap();
+        fs::remove_file(drawn).unwrap();
+        witness(format_args!(
+            "Partial redraw refused: case={} saved={} note_bytes=0",
+            self.scenario, fresh["notes"]
+        ));
     }
 
     fn check_idle_enter(&self, raw: &Value, wire: &mut String) {
