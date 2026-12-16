@@ -9,6 +9,7 @@ import "@/app/styles.css";
 import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import { FinderCore } from "@/features/terminal/find-worker-core.ts";
 import type { FoundPage } from "@/features/terminal/find.ts";
+import { FIRST_REPLY_MS } from "@/features/terminal/test-support.ts";
 import {
   type CommandOutputsClient,
   type FullOutputSpec,
@@ -84,7 +85,8 @@ it("draws the output at its width, says what was left out, and finds and copies"
   expect(said()).toBe("");
   await page.getByRole("searchbox", { name: "Find in output" }).fill("absent");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(said).toBe("No match");
+  // The first answer from Find's worker, which may still be loading.
+  await expect.poll(said, { timeout: FIRST_REPLY_MS }).toBe("No match");
   await expect.element(dialog.getByText("No match", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Copy output" }).click();
   await expect.poll(() => copy.mock.calls[0]?.[0]).toBe("red\nneedle\n");

@@ -19,6 +19,7 @@ import { TerminalController } from "./controller.ts";
 import type { FromFinder } from "./find-worker-core.ts";
 import type { RendererPreference } from "./renderer.ts";
 import { TerminalView } from "./TerminalView.tsx";
+import { FIRST_REPLY, FIRST_REPLY_MS } from "./test-support.ts";
 
 /** One session the test answers for the shell. */
 class FakeSessions implements SessionClient {
@@ -138,16 +139,16 @@ function selectedRow(controller: TerminalController): number | undefined {
 }
 
 /**
- * How long to wait for the first reply after Find opens. Each open starts the pane's worker (close
- * drops it), and find-session gives a start 15 s (`STARTUP_MS`); with several test files sharing
- * the browser, a start has taken 2 s. Later replies come from a running worker.
+ * A search that ran into the 1.5 s deadline (`DEADLINE_MS`), and then the next one, on the new
+ * worker that replaces the stopped one.
  */
-const FIRST_REPLY = { timeout: 5000 };
+const AFTER_DEADLINE = { timeout: 1500 + FIRST_REPLY_MS };
 
 /**
  * Register before Find so a real worker reply can be delivered after the next user action.
  * A search's `started` is held with its answer: the 1.5 s search deadline runs from it, and in
  * a busy browser a user action can take longer than that, which stops the search as too slow.
+ * A trigger whose search needs a new worker passes `FIRST_REPLY_MS`.
  */
 function delayResult(timeout = 1000) {
   let holding = false;
@@ -171,11 +172,11 @@ function delayResult(timeout = 1000) {
     }
   }
   vi.stubGlobal("Worker", DelayedWorker);
-  return async (trigger: () => void | Promise<void>) => {
+  return async (trigger: () => void | Promise<void>, wait = timeout) => {
     release = undefined;
     holding = true;
     await trigger();
-    await vi.waitFor(() => expect(release).toBeDefined(), { timeout });
+    await vi.waitFor(() => expect(release).toBeDefined(), { timeout: wait });
     return release!;
   };
 }
@@ -212,8 +213,8 @@ function trackHits({ controller, count, bar }: Awaited<ReturnType<typeof pane>>)
       checkCell(x, row);
       return [x, count(), bar()?.querySelector("output")?.textContent];
     }, wait);
-  const stepTwice = async (row: number) => {
-    const results = [await read(row)];
+  const stepTwice = async (row: number, wait?: typeof FIRST_REPLY) => {
+    const results = [await read(row, wait)];
     await userEvent.keyboard("{F3}");
     results.push(await read(row));
     await userEvent.keyboard("{Enter}");
@@ -281,7 +282,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     expect(buffer.getLine(8192)?.isWrapped).toBe(true);
     expect(buffer.getLine(8192)?.translateToString(true)).toBe("dle");
     find.open("needle");
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"), { timeout: 5000 });
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     expect(find.held).toBe(2);
     find.setQuery({ term: "^dle", regex: true });
     await vi.waitFor(() => expect(count()).toBe("No results"));
@@ -451,7 +452,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       let older: (() => void) | undefined;
       if (hold === "initial") {
         await write("?");
-        older = await holdResult(() => find.open("hit"));
+        older = await holdResult(() => find.open("hit"), FIRST_REPLY_MS);
       } else {
         await open();
         if (hold === "case") {
@@ -519,9 +520,9 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const { checkCell } = trackActiveCell(terminal);
       if (toggle) find.open("hit");
       await vi.waitFor(() => expect(count()).toBe(toggle ? "2 of 3" : ""), FIRST_REPLY);
-      const release = await holdResult(() =>
-        toggle ? userEvent.click(button("Match case")!) : find.open("hit"),
-      );
+      const release = toggle
+        ? await holdResult(() => userEvent.click(button("Match case")!))
+        : await holdResult(() => find.open("hit"), FIRST_REPLY_MS);
       await write("\r\n".repeat(rows));
       const row = scrollback - 1;
       expect(terminal.buffer.active.getLine(row)?.translateToString(true)).toBe("hit hit");
@@ -567,7 +568,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const { checkCell } = trackActiveCell(terminal);
       find.open("");
       const search = () => find.setQuery({ term, regex: term !== "aa" });
-      const release = held ? await holdResult(search) : search();
+      const release = held ? await holdResult(search, FIRST_REPLY_MS) : search();
       const initial = term === "^it|hit" ? "1 of 2" : "2 of 3";
       await vi.waitFor(() => expect(count()).toBe(held ? "No results" : initial), FIRST_REPLY);
       const spoken = new Set<string>();
@@ -854,7 +855,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       vi.useRealTimers();
     }
     await userEvent.keyboard("{Enter}");
-    await vi.waitFor(() => expect(controller.find.state.count).toBe(2), { timeout: 5000 });
+    await vi.waitFor(() => expect(controller.find.state.count).toBe(2), AFTER_DEADLINE);
     expect(count()).toBe("2 of 2");
     await userEvent.keyboard("{Enter}");
     expect(count()).toBe("1 of 2");
@@ -867,7 +868,8 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const { controller, show, count, button } = await pane();
       await show("new new");
       controller.find.open("missing");
-      await vi.waitFor(() => expect(count()).toBe("No results"), FIRST_REPLY);
+      // The count says "No results" before any reply; what is said waits for it.
+      await vi.waitFor(() => expect(controller.find.state.spoken).toBe("No results"), FIRST_REPLY);
       const release = await holdResult(() => controller.find.setQuery({ term: "new" }));
       expect(button(name)?.getAttribute("aria-disabled")).toBe("true");
       button(name)!.click();
@@ -974,7 +976,8 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       );
       controller.setUnseen(false);
       expect(document.activeElement).toBe(field());
-      expect(await stepTwice(row)).toEqual([
+      // A search held over the hide took its worker with it: the return starts a new one.
+      expect(await stepTwice(row, held ? FIRST_REPLY : undefined)).toEqual([
         expectedHit(4, prefix),
         expectedHit(0, prefix),
         expectedHit(4, prefix),
@@ -989,7 +992,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     const buffer = controller.terminal.buffer.active;
     const top = buffer.viewportY;
     expect(top).toBeGreaterThan(0);
-    const release = await holdResult(() => controller.find.open("needle"));
+    const release = await holdResult(() => controller.find.open("needle"), FIRST_REPLY_MS);
     expect(controller.find.state.count).toBe(0);
     expect(buffer.viewportY).toBe(top);
     controller.setUnseen(true);
@@ -998,8 +1001,9 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     expect(controller.find.held).toBe(0);
     expect(buffer.viewportY).toBe(top);
     await show("\r\nneedle");
+    // Hidden with its search unanswered, the pane dropped the worker: the return starts a new one.
     controller.setUnseen(false);
-    await vi.waitFor(() => expect(count()).toBe("2 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("2 of 2"), FIRST_REPLY);
     await userEvent.keyboard("{F3}");
     await vi.waitFor(() => expect(count()).toBe("1 of 2"));
     expect(buffer.viewportY).toBe(0);
@@ -1010,14 +1014,15 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     const { controller, show, count } = await pane();
     await settled(controller);
     await show("needle" + "\r\nrow".repeat(80));
-    const release = await holdResult(() => controller.find.open("needle"));
+    const release = await holdResult(() => controller.find.open("needle"), FIRST_REPLY_MS);
     controller.setUnseen(true);
     await show("\r\nneedle");
     const post = vi.spyOn(Worker.prototype, "postMessage");
     try {
       controller.setUnseen(false);
       expect(post.mock.calls.some(([message]) => message.type === "search")).toBe(true);
-      await vi.waitFor(() => expect(count()).toBe("2 of 2"));
+      // Hidden with its search unanswered, the pane dropped the worker: this is a new one.
+      await vi.waitFor(() => expect(count()).toBe("2 of 2"), FIRST_REPLY);
     } finally {
       post.mockRestore();
       release();
@@ -1431,7 +1436,8 @@ describe("the find bar", () => {
     );
     button("In this command")?.click();
     await vi.waitFor(() => expect(controller.find.state.scoped).toBe(true));
-    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    // The first reply since Find opened.
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
     controller.find.setQuery({ term: "p" });
     await vi.waitFor(() => expect(count()).toBe("No results"));
   });
@@ -1679,7 +1685,7 @@ describe("the find bar", () => {
       const column = () =>
         drawn.mock.calls.find(([d]) => !d.marker.isDisposed && d.backgroundColor === active)?.[0].x;
       find.setQuery({ term: "h" });
-      await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 2"));
+      await vi.waitFor(() => expect(find.state.spoken).toBe("1 of 2"), FIRST_REPLY);
       await userEvent.keyboard("{F3}");
       expect(column()).toBe(6);
       await show("z\r\n".repeat(lines));
@@ -1923,13 +1929,13 @@ describe("the find bar's keys and focus", () => {
     const started = performance.now();
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(performance.now() - started).toBeLessThan(600);
-    await vi.waitFor(() => expect(count()).toBe("Pattern too slow"), { timeout: 5000 });
+    await vi.waitFor(() => expect(count()).toBe("Pattern too slow"), AFTER_DEADLINE);
     expect(field()?.getAttribute("aria-describedby")).toBe(
       field()?.parentElement?.querySelector(".tm-find-count")?.id,
     );
     // A pattern that is fine runs in a new worker.
     controller.find.setQuery({ term: "libssl" });
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
   });
 
   it("names the problem with a pattern from the field, and dims what cannot be used", async () => {
@@ -1977,7 +1983,7 @@ describe("the find bar's keys and focus", () => {
       expect(buffer.viewportY).toBe(row);
       expect(buffer.getLine(row)?.translateToString(true)).toBe("needle");
     };
-    const clear = async () => {
+    const clear = async (wait?: typeof FIRST_REPLY) => {
       await vi.waitFor(() => {
         expect(count()).toBe("1 of 1");
         expect(find.held).toBe(1);
@@ -1988,11 +1994,11 @@ describe("the find bar's keys and focus", () => {
           header()!.getBoundingClientRect().bottom,
         );
         expect(row - buffer.viewportY).toBeLessThan(terminal.rows);
-      });
+      }, wait);
     };
     await cover();
     find.open("needle");
-    await clear();
+    await clear(FIRST_REPLY);
     await cover();
     await userEvent.keyboard("{F3}");
     await clear();
