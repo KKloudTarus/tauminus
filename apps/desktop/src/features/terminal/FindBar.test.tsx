@@ -569,7 +569,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
       const search = () => find.setQuery({ term, regex: term !== "aa" });
       const release = held ? await holdResult(search) : search();
       const initial = term === "^it|hit" ? "1 of 2" : "2 of 3";
-      await vi.waitFor(() => expect(count()).toBe(held ? "No results" : initial));
+      await vi.waitFor(() => expect(count()).toBe(held ? "No results" : initial), FIRST_REPLY);
       const spoken = new Set<string>();
       const stop = find.subscribe(() => spoken.add(find.state.spoken));
       await write("\r\n".repeat(3));
@@ -705,7 +705,9 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     controller.terminal.scrollToTop();
     controller.find.open("needle");
     await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
-    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    // The bar can still show the count from before the close until React renders again;
+    // the decoration is what shows the new worker's reply came.
+    await vi.waitFor(() => expect(controller.find.held).toBe(1), FIRST_REPLY);
   });
 
   it("reaches and highlights hits beyond the worker page and wraps both ways", async () => {
@@ -840,7 +842,7 @@ describe("Find with real worker replies and xterm cells (#910)", () => {
     await show("old old old\r\nnew new");
     controller.openFind();
     controller.find.setQuery({ term: "old|^(a+)+$", regex: true });
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
     const before = started;
     await show("\r\n" + "a".repeat(40) + "!");
     await vi.waitFor(() => expect(started).toBeGreaterThan(before));
@@ -1274,7 +1276,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(document.activeElement).toBe(field()));
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
     await userEvent.keyboard("{Enter}");
     expect(count()).toBe("2 of 3");
     await userEvent.keyboard("{Enter}{Enter}");
@@ -1295,7 +1297,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("needle");
-    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    await vi.waitFor(() => expect(controller.find.held).toBe(1), FIRST_REPLY);
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(bar()).toBeNull());
     expect(controller.find.held).toBe(0);
@@ -1321,13 +1323,13 @@ describe("the find bar", () => {
     expect(terminal.getSelection()).toBe(selected);
     controller.openFind();
     await vi.waitFor(() => expect(field()?.value).toBe(selected));
-    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
     await userEvent.keyboard("{F3}");
     expect(count()).toBe("2 of 2");
     controller.closeFind();
     terminal.selectLines(0, 1);
     controller.openFind();
-    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
     expect(field()?.value).toBe(selected);
   });
 
@@ -1350,7 +1352,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("error");
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
     button("Match case")?.click();
     await vi.waitFor(() => expect(count()).toBe("1 of 1"));
     expect(button("Match case")?.getAttribute("aria-pressed")).toBe("true");
@@ -1375,7 +1377,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
     // The first command, chosen by a jump back.
     controller.jumpToCommand(-1);
     controller.jumpToCommand(-1);
@@ -1398,7 +1400,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("later");
-    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
     controller.jumpToCommand(-1);
     controller.jumpToCommand(-1);
     await vi.waitFor(() =>
@@ -1792,7 +1794,7 @@ describe("the find bar", () => {
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
     button("In this command")?.click();
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     // Clearing the screen takes the blocks on it.
     await show("\u001b[H\u001b[2Jhit\r\n");
     await vi.waitFor(() => expect(controller.find.state.scoped).toBe(false));
@@ -1809,7 +1811,7 @@ describe("the find bar", () => {
     const rows = controller.terminal.rows;
     const buffer = controller.terminal.buffer.active;
     // The current match is the first one in view: line 300 − rows.
-    await vi.waitFor(() => expect(count()).toBe(`${301 - rows} of 300`));
+    await vi.waitFor(() => expect(count()).toBe(`${301 - rows} of 300`), FIRST_REPLY);
     expect(buffer.viewportY).toBe(300 - rows);
     expect(controller.find.held).toBe(rows);
     controller.terminal.scrollToTop();
@@ -1828,7 +1830,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit{Enter}");
-    await vi.waitFor(() => expect(count()).toBe("2 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("2 of 2"), FIRST_REPLY);
     await show("hit c\r\n");
     await vi.waitFor(() => expect(count()).toBe("2 of 3"));
   });
@@ -1840,7 +1842,7 @@ describe("the find bar", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     expect(button("In this command")?.getAttribute("aria-disabled")).toBe("true");
     await show("\u001b[?1049l");
     await vi.waitFor(() => expect(count()).toBe("1 of 1"));
@@ -1855,7 +1857,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 3"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 3"), FIRST_REPLY);
     button("Match case")?.focus();
     await userEvent.keyboard("{F3}");
     expect(count()).toBe("2 of 3");
@@ -1874,7 +1876,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 2"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 2"), FIRST_REPLY);
     const press = (key: string, init: KeyboardEventInit = {}) =>
       field()?.dispatchEvent(
         new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
@@ -1898,7 +1900,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(document.activeElement).toBe(field()));
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    await vi.waitFor(() => expect(controller.find.held).toBe(1), FIRST_REPLY);
     controller.focus();
     // The tab goes out of view and back: the pane unmounts, the controller detaches.
     await screen.rerender(<div />);
@@ -1951,7 +1953,7 @@ describe("the find bar's keys and focus", () => {
     controller.closeFind();
     controller.terminal.select(5, 0, 11);
     controller.openFind();
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     expect(field()?.value).toBe(String.raw`\$5\.00 \(net\)`);
   });
 
@@ -2004,7 +2006,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     expect(bar()?.getAttribute("data-dodge")).toBe("true");
     const area = screen.container.querySelector(".tm-terminal-view")!.getBoundingClientRect();
     expect(bar()!.getBoundingClientRect().top).toBeGreaterThan(area.top + area.height / 2);
@@ -2073,7 +2075,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(controller.find.held).toBe(1));
+    await vi.waitFor(() => expect(controller.find.held).toBe(1), FIRST_REPLY);
     const drawn = vi.spyOn(controller.terminal, "registerDecoration");
     const root = document.documentElement;
     root.style.setProperty("--terminal-find-active", "#123456");
@@ -2140,7 +2142,7 @@ describe("the find bar's keys and focus", () => {
       view.style.height = "120px";
       controller.find.setQuery({ term: "query" });
       // oxlint-disable-next-line no-await-in-loop -- one pane at a time
-      await vi.waitFor(() => expect(controller.find.state.spoken).toBe("No results"));
+      await vi.waitFor(() => expect(controller.find.state.spoken).toBe("No results"), FIRST_REPLY);
       // oxlint-disable-next-line no-await-in-loop -- one pane at a time
       await vi.waitFor(() => {
         const box = found.getBoundingClientRect();
@@ -2158,7 +2160,7 @@ describe("the find bar's keys and focus", () => {
     controller.openFind();
     await vi.waitFor(() => expect(field()).not.toBeNull());
     await userEvent.keyboard("hit");
-    await vi.waitFor(() => expect(count()).toBe("1 of 1"));
+    await vi.waitFor(() => expect(count()).toBe("1 of 1"), FIRST_REPLY);
     controller.setUnseen(true);
     expect(controller.find.held).toBe(0);
     await show("hit again\r\n");
