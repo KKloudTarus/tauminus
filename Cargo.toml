@@ -45,6 +45,7 @@ tauminus-serial = { path = "crates/tauminus-serial" }
 tauminus-pty = { path = "crates/tauminus-pty" }
 tauminus-ssh = { path = "crates/tauminus-ssh" }
 tauminus-store = { path = "crates/tauminus-store" }
+tauminus-team = { path = "crates/tauminus-team" }
 tauminus-telnet = { path = "crates/tauminus-telnet" }
 tauminus-mosh = { path = "crates/tauminus-mosh" }
 
@@ -130,6 +131,11 @@ unimplemented = "deny"
 # The helper installer hashes the bundled helper (up to 3 MiB), which is slow
 # with an unoptimised SHA-256 in a debug build; its tests do it many times.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# The Hub test verifies 4,097 membership signatures when sharing after revocation.
+# Optimise the curve arithmetic without relaxing the client's timeout.
+[profile.test.package.curve25519-dalek]
 opt-level = 3
 
 [profile.release]

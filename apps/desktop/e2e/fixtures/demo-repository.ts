@@ -197,12 +197,25 @@ export async function demoRepository(page: Page, root: string, original: string)
     },
     commitTreeChanges: async (project, tree, parent) => {
       verify(project);
-      if (!parent || parent !== (await branch()).oid) throw changedIndex();
-      // The demo starts with one committed README and only edits that file.
-      const status = (await git("diff", "--name-status", parent, tree, "--", path)).trimEnd();
-      if (!status) return [];
-      if (status !== `M\t${path}`) throw Error("Unexpected demo tree change: " + status);
-      return [{ path, origPath: null, staged: true, exactPath: true, state: "modified" }];
+      if (parent === null) throw Error("The demo repository has a parent commit.");
+      const verifyParent = async () => {
+        if (parent !== (await branch()).oid)
+          throw Error("The branch moved. Refresh and draft again.");
+      };
+      await verifyParent();
+      if (
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(tree) ||
+        (await git("cat-file", "-t", tree)).trim() !== "tree"
+      )
+        throw Error("Expected a reviewed Git tree");
+      // README is the fixture's only file. Inspect the two immutable trees,
+      // including whether the file exists, without reading or writing the index.
+      const before = await git("ls-tree", parent, "--", path);
+      const after = await git("ls-tree", tree, "--", path);
+      await verifyParent();
+      if (before === after) return [];
+      const state = !before ? "added" : !after ? "deleted" : "modified";
+      return [{ path, origPath: null, staged: true, exactPath: true, state }];
     },
     commit: async (project, message, amend, review, expectedTree) => {
       await verifyReview(review);

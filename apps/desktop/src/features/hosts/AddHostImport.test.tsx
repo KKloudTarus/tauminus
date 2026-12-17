@@ -571,11 +571,11 @@ describe("An import under way", () => {
             await ssh;
             return client.importSshConfig(token, chosen);
           },
-          async importFrom(kind) {
+          async csvImport(token, chosen) {
             writes += 1;
             await file;
             if (outcome === "failure") throw new Error("file write failed");
-            return client.importFrom(kind);
+            return client.csvImport(token, chosen);
           },
         }),
       });
@@ -589,6 +589,7 @@ describe("An import under way", () => {
       await tab("File or cloud").click();
       const source = page.getByRole("button", { name: "A PuTTY .reg export…" });
       await source.click();
+      await page.getByRole("button", { name: "Import selected hosts" }).click();
       await expect.poll(() => writes).toBe(1);
       await expect.element(page.getByText(/You can close this dialog/)).toBeVisible();
       await page.getByRole("button", { name: "Done", exact: true }).click();
@@ -608,6 +609,10 @@ describe("An import under way", () => {
       await open(made, { mode: "fileOrCloud" });
       const pattern = outcome === "failure" ? /file write failed/ : /Imported.*PuTTY/;
       await expect.element(page.getByText(pattern)).toBeVisible();
+      const imported = savedHosts(made).filter((host) => host.address.endsWith(".example"));
+      expect(imported.map((host) => host.address).toSorted()).toEqual(
+        outcome === "success" ? ["db.example", "web.example"] : [],
+      );
       expect(made.app.hosts.getSnapshot().notice).toMatch(pattern);
       expect(made.app.hosts.getSnapshot().sshImport?.kind).toBe("complete");
       expect(writes).toBe(1);
@@ -939,6 +944,102 @@ describe("File or cloud", () => {
     expect(made.app.hosts.getSnapshot().view.groups.find((g) => g.id === host?.group)?.name).toBe(
       "d".repeat(128),
     );
+  });
+
+  it.each([
+    { format: "PuTTY", source: /A PuTTY .reg export/ },
+    { format: "SecureCRT", source: /SecureCRT.s session folder/ },
+  ])("cancels and confirms selected $format sessions", async ({ format, source }) => {
+    const made = await setup();
+    await open(made, { mode: "fileOrCloud" });
+    const pick = page.getByRole("button", { name: source });
+    await pick.click();
+    const preview = page.getByRole("region", { name: format + " import preview" });
+    const first = preview.getByRole("checkbox", {
+      name: /web.example.*via east.example, key reference 1/,
+    });
+    const alternateRoute = preview.getByRole("checkbox", {
+      name: /web.example.*via west.example, key reference 1/,
+    });
+    const alternateKey = preview.getByRole("checkbox", {
+      name: /web.example.*via west.example, key reference 2/,
+    });
+    await expect.element(first).toBeChecked();
+    await expect.element(preview.getByRole("checkbox", { name: /db.example/ })).toBeChecked();
+    await alternateRoute.click();
+    await preview.getByRole("button", { name: "Cancel preview" }).click();
+    expect(savedHosts(made)).toEqual([]);
+    expect(made.app.hosts.getSnapshot().view.groups).toEqual([]);
+    await pick.click();
+    await expect.element(first).toBeChecked();
+    await alternateKey.click();
+    await expect.element(first).not.toBeChecked();
+    await expect.element(alternateRoute).not.toBeChecked();
+    expect(preview.element().textContent).not.toContain("/fixture/");
+    await preview.getByRole("checkbox", { name: /db.example/ }).click();
+    await preview.getByRole("button", { name: "Import selected hosts" }).click();
+    await expect.poll(() => savedHosts(made).map((host) => host.address)).toEqual(["web.example"]);
+    expect(savedHosts(made)[0]?.settings).toMatchObject({
+      jumps: ["west.example"],
+      identityFiles: ["/fixture/key-2"],
+    });
+    expect(made.app.hosts.getSnapshot().view.groups.map((group) => group.name)).toEqual([format]);
+  });
+
+  it.each([
+    { format: "PuTTY", source: /A PuTTY .reg export/ },
+    { format: "SecureCRT", source: /SecureCRT.s session folder/ },
+  ])("reports omitted $format items before and after saving", async ({ format, source }) => {
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        async sessionsPreview(kind) {
+          const preview = await client.sessionsPreview(kind);
+          return preview && { ...preview, omittedRows: 2 };
+        },
+        async csvImport(token, chosen) {
+          return { ...(await client.csvImport(token, chosen)), omittedRows: 2 };
+        },
+      }),
+    });
+    await open(made, { mode: "fileOrCloud" });
+    await page.getByRole("button", { name: source }).click();
+    const preview = page.getByRole("region", { name: format + " import preview" });
+    await expect.element(preview.getByText("2 additional rows omitted.")).toBeVisible();
+    await preview.getByRole("button", { name: "Import selected hosts" }).click();
+    await expect
+      .element(page.getByRole("alert").filter({ hasText: "2 further rows omitted" }))
+      .toBeVisible();
+  });
+
+  it("shows the unread SecureCRT folder count in the preview and saved import report", async () => {
+    const depthWarning = "Folders skipped at the 16-level depth limit: 1";
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        async sessionsPreview(kind) {
+          const preview = await client.sessionsPreview(kind);
+          return preview && { ...preview, rows: preview.rows.slice(0, 1), depthWarning };
+        },
+        async csvImport(token, chosen) {
+          const done = await client.csvImport(token, chosen);
+          return {
+            ...done,
+            result: { ...done.result, skipped: [], skippedCount: 0 },
+            depthWarning,
+          };
+        },
+      }),
+    });
+    await open(made, { mode: "fileOrCloud" });
+    await page.getByRole("button", { name: /SecureCRT.s session folder/ }).click();
+    const preview = page.getByRole("region", { name: "SecureCRT import preview" });
+    await expect.element(preview.getByText(depthWarning)).toBeVisible();
+    await preview.getByRole("button", { name: "Import selected hosts" }).click();
+    await expect
+      .element(page.getByRole("alert"))
+      .toHaveTextContent(`Imported 1 host from SecureCRT. ${depthWarning}`);
+    expect(savedHosts(made).map((host) => host.address)).toEqual(["web.example"]);
   });
 
   it("reviews local PuTTY and KiTTY sessions and saves only the confirmed rows", async () => {

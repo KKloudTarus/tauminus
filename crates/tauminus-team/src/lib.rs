@@ -23,7 +23,7 @@ mod keys;
 mod log;
 mod seal;
 
-pub use item::{ItemHeader, SealedItem, open_item, seal_item};
+pub use item::{ItemHeader, SealedItem, SealedTeamLog, open_item, seal_item, seal_team_log};
 pub use keys::{DeviceCard, DeviceId, DeviceKeys, UserId, VaultId};
 pub use log::{Entry, Invite, Keyring, Log, Op, Role, Rotation};
 pub use seal::{KeyKind, SealedKey, Wrap};

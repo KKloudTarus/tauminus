@@ -6,12 +6,47 @@ import { expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
+import { choose, expectPicked, optionValues, picker } from "@/design/select-testing.ts";
 import { html } from "@/design/test-support.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { KeysPage } from "./KeysPage.tsx";
+
+it("shows the system idle ceiling and lets the user choose a shorter timeout", async () => {
+  const vault = fakeVault();
+  await vault.create("fixture passphrase");
+  const status = vault.status.bind(vault);
+  vi.spyOn(vault, "status").mockImplementation(async () => {
+    const current = await status();
+    return { ...current, idleMinutes: Math.min(current.idleMinutes, 7), idleLimitMinutes: 7 };
+  });
+  const shell = new Workbench({
+    hosts: fakeHosts(),
+    sessions: fakeSessions,
+    vault,
+    userAgent: "test",
+    storage: localStorage,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  try {
+    const view = await render(<KeysPage shell={shell} host={undefined} />);
+    await view.getByText("Settings", { exact: true }).click();
+    await expect
+      .element(view.getByText("System policy limits vault inactivity to 7 minutes."))
+      .toBeVisible();
+    const idle = picker(view, "Lock after this long unused");
+    await expectPicked(idle, "7");
+    expect(await optionValues(idle)).toEqual(["1", "5", "7"]);
+    await choose(idle, "5");
+    await expect.poll(async () => (await status()).idleMinutes).toBe(5);
+    await expectPicked(idle, "5");
+  } finally {
+    shell.dispose();
+  }
+});
 
 it("keeps the identity when its saved host assignments cannot be loaded", async () => {
   const hosts = fakeHosts();
@@ -137,7 +172,7 @@ it("keeps a record that held a copied agent token off sync in the editor", async
 });
 
 /** Picks `label` in the host list Install on host uses. */
-async function choose(label: string) {
+async function pickHost(label: string) {
   await page.getByRole("button", { name: "Host to install the key on" }).click();
   await page.getByRole("option", { name: label }).click();
 }
@@ -174,7 +209,7 @@ it("keeps Install off for a host that cannot take a key, and on for another", as
       .getByRole("button", { name: /^Deploy/u })
       .click();
     const button = page.getByRole("button", { name: "Install on host" });
-    await choose("Windows host");
+    await pickHost("Windows host");
     await button.click();
     await expect.element(page.getByRole("alert")).toHaveTextContent(refusal);
     expect(install).toHaveBeenCalledTimes(1);
@@ -184,7 +219,7 @@ it("keeps Install off for a host that cannot take a key, and on for another", as
     await expect.element(button).toHaveAccessibleDescription(/OpenSSH for Windows/u);
     html(button.element()).click();
     expect(install).toHaveBeenCalledTimes(1);
-    await choose("Linux host");
+    await pickHost("Linux host");
     await expect.element(button).not.toHaveAttribute("aria-disabled");
     await button.click();
     await expect
@@ -193,7 +228,7 @@ it("keeps Install off for a host that cannot take a key, and on for another", as
     expect(install).toHaveBeenCalledTimes(2);
     expect(install.mock.calls.map((call) => call[1])).toEqual([windows, linux]);
     // Going back to the Windows host finds it still refused.
-    await choose("Windows host");
+    await pickHost("Windows host");
     await expect.element(button).toHaveAttribute("aria-disabled", "true");
     html(button.element()).click();
     expect(install).toHaveBeenCalledTimes(2);

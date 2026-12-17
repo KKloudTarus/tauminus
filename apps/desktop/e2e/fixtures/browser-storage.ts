@@ -3,7 +3,7 @@
 
 import { expect, type Page } from "@playwright/test";
 
-export async function expectCleanBrowserStorage(page: Page, commandMarker: string): Promise<void> {
+export async function expectCleanBrowserStorage(page: Page, privateText: string): Promise<void> {
   const storedKeys = await page.evaluate((marker) => {
     const unexpectedKeys = (store: Storage) => {
       const keys: string[] = [];
@@ -17,6 +17,6 @@ export async function expectCleanBrowserStorage(page: Page, commandMarker: strin
       return keys;
     };
     return { local: unexpectedKeys(localStorage), session: unexpectedKeys(sessionStorage) };
-  }, commandMarker);
+  }, privateText);
   expect(storedKeys).toEqual({ local: [], session: [] });
 }

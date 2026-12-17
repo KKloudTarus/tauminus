@@ -16,9 +16,12 @@ use crate::{Hash, TeamError};
 
 const ENTRY: &[u8] = b"tauminus-team/entry/1";
 
+mod decode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     View,
+    Use,
     Edit,
     Admin,
 }
@@ -27,6 +30,7 @@ impl Role {
     fn tag(self) -> u8 {
         match self {
             Self::View => 1,
+            Self::Use => 4,
             Self::Edit => 2,
             Self::Admin => 3,
         }
@@ -319,6 +323,19 @@ impl Log {
         Ok(log)
     }
 
+    /// Consumes this verified state and checks a strictly contiguous suffix.
+    /// On error the partial state is dropped. Rebuilding from stored batches
+    /// can therefore extend the log without copying its complete history.
+    pub fn append<'a>(
+        mut self,
+        entries: impl IntoIterator<Item = &'a Entry>,
+    ) -> Result<Self, TeamError> {
+        for entry in entries {
+            self.apply(entry)?;
+        }
+        Ok(self)
+    }
+
     /// Adds the entries that follow the newest one this log holds; those
     /// it already holds, unchanged, are passed over. All or none: a log
     /// that fails to verify is left as it was. O(state) for the copy that
@@ -344,9 +361,36 @@ impl Log {
         Ok(())
     }
 
-    /// Whether an admin kept this item version, at an entry after `seq`.
-    pub(crate) fn kept_after(&self, digest: &Hash, seq: u64) -> bool {
-        self.kept.get(digest).is_some_and(|at| *at > seq)
+    /// The first signed change that interrupted this device's write grant
+    /// after the version was signed. A later grant starts a new period.
+    pub(crate) fn first_write_loss(
+        &self,
+        writer: DeviceId,
+        seq: u64,
+        kind: KeyKind,
+    ) -> Result<Option<u64>, TeamError> {
+        let device = self
+            .devices
+            .get(&writer)
+            .ok_or(TeamError::BadEntry("unknown writer"))?;
+        let changes = self
+            .access
+            .get(&device.card.user)
+            .ok_or(TeamError::BadEntry("unknown writer membership"))?;
+        let after = changes.partition_point(|(at, _)| *at <= seq);
+        let lost_role = changes[after..]
+            .iter()
+            .find(|(_, access)| {
+                !access.is_some_and(|a| {
+                    a.role >= Role::Edit && (kind == KeyKind::Data || a.credentials)
+                })
+            })
+            .map(|(at, _)| *at);
+        Ok(device.removed.into_iter().chain(lost_role).min())
+    }
+
+    pub(crate) fn kept_at(&self, digest: &Hash, seq: u64) -> bool {
+        self.kept.get(digest) == Some(&seq)
     }
 
     pub fn vault(&self) -> VaultId {
@@ -390,6 +434,25 @@ impl Log {
             .map(|access| (access.role, access.credentials))
     }
 
+    /// Checks the newest verified membership before a device uses a shared
+    /// resource. Using shared credentials requires a separate grant.
+    pub fn check_use(&self, device: DeviceId, credentials: bool) -> Result<(), TeamError> {
+        let (seq, _) = self.head();
+        let card = self.device_at(device, seq).ok_or(TeamError::NotAllowed(
+            "the device is not a current vault member",
+        ))?;
+        let access = self.current(&card.user).ok_or(TeamError::NotAllowed(
+            "the device is not a current vault member",
+        ))?;
+        if access.role < Role::Use {
+            return Err(TeamError::NotAllowed("the member may only view the vault"));
+        }
+        if credentials && !access.credentials {
+            return Err(TeamError::NotAllowed("the member has no credentials grant"));
+        }
+        Ok(())
+    }
+
     /// The device's card, when it was in the vault once entry `seq` was
     /// applied.
     pub fn device_at(&self, id: DeviceId, seq: u64) -> Option<&DeviceCard> {
@@ -397,6 +460,11 @@ impl Log {
             .get(&id)
             .filter(|d| d.added <= seq && d.removed.is_none_or(|removed| removed > seq))
             .map(|d| &d.card)
+    }
+
+    /// The device cards in the current signed membership.
+    pub fn active_devices(&self) -> impl Iterator<Item = &DeviceCard> {
+        self.present().map(|(card, _)| card)
     }
 
     fn now(&self) -> u64 {

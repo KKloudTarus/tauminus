@@ -40,6 +40,24 @@ fn quotes_separators_and_line_breaks_follow_rfc_4180() {
 }
 
 #[test]
+fn quoted_header_text_does_not_choose_the_separator_or_end_the_record() {
+    for text in [
+        "Name;\"Note, label, source, region\";Host\r\nweb;local;web.example\r\n",
+        "\"Note \"\"A\"\"\r\nregion\"\tName\tHost\r\nlocal\tweb\tweb.example\r\n",
+        "Name,\"Note; label; source; region\",Host\nweb,local,web.example\n",
+        "Size\";Name;Host\nsmall;web;web.example\n",
+    ] {
+        let (header, omitted) = headers(text);
+        assert_eq!(header.len(), 3);
+        assert_eq!(omitted, 0);
+        let parsed = mapped(text, &suggested(&header)).unwrap();
+        assert_eq!(parsed.source_items, [1]);
+        assert_eq!(parsed.hosts[0].alias, "web");
+        assert_eq!(parsed.hosts[0].hostname, "web.example");
+    }
+}
+
+#[test]
 fn tabs_a_bom_and_a_missing_label_are_taken() {
     let hosts = hosts("\u{feff}Host\tPort\ndb.internal\t22\n");
     assert_eq!(hosts[0].alias, "db.internal", "the host names it");
@@ -53,15 +71,20 @@ fn other_protocols_bad_ports_and_empty_hosts_are_reported() {
          desk,desk.internal,3389,RDP\n\
          odd,odd.internal,ssh,SSH2\n\
          blank,,22,ssh\n\
+         zero,zero.internal,0,ssh\n\
          ,,,\n",
     );
-    assert_eq!(hosts.len(), 3, "the empty row is dropped");
+    assert_eq!(hosts.len(), 4, "the empty row is dropped");
     assert_eq!(hosts[0].problem.as_deref(), Some("a RDP session, not SSH"));
     assert_eq!(
         hosts[1].problem.as_deref(),
         Some("the port ssh is not a number")
     );
     assert_eq!(hosts[2].problem.as_deref(), Some("no host name is set"));
+    assert_eq!(
+        hosts[3].problem.as_deref(),
+        Some("the port must be between 1 and 65535")
+    );
 }
 
 #[test]

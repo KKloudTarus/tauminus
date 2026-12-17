@@ -310,11 +310,30 @@ impl VaultFile {
 
     /// Opens the vault with the master password. Runs Argon2id.
     pub fn open_with_password(&self, password: &[u8]) -> Result<OpenVault, VaultError> {
+        self.open_password_with_budget(password, |_| true)
+    }
+
+    /// Admit the validated costs before deriving the key from this same image.
+    pub fn open_password_with_budget(
+        &self,
+        password: &[u8],
+        admit: impl FnOnce(Kdf) -> bool,
+    ) -> Result<OpenVault, VaultError> {
+        let prepared = self.prepare_password_unlock()?;
+        if !admit(prepared.costs()) {
+            return Err(VaultError::Limit(
+                "Recovery of this higher-cost vault was cancelled.".into(),
+            ));
+        }
+        prepared.open(password)
+    }
+
+    /// Freezes the encrypted image so consent and subsequent derivation refer
+    /// to exactly the same costs and slots, without holding a derivation permit.
+    pub fn prepare_password_unlock(&self) -> Result<PasswordUnlock, VaultError> {
         let (file, seen) = self.read()?;
-        let costs = file.kdf.costs.check()?;
-        let salt = decode_exact::<SALT_LEN>(&file.kdf.salt, "salt")?;
-        let wrapping = derive(password, &salt, costs)?;
-        open(file, seen, SlotKind::Password, &wrapping)
+        file.kdf.costs.check()?;
+        Ok(PasswordUnlock { file, seen })
     }
 
     /// Opens the vault with the key a keychain holds, through a keychain
@@ -325,6 +344,25 @@ impl VaultFile {
         }
         let (file, seen) = self.read()?;
         open(file, seen, kind, key)
+    }
+
+    /// Exports the existing encrypted records and master-password slot. The
+    /// backup never contains the OS keychain slot or its device-bound key.
+    pub fn portable_image(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        let mut file = match self.read_image(true) {
+            Ok((file, _)) => file,
+            Err(VaultError::Missing) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        file.slots.retain(|slot| slot.kind == SlotKind::Password);
+        if file.slots.len() != 1 {
+            return Err(VaultError::Corrupt(
+                "expected one master-password slot".into(),
+            ));
+        }
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|error| VaultError::Io(std::io::Error::other(error)))?;
+        Ok(Some(bytes))
     }
 
     /// The vault's id, without unlocking.
@@ -371,7 +409,11 @@ impl VaultFile {
 
     /// The parsed file and the fingerprint of its bytes.
     fn read(&self) -> Result<(File, u64), VaultError> {
-        let bytes = read_limited(&self.path)?.ok_or(VaultError::Missing)?;
+        self.read_image(false)
+    }
+
+    fn read_image(&self, strict: bool) -> Result<(File, u64), VaultError> {
+        let bytes = crate::read_with(&self.path, strict)?.ok_or(VaultError::Missing)?;
         let file: File =
             serde_json::from_slice(&bytes).map_err(|e| VaultError::Corrupt(e.to_string()))?;
         if file.format != FORMAT {
@@ -394,6 +436,34 @@ impl VaultFile {
         }
         check_id(&file.id)?;
         Ok((file, fingerprint(&bytes)))
+    }
+}
+
+/// A validated encrypted image waiting for password derivation.
+pub struct PasswordUnlock {
+    file: File,
+    seen: u64,
+}
+
+impl std::fmt::Debug for PasswordUnlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordUnlock").finish_non_exhaustive()
+    }
+}
+
+impl PasswordUnlock {
+    pub fn costs(&self) -> Kdf {
+        self.file.kdf.costs
+    }
+
+    pub fn has_keychain_slot(&self) -> bool {
+        self.file.slots.iter().any(|slot| slot.kind.is_keychain())
+    }
+
+    pub fn open(self, password: &[u8]) -> Result<OpenVault, VaultError> {
+        let salt = decode_exact::<SALT_LEN>(&self.file.kdf.salt, "salt")?;
+        let wrapping = derive(password, &salt, self.costs())?;
+        open(self.file, self.seen, SlotKind::Password, &wrapping)
     }
 }
 
@@ -479,6 +549,16 @@ fn open(
 }
 
 impl OpenVault {
+    /// Holds the writer lock after checking that the open snapshot still
+    /// matches the encrypted vault on disk.
+    pub(crate) fn lock_current(&self, file: &VaultFile) -> Result<std::fs::File, VaultError> {
+        let lock = lock_file(&file.path)?;
+        if read_limited(&file.path)?.as_deref().map(fingerprint) != self.seen {
+            return Err(VaultError::Conflict);
+        }
+        Ok(lock)
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -631,6 +711,25 @@ impl OpenVault {
         Ok(())
     }
 
+    /// Prepares an independently owned recovered vault. The OS keychain is
+    /// indexed by vault ID. Keeping that ID would let enabling keychain unlock
+    /// on the recovered profile change the original profile's keychain entry.
+    /// Record IDs, secrets and the history/recording keys are preserved.
+    pub fn into_recovered(mut self, password: &[u8]) -> Result<Self, VaultError> {
+        let mut id = [0; ID_LEN];
+        fill(&mut id)?;
+        self.id = hex(&id);
+        self.pause_recovered_sync()?;
+        self.change_password(password, DEFAULT_KDF)?;
+        self.seen = None;
+        Ok(self)
+    }
+
+    /// Prepares and persists a new, independently owned recovery vault.
+    pub fn save_as_recovered(self, target: &VaultFile, password: &[u8]) -> Result<(), VaultError> {
+        self.into_recovered(password)?.save(target)
+    }
+
     fn set_slot(&mut self, kind: SlotKind, wrapping: &SecretKey) -> Result<(), VaultError> {
         let slot = wrap_slot(
             &self.id,
@@ -705,11 +804,7 @@ impl OpenVault {
         }
         // Another process saving between the check and the rename would be
         // lost; the lock file makes check and write one step.
-        let _lock = lock_file(&file.path)?;
-        let current = read_limited(&file.path)?.as_deref().map(fingerprint);
-        if current != self.seen {
-            return Err(VaultError::Conflict);
-        }
+        let _lock = self.lock_current(file)?;
         let mut name = [0u8; 16];
         fill(&mut name)?;
         write_atomic(&file.path, &bytes, &hex(&name))?;

@@ -122,6 +122,10 @@ export class VaultStore {
     return this.#thenRefresh(this.#client.deleteIdentity(id, expectedHosts));
   }
 
+  exportPrivateKey(identity: IdentityView, password: string): Promise<boolean> {
+    return this.#client.exportPrivateKey(identity.id, identity.name, identity.publicKey, password);
+  }
+
   async setIdle(minutes: number): Promise<void> {
     if (this.#persistIdle) {
       await this.#persistIdle(minutes);
@@ -244,6 +248,7 @@ function sameState(a: VaultState, b: VaultState): boolean {
     x.exists === y.exists &&
     x.unlocked === y.unlocked &&
     x.idleMinutes === y.idleMinutes &&
+    x.idleLimitMinutes === y.idleLimitMinutes &&
     JSON.stringify(x.keychain) === JSON.stringify(y.keychain) &&
     JSON.stringify(x.presence) === JSON.stringify(y.presence) &&
     a.identities.length === b.identities.length &&

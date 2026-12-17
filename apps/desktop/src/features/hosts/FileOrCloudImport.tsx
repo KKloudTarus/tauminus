@@ -21,10 +21,10 @@ import { Radio, RadioGroup } from "@/design/Controls.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import { Download, File, Folder, Info, Search, Server, Warning } from "@/design/icons.tsx";
 import { Select } from "@/design/Select.tsx";
-import type { CloudAsk, CloudPreview, ImportKind, PreviewImportKind } from "@/ipc/index.ts";
+import type { CloudAsk, CloudPreview, ImportKind } from "@/ipc/index.ts";
 
 import { FileImportForm, type FileImportHandle } from "./FileImportForm.tsx";
-import { IMPORT_SOURCES, importNotice, messageOf } from "./hosts-store.ts";
+import { messageOf } from "./hosts-store.ts";
 import type { ModeView } from "./SshConfigImport.tsx";
 import "./add-host.css";
 
@@ -89,10 +89,6 @@ function About({ topic, text }: { topic: string; text: string }) {
   );
 }
 
-type FileOutcome =
-  | { kind: "report"; text: string; partial: boolean }
-  | { kind: "failed"; text: string };
-
 /** The mode's state and view. Nothing runs until the user picks a source. */
 export function useFileOrCloudImport({
   shell,
@@ -116,9 +112,7 @@ export function useFileOrCloudImport({
   const busy = pending ? backgroundImport.text : localBusy;
   const [cloudError, setCloudError] = useState<string>();
   const [preview, setPreview] = useState<CloudPreview>();
-  const [localFile, setFile] = useState<FileOutcome>();
-  const file =
-    backgroundImport && backgroundImport.kind !== "pending" ? backgroundImport : localFile;
+  const file = backgroundImport?.kind === "pending" ? undefined : backgroundImport;
   // The listing asked last: an answer to an earlier one is dropped.
   const asked = useRef(0);
   // Whether the dialog is still open: an answer that comes after it closed
@@ -140,27 +134,6 @@ export function useFileOrCloudImport({
   };
 
   const fileForm = useRef<FileImportHandle>(null);
-  const fromFile = async (kind: Exclude<ImportKind, PreviewImportKind>) => {
-    if (busy !== undefined) return;
-    setBusy(`Importing from ${IMPORT_SOURCES[kind]}…`);
-    setFile(undefined);
-    try {
-      // Detached: Done, Close and Escape work while it runs (#130).
-      const result = await store.importFrom(kind, true);
-      // Picking nothing changes nothing.
-      if (result && alive.current) {
-        setFile({
-          kind: "report",
-          text: importNotice(result, IMPORT_SOURCES[kind]),
-          partial: result.skippedCount > 0,
-        });
-      }
-    } catch (error) {
-      if (alive.current) setFile({ kind: "failed", text: `Import failed: ${messageOf(error)}` });
-    } finally {
-      if (alive.current) setBusy(undefined);
-    }
-  };
 
   const list = (event: FormEvent) => {
     event.preventDefault();
@@ -240,9 +213,7 @@ export function useFileOrCloudImport({
               aria-disabled={busy !== undefined || undefined}
               onClick={() => {
                 if (busy !== undefined) return;
-                if (source.kind === "csv" || source.kind === "mobaXterm" || source.kind === "putty")
-                  fileForm.current?.open(source.kind);
-                else void fromFile(source.kind);
+                fileForm.current?.open(source.kind);
               }}
             >
               {SOURCE_ICON[source.icon]}

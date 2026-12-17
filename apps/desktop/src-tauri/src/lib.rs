@@ -40,6 +40,7 @@ mod mosh;
 mod notices;
 mod preflight;
 mod preview;
+mod profile_backup;
 mod projects;
 mod recents;
 mod recordings;
@@ -270,9 +271,10 @@ macro_rules! registered_commands {
             serial::serial_open,
             config_import::ssh_config_preview,
             config_import::hosts_import_ssh_config_chosen::<tauri::Wry>,
-            import::hosts_import_from::<tauri::Wry>,
+            import::hosts_import_from,
             import::csv_preview::csv_preview::<tauri::Wry>,
             import::csv_preview::moba_preview::<tauri::Wry>,
+            import::csv_preview::sessions_preview::<tauri::Wry>,
             import::csv_preview::putty_preview,
             import::csv_preview::csv_remap,
             import::csv_preview::csv_import_chosen,
@@ -367,6 +369,7 @@ macro_rules! registered_commands {
             vault::identities_list,
             vault::identity_save,
             vault::identity_delete::<tauri::Wry>,
+            vault::key_export::identity_export_private_key::<tauri::Wry>,
             ssh::identity_install,
             agent_tokens::agent_token_review,
             agent_tokens::agent_token_copy,
@@ -402,6 +405,11 @@ macro_rules! registered_commands {
             settings::settings_clear_override,
             settings::settings_reset_group,
             settings::settings_import_legacy,
+            profile_backup::profile_backup_save::<tauri::Wry>,
+            profile_backup::profile_backup_restore::<tauri::Wry>,
+            profile_backup::profile_backup_open::<tauri::Wry>,
+            profile_backup::profile_backup_ready::<tauri::Wry>,
+            profile_backup::profile_backup_recent,
             settings::settings_settled,
             inspector::inspector_context,
             inspector::ports::inspector_scan_ports,
@@ -1192,6 +1200,8 @@ fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(paths.clone());
+    app.manage(profile_backup::BackupGate::default());
+    app.manage(profile_backup::BackupPicker(profile_backup::pick::<R>));
     let Paths {
         config_dir,
         local_data_dir,
@@ -1381,13 +1391,18 @@ fn open_vault<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Pa
         .book()
         .map_or(tauminus_app::vault::DEFAULT_IDLE, vault::idle_duration);
     let vault = tauri::async_runtime::block_on(async {
-        Vault::with_presence(Arc::new(backend), idle, presence)
+        #[cfg(target_os = "linux")]
+        let limit = vault::idle_policy::system_limit();
+        #[cfg(not(target_os = "linux"))]
+        let limit = None;
+        Vault::with_idle_policy(Arc::new(backend), idle, presence, limit)
     });
     // Secrets from password managers (ADR 0035): read through their own
     // CLIs, and a new reference only once the user allows it. A consent
     // managed already (by tests) stands.
     vault.set_secret_source(Arc::new(tauminus_secrets::ManagerClis::new()));
     app.manage::<secrets::Consent>(Arc::new(secrets::DialogConsent(app.handle().clone())));
+    app.manage(vault::key_export::ExportPicker::<R>::default());
     vault
 }
 
@@ -1529,12 +1544,56 @@ fn init_logging() {
         .init();
 }
 
+fn attach_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "linux")]
+        lifecycle::install_resize_border(&window)?;
+        let focused = window.is_focused().unwrap_or(true);
+        app.state::<notices::Notices>().set_focused(focused);
+        app.state::<notices::agents::AgentNotices>().focus(focused);
+        let handle = app.handle().clone();
+        let this = window.clone();
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // Close hides to the tray by default, minimizes on Linux
+                // without a tray, or asks Quit when configured (spec 10-R11).
+                api.prevent_close();
+                lifecycle::handle_close_request(&handle, &this);
+            }
+            if let tauri::WindowEvent::Resized(_) = event
+                && let Ok(maximized) = this.is_maximized()
+            {
+                handle
+                    .state::<lifecycle::LifecycleState>()
+                    .send(lifecycle::LifecycleEvent::MaximizedChanged { maximized });
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                handle.state::<notices::Notices>().set_focused(*focused);
+                handle
+                    .state::<notices::agents::AgentNotices>()
+                    .focus(*focused);
+                handle
+                    .state::<Arc<host_links::SavedLinks>>()
+                    .focus(*focused);
+            }
+        });
+    }
+    Ok(())
+}
+
 pub fn run() -> anyhow::Result<()> {
     init_logging();
 
-    // First, as the plugin asks: a second launch hands over to this process and
-    // exits before it opens state.db, which only one process may hold.
-    let app = ipc_bounds::configure(lifecycle::single_instance(tauri::Builder::default()));
+    let recovery = profile_backup::requested_profile()?;
+    let recovering = recovery.is_some();
+    let builder = tauri::Builder::default();
+    // A recovery launch reports a duplicate to its parent through the profile lock.
+    let builder = if recovering {
+        builder.manage(lifecycle::LifecycleState::default())
+    } else {
+        lifecycle::single_instance(builder)
+    };
+    let app = ipc_bounds::configure(builder);
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
@@ -1547,23 +1606,31 @@ pub fn run() -> anyhow::Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Updates::default())
         .invoke_handler(bounded_invoke_handler(invoke_handler()))
-        .setup(|app| {
+        .setup(move |app| {
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
+            if recovering {
+                if !profile_backup::complete(&paths.config_dir) {
+                    return Err("This recovery profile is incomplete or unavailable.".into());
+                }
+                app.manage(profile_backup::RecoveryWindow::claim(&paths.config_dir)?);
+            }
             // Before anything in the data folder is opened: another desktop
             // session of this account can run a Tauminus the single-instance
             // plugin cannot reach.
             if !lifecycle::take_data_folder(app.handle(), &paths.config_dir) {
                 return Ok(());
             }
-            // Only now: a page is what reaches the app's state, so a launch
-            // refused above has none.
+            // Vault setup uses this window as the parent for Windows Hello.
             lifecycle::open_main_window(app)?;
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());
             let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
             install(app, paths);
+            if recovering && app.state::<settings::StateDb>().store.is_err() {
+                return Err("The recovered workspace database is unavailable.".into());
+            }
             lifecycle::setup_tray(app);
             notices::agents::listen(app.handle())?;
             notices::agents::watch(app.handle().clone());
@@ -1575,44 +1642,17 @@ pub fn run() -> anyhow::Result<()> {
                         .show()
                         .map_err(|e| e.to_string())
                 }));
-            if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "linux")]
-                lifecycle::install_resize_border(&window)?;
-                let focused = window.is_focused().unwrap_or(true);
-                app.state::<notices::Notices>().set_focused(focused);
-                app.state::<notices::agents::AgentNotices>().focus(focused);
-                let handle = app.handle().clone();
-                let this = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        // Close hides to the tray by default, minimizes on Linux
-                        // without a tray, or asks Quit when configured (spec 10-R11).
-                        api.prevent_close();
-                        lifecycle::handle_close_request(&handle, &this);
-                    }
-                    if let tauri::WindowEvent::Resized(_) = event
-                        && let Ok(maximized) = this.is_maximized()
-                    {
-                        handle
-                            .state::<lifecycle::LifecycleState>()
-                            .send(lifecycle::LifecycleEvent::MaximizedChanged { maximized });
-                    }
-                    if let tauri::WindowEvent::Focused(focused) = event {
-                        handle.state::<notices::Notices>().set_focused(*focused);
-                        handle
-                            .state::<notices::agents::AgentNotices>()
-                            .focus(*focused);
-                        handle
-                            .state::<Arc<host_links::SavedLinks>>()
-                            .focus(*focused);
-                    }
-                });
-            }
+            attach_main_window(app)?;
             Ok(())
         })
         // A reload or navigation destroys every view, and nothing can attach
         // to the old sessions again. End them instead of leaking shells.
         .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && let Some(owner) = webview.try_state::<profile_backup::RecoveryWindow>()
+            {
+                owner.page_event(payload.event() == PageLoadEvent::Finished);
+            }
             if ends_sessions(webview.label(), payload.event() == PageLoadEvent::Started) {
                 // The main page's tabs are gone with it, and their previews.
                 let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
@@ -1629,7 +1669,10 @@ pub fn run() -> anyhow::Result<()> {
                 host_opens::page_reloaded(webview);
             }
         });
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    if let Some(id) = recovery {
+        profile_backup::configure_recovery(&mut context, &id)?;
+    }
     #[cfg(feature = "bench-mixed-profile")]
     let context = {
         let mut context = context;
@@ -1651,7 +1694,12 @@ pub fn run() -> anyhow::Result<()> {
 fn resolve_paths<R: tauri::Runtime>(app: &tauri::App<R>) -> anyhow::Result<Paths> {
     #[cfg(feature = "bench-mixed-profile")]
     if let Some(root) = std::env::var_os("TAUMINUS_BENCH_PROFILE") {
-        return bench_profile_paths(std::path::Path::new(&root));
+        let mut paths = bench_profile_paths(std::path::Path::new(&root))?;
+        let identifier = &app.config().identifier;
+        paths.config_dir.set_file_name(identifier);
+        paths.local_data_dir.set_file_name(identifier);
+        paths.cache_dir.set_file_name(identifier);
+        return Ok(paths);
     }
 
     Ok(Paths {
