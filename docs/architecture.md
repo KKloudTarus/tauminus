@@ -107,7 +107,9 @@ No tokio, no serde, no driver. Wire types live in the desktop shell, and
 `sha2` (a fingerprint another device cannot match with a different host,
 [ADR 0030](adr/0030-sync.md)) and `tokio` for channels, timers and task
 spawning. It also uses `base64`, `serde`, `serde_json` and `toml` to process host
-data, `sha1` for Git object ids and `url` to parse Git remote addresses.
+data, `sha1` for Git object ids and `url` to parse Git remote addresses. During a
+CLI-to-chat handoff, the app uses `vte` to match terminal queries with their
+replies in memory.
 Use cases such as `SessionManager`, `LocalShells`, `SshSessions`,
 `HostBook` and the vault live here, with the ports adapters implement
 (`ports.rs`).

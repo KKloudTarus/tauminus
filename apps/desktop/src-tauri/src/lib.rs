@@ -108,6 +108,7 @@ macro_rules! registered_commands {
             runtime_install::runtime_install_dismiss,
             runtime_install::runtime_install_recheck,
             commands::session_write,
+            commands::session_write_reply,
             fill::session_fill_offer,
             fill::session_fill_password,
             migration_notice::migration_notice_get,
@@ -211,6 +212,12 @@ macro_rules! registered_commands {
             agents::agent_set_host_mode,
             agents::agent_set_session_mode,
             agents::plain::agent_open_plain::<tauri::Wry>,
+            agents::chat::agent_chat_state,
+            agents::chat::agent_chat_open,
+            agents::chat::agent_chat_send,
+            agents::chat::agent_chat_raw_note_receipt,
+            agents::chat::agent_chat_close,
+            agents::chat::agent_chat_resume_raw,
             agents::agent_list,
             agents::agent_cancel,
             agents::agent_answer,
@@ -218,7 +225,7 @@ macro_rules! registered_commands {
             agents::agent_gate_input,
             agents::agent_write_input,
             agents::agent_gate_user_send,
-            agents::agent_write_user_send,
+            agents::agent_write_user_send::<tauri::Wry>,
             agents::agent_input_changed,
             agents::agent_seen,
             notices::agents::agent_notice_pane,
@@ -433,6 +440,7 @@ macro_rules! registered_commands {
             diff_notes::git_diff_notes_save,
             diff_notes::git_diff_notes_delete,
             diff_notes::git_diff_notes_prepare_send,
+            diff_notes::git_diff_notes_set_pending,
             diff_notes::git_diff_notes_consume,
             git::git_stage,
             git::git_unstage,
@@ -1045,6 +1053,19 @@ fn test_sources<R: tauri::Runtime>(
     sources
 }
 
+/// The native Chat trust check, unless a test has already put one in place.
+fn manage_chat_trust<R: tauri::Runtime>(app: &tauri::App<R>) {
+    if app
+        .try_state::<Arc<dyn agents::chat::ChatTrust>>()
+        .is_none()
+    {
+        app.manage(
+            Arc::new(agents::chat::NativeChatTrust(app.handle().clone()))
+                as Arc<dyn agents::chat::ChatTrust>,
+        );
+    }
+}
+
 /// The agent sessions of every host. An agent starts in a new tmux session on
 /// a saved host through its link, planned from the host check's inventory.
 /// Without the saved hosts or the host checks, a start says why it cannot.
@@ -1142,6 +1163,7 @@ fn manage_agents<R: tauri::Runtime>(
                     .inner(),
             ),
     );
+    manage_chat_trust(app);
     let consent: Arc<dyn agents::AgentConsent> =
         Arc::new(agents::DialogAgentConsent(app.handle().clone()));
     #[cfg(test)]

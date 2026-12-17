@@ -15,7 +15,7 @@ import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import type { SessionSpec } from "@/ipc/sessions.ts";
 
 /** The persisted reference is data. Only a user's resume action turns it into argv. */
-function resumeArguments({ cli, id }: ConversationSpec): string[] {
+function resumeArguments({ cli, id, hostId }: ConversationSpec): string[] {
   if (
     !id ||
     id.startsWith("-") ||
@@ -24,6 +24,11 @@ function resumeArguments({ cli, id }: ConversationSpec): string[] {
   )
     throw new Error("The saved conversation ID is invalid.");
   if (cli === "codex") return ["resume", id];
+  if (cli === "opencode" && hostId === null) {
+    if (!/^ses_[a-zA-Z0-9]{1,64}$/u.test(id))
+      throw new Error("The saved OpenCode session ID is invalid.");
+    return ["--session", id];
+  }
   if (cli !== "claude-code")
     throw new Error("This agent does not support resuming a conversation.");
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id))
@@ -75,7 +80,7 @@ export function rememberPaneConversation(
 ): void {
   // A failed reattachment can share its key with a replacement. Only a live
   // attachment may supply new metadata for an existing saved runtime.
-  if (terminal.getStatus().kind !== "running") return;
+  if (terminal.getStatus().kind !== "running" || shell.chat.snapshot(pane)?.view === "chat") return;
   const row = paneAgent(shell, pane);
   if (
     row &&
@@ -123,12 +128,29 @@ function rejectedReference(
   return undefined;
 }
 
-/** Replace only the lost pane. Split siblings, tab placement and focus survive the resume. */
-export function resumeLostPane(shell: Workbench, pane: PaneId): void {
+/** A pending discard belongs to the exact pane, conversation and draft shown when requested. */
+export function resumeLostPane(shell: Workbench, pane: PaneId): void | (() => void) {
   const original = shell.workspace.terminal(pane);
   const ref = original?.lostConversation;
+  if (!original || !ref) return;
+  const chat = shell.chat.snapshot(pane);
+  if (chat?.draft) {
+    return () => {
+      if (
+        shell.workspace.terminal(pane) === original &&
+        original.lostConversation === ref &&
+        shell.chat.snapshot(pane) === chat
+      )
+        replaceLostPane(shell, pane, ref);
+    };
+  }
+  replaceLostPane(shell, pane, ref);
+}
+
+/** Replace only the lost pane. Split siblings, tab placement and focus survive the resume. */
+function replaceLostPane(shell: Workbench, pane: PaneId, ref: ConversationSpec): void {
   const tab = shell.workspace.getSnapshot().tabs.find((item) => paneIds(item.root).includes(pane));
-  if (!original || !ref || !tab) return;
+  if (!tab) return;
   const host = shell.hosts.getSnapshot().view.hosts.find((item) => item.id === ref.hostId);
   const saved = host && plainSshSpec(host);
   if (ref.hostId !== null && !saved) {
@@ -212,7 +234,9 @@ export function resumeLostPane(shell: Workbench, pane: PaneId): void {
         ? state.message
         : (rejection ?? cliName(ref.cli) + " exited with code " + String(state.code));
     queueMicrotask(() => {
-      if (shell.workspace.terminal(resumed) === terminal) fallback(resumed, cause);
+      const chat = shell.chat.snapshot(resumed);
+      if (shell.workspace.terminal(resumed) === terminal && !chat?.draft && chat?.view !== "chat")
+        fallback(resumed, cause);
     });
   };
   const stop = terminal.subscribe(check);

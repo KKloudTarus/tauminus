@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { SessionCommandError } from "@/ipc/sessions.ts";
+
 import type {
   AgentInputConfirmationView,
   AgentInputGateView,
@@ -24,13 +26,20 @@ interface Target {
 
 export type InputDecision<Key> =
   | { kind: "allowed" }
-  | { kind: "skipped"; reason: string; confirmation: Key | null; busy?: boolean };
+  | {
+      kind: "skipped";
+      reason: string;
+      confirmation: Key | null;
+      busy?: boolean;
+      uncertain?: boolean | null;
+    };
 
 export type UserSendOutcome =
   | { readonly ok: true; readonly cleanupError?: string }
   | {
       readonly ok: false;
       readonly reason: string;
+      readonly uncertain?: boolean;
       readonly confirmation?: AgentInputConfirmationView;
     };
 
@@ -58,7 +67,7 @@ type SendMode =
       check: SendCheck;
       confirmed: AgentInputConfirmationView | undefined;
       offerConfirmation: boolean;
-      verifySource: (() => Promise<string | undefined>) | undefined;
+      beforeWrite: (() => Promise<string | undefined>) | undefined;
     }
   | {
       kind: "automatic";
@@ -223,14 +232,14 @@ export class AutomaticInput {
     guards: readonly AgentInputGuardView[] = [],
     confirmed?: AgentInputConfirmationView,
     offerConfirmation = false,
-    verifySource?: () => Promise<string | undefined>,
+    beforeWrite?: () => Promise<string | undefined>,
   ): Promise<UserSendOutcome> {
     return this.#send(controller, "Paste", deliver, valid, guards, {
       kind: "paste",
       check,
       confirmed,
       offerConfirmation,
-      verifySource,
+      beforeWrite,
     });
   }
 
@@ -277,6 +286,7 @@ export class AutomaticInput {
             ? () => enqueue(token).then((outcome) => outcome.ok)
             : undefined;
         const failed = skip(decision.reason, retry);
+        if (decision.uncertain) return { ...failed, uncertain: true };
         return mode.kind === "paste" && mode.offerConfirmation && !mode.confirmed && token
           ? { ...failed, confirmation: token }
           : failed;
@@ -305,7 +315,7 @@ export class AutomaticInput {
       const after = invalid();
       if (after) return skip(after);
       return new Promise<UserSendOutcome>((resolve) => {
-        let refusal: { readonly ok: false; readonly reason: string } | undefined;
+        let refusal: Extract<UserSendOutcome, { ok: false }> | undefined;
         const admission: AutomaticAdmission = {
           write: async (stream, data) => {
             const until = Date.now() + RETRY_FOR_MS;
@@ -317,11 +327,11 @@ export class AutomaticInput {
               }
               let verdict: AgentInputGateView;
               try {
-                if (mode.kind === "paste" && mode.verifySource) {
-                  // Admission and a busy receiver can both outlive the reviewed source.
+                if (mode.kind === "paste" && mode.beforeWrite) {
+                  // A busy transport can outlive the checked source or conversation.
                   // oxlint-disable-next-line no-await-in-loop -- each attempt needs a fresh read
-                  const sourceProblem = await mode.verifySource();
-                  const problem = invalid() ?? sourceProblem;
+                  const reason = await mode.beforeWrite();
+                  const problem = invalid() ?? reason;
                   if (problem) {
                     refusal = skip(problem);
                     return false;
@@ -340,11 +350,17 @@ export class AutomaticInput {
                 // oxlint-disable-next-line no-await-in-loop -- each retry follows a busy answer
                 verdict = await write;
               } catch (error) {
-                refusal = skip(
+                const failed = skip(
                   mode.kind === "paste" && error instanceof Error
                     ? error.message
                     : "Automatic write could not be verified",
                 );
+                const unknown =
+                  !(error instanceof SessionCommandError) ||
+                  !error.code ||
+                  error.code === "unconfirmed";
+                refusal =
+                  mode.kind === "paste" && unknown ? { ...failed, uncertain: true } : failed;
                 return false;
               }
               if (verdict.kind === "allowed") return true;

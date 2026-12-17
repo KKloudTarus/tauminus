@@ -121,6 +121,10 @@ function usePhoneTerminalPlace(shell: Workbench) {
     (item) => item.id === (place ? place.project : pickedProject),
   );
   const terminal = active && workspace.terminal(active.focused);
+  const chatOwnsInput = useSyncExternalStore(shell.chat.subscribe, () => {
+    const state = active && shell.chat.snapshot(active.focused);
+    return state?.view === "chat" || state?.pending === true;
+  });
   const target = sessionHost(terminal?.spec);
   const tabHost = place ? place.host : project ? project.host : (pickedHost?.id ?? null);
   const host =
@@ -176,6 +180,7 @@ function usePhoneTerminalPlace(shell: Workbench) {
     watching,
     inputHost,
     terminal,
+    chatOwnsInput,
   };
 }
 
@@ -348,13 +353,14 @@ export function PhoneTerminalHeader({
 
 /** A composer belongs to the pane and live session that opened it. */
 export function usePhoneComposer(shell: Workbench, visible: boolean) {
-  const { active, terminal, lockReason, watching } = usePhoneTerminalPlace(shell);
+  const { active, terminal, lockReason, watching, chatOwnsInput } = usePhoneTerminalPlace(shell);
   const session = useSyncExternalStore(
     terminal?.subscribe ?? noSubscribe,
     () => terminal?.sessionId,
   );
   const input =
     visible &&
+    !chatOwnsInput &&
     (!lockReason || watching) &&
     (active?.kind === "terminal" || active?.kind === "agent")
       ? terminal
@@ -395,7 +401,7 @@ export function PhoneTerminalBody({
   git?: GitClient | undefined;
   composer: ReturnType<typeof usePhoneComposer>;
 }) {
-  const { active, lockReason, watching, inputHost, projects, terminal } =
+  const { active, lockReason, watching, inputHost, projects, terminal, chatOwnsInput } =
     usePhoneTerminalPlace(shell);
   const spec = terminal?.spec;
   const hostId = sessionHost(spec)?.id ?? null;
@@ -423,6 +429,7 @@ export function PhoneTerminalBody({
         {children}
       </div>
       {terminal &&
+        !chatOwnsInput &&
         active &&
         (!lockReason || (watching && composer.session !== undefined && !composer.secret)) &&
         (active.kind === "terminal" || active.kind === "agent") && (
@@ -445,7 +452,7 @@ export function PhoneTerminalBody({
             compose={composer.compose}
           />
         )}
-      {lockReason && (!watching || composer.secret) && (
+      {lockReason && !chatOwnsInput && (!watching || composer.secret) && (
         <input
           aria-label={lockReason}
           className="tm-phone-input-locked"

@@ -69,11 +69,20 @@ pub(crate) struct DiffNoteView {
     revision: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiffNoteVersionSpec {
-    id: String,
-    revision: u32,
+    pub(crate) id: String,
+    pub(crate) revision: u32,
+}
+
+impl From<DiffNoteVersionSpec> for DiffNoteVersion {
+    fn from(note: DiffNoteVersionSpec) -> Self {
+        Self {
+            id: note.id,
+            revision: note.revision,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -204,19 +213,32 @@ pub(crate) async fn git_diff_notes_prepare_send(
 
 #[tauri::command]
 #[specta::specta]
+pub(crate) async fn git_diff_notes_set_pending(
+    db: State<'_, StateDb>,
+    project_id: String,
+    notes: Vec<DiffNoteVersionSpec>,
+    pending: bool,
+) -> Result<(), CommandError> {
+    validate_project_id(&project_id)?;
+    service(&db)?
+        .set_delivery_pending(
+            &project_id,
+            notes.into_iter().map(Into::into).collect(),
+            pending,
+        )
+        .await
+        .map_err(|error| state_error_ref(&error))
+}
+
+#[tauri::command]
+#[specta::specta]
 pub(crate) async fn git_diff_notes_consume(
     db: State<'_, StateDb>,
     project_id: String,
     notes: Vec<DiffNoteVersionSpec>,
 ) -> Result<u32, CommandError> {
     validate_project_id(&project_id)?;
-    let versions = notes
-        .into_iter()
-        .map(|note| DiffNoteVersion {
-            id: note.id,
-            revision: note.revision,
-        })
-        .collect();
+    let versions = notes.into_iter().map(Into::into).collect();
     let count = service(&db)?
         .consume_sent(&project_id, versions)
         .await

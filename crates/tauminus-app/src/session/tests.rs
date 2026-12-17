@@ -219,10 +219,213 @@ impl Harness {
         )
     }
 
+    fn open_tracked(&self, size: TerminalSize) -> (SessionId, Arc<ChatInput>, Remote) {
+        let stream = self.launcher.launch(&LocalShell::default(), size).unwrap();
+        let chat = Arc::new(ChatInput::new(size));
+        let id = self.sessions.attach_with_chat_input(
+            self.sessions.reserve().unwrap(),
+            stream,
+            self.sink.clone(),
+            SessionMeta::local(),
+            Some(Arc::clone(&chat)),
+        );
+        (id, chat, self.launcher.take_remote())
+    }
+
     fn open_ok(&self) -> (SessionId, Remote) {
         let id = self.open().expect("session opens");
         (id, self.launcher.take_remote())
     }
+}
+
+#[tokio::test]
+async fn tracked_resize_and_ctrl_u_reach_the_writer_in_recorded_order() {
+    let wide = TerminalSize::new(160, 38).unwrap();
+    let narrow = TerminalSize::new(120, 38).unwrap();
+    for (before, after, resize_first, submits) in [
+        (wide, narrow, true, true),
+        (wide, narrow, false, false),
+        (narrow, wide, true, false),
+        (narrow, wide, false, true),
+    ] {
+        let h = Harness::new(config());
+        let (id, chat, mut remote) = h.open_tracked(before);
+        let keys = TerminalInput::Text("\x15\r".into());
+        let resize = TerminalInput::Resize(after);
+        let (first, second) = if resize_first {
+            (resize, keys)
+        } else {
+            (keys, resize)
+        };
+        h.sessions.write_text(id, "saved\r".into()).await.unwrap();
+        drop(remote.input.try_recv().unwrap());
+        chat.acknowledge();
+        let idle = chat.raw_turn().unwrap();
+        let draft = "x".repeat(117);
+        h.sessions.write_text(id, draft.clone()).await.unwrap();
+        let (typed, _) = remote.input.try_recv().unwrap().split_delivery();
+        assert_eq!(typed, TerminalInput::Text(draft));
+        assert_eq!(chat.raw_turn(), Some(idle));
+
+        // Poll the competing operation in the exact gap between record and send.
+        let mut next = std::pin::pin!(h.sessions.send(id, InputSource::Desktop, second.clone()));
+        h.sessions
+            .send_recording(id, InputSource::Desktop, first.clone(), |input, message| {
+                assert!(input.record(message));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+                assert!(remote.input.try_recv().is_err());
+                true
+            })
+            .await
+            .unwrap();
+        next.await.unwrap();
+        for expected in [first, second] {
+            assert_eq!(
+                remote.input.try_recv().unwrap().split_delivery().0,
+                expected
+            );
+        }
+        assert!(remote.input.try_recv().is_err());
+        assert_eq!(chat.raw_turn(), (!submits).then_some(idle));
+        if submits {
+            chat.replay_stop();
+            assert!(chat.raw_turn().is_none());
+            chat.acknowledge();
+        }
+        assert!(chat.raw_turn().is_some());
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_tracked_write_waiting_for_capacity_keeps_the_saved_turn() {
+    let h = Harness::new(config());
+    let (id, chat, mut remote) = h.open_tracked(TerminalSize::default());
+    h.sessions.write_text(id, "saved\r".into()).await.unwrap();
+    drop(remote.input.try_recv().unwrap());
+    chat.acknowledge();
+    let pending = h.sessions.chat_pending_writes(id).unwrap();
+    let sender = lock(&h.sessions.sessions)[&id].input.clone();
+    let full = sender.reserve_many(sender.max_capacity()).await.unwrap();
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let size = TerminalSize::new(120, 38).unwrap();
+        let mut resize = std::pin::pin!(h.sessions.resize(id, size));
+        assert!(!chat.end_if(&pending, |_, claim| {
+            assert!(resize.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(pending.load(Ordering::Acquire), 1);
+            claim()
+        }));
+        let mut edit = std::pin::pin!(h.sessions.write_text(id, "cancelled\r".into()));
+        assert!(edit.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pending.load(Ordering::Acquire), 2);
+        assert!(!chat.end_if(&pending, |_, _| panic!("pending writer")));
+    }
+    drop(full);
+    assert!(remote.input.try_recv().is_err());
+    assert!(chat.end_if(&pending, |turns, claim| turns.len() == 1 && claim()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_f3_and_cursor_reply_reach_the_pty_but_only_a_requested_reply_preserves_chat() {
+    for (from_emulator, asked, eligible) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let h = Harness::new(config());
+        let (id, fence, mut remote) = h.open_tracked(TerminalSize::default());
+        h.sessions.write_text(id, "Hello\r".into()).await.unwrap();
+        drop(remote.input.recv().await.unwrap());
+        fence.acknowledge();
+        if asked {
+            for part in [b"\x1b[".as_slice(), b"6n"] {
+                output(&remote, part).await;
+            }
+            settle().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(h.sink.output(), b"\x1b[6n");
+        }
+        let bytes = "\x1b[1;2R".to_owned();
+        if from_emulator {
+            h.sessions.write_reply(id, bytes.clone()).await.unwrap();
+        } else {
+            h.sessions.write_text(id, bytes.clone()).await.unwrap();
+        }
+        let input = remote.input.recv().await.unwrap();
+        assert_eq!(input.at_writer().unwrap().0, TerminalInput::Text(bytes));
+        assert!(remote.input.try_recv().is_err());
+        let pending = h.sessions.chat_pending_writes(id).unwrap();
+        assert_eq!(fence.end_if(&pending, |_, claim| claim()), eligible);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_delivered_during_a_valid_handoff_proof_preserves_raw_and_other_panes() {
+    let h = Harness::new(config());
+    let (a, fence, mut remote_a) = h.open_tracked(TerminalSize::default());
+    let (b, mut remote_b) = h.open_ok();
+    h.sessions
+        .write_text(a, "Hello\r".to_owned())
+        .await
+        .unwrap();
+    drop(remote_a.input.recv().await.unwrap());
+    fence.acknowledge();
+    let pending = h.sessions.chat_pending_writes(a).unwrap();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let checking = Arc::clone(&fence);
+    let unsettled = Arc::clone(&pending);
+    let check = std::thread::spawn(move || {
+        checking.end_if(&unsettled, |turns, claim| {
+            assert_eq!(turns.len(), 1);
+            held.send(()).unwrap();
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .expect("verification was released after both panes delivered");
+            claim()
+        })
+    });
+    holding.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    output(&remote_a, b"raw output during verification").await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.sink.output() != b"raw output during verification" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the same pane still renders while the proof is held");
+
+    // The adapter finishes the second write and its Stop arrives before the original
+    // proof completes. The phase is Complete again and the writer lease is gone.
+    h.sessions.write_text(a, "Second\r".into()).await.unwrap();
+    let (received, lease) = remote_a.input.recv().await.unwrap().at_writer().unwrap();
+    assert_eq!(received, TerminalInput::Text("Second\r".into()));
+    assert!(remote_a.input.try_recv().is_err());
+    lease.unwrap().finished();
+    fence.acknowledge();
+    assert_eq!(pending.load(Ordering::Acquire), 0);
+    assert!(fence.has_submission());
+
+    h.sessions.write_text(b, "other pane".into()).await.unwrap();
+    assert_eq!(
+        remote_b.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Text("other pane".into())
+    );
+    h.sessions.close(b).unwrap();
+    release.send(()).unwrap();
+    assert!(!check.join().unwrap(), "the old proof cannot terminate raw");
+    assert!(!fence.end_if(&pending, |turns, claim| {
+        assert_eq!(turns.len(), 2);
+        assert!(claim());
+        false // The child adapter failed to signal after accepting valid evidence.
+    }));
+    h.sessions.write_text(a, "still raw".into()).await.unwrap();
+    assert_eq!(
+        remote_a.input.recv().await.unwrap().at_writer().unwrap().0,
+        TerminalInput::Text("still raw".into())
+    );
 }
 
 /// Lets spawned tasks run. With the paused test clock, a sleep advances time
@@ -1418,6 +1621,36 @@ async fn pending_first_write_rechecks_the_device_and_session_on_takeover() {
 }
 
 #[tokio::test]
+async fn peer_input_counts_for_chat_only_once_the_writer_accepts_it() {
+    for takeover in [true, false] {
+        let h = Harness::new(config());
+        let (id, chat, mut remote) = h.open_tracked(TerminalSize::default());
+        h.sessions.write_text(id, "Hello\r".into()).await.unwrap();
+        drop(remote.input.recv().await.unwrap());
+        chat.acknowledge();
+        assert!(chat.has_submission());
+        let rights = Arc::new(Connections::default());
+        h.sessions.set_device_authorizer(rights.clone()).unwrap();
+        lock(&rights.0).insert((11, id), DeviceAccess::MayTakeControl);
+        let (_, mut phone) = h.sessions.attach_authorized_device(11, id).unwrap();
+        phone.take_control().unwrap();
+        phone.write(b"queued\r".to_vec()).await.unwrap();
+        // Queued peer input changes nothing until the writer takes it.
+        assert!(chat.has_submission());
+        if takeover {
+            h.sessions.take_local_control(id).unwrap();
+        }
+        let written = remote.input.recv().await.unwrap().at_writer();
+        assert_eq!(written.is_some(), !takeover);
+        drop(written);
+        let pending = h.sessions.chat_pending_writes(id).unwrap();
+        // Input the writer discarded leaves the completed turn eligible.
+        assert_eq!(chat.has_submission(), takeover);
+        assert_eq!(chat.end_if(&pending, |_, claim| claim()), takeover);
+    }
+}
+
+#[tokio::test]
 async fn a_dropped_device_view_cannot_deliver_its_queued_resize() {
     let h = Harness::new(config());
     let (id, mut remote) = h.open_ok();
@@ -2303,6 +2536,7 @@ mod transfers {
         let (_keep_peer, peer_events) = mpsc::channel(8);
         let peer = attach(&w.sessions, peer_tx, peer_events, &RecordingSink::default());
         let guards = [crate::agents::InputGuard {
+            raw_turn: None,
             session: w.id,
             epoch: 0,
             seen: None,

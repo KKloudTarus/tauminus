@@ -60,6 +60,7 @@ import { TerminalTools } from "@/features/terminal/terminal-tools.ts";
 import { WindowLifecycle } from "@/features/lifecycle/window-controller.ts";
 import { DiffNoteDelivery } from "@/features/inspector/diff-note-delivery.ts";
 import { InspectorRequests } from "@/features/inspector/inspector-requests.ts";
+import { AgentChatStore, chatPaneContext } from "@/features/agents/agent-chat-store.ts";
 import { AgentActivityController } from "@/features/agents/activity-controller.ts";
 import { AgentSleep } from "@/features/agents/agent-sleep.ts";
 import { createWorkspace } from "@/features/workspace/create-workspace.ts";
@@ -78,6 +79,7 @@ const TOASTS_HELD = 4;
 
 /** The dependencies and shared view state of one desktop window. */
 export class Workbench {
+  readonly chat: AgentChatStore;
   readonly diffNotes: DiffNoteDelivery;
   readonly tabs: TabController;
   readonly preview: PreviewController;
@@ -94,7 +96,12 @@ export class Workbench {
   readonly serialPicker: SerialPicker;
 
   constructor(options: WorkbenchOptions) {
-    this.diffNotes = new DiffNoteDelivery(this, options);
+    this.chat = new AgentChatStore(
+      (pane) => chatPaneContext(this, pane),
+      (message) => this.toast(message),
+      options.chat,
+    );
+    this.diffNotes = new DiffNoteDelivery(this, options, this.chat);
     this.tabs = new TabController(this, options);
     this.preview = new PreviewController(this, options);
     this.savedWorkspaces = new SavedWorkspaces(this, options);
@@ -136,7 +143,10 @@ export class Workbench {
     // it no longer has. A list that failed shows Home only and keeps them.
     this.projects.subscribe(() => {
       const { status, projects } = this.projects.getSnapshot();
-      if (status === "ready") this.avatars.retain(projects);
+      if (status === "ready") {
+        this.avatars.retain(projects);
+        this.chat.reconcile();
+      }
     });
     this.localOs = localOsOf(options.userAgent);
     this.vault = new VaultStore(
@@ -296,6 +306,7 @@ export class Workbench {
       const allTabs = this.workspace.getSharedSnapshot().tabs;
       this.terminalTools.retainHistory(allTabs);
       this.terminalInput.retain(open);
+      this.chat.reconcile();
     });
     this.tabs.watchSelection();
     this.savedWorkspaces.watchStart();
@@ -495,6 +506,7 @@ export class Workbench {
   }
 
   dispose(): void {
+    this.chat.dispose();
     this.terminalInput.automaticInput.dispose();
     this.tabs.cancelClose();
     this.savedWorkspaces.dispose();
