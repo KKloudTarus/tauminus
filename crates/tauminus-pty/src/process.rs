@@ -9,6 +9,9 @@
 //! unrelated process; because reaping and signalling exclude each other, no
 //! signal ever reaches a pid after it has been released.
 
+#[cfg(all(test, target_os = "linux"))]
+mod handoff_tests;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use portable_pty::{Child, ChildKiller, ExitStatus};
@@ -35,14 +38,94 @@ impl ProcessGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) struct Handoff {
+    pub(super) pid: i32,
+    pub(super) guard: std::sync::Arc<ProcessGuard>,
+}
+
+#[cfg(target_os = "linux")]
+impl tauminus_app::ports::HandoffChild for Handoff {
+    fn inspect(&self, verify: &mut dyn FnMut(u32) -> bool) -> bool {
+        let mut current = false;
+        self.guard.while_alive(|| {
+            current = u32::try_from(self.pid).is_ok_and(verify);
+        });
+        current
+    }
+
+    fn end_if(&self, verify: &mut dyn FnMut(u32) -> bool) -> bool {
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::wait::{Id, WaitPidFlag as Flag, WaitStatus, waitid};
+        use nix::unistd::Pid;
+        use std::time::{Duration, Instant};
+
+        // The guard keeps reaping from releasing this PID until the handoff ends.
+        // Failed checks and unwinding both undo our stop. waitid observes only
+        // job-control stops: the PTY waiter still owns the final exit status.
+        struct Continue(Pid);
+        impl Drop for Continue {
+            fn drop(&mut self) {
+                let _ = kill(self.0, Signal::SIGCONT);
+            }
+        }
+        let pid = Pid::from_raw(self.pid);
+        let mut ended = false;
+        self.guard.while_alive(|| {
+            let flags = Flag::WSTOPPED | Flag::WNOHANG;
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+            if state
+                .as_deref()
+                .and_then(|s| s.rsplit_once(')'))
+                .and_then(|(_, s)| s.split_ascii_whitespace().next())
+                .is_none_or(|s| matches!(s, "T" | "t" | "Z" | "X"))
+                || !matches!(
+                    waitid(Id::Pid(pid), flags | Flag::WNOWAIT),
+                    Ok(WaitStatus::StillAlive)
+                )
+                || kill(pid, Signal::SIGSTOP).is_err()
+            {
+                return;
+            }
+            let resume = Continue(pid);
+            let deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                match waitid(Id::Pid(pid), flags) {
+                    Ok(WaitStatus::Stopped(child, Signal::SIGSTOP)) if child == pid => break,
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "dedicated blocking handoff worker"
+                    )]
+                    Ok(WaitStatus::StillAlive) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    _ => return,
+                }
+            }
+            if let Ok(id) = u32::try_from(self.pid)
+                && verify(id)
+                && kill(pid, Signal::SIGKILL).is_ok()
+            {
+                std::mem::forget(resume);
+                ended = true;
+            }
+        });
+        ended
+    }
+}
+
 /// Blocks until the shell exits, reaps it under the guard, and returns its
 /// exit code. `None` means the shell was killed by a signal or its status
 /// could not be read.
 pub(crate) fn wait_for_exit(
     mut child: Box<dyn Child + Send + Sync>,
     guard: &ProcessGuard,
+    reaped: &tokio::sync::watch::Sender<bool>,
 ) -> Option<u32> {
     let status = reap(&mut child, guard);
+    if status.is_ok() {
+        reaped.send_replace(true);
+    }
     match status {
         Ok(status) if status.signal().is_none() => Some(status.exit_code()),
         Ok(_) => None,

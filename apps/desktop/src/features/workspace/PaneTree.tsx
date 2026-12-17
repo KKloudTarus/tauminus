@@ -21,6 +21,7 @@ import {
 } from "react-resizable-panels";
 import type { SessionSpec } from "@/ipc/index.ts";
 
+import { AgentPaneView } from "@/app/AgentPaneView.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { BroadcastIcon, Close, Maximize, Restore } from "@/design/icons.tsx";
@@ -579,23 +580,25 @@ function TerminalPane({
           )}
         </span>
       )}
-      <TerminalView
-        controller={controller}
-        localWindows={shell?.localOs === "Windows"}
-        className="min-h-0 flex-1"
-        {...(onUnlockVault ? { onUnlockVault } : {})}
-        {...(onReview ? { onReview } : {})}
-        {...(onFixRuntime ? { onFixRuntime } : {})}
-        project={projectOf?.(paneId)}
-        tab={tabName ?? (title || controller.defaultTitle || "Terminal")}
-        onZoom={
-          shell
-            ? (direction) =>
-                shell.commands.run(direction > 0 ? "terminal.zoomIn" : "terminal.zoomOut")
-            : undefined
-        }
-      />
-      <PaneSize terminal={controller.terminal} />
+      <AgentPaneView paneId={paneId} controller={controller}>
+        <TerminalView
+          controller={controller}
+          localWindows={shell?.localOs === "Windows"}
+          className="min-h-0 flex-1"
+          {...(onUnlockVault ? { onUnlockVault } : {})}
+          {...(onReview ? { onReview } : {})}
+          {...(onFixRuntime ? { onFixRuntime } : {})}
+          project={projectOf?.(paneId)}
+          tab={tabName ?? (title || controller.defaultTitle || "Terminal")}
+          onZoom={
+            shell
+              ? (direction) =>
+                  shell.commands.run(direction > 0 ? "terminal.zoomIn" : "terminal.zoomOut")
+              : undefined
+          }
+        />
+        <PaneSize terminal={controller.terminal} />
+      </AgentPaneView>
       {split && !hidden && (onMaximize || onClosePane) && (
         <PaneControls
           sharePreview={sharePreview}

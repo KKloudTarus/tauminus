@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { ChatReceiver } from "@/ipc/agent-chat.ts";
 import { type PaneAttention, ACTIVITY_RANK } from "./activity.ts";
 import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
@@ -117,6 +118,16 @@ import { type HighlightSource, Highlighter } from "./highlighter.ts";
 const TERMINAL_REPLY =
   // oxlint-disable-next-line no-control-regex -- terminal replies are control sequences
   /^(?:\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\|\u001b\[\??\d+;\d+R|\u001b\[[?>]?[\d;]*c|\u001b\[\??\d+;\d+\$y|\u001b\[0n)$/u;
+
+// The plain agent's native input recorder recognizes these four xterm queries.
+// oxlint-disable no-control-regex -- xterm device attributes and cursor reports
+const AGENT_QUERIES = [
+  { id: { final: "c" }, param: 0, reply: /^\x1b\[\?1;2c$/u },
+  { id: { prefix: ">", final: "c" }, param: 0, reply: /^\x1b\[>0;276;0c$/u },
+  { id: { final: "n" }, param: 6, reply: /^\x1b\[\d+;\d+R$/u },
+  { id: { prefix: "?", final: "n" }, param: 6, reply: /^\x1b\[\?\d+;\d+R$/u },
+] as const;
+// oxlint-enable no-control-regex
 
 /**
  * How many cursor position queries `data` holds, as `ESC [ 6 n` or
@@ -583,8 +594,9 @@ export class TerminalController {
   readonly chooseFolder: (() => void) | undefined;
   readonly changeSavedFolder: ((path: string) => string | undefined) | undefined;
   readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
-  /** Resumes the saved conversation after this pane's own session has ended. */
-  readonly resumeConversation: (() => void) | undefined;
+  /** Returns the action to confirm when resuming would discard an unsent draft. */
+  readonly resumeConversation: (() => void | (() => void)) | undefined;
+  readonly #hasChatDraft: (() => boolean) | undefined;
   /** Starts a new session after the key this pane held stopped answering. */
   readonly newSession: (() => void) | undefined;
   /** Reads the host's sessions again: what an unconfirmed request did. */
@@ -614,7 +626,7 @@ export class TerminalController {
   #linkError: string | undefined;
 
   readonly #fit = new FitAddon();
-  readonly #acks = new AckBatcher(ACK_THRESHOLD_BYTES);
+  #acks = new AckBatcher(ACK_THRESHOLD_BYTES);
   /** Output on its way to xterm.js, parsed in turns shared with other panes. */
   readonly #output: Lane;
   readonly #input: InputQueue;
@@ -875,8 +887,8 @@ export class TerminalController {
   /**
    * Parsed bytes not yet acknowledged to the backend: waiting for `open` to
    * resolve, for the ack in flight to finish, or for a retry after a failure.
-   * Never dropped, because a lost acknowledgement can leave the session
-   * paused for good.
+   * Keep credit until acknowledged or this open is retired. Losing credit
+   * can leave a live session paused for good.
    */
   #unacknowledged = 0;
   #ackInFlight = false;
@@ -955,7 +967,8 @@ export class TerminalController {
       runtime?: TerminalRuntimeEvents;
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
-      resumeConversation?: () => void;
+      resumeConversation?: () => void | (() => void);
+      hasChatDraft?: () => boolean;
       rescan?: () => void;
       /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
       startHerdr?: (
@@ -1033,6 +1046,7 @@ export class TerminalController {
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.resumeConversation = options.resumeConversation;
+    this.#hasChatDraft = options.hasChatDraft;
     this.rescan = options.rescan;
     const startHerdr = options.startHerdr;
     this.startHerdr = startHerdr
@@ -1064,6 +1078,7 @@ export class TerminalController {
     this.#onClipboardHostAllowed = options.onClipboardHostAllowed;
     this.terminal = new Terminal({ allowProposedApi: true, ...startOptions(this.#config) });
     this.#stopConfig = this.#feed.subscribe(() => this.#configChanged());
+    let agentQuery: { epoch: number; reply: RegExp } | undefined;
     this.#output = (options.output ?? outputScheduler).lane(
       (chunk, parsed) => {
         const source = this.#submissionEpochs[0];
@@ -1086,6 +1101,7 @@ export class TerminalController {
         } else this.terminal.write(data, parsed);
       },
       (bytes) => {
+        agentQuery = undefined;
         const first = this.#outputEpochs[0];
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
@@ -1111,6 +1127,8 @@ export class TerminalController {
         if (this.#asidePending && this.#onlyCurrentOutput()) this.#asidePending();
         if (this.#gridPending.length && !this.#outputEpochs.length) this.#drainDisplay();
         if (this.#screenReplay && !this.#outputEpochs.length) this.#renderCheckpoint();
+        // Drain old output in order, but only credit the PTY that supplied it.
+        if (first?.epoch !== this.#openEpoch) return;
         this.#parsedBytes += bytes;
         const ready = this.#acks.add(bytes);
         if (ready > 0) {
@@ -1144,6 +1162,13 @@ export class TerminalController {
             await session.write(data);
             if (session === this.#session && data.includes("\r")) this.#foreground?.poke();
           }),
+        writeReply: async (data, epoch) => {
+          if (epoch !== this.#openEpoch) return;
+          await this.#withWritable(async (session) => {
+            if (session.writeReply) await session.writeReply(data);
+            else await session.write(data);
+          });
+        },
         writeBytes: (data) => this.#withWritable((session) => session.writeBytes(data)),
         fillPassword: (seen) =>
           this.#withWritable(async (session) => {
@@ -1427,10 +1452,41 @@ export class TerminalController {
     const tracksUserInput = observeUserInput(this.terminal, () => {
       userInput = true;
     });
+    if (this.#spec.kind === "plain-agent" && tracksUserInput) {
+      for (const { id, param, reply } of AGENT_QUERIES) {
+        this.terminal.parser.registerCsiHandler(id, (params) => {
+          const epoch = this.#outputEpochs[0]?.epoch;
+          if (epoch !== undefined && params.length === 1 && params[0] === param)
+            agentQuery = { epoch, reply };
+          // xterm's built-in handler emits onData synchronously with the actual reply.
+          return false;
+        });
+      }
+    }
     this.terminal.onData((raw) => {
       this.#lastInteractionAt = Date.now();
       const fromUser = userInput;
       userInput = false;
+      const query = agentQuery;
+      agentQuery = undefined;
+      // Retired output can still make xterm reply after its replacement opens.
+      // This also covers emulator replies outside the native recorder's four queries.
+      if (
+        this.#spec.kind === "plain-agent" &&
+        tracksUserInput &&
+        !fromUser &&
+        !this.#parsingCurrentOutput()
+      )
+        return;
+      if (query && !fromUser && query.reply.test(raw)) {
+        if (this.#emulatorLocked || this.#transferring() || query.epoch !== this.#openEpoch) return;
+        const pending = this.#handoffReplies;
+        if (pending) {
+          // The native recorder tracks up to 32 unanswered queries per session.
+          if (pending.data.length < 32) pending.data.push(raw);
+        } else this.#input.push({ kind: "reply", data: raw, epoch: query.epoch });
+        return;
+      }
       // A key for the shell ends the choice a jump made.
       if (fromUser && this.#chosen !== undefined) this.#choose(undefined);
       if (this.inputLocked) {
@@ -1628,7 +1684,7 @@ export class TerminalController {
   lockUntilFreshScreen(): void {
     if (this.#staleScreen) return;
     this.#staleScreen = true;
-    this.terminal.options.disableStdin = this.#screenLocked;
+    this.terminal.options.disableStdin = this.#emulatorLocked;
     this.#notify();
   }
 
@@ -1868,7 +1924,7 @@ export class TerminalController {
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
-      this.terminal.options.disableStdin = this.#screenLocked;
+      this.terminal.options.disableStdin = this.#emulatorLocked;
       this.#notify();
     }
   }
@@ -1921,6 +1977,7 @@ export class TerminalController {
   };
 
   get lostConversation(): ConversationSpec | undefined {
+    if (this.#chatLocked) return undefined;
     const spec = this.#spec;
     const status = this.#status;
     if (
@@ -2086,8 +2143,57 @@ export class TerminalController {
     );
   }
 
+  #chatLocked = false;
+  #handoffReplies: { epoch: number; data: string[] } | undefined;
+
+  /** Prevent queued keys and delayed confirmations crossing a process handoff. */
+  async setChatInputLocked(
+    locked: boolean,
+    release: "resume" | "retire" = "resume",
+  ): Promise<void> {
+    if (this.#chatLocked === locked || this.#disposed) return;
+    if (locked && (!this.#input.idle || this.#pasteQueue.length > 0 || this.#accepting)) {
+      throw new Error(
+        "Raw input is pending. Finish typing or resolve the confirmation before opening Chat.",
+      );
+    }
+    const replies = this.#handoffReplies;
+    // Raw can still issue queries while the user decides whether to trust Chat.
+    // A replacement starts its own buffer in #open, even if the old exit is late.
+    this.#handoffReplies =
+      locked && this.#spec.kind === "plain-agent" && this.#session
+        ? { epoch: this.#openEpoch, data: [] }
+        : undefined;
+    this.#chatLocked = locked;
+    this.#input.clear();
+    this.#clearPasteQueue();
+    this.#accepting = undefined;
+    this.terminal.options.disableStdin = this.#emulatorLocked;
+    if (
+      !locked &&
+      release === "resume" &&
+      this.#status.kind === "running" &&
+      replies?.epoch === this.#openEpoch &&
+      this.#session &&
+      !this.#screenLocked &&
+      !this.#transferring()
+    ) {
+      for (const data of replies.data)
+        this.#input.push({ kind: "reply", data, epoch: replies.epoch });
+    }
+    this.#notify();
+    if (locked) await this.invalidateInput();
+  }
+
   get #screenLocked(): boolean {
+    return this.#chatLocked || this.#emulatorLocked;
+  }
+
+  /** xterm suppresses its own replies with stdin disabled. Only the handoff's
+   * buffered PTY may collect them while user input stays locked. */
+  get #emulatorLocked(): boolean {
     return (
+      (this.#chatLocked && !this.#handoffReplies) ||
       this.#screenGap ||
       this.#desktopControl?.local === false ||
       this.#afterLoss ||
@@ -3025,7 +3131,9 @@ export class TerminalController {
     }
     this.#sent(data);
     this.#recorder?.input(data);
-    this.#input.push({ kind: "text", data });
+    // The Raw draft tracker recognizes a bracketed paste only as a whole write.
+    const isolated = this.#spec.kind === "plain-agent" && pastedText(data) !== undefined;
+    this.#input.push({ kind: "text", data, isolated });
   }
 
   #enqueuePaste(data: string, broadcast?: () => void, delivery?: Delivery): void {
@@ -3594,7 +3702,7 @@ export class TerminalController {
         if (!(frame instanceof Uint8Array)) this.#pendingGrids++;
         this.#write(frame);
       }
-      this.terminal.options.disableStdin = this.#screenLocked;
+      this.terminal.options.disableStdin = this.#emulatorLocked;
       this.#notify();
     });
   }
@@ -3930,7 +4038,7 @@ export class TerminalController {
       this.#input.clear();
       void this.invalidateInput();
     }
-    this.terminal.options.disableStdin = this.#screenLocked;
+    this.terminal.options.disableStdin = this.#emulatorLocked;
     if (revision !== 0) {
       this.#checkFill();
       // A peer may have resized the PTY while the local grid stayed the same.
@@ -4259,6 +4367,7 @@ export class TerminalController {
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.
    * Runtime clients attach to persistent sessions and may release that attachment. */
   get keepsProcessOnSwitch(): boolean {
+    if (this.#chatLocked || this.#hasChatDraft?.()) return true;
     return (
       this.#started &&
       this.#spec.kind !== "runtime" &&
@@ -4304,6 +4413,7 @@ export class TerminalController {
 
   /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
   focus(): void {
+    if (this.#chatLocked) return;
     if (this.#prompts.length > 0 || this.#pasteQueue.length > 0) return;
     this.terminal.focus();
   }
@@ -4388,7 +4498,34 @@ export class TerminalController {
     }
   }
 
-  #open(): void {
+  /** Resume the native chat owner through the usual PTY callbacks and session epoch. */
+  async resumeFromChat(receiver: ChatReceiver): Promise<void> {
+    const spec = this.#spec;
+    if (
+      this.#disposed ||
+      this.#opening ||
+      spec.kind !== "plain-agent" ||
+      spec.key?.hostId !== receiver.key.hostId ||
+      spec.key.instance !== receiver.key.instance ||
+      spec.key.runtimeId !== receiver.key.runtimeId ||
+      !spec.conversation
+    )
+      throw new Error("The selected agent session changed.");
+    // Native has already reaped this PTY. Its exit notification can still be in flight.
+    this.#session = undefined;
+    this.#input.clear();
+    this.terminal.reset();
+    this.#setStatus({ kind: "starting" });
+    this.#open(receiver);
+    await this.#inflight;
+    if (this.#status.kind !== "running" && this.#status.kind !== "exited") {
+      throw new Error(
+        this.#status.kind === "failed" ? this.#status.message : "The raw CLI did not resume.",
+      );
+    }
+  }
+
+  #open(fromChat?: ChatReceiver): void {
     // Restored from a tab the person had detached: nothing attaches, and the
     // pane shows it so, as it did when they detached it. The explicit attach
     // replaces this pane with one that opens the key.
@@ -4441,6 +4578,8 @@ export class TerminalController {
     this.#screenReplay = undefined;
     this.#gridPending = [];
     this.#gridHead = 0;
+    this.#handoffReplies = fromChat && this.#chatLocked ? { epoch, data: [] } : undefined;
+    this.terminal.options.disableStdin = this.#emulatorLocked;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
     /** This session already ended, perhaps before `open` returned. */
     let ended = false;
@@ -4453,6 +4592,14 @@ export class TerminalController {
     // may be parsed before `open` returns; and numbers its commands so.
     this.#parsedBytes = 0;
     this.#outputCounter = new MarkCounter();
+    // A cancelled Chat trust prompt keeps the original PTY and never opens a new one.
+    if (epoch > 1) {
+      clearTimeout(this.#ackRetry);
+      this.#ackRetry = undefined;
+      this.#acks = new AckBatcher(ACK_THRESHOLD_BYTES);
+      this.#unacknowledged = 0;
+      this.#ackInFlight = false;
+    }
     this.agentReady = false;
     this.agentResponded = false;
     this.#awaitingAgentResponse = false;
@@ -4502,11 +4649,15 @@ export class TerminalController {
             },
           }
         : this.#sessions;
+    const spec =
+      fromChat && this.spec.kind === "plain-agent"
+        ? { ...this.spec, fromChat }
+        : this.#withAgentRequest(trial?.spec ?? this.spec);
     // The first window can be a placeholder for a different saved window.
     // Keep the opening input lock until this attach has resolved its focus.
     let restoring: Promise<void> | undefined;
     this.#inflight = sessions
-      .open(this.#withAgentRequest(trial?.spec ?? this.spec), this.#sentSize, {
+      .open(spec, this.#sentSize, {
         runtime: {
           attached: (info) => {
             if (!current()) return;
@@ -4621,7 +4772,7 @@ export class TerminalController {
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),
             ...(conversation ? { conversation } : {}),
-            ...(exited ? { exited } : {}),
+            ...(exited && (!fromChat || ended) ? { exited } : {}),
           });
           this.#specChanged?.();
           if (ended) this.#notify();
@@ -4969,15 +5120,18 @@ export class TerminalController {
     if (!session || this.#ackInFlight || this.#unacknowledged === 0 || this.#disposed) {
       return;
     }
+    const epoch = this.#openEpoch;
     const bytes = this.#unacknowledged;
     this.#unacknowledged = 0;
     this.#ackInFlight = true;
     session.acknowledge(bytes).then(
       () => {
+        if (epoch !== this.#openEpoch) return;
         this.#ackInFlight = false;
         this.#flushAcknowledgements();
       },
       (error: unknown) => {
+        if (epoch !== this.#openEpoch) return;
         this.#ackInFlight = false;
         if (isEndedSession(error)) {
           return;
@@ -5098,6 +5252,7 @@ export class TerminalController {
 
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
+    if (status.kind === "failed" || status.kind === "exited") this.#handoffReplies = undefined;
     // A session that opens again, as Start new agent does, is awake.
     if (status.kind === "starting" || status.kind === "running") this.#sleeping = false;
     if (status.kind !== "running") {
@@ -5105,7 +5260,7 @@ export class TerminalController {
       this.#clearGhost();
       this.#suggestCache = undefined;
     }
-    this.terminal.options.disableStdin = this.#screenLocked;
+    this.terminal.options.disableStdin = this.#emulatorLocked;
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;
