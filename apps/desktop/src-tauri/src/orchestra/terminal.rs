@@ -116,11 +116,12 @@ impl Console {
 /// The visible text of `screen` as VT output for a fresh viewer: cleared, each
 /// row at its line. Colours are not kept; the program's next redraw has them.
 fn snapshot(screen: &Screen) -> Vec<u8> {
+    use std::fmt::Write as _;
     let mut out = String::from("\x1b[0m\x1b[H\x1b[2J");
     for row in 0..usize::from(ROWS) {
         let text = screen.row_text(row);
         if !text.is_empty() {
-            out.push_str(&format!("\x1b[{};1H{text}", row + 1));
+            let _ = write!(out, "\x1b[{};1H{text}", row + 1);
         }
     }
     out.into_bytes()
@@ -175,7 +176,7 @@ impl Group {
             .collect()
     }
     pub(super) async fn wait(&self, job: &Job, batch: bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let notified = self.signal.notified();
             if !job.working.load(std::sync::atomic::Ordering::Acquire) {
@@ -560,9 +561,9 @@ async fn admit_when<'a>(
                 n.queue_reason = Some(super::WAIT_MEMORY);
                 n.event(super::WAIT_MEMORY)
             });
-            tokio::time::Instant::now() + Duration::from_secs(120)
+            Instant::now() + Duration::from_secs(120)
         });
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(
                 "Windows still has too little free memory. Free memory before retrying.".into(),
             );
@@ -689,11 +690,11 @@ pub(super) fn quiet_action(
 }
 
 fn reset_quiet(
-    quiet_since: &mut tokio::time::Instant,
+    quiet_since: &mut Instant,
     warned: &mut bool,
     deadline: std::pin::Pin<&mut tokio::time::Sleep>,
 ) {
-    *quiet_since = tokio::time::Instant::now();
+    *quiet_since = Instant::now();
     *warned = false;
     deadline.reset(*quiet_since + QUIET_WARN);
 }
@@ -719,7 +720,7 @@ async fn drive(
     let mut stop = job.stop[index].subscribe();
     let mut screen = Screen::new(size);
     let mut viewer = ViewerOutput::new(tag);
-    let mut quiet_since = tokio::time::Instant::now();
+    let mut quiet_since = Instant::now();
     let mut warned = false;
     let deadline = tokio::time::sleep_until(quiet_since + QUIET_WARN);
     tokio::pin!(deadline);

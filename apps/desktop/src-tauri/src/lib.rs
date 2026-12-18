@@ -14,6 +14,7 @@ mod cloud;
 mod command_outputs;
 mod commands;
 mod config_import;
+mod data_import;
 mod device_view;
 mod diff_notes;
 mod drops;
@@ -1560,6 +1561,10 @@ pub fn run() -> anyhow::Result<()> {
             // Lock before opening any state. The single-instance plugin cannot
             // reach another desktop session or Studio Preview 2's separate ID.
             if !lifecycle::take_data_folders(app.handle(), &paths.config_dir) {
+                return Ok(());
+            }
+            // Before any store opens: the answer restarts the app on its data.
+            if data_import::offer(app.handle(), &paths.config_dir, &paths.local_data_dir) {
                 return Ok(());
             }
             // Only now: a page is what reaches the app's state, so a launch

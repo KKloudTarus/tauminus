@@ -23,6 +23,9 @@ and this project adheres to
 - Terminal keys as in Windows Terminal: Ctrl+C copies a selection (and stops
   a command without one), Ctrl+V pastes, and Shift+Enter starts a new line in
   PowerShell and agent CLIs. Copy on select is on by default.
+- On its first start, Tauminus offers once to import the data of Tauminus
+  Studio (or the other build) on this computer: settings, hosts, projects,
+  vault, saved tabs, history and recordings. The other build keeps its copy.
 
 ### Fixed
 
