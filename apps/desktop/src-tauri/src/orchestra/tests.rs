@@ -8,6 +8,7 @@ use super::{
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tauminus_app::{HostBook, Projects};
 use tauminus_domain::{HostRef, ProjectId};
 use tauminus_pty::LocalHost;
@@ -640,4 +641,73 @@ fn interactive_plan_keeps_codex_claude_and_antigravity_argv_unchanged() {
         ]
     );
     assert!(agy_plan.env.is_empty());
+}
+
+#[test]
+fn active_output_never_expires() {
+    for elapsed in [
+        Duration::ZERO,
+        Duration::from_mins(10),
+        terminal::QUIET_WARN - Duration::from_secs(1),
+    ] {
+        assert_eq!(
+            terminal::quiet_action(elapsed, false, false),
+            terminal::QuietAction::Continue
+        );
+    }
+}
+
+#[test]
+fn needs_input_never_expires() {
+    for warned in [false, true] {
+        for elapsed in [
+            Duration::ZERO,
+            terminal::QUIET_WARN,
+            terminal::QUIET_LIMIT,
+            Duration::from_mins(90),
+        ] {
+            assert_eq!(
+                terminal::quiet_action(elapsed, true, warned),
+                terminal::QuietAction::Continue
+            );
+        }
+    }
+}
+
+#[test]
+fn quiet_worker_warns_once_at_25_minutes() {
+    assert_eq!(terminal::QUIET_WARN, Duration::from_mins(25));
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_WARN - Duration::from_secs(1), false, false),
+        terminal::QuietAction::Continue
+    );
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_WARN, false, false),
+        terminal::QuietAction::Warn
+    );
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_WARN, false, true),
+        terminal::QuietAction::Continue
+    );
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_LIMIT - Duration::from_secs(1), false, true),
+        terminal::QuietAction::Continue
+    );
+}
+
+#[test]
+fn quiet_worker_expires_at_30_minutes() {
+    assert_eq!(terminal::QUIET_LIMIT, Duration::from_mins(30));
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_LIMIT, false, true),
+        terminal::QuietAction::Expire
+    );
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_LIMIT + Duration::from_mins(5), false, true),
+        terminal::QuietAction::Expire
+    );
+    assert_eq!(
+        terminal::quiet_action(terminal::QUIET_LIMIT, false, false),
+        terminal::QuietAction::Expire
+    );
 }
