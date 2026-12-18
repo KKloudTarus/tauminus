@@ -686,8 +686,8 @@ mod tests {
         stream.append("worker-1", b"\x1b[5;3HChao, Anh!");
         let page: serde_json::Value =
             serde_json::from_str(&stream.screen("worker-1", 0).unwrap()).unwrap();
-        let data = String::from_utf8(STANDARD.decode(page["data"].as_str().unwrap()).unwrap())
-            .unwrap();
+        let data =
+            String::from_utf8(STANDARD.decode(page["data"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(page["reset"], true);
         assert!(data.contains("\x1b[1;1HNew session"));
         assert!(data.contains("\x1b[5;1H  Chao, Anh!"));
