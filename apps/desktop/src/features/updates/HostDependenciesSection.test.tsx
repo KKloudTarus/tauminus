@@ -187,6 +187,34 @@ describe("Host dependencies in Settings", () => {
     expect(label.getBoundingClientRect().height).toBeLessThan(size * 2);
   });
 
+  it("truncates a long host name onto one line while keeping the full name available", async () => {
+    const longName = "production-eu-west-1-bastion-very-long-ssh-hostname.internal.example.com";
+    const longHosts = [{ id: "long", name: longName, online: true, ssh: true }];
+    const screen = await render(
+      <div style={{ width: 260 }}>
+        <HostDependenciesSection client={new FakeHostDependencies()} hosts={longHosts} scope="long" />
+      </div>,
+    );
+    const hostLabel = page.getByText(longName, { exact: true }).element();
+    const style = getComputedStyle(hostLabel);
+    expect(style.whiteSpace).toBe("nowrap");
+    expect(style.overflow).toBe("hidden");
+    expect(style.textOverflow).toBe("ellipsis");
+    expect(hostLabel.getBoundingClientRect().height).toBeLessThan(parseFloat(style.fontSize) * 2);
+    expect(hostLabel.scrollWidth).toBeGreaterThan(hostLabel.clientWidth);
+    expect(hostLabel.getAttribute("data-tip")).toBe(longName);
+
+    await screen.rerender(
+      <div style={{ width: 260 }}>
+        <HostDependenciesSection client={new FakeHostDependencies()} hosts={longHosts} />
+      </div>,
+    );
+    await choose(longName);
+    const picker = button("Dependency host").element();
+    expect(picker.getBoundingClientRect().width).toBeLessThanOrEqual(260);
+    expect(picker.closest("[data-tip]")?.getAttribute("data-tip")).toBe(longName);
+  });
+
   it("says each fact once: no version where nothing was found, and only an older check time", async () => {
     const deps = new FakeHostDependencies();
     const now = Date.now();

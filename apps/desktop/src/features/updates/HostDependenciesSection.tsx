@@ -135,7 +135,7 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
       <div className="tm-set-subhead">
         <h3 className="tm-set-gh">Host dependencies</h3>
         {scope === undefined ? (
-          <span className="tm-set-inline-label">
+          <span className="tm-set-inline-label" data-tip={host?.name}>
             <span aria-hidden="true">Host</span>
             <Select
               aria-label="Dependency host"
@@ -149,7 +149,9 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
             />
           </span>
         ) : (
-          <span>{host?.name}</span>
+          <span className="tm-set-trunc" data-tip={host?.name}>
+            {host?.name}
+          </span>
         )}
       </div>
       {host && host.ssh !== false ? (
