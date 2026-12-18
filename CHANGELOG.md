@@ -8,7 +8,25 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
+### Added
+
+- Studio orchestration: a parent agent session can hand tasks to worker CLIs
+  (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity) through the
+  `tauminus-worker` helper, watch them, and send follow-ups
+  ([docs/studio-workers.md](docs/studio-workers.md)).
+- `delete RUN_ID WORKER_ID` removes a finished worker from Studio
+  ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
+
 ### Fixed
+
+- OpenCode 2 workers launch with their model and agent; the OpenCode 2 TUI no
+  longer accepts `--model` and `--agent`.
+- Gemini CLI stays listed beside Antigravity in host dependencies.
+- A long host name in Updates & dependencies stays on one line, with the full
+  name in its tooltip
+  ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
 
 - Command-block copy waits for the clipboard write and reports a copy that
   failed, instead of announcing a copy that left older text on the clipboard
