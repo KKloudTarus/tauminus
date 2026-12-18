@@ -112,6 +112,7 @@ import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
 import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
+import { onWindows, shiftEnterKeys } from "./newline.ts";
 
 /** What xterm.js sends back for a program's query (DA, DSR, OSC colours, DECRQM). */
 const TERMINAL_REPLY =
@@ -4135,9 +4136,37 @@ export class TerminalController {
       (event) =>
         !(
           event.type === "keydown" &&
-          (this.#completionKey(event) || this.#ghostKey(event) || handle(event))
+          (this.#completionKey(event) ||
+            this.#ghostKey(event) ||
+            this.#consoleKey(event) ||
+            handle(event))
         ),
     );
+  }
+
+  /**
+   * Windows Terminal's keys: Ctrl+C copies a selection (and is Ctrl+C
+   * without one), Ctrl+V pastes, Shift+Enter starts a new line.
+   */
+  #consoleKey(event: KeyboardEvent): boolean {
+    if (event.altKey || event.metaKey) return false;
+    const key = event.key.toLowerCase();
+    if (!this.#mac && event.ctrlKey && !event.shiftKey) {
+      if (key === "c" && this.terminal.hasSelection()) {
+        this.#copy?.(this.terminal.getSelection());
+        this.terminal.clearSelection();
+        event.preventDefault();
+        return true;
+      }
+      // Not prevented: the webview's own paste reaches xterm.js's paste path.
+      if (key === "v") return true;
+    }
+    if (key === "enter" && event.shiftKey && !event.ctrlKey) {
+      this.terminal.input(shiftEnterKeys(this.#spec.kind === "local" && onWindows()));
+      event.preventDefault();
+      return true;
+    }
+    return false;
   }
 
   /** The highlight sets, or the host's list of them, changed. */

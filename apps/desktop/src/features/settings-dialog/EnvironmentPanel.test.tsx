@@ -40,6 +40,9 @@ describe("Terminal group environment", () => {
     "updates help opened by %s when a pending check finds different missing agents",
     async (via) => {
       const saved = await new FakeInventory().run(null);
+      const opencode = saved.probes.find((p) => p.group === "opencode")!;
+      opencode.status = "notFound";
+      opencode.data = [];
       let finishCheck!: (view: InventoryView) => void;
       const client: PreflightClient = {
         get: () => Promise.resolve(saved),
@@ -74,7 +77,7 @@ describe("Terminal group environment", () => {
       };
       await check.click();
       await reveal();
-      await expect.element(tip).toHaveTextContent("Claude Code, Gemini CLI");
+      await expect.element(tip).toHaveTextContent("Claude Code, OpenCode");
       finishCheck({
         ...saved,
         probes: saved.probes.map((p) => ({
@@ -82,14 +85,14 @@ describe("Terminal group environment", () => {
           group: p.group === "claude" ? "codex" : p.group === "codex" ? "claude" : p.group,
         })),
       });
-      await expect.element(tip).toHaveTextContent("Codex, Gemini CLI");
-      await expect.element(missing).toHaveAccessibleDescription("Codex, Gemini CLI");
+      await expect.element(tip).toHaveTextContent("Codex, OpenCode");
+      await expect.element(missing).toHaveAccessibleDescription("Codex, OpenCode");
       await userEvent.keyboard("{Escape}");
       await expect.element(tip).not.toBeInTheDocument();
       await expect.element(via === "hover" ? check : missing).toHaveFocus();
       await check.click();
       await reveal();
-      await expect.element(tip).toHaveTextContent("Codex, Gemini CLI");
+      await expect.element(tip).toHaveTextContent("Codex, OpenCode");
       finishCheck({ ...saved, probes: saved.probes.filter((p) => p.status !== "notFound") });
       await expect.element(missing).not.toBeInTheDocument();
       await expect.element(tip).not.toBeInTheDocument();
@@ -186,7 +189,9 @@ describe("Terminal group environment", () => {
     await expect.element(list.getByText("Shells")).toBeVisible();
     // Each agent shows its version as a chip and its sign-in state as a pill.
     await expect.element(list.getByText("Signed in", { exact: true })).toBeVisible();
-    await expect.element(list.getByText("Sign-in unknown", { exact: true })).toBeVisible();
+    await expect.element(list.getByText("Antigravity", { exact: true })).toBeVisible();
+    await expect.element(list.getByText("Other CLIs", { exact: true })).toBeVisible();
+    await expect.element(list.getByText("Sign-in unknown", { exact: true })).toHaveLength(2);
     await expect.element(page.getByText(/^Checked /)).toBeVisible();
   });
 
@@ -349,6 +354,33 @@ async function pending(phase: string, unknownSinceMs: () => number | null): Prom
 }
 
 describe("Terminal group install offer", () => {
+  it.each(["os", "shells"])(
+    "hides both install actions on Windows detected by %s",
+    async (group) => {
+      const view = runtimesView("notFound", []);
+      const item =
+        group === "os"
+          ? { name: "Windows", path: "AMD64" }
+          : { name: "cmd.exe", path: "C:\\Windows\\System32\\cmd.exe" };
+      view.probes.unshift({
+        ...view.probes[0]!,
+        group,
+        status: "found",
+        data: [
+          { ...item, version: null, signedIn: "unknown", login: false, args: [], observedMs: 1 },
+        ],
+      });
+      const installs = new FakeInstalls();
+      await withRuntimes(view, installs);
+      await expect.element(page.getByText("tmux and Herdr")).toBeVisible();
+      expect(
+        page.getByRole("button", { name: /^Install (tmux|Herdr Core)$/ }).elements(),
+      ).toHaveLength(0);
+      await expect.element(page.getByText(/Windows.*plain terminal/i)).toBeVisible();
+      expect(installs.calls).toEqual([]);
+    },
+  );
+
   it("offers Install tmux and Install Herdr Core when the check found no runtime", async () => {
     const installs = new FakeInstalls();
     await withRuntimes(runtimesView("notFound", []), installs);

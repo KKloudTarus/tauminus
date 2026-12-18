@@ -8,11 +8,13 @@ mod agent_tokens;
 mod agents;
 #[cfg(feature = "bench-terminal-trace")]
 mod bench_echo;
+mod cli_catalog;
 mod clipboard;
 mod cloud;
 mod command_outputs;
 mod commands;
 mod config_import;
+mod data_import;
 mod device_view;
 mod diff_notes;
 mod drops;
@@ -38,6 +40,7 @@ mod links;
 mod migration_notice;
 mod mosh;
 mod notices;
+mod orchestra;
 mod preflight;
 mod preview;
 mod projects;
@@ -91,6 +94,9 @@ macro_rules! registered_commands {
             device_view::device_view_list,
             device_view::device_view_capture,
             preflight::preflight_run,
+            cli_catalog::cli_inspect,
+            cli_catalog::cli_check_model,
+            orchestra::orchestra::<tauri::Wry>,
             preflight::inventory_get,
             inventory::inventory_scan::<tauri::Wry>,
             inventory::inventory_herdr_spaces,
@@ -1545,15 +1551,20 @@ pub fn run() -> anyhow::Result<()> {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(orchestra::Runs::default())
+        .manage(orchestra::bridge::Policy::default())
         .manage(update::Updates::default())
         .invoke_handler(bounded_invoke_handler(invoke_handler()))
         .setup(|app| {
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
-            // Before anything in the data folder is opened: another desktop
-            // session of this account can run a Tauminus the single-instance
-            // plugin cannot reach.
-            if !lifecycle::take_data_folder(app.handle(), &paths.config_dir) {
+            // Lock before opening any state. The single-instance plugin cannot
+            // reach another desktop session or Studio Preview 2's separate ID.
+            if !lifecycle::take_data_folders(app.handle(), &paths.config_dir) {
+                return Ok(());
+            }
+            // Before any store opens: the answer restarts the app on its data.
+            if data_import::offer(app.handle(), &paths.config_dir, &paths.local_data_dir) {
                 return Ok(());
             }
             // Only now: a page is what reaches the app's state, so a launch

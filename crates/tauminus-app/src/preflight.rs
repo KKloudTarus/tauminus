@@ -14,13 +14,14 @@ mod scripts;
 
 pub use outcome::Reason;
 use outcome::{Parsed, merge_probe};
+pub use scripts::{GROUPS, OTHER_CLIS, POSIX_CLI_LOOKUP, WINDOWS_CLI_LOOKUP};
 pub(crate) use scripts::{payload, wire_argv};
 
 /// The groups and argv of the probe, for the tests of the layers between the script generator
 /// and the wire.
 #[cfg(test)]
-pub(crate) fn probe_groups() -> [&'static str; 8] {
-    scripts::GROUPS
+pub(crate) fn probe_groups() -> [&'static str; GROUPS.len()] {
+    GROUPS
 }
 #[cfg(test)]
 pub(crate) fn probe_argv(family: OsFamily, group: &str, cached: Option<&str>) -> Vec<String> {
@@ -302,7 +303,7 @@ impl Preflight {
             }
             Err(_) => HostInventory::default(),
         };
-        for group in scripts::GROUPS {
+        for group in GROUPS {
             if let Some(probe) = inventory.probes.iter_mut().find(|p| p.group == group) {
                 probe.status = CheckStatus::Failed;
                 probe.reason = Some(reason.message().to_owned());
@@ -397,9 +398,27 @@ fn launch_failure(status: &str) -> Option<Reason> {
     }
 }
 
+/// Show which Windows launcher failed without echoing the user's path or program output.
+fn version_failure(group: &str, fields: &[&str]) -> Reason {
+    let ("claude", ["found", "claude", path, _, _, _]) = (group, fields) else {
+        return Reason::VersionFailed;
+    };
+    if path.starts_with('/') || outcome::tool_path(path).is_none() {
+        return Reason::VersionFailed;
+    }
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    match file.to_ascii_lowercase().as_str() {
+        "claude.exe" => Reason::ClaudeExeFailed,
+        "claude.cmd" => Reason::ClaudeCmdFailed,
+        "claude.ps1" => Reason::ClaudeScriptFailed,
+        _ => Reason::VersionFailed,
+    }
+}
+
 /// The version text of a record's fourth field. A trailer `\u{1f}status\u{1f}` carries the
 /// exit status of the version command.
-fn version_of(field: Option<&str>) -> Result<&str, Reason> {
+fn version_of<'a>(group: &str, fields: &[&'a str]) -> Result<&'a str, Reason> {
+    let field = fields.get(3).copied();
     let Some((version, status)) = field.and_then(|field| field.rsplit_once('\u{1f}')) else {
         return Ok(field.unwrap_or(""));
     };
@@ -416,7 +435,7 @@ fn version_of(field: Option<&str>) -> Result<&str, Reason> {
         return Ok(if code == "0" { version.trim() } else { "" });
     }
     if status != "0" {
-        return Err(Reason::VersionFailed);
+        return Err(version_failure(group, fields));
     }
     Ok(version.trim())
 }
@@ -459,7 +478,7 @@ fn parse_reason(group: &str, bytes: &[u8]) -> Result<Parsed, Reason> {
             fact.signed_in = sign_in_of(auth);
             continue;
         }
-        let version = version_of(fields.get(3).copied())?;
+        let version = version_of(group, &fields)?;
         let linux_os =
             matches!(fields.as_slice(), ["found", "Linux", _, _, _, _, _]) && group == "os";
         if (fields.len() != 6 && !linux_os)
@@ -540,6 +559,9 @@ fn record_of(group: &str, fields: &[&str], version: &str) -> Result<Discovery, R
         _ => return Err(Reason::BadState),
     };
     let name = outcome::label(fields[1]).ok_or(Reason::BadRecord)?;
+    if group == "other-clis" && !OTHER_CLIS.contains(&name.as_str()) {
+        return Err(Reason::BadRecord);
+    }
     // The os and access groups keep an architecture, a user id or a root flag in the path
     // field; every other group keeps the path of a program.
     let path = if matches!(group, "os" | "access") {
@@ -593,7 +615,7 @@ async fn probe_inventory(
     exec: &dyn HostExec,
     inventory: &mut HostInventory,
 ) {
-    for group in scripts::GROUPS {
+    for group in GROUPS {
         // The verified login shell of the last check goes to the probe as an argument, so the
         // probe can say whether it still exists.
         let cached = (group == "shells")

@@ -13,6 +13,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { hasNativeWindow } from "@/ipc/lifecycle.ts";
+import { finishWelcome, shouldWelcome } from "@/features/orchestration/first-run.ts";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
@@ -92,6 +94,8 @@ import { type Workbench } from "@/app/workbench.ts";
 import { paneProjectPath, sessionHost } from "@/features/workspace/session-place.ts";
 import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
+
+const Orchestration = lazy(() => import("@/features/orchestration/Orchestration.tsx"));
 
 const DeviceViewDialog = lazy(async () => ({
   default: (await import("@/features/mobile/DeviceViewDialog.tsx")).DeviceViewDialog,
@@ -188,6 +192,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     windowMaximized,
     deviceViewOpen,
     outputViewer,
+    orchestrationOpen,
     lifecycleStatus,
     closeBehavior,
     minimizeBehavior,
@@ -203,6 +208,16 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     shell.start.subscribe,
     () => shell.start.getSnapshot().open,
   );
+  const welcomeChecked = useRef(false);
+  useEffect(() => {
+    if (welcomeChecked.current || !hasNativeWindow() || projects.status === "loading") return;
+    welcomeChecked.current = true;
+    if (!shouldWelcome(shell.orchestrationStorage)) return;
+    const current = shell.getState();
+    if (!current.orchestrationOpen && !current.quitDialogOpen && !current.restorePath) {
+      shell.setState({ ...current, orchestrationOpen: "guide", navSheet: false });
+    }
+  }, [shell, projects.status]);
   const picked = projects.projects.find((p) => p.id === pickedProject);
   const place = active && shell.tabs.tabPlace(active);
   // The project the Inspector shows, and whose open file covers the work area.
@@ -936,6 +951,20 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         />
       )}
       <Palette shell={shell} />
+      {orchestrationOpen && (
+        <Suspense fallback={null}>
+          <Orchestration
+            shell={shell}
+            project={project}
+            openGuide={orchestrationOpen === "guide"}
+            {...(typeof orchestrationOpen === "object" && { selection: orchestrationOpen })}
+            onClose={() => {
+              if (orchestrationOpen === "guide") finishWelcome(shell.orchestrationStorage);
+              shell.setState({ ...shell.getState(), orchestrationOpen: false });
+            }}
+          />
+        </Suspense>
+      )}
       {deviceViewOpen && shell.deviceView && (
         <Suspense fallback={null}>
           <DeviceViewDialog

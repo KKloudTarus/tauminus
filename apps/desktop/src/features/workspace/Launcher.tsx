@@ -15,6 +15,7 @@ import { tauriLinks } from "@/ipc/links.ts";
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
 
 import { type Workbench } from "@/app/workbench.ts";
+import { activeProbes } from "@/features/hosts/add-host-environment.ts";
 import { type LaunchPlace, type TabLauncher } from "@/app/window-state.ts";
 import { CodexApprovalNote } from "@/features/agents/CodexApprovalNote.tsx";
 import { sessionHost } from "@/features/workspace/session-place.ts";
@@ -40,7 +41,7 @@ const NO_SETTINGS = "Settings are not available in this window";
 /** What the launcher's rows do. */
 interface LaunchActions {
   preview: MenuItem;
-  worktree: MenuItem;
+  worktree: MenuItem | undefined;
   /** Opens a terminal tab with the shell at `path`, or the default shell for `undefined`. */
   openShell(path: string | undefined): void;
   /** Opens Settings on the Terminal group for the place's host. */
@@ -90,7 +91,7 @@ function launcherEntries(
     ...terminals,
     { heading: "Coding agents" },
     ...(agents ?? [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
-    actions.worktree,
+    ...(actions.worktree ? [actions.worktree] : []),
     { heading: "Preview & settings" },
     actions.preview,
     { label: "Host settings", icon: <Preferences />, hint: place.host, ...settings },
@@ -101,11 +102,12 @@ const agentTools = [
   ["claude", "Claude Code", "https://code.claude.com/docs/en/setup"],
   ["codex", "Codex", "https://developers.openai.com/codex/cli/"],
   ["opencode", "OpenCode", "https://opencode.ai/docs/"],
-  ["gemini", "Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
+  ["agy", "Antigravity", "https://antigravity.google/cli"],
 ] as const;
 
 function cliId(group: string): string {
-  return group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group;
+  if (group === "agy") return "antigravity";
+  return group === "claude" ? "claude-code" : group;
 }
 
 /** `codex` from `/usr/bin/codex` or `C:\\Tools\\codex.exe`. */
@@ -124,7 +126,7 @@ export function agentRows(
   toggle: () => void,
   setup: (url: string) => void,
   unavailable?: (group: string) => string | undefined,
-  launch?: (group: string) => void,
+  launch?: (group: string, discovered?: { name: string; path: string }) => void,
   codexAdviceId?: string,
 ): MenuItem[] {
   const installed: MenuItem[] = [];
@@ -154,12 +156,29 @@ export function agentRows(
       });
     }
   }
+  const extras = activeProbes(inventory).find((probe) => probe.group === "other-clis");
+  if (extras?.status === "found") {
+    for (const item of extras.data) {
+      const reason = unavailable?.("custom");
+      installed.push({
+        label: item.name,
+        hint: item.path,
+        icon: <AgentIcon agent={item.name} fallback={<AgentMark />} />,
+        ...(launch && !reason
+          ? { run: () => launch("custom", item) }
+          : { reason: reason ?? "Agent launch is unavailable" }),
+      });
+    }
+  }
   return [
     ...installed,
     ...(missing.length
       ? [
           {
-            label: missing.length / 2 + " more agents not installed",
+            label:
+              missing.length === 2
+                ? "1 more agent not installed"
+                : missing.length / 2 + " more agents not installed",
             icon: expanded ? <ChevronDown /> : <ChevronRight />,
             expanded,
             run: toggle,
@@ -421,7 +440,7 @@ export function Launcher({
     if (notice) shell.toast(`Opened ${agent.label} session ${key.runtimeId}. ${notice}`);
   };
 
-  const launch = async (group: string) => {
+  const launch = async (group: string, discovered?: { name: string; path: string }) => {
     const store = shell.inventory;
     const current = shell.tabs.launchPlace(target);
     if (current.hostId !== hostId || current.unavailable) return;
@@ -436,7 +455,25 @@ export function Launcher({
     const project = projectId;
     try {
       const settings = await shell.settings.client?.list(hostId ?? undefined);
-      const saved = settings?.find((item) => item.id === `agents.${group}Args`)?.value;
+      // A discovered CLI must never inherit the configured custom executable's arguments.
+      const saved = discovered
+        ? undefined
+        : settings?.find((item) => item.id === `agents.${group}Args`)?.value;
+      if (discovered) {
+        const refreshed = await shell.preflight?.get(hostId);
+        if (
+          !refreshed?.probes.some(
+            (probe) =>
+              probe.group === "other-clis" &&
+              probe.status === "found" &&
+              probe.data.some(
+                (entry) => entry.name === discovered.name && entry.path === discovered.path,
+              ),
+          )
+        ) {
+          throw new Error("The detected command changed. Reopen New tab to review it.");
+        }
+      }
       const args = parseAgentArguments(saved && "text" in saved ? saved.text : "");
       if (!args) throw new Error("Check the agent's launch arguments in Settings.");
       const placeNow = shell.tabs.launchPlace(target);
@@ -449,9 +486,10 @@ export function Launcher({
         throw new Error("The launch target changed before the agent could start.");
       const executable =
         group === "custom"
-          ? settings?.find((row) => row.id === "agents.customExecutable")?.value.text
+          ? (discovered?.path ??
+            settings?.find((row) => row.id === "agents.customExecutable")?.value.text)
           : null;
-      if (group === "custom" && (!executable || executable !== customExecutable)) {
+      if (group === "custom" && !discovered && (!executable || executable !== customExecutable)) {
         throw new Error("The custom command changed. Reopen New tab to review it.");
       }
       const request = {
@@ -471,7 +509,7 @@ export function Launcher({
         shell.tabs.openPlainAgent(
           request,
           group === "custom"
-            ? "Custom command"
+            ? (discovered?.name ?? "Custom command")
             : (agentTools.find(([id]) => id === group)?.[1] ?? group),
           current.host,
         );
@@ -496,7 +534,8 @@ export function Launcher({
       let agent = pending.get(identity);
       if (!agent) {
         const start = shell.agents().then((client) => client.start(request));
-        const label = agentTools.find(([id]) => id === group)?.[1] ?? "Custom command";
+        const label =
+          discovered?.name ?? agentTools.find(([id]) => id === group)?.[1] ?? "Custom command";
         const created: UnattachedAgent = { request, label, start };
         agent = created;
         pending.set(identity, created);
@@ -512,13 +551,16 @@ export function Launcher({
   };
   const worktreeReason = shell.tabs.launcherWorktreeReason(launcher);
   const actions = {
-    worktree: {
-      label: "Create task worktree…",
-      icon: <Folder />,
-      ...(worktreeReason
-        ? { reason: worktreeReason }
-        : { run: () => shell.tabs.openLauncherWorktree(launcher) }),
-    },
+    worktree:
+      target.kind === "project" && !target.project.home
+        ? {
+            label: "Create task worktree…",
+            icon: <Folder />,
+            ...(worktreeReason
+              ? { reason: worktreeReason }
+              : { run: () => shell.tabs.openLauncherWorktree(launcher) }),
+          }
+        : undefined,
     preview: {
       label: "Web preview",
       icon: <WebPage />,
@@ -594,7 +636,7 @@ export function Launcher({
             void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
           },
           reasonForAgent,
-          (group) => void launch(group),
+          (group, discovered) => void launch(group, discovered),
           explainCodex ? adviceId : undefined,
         )
       : [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
@@ -603,7 +645,7 @@ export function Launcher({
           {
             label: "Custom command",
             hint: customExecutable,
-            icon: <AgentMark />,
+            icon: <AgentIcon agent={customExecutable} fallback={<AgentMark />} />,
             ...(reasonForAgent("custom")
               ? { reason: reasonForAgent("custom")! }
               : { run: () => void launch("custom") }),

@@ -26,6 +26,9 @@ pub enum Reason {
     AccountMissing,
     NoShellsUnverified,
     VersionFailed,
+    ClaudeExeFailed,
+    ClaudeCmdFailed,
+    ClaudeScriptFailed,
     ProbeExited,
     Unreachable,
     ConnectFailed,
@@ -43,7 +46,7 @@ pub enum Reason {
 impl Reason {
     /// Every code, for the tests that check the closed set.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 24] = [
+    pub(super) const ALL: [Self; 27] = [
         Self::Timeout,
         Self::Overflow,
         Self::ToolOverflow,
@@ -56,6 +59,9 @@ impl Reason {
         Self::AccountMissing,
         Self::NoShellsUnverified,
         Self::VersionFailed,
+        Self::ClaudeExeFailed,
+        Self::ClaudeCmdFailed,
+        Self::ClaudeScriptFailed,
         Self::ProbeExited,
         Self::Unreachable,
         Self::ConnectFailed,
@@ -88,6 +94,15 @@ impl Reason {
                 "no shell was found and the login shell could not be verified"
             }
             Self::VersionFailed => "a version check did not complete",
+            Self::ClaudeExeFailed => {
+                "claude.exe --version failed. Run Get-Command claude.exe -All in PowerShell, then scan again."
+            }
+            Self::ClaudeCmdFailed => {
+                "claude.cmd --version failed. Run Get-Command claude.cmd -All in PowerShell, then scan again."
+            }
+            Self::ClaudeScriptFailed => {
+                "claude.ps1 --version failed. Run Get-Command claude.ps1 -All in PowerShell, then scan again."
+            }
             Self::ProbeExited => "the probe exited with an error",
             Self::Unreachable => "the host could not be reached",
             Self::ConnectFailed => "the connection could not be opened",
@@ -357,7 +372,7 @@ fn match_banner<'a>(pattern: &str, line: &'a str) -> Option<&'a str> {
 /// | claude | `{v} (Claude Code)` | `1.0.30 (Claude Code)` |
 /// | codex | `codex-cli {v}` | `codex-cli 0.20.0` |
 /// | tmux | `tmux {v}` | `tmux 3.4` |
-/// | gemini, herdr-core | `gemini {v}`, `herdr-core {v}`, or `{v}` alone on a one-line output | `gemini 0.1.5` |
+/// | gemini, agy, herdr-core | `gemini {v}`, `agy {v}`, `Antigravity CLI v{v}`, `herdr-core {v}`, or `{v}` alone on a one-line output | `gemini 0.1.5`, `agy 1.5.30` |
 /// | opencode | `opencode v{v}`, `opencode {v}`, or `{v}` alone on a one-line output | `opencode v2.4.1`, `0.15.3` |
 /// | nu, elvish, powershell | `{v}` alone on a one-line output | `0.99.1` |
 fn banner_patterns(tool: &str) -> &'static [&'static str] {
@@ -383,6 +398,12 @@ fn banner_patterns(tool: &str) -> &'static [&'static str] {
         "tmux" => &["tmux {v}"],
         "herdr-core" => &["herdr-core {v}"],
         "gemini" => &["gemini {v}"],
+        "agy" => &[
+            "agy {v}",
+            "agy v{v}",
+            "Antigravity CLI {v}",
+            "Antigravity CLI v{v}",
+        ],
         "opencode" => &["opencode {v}", "opencode v{v}"],
         _ => &[],
     }
@@ -399,7 +420,7 @@ const MKSH: [&str; 2] = ["@(#)MIRBSD KSH {rv} {date}", "@(#)LEGACY KSH {rv} {dat
 fn prints_bare_version(tool: &str) -> bool {
     matches!(
         tool.strip_suffix(".exe").unwrap_or(tool),
-        "nu" | "elvish" | "powershell" | "opencode" | "gemini" | "herdr-core"
+        "nu" | "elvish" | "powershell" | "opencode" | "gemini" | "agy" | "herdr-core"
     )
 }
 

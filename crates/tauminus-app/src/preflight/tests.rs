@@ -83,17 +83,32 @@ fn setup_bound(responses: Vec<Result<ExecOutput, ExecError>>) -> (Preflight, Arc
     )
 }
 fn round(shell: &str) -> Vec<Result<ExecOutput, ExecError>> {
-    vec![
-        output("found\tLinux\tx86_64\t6.12\tunknown\tno\n"),
-        output(shell),
-        output("found\tuser\t1000\t\tunknown\tno\n"),
-        output(""),
-        output("found\tcodex\t/usr/bin/codex\tcodex 1.0\tyes\tno\n"),
-        output("found\topencode\t/usr/bin/opencode\t1.0\tunknown\tno\n"),
-        output(""),
-        output(""),
-    ]
+    GROUPS
+        .map(|group| match group {
+            "os" => output("found\tLinux\tx86_64\t6.12\tunknown\tno\n"),
+            "shells" => output(shell),
+            "access" => output("found\tuser\t1000\t\tunknown\tno\n"),
+            "codex" => output("found\tcodex\t/usr/bin/codex\tcodex 1.0\tyes\tno\n"),
+            "opencode" => output("found\topencode\t/usr/bin/opencode\t1.0\tunknown\tno\n"),
+            "agy" => output("found\tagy\t/usr/bin/agy\tagy 2.1\tunknown\tno\n"),
+            "other-clis" => output("found\taider\t/usr/bin/aider\t\tunknown\tno\n"),
+            "claude" | "gemini" | "runtimes" => output(""),
+            _ => panic!("no fixture for {group}"),
+        })
+        .into()
 }
+
+fn group_index(group: &str) -> usize {
+    GROUPS.iter().position(|&name| name == group).unwrap()
+}
+
+#[test]
+fn only_active_clis_are_probed() {
+    assert!(GROUPS.contains(&"gemini"));
+    assert!(!OTHER_CLIS.contains(&"gemini"));
+    assert!(GROUPS.contains(&"agy"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn os_probe_reads_only_the_literal_linux_id_and_keeps_uname_facts() {
@@ -139,6 +154,15 @@ async fn os_probe_reads_only_the_literal_linux_id_and_keeps_uname_facts() {
 }
 
 #[test]
+fn only_known_additional_command_names_are_offered_for_launch() {
+    let record = b"found\tarbitrary\t/usr/bin/arbitrary\t\tunknown\tno\n";
+    assert!(parse("other-clis", record).is_err());
+    let valid = b"found\taider\tC:\\Program Files\\bin\\aider.cmd\t\tunknown\tno\r\n";
+    let (_, _, found) = parse("other-clis", valid).unwrap();
+    assert_eq!(found[0].name, "aider");
+}
+
+#[test]
 fn windows_agent_probe_accepts_both_drive_root_separators() {
     for path in [
         r"D:/tools/2.1.345\claude.exe",
@@ -152,6 +176,59 @@ fn windows_agent_probe_accepts_both_drive_root_separators() {
         assert_eq!(status, CheckStatus::Found);
         assert_eq!(facts[0].path, path);
         assert_eq!(facts[0].version.as_deref(), Some("2.1.345"));
+    }
+}
+
+#[test]
+fn windows_claude_version_failures_identify_the_launcher_without_publishing_output() {
+    for (filename, reason) in [
+        ("claude.exe", Reason::ClaudeExeFailed),
+        ("CLAUDE.CMD", Reason::ClaudeCmdFailed),
+        ("claude.ps1", Reason::ClaudeScriptFailed),
+    ] {
+        let record = format!(
+            "found\tclaude\tC:/Users/private name/bin/{filename}\t2.1.345 (Claude Code)\u{1e}private output\u{1f}1\u{1f}\tunknown\tno\r\n"
+        );
+        let result = merge_probe(
+            "claude",
+            None,
+            parse_reason("claude", record.as_bytes()),
+            20,
+        );
+        assert_eq!(result.status, CheckStatus::Failed);
+        assert!(result.data.is_empty());
+        assert_eq!(result.observed_ms, None);
+        assert_eq!(result.reason.as_deref(), Some(reason.message()));
+        assert!(reason.message().contains(&filename.to_ascii_lowercase()));
+        assert!(!reason.message().contains("private"));
+    }
+}
+
+#[test]
+fn windows_claude_diagnostics_preserve_specific_failures_and_other_probes() {
+    for (status, reason) in [
+        ("blocked-by-policy", Reason::PolicyRefused),
+        ("timed-out", Reason::ToolTimeout),
+        ("spawn-failed", Reason::NotStarted),
+        ("over-cap", Reason::ToolOverflow),
+        ("not-runnable", Reason::NotRunnable),
+    ] {
+        let record =
+            format!("found\tclaude\tC:\\cli\\claude.ps1\t\u{1f}{status}\u{1f}\tunknown\tno\n");
+        assert_eq!(
+            parse_reason("claude", record.as_bytes()).unwrap_err(),
+            reason
+        );
+    }
+    for (group, path) in [
+        ("claude", "/opt/bin/claude.exe"),
+        ("codex", r"C:\cli\codex.cmd"),
+    ] {
+        let record = format!("found\t{group}\t{path}\t\u{1f}1\u{1f}\tunknown\tno\n");
+        assert_eq!(
+            parse_reason(group, record.as_bytes()).unwrap_err(),
+            Reason::VersionFailed
+        );
     }
 }
 
@@ -219,9 +296,16 @@ async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readines
             result.probe("claude").unwrap().status,
             CheckStatus::NotFound
         );
+        assert_eq!(
+            result.probe("agy").unwrap().data[0].version.as_deref(),
+            Some("2.1")
+        );
+        let other = &result.probe("other-clis").unwrap().data;
+        assert_eq!(other[0].name, "aider");
+        assert_eq!(other[0].version, None);
         let requests = fake.requests.lock().unwrap();
-        assert_eq!(requests.len(), 8);
-        for (request, group) in requests.iter().zip(scripts::GROUPS) {
+        assert_eq!(requests.len(), GROUPS.len());
+        for (request, group) in requests.iter().zip(GROUPS) {
             assert_eq!(request.argv, scripts::argv(family, group));
             assert!(request.live_only);
             assert_eq!(request.timeout, EXEC_TIMEOUT);
@@ -336,7 +420,7 @@ async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice
     let fixture = "found\tfish\t/bin/fish\tfish 4\tunknown\tyes\n";
     let mut responses = round(fixture);
     let mut failed = round("");
-    failed[1] = Err(ExecError::TimedOut);
+    failed[group_index("shells")] = Err(ExecError::TimedOut);
     responses.extend(failed);
     let (preflight, _) = setup(responses);
     preflight
@@ -372,7 +456,7 @@ async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice
 #[tokio::test]
 async fn truncation_excess_bytes_and_nonzero_are_failed_never_missing() {
     let mut responses = round("");
-    responses[0] = Ok(ExecOutput {
+    responses[group_index("os")] = Ok(ExecOutput {
         post_pin_error: None,
         code: Some(0),
         stdout: vec![],
@@ -380,7 +464,7 @@ async fn truncation_excess_bytes_and_nonzero_are_failed_never_missing() {
         stopped_at_cap: false,
         truncated: true,
     });
-    responses[1] = Ok(ExecOutput {
+    responses[group_index("shells")] = Ok(ExecOutput {
         post_pin_error: None,
         code: Some(0),
         stdout: vec![b'x'; EXEC_OUTPUT + 1],
@@ -388,7 +472,7 @@ async fn truncation_excess_bytes_and_nonzero_are_failed_never_missing() {
         stopped_at_cap: false,
         truncated: false,
     });
-    responses[2] = Ok(ExecOutput {
+    responses[group_index("access")] = Ok(ExecOutput {
         post_pin_error: None,
         code: Some(1),
         stdout: vec![],
@@ -442,7 +526,7 @@ async fn a_port_that_never_returns_is_still_bounded_to_fifteen_seconds_per_probe
         .preflight_run(&HostRef::Local, OsFamily::Posix, 0)
         .await
         .unwrap();
-    assert_eq!(result.probes.len(), 8);
+    assert_eq!(result.probes.len(), GROUPS.len());
     for probe in result.probes {
         assert_eq!(probe.status, CheckStatus::Failed);
         assert_eq!(probe.reason.as_deref(), Some("probe exceeded 15 s"));
@@ -863,7 +947,7 @@ async fn transport_failure_is_persisted_without_erasing_last_success_or_preferen
     assert_eq!(failed.default_shell.as_deref(), Some("/bin/fish"));
     assert_eq!(
         fake.requests.lock().unwrap().len(),
-        8,
+        GROUPS.len(),
         "cache reads execute nothing"
     );
 }
@@ -946,7 +1030,8 @@ async fn saved_host_checks_the_live_server_separately_from_the_installed_tmux_cl
     let mut responses = Vec::new();
     for (server, code, _, _) in cases {
         let mut scan = round("found\tfish\t/bin/fish\t4\tunknown\tyes\n");
-        scan[7] = output("found\ttmux\t/usr/bin/tmux\ttmux 3.2\tunknown\tno\n");
+        scan[group_index("runtimes")] =
+            output("found\ttmux\t/usr/bin/tmux\ttmux 3.2\tunknown\tno\n");
         responses.extend(scan);
         let mut reply = output(server).unwrap();
         reply.code = Some(code);
@@ -1053,7 +1138,11 @@ async fn a_lease_that_finishes_after_the_endpoint_was_edited_writes_nothing() {
         .run_bound(&saved(), OsFamily::Posix, 4, Some("endpoint-a".into()))
         .await;
     assert!(late.is_err(), "the old lease must be discarded");
-    assert_eq!(fake.requests.lock().unwrap().len(), 8, "no probe ran for A");
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        GROUPS.len(),
+        "no probe ran for A"
+    );
     let now = preflight.inventory_get(&saved()).await.unwrap();
     assert_eq!(now, chosen);
     assert_eq!(now.default_shell.as_deref(), Some("/bin/zsh"));
@@ -1098,9 +1187,51 @@ async fn an_endpoint_edit_during_a_refresh_discards_that_refresh() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ssh_cli_lookup_prefers_path_then_user_bins_without_running_extra_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home with spaces");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = controlled_path(root.path());
+    let write = |file: &std::path::Path, body: &str| {
+        std::fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let scan = |group: &str| {
+        let argv = wire_argv(&scripts::argv(OsFamily::Posix, group));
+        let output = std::process::Command::new("/bin/sh")
+            .args(&argv[1..])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        parse(group, &output.stdout).unwrap().2
+    };
+    write(&bin.join("agy"), r#"[ "$1" = --version ] && echo 1.5.30"#);
+    let found = scan("agy");
+    assert_eq!(found[0].path, bin.join("agy").to_str().unwrap());
+    assert_eq!(found[0].version.as_deref(), Some("1.5.30"));
+    write(&root.path().join("agy"), "echo 2.0.0");
+    assert_eq!(scan("agy")[0].version.as_deref(), Some("2.0.0"));
+    for name in OTHER_CLIS {
+        write(&bin.join(name), r#": > "$HOME/ran""#);
+    }
+    let extra = scan("other-clis");
+    assert_eq!(
+        extra.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        OTHER_CLIS
+    );
+    assert!(!home.join("ran").exists());
+}
+
 #[test]
 fn windows_scripts_bound_native_bytes_before_any_line_parsing() {
-    for group in scripts::GROUPS {
+    for group in GROUPS {
         let script = scripts::windows(group);
         // A native command piped into a cmdlet is line-buffered by PowerShell first.
         for forbidden in ["2>&1", "| ForEach-Object { [Console]::Write"] {
@@ -1124,7 +1255,7 @@ fn windows_scripts_bound_native_bytes_before_any_line_parsing() {
 
 #[test]
 fn windows_scripts_load_only_powershells_own_modules_before_any_command_lookup() {
-    for group in scripts::GROUPS {
+    for group in GROUPS {
         let script = scripts::windows(group);
         let off = script
             .find("$PSModuleAutoLoadingPreference = 'None'")
@@ -1207,7 +1338,7 @@ async fn an_over_cap_report_from_a_windows_host_is_failed_with_its_reason() {
         "x".repeat(4000)
     );
     let mut responses = round("");
-    responses[4] = output(&report);
+    responses[group_index("codex")] = output(&report);
     let (preflight, _) = setup(responses);
     let result = preflight
         .preflight_run(&HostRef::Local, OsFamily::Windows, 1)
@@ -2064,7 +2195,7 @@ async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
 
 #[test]
 fn every_windows_tool_launch_goes_through_one_launcher_that_knows_command_shims() {
-    for group in scripts::GROUPS {
+    for group in GROUPS {
         let script = scripts::windows(group);
         // One launcher: the only place a process is started, and the only quoting.
         assert_eq!(script.matches("Process]::Start").count(), 1, "{group}");
@@ -2107,15 +2238,15 @@ fn every_windows_tool_launch_goes_through_one_launcher_that_knows_command_shims(
             "{group}"
         );
     }
-    let gemini = scripts::windows("gemini");
-    assert!(gemini.contains("Discover gemini --version"));
-    assert!(gemini.contains("-CommandType Application,ExternalScript"));
+    let agy = scripts::windows("agy");
+    assert!(agy.contains("Discover agy --version"));
+    assert!(agy.contains("-CommandType Application,ExternalScript"));
 }
 
 #[test]
 fn a_launcher_refusal_deadline_or_spawn_failure_fails_the_group() {
     let record =
-        |status: &str| format!("found\tgemini\tC:\\g.cmd\t\u{1f}{status}\u{1f}\tunknown\tno\n");
+        |status: &str| format!("found\tagy\tC:\\g.cmd\t\u{1f}{status}\u{1f}\tunknown\tno\n");
     for (status, reason) in [
         (
             "not-runnable",
@@ -2125,10 +2256,7 @@ fn a_launcher_refusal_deadline_or_spawn_failure_fails_the_group() {
         ("spawn-failed", "tool could not be started"),
         ("over-cap", TOOL_CAP),
     ] {
-        assert_eq!(
-            parse("gemini", record(status).as_bytes()).unwrap_err(),
-            reason
-        );
+        assert_eq!(parse("agy", record(status).as_bytes()).unwrap_err(), reason);
     }
     let auth = "found\tcodex\tC:\\c.cmd\t1\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\t\u{1f}timed-out\u{1f}\n";
     assert_eq!(
@@ -2188,7 +2316,7 @@ async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
 
 #[test]
 fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
-    let script = scripts::windows("gemini");
+    let script = scripts::windows("agy");
     assert!(
         script
             .contains("Get-Command ($name + $wanted) -All -CommandType Application,ExternalScript")
@@ -2223,27 +2351,27 @@ fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
 
 #[test]
 fn a_policy_that_refuses_scripts_fails_the_group_with_a_fixed_reason() {
-    let record = "found\tgemini\tC:\\g.ps1\tFile g.ps1 cannot be loaded token=abc \u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
-    let error = parse("gemini", record.as_bytes()).unwrap_err();
+    let record = "found\tagy\tC:\\g.ps1\tFile g.ps1 cannot be loaded token=abc \u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
+    let error = parse("agy", record.as_bytes()).unwrap_err();
     assert_eq!(error, Reason::PolicyRefused.message());
     assert!(!error.contains("token"), "{error}");
 }
 
-/// Windows only: an npm install gives gemini.ps1 and gemini.cmd side by side. The probe
+/// Windows only: an npm install gives agy.ps1 and agy.cmd side by side. The probe
 /// must pick the .cmd shim and report its version, whatever the execution policy says of
 /// scripts. This fixture runs the exact probe on Windows.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
     let dir = shim_fixture("shims");
-    let output = windows_gemini_probe(&dir, None).await;
+    let output = windows_cli_probe("agy", &dir, None).await;
     assert_found_cmd_shim(&output);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Windows only: Windows PowerShell resolves a command it has not loaded by searching every
 /// module on `PSModulePath` and importing the one that exports it. The probe's own cmdlets
-/// (New-Object) and the extensions it looks for and does not find (gemini.exe) must never
+/// (New-Object) and the extensions it looks for and does not find (agy.exe) must never
 /// reach a host module: importing one ran its code inside the probe, and importing a large
 /// one (`AWSPowerShell` on CI runners) took the whole 10 s deadline.
 #[cfg(windows)]
@@ -2251,7 +2379,7 @@ async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
 async fn the_windows_probe_never_loads_a_module_from_the_host_module_path() {
     let dir = shim_fixture("modules");
     let modules = dir.join("modules");
-    for (module, function) in [("ShadowNew", "New-Object"), ("ShadowGemini", "gemini.exe")] {
+    for (module, function) in [("ShadowNew", "New-Object"), ("ShadowAgy", "agy.exe")] {
         let home = modules.join(module);
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
@@ -2265,8 +2393,8 @@ async fn the_windows_probe_never_loads_a_module_from_the_host_module_path() {
         )
         .unwrap();
     }
-    let output = windows_gemini_probe(&dir, Some(&modules)).await;
-    for module in ["ShadowNew", "ShadowGemini"] {
+    let output = windows_cli_probe("agy", &dir, Some(&modules)).await;
+    for module in ["ShadowNew", "ShadowAgy"] {
         assert!(
             !modules.join(module).join("loaded").exists(),
             "{module} was loaded"
@@ -2281,24 +2409,67 @@ fn shim_fixture(kind: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("tauminus-{kind}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("gemini.cmd"), "@echo off\r\necho gemini 9.9\r\n").unwrap();
-    std::fs::write(dir.join("gemini.ps1"), "Write-Output 'ps1 shim ran'\r\n").unwrap();
+    std::fs::write(dir.join("agy.cmd"), "@echo off\r\necho agy 9.9\r\n").unwrap();
+    std::fs::write(dir.join("agy.ps1"), "Write-Output 'ps1 shim ran'\r\n").unwrap();
     dir
 }
 
-/// Runs the exact gemini probe in a controlled environment: only the fixture directory and
-/// the system directories, built from `SystemRoot`. A native gemini.exe on the machine's own
-/// PATH would be preferred over the fixture's gemini.cmd, so the inherited PATH is never
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_claude_failed_version_skips_auth_and_a_retry_checks_the_same_cmd() {
+    let dir = tempfile::Builder::new()
+        .prefix("claude shims ")
+        .tempdir()
+        .unwrap();
+    let cmd = dir.path().join("claude.cmd");
+    let auth = dir.path().join("auth-called");
+    std::fs::write(dir.path().join("claude.ps1"), "exit 9\r\n").unwrap();
+    for code in [1, 0] {
+        std::fs::write(
+            &cmd,
+            format!(
+                "@echo off\r\n\
+                 if \"%~1\"==\"auth\" goto auth\r\n\
+                 echo 2.1.345 (Claude Code)\r\n\
+                 exit /b {code}\r\n\
+                 :auth\r\n\
+                 echo yes>\"%~dp0auth-called\"\r\n\
+                 echo {{\"loggedIn\":true}}\r\n"
+            ),
+        )
+        .unwrap();
+        let output = windows_cli_probe("claude", dir.path(), None).await;
+        assert!(output.status.success());
+        let parsed = parse_reason("claude", &output.stdout);
+        if code == 1 {
+            assert!(!auth.exists());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("2.1.345"));
+            assert_eq!(parsed.unwrap_err(), Reason::ClaudeCmdFailed);
+        } else {
+            assert!(auth.exists());
+            let result = parsed.unwrap();
+            assert_eq!(result.status, CheckStatus::Found);
+            assert_eq!(result.data[0].version.as_deref(), Some("2.1.345"));
+            assert_eq!(result.data[0].signed_in, SignIn::SignedIn);
+            assert!(result.data[0].path.ends_with("claude.cmd"));
+        }
+    }
+}
+
+/// Runs the exact CLI probe in a controlled environment: only the fixture directory and
+/// the system directories, built from `SystemRoot`. A native executable on the machine's
+/// PATH would be preferred over the fixture's command shim, so the inherited PATH is never
 /// used. Without `modules`, PowerShell builds `PSModulePath` from the machine's own settings.
 #[cfg(windows)]
-async fn windows_gemini_probe(
+async fn windows_cli_probe(
+    group: &str,
     dir: &std::path::Path,
     modules: Option<&std::path::Path>,
 ) -> std::process::Output {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let system32 = format!("{root}\\System32");
     let powershell = format!("{system32}\\WindowsPowerShell\\v1.0");
-    let argv = scripts::argv(OsFamily::Windows, "gemini");
+    let argv = scripts::argv(OsFamily::Windows, group);
     let mut command = tokio::process::Command::new(format!("{powershell}\\powershell.exe"));
     command
         .args(&argv[1..])
@@ -2325,7 +2496,7 @@ fn assert_found_cmd_shim(output: &std::process::Output) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let (status, _, found) = parse("gemini", &output.stdout).unwrap();
+    let (status, _, found) = parse("agy", &output.stdout).unwrap();
     assert_eq!(status, CheckStatus::Found);
     assert_eq!(
         found[0].version.as_deref(),
@@ -2333,7 +2504,7 @@ fn assert_found_cmd_shim(output: &std::process::Output) {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(found[0].path.to_ascii_lowercase().ends_with("gemini.cmd"));
+    assert!(found[0].path.to_ascii_lowercase().ends_with("agy.cmd"));
 }
 
 fn fact(
@@ -2387,7 +2558,7 @@ fn known(group: &str) -> Vec<Discovery> {
             fact("zsh", "/opt/x/zsh", Some("5.9"), SignIn::Unknown, true),
             fact("bash", "/bin/bash", Some("5.2"), SignIn::Unknown, false),
         ],
-        "claude" | "codex" | "opencode" | "gemini" => {
+        "claude" | "codex" | "opencode" | "gemini" | "agy" | "other-clis" => {
             vec![fact(
                 group,
                 "/usr/bin/tool",
@@ -2419,7 +2590,7 @@ fn known(group: &str) -> Vec<Discovery> {
 /// is shown as read and is never put back; only a conclusive check drops a fact.
 #[test]
 fn the_merge_table_has_one_answer_for_every_reading_of_every_group() {
-    for group in scripts::GROUPS {
+    for group in GROUPS {
         let before = verified(group, known(group));
         // Inconclusive reading: the old facts stay, each with its own old observation time.
         for (label, outcome) in [
@@ -2690,7 +2861,7 @@ async fn hostile_output_never_reaches_the_inventory() {
         format!("found\tuser\t{secret}\t1 2\tunknown\tno\n"),
         format!("account\tfailed\t{secret}\n"),
         format!("found\tfish\t/bin/fish\t{big}\u{1f}7\u{1f}\tunknown\tno\n"),
-        format!("found\tgemini\tC:\\g.ps1\t{secret}\u{1f}blocked-by-policy\u{1f}\tunknown\tno\n"),
+        format!("found\tagy\tC:\\agy.ps1\t{secret}\u{1f}blocked-by-policy\u{1f}\tunknown\tno\n"),
         format!("{secret}\nFailed: pretend\n"),
         // Valid name and path, hostile version text: only a version token may stay.
         format!("found\tbash\t/bin/bash\t\u{1b}[31m{secret} Failed: 1.0 {bidi}\tunknown\tno\n"),
@@ -2703,7 +2874,7 @@ async fn hostile_output_never_reaches_the_inventory() {
     ];
     let allowed: std::collections::BTreeSet<_> = Reason::ALL.iter().map(|r| r.message()).collect();
     for payload in payloads {
-        let responses = (0..8).map(|_| output(&payload)).collect();
+        let responses = (0..GROUPS.len()).map(|_| output(&payload)).collect();
         let (preflight, _) = setup(responses);
         let inventory = preflight
             .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
@@ -2804,9 +2975,9 @@ async fn an_unreadable_auth_answer_shows_unknown_with_the_current_time_not_the_o
     let signed_in = "found\tcodex\t/usr/bin/codex\tcodex-cli 1.0\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\tLogged in using ChatGPT \u{1f}0\u{1f}\n";
     let unreadable = "found\tcodex\t/usr/bin/codex\tcodex-cli 1.0\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\tsomething unexpected \u{1f}1\u{1f}\n";
     let mut first = round("");
-    first[4] = output(signed_in);
+    first[group_index("codex")] = output(signed_in);
     let mut second = round("");
-    second[4] = output(unreadable);
+    second[group_index("codex")] = output(unreadable);
     first.extend(second);
     let (preflight, _) = setup(first);
     let before = preflight
@@ -3269,13 +3440,16 @@ fn korn_shell_banners_need_their_known_form_and_version_shape() {
 #[test]
 fn agent_cli_versions_read_in_the_forms_the_tools_print() {
     for (tool, output, expected) in [
-        ("gemini", "gemini 9.9", Some("9.9")),
-        ("gemini", "9.9", Some("9.9")),
+        ("agy", "Antigravity CLI v2.1.4", Some("2.1.4")),
+        ("agy", "agy 1.2.3", Some("1.2.3")),
+        ("agy", "1.2.3", Some("1.2.3")),
+        ("agy", "agy 1.2.3 token=abc", None),
+        ("agy", "agy 9.9", Some("9.9")),
+        ("agy", "9.9", Some("9.9")),
+        ("agy", "agy v2.4.1", Some("2.4.1")),
+        ("agy", "agy 1ghp_abcSECRET", None),
+        ("agy", "warning 1ghp_abc\u{1e}9.9", None),
         ("gemini", "gemini 0.1.5", Some("0.1.5")),
-        ("gemini", "gemini v2.4.1", None),
-        ("gemini", "gemini 1ghp_abcSECRET", None),
-        ("gemini", "gemini 9.9 token=abc", None),
-        ("gemini", "warning 1ghp_abc\u{1e}9.9", None),
         ("claude", "1.0.30 (Claude Code)", Some("1.0.30")),
         ("claude", "1ghp_abc (Claude Code)", None),
         ("codex", "codex-cli 0.20.0", Some("0.20.0")),
@@ -3313,7 +3487,7 @@ fn no_hostile_line_ever_reaches_a_parsed_version() {
         .map(|(tool, _, banner, expected)| (tool, banner, expected))
         .collect();
     fixtures.extend([
-        ("gemini", "gemini 0.1.5", "0.1.5"),
+        ("agy", "agy 0.1.5", "0.1.5"),
         ("opencode", "opencode 0.15.3", "0.15.3"),
         ("ksh", "Version AJM 93u+m/1.0.8 2020-06-26", "93u+m/1.0.8"),
         (

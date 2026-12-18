@@ -471,7 +471,7 @@ pub(super) fn probe_request(token: &str) -> crate::ports::ExecRequest {
 /// distro security rebuild whose upstream "tmux -V" stays the same. No index refresh.
 const PACKAGE_SH: &str = r#"
 # The login's PATH is only data. Resolve the executable into a known layout without starting it.
-for agent in claude codex opencode gemini; do
+for agent in claude codex opencode gemini agy; do
   rest=$OLDPATH
   while :; do
     dir=${rest%%:*}
@@ -1094,7 +1094,7 @@ impl Draft {
             .then(|| s.to_owned())
         };
         match kind {
-            "codex" | "claude" | "opencode" | "gemini" => {
+            "codex" | "claude" | "opencode" | "gemini" | "agy" => {
                 if !matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") {
                     return None;
                 }
@@ -1131,7 +1131,7 @@ impl Draft {
     #[expect(clippy::too_many_lines, reason = "one arm per kind of fact line")]
     fn take(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
         match kind {
-            "codex" | "claude" | "opencode" | "gemini" | "candidate" | "package" => {
+            "codex" | "claude" | "opencode" | "gemini" | "agy" | "candidate" | "package" => {
                 return self.dependency_record(kind, a, b);
             }
             "inspected" if matches!(a, "claude" | "codex" | "opencode" | "gemini") => {

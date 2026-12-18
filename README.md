@@ -8,9 +8,8 @@ you need them. Work is organised as Host, Project and Tab, so every terminal,
 coding agent, file and diff sits on the host where it runs. It is built for
 people who run agents and services on real servers, production included.
 
-The current release is [v0.1.0](https://github.com/KKloudTarus/tauminus/releases/tag/v0.1.0),
-the first release of the rebuilt app. [CHANGELOG.md](CHANGELOG.md) lists what
-each release changes.
+The current release is [v0.1.1](https://github.com/KKloudTarus/tauminus/releases/tag/v0.1.1).
+[CHANGELOG.md](CHANGELOG.md) lists what each release changes.
 
 ## Features
 
@@ -42,21 +41,21 @@ each action its CLI holds for approval. Full access is available on This
 computer only, after a confirmation in a system dialog.
 
 A host tagged `prod` shows a Production mark. The command guard that checked
-commands on production hosts is not part of v0.1.0; it returns with
+commands on production hosts is not part of v0.1.1; it returns with
 [#814](https://github.com/KKloudTarus/tauminus/issues/814).
 
 ## Download
 
 | Platform | Architecture | Package |
 |---|---|---|
-| Windows 10 and 11 | x64 | [Tauminus_0.1.0_x64-setup.exe](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus_0.1.0_x64-setup.exe) or [Tauminus_0.1.0_x64_en-US.msi](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus_0.1.0_x64_en-US.msi) |
-| macOS | Apple silicon and Intel (universal) | [Tauminus_0.1.0_universal.dmg](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus_0.1.0_universal.dmg) |
-| Debian, Ubuntu | x86_64 | [Tauminus_0.1.0_amd64.deb](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus_0.1.0_amd64.deb) |
-| Fedora, openSUSE | x86_64 | [Tauminus-0.1.0-1.x86_64.rpm](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus-0.1.0-1.x86_64.rpm) |
-| Other Linux | x86_64 | [Tauminus_0.1.0_amd64.AppImage](https://download.kkloudtarus.net/tauminus/v0.1.0/Tauminus_0.1.0_amd64.AppImage) |
+| Windows 10 and 11 | x64 | [Tauminus_0.1.1_x64-setup.exe](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus_0.1.1_x64-setup.exe) or [Tauminus_0.1.1_x64_en-US.msi](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus_0.1.1_x64_en-US.msi) |
+| macOS | Apple silicon and Intel (universal) | [Tauminus_0.1.1_universal.dmg](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus_0.1.1_universal.dmg) |
+| Debian, Ubuntu | x86_64 | [Tauminus_0.1.1_amd64.deb](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus_0.1.1_amd64.deb) |
+| Fedora, openSUSE | x86_64 | [Tauminus-0.1.1-1.x86_64.rpm](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus-0.1.1-1.x86_64.rpm) |
+| Other Linux | x86_64 | [Tauminus_0.1.1_amd64.AppImage](https://download.kkloudtarus.net/tauminus/v0.1.1/Tauminus_0.1.1_amd64.AppImage) |
 
 The same files are attached to the
-[GitHub release](https://github.com/KKloudTarus/tauminus/releases/tag/v0.1.0).
+[GitHub release](https://github.com/KKloudTarus/tauminus/releases/tag/v0.1.1).
 Download Tauminus only from these two places.
 
 [docs/install.md](docs/install.md) has the install steps for each package,

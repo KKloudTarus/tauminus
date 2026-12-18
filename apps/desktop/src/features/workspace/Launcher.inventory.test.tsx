@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, it, vi } from "vitest";
+import { resetTheme, setTheme, THEMES } from "@/design/test-support.tsx";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
@@ -14,11 +15,51 @@ import { tauriAgents } from "@/ipc/agents.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { agentRows, commandName, Launcher } from "./Launcher.tsx";
 
+it.each(THEMES)(
+  "renders the bundled 16px Antigravity mark for agy.exe in %s mode",
+  async (theme) => {
+    const inventory = await new FakeInventory().run(null);
+    const executable = inventory.probes.find((probe) => probe.group === "agy")!.data[0]!;
+    executable.path = "C:\\Program Files\\Antigravity\\agy.exe";
+    const row = agentRows(inventory, false, vi.fn(), vi.fn()).find(
+      (item) => item.label === "Antigravity",
+    )!;
+    expect(row.hint).toBe("agy");
+    setTheme(theme);
+    try {
+      const view = await render(<div>{row.icon}</div>);
+      const icon = view.container.querySelector<HTMLImageElement>("img[data-mark='Antigravity']");
+      if (!icon) throw new Error("Expected the Antigravity launcher icon");
+      await icon.decode();
+      expect(getComputedStyle(document.documentElement).colorScheme).toBe(theme);
+      expect(icon.getAttribute("src")).toBe("/logos/antigravity.svg");
+      expect(icon.getAttribute("aria-hidden")).toBe("true");
+      expect(icon.checkVisibility({ opacityProperty: true, visibilityProperty: true })).toBe(true);
+      const { width, height } = icon.getBoundingClientRect();
+      expect([width, height]).toEqual([16, 16]);
+    } finally {
+      resetTheme();
+    }
+  },
+);
+
 it("lists the installed executable and discloses missing agents with their setup action", async () => {
   const inventory = await new FakeInventory().run(null);
+  const extras = inventory.probes.find((p) => p.group === "other-clis")!;
+  const retired = { ...extras.data[0]!, name: "gemini", path: "/usr/bin/gemini" };
+  extras.data.push(retired);
+  inventory.probes.push({ ...extras, group: "gemini", data: [retired] });
   const toggle = vi.fn<() => void>();
   const setup = vi.fn<(url: string) => void>();
-  const collapsed = agentRows(inventory, false, toggle, setup);
+  const launch = vi.fn<(group: string, item?: { name: string; path: string }) => void>();
+  const collapsed = agentRows(inventory, false, toggle, setup, undefined, launch);
+  collapsed.find((row) => row.label === "Antigravity")!.run!();
+  expect(launch).toHaveBeenCalledWith("agy");
+  collapsed.find((row) => row.label === "aider")!.run!();
+  expect(launch).toHaveBeenCalledWith(
+    "custom",
+    expect.objectContaining({ path: "/usr/bin/aider" }),
+  );
   expect(collapsed.find((row) => row.label === "Codex")?.hint).toBe("codex");
   expect(commandName("C:\\Tools\\codex.exe")).toBe("codex");
   expect(collapsed.find((row) => row.label === "Claude Code")).toBeUndefined();
@@ -26,6 +67,8 @@ it("lists the installed executable and discloses missing agents with their setup
   disclosure.run!();
   expect(toggle).toHaveBeenCalledOnce();
   const expanded = agentRows(inventory, true, toggle, setup);
+  expect(expanded.some((row) => /gemini/iu.test(row.label))).toBe(false);
+  expect(extras.data).toContain(retired);
   expect(expanded.find((row) => row.label === "Claude Code")).toMatchObject({
     reason: "Not installed",
   });

@@ -8,7 +8,36 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
+### Added
+
+- Studio orchestration: a parent agent session can hand tasks to worker CLIs
+  (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity) through the
+  `tauminus-worker` helper, watch them, and send follow-ups
+  ([docs/studio-workers.md](docs/studio-workers.md)).
+- Studio Preview 5: worker controls scoped to their parent, a worker dialog
+  with its live terminal, queue status, Antigravity presets and CLI
+  detection. `delete RUN_ID WORKER_ID` removes a finished worker
+  ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
+- Terminal keys as in Windows Terminal: Ctrl+C copies a selection (and stops
+  a command without one), Ctrl+V pastes, and Shift+Enter starts a new line in
+  PowerShell and agent CLIs. Copy on select is on by default.
+- On its first start, Tauminus offers once to import the data of Tauminus
+  Studio (or the other build) on this computer: settings, hosts, projects,
+  vault, saved tabs, history and recordings. The other build keeps its copy.
+
 ### Fixed
+
+- OpenCode 2 workers launch with their model and agent; the OpenCode 2 TUI no
+  longer accepts `--model` and `--agent`.
+- Gemini CLI stays listed beside Antigravity in host dependencies.
+- A Studio worker stops after 30 minutes without output instead of 30
+  minutes in all, warns at 25, and never while it waits for an answer.
+- A worker terminal opened late shows the screen, not raw escape codes.
+- A long host name in Updates & dependencies stays on one line, with the full
+  name in its tooltip
+  ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
 
 - Command-block copy waits for the clipboard write and reports a copy that
   failed, instead of announcing a copy that left older text on the clipboard

@@ -5617,7 +5617,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tauminus-agents"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rand",
  "regex-automata",
@@ -5636,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "avt",
  "base64 0.23.1",
@@ -5658,7 +5658,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-charset"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "encoding_rs",
  "tauminus-domain",
@@ -5666,7 +5666,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "zeroize",
@@ -5674,7 +5674,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-cloud"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "regex",
@@ -5694,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5711,6 +5711,7 @@ dependencies = [
  "open",
  "prost",
  "rand",
+ "reqwest",
  "ring",
  "semver",
  "serde",
@@ -5761,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "data-encoding",
  "flate2",
@@ -5780,7 +5781,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-fido"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ctap-hid-fido2",
@@ -5790,7 +5791,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-forge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "rustls",
@@ -5826,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-import"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tauminus-app",
  "tauminus-charset",
@@ -5836,7 +5837,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-managed"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5856,7 +5857,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-mosh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tauminus-app",
  "tauminus-domain",
@@ -5866,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-presence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "objc2",
@@ -5881,7 +5882,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filedescriptor",
  "memmap2",
@@ -5901,7 +5902,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "avt",
  "serde_json",
@@ -5914,7 +5915,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-secrets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tauminus-app",
  "tauminus-cli",
@@ -5925,7 +5926,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-serial"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nix 0.28.0",
  "serialport",
@@ -5939,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -5973,7 +5974,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apple-native-keyring-store",
  "argon2",
@@ -6003,7 +6004,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -6031,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-team"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -6045,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-telnet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tauminus-app",
  "tauminus-charset",
@@ -6245,7 +6246,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-picked-document"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "tauri",
@@ -7929,7 +7930,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake2",

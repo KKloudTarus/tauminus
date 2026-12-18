@@ -4,17 +4,18 @@
 // The Agents region of the sidebar (spec 9.2): the fixed groups of agent
 // sessions, each row carrying its mark, its session, its project and host, the
 // time it last changed, and a status icon whose name and tooltip say the word.
-// A row opens its session (a real button; its menu button is a sibling), and a
-// row menu offers Open, Mark read/unread, Session info and Cancel task. The
+// A row opens its session or toggles its workers. Its sibling menu button
+// offers Open, Mark read/unread, Session info and Cancel task. The
 // list comes from the store; the names around a row come from the hosts, the
 // projects and the inventory.
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   AgentMark,
   AsksInput,
   Check,
+  ChevronRight,
   Dot,
   Info,
   Minus,
@@ -27,6 +28,7 @@ import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
+import { RunTree, useWorkerTrees } from "@/features/orchestration/RunTree.tsx";
 import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
 import { useFrame } from "@/app/Frame.tsx";
 import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
@@ -359,6 +361,7 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
 /** One agent session: its mark, session, place, time and status. */
 function AgentRow({
   row,
+  workers,
   labels,
   now,
   shell,
@@ -369,6 +372,7 @@ function AgentRow({
   phone,
 }: {
   row: ListedAgent;
+  workers: ReturnType<typeof useWorkerTrees>;
   labels: Labels;
   now: number;
   shell: Workbench;
@@ -418,6 +422,12 @@ function AgentRow({
   const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
   const id = agentKeyId(row.key);
   const isOpening = opening === id;
+  const parent = useRef<HTMLButtonElement>(null);
+  const treeId = useId();
+  const tree = workers.trees.get(id);
+  const hint = tree
+    ? `${tree.expanded ? "Hide" : "Show"} workers. Choose Open in Actions to focus this session.`
+    : undefined;
 
   // The accessible name (9.2): the session, its CLI, its place and host, the
   // status word, and whether it is unseen and last known.
@@ -503,12 +513,27 @@ function AgentRow({
         };
   const entries = [openItem, notifications, read, info, "sep", cancel] as const;
 
+  const children = tree?.expanded && (
+    <RunTree
+      id={treeId}
+      parent={parent}
+      session={session}
+      tree={tree}
+      shell={shell}
+      host={labels.host}
+    />
+  );
   const content = (
     <button
+      ref={parent}
       type="button"
       data-flyout-row
-      onClick={openItem.run}
-      aria-disabled={(phone && opening !== null) || undefined}
+      onClick={tree ? () => workers.toggle(id) : openItem.run}
+      aria-disabled={(!tree && phone && opening !== null) || undefined}
+      aria-expanded={tree?.expanded}
+      aria-controls={tree?.expanded ? treeId : undefined}
+      aria-describedby={hint ? `${treeId}-hint` : undefined}
+      data-tip={hint}
       aria-label={accessible}
       aria-haspopup={phone ? undefined : menu.triggerProps["aria-haspopup"]}
       onContextMenu={
@@ -519,7 +544,14 @@ function AgentRow({
               menu.triggerProps.onContextMenu(event);
             }
       }
-      onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
+      onKeyDown={(event) => {
+        if (tree && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+          event.preventDefault();
+          const expand = event.key === "ArrowRight";
+          if (expand !== tree.expanded) workers.toggle(id);
+          else if (expand) document.getElementById(treeId)?.querySelector("button")?.focus();
+        } else if (!phone) menu.triggerProps.onKeyDown(event);
+      }}
       className={cx(
         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         // The reference's row: two lines, the time at the end of the second.
@@ -527,6 +559,11 @@ function AgentRow({
         phone && "items-center",
       )}
     >
+      {hint && (
+        <span hidden id={`${treeId}-hint`}>
+          {hint}
+        </span>
+      )}
       <span
         // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
         role="img"
@@ -541,6 +578,12 @@ function AgentRow({
           <span className={cx("truncate font-medium", !phone && "text-[13px] text-foreground")}>
             {session}
           </span>
+          {tree && (
+            <ChevronRight
+              aria-hidden
+              className={cx("size-[13px] shrink-0 text-muted", tree.expanded && "rotate-90")}
+            />
+          )}
           {row.unseen && (
             <span
               // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
@@ -593,32 +636,42 @@ function AgentRow({
   );
   if (phone)
     return (
-      <PhoneAgentRow
-        session={session}
-        items={entries}
-        sheetOpen={phoneMenu !== null}
-        onSheetChange={(shown) => setPhoneMenu(shown ? Symbol() : null)}
-        read={read}
-        readSwipeLabel={row.unseen ? "Read" : "Unread"}
-        cancel={cancel}
-      >
-        {content}
-      </PhoneAgentRow>
+      <>
+        <PhoneAgentRow
+          session={session}
+          items={entries}
+          sheetOpen={phoneMenu !== null}
+          onSheetChange={(shown) => setPhoneMenu(shown ? Symbol() : null)}
+          read={read}
+          readSwipeLabel={row.unseen ? "Read" : "Unread"}
+          cancel={cancel}
+        >
+          {content}
+        </PhoneAgentRow>
+        {children && (
+          <li className="tm-phone-agent-row" role="presentation">
+            {children}
+          </li>
+        )}
+      </>
     );
   return (
-    <li className="group mx-1 flex items-center rounded-sm hover:bg-hover">
-      {content}
-      <span
-        data-row-actions
-        className="mt-1 flex shrink-0 items-center self-start opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:mt-0 pointer-coarse:self-center pointer-coarse:opacity-100"
-      >
-        <IconButton
-          size="sm"
-          label={`Actions for ${session}`}
-          icon={<More />}
-          {...menu.buttonProps}
-        />
-      </span>
+    <li className="mx-1">
+      <div className="group flex items-center rounded-sm hover:bg-hover">
+        {content}
+        <span
+          data-row-actions
+          className="mt-1 flex shrink-0 items-center self-start opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:mt-0 pointer-coarse:self-center pointer-coarse:opacity-100"
+        >
+          <IconButton
+            size="sm"
+            label={`Actions for ${session}`}
+            icon={<More />}
+            {...menu.buttonProps}
+          />
+        </span>
+      </div>
+      {children}
       {menu.at && (
         <Menu
           {...(menuId ? { id: menuId } : {})}
@@ -662,6 +715,7 @@ export function AgentsList({
   phone = false,
 }: AgentsListProps) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const workers = useWorkerTrees();
   // Re-read the names around a row whenever the hosts, projects or inventory change.
   const hosts = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
@@ -699,7 +753,12 @@ export function AgentsList({
     );
   if (!snapshot.loaded) return null;
   if (snapshot.groups.length === 0)
-    return <p className="px-3.5 py-1.5 text-[12px] text-muted">No agent sessions</p>;
+    return (
+      <div className="px-3.5 py-1.5 text-[12px] text-muted">
+        <p>No agent sessions</p>
+        <p>Open New tab → Coding agents and ask an agent to delegate work.</p>
+      </div>
+    );
   return (
     <>
       {snapshot.groups.map((group) => (
@@ -729,6 +788,7 @@ export function AgentsList({
               <AgentRow
                 key={agentKeyId(row.key)}
                 row={row}
+                workers={workers}
                 labels={labels}
                 now={at}
                 shell={shell}
@@ -799,7 +859,7 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
   return (
     <section
       aria-label="Agents"
-      className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-1 text-[13px]"
+      className="tm-scroll-page flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-1 text-[13px]"
     >
       {heading}
       <AgentsList

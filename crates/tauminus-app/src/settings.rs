@@ -198,6 +198,7 @@ pub(crate) fn check_value(def: &Definition, value: &Value) -> Result<(), Setting
             | "agents.codexArgs"
             | "agents.opencodeArgs"
             | "agents.geminiArgs"
+            | "agents.agyArgs"
     ) {
         return Ok(());
     }

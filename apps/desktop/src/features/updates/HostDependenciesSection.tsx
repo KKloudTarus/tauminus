@@ -22,6 +22,7 @@ const labels: Record<string, string> = {
   codex: "Codex",
   opencode: "OpenCode",
   gemini: "Gemini CLI",
+  agy: "Antigravity",
 };
 const states: Record<HostDependencyView["status"], string> = {
   notChecked: "Not checked",
@@ -52,14 +53,21 @@ const marks: Record<HostDependencyView["status"], ReactNode> = {
  * says, are left out. The check time shows only when it differs from the
  * section's (`checked`). The versions keep their own element.
  */
-function facts(row: HostDependencyView, runtime: boolean, checked: number | null): ReactNode {
+function facts(
+  row: HostDependencyView,
+  runtime: boolean,
+  checked: number | null,
+  detected: boolean,
+): ReactNode {
   const parts: ReactNode[] = [];
   const available =
     row.availableVersion && row.availableVersion !== row.version
       ? `, available ${row.availableVersion}`
       : "";
   // The state already says Installed; the line then names only the version.
-  if (row.version) {
+  if (detected) {
+    parts.push("Update status unverified");
+  } else if (row.version) {
     parts.push(
       <span key="v">
         {row.status === "installed" ? "Version" : "Installed"} <span>{row.version}</span>
@@ -120,13 +128,14 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
   const [choice, setChoice] = useState<string>();
   const selected = scope === undefined ? choice : "host:" + scope;
   const host = selected === "local" ? local : hosts.find((h) => "host:" + h.id === selected);
+  const localWindows = host?.id === null && /Windows/iu.test(navigator.userAgent);
   if (choice !== undefined && !host && scope === undefined) setChoice(undefined);
   return (
     <section className="tm-set-upd-section" aria-label="Host dependencies">
       <div className="tm-set-subhead">
         <h3 className="tm-set-gh">Host dependencies</h3>
         {scope === undefined ? (
-          <span className="tm-set-inline-label">
+          <span className="tm-set-inline-label" data-tip={host?.name}>
             <span aria-hidden="true">Host</span>
             <Select
               aria-label="Dependency host"
@@ -140,9 +149,19 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
             />
           </span>
         ) : (
-          <span>{host?.name}</span>
+          <span className="tm-set-trunc" data-tip={host?.name}>
+            {host?.name}
+          </span>
         )}
       </div>
+      {host && host.ssh !== false ? (
+        <p className="tm-set-desc">
+          {host.name}.{" "}
+          {localWindows
+            ? "Checks run only when you click. Windows uses plain terminals."
+            : "Checks and installs run only on this host, and only when you click."}
+        </p>
+      ) : null}
       {host &&
         (host.ssh === false ? (
           <p className="tm-set-note">Dependency checks require an SSH host or This computer.</p>
@@ -150,7 +169,8 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
           <HostInventory
             key={JSON.stringify([host.id, host.endpoint])}
             client={client}
-            installs={installs}
+            installs={localWindows ? undefined : installs}
+            localWindows={localWindows}
             host={host.id}
             endpoint={host.endpoint ?? ""}
             name={host.name}
@@ -164,11 +184,13 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
 function HostInventory({
   client,
   installs,
+  localWindows,
   host,
   endpoint,
   name,
   online,
 }: Pick<Props, "client" | "installs"> & {
+  localWindows: boolean;
   host: string | null;
   endpoint: string;
   name: string;
@@ -288,6 +310,7 @@ function HostInventory({
       online={online}
       checking={checking}
       canInstall={Boolean(installs)}
+      localWindows={localWindows}
       onRun={setDialog}
     />
   );
@@ -379,6 +402,7 @@ function DependencyRow({
   online,
   checking,
   canInstall,
+  localWindows,
   onRun,
 }: {
   row: HostDependencyView;
@@ -388,6 +412,7 @@ function DependencyRow({
   online: boolean;
   checking: boolean;
   canInstall: boolean;
+  localWindows: boolean;
   onRun: (operation: Operation) => void;
 }) {
   const [how, setHow] = useState(false);
@@ -397,38 +422,56 @@ function DependencyRow({
   const action = row.action ?? (row.status === "notInstalled" ? "install" : "update");
   const status = checkFailed ? "checkFailed" : row.status;
   const label = labels[row.id] ?? row.id;
+  const detected = !runtime && status === "notChecked" && Boolean(row.version || row.source);
+  const runtimeUnavailable =
+    runtime && (localWindows || (row.status === "unsupported" && !row.instructions));
+  const meta = facts(row, runtime !== undefined, checked, detected);
   return (
     <section aria-label={label} className="tm-dep">
       <div className="tm-dep-main">
         <strong>{label}</strong>
-        <output className="tm-dep-state" data-state={status}>
-          {marks[status]}
-          {states[status]}
+        <output className="tm-dep-state" data-state={detected ? "installed" : status}>
+          {detected ? <CheckCircle aria-hidden="true" /> : marks[status]}
+          {detected ? (
+            <>
+              Installed
+              {row.version && (
+                <>
+                  {" "}
+                  <span>{row.version}</span>
+                </>
+              )}
+            </>
+          ) : (
+            states[status]
+          )}
         </output>
-        <span className="tm-dep-meta">{facts(row, runtime !== undefined, checked)}</span>
+        <span className="tm-dep-meta">{meta}</span>
         {runtime && row.compatibility ? (
           <span className="tm-dep-meta">{row.compatibility}</span>
         ) : null}
       </div>
-      <div className="tm-dep-act">
-        {runtime && canInstall ? (
-          <Button
-            variant={reason ? "secondary" : "primary"}
-            disabled={Boolean(reason)}
-            {...(reason ? { reason } : {})}
-            onClick={() => onRun({ runtime, operation: action })}
-          >
-            {action === "install" ? "Install" : "Update"}
-          </Button>
-        ) : null}
-        {row.instructions ? (
-          <Button aria-expanded={how} onClick={() => setHow(!how)}>
-            {how ? "Hide instructions" : "Open instructions"}
-          </Button>
-        ) : null}
-      </div>
+      {!runtimeUnavailable && (
+        <div className="tm-dep-act">
+          {runtime && canInstall ? (
+            <Button
+              variant={reason ? "secondary" : "primary"}
+              disabled={Boolean(reason)}
+              {...(reason ? { reason } : {})}
+              onClick={() => onRun({ runtime, operation: action })}
+            >
+              {action === "install" ? "Install" : "Update"}
+            </Button>
+          ) : null}
+          {row.instructions ? (
+            <Button aria-expanded={how} onClick={() => setHow(!how)}>
+              {how ? "Hide instructions" : "Open instructions"}
+            </Button>
+          ) : null}
+        </div>
+      )}
       {row.reason ? <p className="tm-dep-why">{row.reason}</p> : null}
-      {how && row.instructions ? (
+      {how && row.instructions && !runtimeUnavailable ? (
         <p className="tm-dep-how whitespace-pre-wrap">{row.instructions}</p>
       ) : null}
     </section>
