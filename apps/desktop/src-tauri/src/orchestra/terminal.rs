@@ -498,7 +498,7 @@ async fn drive(
                     screen.feed(&bytes);
                     dirty=true;
                 }
-                Some(TerminalEvent::Drawn)=>{}
+                Some(TerminalEvent::Drawn|TerminalEvent::Resized(_))=>{}
                 Some(TerminalEvent::Exited{code})=>{
                     exited=true;
                     let text=screen.text();
