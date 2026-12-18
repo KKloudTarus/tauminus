@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{Destination, Job, Node, Phase, Plan, Request, Target, View, engine, now};
+use super::{Destination, Job, Node, Phase, Plan, Request, Target, View, engine, now, terminal};
 use serde_json::json;
 use std::sync::Arc;
 use tauminus_app::{HostBook, Projects};
@@ -399,4 +399,157 @@ async fn interactive_tab_delegates_without_a_second_planner_or_summary() {
         assert_eq!(v.workers[0].output, "fixture worker finished");
         assert_eq!(v.workers[0].target.task, "write test from interactive tab");
     });
+}
+
+#[test]
+fn interactive_opencode_plan_uses_standalone_and_config_env_without_cli_model_or_agent() {
+    let mut target = sample("opencode");
+    target.model = "scalerouter/xai/grok-4.7".into();
+    let node = test_node("worker-1", target.clone(), "/tmp");
+    let dest = destination(&node, std::path::Path::new("opencode"));
+
+    let with_model = terminal::plan(&dest, &target, "Audit the tests", "ABCD1234", None).unwrap();
+    assert_eq!(
+        &with_model.argv[..with_model.argv.len() - 1],
+        ["opencode", "--standalone", "--prompt"]
+    );
+    assert!(
+        !with_model
+            .argv
+            .iter()
+            .any(|a| a == "--model" || a == "--agent")
+    );
+    assert_eq!(
+        with_model.env,
+        vec![(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"model":"scalerouter/xai/grok-4.7"}"#.into(),
+        )]
+    );
+
+    target.profile = "plan".into();
+    let with_both = terminal::plan(
+        &dest,
+        &target,
+        "Audit the tests",
+        "ABCD1234",
+        Some("ses_123"),
+    )
+    .unwrap();
+    assert_eq!(
+        &with_both.argv[..with_both.argv.len() - 1],
+        [
+            "opencode",
+            "--standalone",
+            "--session",
+            "ses_123",
+            "--prompt"
+        ]
+    );
+    assert!(
+        !with_both
+            .argv
+            .iter()
+            .any(|a| a == "--model" || a == "--agent")
+    );
+    assert_eq!(
+        with_both.env,
+        vec![(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"default_agent":"plan","model":"scalerouter/xai/grok-4.7"}"#.into(),
+        )]
+    );
+
+    let mut profile_only_target = sample("opencode");
+    profile_only_target.profile = "plan".into();
+    let profile_only = terminal::plan(
+        &dest,
+        &profile_only_target,
+        "Audit the tests",
+        "ABCD1234",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        profile_only.env,
+        vec![(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"default_agent":"plan"}"#.into()
+        )]
+    );
+
+    let plain_target = sample("opencode");
+    let without_model =
+        terminal::plan(&dest, &plain_target, "Audit the tests", "ABCD1234", None).unwrap();
+    assert_eq!(
+        &without_model.argv[..without_model.argv.len() - 1],
+        ["opencode", "--standalone", "--prompt"]
+    );
+    assert!(without_model.env.is_empty());
+}
+
+#[test]
+fn interactive_plan_keeps_codex_claude_and_antigravity_argv_unchanged() {
+    let mut codex = sample("codex");
+    codex.model = "o3".into();
+    codex.profile = "fast".into();
+    let codex_dest = destination(
+        &test_node("worker-1", codex.clone(), "/tmp"),
+        std::path::Path::new("codex"),
+    );
+    let codex_plan = terminal::plan(&codex_dest, &codex, "Check build", "ABCD1234", None).unwrap();
+    assert_eq!(
+        &codex_plan.argv[..codex_plan.argv.len() - 1],
+        [
+            "codex",
+            "--ask-for-approval",
+            "untrusted",
+            "--sandbox",
+            "workspace-write",
+            "--model",
+            "o3",
+            "--profile",
+            "fast",
+        ]
+    );
+    assert!(codex_plan.env.is_empty());
+
+    let mut claude = sample("claude-code");
+    claude.model = "claude-sonnet-4-6".into();
+    let claude_dest = destination(
+        &test_node("worker-1", claude.clone(), "/tmp"),
+        std::path::Path::new("claude"),
+    );
+    let claude_plan =
+        terminal::plan(&claude_dest, &claude, "Check build", "ABCD1234", None).unwrap();
+    assert_eq!(
+        &claude_plan.argv[..claude_plan.argv.len() - 1],
+        [
+            "claude",
+            "--permission-mode",
+            "default",
+            "--model",
+            "claude-sonnet-4-6",
+        ]
+    );
+    assert!(claude_plan.env.is_empty());
+
+    let mut agy = sample("antigravity");
+    agy.model = "gemini-2.5-pro".into();
+    let agy_dest = destination(
+        &test_node("worker-1", agy.clone(), "/tmp"),
+        std::path::Path::new("agy"),
+    );
+    let agy_plan = terminal::plan(&agy_dest, &agy, "Check build", "ABCD1234", None).unwrap();
+    assert_eq!(
+        &agy_plan.argv[..agy_plan.argv.len() - 1],
+        [
+            "agy",
+            "--sandbox",
+            "--model",
+            "gemini-2.5-pro",
+            "--prompt-interactive",
+        ]
+    );
+    assert!(agy_plan.env.is_empty());
 }
