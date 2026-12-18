@@ -1027,7 +1027,7 @@ pub const BUILTIN: &[Definition] = &[
         id: "terminal.copyOnSelect",
         group: "terminal",
         kind: Kind::Bool,
-        default: DefaultValue::Bool(false),
+        default: DefaultValue::Bool(true),
         apply: ApplyMode::Now,
         host: false,
         device: false,
@@ -1540,7 +1540,7 @@ mod tests {
             (
                 "terminal.copyOnSelect",
                 Kind::Bool,
-                Value::Bool(false),
+                Value::Bool(true),
                 ApplyMode::Now,
                 false,
                 false,

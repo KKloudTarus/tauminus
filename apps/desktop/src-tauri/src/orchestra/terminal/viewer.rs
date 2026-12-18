@@ -53,7 +53,10 @@ pub(super) struct ViewerOutput {
 
 impl ViewerOutput {
     pub(super) fn new(tag: &str) -> Self {
-        let brief = prompt("", tag).bytes().filter(u8::is_ascii_graphic).collect();
+        let brief = prompt("", tag)
+            .bytes()
+            .filter(u8::is_ascii_graphic)
+            .collect();
         Self {
             escape: Escape::Text,
             tokens: ["RESULT", "END", "ASK", ""].map(|label| format!("{label}{tag}").into_bytes()),

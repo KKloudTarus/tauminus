@@ -6,6 +6,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/design/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { onWindows, shiftEnterKeys } from "@/features/terminal/newline.ts";
 import { hardenParser } from "@/features/terminal/repeat-guard.ts";
 import { readWorkerTerminal, sendWorkerKeys } from "@/ipc/orchestra.ts";
 import "./worker-terminal.css";
@@ -29,7 +30,7 @@ function terminalTheme(style: CSSStyleDeclaration): ITheme {
   };
 }
 
-function openTerminal(host: HTMLElement, send: (key: string) => void) {
+function openTerminal(host: HTMLElement, send: (key: string) => void, local: boolean) {
   const style = getComputedStyle(host);
   const term = new Terminal({
     cols: 100,
@@ -48,6 +49,10 @@ function openTerminal(host: HTMLElement, send: (key: string) => void) {
   term.parser.registerOscHandler(52, () => true);
   term.parser.registerOscHandler(8, () => true);
   term.open(host);
+  term.onSelectionChange(() => {
+    const text = term.getSelection();
+    if (text) navigator.clipboard.writeText(text).catch(() => {});
+  });
 
   // Keep Shift+Tab for leaving the terminal. Paste shortcuts must not become control keys.
   term.attachCustomKeyEventHandler((event) => {
@@ -59,6 +64,11 @@ function openTerminal(host: HTMLElement, send: (key: string) => void) {
       return false;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") return false;
     if (event.shiftKey && event.key === "Insert") return false;
+    if (event.type === "keydown" && event.shiftKey && event.key === "Enter" && !event.ctrlKey) {
+      event.preventDefault();
+      send(shiftEnterKeys(local && onWindows()));
+      return false;
+    }
     return !(event.ctrlKey && event.key.toLowerCase() === "c" && term.hasSelection());
   });
   // onData also carries the emulator's answers to queries in the output.
@@ -72,6 +82,8 @@ function openTerminal(host: HTMLElement, send: (key: string) => void) {
 interface WorkerTerminalProps {
   runId: string;
   nodeId: string;
+  /** The worker runs on this computer (ConPTY on Windows). */
+  local?: boolean;
   live: boolean;
   onFinish: () => void;
 }
@@ -91,6 +103,7 @@ export function WorkerTerminal(props: WorkerTerminalProps) {
 function AttachedTerminal({
   runId,
   nodeId,
+  local = false,
   live,
   onFinish,
   reconnect,
@@ -103,7 +116,7 @@ function AttachedTerminal({
 
   useLayoutEffect(() => {
     const element = host.current!;
-    let term = openTerminal(element, send);
+    let term = openTerminal(element, send, local);
     let interactive = false;
     let offset = 0;
     let generation: number | undefined;
@@ -169,7 +182,7 @@ function AttachedTerminal({
           disable();
           const fontSize = term.options.fontSize;
           term.dispose();
-          term = openTerminal(element, send);
+          term = openTerminal(element, send, local);
           updateLive(interactive);
           if (fontSize) term.options.fontSize = fontSize;
         }
@@ -232,7 +245,7 @@ function AttachedTerminal({
       size.disconnect();
       term.dispose();
     };
-  }, [runId, nodeId]);
+  }, [runId, nodeId, local]);
 
   // Keep the parser, scrollback, selection and offset when a live worker finishes.
   useLayoutEffect(() => {

@@ -51,6 +51,7 @@ export function WorkerScreen({
           key={worker.startedMs}
           runId={runId}
           nodeId={worker.id}
+          local={worker.hostId === null}
           live={view.live}
           onFinish={view.finish}
         />

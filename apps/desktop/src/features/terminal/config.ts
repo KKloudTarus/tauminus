@@ -36,7 +36,7 @@ export const DEFAULT_TERMINAL_CONFIG: TerminalConfig = {
   cursor: "block",
   cursorBlink: true,
   scrollback: 10_000,
-  copyOnSelect: false,
+  copyOnSelect: true,
   paste: "ask",
   clipboard: "deny",
   bell: "visual",

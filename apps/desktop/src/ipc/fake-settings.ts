@@ -468,7 +468,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     id: "terminal.copyOnSelect",
     group: "terminal",
     kind: { type: "bool" },
-    default: false,
+    default: true,
     apply: "now",
     host: false,
     device: false,

@@ -19,6 +19,7 @@ import "@/app/styles.css";
 
 import { type ConfigFeed, DEFAULT_TERMINAL_CONFIG, type TerminalConfig } from "./config.ts";
 import { TerminalController } from "./controller.ts";
+import { onWindows, shiftEnterKeys } from "./newline.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
 /** A session client the test drives by hand. */
@@ -173,7 +174,7 @@ describe("the terminal follows its settings", () => {
   });
 
   it("copies a selection only while Copy on select is on", async () => {
-    const feed = new Feed();
+    const feed = new Feed({ copyOnSelect: false });
     const copy = vi.fn<(text: string) => void>();
     const { controller } = await start(feed, { copy });
     await write(controller, "copy me");
@@ -187,6 +188,26 @@ describe("the terminal follows its settings", () => {
     // An empty selection copies nothing.
     controller.terminal.clearSelection();
     expect(copy).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies on Ctrl+C with a selection, sends Ctrl+C without one, and Shift+Enter is a new line", async () => {
+    const feed = new Feed({ copyOnSelect: false });
+    const copy = vi.fn<(text: string) => void>();
+    const { sessions, controller } = await start(feed, { copy });
+    await write(controller, "copy me");
+    controller.focus();
+    const sent = () => sessions.session.write.mock.calls.flat().join("");
+    controller.terminal.selectAll();
+    await userEvent.keyboard("{Control>}c{/Control}");
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(copy.mock.calls[0]?.[0]).toContain("copy me");
+    expect(controller.terminal.hasSelection()).toBe(false);
+    expect(sent()).not.toContain("\x03");
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await expect.poll(sent).toContain("\x03");
+    expect(copy).toHaveBeenCalledTimes(1);
+    await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+    await expect.poll(sent).toContain(shiftEnterKeys(onWindows()));
   });
 
   it("keeps the shell integration a session started with and takes the next one's", async () => {
