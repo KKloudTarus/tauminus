@@ -21,6 +21,7 @@ const labels: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
+  gemini: "Gemini CLI",
   agy: "Antigravity",
 };
 const states: Record<HostDependencyView["status"], string> = {
@@ -345,7 +346,7 @@ function HostInventory({
       />
       <DependencyList
         title={`Agent CLIs on ${name}`}
-        rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr" && row.id !== "gemini")}
+        rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
         render={renderRow}
       />
       {dialog && installs ? (
@@ -439,8 +440,6 @@ function DependencyRow({
                 </>
               )}
             </>
-          ) : status === "unknown" && row.checkedMs === null ? (
-            "Not checked"
           ) : (
             states[status]
           )}

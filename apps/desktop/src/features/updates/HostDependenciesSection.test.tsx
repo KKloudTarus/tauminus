@@ -74,23 +74,20 @@ describe("Host dependencies in Settings", () => {
     await checkLabel(long);
   });
 
-  it("separates detected CLI versions from update checks and ignores a retired inventory row", async () => {
+  it("separates a detected CLI version from its update check and keeps Gemini CLI beside Antigravity", async () => {
     const { deps } = await fixture();
     const { rows } = await deps.get("h1");
+    // Found by the inventory, but no update check has run for it yet.
     const agy = rows.find((row) => row.id === "agy")!;
+    agy.status = "notChecked";
     agy.version = "1.5.30";
     agy.source = "/usr/bin/agy";
-    rows.push({ ...agy, id: "gemini" });
-    rows.find((row) => row.id === "claude")!.status = "notInstalled";
-    rows.find((row) => row.id === "opencode")!.source = "Homebrew Cellar";
     await render(<HostDependenciesSection client={deps} hosts={hosts} scope="h1" />);
     const agent = page.getByRole("region", { name: "Antigravity" });
     await expect.element(agent.getByRole("status")).toHaveTextContent("Installed 1.5.30");
     await expect.element(agent.getByText(/Update status unverified/u)).toBeVisible();
-    await expect.element(status("Claude Code")).toHaveTextContent("Not installed");
-    await expect.element(status("OpenCode")).toHaveTextContent("Installed");
-    await expect.element(status("Codex")).toHaveTextContent("Unknown");
-    expect(page.getByText(/gemini/iu).query()).toBeNull();
+    await expect.element(status("Gemini CLI")).toHaveTextContent("Installed");
+    await expect.element(status("Codex")).toHaveTextContent("Not installed");
   });
 
   it("hides runtime controls on local Windows and retains the selected SSH host's actions", async () => {
