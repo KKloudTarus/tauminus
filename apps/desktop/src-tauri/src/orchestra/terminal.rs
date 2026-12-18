@@ -21,6 +21,10 @@ const COLS: u16 = 100;
 const ROWS: u16 = 28;
 const RETAIN: usize = 128 * 1024;
 const CHUNK: usize = 32 * 1024;
+// Stop a quiet worker after 30 minutes without terminal output.
+pub(super) const QUIET_LIMIT: Duration = Duration::from_mins(30);
+// Emit one warning 5 minutes before the quiet limit stops the worker.
+pub(super) const QUIET_WARN: Duration = Duration::from_mins(25);
 // This limit is shared across parent tabs and runs. A slot is held until
 // the old terminal has been closed, even if the user has collapsed its row.
 static SLOTS: Semaphore = Semaphore::const_new(2);
@@ -424,6 +428,40 @@ impl InitialCursor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QuietAction {
+    Continue,
+    Warn,
+    Expire,
+}
+
+pub(super) fn quiet_action(
+    elapsed_quiet: Duration,
+    needs_input: bool,
+    warned: bool,
+) -> QuietAction {
+    if needs_input {
+        return QuietAction::Continue;
+    }
+    if elapsed_quiet >= QUIET_LIMIT {
+        return QuietAction::Expire;
+    }
+    if elapsed_quiet >= QUIET_WARN && !warned {
+        return QuietAction::Warn;
+    }
+    QuietAction::Continue
+}
+
+fn reset_quiet(
+    quiet_since: &mut tokio::time::Instant,
+    warned: &mut bool,
+    deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+) {
+    *quiet_since = tokio::time::Instant::now();
+    *warned = false;
+    deadline.reset(*quiet_since + QUIET_WARN);
+}
+
 async fn drive(
     job: &Arc<Job>,
     index: usize,
@@ -441,7 +479,9 @@ async fn drive(
     });
     let mut stop = job.stop[index].subscribe();
     let mut screen = Screen::new(size);
-    let deadline = tokio::time::sleep(Duration::from_mins(30));
+    let mut quiet_since = tokio::time::Instant::now();
+    let mut warned = false;
+    let deadline = tokio::time::sleep_until(quiet_since + QUIET_WARN);
     tokio::pin!(deadline);
     let mut inspect = tokio::time::interval(Duration::from_millis(240));
     inspect.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -453,7 +493,15 @@ async fn drive(
         tokio::select! {
             biased;
             _=stop.wait_for(|cancel|*cancel)=>break Err(fail("Stopped.")),
-            ()=&mut deadline=>break Err(fail("Worker reached the 30 minute limit.")),
+            () = &mut deadline, if !notified => match quiet_action(quiet_since.elapsed(), notified, warned) {
+                QuietAction::Continue => deadline.as_mut().reset(quiet_since + if warned { QUIET_LIMIT } else { QUIET_WARN }),
+                QuietAction::Warn => {
+                    warned = true;
+                    job.node(index, |n| n.event("No output for 25 minutes; the worker stops in 5 minutes unless it continues."));
+                    deadline.as_mut().reset(quiet_since + QUIET_LIMIT);
+                }
+                QuietAction::Expire => break Err(fail("Worker produced no output for 30 minutes.")),
+            },
             _=inspect.tick(),if dirty=>{
                 dirty=false;
                 let text=screen.text();
@@ -465,7 +513,10 @@ async fn drive(
                     job.node(index,|n|n.event("Needs input. Open this worker's terminal."));
                     job.terminals.notice(&id,"needsInput");
                 }
-                notified=needs;
+                if needs != notified {
+                    notified = needs;
+                    reset_quiet(&mut quiet_since, &mut warned, deadline.as_mut());
+                }
             },
             event=stream.events.recv()=>match event{
                 Some(TerminalEvent::Output(bytes))=>{
@@ -477,6 +528,7 @@ async fn drive(
                     job.terminals.append(&id,&bytes);
                     screen.feed(&bytes);
                     dirty=true;
+                    reset_quiet(&mut quiet_since, &mut warned, deadline.as_mut());
                 }
                 Some(TerminalEvent::Drawn)=>{}
                 Some(TerminalEvent::Exited{code})=>{
@@ -699,6 +751,137 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().message().contains("disconnected"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_worker_warns_at_25_minutes_and_expires_at_30_minutes() {
+        let job = job("/test");
+        let (tx, events) = mpsc::channel(4);
+        let (input, _keys) = mpsc::channel(4);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Closed),
+        };
+        let copy = Arc::clone(&job);
+        let task = tokio::spawn(async move {
+            drive(
+                &copy,
+                1,
+                stream,
+                "T1",
+                TerminalSize::new(COLS, ROWS).unwrap(),
+                false,
+            )
+            .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        // Output resets the inactivity window past 30 minutes wall clock.
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_mins(20)).await;
+            tx.send(TerminalEvent::Output(b"working\r\n".to_vec()))
+                .await
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(!task.is_finished());
+        assert!(!job.node(1, |n| n.events.iter().any(|e| e.contains("25 minutes"))));
+        // Before 25 quiet minutes: no warning yet.
+        tokio::time::advance(QUIET_WARN - Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        assert!(!job.node(1, |n| n.events.iter().any(|e| e.contains("25 minutes"))));
+        // Past 25 quiet minutes: emits one warning and keeps the worker running.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        assert_eq!(
+            job.node(1, |n| n
+                .events
+                .iter()
+                .filter(|e| e.as_str()
+                    == "No output for 25 minutes; the worker stops in 5 minutes unless it continues.")
+                .count()),
+            1
+        );
+        // Still only one warning before 30 quiet minutes.
+        tokio::time::advance(Duration::from_mins(4)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        assert_eq!(
+            job.node(1, |n| n
+                .events
+                .iter()
+                .filter(|e| e.as_str()
+                    == "No output for 25 minutes; the worker stops in 5 minutes unless it continues.")
+                .count()),
+            1
+        );
+        // Past 30 quiet minutes (plus 2s shutdown timeout): stops the worker.
+        tokio::time::advance(Duration::from_mins(2)).await;
+        let result = task.await.unwrap();
+        assert_eq!(
+            result.unwrap_err().message(),
+            "Worker produced no output for 30 minutes."
+        );
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_waiting_for_input_does_not_expire() {
+        let job = job("/test");
+        let (tx, events) = mpsc::channel(4);
+        let (input, _keys) = mpsc::channel(4);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Closed),
+        };
+        let copy = Arc::clone(&job);
+        let task = tokio::spawn(async move {
+            drive(
+                &copy,
+                1,
+                stream,
+                "T1",
+                TerminalSize::new(COLS, ROWS).unwrap(),
+                false,
+            )
+            .await
+        });
+        tx.send(TerminalEvent::Output(b"ASKT1 continue?\r\n".to_vec()))
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(job.terminals.attention("worker-1"));
+        // Waiting past 30 minutes neither warns nor stops the worker.
+        tokio::time::advance(Duration::from_mins(90)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        assert!(!job.node(1, |n| n.events.iter().any(|e| e.contains("25 minutes"))));
+        tx.send(TerminalEvent::Output(b"RESULTT1 done ENDT1\r\n".to_vec()))
+            .await
+            .unwrap();
+        tx.send(TerminalEvent::Exited { code: Some(0) })
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "done");
+        drop(tx);
     }
 
     #[cfg(unix)]
