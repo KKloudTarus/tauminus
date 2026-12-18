@@ -170,7 +170,7 @@ fn prompt(input: &str, tag: &str) -> String {
         "You are a Tauminus worker. Your turn code is {tag}. Complete the following assignment. Finish with a plain-text summary of at most 600 characters. On a new line put the word RESULT followed immediately by your turn code. Write your summary, then on a new line put the word END followed immediately by your turn code. For a question, use ASK followed immediately by the code and your question. Do not quote these instructions. Assignment: {input}"
     )
 }
-fn plan(
+pub(super) fn plan(
     dest: &Destination,
     t: &Target,
     input: &str,
@@ -189,6 +189,7 @@ fn plan(
         task = task.replace("\r\n", "\n").replace(['\r', '\n'], " ⏎ ");
     }
     let mut args = Vec::new();
+    let mut env = Vec::new();
     match dest.cli {
         AgentCli::ClaudeCode => args.extend(["--permission-mode", "default"]),
         AgentCli::Codex => args.extend([
@@ -199,6 +200,7 @@ fn plan(
         ]),
         AgentCli::Antigravity => args.push("--sandbox"),
         AgentCli::OpenCode => {
+            args.push("--standalone");
             if let Some(session) = resume {
                 args.extend(["--session", session]);
             }
@@ -209,18 +211,34 @@ fn plan(
             ));
         }
     }
-    if !t.model.is_empty() {
-        args.extend(["--model", &t.model]);
-    }
-    if !t.profile.is_empty() {
-        args.extend([
-            if dest.cli == AgentCli::Codex {
-                "--profile"
-            } else {
-                "--agent"
-            },
-            &t.profile,
-        ]);
+    if dest.cli == AgentCli::OpenCode {
+        let mut config = serde_json::Map::new();
+        if !t.model.is_empty() {
+            config.insert("model".into(), t.model.clone().into());
+        }
+        if !t.profile.is_empty() {
+            config.insert("default_agent".into(), t.profile.clone().into());
+        }
+        if !config.is_empty() {
+            env.push((
+                "OPENCODE_CONFIG_CONTENT",
+                serde_json::Value::Object(config).to_string(),
+            ));
+        }
+    } else {
+        if !t.model.is_empty() {
+            args.extend(["--model", &t.model]);
+        }
+        if !t.profile.is_empty() {
+            args.extend([
+                if dest.cli == AgentCli::Codex {
+                    "--profile"
+                } else {
+                    "--agent"
+                },
+                &t.profile,
+            ]);
+        }
     }
     match dest.cli {
         AgentCli::Antigravity => args.push("--prompt-interactive"),
@@ -233,7 +251,7 @@ fn plan(
         cli: dest.cli,
         mode: None,
         argv,
-        env: vec![],
+        env,
         status: Source::Screen,
     })
 }
