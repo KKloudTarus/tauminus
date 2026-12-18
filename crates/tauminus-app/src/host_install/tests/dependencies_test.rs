@@ -213,7 +213,7 @@ async fn windows_has_no_runtime_actions_even_with_a_cached_package_update() {
         assert!(row.action.is_none() && row.instructions.is_none());
         assert!(row.reason.as_deref().unwrap().contains("Windows"));
     }
-    assert!(rows.iter().all(|row| row.id != "gemini"));
+    assert!(rows.iter().any(|row| row.id == "gemini"));
     assert!(
         rows.iter()
             .any(|row| row.id == "agy" && row.instructions.is_some())

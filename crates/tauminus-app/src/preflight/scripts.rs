@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use tauminus_domain::OsFamily;
 
-pub const GROUPS: [&str; 9] = [
+pub const GROUPS: [&str; 10] = [
     "os",
     "shells",
     "access",
     "claude",
     "codex",
     "opencode",
+    "gemini",
     "agy",
     "other-clis",
     "runtimes",
@@ -188,6 +189,7 @@ found root "$root" '' unknown no"#
         "claude" => "discover claude --version".into(),
         "codex" => "discover codex --version".into(),
         "opencode" => "discover opencode --version".into(),
+        "gemini" => "discover gemini --version".into(),
         "agy" => "discover agy --version".into(),
         "other-clis" => format!("for cli in {}; do discover \"$cli\" ''; done", OTHER_CLIS.join(" ")).into(),
         "runtimes" => "discover tmux -V\ndiscover herdr-core --version".into(),
@@ -503,6 +505,7 @@ foreach ($name in @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe', 'zsh.ex
         "claude" => "Discover claude --version",
         "codex" => "Discover codex --version",
         "opencode" => "Discover opencode --version",
+        "gemini" => "Discover gemini --version",
         "agy" => "Discover agy --version",
         "other-clis" => {
             extra = format!(

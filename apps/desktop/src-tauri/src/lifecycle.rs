@@ -1412,7 +1412,13 @@ pub(crate) fn take_data_folders<R: Runtime>(app: &AppHandle<R>, dir: &std::path:
         dialogs
             .dialog()
             .message(text)
-            .title(dialogs.config().product_name.as_deref().unwrap_or("Tauminus"))
+            .title(
+                dialogs
+                    .config()
+                    .product_name
+                    .as_deref()
+                    .unwrap_or("Tauminus"),
+            )
             .kind(MessageDialogKind::Info)
             .show(move |_| exit());
     })
@@ -2368,7 +2374,9 @@ plugin=org.kde.plasma.digitalclock
         assert_eq!(id, "io.github.auzema.tauminus.studio");
         let dir = root.path().join(id);
         let old = studio_preview_2_dir(id, &dir).unwrap();
-        let preview = root.path().join("io.github.auzema.tauminus.studio.preview2");
+        let preview = root
+            .path()
+            .join("io.github.auzema.tauminus.studio.preview2");
         assert_eq!(old, preview);
         assert!(!old.exists());
 
@@ -2379,9 +2387,14 @@ plugin=org.kde.plasma.digitalclock
             assert!(take_data_folders(app.handle(), &dir));
         } else {
             // Exercise the same lock protocol on non-Windows test hosts.
-            assert!(claim_or_refuse(app.handle(), &dir, Some(&old), |text, _| {
-                panic!("{text}");
-            }));
+            assert!(claim_or_refuse(
+                app.handle(),
+                &dir,
+                Some(&old),
+                |text, _| {
+                    panic!("{text}");
+                }
+            ));
         }
         // The portable build and Preview 2 each check just their own lock.
         assert!(matches!(claim_data_folder(&dir), DataFolder::Taken));
@@ -2408,10 +2421,15 @@ plugin=org.kde.plasma.digitalclock
             let other = claim_data_folder(running);
             assert!(matches!(other, DataFolder::Held(_)));
             let mut told = None;
-            assert!(!claim_or_refuse(app.handle(), &dir, Some(&old), |text, _| {
-                assert!(matches!(claim_data_folder(free), DataFolder::Held(_)));
-                told = Some(text);
-            }));
+            assert!(!claim_or_refuse(
+                app.handle(),
+                &dir,
+                Some(&old),
+                |text, _| {
+                    assert!(matches!(claim_data_folder(free), DataFolder::Held(_)));
+                    told = Some(text);
+                }
+            ));
             assert_eq!(told.as_deref(), Some(STUDIO_TAKEN));
             assert!(matches!(claim_data_folder(running), DataFolder::Taken));
             assert!(app.get_webview_window("main").is_none());
@@ -2432,9 +2450,14 @@ plugin=org.kde.plasma.digitalclock
 
         let app = mock_builder().build(mock_context(noop_assets())).unwrap();
         let mut told = None;
-        assert!(!claim_or_refuse(app.handle(), &dir, Some(&old), |text, _| {
-            told = Some(text);
-        }));
+        assert!(!claim_or_refuse(
+            app.handle(),
+            &dir,
+            Some(&old),
+            |text, _| {
+                told = Some(text);
+            }
+        ));
         let lock = old.join(INSTANCE_LOCK);
         assert!(told.unwrap().contains(&lock.display().to_string()));
         assert!(lock.is_dir());

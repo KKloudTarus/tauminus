@@ -92,7 +92,7 @@ fn round(shell: &str) -> Vec<Result<ExecOutput, ExecError>> {
             "opencode" => output("found\topencode\t/usr/bin/opencode\t1.0\tunknown\tno\n"),
             "agy" => output("found\tagy\t/usr/bin/agy\tagy 2.1\tunknown\tno\n"),
             "other-clis" => output("found\taider\t/usr/bin/aider\t\tunknown\tno\n"),
-            "claude" | "runtimes" => output(""),
+            "claude" | "gemini" | "runtimes" => output(""),
             _ => panic!("no fixture for {group}"),
         })
         .into()
@@ -104,7 +104,7 @@ fn group_index(group: &str) -> usize {
 
 #[test]
 fn only_active_clis_are_probed() {
-    assert!(!GROUPS.contains(&"gemini"));
+    assert!(GROUPS.contains(&"gemini"));
     assert!(!OTHER_CLIS.contains(&"gemini"));
     assert!(GROUPS.contains(&"agy"));
 }
@@ -2462,7 +2462,7 @@ fn known(group: &str) -> Vec<Discovery> {
             fact("zsh", "/opt/x/zsh", Some("5.9"), SignIn::Unknown, true),
             fact("bash", "/bin/bash", Some("5.2"), SignIn::Unknown, false),
         ],
-        "claude" | "codex" | "opencode" | "agy" | "other-clis" => {
+        "claude" | "codex" | "opencode" | "gemini" | "agy" | "other-clis" => {
             vec![fact(
                 group,
                 "/usr/bin/tool",
@@ -3353,7 +3353,7 @@ fn agent_cli_versions_read_in_the_forms_the_tools_print() {
         ("agy", "agy v2.4.1", Some("2.4.1")),
         ("agy", "agy 1ghp_abcSECRET", None),
         ("agy", "warning 1ghp_abc\u{1e}9.9", None),
-        ("gemini", "gemini 0.1.5", None),
+        ("gemini", "gemini 0.1.5", Some("0.1.5")),
         ("claude", "1.0.30 (Claude Code)", Some("1.0.30")),
         ("claude", "1ghp_abc (Claude Code)", None),
         ("codex", "codex-cli 0.20.0", Some("0.20.0")),

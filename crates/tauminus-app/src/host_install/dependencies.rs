@@ -54,9 +54,11 @@ pub struct HostDependency {
 }
 
 pub fn dependencies(inventory: &HostInventory) -> Vec<HostDependency> {
-    ["tmux", "herdr", "claude", "codex", "opencode", "gemini", "agy"]
-        .map(|id| dependency(inventory, id))
-        .into()
+    [
+        "tmux", "herdr", "claude", "codex", "opencode", "gemini", "agy",
+    ]
+    .map(|id| dependency(inventory, id))
+    .into()
 }
 
 fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
