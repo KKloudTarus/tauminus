@@ -35,10 +35,28 @@ pub(super) struct Launch {
 #[derive(Default)]
 struct Console {
     generation: u64,
+    /// Stream offset where this generation began.
+    start: u64,
     end: u64,
     bytes: VecDeque<u8>,
+    /// The screen as of `end`. A viewer that joins after `bytes` lost the start
+    /// of the stream draws this instead of replaying from inside a sequence.
+    screen: Option<Screen>,
     input: Option<mpsc::Sender<TerminalInput>>,
     attention: bool,
+}
+
+/// The visible text of `screen` as VT output for a fresh viewer: cleared, each
+/// row at its line. Colours are not kept; the program's next redraw has them.
+fn snapshot(screen: &Screen) -> Vec<u8> {
+    let mut out = String::from("\x1b[0m\x1b[H\x1b[2J");
+    for row in 0..usize::from(ROWS) {
+        let text = screen.row_text(row);
+        if !text.is_empty() {
+            out.push_str(&format!("\x1b[{};1H{text}", row + 1));
+        }
+    }
+    out.into_bytes()
 }
 
 #[derive(Default)]
@@ -99,8 +117,12 @@ impl Group {
         let c = map.entry(id.to_owned()).or_default();
         // Leave a gap between generations, so an old reader gets a reset.
         c.end += 1;
+        c.start = c.end;
         c.generation += 1;
         c.bytes.clear();
+        c.screen = Some(Screen::new(
+            TerminalSize::new(COLS, ROWS).expect("valid worker grid"),
+        ));
         c.input = Some(input);
         c.attention = false;
     }
@@ -108,6 +130,9 @@ impl Group {
         let mut map = self.lock();
         let Some(c) = map.get_mut(id) else { return };
         c.end += data.len() as u64;
+        if let Some(screen) = &mut c.screen {
+            screen.feed(data);
+        }
         let tail = &data[data.len().saturating_sub(RETAIN)..];
         let drop = (c.bytes.len() + tail.len()).saturating_sub(RETAIN);
         c.bytes.drain(..drop);
@@ -149,6 +174,17 @@ impl Group {
             .ok_or_else(|| invalid("The worker terminal is not attached."))?;
         let first = c.end - c.bytes.len() as u64;
         let reset = offset < first || offset > c.end;
+        // The kept bytes no longer start at the stream's start, so replaying them
+        // would begin inside a sequence and miss the screen's setup.
+        if reset
+            && first > c.start
+            && let Some(screen) = &c.screen
+        {
+            return Ok(json!({"generation":c.generation,"offset":c.end,
+                "reset":true,"data":STANDARD.encode(snapshot(screen)),"live":c.input.is_some(),
+                "cols":COLS,"rows":ROWS})
+            .to_string());
+        }
         let cursor = if reset { first } else { offset };
         let bytes = c
             .bytes
@@ -566,14 +602,12 @@ mod tests {
             serde_json::from_str(&stream.screen("worker-1", 0).unwrap()).unwrap();
         assert_eq!(page["generation"], 1);
         assert_eq!(page["reset"], true);
-        assert_eq!(
-            STANDARD
-                .decode(page["data"].as_str().unwrap())
-                .unwrap()
-                .len(),
-            CHUNK
-        );
+        // The start was dropped, so the viewer gets the screen, not a cut stream.
+        let data = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
+        assert!(data.starts_with(b"\x1b[0m\x1b[H\x1b[2J"));
+        assert!(data.len() < CHUNK);
         let cursor = page["offset"].as_u64().unwrap();
+        assert_eq!(cursor, RETAIN as u64 + 101);
         let next: serde_json::Value =
             serde_json::from_str(&stream.screen("worker-1", cursor).unwrap()).unwrap();
         assert_eq!(next["reset"], false);
@@ -584,6 +618,40 @@ mod tests {
         assert!(stream.keys("worker-1", 1, "late".into()).is_err());
         stream.keys("worker-1", 2, "ok".into()).unwrap();
         assert_eq!(inbox.recv().await, Some(TerminalInput::Text("ok".into())));
+    }
+
+    #[test]
+    fn a_late_viewer_gets_the_screen_instead_of_a_sequence_cut_in_half() {
+        let stream = Group::default();
+        let (tx, _inbox) = mpsc::channel(2);
+        stream.attach("worker-1", tx);
+        // A full-screen TUI: setup once, then colour redraws past the retained history.
+        stream.append("worker-1", b"\x1b[?1049h\x1b[2J\x1b[H");
+        let frame = b"\x1b[1;1H\x1b[38;2;255;255;255mNew session\x1b[0m";
+        while stream.lock()["worker-1"].end < RETAIN as u64 + 4096 {
+            stream.append("worker-1", frame);
+        }
+        stream.append("worker-1", b"\x1b[5;3HChao, Anh!");
+        let page: serde_json::Value =
+            serde_json::from_str(&stream.screen("worker-1", 0).unwrap()).unwrap();
+        let data = String::from_utf8(STANDARD.decode(page["data"].as_str().unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(page["reset"], true);
+        assert!(data.contains("\x1b[1;1HNew session"));
+        assert!(data.contains("\x1b[5;1H  Chao, Anh!"));
+        assert!(!data.contains("38;2;"), "no colour sequence is cut or kept");
+
+        // A viewer that started with the stream still replays the bytes.
+        let fresh = Group::default();
+        let (tx, _inbox) = mpsc::channel(2);
+        fresh.attach("worker-1", tx);
+        fresh.append("worker-1", frame);
+        let page: serde_json::Value =
+            serde_json::from_str(&fresh.screen("worker-1", 0).unwrap()).unwrap();
+        assert_eq!(
+            STANDARD.decode(page["data"].as_str().unwrap()).unwrap(),
+            frame
+        );
     }
 
     #[tokio::test]
