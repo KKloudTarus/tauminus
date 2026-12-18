@@ -74,8 +74,8 @@ and `ask` for that single `(worker_session, turn_id)` and nothing else: it canno
   or `AgentSessions::end_run`.
 - **Body file and limits:** `tauminus-guard` opens `--body-file` with `O_NOFOLLOW`,
   verifies `S_ISREG` (rejecting symlinks, FIFOs, devices), and reads at most `limit + 1`
-  bytes of valid UTF-8 with no NULs: **64 KiB** for `report` (matching ADR 0008 /
-  ADR 0045 `MAX_LINE`) and **16 KiB** for `ask`. Oversized bodies fail locally with exit
+  bytes of valid UTF-8 with no NULs: **64 KiB** for `report` and **16 KiB** for `ask`
+  (new caps chosen here; the parent reads reports into its context, so they stay small). Oversized bodies fail locally with exit
   `2` (`DENY`); the desktop enforces the same cap on receive.
 - **Parent delivery and status separation:** The desktop verifies the token in constant
   time against `OrchestrationBook`, confirms `(worker_session, turn_id)` and an active
@@ -182,10 +182,15 @@ and `open: bool` per parent run:
 
 ### Threat notes
 
-- **Forging another worker's or turn's report:** Blocked by the 256-bit per-turn token
-  bound to `(parent_session, worker_session, turn_id)` in `OrchestrationBook`, checked
-  in constant time; per-worker `0700` dirs (`0600` files); `report-receiver` rejects
-  foreign UIDs and holds no `OrchestrationGrant`.
+- **Forging another worker's or turn's report:** Workers run under the same UID as each
+  other and as the parent, so `0700`/`0600` modes do **not** stop one worker from reading
+  another worker's token file; they only keep other users out. The binding therefore
+  rests on two checks together: (1) `report-receiver` identifies the caller's session the
+  way `run_receiver.rs` already does (`SO_PEERPIDFD` + `getsid`) and accepts a frame only
+  when that session is the `worker_session` of the grant; (2) the 256-bit per-turn token
+  bound to `(parent_session, worker_session, turn_id)`, checked in constant time. A
+  same-UID process outside the worker's session cannot report even with a stolen token.
+  `report-receiver` rejects foreign UIDs and holds no `OrchestrationGrant`.
 - **Replay of an old token:** Settlement immediately revokes and zeroizes the token in
   memory and unlinks the host file. Any late `report` or `ask` is refused.
 - **Huge body or special-file DoS:** `--body-file` enforces `O_NOFOLLOW`, `S_ISREG`,
@@ -216,6 +221,21 @@ and `open: bool` per parent run:
 - **`apps/desktop/src-tauri` (`agents/tests`):** `test_run_operation` composition tests
   for `dispatch_run_request` idempotency, breaker user notice, and zero token leakage in
   `AgentRowView` and `OrchestrationGrantView`.
+
+### Scope and open questions
+
+- **Linux SSH hosts only**, like today's run grant (`SOCK_SEQPACKET`, `SO_PEERPIDFD`,
+  `getsid`). Local Windows and macOS workers, which is where Studio users run most
+  delegation today, need their own caller identification (for example a named pipe with
+  the client process ID checked against the worker's job object on Windows). That is a
+  follow-up ADR, not part of this one.
+- **Parent answering a question** (`answer` for a `WorkerQuestion`) is not decided here.
+  Answering a permission prompt grants the worker a new right, so it must stay with the
+  user unless Studio shows its own confirmation; free-text and choice questions may be
+  answered by the parent. Tracked as FEAT-034.
+- **Persistence:** the event log and receipts live in desktop memory. Surviving a desktop
+  restart belongs to the session-restore work (FEAT-023, BUG-024).
+- **Sunset of `tauminus-run-v2`:** when the fallback path for old helpers is removed.
 
 ## Consequences
 
