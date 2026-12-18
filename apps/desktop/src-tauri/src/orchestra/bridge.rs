@@ -124,6 +124,10 @@ enum Action {
         run: String,
         worker: Option<String>,
     },
+    Delete {
+        run: String,
+        worker: String,
+    },
     Send {
         run: String,
         worker: String,
@@ -138,15 +142,29 @@ fn builtin(command: &str) -> Option<AgentCli> {
 }
 
 fn summarize(job: &Job, which: Option<usize>) -> Value {
+    let target = which.and_then(|w| job.slot_id(w));
     let view = job
         .view
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let workers:Vec<_>=view.workers.iter().enumerate().filter(|(i,_)|which.is_none_or(|w|w==*i+1)).map(|(_,n)|{
-        json!({"id":n.id,"cli":n.target.cli,"model":n.target.model,"hostId":n.target.host_id,
-               "path":n.path,"branch":n.branch,"phase":n.phase,"events":n.events,"error":n.error,"reply":n.output,"needsInput":job.terminals.attention(&n.id)})
-    }).collect();
-    let active = which.map_or_else(|| view.active(), |w| view.workers[w - 1].phase.live());
+    let workers: Vec<_> = view
+        .workers
+        .iter()
+        .filter(|n| target.is_none_or(|id| n.id == id))
+        .map(|n| {
+            json!({"id":n.id,"cli":n.target.cli,"model":n.target.model,"hostId":n.target.host_id,
+                   "path":n.path,"branch":n.branch,"phase":n.phase,"events":n.events,"error":n.error,"reply":n.output,"needsInput":job.terminals.attention(&n.id)})
+        })
+        .collect();
+    let active = target.map_or_else(
+        || view.active(),
+        |id| {
+            view.workers
+                .iter()
+                .find(|n| n.id == id)
+                .is_some_and(|n| n.phase.live())
+        },
+    );
     json!({"run":view.id,"active":active,"workers":workers})
 }
 
@@ -159,7 +177,7 @@ fn collect(job: &Job) -> Value {
 
 fn worker_index(job: &Job, worker: Option<&str>) -> Result<Option<usize>, CommandError> {
     let Some(id) = worker else { return Ok(None) };
-    let index = job.edit(|v| v.index(id))?;
+    let index = job.index(id)?;
     if index == 0 {
         return Err(invalid("Choose a worker ID."));
     }
@@ -313,7 +331,23 @@ impl Bridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| invalid("No such run in this tab."))
+            .ok_or_else(|| not_found("No such run in this tab."))
+    }
+
+    fn delete_worker(&self, runs: &Runs, run: &str, worker: &str) -> Result<Value, CommandError> {
+        let job = self.job(run)?;
+        let removed = engine::delete_worker(runs, &job, worker)?;
+        if removed {
+            self.jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(run);
+        }
+        Ok(json!({
+            "run": run,
+            "deleted": worker,
+            "runRemoved": removed,
+        }))
     }
 
     async fn execute<R: tauri::Runtime>(
@@ -364,13 +398,7 @@ impl Bridge {
                         break;
                     }
                     if let Some(i) = index
-                        && !job
-                            .view
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .workers[i - 1]
-                            .phase
-                            .live()
+                        && !job.is_live(i)
                     {
                         break;
                     }
@@ -384,6 +412,9 @@ impl Bridge {
                 let index = worker_index(&job, worker.as_deref())?;
                 job.stop(index.unwrap_or_default());
                 Ok(summarize(&job, index))
+            }
+            Action::Delete { run, worker } => {
+                self.delete_worker(&app.state::<Runs>(), &run, &worker)
             }
             Action::Send {
                 run,
@@ -628,21 +659,12 @@ impl Bridge {
         parent.phase = Phase::Running;
         parent.event("Interactive parent. Replies are available to this tab.");
         let id = format!("{:016x}", rand::random::<u64>());
-        let job = Arc::new(Job {
-            terminals: terminal::Group::default(),
-            revision: 1.into(),
-            view: Mutex::new(View {
-                parent_key: self.owner.clone(),
-                id: id.clone(),
-                prompt: plan.prompt,
-                parent,
-                workers: nodes,
-            }),
-            stop: destinations
-                .iter()
-                .map(|_| watch::channel(false).0)
-                .collect(),
-            working: true.into(),
+        let job = Job::new(View {
+            parent_key: self.owner.clone(),
+            id: id.clone(),
+            prompt: plan.prompt,
+            parent,
+            workers: nodes,
         });
         app.state::<Runs>().insert(job.clone())?;
         {
@@ -698,5 +720,83 @@ mod tests {
                 .unwrap()
                 .remove(key);
         }
+    }
+
+    async fn test_bridge() -> Bridge {
+        Bridge {
+            owner: None,
+            next_task: AtomicU64::new(1),
+            listener: TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+            grant: "grant".into(),
+            cli: AgentCli::ClaudeCode,
+            folder: None,
+            jobs: Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn another_parent_cannot_delete_worker() {
+        let req = json!({"action": "delete", "run": "test", "worker": "worker-1"});
+        assert!(serde_json::from_value::<Action>(req).is_ok());
+        let bad = json!({"action": "delete", "run": "test", "worker": "worker-1", "extra": true});
+        assert!(serde_json::from_value::<Action>(bad).is_err());
+
+        let runs = Runs::default();
+        let job = super::super::tests::two_worker_job("/example");
+        job.node(1, |n| n.finish(Ok("done".into())));
+        runs.insert(job.clone()).unwrap();
+
+        let owner = test_bridge().await;
+        owner
+            .jobs
+            .lock()
+            .unwrap()
+            .insert("test".into(), Arc::downgrade(&job));
+        let other = test_bridge().await;
+
+        let err = other.delete_worker(&runs, "test", "worker-1").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(runs.find("test").unwrap().edit(|v| v.workers.len()), 2);
+    }
+
+    #[tokio::test]
+    async fn double_delete_returns_not_found() {
+        let runs = Runs::default();
+        let job = super::super::tests::two_worker_job("/example");
+        job.node(1, |n| n.finish(Ok("first".into())));
+        job.node(2, |n| n.finish(Ok("second".into())));
+        runs.insert(job.clone()).unwrap();
+
+        let owner = test_bridge().await;
+        owner
+            .jobs
+            .lock()
+            .unwrap()
+            .insert("test".into(), Arc::downgrade(&job));
+
+        let first = owner.delete_worker(&runs, "test", "worker-1").unwrap();
+        assert_eq!(first["deleted"], "worker-1");
+        assert_eq!(first["runRemoved"], false);
+
+        let repeat = owner.delete_worker(&runs, "test", "worker-1").unwrap_err();
+        assert_eq!(repeat.code, ErrorCode::NotFound);
+
+        let missing_worker = owner.delete_worker(&runs, "test", "worker-99").unwrap_err();
+        assert_eq!(missing_worker.code, ErrorCode::NotFound);
+
+        let missing_run = owner
+            .delete_worker(&runs, "missing", "worker-1")
+            .unwrap_err();
+        assert_eq!(missing_run.code, ErrorCode::NotFound);
+
+        let last = owner.delete_worker(&runs, "test", "worker-2").unwrap();
+        assert_eq!(last["deleted"], "worker-2");
+        assert_eq!(last["runRemoved"], true);
+        assert!(runs.find("test").is_err());
+
+        let after_run_removed = owner.delete_worker(&runs, "test", "worker-2").unwrap_err();
+        assert_eq!(after_run_removed.code, ErrorCode::NotFound);
     }
 }

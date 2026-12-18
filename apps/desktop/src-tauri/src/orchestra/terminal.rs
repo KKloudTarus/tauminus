@@ -119,6 +119,26 @@ impl Group {
             c.attention = false;
         }
     }
+    pub(super) fn clear_attention(&self, id: &str) {
+        if let Some(c) = self.lock().get_mut(id) {
+            c.attention = false;
+        }
+    }
+    pub(super) fn remove(&self, id: &str) {
+        self.lock().remove(id);
+        self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|msg| msg["id"].as_str() != Some(id));
+    }
+    #[cfg(test)]
+    pub(super) fn seed_buffer(&self, id: &str, data: &[u8], attention: bool) {
+        let mut map = self.lock();
+        let c = map.entry(id.to_owned()).or_default();
+        c.end += data.len() as u64;
+        c.bytes.extend(data);
+        c.attention = attention;
+    }
     pub(super) fn attention(&self, id: &str) -> bool {
         self.lock().get(id).is_some_and(|c| c.attention)
     }

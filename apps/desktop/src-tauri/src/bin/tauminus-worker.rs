@@ -39,6 +39,7 @@ fn command(args: &[String]) -> Result<Value, String> {
         {
             Ok(json!({"action":op,"run":run,"worker":rest.first()}))
         }
+        [op, run, worker] if op == "delete" => Ok(json!({"action":op,"run":run,"worker":worker})),
         [op, run, worker] if op == "send" => {
             Ok(json!({"action":op,"run":run,"worker":worker,"message":input()?}))
         }
@@ -107,5 +108,21 @@ fn main() {
     println!("{result}");
     if result.get("error").is_some() {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_delete_command() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            command(&args(&["delete", "r", "w"])).unwrap(),
+            json!({"action": "delete", "run": "r", "worker": "w"})
+        );
+        assert!(command(&args(&["delete", "r"])).is_err());
+        assert!(command(&args(&["delete", "r", "w", "extra"])).is_err());
     }
 }

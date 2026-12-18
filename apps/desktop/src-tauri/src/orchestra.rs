@@ -41,6 +41,10 @@ fn refused(reason: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::NotAllowed, reason.into())
 }
 
+fn not_found(reason: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::NotFound, reason.into())
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -291,18 +295,19 @@ struct View {
 }
 
 impl View {
-    fn node_mut(&mut self, index: usize) -> &mut Node {
-        if index == 0 {
-            &mut self.parent
+    fn worker(&self, id: &str) -> Option<&Node> {
+        if self.parent.id == id {
+            Some(&self.parent)
         } else {
-            &mut self.workers[index - 1]
+            self.workers.iter().find(|n| n.id == id)
         }
     }
-    fn index(&self, id: &str) -> Result<usize, CommandError> {
-        std::iter::once(&self.parent)
-            .chain(&self.workers)
-            .position(|n| n.id == id)
-            .ok_or_else(|| invalid("Unknown session in this run."))
+    fn worker_mut(&mut self, id: &str) -> Option<&mut Node> {
+        if self.parent.id == id {
+            Some(&mut self.parent)
+        } else {
+            self.workers.iter_mut().find(|n| n.id == id)
+        }
     }
     fn active(&self) -> bool {
         self.parent.phase.live() || self.workers.iter().any(|n| n.phase.live())
@@ -325,12 +330,53 @@ struct Job {
     terminals: terminal::Group,
     revision: AtomicU64,
     view: Mutex<View>,
+    ids: Vec<String>,
     stop: Vec<watch::Sender<bool>>,
     // Never retain live SSH leases or credentials in run history.
     working: std::sync::atomic::AtomicBool,
 }
 
 impl Job {
+    fn new(view: View) -> Arc<Self> {
+        let ids = std::iter::once(view.parent.id.clone())
+            .chain(view.workers.iter().map(|n| n.id.clone()))
+            .collect::<Vec<_>>();
+        let stop = ids.iter().map(|_| watch::channel(false).0).collect();
+        Arc::new(Self {
+            terminals: terminal::Group::default(),
+            revision: AtomicU64::new(1),
+            view: Mutex::new(view),
+            ids,
+            stop,
+            working: true.into(),
+        })
+    }
+    fn slot_id(&self, index: usize) -> Option<&str> {
+        self.ids.get(index).map(String::as_str)
+    }
+    fn index(&self, id: &str) -> Result<usize, CommandError> {
+        let view = self
+            .view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if view.worker(id).is_none() {
+            return Err(not_found("Unknown session in this run."));
+        }
+        self.ids
+            .iter()
+            .position(|slot| slot == id)
+            .ok_or_else(|| not_found("Unknown session in this run."))
+    }
+    fn is_live(&self, index: usize) -> bool {
+        let Some(id) = self.slot_id(index) else {
+            return false;
+        };
+        self.view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker(id)
+            .is_some_and(|n| n.phase.live())
+    }
     fn edit<T>(&self, f: impl FnOnce(&mut View) -> T) -> T {
         let mut view = self
             .view
@@ -339,15 +385,21 @@ impl Job {
         self.revision.fetch_add(1, Ordering::Relaxed);
         f(&mut view)
     }
-    fn node<T>(&self, index: usize, f: impl FnOnce(&mut Node) -> T) -> T {
-        let (result, notice) = self.edit(|v| {
-            let node = v.node_mut(index);
+    fn try_node<T>(&self, index: usize, f: impl FnOnce(&mut Node) -> T) -> Option<T> {
+        let id = self.slot_id(index)?;
+        let (result, notice) = {
+            let mut view = self
+                .view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let node = view.worker_mut(id)?;
+            self.revision.fetch_add(1, Ordering::Relaxed);
             let was_live = node.phase.live();
             let result = f(node);
             let notice = (index > 0 && was_live && !node.phase.live())
                 .then(|| (node.id.clone(), node.phase));
             (result, notice)
-        });
+        };
         if let Some((id, phase)) = notice {
             self.terminals.notice(
                 &id,
@@ -358,7 +410,10 @@ impl Job {
                 },
             );
         }
-        result
+        Some(result)
+    }
+    fn node<T>(&self, index: usize, f: impl FnOnce(&mut Node) -> T) -> T {
+        self.try_node(index, f).expect("live job node")
     }
     fn stopped(&self, index: usize) -> bool {
         *self.stop[index].borrow()
@@ -367,7 +422,10 @@ impl Job {
         for (i, tx) in self.stop.iter().enumerate() {
             if i == index || index == 0 {
                 tx.send_replace(true);
-                self.node(i, |n| {
+                if let Some(id) = self.slot_id(i) {
+                    self.terminals.clear_attention(id);
+                }
+                self.try_node(i, |n| {
                     if n.phase.live() {
                         n.phase = Phase::Stopped;
                         n.ended_ms = Some(now());
@@ -416,6 +474,12 @@ impl Runs {
         }
         runs.push_front(job);
         Ok(())
+    }
+    fn remove(&self, target: &Arc<Job>) {
+        let mut runs = self.history();
+        if let Some(pos) = runs.iter().position(|job| Arc::ptr_eq(job, target)) {
+            runs.remove(pos);
+        }
     }
 }
 
@@ -691,16 +755,7 @@ async fn start<R: tauri::Runtime>(
         parent: nodes.remove(0),
         workers: nodes,
     };
-    let job = Arc::new(Job {
-        terminals: terminal::Group::default(),
-        revision: AtomicU64::new(1),
-        view: Mutex::new(view.clone()),
-        stop: destinations
-            .iter()
-            .map(|_| watch::channel(false).0)
-            .collect(),
-        working: true.into(),
-    });
+    let job = Job::new(view.clone());
     app.state::<Runs>().insert(job.clone())?;
     tauri::async_runtime::spawn(engine::coordinate(job, projects, destinations));
     Ok(view)
@@ -765,7 +820,7 @@ pub(crate) async fn orchestra<R: tauri::Runtime>(
         Request::Stop { run_id, node_id } => {
             let job = runs.find(&run_id)?;
             let i = if let Some(id) = node_id {
-                job.edit(|v| v.index(&id))?
+                job.index(&id)?
             } else {
                 0
             };
@@ -781,7 +836,7 @@ pub(crate) async fn orchestra<R: tauri::Runtime>(
                 return Err(invalid("Enter a follow-up of up to 8192 bytes."));
             }
             let job = runs.find(&run_id)?;
-            let i = job.edit(|v| v.index(&node_id))?;
+            let i = job.index(&node_id)?;
             engine::follow_up(&app, job, i, message).await?;
             Ok("null".into())
         }

@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{Destination, Job, Node, Phase, Plan, Request, Target, View, engine, now, terminal};
+use super::{
+    Destination, ErrorCode, Job, Node, Phase, Plan, Request, Runs, Target, View, engine, now,
+    terminal,
+};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tauminus_app::{HostBook, Projects};
 use tauminus_domain::{HostRef, ProjectId};
 use tauminus_pty::LocalHost;
@@ -61,21 +65,29 @@ pub(super) fn job(root: &str) -> Arc<Job> {
     let mut worker = sample("opencode");
     worker.model = "first/coder".into();
     worker.fallback_models = vec!["second/coder".into()];
-    Arc::new(Job {
-        terminals: Default::default(),
-        revision: 1.into(),
-        view: std::sync::Mutex::new(View {
-            parent_key: None,
-            id: "test".into(),
-            prompt: "Fix the test".into(),
-            parent: test_node("parent", sample("claude-code"), root),
-            workers: vec![test_node("worker-1", worker, root)],
-        }),
-        stop: vec![
-            tokio::sync::watch::channel(false).0,
-            tokio::sync::watch::channel(false).0,
+    Job::new(View {
+        parent_key: None,
+        id: "test".into(),
+        prompt: "Fix the test".into(),
+        parent: test_node("parent", sample("claude-code"), root),
+        workers: vec![test_node("worker-1", worker, root)],
+    })
+}
+
+pub(super) fn two_worker_job(root: &str) -> Arc<Job> {
+    let mut first = sample("opencode");
+    first.model = "first/coder".into();
+    let mut second = sample("opencode");
+    second.model = "second/coder".into();
+    Job::new(View {
+        parent_key: None,
+        id: "test".into(),
+        prompt: "Fix the test".into(),
+        parent: test_node("parent", sample("claude-code"), root),
+        workers: vec![
+            test_node("worker-1", first, root),
+            test_node("worker-2", second, root),
         ],
-        working: true.into(),
     })
 }
 
@@ -92,6 +104,82 @@ fn a_cancelled_worker_does_not_overwrite_its_state_with_a_late_reply() {
     });
     job.stop(0);
     assert!(!job.edit(|v| v.active()));
+}
+
+#[test]
+fn deleting_a_settled_worker_keeps_its_sibling() {
+    let runs = Runs::default();
+    let job = two_worker_job("/example");
+    runs.insert(job.clone()).unwrap();
+    job.terminals.seed_buffer("worker-1", b"w1 output", false);
+    job.terminals.seed_buffer("worker-2", b"w2 output", false);
+    job.node(1, |n| n.finish(Ok("w1 reply".into())));
+    job.node(2, |n| n.phase = Phase::Running);
+    job.terminals.notice("worker-2", "needsInput");
+
+    let rev_before = job.revision.load(Ordering::Relaxed);
+    let removed_run = engine::delete_worker(&runs, &job, "worker-1").unwrap();
+    assert!(!removed_run);
+    assert!(job.revision.load(Ordering::Relaxed) > rev_before);
+    assert!(runs.find("test").is_ok());
+    assert!(job.terminals.screen("worker-1", 0).is_err());
+    assert!(job.terminals.screen("worker-2", 0).is_ok());
+
+    let notices = job.terminals.take();
+    assert_eq!(
+        notices,
+        vec![json!({"id": "worker-2", "event": "needsInput"})]
+    );
+
+    job.edit(|v| {
+        assert_eq!(v.workers.len(), 1);
+        assert_eq!(v.workers[0].id, "worker-2");
+    });
+    assert_eq!(job.index("worker-2").unwrap(), 2);
+    job.stop(2);
+    assert!(job.stopped(2));
+    assert_eq!(job.node(2, |n| n.phase), Phase::Stopped);
+}
+
+#[test]
+fn deleting_an_active_worker_is_refused() {
+    let runs = Runs::default();
+    let job = two_worker_job("/example");
+    runs.insert(job.clone()).unwrap();
+    job.terminals.seed_buffer("worker-1", b"queued", false);
+
+    for phase in [Phase::Queued, Phase::Running, Phase::Retrying] {
+        job.node(1, |n| n.phase = phase);
+        let rev = job.revision.load(Ordering::Relaxed);
+        let err = engine::delete_worker(&runs, &job, "worker-1").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotAllowed);
+        assert!(err.message.to_ascii_lowercase().contains("stop it first"));
+        assert_eq!(job.revision.load(Ordering::Relaxed), rev);
+    }
+
+    job.node(1, |n| n.finish(Ok("waiting".into())));
+    job.terminals.seed_buffer("worker-1", b"ask", true);
+    let err = engine::delete_worker(&runs, &job, "worker-1").unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAllowed);
+    assert!(err.message.to_ascii_lowercase().contains("stop it first"));
+    assert!(job.terminals.screen("worker-1", 0).is_ok());
+    assert_eq!(job.edit(|v| v.workers.len()), 2);
+}
+
+#[test]
+fn last_delete_removes_the_run() {
+    let runs = Runs::default();
+    let job = job("/example");
+    runs.insert(job.clone()).unwrap();
+    job.terminals.seed_buffer("worker-1", b"buffer", false);
+    job.stop(1);
+
+    let rev_before = job.revision.load(Ordering::Relaxed);
+    let removed_run = engine::delete_worker(&runs, &job, "worker-1").unwrap();
+    assert!(removed_run);
+    assert!(job.revision.load(Ordering::Relaxed) > rev_before);
+    assert!(job.terminals.screen("worker-1", 0).is_err());
+    assert!(runs.find("test").is_err());
 }
 
 async fn project_book(root: &std::path::Path) -> Arc<Projects> {

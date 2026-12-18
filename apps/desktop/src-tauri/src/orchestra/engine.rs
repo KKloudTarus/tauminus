@@ -9,8 +9,8 @@ use tokio::task::JoinSet;
 
 use super::process::{Failure, ask, ask_turn, git};
 use super::{
-    Arc, CommandError, Destination, Job, Node, Phase, Projects, approve, clipped, now, projects,
-    refused, resolve, review_line, valid_text,
+    Arc, CommandError, Destination, Job, Node, Phase, Projects, Runs, approve, clipped, invalid,
+    not_found, now, projects, refused, resolve, review_line, valid_text,
 };
 
 fn parse_reply(text: &str) -> Option<Value> {
@@ -145,7 +145,17 @@ async fn prepare(
     if job.stopped(index) {
         return Err("Stopped.".into());
     }
-    let (id, isolated) = job.edit(|v| (v.id.clone(), v.node_mut(index).target.worktree));
+    let (id, isolated) = {
+        let view = job
+            .view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let node = job
+            .slot_id(index)
+            .and_then(|slot| view.worker(slot))
+            .expect("live job node");
+        (view.id.clone(), node.target.worktree)
+    };
     if isolated {
         let task = format!("batch-{id}-{index}");
         job.node(index, |n| n.event("Creating a separate task checkout."));
@@ -296,9 +306,12 @@ async fn run(
                 }
                 Err(e) => Err(e),
             };
-            job.node(index, |n| n.finish(outcome));
-            let message = job.node(index, |n| format!("{} · {:?}", n.id, n.phase));
-            job.node(0, |n| n.event(message));
+            if let Some(message) = job.try_node(index, |n| {
+                n.finish(outcome);
+                format!("{} · {:?}", n.id, n.phase)
+            }) {
+                job.node(0, |n| n.event(message));
+            }
         });
     }
     while let Some(result) = tasks.join_next().await {
@@ -452,11 +465,42 @@ pub(super) async fn follow_up<R: tauri::Runtime>(
             Err(reason) => Err(reason),
         };
         changes(&job, index, &dest).await;
-        job.node(index, |n| n.finish(result));
+        job.try_node(index, |n| n.finish(result));
         job.working.store(false, Ordering::Release);
         job.terminals.wake();
     });
     Ok(())
+}
+
+pub(super) fn delete_worker(
+    runs: &Runs,
+    job: &Arc<Job>,
+    worker_id: &str,
+) -> Result<bool, CommandError> {
+    let empty = {
+        let mut view = job
+            .view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if view.parent.id == worker_id {
+            return Err(invalid("Choose a worker ID."));
+        }
+        let Some(pos) = view.workers.iter().position(|n| n.id == worker_id) else {
+            return Err(not_found("Worker not found in this run."));
+        };
+        if view.workers[pos].phase.live() || job.terminals.attention(worker_id) {
+            return Err(refused("Cannot delete an active worker; stop it first."));
+        }
+        view.workers.remove(pos);
+        job.terminals.remove(worker_id);
+        job.revision.fetch_add(1, Ordering::Relaxed);
+        view.workers.is_empty()
+    };
+    job.terminals.wake();
+    if empty {
+        runs.remove(job);
+    }
+    Ok(empty)
 }
 
 #[cfg(test)]
