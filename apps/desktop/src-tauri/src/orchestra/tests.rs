@@ -1,13 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{
-    Destination, ErrorCode, Job, Node, Phase, Plan, Request, Runs, Target, View, engine, now,
-    terminal,
-};
+use super::{Destination, Job, Node, Phase, Plan, Request, Target, View, engine, now, terminal};
 use serde_json::json;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauminus_app::{HostBook, Projects};
 use tauminus_domain::{HostRef, ProjectId};
@@ -51,6 +47,8 @@ fn test_node(id: &str, target: Target, root: &str) -> Node {
         id: id.to_owned(),
         phase: Phase::Queued,
         terminal: false,
+        needs_input: false,
+        queue_reason: None,
         output: String::new(),
         error: String::new(),
         events: Vec::new(),
@@ -66,30 +64,137 @@ pub(super) fn job(root: &str) -> Arc<Job> {
     let mut worker = sample("opencode");
     worker.model = "first/coder".into();
     worker.fallback_models = vec!["second/coder".into()];
-    Job::new(View {
-        parent_key: None,
-        id: "test".into(),
-        prompt: "Fix the test".into(),
-        parent: test_node("parent", sample("claude-code"), root),
-        workers: vec![test_node("worker-1", worker, root)],
+    Arc::new(Job {
+        scope: None,
+        terminals: Default::default(),
+        revision: 1.into(),
+        view: std::sync::Mutex::new(View {
+            parent_key: None,
+            id: "test".into(),
+            prompt: "Fix the test".into(),
+            parent: test_node("parent", sample("claude-code"), root),
+            workers: vec![test_node("worker-1", worker, root)],
+        }),
+        stop: vec![
+            tokio::sync::watch::channel(false).0,
+            tokio::sync::watch::channel(false).0,
+        ],
+        working: true.into(),
     })
 }
 
-pub(super) fn two_worker_job(root: &str) -> Arc<Job> {
-    let mut first = sample("opencode");
-    first.model = "first/coder".into();
-    let mut second = sample("opencode");
-    second.model = "second/coder".into();
-    Job::new(View {
-        parent_key: None,
-        id: "test".into(),
-        prompt: "Fix the test".into(),
-        parent: test_node("parent", sample("claude-code"), root),
-        workers: vec![
-            test_node("worker-1", first, root),
-            test_node("worker-2", second, root),
-        ],
-    })
+#[test]
+fn automatic_turns_share_the_run_limit_and_require_a_current_job() {
+    let runs = super::Runs::default();
+    let idle = job("/idle");
+    idle.stop(0);
+    let previous = idle.node(1, |n| n.clone());
+    let begin = || runs.begin_turn(&idle, 1, &previous, "A new task");
+    idle.working
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert!(begin().is_err());
+    runs.insert(idle.clone()).unwrap();
+    let first = job("/first");
+    runs.insert(first.clone()).unwrap();
+    runs.insert(job("/second")).unwrap();
+    runs.insert(job("/third")).unwrap();
+    assert!(begin().is_err());
+    assert!(runs.insert(job("/fourth")).is_err());
+    first
+        .working
+        .store(false, std::sync::atomic::Ordering::Release);
+    begin().unwrap();
+    assert!(begin().is_err());
+}
+
+#[test]
+fn deletion_keeps_sibling_slots_and_rejects_stale_follow_ups() {
+    let runs = super::Runs::default();
+    let mut job = job("/root");
+    Arc::get_mut(&mut job)
+        .unwrap()
+        .stop
+        .push(tokio::sync::watch::channel(false).0);
+    job.edit(|v| {
+        v.workers
+            .push(test_node("worker-2", sample("opencode"), "/second"));
+        v.parent.event("worker-1 · Completed");
+        v.parent.event("worker-2 · Completed");
+        v.parent.finish(Ok("private summary".into()));
+    });
+    runs.insert(job.clone()).unwrap();
+    assert!(runs.delete_worker(&job, "worker-1").is_err());
+    job.node(1, |n| n.finish(Ok("private reply".into())));
+    job.node(2, |n| n.finish(Ok("second".into())));
+    let stale = job.node(1, |n| n.clone());
+    job.working
+        .store(false, std::sync::atomic::Ordering::Release);
+    for invalid in ["parent", "", "worker-3"] {
+        assert!(runs.delete_worker(&job, invalid).is_err());
+    }
+    runs.delete_worker(&job, "worker-1").unwrap();
+    job.edit(|v| {
+        assert!(v.index("worker-1").is_err());
+        assert!(v.index("").is_err());
+        assert_eq!(v.index("worker-2").unwrap(), 2);
+        let view = v.snapshot(&job.terminals);
+        assert_eq!(view.workers.len(), 1);
+        assert_eq!(view.workers[0].output, "second");
+        assert_eq!(view.parent.events, ["worker-2 · Completed"]);
+        assert!(view.parent.output.is_empty());
+    });
+    assert!(runs.begin_turn(&job, 1, &stale, "stale").is_err());
+    let notices = job.terminals.take();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["id"], "worker-2");
+    runs.delete_worker(&job, "worker-2").unwrap();
+    assert!(runs.find("test").is_err());
+    assert!(runs.delete_worker(&job, "worker-2").is_err());
+}
+
+#[test]
+fn queue_reason_is_visible_only_while_waiting_and_never_inherited_by_a_finished_turn() {
+    let job = job("/work");
+    for reason in [super::WAIT_PLAN, super::WAIT_SLOT, super::WAIT_MEMORY] {
+        job.node(1, |n| n.queue_reason = Some(reason));
+        let view = job.edit(|v| v.snapshot(&job.terminals));
+        let wire = serde_json::to_value(view).unwrap();
+        assert_eq!(wire["workers"][0]["queueReason"], reason);
+        assert_eq!(wire["workers"][0]["needsInput"], false);
+    }
+    job.node(1, |n| n.finish(Ok("done".into())));
+    let view = job.edit(|v| v.snapshot(&job.terminals));
+    let wire = serde_json::to_value(view).unwrap();
+    assert!(wire["workers"][0].get("queueReason").is_none());
+}
+
+#[test]
+fn a_new_turn_does_not_replay_a_stale_turn_or_change_the_target() {
+    let runs = super::Runs::default();
+    let job = job("/local");
+    job.node(0, |n| n.finish(Ok("summary".into())));
+    let old = job.node(1, |n| {
+        n.target.task = "old question".into();
+        n.finish(Ok("old reply".into()));
+        n.clone()
+    });
+    job.working
+        .store(false, std::sync::atomic::Ordering::Release);
+    runs.insert(job.clone()).unwrap();
+    runs.begin_turn(&job, 1, &old, "new question").unwrap();
+    job.node(1, |n| {
+        assert_eq!(n.phase, Phase::Queued);
+        assert_eq!(n.path, "/local");
+        assert_eq!(n.target.task, "new question");
+        assert!(n.output.is_empty());
+        assert!(n.started_ms > old.started_ms);
+        n.finish(Ok("new reply".into()));
+    });
+    job.working
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert!(runs.begin_turn(&job, 1, &old, "stale").is_err());
+    assert!(!job.working.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(job.node(1, |n| n.output.clone()), "new reply");
 }
 
 #[test]
@@ -105,82 +210,6 @@ fn a_cancelled_worker_does_not_overwrite_its_state_with_a_late_reply() {
     });
     job.stop(0);
     assert!(!job.edit(|v| v.active()));
-}
-
-#[test]
-fn deleting_a_settled_worker_keeps_its_sibling() {
-    let runs = Runs::default();
-    let job = two_worker_job("/example");
-    runs.insert(job.clone()).unwrap();
-    job.terminals.seed_buffer("worker-1", b"w1 output", false);
-    job.terminals.seed_buffer("worker-2", b"w2 output", false);
-    job.node(1, |n| n.finish(Ok("w1 reply".into())));
-    job.node(2, |n| n.phase = Phase::Running);
-    job.terminals.notice("worker-2", "needsInput");
-
-    let rev_before = job.revision.load(Ordering::Relaxed);
-    let removed_run = engine::delete_worker(&runs, &job, "worker-1").unwrap();
-    assert!(!removed_run);
-    assert!(job.revision.load(Ordering::Relaxed) > rev_before);
-    assert!(runs.find("test").is_ok());
-    assert!(job.terminals.screen("worker-1", 0).is_err());
-    assert!(job.terminals.screen("worker-2", 0).is_ok());
-
-    let notices = job.terminals.take();
-    assert_eq!(
-        notices,
-        vec![json!({"id": "worker-2", "event": "needsInput"})]
-    );
-
-    job.edit(|v| {
-        assert_eq!(v.workers.len(), 1);
-        assert_eq!(v.workers[0].id, "worker-2");
-    });
-    assert_eq!(job.index("worker-2").unwrap(), 2);
-    job.stop(2);
-    assert!(job.stopped(2));
-    assert_eq!(job.node(2, |n| n.phase), Phase::Stopped);
-}
-
-#[test]
-fn deleting_an_active_worker_is_refused() {
-    let runs = Runs::default();
-    let job = two_worker_job("/example");
-    runs.insert(job.clone()).unwrap();
-    job.terminals.seed_buffer("worker-1", b"queued", false);
-
-    for phase in [Phase::Queued, Phase::Running, Phase::Retrying] {
-        job.node(1, |n| n.phase = phase);
-        let rev = job.revision.load(Ordering::Relaxed);
-        let err = engine::delete_worker(&runs, &job, "worker-1").unwrap_err();
-        assert_eq!(err.code, ErrorCode::NotAllowed);
-        assert!(err.message.to_ascii_lowercase().contains("stop it first"));
-        assert_eq!(job.revision.load(Ordering::Relaxed), rev);
-    }
-
-    job.node(1, |n| n.finish(Ok("waiting".into())));
-    job.terminals.seed_buffer("worker-1", b"ask", true);
-    let err = engine::delete_worker(&runs, &job, "worker-1").unwrap_err();
-    assert_eq!(err.code, ErrorCode::NotAllowed);
-    assert!(err.message.to_ascii_lowercase().contains("stop it first"));
-    assert!(job.terminals.screen("worker-1", 0).is_ok());
-    assert_eq!(job.edit(|v| v.workers.len()), 2);
-}
-
-#[test]
-fn last_delete_removes_the_run() {
-    let runs = Runs::default();
-    let job = job("/example");
-    runs.insert(job.clone()).unwrap();
-    job.terminals.seed_buffer("worker-1", b"buffer", false);
-    job.stop(1);
-
-    let rev_before = job.revision.load(Ordering::Relaxed);
-    let removed_run = engine::delete_worker(&runs, &job, "worker-1").unwrap();
-    assert!(removed_run);
-    assert!(job.revision.load(Ordering::Relaxed) > rev_before);
-    assert!(job.terminals.screen("worker-1", 0).is_err());
-    assert!(runs.find("test").is_err());
 }
 
 async fn project_book(root: &std::path::Path) -> Arc<Projects> {
