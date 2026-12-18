@@ -16,14 +16,22 @@ and this project adheres to
   (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity) through the
   `tauminus-worker` helper, watch them, and send follow-ups
   ([docs/studio-workers.md](docs/studio-workers.md)).
-- `delete RUN_ID WORKER_ID` removes a finished worker from Studio
+- Studio Preview 5: worker controls scoped to their parent, a worker dialog
+  with its live terminal, queue status, Antigravity presets and CLI
+  detection. `delete RUN_ID WORKER_ID` removes a finished worker
   ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
+- Terminal keys as in Windows Terminal: Ctrl+C copies a selection (and stops
+  a command without one), Ctrl+V pastes, and Shift+Enter starts a new line in
+  PowerShell and agent CLIs. Copy on select is on by default.
 
 ### Fixed
 
 - OpenCode 2 workers launch with their model and agent; the OpenCode 2 TUI no
   longer accepts `--model` and `--agent`.
 - Gemini CLI stays listed beside Antigravity in host dependencies.
+- A Studio worker stops after 30 minutes without output instead of 30
+  minutes in all, warns at 25, and never while it waits for an answer.
+- A worker terminal opened late shows the screen, not raw escape codes.
 - A long host name in Updates & dependencies stays on one line, with the full
   name in its tooltip
   ([#1008](https://github.com/KKloudTarus/tauminus/issues/1008)).
