@@ -998,7 +998,7 @@ fn resume_words(
         )),
         AgentCli::ClaudeCode => Ok(vec!["--resume".to_owned(), id.to_owned()]),
         AgentCli::Codex => Ok(vec!["resume".to_owned(), id.to_owned()]),
-        AgentCli::OpenCode | AgentCli::GeminiCli | AgentCli::Custom => Err(
+        AgentCli::OpenCode | AgentCli::GeminiCli | AgentCli::Antigravity | AgentCli::Custom => Err(
             AgentRuntimeError::Unavailable(format!("{cli} cannot resume a conversation yet")),
         ),
     }
@@ -1028,7 +1028,8 @@ fn launch_error(error: LaunchError) -> AgentRuntimeError {
             AgentRuntimeError::Unavailable(format!("{cli} is not installed on {host}"))
         }
         LaunchError::Inventory(error) => AgentRuntimeError::Unavailable(error.to_string()),
-        LaunchError::UnsupportedCodexApproval(_)
+        LaunchError::Retired
+        | LaunchError::UnsupportedCodexApproval(_)
         | LaunchError::NotPosixSupervisedCodex
         | LaunchError::SupervisedCodexHelper
         | LaunchError::LocalSupervisedCodexHelper

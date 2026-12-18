@@ -17,23 +17,23 @@ import { Launcher } from "./Launcher.tsx";
 import { originOf } from "./origin.ts";
 
 it.each([
-  { hostId: null, custom: false },
-  { hostId: "build-id", custom: false },
-  { hostId: "build-id", custom: true },
+  { hostId: null, group: "codex", name: "Codex" },
+  { hostId: "build-id", group: "codex", name: "Codex" },
+  { hostId: "build-id", group: "custom", name: "Custom command" },
+  { hostId: "build-id", group: "agy", name: "Antigravity" },
+  { hostId: "build-id", group: "custom", name: "aider" },
 ])(
-  "opens one foreground PTY from New tab on $hostId (custom $custom)",
-  async ({ hostId, custom }) => {
+  "opens one foreground PTY from New tab on $hostId for $name",
+  async ({ hostId, group, name }) => {
+    const custom = group === "custom";
+    const discovered = name === "aider";
     const preflight = new FakeInventory();
     await preflight.run(hostId);
     const settings = fakeSettings();
     if (custom && hostId)
       await settings.override(hostId, "agents.customExecutable", "/tools/test agent");
     if (hostId)
-      await settings.override(
-        hostId,
-        custom ? "agents.customArgs" : "agents.codexArgs",
-        '["--model","my model"]',
-      );
+      await settings.override(hostId, "agents." + group + "Args", '["--model","my model"]');
     const app = new Workbench({
       settings,
       sessions: fakeSessions,
@@ -75,9 +75,7 @@ it.each([
       await expect.element(codex).not.toHaveAccessibleDescription(/Rescan/u);
       await expect.element(view.getByRole("menu")).not.toHaveAccessibleDescription(/Rescan/u);
       expect(newTab).not.toHaveBeenCalled();
-      await view
-        .getByRole("menuitem", { name: custom ? "Custom command" : "Codex", exact: true })
-        .click();
+      await view.getByRole("menuitem", { name, exact: true }).click();
       await vi.waitFor(() => expect(newTab).toHaveBeenCalledOnce());
       const [placement, spec] = newTab.mock.calls[0]!;
       expect(placement).toMatchObject({ host: hostId, kind: "agent" });
@@ -92,13 +90,13 @@ it.each([
       expect(row).toMatchObject({
         activity: "starting",
         attached: true,
-        cli: custom ? "custom" : "codex",
+        cli: group === "agy" ? "antigravity" : group,
       });
       expect(fakeAgents.starts.at(-1)).toMatchObject({
         hostId,
         folder: "/work",
-        executable: custom ? "/tools/test agent" : null,
-        args: hostId ? ["--model", "my model"] : [],
+        executable: discovered ? "/usr/bin/aider" : custom ? "/tools/test agent" : null,
+        args: hostId && !discovered ? ["--model", "my model"] : [],
       });
       expect(fakeAgents.starts.at(-1)?.orchestration).toBeUndefined();
       await expect(fakeSessions.open(spec, { cols: 80, rows: 24 }, events)).rejects.toThrow(
@@ -175,7 +173,7 @@ it.each(["0.148.0", "0.177.4"])(
   },
 );
 
-it.each(["OpenCode", "Custom command"])(
+it.each(["OpenCode", "aider", "Custom command"])(
   "disables %s only while worktree and worker access is selected",
   async (name) => {
     const hosts = fakeHosts();
@@ -239,6 +237,9 @@ it.each(["OpenCode", "Custom command"])(
       await expect.element(row).toHaveAccessibleDescription(/cannot enforce the run mode/u);
       await expect
         .element(view.getByRole("menuitem", { name: "Codex", exact: true }))
+        .not.toHaveAttribute("aria-disabled", "true");
+      await expect
+        .element(view.getByRole("menuitem", { name: "Antigravity", exact: true }))
         .not.toHaveAttribute("aria-disabled", "true");
       await access.click();
       await expect.element(access).not.toBeChecked();

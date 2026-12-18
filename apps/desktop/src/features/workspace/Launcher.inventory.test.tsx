@@ -16,9 +16,21 @@ import { agentRows, commandName, Launcher } from "./Launcher.tsx";
 
 it("lists the installed executable and discloses missing agents with their setup action", async () => {
   const inventory = await new FakeInventory().run(null);
+  const extras = inventory.probes.find((p) => p.group === "other-clis")!;
+  const retired = { ...extras.data[0]!, name: "gemini", path: "/usr/bin/gemini" };
+  extras.data.push(retired);
+  inventory.probes.push({ ...extras, group: "gemini", data: [retired] });
   const toggle = vi.fn<() => void>();
   const setup = vi.fn<(url: string) => void>();
-  const collapsed = agentRows(inventory, false, toggle, setup);
+  const launch = vi.fn<(group: string, item?: { name: string; path: string }) => void>();
+  const collapsed = agentRows(inventory, false, toggle, setup, undefined, launch);
+  collapsed.find((row) => row.label === "Antigravity")!.run!();
+  expect(launch).toHaveBeenCalledWith("agy");
+  collapsed.find((row) => row.label === "aider")!.run!();
+  expect(launch).toHaveBeenCalledWith(
+    "custom",
+    expect.objectContaining({ path: "/usr/bin/aider" }),
+  );
   expect(collapsed.find((row) => row.label === "Codex")?.hint).toBe("codex");
   expect(commandName("C:\\Tools\\codex.exe")).toBe("codex");
   expect(collapsed.find((row) => row.label === "Claude Code")).toBeUndefined();
@@ -26,6 +38,8 @@ it("lists the installed executable and discloses missing agents with their setup
   disclosure.run!();
   expect(toggle).toHaveBeenCalledOnce();
   const expanded = agentRows(inventory, true, toggle, setup);
+  expect(expanded.some((row) => /gemini/iu.test(row.label))).toBe(false);
+  expect(extras.data).toContain(retired);
   expect(expanded.find((row) => row.label === "Claude Code")).toMatchObject({
     reason: "Not installed",
   });

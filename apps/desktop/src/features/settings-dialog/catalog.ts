@@ -171,7 +171,7 @@ export const CATALOG: readonly Entry[] = [
     claude: "Claude Code",
     codex: "Codex",
     opencode: "OpenCode",
-    gemini: "Gemini CLI",
+    agy: "Antigravity",
   }).map(([cli, name]): Entry => ({
     id: `agents.${cli}Args`,
     group: "agents",

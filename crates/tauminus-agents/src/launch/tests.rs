@@ -61,17 +61,11 @@ fn each_agent_launches_with_its_supervised_flags_before_the_users_arguments() {
                 "opus",
             ],
         ),
-        (
-            AgentCli::GeminiCli,
-            &[
-                "/bin/gemini",
-                "--approval-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-        ),
         (AgentCli::OpenCode, &["/bin/opencode", "--model", "opus"]),
+        (
+            AgentCli::Antigravity,
+            &["/bin/agy", "--sandbox", "--model", "opus"],
+        ),
     ];
     for (cli, expected) in golden {
         let executable = format!("/bin/{}", cli.command().unwrap());
@@ -87,7 +81,7 @@ fn each_agent_launches_with_its_supervised_flags_before_the_users_arguments() {
 }
 
 #[test]
-fn full_access_args_and_plan_use_full_access_flags_for_every_cli() {
+fn full_access_flags_are_defined_only_for_supported_clis() {
     let empty: &[&str] = &[];
     assert_eq!(
         full_access_args(AgentCli::ClaudeCode),
@@ -97,10 +91,17 @@ fn full_access_args_and_plan_use_full_access_flags_for_every_cli() {
         full_access_args(AgentCli::Codex),
         &["--dangerously-bypass-approvals-and-sandbox"]
     );
-    assert_eq!(full_access_args(AgentCli::GeminiCli), &["--yolo"]);
+    assert_eq!(full_access_args(AgentCli::GeminiCli), empty);
     assert_eq!(full_access_args(AgentCli::OpenCode), empty);
+    assert_eq!(
+        full_access_args(AgentCli::Antigravity),
+        &["--dangerously-skip-permissions"]
+    );
     assert_eq!(full_access_args(AgentCli::Custom), empty);
+}
 
+#[test]
+fn full_access_args_and_plan_use_full_access_flags_for_every_cli() {
     let golden: [(AgentCli, &str, &[&str], &[&str]); 5] = [
         (
             AgentCli::ClaudeCode,
@@ -140,22 +141,21 @@ fn full_access_args_and_plan_use_full_access_flags_for_every_cli() {
             ],
         ),
         (
-            AgentCli::GeminiCli,
-            "/bin/gemini",
-            &[
-                "/bin/gemini",
-                "--approval-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-            &["/bin/gemini", "--yolo", "--model", "opus"],
-        ),
-        (
             AgentCli::OpenCode,
             "/bin/opencode",
             &["/bin/opencode", "--model", "opus"],
             &["/bin/opencode", "--model", "opus"],
+        ),
+        (
+            AgentCli::Antigravity,
+            "/bin/agy",
+            &["/bin/agy", "--sandbox", "--model", "opus"],
+            &[
+                "/bin/agy",
+                "--dangerously-skip-permissions",
+                "--model",
+                "opus",
+            ],
         ),
         (
             AgentCli::Custom,
@@ -207,7 +207,7 @@ fn reserved_approval_flags_stay_refused_in_full_access_mode() {
             &["--dangerously-bypass-approvals-and-sandbox"][..],
             "--dangerously-bypass-approvals-and-sandbox",
         ),
-        (AgentCli::GeminiCli, &["--yolo"][..], "--yolo"),
+        (AgentCli::Antigravity, &["--sandbox=false"][..], "--sandbox"),
     ] {
         let mut req = request(cli, args);
         req.mode = AgentMode::FullAccess;
@@ -220,6 +220,55 @@ fn reserved_approval_flags_stay_refused_in_full_access_mode() {
             "{cli} full-access reserved user args"
         );
     }
+}
+
+#[test]
+fn a_retired_cli_cannot_launch_from_a_cached_executable() {
+    let mut req = request(AgentCli::GeminiCli, &[]);
+    for mode in [AgentMode::Supervised, AgentMode::FullAccess] {
+        req.mode = mode;
+        assert_eq!(
+            check_mode(&HostRef::Local, req.cli, mode),
+            Err(LaunchError::Retired)
+        );
+        assert_eq!(plan("/bin/gemini", &req), Err(LaunchError::Retired));
+    }
+}
+
+#[tokio::test]
+async fn agy_enforces_supervision_on_saved_hosts_and_accepts_local_full_access() {
+    let cli = AgentCli::Antigravity;
+    let inventory = Arc::new(Inventory::default());
+    inventory
+        .found
+        .lock()
+        .unwrap()
+        .insert(cli, Some(found("/bin/agy")));
+    let launcher = Launcher::new(inventory);
+    let mut req = request(cli, &["--model", "gemini-pro"]);
+    let remote = launcher.plan(&host(), "web-1", &req).await.unwrap();
+    assert_eq!(
+        argv(&remote),
+        ["/bin/agy", "--sandbox", "--model", "gemini-pro"]
+    );
+    req.mode = AgentMode::FullAccess;
+    assert_eq!(
+        launcher.plan(&host(), "web-1", &req).await,
+        Err(LaunchError::NoRevocableMode)
+    );
+    let local = launcher
+        .plan(&HostRef::Local, "This computer", &req)
+        .await
+        .unwrap();
+    assert_eq!(
+        argv(&local),
+        [
+            "/bin/agy",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-pro"
+        ]
+    );
 }
 
 #[test]
@@ -283,7 +332,7 @@ fn plan_or_error(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
 
 #[test]
 fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
-    let refused: [(AgentCli, &[&str], &str); 23] = [
+    let refused: [(AgentCli, &[&str], &str); 27] = [
         (
             AgentCli::ClaudeCode,
             &["--permission-mode", "bypassPermissions"],
@@ -331,13 +380,25 @@ fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
             &["--config=sandbox_mode=danger-full-access"],
             "--config",
         ),
-        (AgentCli::GeminiCli, &["--yolo"], "--yolo"),
+        (AgentCli::Antigravity, &["--no-sandbox"], "--no-sandbox"),
         (
-            AgentCli::GeminiCli,
-            &["--approvalMode", "yolo"],
-            "--approvalMode",
+            AgentCli::Antigravity,
+            &["--remote-agent=x"],
+            "--remote-agent",
         ),
-        (AgentCli::GeminiCli, &["-dy"], "-y"),
+        (
+            AgentCli::Antigravity,
+            &["--remote-control"],
+            "--remote-control",
+        ),
+        (
+            AgentCli::Antigravity,
+            &["--dangerously-skip-permissions"],
+            "--dangerously-skip-permissions",
+        ),
+        (AgentCli::Antigravity, &["--sandbox=false"], "--sandbox"),
+        (AgentCli::Antigravity, &["--mode=auto"], "--mode"),
+        (AgentCli::Antigravity, &["--settings", "{}"], "--settings"),
         // Aliases and tools approved ahead of time turn approvals off too.
         (AgentCli::Codex, &["--yolo"], "--yolo"),
         (
@@ -351,9 +412,9 @@ fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
             "--allowed-tools",
         ),
         (
-            AgentCli::GeminiCli,
-            &["--allowed-tools", "run_shell_command"],
-            "--allowed-tools",
+            AgentCli::Antigravity,
+            &["--model", "--", "--dangerously-skip-permissions=true"],
+            "--dangerously-skip-permissions",
         ),
         // TOML lets the key be quoted or spaced.
         (AgentCli::Codex, &["-c", "\"approval_policy\"=never"], "-c"),
@@ -384,7 +445,7 @@ fn other_flags_values_and_operands_after_a_double_dash_pass() {
         // The rest of a cluster after a flag that takes a value is its value.
         (AgentCli::Codex, &["-mgpt-5-codex"]),
         (AgentCli::Codex, &["resume", "--last"]),
-        (AgentCli::GeminiCli, &["-m", "gemini-2.5-pro", "--", "-y"]),
+        (AgentCli::Antigravity, &["--model", "gemini-2.5-pro"]),
         (AgentCli::OpenCode, &["--yolo", "-a"]),
     ];
     for (cli, args) in allowed {
@@ -750,7 +811,7 @@ fn a_claude_code_launch_names_its_conversation_with_a_validated_uuid_only() {
         );
     }
     // No other agent takes an id at launch.
-    for cli in [AgentCli::Codex, AgentCli::GeminiCli, AgentCli::OpenCode] {
+    for cli in [AgentCli::Codex, AgentCli::Antigravity, AgentCli::OpenCode] {
         let mut other = request(cli, &[]);
         other.conversation = Some(id.to_owned());
         assert_eq!(plan_of(&other), Err(LaunchError::BadConversation), "{cli}");
@@ -765,4 +826,12 @@ fn a_claude_code_launch_names_its_conversation_with_a_validated_uuid_only() {
 
 fn plan_of(request: &LaunchRequest) -> Result<(), LaunchError> {
     direct_plan("/usr/bin/agent", request).map(drop)
+}
+
+#[test]
+fn an_unverified_codex_build_does_not_recommend_upgrading_blindly() {
+    let message = LaunchError::UnsupportedCodexApproval("0.177.4".into()).to_string();
+    assert!(message.contains("0.177.4"));
+    assert!(message.contains("verified for this platform"));
+    assert!(!message.contains("updating Codex"));
 }

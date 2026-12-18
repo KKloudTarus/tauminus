@@ -184,6 +184,10 @@ describe("SettingsDialog structure", () => {
       />,
     );
     const label = "Codex launch arguments";
+    await expect
+      .element(screen.getByRole("textbox", { name: "Antigravity launch arguments" }))
+      .toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Gemini CLI launch arguments" }).query()).toBeNull();
     const field = screen.getByRole("textbox", { name: label });
     await expect.element(field).toBeDisabled();
     await userEvent.click(rowButton(label, "Override"));
@@ -1121,7 +1125,7 @@ it("reads the host agent inventory and rescans only when requested", async () =>
     />,
   );
   await expect
-    .element(screen.getByText(/^Tauminus starts an agent only when you choose it in New tab\./u))
+    .element(screen.getByText(/^Open a coding agent in a new tab and ask it to delegate work/u))
     .toBeVisible();
   await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
   // A custom command has no check, so its status source shows before any.

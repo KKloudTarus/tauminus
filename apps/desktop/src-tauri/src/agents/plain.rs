@@ -124,7 +124,7 @@ impl Start {
     async fn open(
         self,
         shells: &LocalShells,
-        preflight: &crate::preflight::PreflightState,
+        access: Option<&Arc<tauminus_app::SshHosts>>,
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         checkout: Option<tauminus_app::ports::TaskAgentPin>,
@@ -173,10 +173,8 @@ impl Start {
                 (stream, SessionMeta::local())
             }
             Self::Remote(command, staging) => {
-                let access = preflight
-                    .1
-                    .as_ref()
-                    .ok_or_else(|| launch_error("saved host access is unavailable"))?;
+                let access =
+                    access.ok_or_else(|| launch_error("saved host access is unavailable"))?;
                 let stream = access
                     .open_plain_agent(host, link, size, &command, staging.as_ref())
                     .await
@@ -185,6 +183,27 @@ impl Start {
             }
         })
     }
+}
+
+/// Use the agent launcher's quoting and lifetime rules for a reviewed worker.
+/// A worker receives neither its parent's helper grant nor an interactive shell.
+pub(crate) async fn open_worker(
+    plan: LaunchPlan,
+    host: &HostRef,
+    folder: &str,
+    shells: &LocalShells,
+    access: Option<&Arc<tauminus_app::SshHosts>>,
+    link: Option<&tauminus_app::ports::AgentLink>,
+    size: TerminalSize,
+) -> Result<tauminus_app::ports::TerminalStream, CommandError> {
+    let family = if cfg!(windows) && host == &HostRef::Local {
+        OsFamily::Windows
+    } else {
+        OsFamily::Posix
+    };
+    let launch = start_of(plan, host, family, Some(folder))?;
+    let (stream, _) = launch.open(shells, access, host, link, None, size).await?;
+    Ok(stream)
 }
 
 /// Opens a foreground agent on its own PTY. Its process belongs to this
@@ -285,6 +304,11 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         link.1.clone_from(&pin);
     }
     let mut plan = plan;
+    let bridge = if host == HostRef::Local {
+        crate::orchestra::bridge::Bridge::attach(&app, &mut plan, request.folder.as_deref()).await
+    } else {
+        None
+    };
     if let Some(pin) = &pin
         && family == OsFamily::Posix
     {
@@ -298,7 +322,14 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), pin, size)
+        .open(
+            &shells,
+            preflight.1.as_ref(),
+            &host,
+            link.as_ref(),
+            pin,
+            size,
+        )
         .await?;
     drop(selected);
     meta.agent = true;
@@ -336,6 +367,9 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         let _ = sessions.close(session);
         let _ = agents.sessions.remove(&key);
         return Err(error.into());
+    }
+    if let Some(bridge) = bridge {
+        bridge.serve(app.clone(), handle, (&key).into());
     }
     Ok(opened)
 }

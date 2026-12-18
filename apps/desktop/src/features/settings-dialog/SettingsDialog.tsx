@@ -950,10 +950,25 @@ export function SettingsDialog({
                 online={host?.ssh !== false && host?.online !== false}
               />
             )}
-            <p className="tm-set-desc tm-set-block">
-              Tauminus starts an agent only when you choose it in New tab. It never launches or
-              chains agents by itself.
-            </p>
+            <div className="tm-set-block space-y-2">
+              <p className="tm-set-desc">
+                Open a coding agent in a new tab and ask it to delegate work. In Agent runs and
+                CLIs, check CLI permissions and accounts or follow active runs.
+              </p>
+              {historyShell && (
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    leave.current?.(() => {
+                      onClose();
+                      historyShell.commands.run("agents.orchestrate");
+                    })
+                  }
+                >
+                  Agent runs and CLIs
+                </Button>
+              )}
+            </div>
             <p className="tm-set-desc">
               Restore attaches only to the original session. When it is gone, start a new one from
               New tab.
@@ -1114,7 +1129,7 @@ export function SettingsDialog({
             />
           </span>
         </div>
-        <nav ref={groupNav} className="tm-set-nav" aria-label={t("Settings groups")}>
+        <nav ref={groupNav} className="tm-set-nav tm-scroll-page" aria-label={t("Settings groups")}>
           {GROUPS.map((g) => {
             const n = views ? changedIn(g.id) : 0;
             const here = !searching && group === g.id;
@@ -1139,7 +1154,7 @@ export function SettingsDialog({
             );
           })}
         </nav>
-        <div ref={groupContent} tabIndex={-1} className="tm-set-main">
+        <div ref={groupContent} tabIndex={-1} className="tm-set-main tm-scroll-page">
           {searching && views ? (
             <output className="tm-sr">
               {shownMatches.length}{" "}

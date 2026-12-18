@@ -82,7 +82,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     host: false,
     device: true,
   },
-  ...["claude", "codex", "opencode", "gemini", "custom"].map((cli): FakeDefinition => ({
+  ...["claude", "codex", "opencode", "gemini", "agy", "custom"].map((cli): FakeDefinition => ({
     id: `agents.${cli}Args`,
     group: "agents",
     kind: { type: "text", max: 16384 },
