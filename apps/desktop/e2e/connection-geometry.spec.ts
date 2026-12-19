@@ -184,6 +184,36 @@ for (const theme of ["light", "dark"] as const) {
       await expect(dialog.getByRole("button", { name: "Save host" })).toBeInViewport({ ratio: 1 });
     });
 
+    test("the stacked form aligns its title, fields and footer at desktop size", async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await frame(page)
+        .host("dev-box")
+        .getByRole("button", { name: "Add project on dev-box" })
+        .click();
+      const dialog = page.getByRole("dialog", { name: "Add project" });
+      await settle(dialog);
+      const title = dialog.getByRole("heading", { name: "Add project" });
+      await expect(title).toHaveCSS("font-size", "16px");
+      const close = dialog.getByRole("button", { name: "Close", exact: true });
+      expect((await close.boundingBox())?.y).toBeCloseTo((await title.boundingBox())!.y, 1);
+      const foreground = await title.evaluate((el) => getComputedStyle(el).color);
+      await Promise.all(
+        ["Folder", "Name"].map(async (label) => {
+          const field = dialog.getByText(label, { exact: true });
+          await expect(field).toHaveCSS("color", foreground);
+          await expect(field).toHaveCSS("font-size", "12px");
+        }),
+      );
+      const action = dialog.getByRole("button", { name: "Add project", exact: true });
+      const { panel, overflow } = await geometry(dialog);
+      const button = (await action.boundingBox())!;
+      expect(overflow).toBe(0);
+      expect(panel.x + panel.width - button.x - button.width).toBeCloseTo(24, 1);
+      expect(panel.y + panel.height - button.y - button.height).toBeCloseTo(20, 1);
+    });
+
     test("Folder choices retain keyboard focus in forced colors", async ({ page }) => {
       await page.emulateMedia({ forcedColors: "active" });
       const sidebar = frame(page);

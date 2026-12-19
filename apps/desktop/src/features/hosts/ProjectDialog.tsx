@@ -444,7 +444,7 @@ function FolderDialog({
   return (
     <Dialog
       size="md"
-      {...(!changing && { className: "tm-form-dialog tm-project-dialog" })}
+      {...(!changing && { className: "tm-form-dialog tm-form-stacked" })}
       title={changing ? `Change path of ${changing.name}` : "Add project"}
       description={
         changing

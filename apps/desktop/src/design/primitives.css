@@ -857,7 +857,7 @@
     --tm-form-header-gap: var(--tm-space-2);
     height: clamp(640px, calc(100cqh - 80px), 646px);
   }
-  .tm-project-dialog {
+  .tm-form-stacked {
     height: clamp(625px, calc(100cqh - 95px), 646.73px);
   }
   .tm-form-dialog .tm-dialog-head {
@@ -879,10 +879,21 @@
     gap: var(--tm-space-1) 20px;
   }
   @container dialog-viewport (height >= 742px) {
-    .tm-project-dialog .tm-dialog-head {
-      padding: 20px 23px var(--tm-space-2);
+    .tm-form-stacked .tm-dialog-head {
+      align-items: flex-start;
+      padding: 20px 19px var(--tm-space-2) 23px;
     }
-    .tm-project-dialog .tm-dialog-titles {
+    .tm-form-stacked .tm-dialog-head h2 {
+      font-size: var(--tm-fs-xl);
+    }
+    .tm-form-stacked .tm-dialog-head p {
+      line-height: 1.4;
+    }
+    .tm-form-stacked label.tm-field-label {
+      font-size: var(--tm-fs-sm);
+      color: var(--tm-text);
+    }
+    .tm-form-stacked .tm-dialog-titles {
       flex-direction: column;
     }
   }
@@ -897,6 +908,11 @@
     padding: var(--tm-space-3) var(--tm-space-4);
     border: 0;
     background: transparent;
+  }
+  @container dialog-viewport (height >= 742px) {
+    .tm-form-stacked .tm-dialog-foot {
+      padding: var(--tm-space-3) 23px 19px;
+    }
   }
   .tm-form-dialog .tm-btn {
     border-radius: var(--tm-radius);
