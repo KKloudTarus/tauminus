@@ -492,6 +492,7 @@ export function HostToolsDialog({
         <div className="tm-host-tools-pick">
           <span id={`${titleId}-target`}>Target host</span>
           <HostSelect
+            context="target"
             aria-labelledby={`${titleId}-target`}
             disabled={Boolean(editing) || tunnelEditing || snippetEditing}
             value={target}

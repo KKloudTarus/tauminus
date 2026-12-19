@@ -5,8 +5,10 @@ import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { HostSelect } from "../hosts/HostSelect.tsx";
 import { cx } from "@/design/cx.ts";
+import { TextInput } from "@/design/Field.tsx";
 import { FileIcon } from "@/design/FileIcon.tsx";
 import {
+  ArrowDown,
   ArrowUp,
   ChevronRight,
   File,
@@ -99,6 +101,7 @@ export function FilePane({
   const { side, which, store } = model;
   const browsing = model.snapshot.status === "open";
   const [sort, setSort] = useState<{ key: Column; asc: boolean }>({ key: "name", asc: true });
+  const SortArrow = sort.asc ? ArrowUp : ArrowDown;
   const rows = useMemo(() => sortEntries(side.entries, sort.key, sort.asc), [side.entries, sort]);
   const [typed, setTyped] = useState<string>();
   const [edit, setEdit] = useState<FileEdit & { directory: string; originalText: string }>();
@@ -331,6 +334,7 @@ export function FilePane({
       </div>
       <div className="sftp-bar">
         <HostSelect
+          context="endpoint"
           aria-label={name + " host"}
           value={model.host}
           options={[
@@ -396,7 +400,7 @@ export function FilePane({
             ))}
           </nav>
           {/* Typing a path: hidden until focused, then it takes the crumbs' place. */}
-          <input
+          <TextInput
             className="sftp-path"
             aria-label={name + " path"}
             spellCheck={false}
@@ -412,7 +416,7 @@ export function FilePane({
           />
           <button
             type="button"
-            className="tm-icon-btn tm-icon-btn-sm"
+            className="tm-icon-btn"
             aria-label="Type a path"
             data-tip="Type a path"
             onClick={(e) =>
@@ -464,6 +468,7 @@ export function FilePane({
                 <tr>
                   {columns.map((k) => (
                     <th
+                      scope="col"
                       key={k}
                       className={"c-" + k}
                       aria-sort={sort.key === k ? (sort.asc ? "ascending" : "descending") : "none"}
@@ -473,6 +478,7 @@ export function FilePane({
                         onClick={() => setSort({ key: k, asc: sort.key === k ? !sort.asc : true })}
                       >
                         {labels[k]}
+                        {sort.key === k && <SortArrow aria-hidden size={10} className="shrink-0" />}
                       </button>
                     </th>
                   ))}

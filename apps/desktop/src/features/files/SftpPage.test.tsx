@@ -237,6 +237,12 @@ it("opens the configured local folder and requires confirmation before queuing a
   const src = view.getByRole("region", { name: "Source", exact: true });
   const dst = view.getByRole("region", { name: "Destination", exact: true });
   await expect.element(src.getByLabelText("Source path")).toHaveValue("/home/me/photos");
+  const names = src.getByRole("columnheader", { name: "Name", exact: true });
+  await expect.element(names).toHaveAttribute("aria-sort", "ascending");
+  expect(names.element().querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  await names.getByRole("button").click();
+  await expect.element(names).toHaveAttribute("aria-sort", "descending");
+  await names.getByRole("button").click();
   await dst.getByRole("button", { name: "Connect to browse" }).click();
   await src.getByLabelText("Source path").fill("/home/me");
   await userEvent.keyboard("{Enter}");
