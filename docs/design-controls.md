@@ -83,7 +83,7 @@ the caller. Verify rename and restart input at both endpoint widths.
    set of caller props. Resolve weight uses by semantic state. Route
    controls and folders through Hugeicons and move `inspector/FileIcon`'s
    fileKind and ICONS into one shared Catppuccin filename resolver.
-   Delete the old lookup and Phosphor imports, dependency and lint
+   Delete the old lookup and previous icon imports, dependency and lint
    assumptions together. Cover Files, editor tabs, Changes, SFTP,
    conflicts and preview fallbacks with the same 16 px marks. Check
    fallback, attribution, bundle contents and independent Git colors.

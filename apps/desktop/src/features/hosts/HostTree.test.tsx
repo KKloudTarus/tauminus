@@ -1088,10 +1088,10 @@ describe("HostTree marks", () => {
     );
     await show({ systems });
     await expect.poll(() => markOf("web")).toBe("Windows");
-    // db was never checked; This computer runs Linux, which has no mark.
+    // Only the local Linux fallback uses the generic Linux mark.
     expect(markOf("db")).toBeUndefined();
     expect(rowOf("db").querySelector("[data-os]")?.getAttribute("data-os")).toBe("");
-    expect(markOf("This computer")).toBeUndefined();
+    expect(markOf("This computer")).toBe("Linux");
     expect(rowOf("This computer").querySelector("[data-os]")?.getAttribute("data-os")).toBe(
       "Linux",
     );

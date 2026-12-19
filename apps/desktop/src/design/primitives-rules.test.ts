@@ -34,8 +34,8 @@ describe("icon adapter", () => {
       .filter((path) => path !== self)
       .filter(
         (path) =>
-          /from\s+["']@phosphor-icons\//u.test(read(path)) ||
-          /import\(["']@phosphor-icons\//u.test(read(path)),
+          /from\s+["']@hugeicons\//u.test(read(path)) ||
+          /import\(["']@hugeicons\//u.test(read(path)),
       )
       .map(rel);
     expect(importers).toEqual([join("design", "icons.tsx")]);
@@ -43,7 +43,7 @@ describe("icon adapter", () => {
 
   test("the lint rule forbids the package everywhere except the adapter", () => {
     const config = read(join(src, "..", "oxlint.config.ts"));
-    expect(config).toContain('group: ["@phosphor-icons/**"]');
+    expect(config).toContain('group: ["@hugeicons/**"]');
     expect(config).toMatch(
       /files: \["src\/design\/icons\.tsx"\],\s*rules: \{ "no-restricted-imports": "off" \}/u,
     );
@@ -52,17 +52,28 @@ describe("icon adapter", () => {
   test("no file requires or dynamically imports the package either", () => {
     const offenders = files(src, /\.(?:ts|tsx)$/u)
       .filter((path) => path !== self)
-      .filter((path) => /require\(\s*["']@phosphor-icons\//u.test(read(path)))
+      .filter((path) => /require\(\s*["']@hugeicons\//u.test(read(path)))
       .map(rel);
     expect(offenders).toEqual([]);
     const config = read(join(src, "..", "oxlint.config.ts"));
     expect(config).toContain('"typescript/no-require-imports": "error"');
   });
 
-  test("the check itself catches an import", () => {
-    expect(/from\s+["']@phosphor-icons\//u.test('import { X } from "@phosphor-icons/react";')).toBe(
-      true,
+  test("the adapter sticks to named Hugeicons imports and the desktop retires its old family", () => {
+    const adapter = read(join(design, "icons.tsx"));
+    expect(adapter).toMatch(/import\s*\{[\w,\s]+\}\s*from "@hugeicons\/core-free-icons"/u);
+    expect(adapter).not.toMatch(/import\s*(?:\*|\()/u);
+    const manifest = read(join(src, "..", "package.json"));
+    expect(manifest).not.toContain("@phosphor-icons/");
+    expect(read(join(src, "..", "public", "THIRD-PARTY-NOTICES.txt"))).toContain(
+      read(join(src, "..", "node_modules", "@hugeicons", "core-free-icons", "LICENSE.md")).trim(),
     );
+  });
+
+  test("the check itself catches an import", () => {
+    expect(
+      /from\s+["']@hugeicons\//u.test('import { Add01Icon } from "@hugeicons/core-free-icons";'),
+    ).toBe(true);
   });
 });
 
