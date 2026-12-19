@@ -338,7 +338,7 @@ function TreePane({
         files
           ?.closest(".inspector")
           ?.querySelector(
-            '[aria-label="Git changes"]:focus-within, [role="tab"][aria-selected="true"]:focus',
+            '[aria-label="Git changes"]:focus-within, [data-inspector-tab="changes"]:focus',
           )
       )
         files.focus();
@@ -894,6 +894,7 @@ function TreePane({
             <button
               key={t}
               role="tab"
+              data-inspector-tab={t}
               ref={t === "files" ? filesTab : undefined}
               tabIndex={tab === t ? 0 : -1}
               aria-selected={tab === t}
