@@ -613,15 +613,16 @@ export function Launcher({
   ];
   const items = taskCheckout ? agents : launcherEntries(place, shells, actions, agents);
   const showLocation = screen || taskCheckout || target.kind !== "project";
+  const locationSummary = (
+    <>
+      <strong>{place.host}</strong>
+      <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
+    </>
+  );
   const head =
     showLocation || windowsProject || explainCodex ? (
       <>
-        {showLocation && (
-          <>
-            <strong>{place.host}</strong>
-            <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
-          </>
-        )}
+        {showLocation && locationSummary}
         {windowsProject && <span>Terminals start in the host's default folder</span>}
         {explainCodex && (
           <span id={adviceId}>
@@ -676,6 +677,7 @@ export function Launcher({
       opener={at.opener}
       label={`New tab on ${place.host}`}
       head={head}
+      description={showLocation ? undefined : locationSummary}
       items={items}
       focusDisabled
       refocusOnOutside

@@ -2029,9 +2029,11 @@ describe("New tab launcher", () => {
     expect(box.top - button.bottom).toBeLessThan(8);
     expect(box.left).toBeLessThan(button.right);
     expect(menu.getAttribute("aria-label")).toBe("New tab on web");
-    // The head names the host and the folder, and describes the menu.
-    const head = document.getElementById(menu.getAttribute("aria-describedby") ?? "");
-    expect(head?.textContent).toBe("web/srv/api");
+    // A project still announces its target without a duplicate project card.
+    const target = document.getElementById(menu.getAttribute("aria-describedby") ?? "");
+    expect(target?.textContent).toBe("web/srv/api");
+    expect(menu.querySelector(".tm-menu-head")).toBeNull();
+    await expect.element(menu).toHaveAccessibleDescription(/web\s*\/srv\/api/u);
     await expect.element(newTabButton()).toHaveAttribute("aria-expanded", "true");
 
     await userEvent.keyboard("{Escape}");

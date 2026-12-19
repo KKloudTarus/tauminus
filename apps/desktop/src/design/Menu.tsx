@@ -67,6 +67,8 @@ export interface MenuProps {
   refocusOnOutside?: boolean;
   /** Shown above the items, such as where a launcher opens; it describes the menu. */
   head?: ReactNode;
+  /** Target context that should be announced without a visible heading. */
+  description?: ReactNode;
   /** `end`: `x` is the menu's right edge, for a button at the right of a bar. */
   align?: "start" | "end";
 }
@@ -102,6 +104,7 @@ export function Menu({
   refocusOnOutside = false,
   focusDisabled = false,
   head,
+  description,
   align = "start",
 }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -324,7 +327,10 @@ export function Menu({
       className={cx("tm-menu", compact && "tm-menu-compact")}
       role="menu"
       aria-label={label}
-      aria-describedby={head ? `${baseId}-head` : undefined}
+      aria-describedby={describedBy(
+        description ? `${baseId}-description` : undefined,
+        head ? `${baseId}-head` : undefined,
+      )}
       tabIndex={-1}
       // Measured at 0,0 first: a box placed at a far x would shrink to its
       // minimum width and be clamped using that width.
@@ -332,6 +338,11 @@ export function Menu({
       {...{ [LAYER_ATTR]: "" }}
       onKeyDown={onKeyDown}
     >
+      {description ? (
+        <div id={`${baseId}-description`} className="tm-sr">
+          {description}
+        </div>
+      ) : null}
       {head ? (
         <div id={`${baseId}-head`} role="presentation" className="tm-menu-head">
           {head}
