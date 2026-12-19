@@ -16,7 +16,7 @@ export const TOOLTIP_LEAVE_MS = 150;
 interface Tip {
   text: string;
   kbd: string | undefined;
-  preferAbove: boolean;
+  side: string | undefined;
   /** The anchor's box, read when the tooltip was scheduled. */
   left: number;
   right: number;
@@ -95,6 +95,7 @@ export function TooltipLayer() {
     let armed = false;
     // True while a tooltip is on screen: Escape then belongs to the tooltip.
     let visible = false;
+    let owner: HTMLElement | undefined;
     // Only explicit help buttons keep their explanation open after activation.
     let pinned: HTMLElement | null = null;
     let focusedHelp: { anchor: HTMLElement; update: () => void } | undefined;
@@ -106,11 +107,14 @@ export function TooltipLayer() {
       pinned = null;
       armed = false;
       visible = false;
+      owner = undefined;
       clearTimeout(timer);
       clearTimeout(leave);
       setTip(null);
     };
     const show = (el: HTMLElement, delay: number) => {
+      if (visible && owner !== el) hide();
+      owner = el;
       clearTimeout(timer);
       clearTimeout(leave);
       armed = true;
@@ -121,12 +125,13 @@ export function TooltipLayer() {
           return;
         }
         // A stacked group can keep the tooltip clear of all its buttons.
-        const r = (el.closest("[data-tip-bounds]") ?? el).getBoundingClientRect();
+        const anchor = el.closest<HTMLElement>("[data-tip-side]");
+        const r = (el.closest("[data-tip-bounds]") ?? anchor ?? el).getBoundingClientRect();
         visible = true;
         setTip({
           text,
           kbd: el.dataset["kbd"],
-          preferAbove: el.dataset["tipSide"] === "top",
+          side: anchor?.dataset["tipSide"],
           left: r.left,
           right: r.right,
           top: r.top,
@@ -266,16 +271,21 @@ export function TooltipLayer() {
     if (!tip || !el) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
+    if (tip.side === "right" && tip.right + 6 + w <= window.innerWidth - 8) {
+      el.style.left = `${tip.right + 6}px`;
+      el.style.top = `${clampAxis((tip.top + tip.bottom - h) / 2, h, window.innerHeight)}px`;
+      return;
+    }
     const above = tip.top - 6 - h;
     const below = tip.bottom + 6;
-    const useAbove = above >= 8 && (tip.preferAbove || below + h + 8 > window.innerHeight);
+    const useAbove = above >= 8 && (tip.side === "top" || below + h + 8 > window.innerHeight);
     el.style.left = `${clampAxis((tip.left + tip.right) / 2 - w / 2, w, window.innerWidth)}px`;
     el.style.top = `${clampAxis(useAbove ? above : below, h, window.innerHeight)}px`;
   }, [tip]);
 
   if (!tip) return null;
   return createPortal(
-    <div ref={box} className="tm-tooltip" role="tooltip">
+    <div ref={box} className="tm-tooltip" data-side={tip.side} role="tooltip">
       {tip.text}
       {tip.kbd ? <kbd className="tm-keycap">{tip.kbd}</kbd> : null}
     </div>,

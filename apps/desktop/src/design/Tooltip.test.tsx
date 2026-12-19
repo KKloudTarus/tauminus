@@ -65,6 +65,35 @@ describe("Tooltip", () => {
     expect(TOOLTIP_DELAY_MS).toBe(800);
   });
 
+  it("places row help to the right and clears stale identity on retarget or scroll", async () => {
+    const screen = await render(
+      <>
+        <TooltipLayer />
+        <button data-tip-side="right" data-tip="First session">
+          First
+        </button>
+        <br />
+        <button data-tip-side="right" data-tip="Second session">
+          Second
+        </button>
+      </>,
+    );
+    const first = screen.getByRole("button", { name: "First" });
+    const second = screen.getByRole("button", { name: "Second" });
+    await settle();
+    await userEvent.hover(first);
+    await shownAfter();
+    expect(parseFloat(tip()!.style.left)).toBeGreaterThan(
+      first.element().getBoundingClientRect().right,
+    );
+    await userEvent.hover(second);
+    await expect.poll(tip).toBeNull();
+    await shownAfter();
+    expect(tip()?.textContent).toBe("Second session");
+    window.dispatchEvent(new Event("scroll"));
+    await expect.poll(tip).toBeNull();
+  });
+
   it("cancels pending hover help when the pointer leaves the window", async () => {
     const screen = await render(<Page />);
     await settle();
