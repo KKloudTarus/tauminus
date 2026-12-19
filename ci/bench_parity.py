@@ -122,6 +122,7 @@ def compare(data, baseline_sha, candidate_sha):
                     require(values.keys() == metrics.keys(), f"{where}: metric mismatch {metrics.keys() ^ values.keys()}")
                     for key, value in values.items():
                         require(type(value) in (int, Decimal) and Decimal(value).is_finite() and value >= 0
+                                and (name != "bundle" or (value > 0 and value == Decimal(value).to_integral_value()))
                                 and (value > 0 or metrics[key][0] not in ("fps", "bytes/s")),
                                 f"{where}: invalid {key}")
                     for prefix in ("input", "key"):

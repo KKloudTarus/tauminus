@@ -141,6 +141,14 @@ class Parity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metric mismatch"):
             self.failures()
 
+    def test_bundle_sizes_are_positive_whole_bytes(self):
+        values = self.data["platforms"]["Windows"]["bundle"]["pairs"][0][1]["values"]
+        for key, value in (("startupJs", 0), ("release", 0), ("startupGzip", Decimal("0.5"))):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "invalid " + key):
+                values[key] = value
+                self.failures()
+            values[key] = 1
+
     def test_bad_samples(self):
         for value in (False, -1, None, "1", Decimal("NaN"), Decimal("Infinity")):
             self.pairs[0][0]["values"]["fps"] = value
