@@ -57,7 +57,7 @@ and fish. The "Install Linux system libraries" step of
 
 ```sh
 pnpm install
-pnpm exec playwright install chromium   # once, for the browser tests
+pnpm --filter @tauminus/desktop exec playwright install chromium   # once, for the browser tests
 pnpm dev                                # run the app with hot reload
 pnpm build                              # build the installers for this platform
 ```
