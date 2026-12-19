@@ -81,7 +81,7 @@ const findHere: MakeRunner = (reply) => {
   };
 };
 
-function setup(hosts = fakeHosts(), folders: string[] = []) {
+function setup(hosts = fakeHosts(), folders: string[] = [], renderer: "dom" | "auto" = "auto") {
   const projects = fakeProjects({
     home: "/home/me",
     folders: [{ host: null, path: "/home/me" }, ...folders.map((path) => ({ host: null, path }))],
@@ -89,6 +89,7 @@ function setup(hosts = fakeHosts(), folders: string[] = []) {
   const sessions = recording(fakeSessionsOver(projects));
   const app = new Workbench({
     sessions: sessions.client,
+    renderer,
     projects,
     hosts,
     vault: fakeVault(),
@@ -103,8 +104,8 @@ function setup(hosts = fakeHosts(), folders: string[] = []) {
 }
 
 /** The app with one terminal tab in Home, shown in a 1400 by 700 px window. */
-async function opened() {
-  const made = setup();
+async function opened(renderer: "dom" | "auto" = "auto") {
+  const made = setup(undefined, [], renderer);
   await made.app.projects.load();
   const home = made.app.projects.getSnapshot().projects.find((p) => p.id === "home");
   if (!home) throw new Error("no Home");
@@ -671,8 +672,8 @@ describe("the look of a split", () => {
 });
 
 describe("separators", () => {
-  it("keeps the last rendered prompt through a split grid resize until repaint", async () => {
-    const { app, sessions } = await opened();
+  it("keeps the last rendered DOM prompt through a split grid resize until repaint", async () => {
+    const { app, sessions } = await opened("dom");
     await split(app, "row");
     const id = paneIds(tab(app).root)[0]!;
     const term = app.workspace.terminal(id)!.terminal;
