@@ -151,12 +151,20 @@ export function TooltipLayer() {
         if (el.matches(":focus-visible:is([data-tip-toggle], [data-reason-tip])")) {
           focusedHelp = { anchor: el, update };
         }
-        if (!el.hasAttribute("data-tip-toggle")) return;
+        const reason = el.hasAttribute("data-reason-tip");
+        if (!reason && !el.hasAttribute("data-tip-toggle")) return;
         changes = new MutationObserver((records) => {
-          if (!el.isConnected || !el.dataset["tip"]) hide();
+          if (
+            !el.isConnected ||
+            (reason ? !el.hasAttribute("data-reason-tip") : !el.dataset["tip"])
+          )
+            hide();
           else if (records.some((record) => record.type === "attributes")) update();
         });
-        changes.observe(el, { attributes: true, attributeFilter: ["data-tip"] });
+        changes.observe(el, {
+          attributes: true,
+          attributeFilter: reason ? ["data-reason", "data-reason-tip"] : ["data-tip"],
+        });
         // A refresh may replace the trigger or its container. Observe direct
         // children only, so output in an unrelated terminal is ignored.
         for (let parent = el.parentElement; parent; parent = parent.parentElement) {
