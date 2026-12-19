@@ -53,15 +53,15 @@ async function check(page: Page, surface: keyof typeof probes) {
   }, surface);
   // Keep the full precision, including budget misses, outside the measured window.
   await writeFile(test.info().outputPath(surface + ".json"), JSON.stringify(results));
-  expect(results.map(({ key, samples }) => [key, samples.length])).toEqual(
-    Object.entries(sampleCounts[surface]),
-  );
   for (const { name, value, under, samples } of results) {
     expect(samples.every((sample) => Number.isFinite(sample) && sample >= 0)).toBe(true);
     // oxlint-disable-next-line no-console -- The CI log is the measured budget report.
     console.log(name + ": " + value.toFixed(2) + " (budget < " + under + ")");
     expect.soft(value, name).toBeLessThan(under);
   }
+  expect(results.map(({ key, samples }) => [key, samples.length])).toEqual(
+    Object.entries(sampleCounts[surface]),
+  );
 }
 
 test("host search and scrolling with 10,000 hosts and 2,000 projects", async ({ page }) => {

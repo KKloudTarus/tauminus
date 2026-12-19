@@ -154,7 +154,7 @@ export async function agents() {
   const samples: number[] = [];
   const order = new Map(keys.map((key, i) => [key.runtimeId, i]));
   let unstable = false;
-  const observer = new MutationObserver(() => {
+  const groupedRows = () => {
     const groups = new Map<string, Element[]>();
     let current: Element[] = [];
     for (const item of region.querySelectorAll('h3[id^="agents-group-"], [data-flyout-row]')) {
@@ -163,6 +163,10 @@ export async function agents() {
         groups.set(item.id, current);
       } else current.push(item);
     }
+    return groups;
+  };
+  const observer = new MutationObserver(() => {
+    const groups = groupedRows();
     const count = groups.get("agents-group-progress")?.length ?? 0;
     const now = performance.now();
     while (samples.length < count) {
@@ -202,9 +206,31 @@ export async function agents() {
   } finally {
     observer.disconnect();
   }
+  // Keep the common measurement when this probe runs on pre-toggle main.
+  // lists.perf.ts writes the raw result and fails the missing sample count.
+  const regroup = metric(
+    "regroupP95",
+    "agent regroup p95 (ms)",
+    summarize(samples).p95,
+    16,
+    samples,
+  );
+  if (!region.querySelector('button[aria-label="Group agents by host"]')) return [regroup];
   const orderedLabels = () =>
     labels().toSorted((a, b) => (a === b ? 0 : (a ?? "") < (b ?? "") ? -1 : 1));
   const expected = orderedLabels();
+  const membership = () =>
+    Array.from(groupedRows(), ([id, rows]) => {
+      const heading = element("#" + id, region);
+      const count = "(" + String(rows.length) + ")";
+      if (
+        !heading.textContent?.endsWith(count) ||
+        !heading.getAttribute("aria-label")?.endsWith(count)
+      )
+        throw new Error("Incorrect agent group count for " + id);
+      return [id, rows.map((row) => row.getAttribute("aria-label"))] as const;
+    });
+  const byStatus = JSON.stringify(membership());
   const toggles: number[] = [];
   for (let i = 0; i < 50; i++) {
     const byHost = i % 2 === 0;
@@ -220,6 +246,15 @@ export async function agents() {
     );
     element("[data-flyout-row]", region).getBoundingClientRect();
     toggles.push(performance.now() - start);
+    const groups = membership();
+    if (
+      byHost
+        ? groups.length !== 1 ||
+          groups[0]?.[0] !== "agents-group-local" ||
+          groups[0][1].length !== keys.length
+        : JSON.stringify(groups) !== byStatus
+    )
+      throw new Error("Changing grouping changed group membership or status order");
     const actual = orderedLabels();
     if (
       actual.length !== expected.length ||
@@ -228,7 +263,7 @@ export async function agents() {
       throw new Error("Changing grouping lost a session or changed its status");
   }
   return [
-    metric("regroupP95", "agent regroup p95 (ms)", summarize(samples).p95, 16, samples),
+    regroup,
     metric("toggleP95", "agent status/host toggle p95 (ms)", summarize(toggles).p95, 16, toggles),
   ];
 }

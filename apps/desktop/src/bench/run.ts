@@ -34,7 +34,14 @@ import { calibrateBenchmarkEcho } from "@/ipc/sessions.ts";
 import { FrameCounter, type Summary, summarizeProbes, toHex } from "./stats.ts";
 import "./spinner.css";
 
+type FloodPane = Pick<TerminalController, "outputSeen" | "rendererKind">;
+
 interface ScenarioResult {
+  floodPanes?: {
+    parsedBytes: number;
+    rendererStart: FloodPane["rendererKind"];
+    rendererEnd: FloodPane["rendererKind"];
+  }[];
   name: string;
   startedAt: number;
   endedAt: number;
@@ -314,6 +321,7 @@ export async function scenario(
   done: (() => boolean) | readonly Pick<TerminalController, "terminal">[],
   timeoutMs: number,
   captureCoverage = false,
+  floodPanes: readonly FloodPane[] = [],
 ): Promise<ScenarioResult> {
   const clockStart = await calibrate(quiet);
   const counter = new FrameCounter();
@@ -328,6 +336,15 @@ export async function scenario(
   const firstFrame = await new Promise<number>((resolve) =>
     requestAnimationFrame((at) => resolve(tick(at))),
   );
+  const initial = floodPanes.map(({ outputSeen, rendererKind }) => ({ outputSeen, rendererKind }));
+  let measured: ScenarioResult["floodPanes"];
+  const measureOutput = () => {
+    measured = floodPanes.map(({ outputSeen, rendererKind }, i) => ({
+      parsedBytes: outputSeen - initial[i]!.outputSeen,
+      rendererStart: initial[i]!.rendererKind,
+      rendererEnd: rendererKind,
+    }));
+  };
   let lastDelivered = firstFrame;
   let finishAfterPaint: ((at: number) => void) | undefined;
   const frame = (displayAt: number) => {
@@ -355,6 +372,8 @@ export async function scenario(
     if (captureCoverage) {
       cancelAnimationFrame(pendingFrame);
       counter.finish(workFinished);
+      // Completion may precede the outstanding input probe by hundreds of ms.
+      measureOutput();
     }
   };
   const complete = () => {
@@ -390,6 +409,7 @@ export async function scenario(
       end = await new Promise<number>((resolve) => {
         finishAfterPaint = resolve;
       });
+      measureOutput();
     }
   } finally {
     cancelAnimationFrame(pendingFrame);
@@ -418,6 +438,7 @@ export async function scenario(
     frames: counter.frames,
     droppedShare: counter.droppedShare,
     maxGapMs: counter.maxGapMs,
+    ...(measured?.length && { floodPanes: measured }),
     latencyMs,
     completed,
     ...(captureCoverage && {
@@ -679,6 +700,7 @@ async function measure(
           floods,
           120_000,
           true,
+          floods,
         ),
       () => mixedFlooding(floods),
     );
@@ -738,6 +760,8 @@ async function measure(
       () => type(floods[0]!, "xtask flood text 500 plain"),
       () => floodFinished(floods[0]!, "plain"),
       900_000,
+      false,
+      [floods[0]!],
     ),
   );
   const textSeconds = /flood-done plain ([\d.]+)/.exec(tail(floods[0]!))?.[1];
@@ -761,6 +785,8 @@ async function measure(
         () => type(floods[0]!, "xtask flood text 500 spinner"),
         () => floodFinished(floods[0]!, "spinner"),
         900_000,
+        false,
+        [floods[0]!],
       ),
     );
   });
@@ -778,6 +804,8 @@ async function measure(
         },
         () => floods.every((pane) => floodFinished(pane, marker)),
         120_000,
+        false,
+        floods,
       ),
     );
     note(quiet, `yes round ${round} done: ${JSON.stringify(results.at(-1))}`);

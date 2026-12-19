@@ -17,7 +17,7 @@ gap on the issue. A status update cannot stand in for a grouping change.
 ### Collection protocol
 
 On each OS, pin one machine, toolchain, WebView, actual renderer, GPU, power
-mode, 60 Hz refresh, scale, 1440 ? 900 CSS px window, light theme, input
+mode, 60 Hz refresh, scale, 1440 by 900 CSS px window, light theme, input
 dataset, cache protocol and background load. Record actual values and the
 commands with each trace. Keep separate batches for other configurations.
 Run ten pairs per workload, alternating baseline first on odd pairs and
@@ -72,6 +72,13 @@ harness setup and timing windows below.
   Retain every genuine budget failure, including inherited failures.
 
 ### Production list evidence
+
+Keep the existing 1200 by 760 list suite. For the additional frozen light
+1440 by 900 batch set both `TAUMINUS_LIST_BENCH=1` and
+`TAUMINUS_LIST_PARITY=1`. Apply the
+same Playwright config, list test and fixture to both trees. On builds
+without a grouping toggle, retain the measured status burst and require
+the missing toggle count to fail the test.
 
 Run the desktop list harness with a fresh Playwright `--output` directory per
 revision and pair. Each test writes its surface JSON before checking the
@@ -158,15 +165,20 @@ Set the expected SHAs independently from the frozen revision or merge
 base and the integrated Git revision. The JSON root has `baseline` and `candidate` (full lowercase commit hashes)
 and `platforms`, keyed by Linux, Windows and macOS. Each platform maps every
 workload returned by [workloads](../ci/bench_parity.py) to an object with
-`pins` (nonempty strings for every key in `PINS`) and `pairs`. Keep one machine identifier
-per OS across all workloads. Use `cold` and `warm` for `cacheProtocol` on
+`pins` (nonempty strings for every key in `PINS`) and `pairs`. Use `60`, `1440x900` and `light` for
+refresh, geometry and theme. Keep machine identifier, toolchain, GPU,
+power and scale fixed per OS across workloads. Use the sum of the
+`floodPanes[].parsedBytes` deltas divided by the scenario duration in
+seconds for `pty`. Check the number of panes, positive deltas and unchanged
+renderer against the runtime evidence. For plain text also compare
+`producer` as 500 MiB divided by `textSeconds`, in bytes per second. Use `cold` and `warm` for `cacheProtocol` on
 the corresponding startup workloads and describe the cache preparation
 for each other workload. Each pair
 contains two run objects in execution order. Each run supplies its `sha`,
 observed `pins`, unique `evidence` path, `valid` (sample quality),
 `checksPassed` (all source gates including integrity) and `values` keyed
 by the exact metric names. Use unrounded JSON numbers in the indicated
-units, including percentages on a 0?100 scale for drops. Never substitute
+units, including percentages on a 0 to 100 scale for drops. Never substitute
 zero for missing data. See the [synthetic fixture](../ci/bench_parity_test.py)
 for the complete structure.
 

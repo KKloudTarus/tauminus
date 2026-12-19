@@ -11,7 +11,7 @@ import sys
 from decimal import Decimal, Inexact, localcontext
 from statistics import median
 
-from bench_summary import BLANK, IDLE, ROUNDS, SCENARIOS
+from bench_summary import BLANK, IDLE, ROUNDS, SCENARIOS, TEXT
 
 PLATFORMS = ("Linux", "Windows", "macOS")
 PINS = "machine toolchain webview renderer gpu power refresh scale geometry theme dataset cacheProtocol load probes".split()
@@ -60,6 +60,8 @@ def workloads(platform):
                    "webBefore": SIZE, "peakWeb": SIZE, "webAfter": SIZE, "webSettleBand": SIZE}
         if name not in (BLANK, IDLE):
             metrics.update(inputP50=MS, inputP95=MS, inputP99=INPUT, inputMax=MS, pty=RATE)
+        if name == TEXT:
+            metrics["producer"] = RATE
         if name in ROUNDS[1:]:
             metrics["settledChange"] = ("bytes", "<=", 50 * 1024 * 1024)
         rules[name] = metrics
@@ -89,7 +91,7 @@ def compare(data, baseline_sha, candidate_sha):
     for platform, batches in platforms.items():
         rules = workloads(platform)
         require(batches.keys() == rules.keys(), f"{platform}: workload mismatch {rules.keys() ^ batches.keys()}")
-        machine = batches["cold"]["pins"]["machine"]
+        reference = batches["cold"]["pins"]
         for name, metrics in rules.items():
             batch = batches[name]
             label = f"{platform}/{name}"
@@ -97,7 +99,10 @@ def compare(data, baseline_sha, candidate_sha):
             require(type(pairs) is list and len(pairs) >= 10, f"{label}: need at least ten pairs")
             pins = batch["pins"]
             require(all(type(pins[k]) is str and pins[k].strip() for k in PINS), f"{label}: missing pin")
-            require(pins["machine"] == machine, f"{label}: machine changed")
+            for key in ("machine", "toolchain", "gpu", "power", "scale"):
+                require(pins[key] == reference[key], f"{label}: {key} changed")
+            for key, expected in (("refresh", "60"), ("geometry", "1440x900"), ("theme", "light")):
+                require(pins[key] == expected, f"{label}: unexpected {key}")
             if name in ("cold", "warm"):
                 require(pins["cacheProtocol"] == name, f"{label}: wrong cache protocol")
             samples = {sha: [] for sha in revisions}
@@ -119,6 +124,14 @@ def compare(data, baseline_sha, candidate_sha):
                         require(type(value) in (int, Decimal) and Decimal(value).is_finite() and value >= 0
                                 and (value > 0 or metrics[key][0] not in ("fps", "bytes/s")),
                                 f"{where}: invalid {key}")
+                    for prefix in ("input", "key"):
+                        if prefix + "P50" in values:
+                            times = [values[prefix + k] for k in ("P50", "P95", "P99", "Max")]
+                            require(times == sorted(times), f"{where}: inconsistent {prefix} percentiles")
+                    for key in ("idleApp", "idleWeb", "idleTotal", "peakApp", "peakWeb", "peakTotal",
+                                "webBefore", "webAfter", "appBefore", "appAfter", "backendPeak", "webPeak"):
+                        if key in values:
+                            require(values[key] > 0, f"{where}: invalid {key}")
                     if name == "mixed":
                         drops = ("gapDrop", "lostDrop", "emptyDrop", "stalledDrop")
                         require(values["droppedShare"] == max(values[k] for k in drops),

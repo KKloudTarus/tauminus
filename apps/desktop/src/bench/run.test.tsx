@@ -574,15 +574,22 @@ it("records when the quiet pane receives each input throughout a mixed scenario"
       output(pane, "\b \b");
     }
   });
+  const flood = { outputSeen: 123, rendererKind: "dom" as const };
   const result = await scenario(
     "probe coverage",
     pane,
     undefined,
-    () => {},
+    () => {
+      flood.outputSeen += 456;
+    },
     () => at.length === 3,
     8000,
     true,
+    [flood],
   );
+  expect(result.floodPanes).toEqual([
+    { parsedBytes: 456, rendererStart: "dom", rendererEnd: "dom" },
+  ]);
   const coverage = result.coverage!;
   expect(result.completed).toBe(true);
   expect(coverage.observedInputs).toBe(3);

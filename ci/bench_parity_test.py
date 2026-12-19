@@ -16,9 +16,12 @@ def fixture():
         batches = platforms[platform] = {}
         for name, metrics in workloads(platform).items():
             pins = dict.fromkeys(PINS, "fixed")
+            pins.update(refresh="60", geometry="1440x900", theme="light")
             pins["cacheProtocol"] = name if name in ("cold", "warm") else "fixed"
             values = {k: 60 if rule[0] == "fps" else 0 if rule[0] == "%" else 1
                       for k, rule in metrics.items()}
+            if "inputP99" in values:
+                values.update(inputP50=Decimal("0.25"), inputP95=Decimal("0.5"), inputMax=60)
             pairs = []
             for i in range(10):
                 pair = [dict(sha=sha, pins=pins, valid=True, checksPassed=True,
@@ -44,7 +47,7 @@ class Parity(unittest.TestCase):
 
     def test_one_regression_cannot_be_offset(self):
         for i, pair in enumerate(self.pairs):
-            pair[1 - i % 2]["values"].update(fps=61, inputP95=Decimal("1.00000000000000000000000000001"))
+            pair[1 - i % 2]["values"].update(fps=61, inputP95=Decimal("0.50000000000000000000000000001"))
         failure, = self.failures()
         self.assertEqual(failure["metric"], "inputP95")
         self.assertEqual(failure["delta"], Decimal("1e-29"))
@@ -108,6 +111,25 @@ class Parity(unittest.TestCase):
                 for run in pair:
                     run["values"]["drop"] = 1
         self.assertEqual([row["platform"] for row in self.failures()], ["Linux", "Windows"])
+
+    def test_producer_is_independent_of_parsed_throughput(self):
+        batch = self.data["platforms"]["Windows"]["text 500 MiB in one pane"]
+        for index, pair in enumerate(batch["pairs"]):
+            pair[1 - index % 2]["values"].update(pty=2, producer=Decimal("0.9"))
+        failure, = self.failures()
+        self.assertEqual(failure["metric"], "producer")
+
+    def test_bad_measurements_and_pins(self):
+        for key, value in (("idleWeb", 0), ("inputP99", 0)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                data = fixture()
+                data["platforms"]["Windows"]["mixed"]["pairs"][0][0]["values"][key] = value
+                list(compare(data, BASE, HEAD))
+        for key in ("toolchain", "power", "refresh", "theme", "geometry"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                data = fixture()
+                data["platforms"]["Windows"]["mixed"]["pins"][key] = "different"
+                list(compare(data, BASE, HEAD))
 
     def test_missing_pair(self):
         self.pairs.pop()
