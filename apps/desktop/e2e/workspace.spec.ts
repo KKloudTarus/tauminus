@@ -146,6 +146,7 @@ test("splits a plain agent into an ordinary shell without restarting the agent",
   await expect(ui.screenOf(sibling)).toContainText("sibling-ready");
   await expect(ui.screenOf(agent)).not.toContainText("sibling-ready");
 
+  await sibling.hover();
   await sibling.getByRole("button", { name: "Close pane" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("This is a local shell. Closing the pane ends its process.");

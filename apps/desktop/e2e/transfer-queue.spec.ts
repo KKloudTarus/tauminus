@@ -11,6 +11,10 @@ test("the status bar reopens running SFTP work and reveals the completed destina
   await page.goto("/");
   const ui = frame(page);
   await ui.addHost({ name: "db", address: "db.internal" });
+  // Dismiss the saved-host notice before the frozen transfer clock can keep it over Resume.
+  const saved = page.getByRole("region", { name: "Notifications" }).getByRole("status");
+  await expect(saved).toContainText("Saved db");
+  await saved.getByRole("button", { name: "Dismiss" }).click();
   await ui.hostAction("db", "Files");
   const tools = page.getByRole("dialog", { name: "Host tools" });
   const source = tools.getByRole("region", { name: "Source", exact: true });
