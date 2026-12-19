@@ -752,6 +752,20 @@ describe("Inspector filter index scale", () => {
     expect(visited).toBeLessThanOrEqual(2);
     expect(rows.map((r) => r.path)).toEqual(["d300", "d300/gamma-300.txt"]);
   });
+  it("matches ASCII and Unicode substrings across index key boundaries", () => {
+    const names = ["File-001.txt", "FILE-002.Đỗ", "📄file-003", "Đỗ-file", ".file-004"];
+    const entries = names.map((name) => entry(name));
+    const folders = new Map([["", { entries, state: "ready" as const }]]);
+    const index = createTreeIndex(folders, []);
+    for (const query of ["F", "LE", "e-0", "file", "FILE-00", "📄fi", "02.đỗ", "Đỗ-file"]) {
+      const rows = flatten(folders, new Set(), false, query, index);
+      expect(rows.map((row) => row.path)).toEqual(
+        names.filter(
+          (name) => !name.startsWith(".") && name.toLowerCase().includes(query.toLowerCase()),
+        ),
+      );
+    }
+  });
   it("keeps the incremental gram index equal to a fresh one as listings change", () => {
     const first = manyFolders(8);
     const before = createTreeIndex(first, []);

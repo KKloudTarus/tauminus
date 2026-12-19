@@ -833,6 +833,7 @@ function TreePane({
         ? focusPath
         : rows[start]?.path;
   const errors = useMemo(() => {
+    if (![...state.folders.values()].some((folder) => folder.state === "failed")) return [];
     const paths = ["", ...rows.map((row) => row.path)];
     return paths.flatMap((failedPath) => {
       const folder = state.folders.get(failedPath);
