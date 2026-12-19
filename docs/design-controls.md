@@ -1,0 +1,96 @@
+# Desktop control ownership and migration
+
+This is the W00 review map for [#1013](https://github.com/KKloudTarus/tauminus/issues/1013)
+on `94b6def6afbbeca9811d505b7056a967562864e6`. See the [design standard](design.md)
+and [proposed boundary decision](adr/0050-desktop-controls.md). The contracts
+below describe source inspection. The migration and evidence columns are
+open work. Architecture review, measured baseline and caller reconciliation
+are required before migration. No visual or runtime approval is implied.
+
+## Follow a change from caller to owner
+
+Paths start in [desktop source](../apps/desktop/src). Feature paths below
+omit `features/`. The [design directory](../apps/desktop/src/design) owns
+the controls. Import through [the public exports](../apps/desktop/src/design/index.ts)
+or the indicated source module for symbols outside that list. Treat local
+helpers as private. The examples identify regression routes. Use the W11
+source inventory for the complete caller list, including phone consumers.
+Record each caller's replacement, deletion or reviewed exception in its PR.
+
+| Owner and source | Existing inputs and behavior to preserve | Representative callers and checks |
+| --- | --- | --- |
+| W01 foundations, `tokens.css`, `primitives.css`, `phone.css` | Theme values, type, density, radius, elevation, status, motion, focus and coarse targets. Change defaults centrally. | Settings theme switch and phone host actions. Run `design-rules.test.ts`, `primitives-rules.test.ts` and contrast checks in both themes. |
+| W01 Button, IconButton, direct Spinner in `Button.tsx` | Native button props and ref, md/sm, icon, kbd, disabled and reason. Button defaults to secondary, also primary/danger/ghost. Busy suppresses activation, sets aria-busy and replaces the icon. IconButton requires label and icon, supports ghost/danger and pressed. Spinner takes className. | `vault/KeysPage` submit, `workspace/TabStrip` actions, `hosts/HostTree` progress. Run `Button.test.tsx`. Verify disabled reasons, repeat clicks and a readable saving label with reduced motion. |
+| W01 Field, TextInput, direct Textarea in `Field.tsx` | Field takes label, hint, error and a render function. Spread its id, aria-describedby and aria-invalid onto the actual control. Error is an alert. Native input and textarea forward props and ref, defaulting to text and three rows respectively. | `hosts/AddHostDialog`, `settings-dialog/SettingRow`, `inspector/GitDiffTab`. Verify a focused invalid port, numeric input and multiline editing. |
+| W01 Checkbox, Radio, RadioGroup, Switch in `Controls.tsx` | Native labeled choices with disabled reason. Checkbox also supports indeterminate. RadioGroup supplies a label and children, radios share a name. Switch takes checked, onChange(boolean), label or aria-label and optional id, disabled and reason. Space and Enter toggle. | `hosts/AddHostEnvironment`, `files/TransferConflicts`, `settings-dialog/SettingRow`. Run `Controls.test.tsx` including disabled input. |
+| W01 Select in `Select.tsx` | Controlled string or undefined, onChange(string), options with value, label, searchLabel, disabled and reason. Preserve placeholder, describeValue, trigger naming, invalid and description props. Keep active option separate from committed value. | `hosts/AddHostDialog`, `vault/KeysPage`, `files/SftpPane`. Run `Select.test.tsx` and `typeahead.test.ts`. Check portal placement, arrow navigation, Escape and unavailable options. |
+| W01 Pill in `Pill.tsx` | Children, icon and tone neutral/ok/warn/err/prod/busy. Keep a readable label independent of color. | `hosts/HostTree` and `mobile/PhoneHostCards`. Check unknown, warning and production states. |
+| W01 Dialog in `Dialog.tsx`, W08 sizing | sm/md/lg/palette, center/top anchor, title or label, description, children, footer, bare and destructive modes. Preserve onClose, dirty, dismissBlocked, leaveRef, returnFocusRef, portalRoot, onOpenerDoubleClick, compact and Back callbacks, label and block reason. | `hosts/AddHostDialog` and `settings-dialog/SettingsDialog`. Run `Dialog.test.tsx` and `focus.test.tsx`. Check blocked close, nested confirmation, focus return and small screens. |
+| W02 Sheet in `Sheet.tsx` | Left/right/bottom, label, children and onClose. Keep overlay dismissal independent of persisted sidebar state. | `app/Frame`, `app/ResponsiveFrame`, `agents/PhoneAgentRow`. Check touch dismissal and restored focus. |
+| W01 Menu and useMenu in `Menu.tsx` | Label, x/y, opener, onClose(refocus), focusDisabled, refocusOnOutside, headings, separators and items with icon, label, run, reason, hint, descriptionId, danger, expanded, toggled or checked. Use triggerProps for rows and buttonProps for buttons. | `hosts/HostTree`, `workspace/TabStrip`. Open with Shift+F10 or the menu button, pass at.opener and close(true) on Escape. Check actual focus after dismissal in `Menu.test.tsx` and the host tree. |
+| W06 TooltipLayer in `Tooltip.tsx` | Document-level data-tip, data-reason, data-kbd and icon button accessible name fallback. | `app/Root` mounts once. Update `Tooltip.test.tsx` from 350 to 800 ms hover. Verify exit cancellation, immediate keyboard help and first Escape inside a popup. |
+| W01 ToastProvider and useToast in `Toast.tsx` | Message, kind info/ok/error, optional duration and action with label/run. Hover or focus pauses dismissal. Errors persist by default. | `app/Root`. Verify error recovery with the real operation's result. A notification alone cannot demonstrate success. |
+| W05/W06 direct WindowedRows in `WindowedRows.tsx` | rows, scroller, estimatedRowHeight, activeIndex and renderRow. Retain focused controls and active selection when windowing. | `inspector/ChangesPanel` and `app/Palette`. Check keyboard selection through scrolling and rerun both list budgets after density changes. |
+| W01 direct `icons.tsx`, `BrandMark.tsx`, `brand.ts` | Semantic exports default to 16 px and aria-hidden. BrandMark takes mark and size. AgentIcon and ShellIcon resolve agent or name with fallback. | `workspace/TabStrip` imports IconProps. `agents/AgentsRegion`, `hosts/HostToolsDialog` and `app/PhoneFrame` request weights. Check active, favorite, unknown and branded states and `brand.test.ts`. |
+
+## Migration and removal ledger
+
+1. **W00 before W01.** Review the proposed dependency direction and API
+   impact with architecture owners. Reconcile [#1012](https://github.com/KKloudTarus/tauminus/pull/1012)
+   against `Controls.tsx`, `Controls.test.tsx`, `brand.ts`, `brand.test.ts`
+   and `primitives.css` at integration. Rerun shared tests and regenerate
+   callers after either branch lands. W11 records ownership and W12 checks
+   imports, cycles, production reachability and rule failures throughout.
+2. **W01 fields and choices.** Move the Settings treatment into the shared
+   input and select rules. Remove competing focus borders in
+   `primitives.css`, `.tm-set-search` in `settings-dialog/settings-dialog.css`
+   and `.tm-tunnel-form` in `forwards/tunnels.css`. Preserve container
+   widths. For one field change compare computed fill, caret, keyboard
+   outline and bounds before and after focus in Add host Port,
+   Settings search and Vault Repeat it. Exercise `AddHostDialog.test.tsx`,
+   `SettingsDialog.test.tsx` and `KeysPage.test.tsx` plus rendered checks.
+   Keep secrets out of captures.
+3. **W01 icons.** Replace the vendor IconProps re-export with the reviewed
+   set of caller props. Resolve weight uses by semantic state. Route
+   controls and folders through Hugeicons and move `inspector/FileIcon`'s
+   fileKind and ICONS into one shared Catppuccin filename resolver.
+   Delete the old lookup and Phosphor imports, dependency and lint
+   assumptions together. Cover Files, editor tabs, Changes, SFTP,
+   conflicts and preview fallbacks with the same 16 px marks. Check
+   fallback, attribution, bundle contents and independent Git colors.
+4. **W02 then W03 through W06.** Keep resizing, layout and pane identity in
+   the shell. Replace `app/styles.css` palette button visual overrides with
+   shared search and keycap styling. Share leading icon, clear affordance
+   and placeholder treatment with Settings and Files. Keep query parsing,
+   shell passthrough and list ownership local. Remove the redundant
+   unseen dot in Agents and production tag in `workspace/TabStrip`.
+   Preserve unseen labels and mandatory sensitive warnings. Keep tab
+   action reveal and stable title width in the tab composition. Migrate
+   `inspector/PullRequestDraft` native text controls to Field inputs while
+   keeping validation and submission scoped to the repository.
+5. **W04 status proof.** Replace separate utility geometry on
+   `terminal/TerminalView` connecting and recording indicators and
+   `workspace/PaneTree` broadcast and hidden markers with one shared
+   geometry rule. Preserve output versus restore button semantics,
+   data-block-obstacle and the selectors used by `terminal/FindBar` and
+   `terminal/find.css`. Position and collision handling stay with panes.
+   Compare measured height, padding and radius for all four, then exercise
+   tiny panes, simultaneous warnings and Find with `PaneTree.test.tsx`,
+   `FindBar.test.tsx` and real recording and broadcast.
+6. **W07 through W09 after reviewed W01 contracts.** Replace local Field
+   wrappers in `vault/KeysPage`, `sync/SyncSettings` and
+   `hosts/HostEditForm` including SelectField. Remove direct tm-input
+   wiring, retain password autocomplete, refs, errors and select names.
+   Replace `settings-dialog/parts` Pill and tm-set-pill after mapping
+   off/bad/info, preserving tips and status meaning. Keep its Chip for
+   literal code values. Replace `ssh/PromptDialog`'s private Button,
+   preserving submit, focus and protected input. Reserve validation
+   space in shared dialog layout and test W08 dimensions separately.
+   Review native CSV mapping in `hosts/FileImportForm` against Select.
+   Keep file access and import parsing local. Consolidate target selection
+   across `snippets/term-tools.css` and `files/sftp.css`, removing per-page
+   icon sizing and disabled styling. Retain endpoint identity and transfers.
+7. **W10 sign-off.** Resolve every remaining inventory entry against its
+   owner, review the final graph, shipped chunks and used glyphs, and link
+   before/after evidence, reviewers and any approved exceptions on the EPIC.
+   Run phone regressions and all platform gates on the integrated revision.
