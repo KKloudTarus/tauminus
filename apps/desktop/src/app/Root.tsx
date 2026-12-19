@@ -36,7 +36,7 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { layerOpen } from "@/design/focus.ts";
+import { layerOpen, useFieldFocus } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -118,6 +118,7 @@ interface RootProps {
 }
 
 export function Root(props: RootProps) {
+  useFieldFocus();
   const settings = props.shell.settings;
   const subscribe = useCallback((changed: () => void) => settings.onAppChange(changed), [settings]);
   const language = useSyncExternalStore(subscribe, () => settings.language);

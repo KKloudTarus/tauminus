@@ -50,7 +50,7 @@ The work area sits on the window color, and each pane is a rounded card with an
 | `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-elev-1` to `--tm-elev-3`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |
 | `--tm-radius*`, `--tm-space-*`, `--tm-font-*`, `--tm-fs-*`, `--tm-ctl-h*`, `--tm-dur*` | Scales shared by both themes |
 | `--tm-focus-ring` | Keyboard focus outline: 1 px of `--tm-muted` |
-| `--tm-fill` | Tinted fill of search and filter fields and chips: the text color at 7% |
+| `--tm-fill` | Tinted fill of chips: the text color at 7% |
 | `--tm-tl-close`, `--tm-tl-min`, `--tm-tl-zoom`, `--tm-tl-glyph`, `--tm-tl-ring` | macOS traffic lights, the system's colors in both themes |
 | `--terminal-*` | xterm.js theme: background, foreground, cursor, selection, 16 ANSI colors |
 
@@ -64,7 +64,7 @@ buttons take their durations from `--tm-dur` and `--tm-dur-fast`, so the
 attribute reaches all of them. Without them the defaults in
 `tokens.css` apply.
 
-For W01, keep field fill stable through focus and selection. Show the caret
+Keep field fill stable through focus and selection. Show the caret
 and a keyboard-only focus cue without moving adjacent content. Selection is
 neutral white in dark mode and restrained blue in light mode. Preserve forced
 colors. W01 replaces the current icon adapter with Hugeicons for controls and
@@ -146,9 +146,13 @@ clamp the box 8 px inside the window (`design/position.ts`).
   status bar share the rail tone (`--tm-rail`) with no dividing lines;
   regions are told apart by tone and space. The sidebar and Inspector edges
   paint nothing on hover, focus or drag; only the cursor changes.
-- Search and filter fields and chips are a tinted fill (`--tm-fill`) with no
-  outline; focus darkens their edge. Form fields in dialogs keep their
-  outline.
+- TextInput, Textarea and Select share `--tm-field-bg` and a transparent
+  1 px border. Search uses `--tm-elev`. At default density single-line
+  fields are 34 px high with a 10 px radius. Keep fill and dimensions
+  unchanged through selection, invalid input and opening a selector.
+  Keyboard focus uses `--tm-focus-ring`. Pointer focus keeps the caret
+  without the ring. In forced colors use the system selection and edge.
+  Check both themes in `src/design/Field.test.tsx` before changing a token.
 - Command block hover: a radius-8 tint of text at 3% over the block's rows;
   a 22 px `--tm-elev` bar on the block's first row, right-aligned, 12 px
   `--tm-dim` text, failed exit in `--tm-red`, 22 px icon buttons. Only its

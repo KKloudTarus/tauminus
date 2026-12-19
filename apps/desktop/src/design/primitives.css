@@ -56,12 +56,6 @@
     outline: var(--tm-focus-ring);
     outline-offset: 2px;
   }
-  /* A dropdown takes focus as a field does: its edge steps up one shade, no ring. */
-  .tm-select:focus-visible,
-  .tm-select[aria-expanded="true"] {
-    border-color: var(--tm-line-strong);
-    outline: none;
-  }
 
   /* ---------- Spinner: transform only, 16 px at most ---------- */
   .tm-spinner {
@@ -280,43 +274,51 @@
   .tm-select {
     box-sizing: border-box;
     width: 100%;
-    height: var(--tm-ctl-h);
-    padding: 0 var(--tm-space-2);
-    border: 1px solid var(--tm-line);
-    border-radius: var(--tm-radius);
-    background: var(--tm-bg);
+    height: var(--tm-field-h);
+    padding: 0 var(--tm-field-padding);
+    border: 1px solid transparent;
+    border-radius: var(--tm-field-radius);
+    background: var(--tm-field-bg);
     color: var(--tm-text);
+    caret-color: currentColor;
     font: inherit;
-    font-size: var(--tm-fs-sm);
+    font-size: var(--tm-fs-md);
+    outline: none;
     transition: border-color var(--tm-dur-fast) var(--tm-ease);
   }
   .tm-textarea {
     height: auto;
-    padding: var(--tm-space-2) 10px;
+    padding: var(--tm-space-2) var(--tm-field-padding);
     resize: vertical;
   }
   .tm-input::placeholder {
-    color: var(--tm-dim);
+    color: var(--tm-muted);
   }
 
-  /* Minimal focus: a field's faint edge steps up one shade, no ring, no glow. */
-  .tm-input:focus-visible,
-  .tm-input:focus {
-    border-color: var(--tm-line-strong);
-    outline: none;
+  .tm-input[type="search"] {
+    background: var(--tm-elev);
   }
-  .tm-input[aria-invalid="true"] {
+  .tm-input::selection {
+    background: var(--tm-field-selection);
+    color: var(--tm-text);
+  }
+  :root:not([data-pointer-focus]) :is(.tm-input, .tm-select):focus-visible {
+    outline: var(--tm-focus-ring);
+    outline-offset: 1px;
+  }
+  .tm-input[aria-invalid="true"],
+  .tm-select[data-invalid="true"] {
     border-color: var(--tm-danger-line);
   }
-  /* Search and filter fields are filled, not outlined, as the reference
-     draws them; focus still darkens the edge. */
-  .tm-input[type="search"] {
-    border-color: transparent;
-    background: var(--tm-fill);
-  }
-  .tm-input[type="search"]:focus,
-  .tm-input[type="search"]:focus-visible {
-    border-color: var(--tm-line-strong);
+  @media (forced-colors: active) {
+    .tm-input,
+    .tm-select {
+      border-color: ButtonText;
+    }
+    .tm-input::selection {
+      color: HighlightText;
+      background: Highlight;
+    }
   }
   .tm-input:disabled,
   .tm-select[aria-disabled="true"] {
@@ -326,6 +328,7 @@
 
   /* ---------- Select ---------- */
   .tm-select {
+    padding-block: var(--tm-space-1);
     display: inline-flex;
     align-items: center;
     justify-content: space-between;
@@ -335,12 +338,6 @@
   }
   .tm-select[aria-disabled="true"] {
     cursor: not-allowed;
-  }
-  .tm-select[data-invalid="true"] {
-    border-color: var(--tm-danger-line);
-  }
-  .tm-select[aria-expanded="true"] {
-    border-color: var(--tm-line-strong);
   }
   .tm-select-value {
     min-width: 0;

@@ -20,6 +20,7 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-select: oklch(0.92 0.02 250);
+  --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.22 0.015 250);
   --tm-text2: oklch(0.34 0.015 250);
   --tm-muted: oklch(0.45 0.015 250);
@@ -140,6 +141,7 @@
     --tm-pane: oklch(0.18 0 0);
     --tm-elev: oklch(0.225 0 0);
     --tm-select: oklch(0.255 0 0);
+    --tm-field-selection: color-mix(in oklab, var(--tm-text) 28%, var(--tm-field-bg));
     --tm-text: oklch(0.93 0 0);
     --tm-text2: oklch(0.82 0 0);
     --tm-muted: oklch(0.7 0 0);
@@ -259,6 +261,7 @@
   --tm-pane: oklch(0.18 0 0);
   --tm-elev: oklch(0.225 0 0);
   --tm-select: oklch(0.255 0 0);
+  --tm-field-selection: color-mix(in oklab, var(--tm-text) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.93 0 0);
   --tm-text2: oklch(0.82 0 0);
   --tm-muted: oklch(0.7 0 0);
@@ -377,6 +380,7 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-select: oklch(0.92 0.02 250);
+  --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.22 0.015 250);
   --tm-text2: oklch(0.34 0.015 250);
   --tm-muted: oklch(0.45 0.015 250);
@@ -533,6 +537,10 @@
   --tm-touch-target: 40px;
   --tm-touch-field-text: 16px;
   --tm-ctl-h: 30px;
+  --tm-field-h: calc(var(--tm-ctl-h) + var(--tm-space-1));
+  --tm-field-radius: 10px;
+  --tm-field-padding: 11px;
+  --tm-field-bg: color-mix(in oklab, var(--tm-text) 6%, var(--tm-elev));
   --tm-ctl-h-sm: 24px;
   --tm-dur-fast: 120ms;
   --tm-dur: 180ms;
