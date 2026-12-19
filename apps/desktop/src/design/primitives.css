@@ -731,6 +731,16 @@
     justify-content: center;
     background: var(--tm-scrim);
   }
+  @media (min-width: 760px) and (forced-colors: none) {
+    .tm-scrim {
+      backdrop-filter: blur(var(--tm-dialog-blur));
+    }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .tm-scrim {
+      backdrop-filter: none;
+    }
+  }
   .tm-anchor-top > .tm-dialog {
     align-self: flex-start;
     margin-top: 12cqh;
@@ -825,6 +835,7 @@
     overflow-wrap: anywhere;
   }
   .tm-connection-dialog {
+    --tm-form-header-gap: var(--tm-space-2);
     height: clamp(640px, calc(100cqh - 80px), 646px);
   }
   .tm-project-dialog {
@@ -833,6 +844,14 @@
   .tm-form-dialog .tm-dialog-head {
     padding: var(--tm-space-2) var(--tm-space-4);
     align-items: center;
+  }
+  .tm-connection-dialog .tm-dialog-head {
+    /* Measure from the shell edge, including its 1px border. */
+    padding-block: calc(var(--tm-form-header-gap) - 1px) var(--tm-form-header-gap);
+    padding-inline: 19px calc(var(--tm-space-3) - 1px);
+  }
+  .tm-connection-dialog .tm-dialog-head h2 {
+    font-size: calc(var(--tm-fs-xl) - 1px);
   }
   .tm-form-dialog .tm-dialog-titles {
     display: flex;

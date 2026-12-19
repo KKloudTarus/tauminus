@@ -63,6 +63,12 @@ for (const theme of ["light", "dark"] as const) {
       const error = dialog.getByRole("alert").filter({ hasText: /port/i });
       await expect(error).toBeVisible();
       await settle(dialog);
+      const tabs = dialog.getByRole("tab", { name: "Create connection" });
+      expect(await tabs.boundingBox()).toMatchObject({ x: 442, y: 193, width: 276, height: 32 });
+      await expect(dialog.getByRole("heading", { name: "Add host" })).toHaveCSS(
+        "font-size",
+        "15px",
+      );
       const advanced = await dialog.getByRole("button", { name: "Advanced" }).boundingBox();
       expect(advanced).toMatchObject({ x: 452, height: 30 });
       expect(advanced?.width).toBeCloseTo(94.72, 0);
@@ -83,6 +89,8 @@ for (const theme of ["light", "dark"] as const) {
       const apply = preview.getByRole("button", { name: "Import selected hosts" });
       await expect(apply).toBeInViewport({ ratio: 1 });
       await settle(dialog);
+      const tab = dialog.getByRole("tab", { name: "File or cloud" });
+      expect(await tab.boundingBox()).toMatchObject({ y: 201, height: 32 });
       const action = await apply.boundingBox();
       expect(action?.height).toBe(30);
       expect(action?.y).toBeCloseTo(653, 0);

@@ -212,11 +212,11 @@
   display: flex;
   gap: var(--tm-space-1);
   margin-inline: -8px;
-  padding-block: 5px;
+  padding-bottom: 10px;
   background: var(--tm-dialog-surface);
 }
-.tm-ah-tabs:has(~ .tm-ah-fileOrCloud) {
-  margin-top: 7px;
+.tm-connection-dialog:has(.tm-ah-fileOrCloud) {
+  --tm-form-header-gap: var(--tm-space-3);
 }
 .tm-ah-tabs > button {
   flex: 1;
@@ -232,7 +232,7 @@
 }
 .tm-ah-panel {
   margin-inline: -8px;
-  margin-top: 9px;
+  margin-top: 10px;
 }
 .tm-ah-fileOrCloud {
   margin-top: 0;
