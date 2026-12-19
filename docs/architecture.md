@@ -29,7 +29,7 @@ crates/
   tauminus-mosh/           adapter: the upstream mosh-client on a PTY
   tauminus-presence/       adapter: Touch ID, Windows Hello, polkit before the keychain unlocks
   tauminus-pty/            adapter: local shells over portable-pty
-  tauminus-runtime/        adapter: the tmux inventory scan and its listing parser
+  tauminus-runtime/        adapter: tmux inventory, device watch and the TCP relay
   tauminus-secrets/        adapter: secrets from 1Password, Bitwarden and HashiCorp Vault CLIs
   tauminus-serial/         adapter: serial ports over serialport
   tauminus-ssh/            adapter: SSH over russh, known_hosts, auth, proxies, SFTP, forwards, ssh_config import
