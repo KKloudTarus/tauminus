@@ -31,6 +31,7 @@ import {
   KeyMark,
   FileLock,
   FileText,
+  Fingerprint,
   TerminalMark,
   UserMark,
   Server,
@@ -1222,7 +1223,7 @@ function ConnectionStep({
               <span id={identityId} className="tm-field-label">
                 Identity
               </span>
-              <FieldControl icon={<UserMark />}>
+              <FieldControl icon={<Fingerprint />}>
                 <Select
                   aria-labelledby={identityId}
                   {...lock}
@@ -1289,7 +1290,7 @@ function ConnectionStep({
         type="button"
         aria-expanded={advanced}
         aria-controls={advancedId}
-        className="mt-3 inline-flex items-center gap-1 text-xs text-muted"
+        className="mt-3 inline-flex items-center gap-1 text-sm font-semibold"
         onClick={() => setAdvanced(!advanced)}
       >
         {advanced ? (
@@ -1302,7 +1303,7 @@ function ConnectionStep({
       <div className="tm-validation">
         {quickError && (
           <p id={`${validationId}-quick`} role="alert">
-            {quickError}
+            Quick connect · {quickError}
           </p>
         )}
         {portError && (

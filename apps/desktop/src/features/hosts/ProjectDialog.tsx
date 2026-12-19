@@ -28,7 +28,15 @@ import { Button, IconButton } from "@/design/Button.tsx";
 import { cx, uniqueKeys } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
-import { ArrowUp, ChevronRight, Folder, FolderOpen, Locked, Offline } from "@/design/icons.tsx";
+import {
+  ArrowUp,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  Locked,
+  Offline,
+  Server,
+} from "@/design/icons.tsx";
 import { Select, type SelectOption } from "@/design/Select.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import {
@@ -429,7 +437,7 @@ function FolderDialog({
       .map((h) =>
         h.protocol === "telnet"
           ? { value: h.id, label: h.label, disabled: true, reason: TELNET_NO_FOLDERS }
-          : { value: h.id, label: h.label },
+          : { value: h.id, label: h.label, icon: <Server /> },
       ),
   ];
 
@@ -926,8 +934,8 @@ function FolderBrowser({
         ? `Cannot open ${displayName(pick.refusal.path)}: ${pick.refusal.message}`
         : listing.note;
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-lg border border-line bg-surface-2">
-      <div className="flex h-[34px] items-center gap-1 border-b border-line px-1.5">
+    <div className="flex h-full flex-col overflow-hidden">
+      <div className="flex h-[40px] items-center gap-1 px-1.5">
         <IconButton
           size="sm"
           label="Up one folder"
@@ -1010,7 +1018,7 @@ function FolderBrowser({
           );
         })}
       </div>
-      <div className="max-h-16 overflow-y-auto border-t border-line px-3 py-1.5 text-xs break-words text-faint">
+      <div className="max-h-16 overflow-y-auto px-3 py-1.5 text-xs break-words text-faint">
         <output className="block">
           {loading
             ? "Loading folders…"
@@ -1083,12 +1091,14 @@ const Row = memo(function Row({
       data-hint={hint !== null || undefined}
       aria-describedby={note ? noteId : undefined}
       className={cx(
-        "flex h-[30px] cursor-default items-center gap-2 rounded pr-1.5 pl-2 text-[13px] outline-none hover:bg-hover focus-visible:shadow-[inset_0_0_0_1px_var(--color-muted)]",
+        "flex h-[30px] cursor-default items-center gap-2 rounded-(--tm-row-radius) pr-1.5 pl-2 text-[13px] outline-none hover:bg-hover focus-visible:shadow-[inset_0_0_0_1px_var(--color-muted)]",
         selected ? "bg-select text-foreground" : "text-text-2",
         denied !== null && "text-faint",
       )}
     >
-      <span className="shrink-0 text-muted">{denied === null ? <Folder /> : <Locked />}</span>
+      <span className="shrink-0 text-muted">
+        {denied === null ? <Folder className="text-(--tm-fi-folder)" /> : <Locked />}
+      </span>
       <span className="min-w-0 flex-1 truncate whitespace-pre">{name}</span>
       {note && (
         <small id={noteId} className="max-w-[50%] shrink-0 truncate text-xs text-faint">

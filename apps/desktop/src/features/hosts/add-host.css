@@ -5,10 +5,10 @@
 .tm-ah-section {
   min-width: 0;
   margin: 0 0 var(--tm-space-4);
-  padding: var(--tm-space-3) var(--tm-space-4);
+  padding: var(--tm-space-4);
   border: 0;
   border-radius: var(--tm-field-radius);
-  background: var(--tm-elev);
+  background: var(--tm-pane);
 }
 .tm-ah-section > legend {
   float: left;
@@ -129,15 +129,39 @@
   display: none;
 }
 .tm-ah-address {
-  display: flex;
   flex-direction: row;
-  align-items: center;
-  gap: var(--tm-space-3);
-  height: var(--tm-ctl-h);
-  color: var(--tm-text);
+  gap: 0;
+  background: var(--tm-field-bg);
+  border-radius: var(--tm-field-radius);
+  padding: 3px;
 }
 .tm-ah-address .tm-choice {
-  min-height: 0;
+  position: relative;
+  padding-inline: var(--tm-space-3);
+  border-radius: var(--tm-row-radius);
+}
+@media (forced-colors: none) {
+  .tm-ah-address .tm-radio {
+    position: absolute;
+    opacity: 0;
+  }
+  .tm-ah-address .tm-choice:has(:checked) {
+    color: var(--tm-select-text);
+    background: var(--tm-pane);
+    box-shadow: var(--tm-elev-1);
+    font-weight: 600;
+  }
+  .tm-ah-address .tm-choice:has(:focus-visible) {
+    outline: var(--tm-focus-ring);
+  }
+  .tm-ah-address .tm-choice:has([aria-disabled="true"]) {
+    opacity: 0.6;
+  }
+}
+.tm-file-preview {
+  margin-top: var(--tm-space-4);
+  padding-top: var(--tm-space-3);
+  border-top: 1px solid var(--tm-line);
 }
 .tm-ah-actions {
   display: flex;
@@ -173,17 +197,17 @@
   gap: var(--tm-space-1);
   margin-inline: -8px;
   padding-block: 5px;
-  background: var(--tm-rail);
+  background: var(--tm-elev);
 }
 .tm-ah-tabs > button {
   flex: 1;
   min-height: 32px;
-  border-radius: var(--tm-radius-lg);
+  border-radius: var(--tm-field-radius);
   font-size: var(--tm-fs-md);
   color: var(--tm-muted);
 }
 .tm-ah-tabs > button[aria-selected="true"] {
-  background: var(--tm-elev);
+  background: var(--tm-pane);
   font-weight: 600;
   color: var(--tm-text);
 }
@@ -201,7 +225,28 @@
   inset-inline-end: 18px;
   top: -2px;
 }
-.tm-ah-quick > label {
+.tm-dialog-body:has(> .tm-ah-create),
+.tm-ah-create,
+.tm-ah-create > form {
+  display: flex;
+  flex-direction: column;
+}
+.tm-ah-create,
+.tm-ah-create > form {
+  flex: 1 0 auto;
+  align-items: stretch;
+}
+.tm-ah-create > form > button {
+  align-self: flex-start;
+}
+.tm-ah-create .tm-validation {
+  margin-top: auto;
+  font-weight: 600;
+}
+.tm-ah-quick input[aria-invalid="true"] {
+  background: var(--tm-danger-bg);
+}
+.tm-ah-quick .tm-field-label {
   font-weight: 600;
   font-size: var(--tm-fs-md);
 }
@@ -221,14 +266,19 @@
 }
 
 .tm-folder-picker {
+  background: var(--tm-field-bg);
+  border-radius: var(--tm-field-radius);
   height: 204px;
   overflow-y: auto;
+}
+.tm-folder-picker [role="listbox"] {
+  background: var(--tm-pane);
+  border-radius: var(--tm-field-radius);
+  margin-inline: var(--tm-space-1);
 }
 .tm-folder-picker:has(> button) {
   display: grid;
   place-items: center;
-  background: var(--tm-field-bg);
-  border-radius: var(--tm-radius-lg);
 }
 .tm-project-dialog .tm-path-field {
   height: calc(var(--tm-field-h) + 22px + var(--tm-validation-height));

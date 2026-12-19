@@ -44,6 +44,7 @@ import {
   File02Icon,
   FileLockIcon,
   FilterIcon,
+  FingerPrintIcon,
   Folder01Icon,
   FolderAddIcon,
   FolderOpenIcon,
@@ -233,6 +234,7 @@ export const Reveal = adapt(Target01Icon);
 export const File = adapt(File01Icon);
 export const FileLock = adapt(FileLockIcon);
 export const FileText = adapt(File02Icon);
+export const Fingerprint = adapt(FingerPrintIcon);
 export const Folder = adapt(Folder01Icon);
 export const FolderPlus = adapt(FolderAddIcon);
 export const FolderOpen = adapt(FolderOpenIcon);

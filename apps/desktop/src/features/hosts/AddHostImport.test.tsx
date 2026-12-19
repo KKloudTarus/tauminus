@@ -1218,6 +1218,10 @@ describe("File or cloud", () => {
     await page.getByRole("button", { name: "A CSV file…" }).click();
     const apply = page.getByRole("button", { name: "Import selected hosts" });
     await expect.element(apply).toHaveAttribute("aria-disabled", "true");
+    await expect.element(page.getByRole("heading", { name: "CSV import preview" })).toBeVisible();
+    const ignored = page.getByText("Ignored credential columns (7)");
+    await expect.element(page.getByText("Gateway PIN", { exact: true })).not.toBeVisible();
+    await ignored.click();
     await Promise.all(
       [
         "Password",
