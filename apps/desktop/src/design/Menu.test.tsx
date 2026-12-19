@@ -329,23 +329,24 @@ function Custom({
   );
 }
 
+const agentLauncher = (agent: MenuEntry) => (
+  <>
+    <TooltipLayer />
+    <Custom disabledReason="tooltip" items={[{ label: "Shell", run: () => {} }, agent]} />
+  </>
+);
+
 describe("Menu keyboard and reasons", () => {
   it("updates a hovered reason as inventory changes and dismisses it when available", async () => {
-    const launcher = (agent: MenuEntry) => (
-      <>
-        <TooltipLayer />
-        <Custom disabledReason="tooltip" items={[{ label: "Shell", run: () => {} }, agent]} />
-      </>
-    );
-    const view = await render(launcher({ label: "Agent", reason: "Checking inventory" }));
+    const view = await render(agentLauncher({ label: "Agent", reason: "Checking inventory" }));
     await view.getByRole("button", { name: "Actions" }).click();
     await settled(menu());
     await userEvent.hover(view.getByRole("menuitem", { name: "Agent" }));
     const tip = view.getByRole("tooltip");
     await expect.element(tip).toHaveTextContent("Agent. Checking inventory");
-    await view.rerender(launcher({ label: "Agent", reason: "Missing executable" }));
+    await view.rerender(agentLauncher({ label: "Agent", reason: "Missing executable" }));
     await expect.element(tip).toHaveTextContent("Agent. Missing executable");
-    await view.rerender(launcher({ label: "Agent", run: () => {} }));
+    await view.rerender(agentLauncher({ label: "Agent", run: () => {} }));
     await expect.element(tip).not.toBeInTheDocument();
   });
 
