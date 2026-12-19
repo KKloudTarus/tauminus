@@ -185,14 +185,15 @@ function SetUp({ store, onDone }: { store: VaultStore; onDone: (() => void) | un
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState<string | undefined>();
+  const [submitted, setSubmitted] = useState(false);
+  const mismatch = submitted && password !== confirm;
   const first = useRef<HTMLInputElement>(null);
   useInitialFocus(first);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (password !== confirm) {
-      setError("The passwords do not match");
-      return;
-    }
+    setError(undefined);
+    setSubmitted(true);
+    if (password !== confirm) return;
     store
       .create(password)
       .then(() => {
@@ -226,7 +227,7 @@ function SetUp({ store, onDone }: { store: VaultStore; onDone: (() => void) | un
             </FieldControl>
           )}
         </Field>
-        <Field label="Repeat it">
+        <Field label="Repeat it" error={mismatch && "The passwords do not match"}>
           {(field) => (
             <FieldControl icon={<Locked />}>
               <TextInput

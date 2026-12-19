@@ -59,6 +59,9 @@ test("refuses a short or mistyped master password", async ({ page }) => {
   await vault(page).getByLabel("Repeat it").fill("correct hose");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
   await expect(vault(page).getByRole("alert")).toHaveText("The passwords do not match");
+  const repeat = vault(page).getByLabel("Repeat it");
+  await expect(repeat).toHaveAttribute("aria-invalid", "true");
+  await expect(repeat).toHaveAccessibleDescription("The passwords do not match");
   await vault(page).getByLabel("Master password").fill("short");
   await vault(page).getByLabel("Repeat it").fill("short");
   await vault(page).getByRole("button", { name: "Create vault" }).click();

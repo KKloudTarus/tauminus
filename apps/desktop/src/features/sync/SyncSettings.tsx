@@ -178,22 +178,20 @@ function SetUp({ store }: { store: SyncStore }) {
   const [mode, setMode] = useState<"create" | "join">("create");
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  // Count Unicode code points, matching the backend.
+  const short = Array.from(passphrase).length < MIN_PASSPHRASE;
+  const mismatch = mode === "create" && passphrase !== confirm;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    // Characters as the backend counts them: code points.
-    if (Array.from(passphrase).length < MIN_PASSPHRASE) {
-      setError(`The passphrase needs at least ${MIN_PASSPHRASE} characters`);
-      return;
-    }
-    if (mode === "create" && passphrase !== confirm) {
-      setError("The passphrases do not match");
-      return;
-    }
-    setBusy(true);
+    setSubmitted(true);
     setError(undefined);
+    if (short || mismatch) return;
+    setBusy(true);
     const target = kind === "s3" ? { kind, s3: bucket } : { kind, address };
     (mode === "create" ? store.create(target, passphrase) : store.join(target, passphrase))
       .then(() => {
+        setSubmitted(false);
         setPassphrase("");
         setConfirm("");
         setBucket(NO_BUCKET);
@@ -279,7 +277,11 @@ function SetUp({ store }: { store: SyncStore }) {
           onChange={() => setMode("join")}
         />
       </fieldset>
-      <Field className="mb-3" label="Sync passphrase">
+      <Field
+        className="mb-3"
+        label="Sync passphrase"
+        error={submitted && short && `The passphrase needs at least ${MIN_PASSPHRASE} characters`}
+      >
         {(control) => (
           <FieldControl icon={<Locked />}>
             <TextInput
@@ -293,7 +295,11 @@ function SetUp({ store }: { store: SyncStore }) {
         )}
       </Field>
       {mode === "create" && (
-        <Field className="mb-3" label="Repeat it">
+        <Field
+          className="mb-3"
+          label="Repeat it"
+          error={submitted && !short && mismatch && "The passphrases do not match"}
+        >
           {(control) => (
             <FieldControl icon={<Locked />}>
               <TextInput
