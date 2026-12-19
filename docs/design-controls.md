@@ -45,6 +45,17 @@ for inventory generation and drift checks.
 | W05/W06 direct WindowedRows in `WindowedRows.tsx` | rows, scroller, estimatedRowHeight, activeIndex and renderRow. Retain focused controls and active selection when windowing. | `inspector/ChangesPanel` and `app/Palette`. Check keyboard selection through scrolling and rerun both list budgets after density changes. |
 | W01 direct `icons.tsx`, `BrandMark.tsx`, `brand.ts` | Semantic exports default to 16 px and aria-hidden. BrandMark takes mark and size. AgentIcon and ShellIcon resolve agent or name with fallback. | `workspace/TabStrip` imports IconProps. `agents/AgentsRegion`, `hosts/HostToolsDialog` and `app/PhoneFrame` request weights. Check active, favorite, unknown and branded states and `brand.test.ts`. |
 
+### Form composition
+
+Use `tm-form-dialog` on Dialog for a 588 px form with a 36 px validation
+reserve. AddHostDialog uses `tm-connection-dialog` for its grouped form.
+ProjectDialog uses `tm-form-stacked` when adding a project. At a dialog
+viewport height of 742 px the description stacks below the heading and
+editable labels use the primary text color. The Host caption stays muted.
+Compact full-screen dialogs must respect safe-area insets after resizing.
+Verify both themes in `connection-geometry.spec.ts` and compact insets in
+`phone-frame.spec.ts`. The caller owns listing state, edits and retries.
+
 ## Feature boundaries and replacement checks
 
 See the [adoption ledger](https://github.com/KKloudTarus/tauminus/issues/1013#issuecomment-7861292476)
