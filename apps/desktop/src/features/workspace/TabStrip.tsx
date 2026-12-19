@@ -35,7 +35,6 @@ import {
   WebPage,
 } from "@/design/icons.tsx";
 import { Menu, useMenu } from "@/design/Menu.tsx";
-import { Pill } from "@/design/Pill.tsx";
 import { AgentIcon, ShellIcon } from "@/design/BrandMark.tsx";
 import type { SessionSpec } from "@/ipc/sessions.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
@@ -104,7 +103,7 @@ const ORIGIN_ICONS: Record<OriginKind, (props: IconProps) => React.ReactNode> = 
   remote: (props) => <RemoteMark {...props} />,
 };
 
-/** The production mark's name: the pill reads prod, this says what it means. */
+/** The production warning remains in the tab description. */
 export const PROD_LABEL = "Production host";
 
 /** An icon read as an image with a name, for the marks that carry meaning. */
@@ -120,6 +119,16 @@ interface TabStripProps {
 const noSubscribe = () => () => {};
 
 /** A tab's More and Close: 20 px and dim, as in the reference. */
+const SECONDARY =
+  "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100";
+
+function tabClass(selected: boolean) {
+  return cx(
+    "group relative flex h-8 max-w-[220px] min-w-0 shrink-0 items-center rounded-md font-medium transition-colors",
+    selected ? "bg-surface-3 text-foreground" : "text-muted hover:bg-hover hover:text-foreground",
+  );
+}
+
 const TAB_BUTTON = "size-5 text-faint hover:text-foreground [&_svg]:size-3";
 
 /** One of the project's files, as a tab after its terminal tabs. */
@@ -223,7 +232,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
       <div
         ref={list}
         // Scrolling a tab into view leaves room for the New tab button stuck at the right.
-        className="flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-hidden [scroll-padding-inline-end:2.25rem] [scrollbar-width:none]"
+        className="flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-hidden [scroll-padding-inline-end:2.375rem] [scrollbar-width:none]"
         onWheel={(event) => {
           // A vertical wheel scrolls the strip sideways; the page never does.
           const el = event.currentTarget;
@@ -277,7 +286,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
         <IconButton
           label="New tab"
           size="sm"
-          className="sticky right-0 ml-0.5 shrink-0 self-center bg-surface-1 text-muted hover:bg-hover hover:text-foreground"
+          className="sticky right-0 ml-0.5 h-8 w-9 shrink-0 self-center bg-surface-1 text-muted hover:bg-hover hover:text-foreground"
           {...(active?.diff
             ? { disabled: true, reason: "Select a terminal tab to use the launcher." }
             : {})}
@@ -468,13 +477,7 @@ function TabItem({
       data-selected={selected}
       data-prod-host={prod}
       draggable={!renaming}
-      className={cx(
-        // The selected tab is a pill on the strip, no outline.
-        "group relative flex h-full max-w-[220px] min-w-0 shrink-0 items-center rounded-md transition-colors",
-        selected
-          ? "bg-surface-3 font-medium text-foreground"
-          : "text-muted hover:bg-hover hover:text-foreground",
-      )}
+      className={tabClass(selected)}
       onDragStart={(event) => {
         event.dataTransfer.effectAllowed = "move";
         // Some engines start no drag without data.
@@ -597,17 +600,17 @@ function TabItem({
             <span
               data-tip={origin.label}
               data-origin={origin.kind}
-              className="flex size-3.5 shrink-0 items-center justify-center text-faint"
+              className={cx(
+                "flex size-3.5 shrink-0 items-center justify-center text-faint",
+                origin.kind === "tmux" && !menu.at && SECONDARY,
+              )}
             >
               {ORIGIN_ICONS[origin.kind]({ size: 13, ...named(originId, origin.label) })}
             </span>
           )}
           {prod && (
-            <span data-tip={PROD_LABEL} data-prod className="flex shrink-0">
-              <Pill tone="prod">prod</Pill>
-              <span id={prodId} className="sr-only">
-                {PROD_LABEL}
-              </span>
+            <span data-prod id={prodId} className="sr-only">
+              {PROD_LABEL}
             </span>
           )}
           {mark && (
@@ -621,18 +624,11 @@ function TabItem({
           )}
         </button>
       )}
-      <span
-        className={cx(
-          "flex shrink-0 items-center pr-1",
-          selected
-            ? "opacity-100"
-            : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 pointer-coarse:opacity-100",
-        )}
-      >
+      <span className="flex shrink-0 items-center pr-1">
         <IconButton
           size="sm"
           tabIndex={selected ? 0 : -1}
-          className={TAB_BUTTON}
+          className={cx(TAB_BUTTON, !menu.at && SECONDARY)}
           label={`More actions for ${name}`}
           icon={<MoreVertical />}
           {...menu.buttonProps}
@@ -728,12 +724,7 @@ function FileTab({
       role="presentation"
       data-tab-wrap={fileTabId(file.path)}
       data-selected={file.selected}
-      className={cx(
-        "group relative flex h-full max-w-[220px] min-w-0 shrink-0 items-center rounded-md transition-colors",
-        file.selected
-          ? "bg-surface-3 font-medium text-foreground"
-          : "text-muted hover:bg-hover hover:text-foreground",
-      )}
+      className={tabClass(file.selected)}
     >
       <button
         type="button"
@@ -763,14 +754,7 @@ function FileTab({
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
         )}
       </button>
-      <span
-        className={cx(
-          "flex shrink-0 items-center pr-1",
-          file.selected || file.dirty
-            ? "opacity-100"
-            : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100",
-        )}
-      >
+      <span className="flex shrink-0 items-center pr-1">
         <IconButton
           size="sm"
           tabIndex={file.selected ? 0 : -1}

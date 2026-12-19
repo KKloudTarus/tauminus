@@ -264,6 +264,37 @@ describe("TabStrip", () => {
     expect(getComputedStyle(work!).overflowX).toBe("hidden");
   });
 
+  it("reserves secondary action space and fixes launcher geometry", async () => {
+    const { app, home } = await setup();
+    const [first, second] = open(app, home, 2);
+    await show(app, WIDE);
+    await document.fonts.ready;
+    const launcher = page.getByRole("button", { name: "New tab", exact: true });
+    await expect.element(launcher).toBeVisible();
+    expect(launcher.element().getBoundingClientRect()).toMatchObject({ width: 36, height: 32 });
+    const tab = tabEl(first!)!;
+    const more = wrap(first!)!.querySelector('button[aria-label^="More actions"]')!;
+    const close = wrap(first!)!.querySelector('button[aria-label^="Close "]')!;
+    const bounds = () => [
+      wrap(first!)!.getBoundingClientRect().width,
+      tab.querySelector(".truncate")!.getBoundingClientRect().left,
+    ];
+    await page.elementLocator(tabEl(second!)!).hover();
+    const before = bounds();
+    expect(getComputedStyle(more).opacity).toBe("0");
+    expect(getComputedStyle(close).opacity).toBe("1");
+    await page.elementLocator(tab).hover();
+    expect(getComputedStyle(more).opacity).toBe("1");
+    expect(bounds()).toEqual(before);
+    await page.elementLocator(tab).click();
+    await expect.element(page.elementLocator(tab)).toHaveAttribute("aria-selected", "true");
+    expect(bounds()).toEqual(before);
+    await page.elementLocator(tabEl(second!)!).hover();
+    tab.focus();
+    expect(getComputedStyle(more).opacity).toBe("1");
+    expect(bounds()).toEqual(before);
+  });
+
   it("keeps the selected tab in view and caps each tab at 220 px", async () => {
     const { app, home } = await setup();
     const ids = open(app, home, 14);
@@ -803,7 +834,7 @@ describe("TabStrip", () => {
         Math.round(wrap(first!)!.getBoundingClientRect().left),
       ),
     );
-    expect(getComputedStyle(pane).borderTopLeftRadius).toBe("10px");
+    expect(getComputedStyle(pane).borderTopLeftRadius).toBe("12px");
   });
 
   it("lays the panes out from the Pane layout menu, dims what does not fit and equalizes", async () => {
@@ -1492,8 +1523,8 @@ describe("TabStrip", () => {
     await show(app);
     await expect.element(tabEl(live)!).toHaveAccessibleDescription(PROD_LABEL);
     expect(wrap(live)!.getAttribute("data-prod-host")).toBe("true");
-    await expect.element(tabEl(live)!.querySelector<HTMLElement>("[data-prod]")!).toBeVisible();
-    expect(tabEl(live)!.querySelector("[data-prod] .tm-pill")?.textContent).toBe("prod");
+    expect(tabEl(live)!.querySelector("[data-prod]")?.classList.contains("sr-only")).toBe(true);
+    expect(tabEl(live)!.querySelector(".tm-pill")).toBeNull();
     // Any pane counts: a local split does not hide it. The tab now shows
     // under this computer, so the saved host gets an origin mark too.
     app.workspace.split("row", { kind: "local", project: "home" });

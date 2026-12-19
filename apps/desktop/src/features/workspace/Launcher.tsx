@@ -612,18 +612,24 @@ export function Launcher({
       : []),
   ];
   const items = taskCheckout ? agents : launcherEntries(place, shells, actions, agents);
-  const head = (
-    <>
-      <strong>{place.host}</strong>
-      <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
-      {windowsProject && <span>Terminals start in the host's default folder</span>}
-      {explainCodex && (
-        <span id={adviceId}>
-          <CodexApprovalNote />
-        </span>
-      )}
-    </>
-  );
+  const showLocation = screen || taskCheckout || target.kind !== "project";
+  const head =
+    showLocation || windowsProject || explainCodex ? (
+      <>
+        {showLocation && (
+          <>
+            <strong>{place.host}</strong>
+            <span>{taskCheckout?.path ?? place.path ?? "No project"}</span>
+          </>
+        )}
+        {windowsProject && <span>Terminals start in the host's default folder</span>}
+        {explainCodex && (
+          <span id={adviceId}>
+            <CodexApprovalNote />
+          </span>
+        )}
+      </>
+    ) : null;
   if (screen) {
     const keys = uniqueKeys(
       items.map((item) =>

@@ -510,6 +510,14 @@ own message and action.
   one host and project.
 - One shared tab row; panes live inside a tab. Split horizontally or
   vertically, resize, move focus, maximise and restore, close one pane.
+- Keep one 12 px perimeter around the workspace, 3 px interior corners and
+  4 px resize gaps. Single and maximised panes retain the full outer radius.
+  Terminal focus alone leaves the output clear. Reveal the pane controls on
+  hover, when a control has keyboard focus and for coarse pointers.
+- Reserve space for tab actions. Keep Close available for unpinned tabs and
+  reveal More and secondary tmux marks on hover, keyboard focus, an open menu
+  or a coarse pointer. Keep the production cue and accessible description.
+  Host tags stay on the host row.
 - The **Pane layout** button at the right of the tab strip opens the layout menu.
   Press `Ctrl+Shift+\` (`⌘\` on macOS) to split a single pane or cycle layouts.
   The menu offers **Single** (the focused pane alone, the others keep
@@ -594,7 +602,10 @@ own message and action.
 
 ### 7.2 New tab (the launcher)
 
-- A quick menu anchored to its button, not a second command palette.
+- The 36 by 32 px launcher opens a quick menu. Desktop project launches
+  identify the host and project through the menu and action hints. Keep the
+  explicit location for task checkouts, standalone hosts and phone launches.
+  Always show launch warnings when applicable.
 - Groups: **Terminal** (the shells preflight found, the default marked),
   **Coding agents**, **Preview & settings**.
 - An agent that is not installed is disabled, with the reason and a link to
