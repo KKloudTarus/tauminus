@@ -25,6 +25,8 @@ import {
   Folder,
   Server,
   Settings,
+  SplitDown,
+  SplitPane,
   TerminalTab,
   Wrench,
 } from "@/design/icons.tsx";
@@ -247,7 +249,7 @@ function PaletteSearch({
         </div>
       }
     >
-      <div className="flex shrink-0 items-center gap-2 mx-2.5 mt-2.5 rounded-[var(--tm-field-radius)] bg-[var(--tm-palette-inset)] px-3">
+      <div className="flex shrink-0 items-center gap-2 mx-2.5 mt-2.5 rounded-[var(--tm-field-radius)] bg-[var(--tm-elev)] px-3">
         <IconButton className="tm-palette-back" label="Back" icon={<ArrowLeft />} onClick={close} />
         <input
           data-autofocus
@@ -258,7 +260,7 @@ function PaletteSearch({
           aria-controls={listId}
           aria-activedescendant={selected?.id}
           placeholder={scoped ? "Find a project or tab…" : "Type a command, host or project…"}
-          className="h-[46px] min-w-0 flex-1 bg-transparent text-[15px] font-medium outline-none placeholder:text-muted focus-visible:outline-none pointer-coarse:text-[length:var(--tm-touch-field-text)]"
+          className="tm-field-focus h-[46px] min-w-0 flex-1 bg-transparent text-[15px] font-medium placeholder:text-muted pointer-coarse:text-[length:var(--tm-touch-field-text)]"
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -301,7 +303,7 @@ function PaletteSearch({
                     aria-posinset={position}
                     aria-selected={active}
                     aria-disabled={unavailable !== undefined ? true : undefined}
-                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-row-radius)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-foreground pointer-coarse:min-h-[var(--tm-touch-target)]"
+                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-row-radius)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold aria-selected:text-[color:var(--tm-select-text)] [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-[color:var(--tm-select-text)] pointer-coarse:min-h-[var(--tm-touch-target)]"
                     onMouseDown={(event) => event.preventDefault()}
                     onPointerMove={() => {
                       if (!active) {
@@ -316,7 +318,7 @@ function PaletteSearch({
                   >
                     <CommandIcon command={command} />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate">{command.label}</span>
+                      <span className="block [overflow-wrap:anywhere]">{command.label}</span>
                       {unavailable && (
                         <span className="block text-[11px] leading-4 text-muted italic [overflow-wrap:anywhere]">
                           {unavailable}
@@ -324,7 +326,7 @@ function PaletteSearch({
                       )}
                     </span>
                     {command.target && (
-                      <span className="max-w-[40%] truncate text-[11px] text-muted">
+                      <span className="max-w-[40%] text-[11px] text-muted [overflow-wrap:anywhere]">
                         {command.target}
                       </span>
                     )}
@@ -356,6 +358,8 @@ function PaletteSearch({
 
 function CommandIcon({ command }: { command: Command }) {
   const className = "size-4 shrink-0 text-muted";
+  if (command.id === "pane.splitRight") return <SplitPane className={className} />;
+  if (command.id === "pane.splitDown") return <SplitDown className={className} />;
   if (command.group === "Settings") return <Settings className={className} />;
   if (command.id.startsWith("nav.host.") || command.id === "hosts.add") {
     return <Server className={className} />;

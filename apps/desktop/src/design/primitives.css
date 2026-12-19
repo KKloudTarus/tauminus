@@ -432,7 +432,10 @@
     background: var(--tm-field-selection);
     color: var(--tm-text);
   }
-  :root:not([data-pointer-focus]) :is(.tm-input, .tm-select):focus-visible {
+  .tm-field-focus {
+    outline: none;
+  }
+  :root:not([data-pointer-focus]) :is(.tm-input, .tm-select, .tm-field-focus):focus-visible {
     outline: var(--tm-focus-ring);
     outline-offset: 1px;
   }
@@ -836,6 +839,7 @@
     --tm-dlg-w: 540px;
   }
   .tm-size-lg,
+  .tm-size-palette,
   .tm-connection-dialog {
     background: var(--tm-dialog-surface);
   }
@@ -936,10 +940,8 @@
     --tm-dlg-w: 600px;
     height: min(520px, 76dvh);
     border: 0;
-    --tm-palette-inset: color-mix(in oklab, var(--tm-elev) 67%, var(--tm-rail));
   }
   .tm-size-palette .tm-dialog-foot {
-    background: var(--tm-palette-inset);
     min-height: 55px;
     padding: 10px 24px;
     border: 0;
