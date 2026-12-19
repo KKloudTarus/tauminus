@@ -3,6 +3,102 @@
 Measurements that back performance claims. Each entry records the build, the
 machine, and the exact command, so it can be repeated.
 
+## Desktop release parity
+
+Use the frozen main revision `94b6def6afbbeca9811d505b7056a967562864e6`
+for [#1013](https://github.com/KKloudTarus/tauminus/issues/1013).
+Repeat the complete comparison with the exact unmodified merge base if it
+differs. Use the integrated candidate SHA for sign-off. Apply the same
+measurement-only probes on both builds, and publish their diff and hash.
+Keep the release assets measurement free of probes. An unavailable baseline
+(including an absent host-group toggle) blocks that comparison. Record the
+gap on the issue. A status update cannot stand in for a grouping change.
+
+### Collection protocol
+
+On each OS, pin one machine, toolchain, WebView, actual renderer, GPU, power
+mode, 60 Hz refresh, scale, 1440 ? 900 CSS px window, light theme, input
+dataset, cache protocol and background load. Record actual values and the
+commands with each trace. Keep separate batches for other configurations.
+Run ten pairs per workload, alternating baseline first on odd pairs and
+candidate first on even pairs. Keep all attempts. Cold starts use an isolated
+fresh profile. Warm starts use one untimed launch with the same build and
+dataset before measurement. No other run-level warmups. Keep the existing
+harness setup and timing windows below.
+
+- Measure launch from process start to first usable shell output. During
+  the 10 s full shell idle window sample app and WebView RSS once a second
+  and report medians and CPU time divided by wall time as percent of a core.
+  Report peaks over the complete run. Sum simultaneous process readings
+  before reducing totals. Measure built frontend, installed assets, startup
+  JS and gzipped startup JS separately. Use the editor bundle test's uncached
+  gzip closures for each editor and language download.
+- Keep each native scenario in `ci/bench_summary.py` separate. Use raw times,
+  rendered frames per second, parsed PTY bytes per elapsed second, percentage
+  drops, latency statistics, WebView peak and absolute change between the
+  post-round WebView readings. Retain all existing checks, including Linux
+  session load and any tracked misses. In mixed load use the timed flood
+  interval for parsed PTY and downloaded bytes per second, rendered FPS,
+  input and each drop percentage (per-gap, missing, empty and stalled).
+  Take the maximum absolute WebView deviation from the idle median.
+- Keep list results in the production Chromium fixture harness. In addition
+  to the existing burst, alternate host and status grouping 50 times with
+  the same 500 sessions. Measure dispatch through layout of the new groups
+  and check identities and counts after each change.
+- For native interactions, start with four local terminal tabs on the
+  same fixture project. Alternate tabs 1 and 2 and independently open
+  Settings, Add host and SFTP (fixed loopback target) 24 times each. Restore
+  the starting tab and dismiss each surface between observations. Record
+  input through the first painted result, excluding tooltip delay.
+- Under mixed load replay 24 alternating forward and reverse drags per
+  axis and layout (nested three-way subdivision of one side and equal
+  four-way). Start on the central divider. Move 120 CSS px over 30 equal
+  steps at 60 Hz using the same timestamped path. Record pointer to painted
+  divider and terminal repaint separately, frame gaps and dropped share at
+  60 Hz, and release to final fit. Keep input and coalescing counts. Check
+  grid and PTY sizes, cancellation and subsequent response. Window resize
+  and handler timing are insufficient.
+- Use nearest-rank p95 for new probes. Keep existing percentiles unchanged.
+  Missing samples, failed integrity or continuity, changed inputs, process
+  churn, external load or timing noise that prevents a reliable verdict
+  block the batch. Publish the cause before repeating a whole invalid batch.
+  Retain every genuine budget failure, including inherited failures.
+
+### Comparing the evidence
+
+Store raw reports, traces, commands and logs under
+`<candidate>/<baseline>/<platform>/<workload>/<pair>/<sha>/` in the
+published artifacts. Keep the original Bench, Mixed-load bench and List
+performance checks. Their existing output requires normalization before
+comparison. Verify the raw evidence and its links separately.
+
+```sh
+python -B ci/bench_parity_test.py
+python -B ci/bench_parity.py batch.json > parity.csv
+```
+
+The JSON root has `baseline` and `candidate` (full lowercase commit hashes)
+and `platforms`, keyed by Linux, Windows and macOS. Each platform maps every
+workload returned by [workloads](../ci/bench_parity.py) to an object with
+`pins` (nonempty strings for every key in `PINS`) and `pairs`. Each pair
+contains two run objects in execution order. Each run supplies its `sha`,
+observed `pins`, unique `evidence` path, `valid` (sample quality),
+`checksPassed` (all source gates including integrity) and `values` keyed
+by the exact metric names. Use unrounded JSON numbers in the indicated
+units, including percentages on a 0?100 scale for drops. Never substitute
+zero for missing data. See the [synthetic fixture](../ci/bench_parity_test.py)
+for the complete structure.
+
+The comparator fails on incomplete input, a failed check, a per-run budget
+miss on either side or any worse median. Higher is better for FPS and
+throughput. All other metrics are costs. The CSV reports each metric
+independently with candidate minus baseline differences in pair order,
+their range and the difference of batch medians. Keep the original JSON
+alongside the CSV. The comparator checks the declared run metadata and
+values. It cannot establish that the underlying captures are genuine or
+that an environment was uncontended.
+
+
 ## Four-pane mixed load
 
 The opt-in `Mixed-load bench` workflow builds the release desktop on Linux,

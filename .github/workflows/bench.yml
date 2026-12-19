@@ -63,6 +63,8 @@ jobs:
 
       - name: Test budget gates
         run: python ci/bench_summary_test.py
+      - name: Test release parity comparisons
+        run: python -B ci/bench_parity_test.py
       - name: Test process selection in the RSS sampler
         if: runner.os == 'Linux'
         run: bash ci/bench_sampler_test.sh
