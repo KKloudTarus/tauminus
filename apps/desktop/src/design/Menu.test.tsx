@@ -357,6 +357,8 @@ describe("Menu keyboard and reasons", () => {
     expect(document.activeElement).toBe(paste.element());
     await userEvent.keyboard("{Enter}");
     expect(menu()).not.toBeNull();
+    await userEvent.keyboard("{End}");
+    expect(focusedName()).toBe("Copy");
     await userEvent.keyboard("{Escape}");
     expect(menu()).toBeNull();
   });

@@ -117,7 +117,7 @@ export function Menu({
     disabledReason === "tooltip" &&
     window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
     !window.matchMedia("(any-pointer: coarse)").matches;
-  const focusable = focusDisabled || explainOnFocus ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
+  const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
   // Resolve each level against fresh props so agent activity, availability
   // and callbacks remain live while a submenu is open.
   const [trail, setTrail] = useState<string[]>([]);
@@ -209,7 +209,10 @@ export function Menu({
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (composing(e.nativeEvent)) return;
-    const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(focusable) ?? []);
+    // Arrows reach explanations. Home and End keep their existing command targets.
+    const arrows = e.key === "ArrowDown" || e.key === "ArrowUp";
+    const selector = explainOnFocus && arrows ? ITEM : focusable;
+    const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(selector) ?? []);
     const i = els.findIndex((el) => el === document.activeElement);
     const move = (to: number) => {
       e.preventDefault();
