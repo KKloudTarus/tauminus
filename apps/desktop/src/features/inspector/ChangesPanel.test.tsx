@@ -3,7 +3,7 @@
 import "./inspector.css";
 import { expect, it, vi } from "vitest";
 import { render, type RenderOptions } from "vitest-browser-react";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import type { GitCommitView } from "@/ipc/git.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
@@ -476,7 +476,7 @@ it("refreshes for a successful project file save and project command end", async
   expect(status).toHaveBeenCalledTimes(2);
 });
 
-it("keeps the focused row mounted while scrolling to the last file in a large list", async () => {
+it("keeps a tab stop before first focus and preserves focus while scrolling a large list", async () => {
   const git = new FakeGitClient();
   const status = await git.status("p", "manual");
   status.entries = Array.from({ length: 500 }, (_, i) => ({
@@ -505,6 +505,19 @@ it("keeps the focused row mounted while scrolling to the last file in a large li
   await expect.element(first).toBeVisible();
   expect(panel.scrollHeight).toBeGreaterThan(panel.clientHeight);
   expect(last.elements()).toHaveLength(0);
+  const rect = panel.getBoundingClientRect();
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    x: rect.x + rect.width / 2,
+    y: rect.y + rect.height / 2,
+    deltaX: 0,
+    deltaY: panel.scrollHeight,
+  });
+  await expect.element(last).toBeVisible();
+  expect(panel.querySelectorAll('[role="treeitem"][tabindex="0"]')).toHaveLength(1);
+  await expect.element(item("Changes")).toHaveAttribute("tabindex", "0");
+  panel.scrollTop = 0;
+  await vi.waitFor(() => expect(last.elements()).toHaveLength(0));
   first.element().focus();
   panel.scrollTop = panel.scrollHeight;
   await expect.element(last).toBeVisible();

@@ -365,8 +365,8 @@ export function ChangesPanel({
     };
     void refresh("manual");
   };
-  const current = rows.find((r) => r.key === selected);
-  const currentIndex = current ? rows.indexOf(current) : -1;
+  const currentIndex = selected === undefined ? -1 : rows.findIndex((r) => r.key === selected);
+  const current = rows[currentIndex];
   const shownFile = current?.kind === "file" ? current.change : undefined;
   const target = rollbackTarget(current);
   const noRollback = target.reason || rollbackReason(target.items);
@@ -856,7 +856,7 @@ export function ChangesPanel({
                   rows={rows}
                   scroller={scroller}
                   estimatedRowHeight={28}
-                  {...(currentIndex >= 0 && { activeIndex: currentIndex })}
+                  activeIndex={Math.max(currentIndex, 0)}
                   renderRow={(r) => {
                     const i = rows.indexOf(r);
                     const c = r.change;
