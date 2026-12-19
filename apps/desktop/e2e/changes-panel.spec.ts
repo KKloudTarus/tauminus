@@ -36,6 +36,16 @@ test("opens a project diff from Changes without launching another terminal", asy
   );
   expect(centers).toHaveLength(2);
   expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
+  const generate = inspector.getByRole("button", { name: "Generate from committed changes" });
+  await page.setViewportSize({ width: 1120, height: 720 });
+  await page.getByRole("separator", { name: "Resize Inspector" }).press("Home");
+  await page.evaluate(() => document.fonts.ready);
+  await expect(generate).toHaveCSS("width", "180px");
+  expect((await generate.boundingBox())?.height).toBeCloseTo(49.59, 0);
+  await expect(inspector.getByRole("textbox", { name: "Base branch" })).toHaveCSS(
+    "padding-left",
+    "8px",
+  );
   await disclosure.press("Enter");
   // Unversioned Files starts closed; a box includes a file without staging it.
   const changes = inspector.getByRole("tree", { name: "Changes" });

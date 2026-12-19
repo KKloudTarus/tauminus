@@ -196,8 +196,16 @@
     height: auto;
     white-space: normal;
     line-height: 1.4;
+    font-weight: 550;
     border-radius: var(--tm-field-radius);
     font-size: var(--tm-fs-sm);
+  }
+  fieldset.tm-form-actions {
+    --tm-field-padding: var(--tm-space-2);
+  }
+  :where(fieldset.tm-form-actions) > .tm-btn-sm:where(:not([aria-expanded])) {
+    padding-block: calc(var(--tm-space-2) - 1px);
+    text-wrap: balance;
   }
   :where(.tm-form-actions) .tm-btn[aria-expanded] {
     color: var(--tm-text);
