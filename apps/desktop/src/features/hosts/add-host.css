@@ -125,7 +125,7 @@
   background: var(--tm-field-bg);
   height: var(--tm-ctl-h);
 }
-.tm-ah-section:has(.tm-file-preview) .tm-ah-source > :is(svg, small) {
+.tm-ah-section:has(.tm-file-preview) .tm-ah-source-detail {
   display: none;
 }
 .tm-ah-address {

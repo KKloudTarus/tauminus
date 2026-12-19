@@ -88,7 +88,11 @@ const FILE_SOURCES: readonly {
   },
   { kind: "csv", label: "A CSV file…", name: "CSV", detail: ".csv", icon: "file" },
 ];
-const SOURCE_ICON = { local: <Server />, file: <File />, folder: <Folder /> } as const;
+const SOURCE_ICON = {
+  local: <Server className="tm-ah-source-detail" />,
+  file: <File className="tm-ah-source-detail" />,
+  folder: <Folder className="tm-ah-source-detail" />,
+} as const;
 
 /** What a section is for, kept out of the way: an info mark whose tooltip says it. */
 function About({ topic, text }: { topic: string; text: string }) {
@@ -257,7 +261,7 @@ export function useFileOrCloudImport({
             >
               {SOURCE_ICON[source.icon]}
               <span>{source.name}</span>
-              <small>{source.detail}</small>
+              <small className="tm-ah-source-detail">{source.detail}</small>
             </button>
           ))}
         </div>
