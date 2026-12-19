@@ -54,7 +54,7 @@ import {
   statusText,
 } from "./frame.ts";
 
-const PANEL_TOGGLE = "text-faint rounded-(--tm-radius-lg)";
+const PANEL_TOGGLE = "text-faint";
 const PALETTE_CENTRE = "absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2";
 
 /** What the frame tells what sits in its sidebar slot. */

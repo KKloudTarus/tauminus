@@ -301,7 +301,7 @@ function PaletteSearch({
                     aria-posinset={position}
                     aria-selected={active}
                     aria-disabled={unavailable !== undefined ? true : undefined}
-                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-radius-lg)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-foreground pointer-coarse:min-h-[var(--tm-touch-target)]"
+                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-row-radius)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-foreground pointer-coarse:min-h-[var(--tm-touch-target)]"
                     onMouseDown={(event) => event.preventDefault()}
                     onPointerMove={() => {
                       if (!active) {

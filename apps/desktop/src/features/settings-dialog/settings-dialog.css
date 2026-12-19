@@ -6,7 +6,6 @@
 .tm-settings {
   --tm-dlg-w: 980px;
   border: 0;
-  background: var(--tm-elev);
 }
 
 .tm-settings .tm-dialog-main > .tm-dialog-body {
@@ -39,7 +38,7 @@
   min-width: max-content;
   margin: 0;
   font-size: var(--tm-fs-lg);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .tm-set-scope {
@@ -226,7 +225,7 @@
   flex-direction: column;
   padding: var(--tm-space-1) var(--tm-space-4);
   border-radius: var(--tm-field-radius);
-  background: var(--tm-dialog-inset);
+  background: var(--tm-elev);
 }
 
 .tm-set-rows + .tm-set-rows {

@@ -4,7 +4,6 @@
 .tm-host-tools {
   --tm-dlg-w: 980px;
   border: 0;
-  border-radius: var(--tm-dialog-radius);
 }
 
 /* Keep the target on the title line when there is room for it. */
