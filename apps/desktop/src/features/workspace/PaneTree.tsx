@@ -577,7 +577,7 @@ function TerminalPane({
           data-testid="broadcast-badge"
           data-block-obstacle
           className={cx(
-            "tm-pane-badge pointer-events-none absolute z-10 bg-warn whitespace-nowrap text-black",
+            "tm-pane-badge pointer-events-none absolute z-10 bg-warn-bg whitespace-nowrap text-warn",
             !fills && "broadcast-live",
             // Leave the controls' row clear. In a narrow split the badge
             // fits below REC instead of beside it.

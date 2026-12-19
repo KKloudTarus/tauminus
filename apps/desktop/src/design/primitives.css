@@ -15,8 +15,8 @@
     display: inline-flex;
     align-items: center;
     max-width: calc(100% - var(--tm-space-6));
-    padding-inline: var(--tm-space-2);
-    line-height: 1.45;
+    padding-inline: var(--tm-space-1-5);
+    line-height: var(--tm-badge-height);
     border-radius: var(--tm-radius-sm);
     font-size: var(--tm-fs-xs);
     font-weight: 600;
@@ -1117,8 +1117,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 18px;
-    padding: 0 6px;
+    height: var(--tm-badge-height);
+    padding: 0 var(--tm-space-1-5);
     border-radius: var(--tm-radius-sm);
     background: var(--tm-hover);
     color: var(--tm-muted);

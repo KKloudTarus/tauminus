@@ -545,6 +545,8 @@
   --tm-workspace-radius: 10px;
   --tm-split-radius: 2px;
   --tm-header-height: 32px;
+  --tm-badge-height: 18px;
+  --tm-space-1-5: 6px;
   --tm-strip-height: calc(var(--tm-header-height) + var(--tm-space-1));
   --tm-dialog-shadow: var(--tm-elev-2);
   --tm-space-1: 4px;

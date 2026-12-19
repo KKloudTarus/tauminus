@@ -421,9 +421,8 @@ export function TerminalView({
           data-testid="recording-status"
           data-recording
           data-block-obstacle
-          // Below the Broadcast badge when the pane has one, so both show; above a
-          // command's header.
-          className="tm-pane-badge bg-prod-fill text-on-primary absolute top-2 right-3 z-[4] in-data-[broadcast=true]:top-9"
+          // Beside Broadcast and below the pane controls.
+          className="tm-pane-badge bg-danger-bg text-error absolute top-2 right-3 z-[4] in-data-[broadcast=true]:top-9"
           title="This pane is being recorded"
         >
           ● REC

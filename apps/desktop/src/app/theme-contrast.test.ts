@@ -144,6 +144,8 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     ).toBeGreaterThanOrEqual(4.5);
     expect(contrast(color("--tm-text"), color("--tm-red-soft"))).toBeGreaterThanOrEqual(7);
     expect(contrast(color("--tm-text"), color("--tm-warn-bg"))).toBeGreaterThanOrEqual(7);
+    expect(contrast(color("--tm-amber"), color("--tm-warn-bg"))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(color("--tm-red"), color("--tm-danger-bg"))).toBeGreaterThanOrEqual(4.5);
     expect(contrast(color("--tm-tooltip-fg"), color("--tm-tooltip-bg"))).toBeGreaterThanOrEqual(7);
     expect(contrast(color("--tm-diff-add-fg"), color("--tm-diff-add-bg"))).toBeGreaterThanOrEqual(
       4.5,

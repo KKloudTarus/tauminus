@@ -549,8 +549,22 @@ test("keeps terminal rows visible while dragging nested and four-pane splits", a
 
   async function dragBoth(count: number, delta: number) {
     await expect(f.screens).toHaveText(Array<RegExp>(count).fill(/\$/u));
+    // Force wrapping across the moving split. Verify both command and reply
+    // after reflow so a surviving prompt alone cannot hide lost output.
+    const line = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0")).join("-");
+    await typeIn(page, "echo " + line);
+    async function checkOutput() {
+      await expect
+        .poll(async () => (await f.focusedScreen.textContent())?.replace(/\s/gu, ""))
+        .toContain("echo" + line + line + "$");
+      const cursor = f.focusedScreen.locator(".xterm-cursor");
+      await expect(cursor).toBeInViewport({ ratio: 1 });
+    }
+    await checkOutput();
     await drag("Resize panes side by side", delta, 0);
+    await checkOutput();
     await drag("Resize panes top and bottom", 0, delta);
+    await checkOutput();
   }
 
   await dragBoth(3, 48);

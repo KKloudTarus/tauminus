@@ -1427,13 +1427,25 @@ describe("maximise and restore", () => {
         }
       }
 
+      app.workspace.terminal(right!)!.setRecording(activeRecording);
+      const rec = page.getByTestId("recording-status");
+      await expect.element(rec).toBeVisible();
+      const checkBadges = () => {
+        const badge = pane.querySelector('[data-testid="broadcast-badge"]')!;
+        checkOverlays(pane, [badge, rec.element()]);
+        for (const item of [badge, rec.element()]) {
+          expect(item.getBoundingClientRect().height).toBe(18);
+        }
+      };
       await checkStatus("Broadcast", "Maximize pane");
+      checkBadges();
       app.tabs.toggleMaximize();
       await expect.poll(() => pane.dataset["maximized"]).toBe("true");
       app.workspace.terminal(left!)!.terminal.write("\u0007");
       const alert = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
       await expect.element(alert).toBeVisible();
       await checkStatus("Broadcast paused", "Restore panes", [alert.element()]);
+      checkBadges();
     },
   );
 

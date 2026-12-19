@@ -544,6 +544,7 @@
     margin: 0;
     padding: 0;
     height: 3px;
+    background: currentColor;
     overflow: hidden;
   }
   .broadcast-live svg {
@@ -556,6 +557,7 @@
   margin: 0;
   padding: 0;
   height: 3px;
+  background: currentColor;
   overflow: hidden;
 }
 .broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > .tm-broadcast-icon {
