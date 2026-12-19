@@ -46,7 +46,13 @@ function input(field: HTMLElement, value: string) {
 }
 
 const frame = () => new Promise<number>((resolve) => requestAnimationFrame(resolve));
-const metric = (name: string, value: number, under: number) => ({ name, value, under });
+const metric = (key: string, name: string, value: number, under: number, samples = [value]) => ({
+  key,
+  name,
+  value,
+  under,
+  samples,
+});
 
 export async function hosts() {
   const projects = await (await fakeSeededProjects()).list();
@@ -70,9 +76,12 @@ export async function hosts() {
   const lastMounted = () => tree.querySelector("[data-key]:last-child")?.getAttribute("data-key");
   const initialLast = lastMounted();
   const frames = new FrameCounter();
+  const timestamps: number[] = [];
   await frame();
   for (let i = 0; i < 181; i++) {
-    frames.tick(await frame());
+    const at = await frame();
+    frames.tick(at);
+    timestamps.push(at);
     scroller.scrollTop += 84;
   }
   if (scroller.scrollTop === 0 || initialLast === lastMounted())
@@ -80,8 +89,14 @@ export async function hosts() {
   scroller.scrollTop = scroller.scrollHeight;
   await until(() => !!tree.querySelector('[aria-label="host-09999"]'), "last host");
   return [
-    metric("host search p95 (ms)", summarize(samples).p95, 60),
-    metric("tree scroll dropped frames (%)", 100 * frames.droppedShare, 5),
+    metric("hostP95", "host search p95 (ms)", summarize(samples).p95, 60, samples),
+    metric(
+      "scrollDrop",
+      "tree scroll dropped frames (%)",
+      100 * frames.droppedShare,
+      5,
+      timestamps,
+    ),
   ];
 }
 
@@ -114,7 +129,7 @@ export async function palette() {
       throw new Error("The ranked result is missing");
     samples.push(performance.now() - start);
   }
-  return [metric("palette keystroke p95 (ms)", summarize(samples).p95, 16)];
+  return [metric("paletteP95", "palette keystroke p95 (ms)", summarize(samples).p95, 16, samples)];
 }
 
 export async function agents() {
@@ -213,8 +228,8 @@ export async function agents() {
       throw new Error("Changing grouping lost a session or changed its status");
   }
   return [
-    metric("agent regroup p95 (ms)", summarize(samples).p95, 16),
-    metric("agent status/host toggle p95 (ms)", summarize(toggles).p95, 16),
+    metric("regroupP95", "agent regroup p95 (ms)", summarize(samples).p95, 16, samples),
+    metric("toggleP95", "agent status/host toggle p95 (ms)", summarize(toggles).p95, 16, toggles),
   ];
 }
 
@@ -236,7 +251,7 @@ export async function files() {
     const tree = element('[role=tree][aria-label="Files in Bench project"]');
     tree.scrollTop = tree.scrollHeight;
     await until(() => !!tree.querySelector('[data-file-path="file-4999.txt"]'), "last file");
-    return [metric("5,000-entry folder open (ms)", opened, 100)];
+    return [metric("files", "5,000-entry folder open (ms)", opened, 100)];
   } finally {
     FakeProjectFilesClient.prototype.list = original;
   }
@@ -277,7 +292,7 @@ export async function changes() {
     const scroller = tree.parentElement!;
     scroller.scrollTop = scroller.scrollHeight;
     await until(() => !!tree.querySelector(changeRow("file-4999.txt")), "last change");
-    return [metric("5,000-file Changes open (ms)", opened, 100)];
+    return [metric("changes", "5,000-file Changes open (ms)", opened, 100)];
   } finally {
     git.status = original;
   }

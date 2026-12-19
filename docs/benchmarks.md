@@ -71,6 +71,18 @@ harness setup and timing windows below.
   block the batch. Publish the cause before repeating a whole invalid batch.
   Retain every genuine budget failure, including inherited failures.
 
+### Production list evidence
+
+Run the desktop list harness with a fresh Playwright `--output` directory per
+revision and pair. Each test writes its surface JSON before checking the
+budget. Keep those files with the test report, exact SHA and machine record.
+The `key` matches the comparator's lists workload and `value` is unrounded.
+For `scrollDrop`, samples are animation-frame timestamps in milliseconds.
+The other samples are elapsed milliseconds. Require successful workload
+checks and complete files before comparison. Never reconstruct values from
+the two-decimal console output. Apply identical probes to the baseline and
+candidate. Missing baseline actions remain open.
+
 ### Split drag traces
 
 The [split analyzer](../ci/bench_resize.mjs) generates inputs and reduces
