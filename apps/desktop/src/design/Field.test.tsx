@@ -52,7 +52,7 @@ test.each(THEMES)("fields keep their surface and dimensions in %s", async (theme
   const field = name.element();
   const initial = paint(field);
   expect(initial.bounds.height).toBe(34);
-  expect(initial.radius).toBe("10px");
+  expect(initial.radius).toBe("7px");
   expect(initial.border).toBe("rgba(0, 0, 0, 0)");
   expect(initial.background).toBe(
     theme === "dark" ? "oklab(0.2673 0 0)" : "oklab(0.9532 -0.000307818 -0.000845723)",

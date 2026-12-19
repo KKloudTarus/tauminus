@@ -7,6 +7,27 @@ below describe source inspection. The migration and evidence columns are
 open work. Architecture review, measured baseline and caller reconciliation
 are required before migration. No visual or runtime approval is implied.
 
+The [revised desktop contract](https://github.com/KKloudTarus/tauminus/issues/1013#issuecomment-7861456892)
+uses [semantic tokens](../apps/desktop/src/design/tokens.css) and
+[shared control styles](../apps/desktop/src/design/primitives.css).
+Use `--tm-row-radius` (5 px) for tree rows, menu items and options,
+`--tm-radius` (6 px) for compact icon buttons, `--tm-field-radius`
+(7 px) for fields, tabs, search and Settings navigation,
+`--tm-popover-radius` (9 px) for menus and lists and
+`--tm-dialog-radius` (14 px) for standard dialogs. Field labels and inactive
+Settings navigation use weight 500. Keep 16 px between adjacent Settings
+row groups and 6 px above and below menu separators and the Files root.
+Dim Inspector tools only at rest.
+
+RegionHead, TabStrip and Inspector share `--tm-header-height`.
+PaneTree owns clipping with `--tm-workspace-radius` and `--tm-split-radius`.
+Keep the 36 by 32 px launcher aligned as tabs overflow.
+Run [desktop geometry](../apps/desktop/e2e/layout.spec.ts) at both reference
+sizes and themes. Test changes to these roles against custom themes,
+coarse pointers and forced colors too. Recheck Files and Ports without
+Changes, and run [Git navigation](../apps/desktop/e2e/changes-panel.spec.ts)
+on a verified repository.
+
 ## Follow a change from caller to owner
 
 Paths start in [desktop source](../apps/desktop/src). Feature paths below

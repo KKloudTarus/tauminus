@@ -593,7 +593,7 @@ describe("the look of a split", () => {
     expect(section(only!).classList.contains("pane-dim")).toBe(false);
     expect(getComputedStyle(container()).borderTopWidth).toBe("0px");
     // The one pane is a card of its own.
-    expect(getComputedStyle(section(only!)).borderTopLeftRadius).toBe("12px");
+    expect(getComputedStyle(section(only!)).borderTopLeftRadius).toBe("10px");
     expect(document.querySelector('[role="separator"]')).toBeNull();
   });
 
@@ -618,10 +618,10 @@ describe("the look of a split", () => {
     const outer = getComputedStyle(container());
     expect(outer.borderTopWidth).toBe("0px");
     expect(outer.backgroundColor).toBe("rgba(0, 0, 0, 0)");
-    expect(outer.borderTopLeftRadius).toBe("12px");
+    expect(outer.borderTopLeftRadius).toBe("10px");
     expect(outer.overflow).toBe("hidden");
-    expect(getComputedStyle(section(left!)).borderTopRightRadius).toBe("3px");
-    expect(getComputedStyle(section(right!)).borderTopLeftRadius).toBe("3px");
+    expect(getComputedStyle(section(left!)).borderTopRightRadius).toBe("2px");
+    expect(getComputedStyle(section(right!)).borderTopLeftRadius).toBe("2px");
     const gap =
       section(right!).getBoundingClientRect().left - section(left!).getBoundingClientRect().right;
     expect(gap).toBeCloseTo(4, 0);
@@ -972,7 +972,7 @@ describe("maximise and restore", () => {
     expect(app.getState().maximized).toBe(tabId);
     // The pane fills the tab; the other stays mounted, inert and hidden.
     await expect.poll(() => section(right).dataset["maximized"]).toBe("true");
-    expect(getComputedStyle(section(right)).borderTopRightRadius).toBe("12px");
+    expect(getComputedStyle(section(right)).borderTopRightRadius).toBe("10px");
     const box = container().getBoundingClientRect();
     await expect.poll(() => section(right).getBoundingClientRect().width).toBe(box.width);
     expect(section(left).hasAttribute("inert")).toBe(true);

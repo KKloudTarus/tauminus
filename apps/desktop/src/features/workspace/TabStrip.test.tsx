@@ -275,7 +275,8 @@ describe("TabStrip", () => {
     expect(launchBox).toMatchObject({ width: 36, height: 32 });
     expect(wrap(first!)!.getBoundingClientRect().top).toBe(launchBox.top);
     expect(
-      launcher.element().parentElement!.getBoundingClientRect().bottom - launchBox.bottom,
+      launcher.element().parentElement!.parentElement!.getBoundingClientRect().bottom -
+        launchBox.bottom,
     ).toBe(4);
     const tab = tabEl(first!)!;
     const more = wrap(first!)!.querySelector('button[aria-label^="More actions"]')!;
@@ -839,7 +840,7 @@ describe("TabStrip", () => {
         Math.round(wrap(first!)!.getBoundingClientRect().left),
       ),
     );
-    expect(getComputedStyle(pane).borderTopLeftRadius).toBe("12px");
+    expect(getComputedStyle(pane).borderTopLeftRadius).toBe("10px");
   });
 
   it("lays the panes out from the Pane layout menu, dims what does not fit and equalizes", async () => {

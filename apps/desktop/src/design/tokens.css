@@ -20,7 +20,10 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-dialog-inset: oklch(0.97 0.002 250);
-  --tm-select: oklch(0.92 0.02 250);
+  --tm-select: color-mix(in oklab, var(--tm-accent) 12%, var(--tm-pane));
+  --tm-select-text: color-mix(in oklab, var(--tm-accent) 76%, var(--tm-text));
+  --tm-tab-active: var(--tm-pane);
+  --tm-inspector-active: var(--tm-select);
   --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.22 0.015 250);
   --tm-text2: oklch(0.34 0.015 250);
@@ -97,7 +100,7 @@
   --tm-scroll-hover: oklch(0.3 0.02 250 / 0.34);
   --tm-elev-1: 0 1px 2px oklch(0.3 0.02 250 / 0.08);
   --tm-elev-2: 0 8px 24px oklch(0.3 0.02 250 / 0.12);
-  --tm-elev-3: 0 16px 48px oklch(0.3 0.02 250 / 0.18);
+  --tm-elev-3: 0 6px 18px oklch(0.3 0.02 250 / 0.1);
   --tm-red-soft: oklch(0.96 0.02 20);
   --tm-on-accent: oklch(0.99 0 0);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -144,6 +147,9 @@
     --tm-elev: oklch(0.225 0 0);
     --tm-dialog-inset: oklch(0.252 0 0);
     --tm-select: oklch(0.255 0 0);
+    --tm-select-text: var(--tm-text);
+    --tm-tab-active: color-mix(in oklab, var(--tm-text) 4%, var(--tm-pane));
+    --tm-inspector-active: var(--tm-tab-active);
     --tm-field-selection: color-mix(in oklab, var(--tm-text) 28%, var(--tm-field-bg));
     --tm-text: oklch(0.93 0 0);
     --tm-text2: oklch(0.82 0 0);
@@ -220,7 +226,7 @@
     --tm-scroll-hover: oklch(1 0 0 / 0.3);
     --tm-elev-1: 0 1px 2px oklch(0 0 0 / 0.3);
     --tm-elev-2: 0 8px 24px oklch(0 0 0 / 0.35);
-    --tm-elev-3: 0 16px 48px oklch(0 0 0 / 0.45);
+    --tm-elev-3: 0 6px 18px oklch(0 0 0 / 0.25);
     --tm-red-soft: oklch(0.3 0.04 15);
     --tm-on-accent: oklch(0.2 0.02 270);
     --tm-prod-fill: oklch(0.5 0.17 25);
@@ -266,6 +272,9 @@
   --tm-elev: oklch(0.225 0 0);
   --tm-dialog-inset: oklch(0.252 0 0);
   --tm-select: oklch(0.255 0 0);
+  --tm-select-text: var(--tm-text);
+  --tm-tab-active: color-mix(in oklab, var(--tm-text) 4%, var(--tm-pane));
+  --tm-inspector-active: var(--tm-tab-active);
   --tm-field-selection: color-mix(in oklab, var(--tm-text) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.93 0 0);
   --tm-text2: oklch(0.82 0 0);
@@ -342,7 +351,7 @@
   --tm-scroll-hover: oklch(1 0 0 / 0.3);
   --tm-elev-1: 0 1px 2px oklch(0 0 0 / 0.3);
   --tm-elev-2: 0 8px 24px oklch(0 0 0 / 0.35);
-  --tm-elev-3: 0 16px 48px oklch(0 0 0 / 0.45);
+  --tm-elev-3: 0 6px 18px oklch(0 0 0 / 0.25);
   --tm-red-soft: oklch(0.3 0.04 15);
   --tm-on-accent: oklch(0.2 0.02 270);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -386,7 +395,10 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-dialog-inset: oklch(0.97 0.002 250);
-  --tm-select: oklch(0.92 0.02 250);
+  --tm-select: color-mix(in oklab, var(--tm-accent) 12%, var(--tm-pane));
+  --tm-select-text: color-mix(in oklab, var(--tm-accent) 76%, var(--tm-text));
+  --tm-tab-active: var(--tm-pane);
+  --tm-inspector-active: var(--tm-select);
   --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));
   --tm-text: oklch(0.22 0.015 250);
   --tm-text2: oklch(0.34 0.015 250);
@@ -463,7 +475,7 @@
   --tm-scroll-hover: oklch(0.3 0.02 250 / 0.34);
   --tm-elev-1: 0 1px 2px oklch(0.3 0.02 250 / 0.08);
   --tm-elev-2: 0 8px 24px oklch(0.3 0.02 250 / 0.12);
-  --tm-elev-3: 0 16px 48px oklch(0.3 0.02 250 / 0.18);
+  --tm-elev-3: 0 6px 18px oklch(0.3 0.02 250 / 0.1);
   --tm-red-soft: oklch(0.96 0.02 20);
   --tm-on-accent: oklch(0.99 0 0);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -527,8 +539,14 @@
   --tm-radius: 6px;
   --tm-radius-lg: 8px;
   --tm-radius-xl: 12px;
-  --tm-dialog-radius: 18px;
-  --tm-dialog-shadow: 0 22px 64px oklch(0 0 0 / 0.22), 0 4px 16px oklch(0 0 0 / 0.09);
+  --tm-row-radius: 5px;
+  --tm-popover-radius: 9px;
+  --tm-dialog-radius: 14px;
+  --tm-workspace-radius: 10px;
+  --tm-split-radius: 2px;
+  --tm-header-height: 32px;
+  --tm-strip-height: calc(var(--tm-header-height) + var(--tm-space-1));
+  --tm-dialog-shadow: var(--tm-elev-2);
   --tm-space-1: 4px;
   --tm-space-2: 8px;
   --tm-space-3: 12px;
@@ -548,7 +566,7 @@
   --tm-touch-field-text: 16px;
   --tm-ctl-h: 30px;
   --tm-field-h: calc(var(--tm-ctl-h) + var(--tm-space-1));
-  --tm-field-radius: 10px;
+  --tm-field-radius: 7px;
   --tm-theme-sample-light: oklch(1 0 0);
   --tm-theme-sample-dark: oklch(0.25 0.01 250);
   --tm-theme-sample-rail: oklch(0.88 0.015 250);

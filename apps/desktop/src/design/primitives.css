@@ -186,11 +186,20 @@
     border-color: transparent;
     color: var(--tm-muted);
   }
+  .tm-dialog .tm-btn:where(:not(.tm-btn-sm)) {
+    height: var(--tm-field-h);
+    border-radius: var(--tm-popover-radius);
+  }
+  .tm-dialog .tm-btn:where(:not(.tm-btn-primary, .tm-btn-danger, .tm-btn-ghost, :hover, :active)) {
+    background: var(--tm-field-bg);
+    border-color: transparent;
+  }
   /* Unavailable reads as off, never as a faded color. A busy button keeps its look. */
-  /* Unavailable: the reference only fades the button, whatever its kind. */
   .tm-btn:disabled,
   .tm-btn[aria-disabled="true"]:not([aria-busy="true"]) {
-    opacity: 0.5;
+    background: var(--tm-hover);
+    color: var(--tm-muted);
+    border-color: transparent;
     filter: none;
     cursor: not-allowed;
   }
@@ -226,7 +235,7 @@
     height: 28px;
     justify-content: flex-start;
     width: min(280px, 100%);
-    border-radius: 6px;
+    border-radius: var(--tm-field-radius);
     padding: 0 6px 0 10px;
     border-color: transparent;
     background: var(--tm-pane);
@@ -308,7 +317,7 @@
   .tm-field-label {
     color: var(--tm-muted);
     font-size: var(--tm-fs-xs);
-    font-weight: 400;
+    font-weight: 500;
   }
   .tm-field-hint {
     margin: 0;
@@ -436,7 +445,7 @@
     overflow-y: auto;
     list-style: none;
     border: 1px solid var(--tm-line-strong);
-    border-radius: var(--tm-radius);
+    border-radius: var(--tm-popover-radius);
     background: var(--tm-elev);
     color: var(--tm-text);
     box-shadow: var(--tm-elev-2);
@@ -446,7 +455,6 @@
   .tm-select-list:has(.tm-select-icon) {
     padding: 6px;
     border: 0;
-    border-radius: var(--tm-field-radius);
   }
   .tm-select-list:focus-visible {
     outline: none;
@@ -457,13 +465,12 @@
     gap: var(--tm-space-2);
     min-height: 26px;
     padding: 0 var(--tm-space-2);
-    border-radius: var(--tm-radius-sm);
+    border-radius: var(--tm-row-radius);
     cursor: pointer;
   }
   .tm-select-opt:where(:has(.tm-select-icon)) {
     min-height: 32px;
     padding-inline: 10px;
-    border-radius: var(--tm-radius-lg);
   }
   .tm-select-opt > small {
     margin-left: auto;
@@ -480,6 +487,7 @@
   }
   .tm-select-opt[aria-selected="true"] {
     font-weight: 500;
+    color: var(--tm-select-text);
   }
   .tm-select-opt[aria-disabled="true"] {
     color: var(--tm-dim);
@@ -499,7 +507,7 @@
     max-width: min(300px, calc(100vw - 16px));
     padding: var(--tm-space-1);
     border: 1px solid var(--tm-line-strong);
-    border-radius: var(--tm-radius);
+    border-radius: var(--tm-popover-radius);
     background: var(--tm-elev);
     color: var(--tm-text);
     box-shadow: var(--tm-elev-3);
@@ -515,7 +523,7 @@
     min-height: var(--tm-ctl-h);
     padding: 6px var(--tm-space-2);
     border: 0;
-    border-radius: var(--tm-radius-sm);
+    border-radius: var(--tm-row-radius);
     background: transparent;
     color: inherit;
     font: inherit;
@@ -603,7 +611,7 @@
   }
   .tm-menu-sep {
     height: 1px;
-    margin: var(--tm-space-1) 0;
+    margin: 6px 0;
     background: var(--tm-line);
   }
   /* Where the menu acts, such as a launcher's host and folder. */
@@ -717,15 +725,13 @@
   .tm-form-dialog {
     --tm-dlg-w: 588px;
     --tm-validation-height: 36px;
-    background: var(--tm-rail);
-    border-radius: 18px;
     overflow-wrap: anywhere;
   }
   .tm-connection-dialog {
-    height: 640px;
+    height: clamp(640px, calc(100cqh - 80px), 646px);
   }
   .tm-project-dialog {
-    height: 625px;
+    height: clamp(625px, calc(100cqh - 95px), 646.73px);
   }
   .tm-form-dialog .tm-dialog-head {
     padding: var(--tm-space-2) var(--tm-space-4);
@@ -736,6 +742,11 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: var(--tm-space-1) 20px;
+  }
+  @container dialog-viewport (height >= 742px) {
+    .tm-project-dialog .tm-dialog-titles {
+      flex-direction: column;
+    }
   }
   .tm-form-dialog .tm-dialog-titles p {
     margin: 0;
@@ -752,7 +763,7 @@
   .tm-form-dialog .tm-dialog-foot .tm-btn {
     min-height: 36px;
     font-size: var(--tm-fs-md);
-    border-radius: var(--tm-field-radius);
+    border-radius: var(--tm-radius);
   }
   .tm-validation {
     color: var(--tm-red);

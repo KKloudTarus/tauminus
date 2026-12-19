@@ -124,8 +124,8 @@ const SECONDARY =
 
 function tabClass(selected: boolean) {
   return cx(
-    "group relative flex h-8 max-w-[220px] min-w-0 shrink-0 items-center rounded-md font-medium transition-colors",
-    selected ? "bg-surface-3 text-foreground" : "text-muted hover:bg-hover hover:text-foreground",
+    "group relative flex h-(--tm-header-height) max-w-[220px] min-w-0 shrink-0 items-center rounded-(--tm-field-radius) font-medium transition-colors",
+    selected ? "bg-(--tm-tab-active) text-foreground" : "text-muted hover:bg-hover hover:text-foreground",
   );
 }
 
@@ -226,7 +226,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
   return (
     // No line under the strip: tone and space set it apart. Its 8 px gutter
     // is the work area's, so the first tab starts where the pane card does.
-    <div className="flex h-11 min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 pt-1 text-[12px] select-none">
+    <div className="flex h-(--tm-strip-height) min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 pb-(--tm-space-1) text-[12px] select-none">
       {/* The strip scrolls inside itself; New tab follows the last tab and
       stays in view at the right edge while the strip scrolls. */}
       <div
@@ -245,7 +245,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
           role="tablist"
           aria-label="Terminal tabs"
           data-testid="tab-strip"
-          className="flex h-8 shrink-0 items-stretch gap-0.5"
+          className="flex h-(--tm-header-height) shrink-0 items-stretch gap-0.5"
         >
           {tabs.map((tab, index) => (
             <TabItem
@@ -286,7 +286,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
         <IconButton
           label="New tab"
           size="sm"
-          className="sticky right-0 ml-0.5 h-8 w-9 shrink-0 self-center bg-surface-1 text-muted hover:bg-hover hover:text-foreground"
+          className="sticky right-0 ml-0.5 h-(--tm-header-height) w-9 shrink-0 self-center bg-surface-1 text-muted hover:bg-hover hover:text-foreground"
           {...(active?.diff
             ? { disabled: true, reason: "Select a terminal tab to use the launcher." }
             : {})}

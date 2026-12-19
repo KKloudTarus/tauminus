@@ -15,8 +15,9 @@
   display: flex;
   align-items: center;
   gap: var(--tm-space-1);
-  height: 40px;
-  padding: 4px 10px;
+  height: var(--tm-header-height);
+  margin-bottom: var(--tm-space-2);
+  padding-inline: 10px;
   flex-shrink: 0;
 }
 /* Project services, after the reference's Ports panel: a quiet title row,
@@ -120,7 +121,7 @@
 .inspector-tabs button {
   flex: 1;
   min-width: 0;
-  height: 32px;
+  height: var(--tm-header-height);
   padding: 0 2px;
   border-radius: var(--tm-field-radius);
   font-size: var(--tm-fs-sm);
@@ -136,8 +137,8 @@
 }
 .inspector-tabs button[aria-selected="true"] {
   font-weight: 600;
-  background: var(--tm-elev);
-  color: var(--tm-text);
+  background: var(--tm-inspector-active);
+  color: var(--tm-select-text);
 }
 /* Files bar: the filter, then the tree's tools, on one row. */
 .inspector-tools {
@@ -161,8 +162,17 @@
 .inspector-tool-row .inspector-refresh {
   margin-right: auto;
 }
-.inspector-tool-row .tm-icon-btn:not(:hover, [aria-pressed="true"], [aria-disabled="true"]) {
-  color: var(--tm-muted);
+.inspector-tool-row
+  .tm-icon-btn:not(
+    :hover,
+    :focus-visible,
+    :active,
+    :disabled,
+    [aria-expanded="true"],
+    [aria-pressed="true"],
+    [aria-disabled="true"]
+  ) {
+  color: var(--tm-dim);
 }
 .inspector-tool-row .tm-icon-btn svg {
   width: 16px;
@@ -179,7 +189,6 @@
   .inspector-tool-row .tm-icon-btn {
     width: 24px;
     height: 24px;
-    border-radius: var(--tm-radius-sm);
   }
 }
 /* The project folder as the tree's first row: its name, then its path dimmed. */
@@ -188,7 +197,7 @@
   align-items: center;
   gap: 5px;
   width: 100%;
-  margin-top: 6px;
+  margin-block: 6px;
   padding: 0 6px;
   font-size: 13px;
   text-align: left;
@@ -196,7 +205,11 @@
   flex-shrink: 0;
 }
 .tm-phone-frame .inspector-root {
-  margin-top: 0;
+  margin-block: 0;
+}
+.inspector-row,
+.inspector-root {
+  border-radius: var(--tm-row-radius);
 }
 .inspector-root:hover {
   background: var(--tm-hover);

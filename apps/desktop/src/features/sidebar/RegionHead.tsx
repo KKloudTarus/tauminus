@@ -32,7 +32,7 @@ export function RegionHead({
   // The toggle is named by the region alone; its count and badge describe it.
   const detailId = useId();
   return (
-    <div className="group/region flex min-h-[30px] shrink-0 items-center gap-0.5 pr-1.5 pl-1.5">
+    <div className="group/region flex min-h-(--tm-header-height) shrink-0 items-center gap-0.5 pr-1.5 pl-1.5">
       <h2 className="flex min-w-0 flex-1">
         <button
           type="button"

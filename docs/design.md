@@ -3,7 +3,8 @@
 ## Desktop authority
 
 During migration, [#1013](https://github.com/KKloudTarus/tauminus/issues/1013)
-sets desktop presentation and interactions. Compare the numbered views in both
+and the [19 December revision](https://github.com/KKloudTarus/tauminus/issues/1013#issuecomment-7861456892)
+set desktop presentation and interactions. Compare the numbered views in both
 themes using the portable inspector attached to the issue. Use the written
 transitions for states the pictures omit. Record differences and approval on
 the issue before changing a reference. The [spec](spec.md) and accepted
@@ -152,8 +153,8 @@ clamp the box 8 px inside the window (`design/position.ts`).
   regions are told apart by tone and space. The sidebar and Inspector edges
   paint nothing on hover, focus or drag; only the cursor changes.
 - TextInput, Textarea and Select share `--tm-field-bg` and a transparent
-  1 px border. Search uses `--tm-elev`. At default density single-line
-  fields are 34 px high with a 10 px radius. Keep fill and dimensions
+  1 px border. Command search uses `--tm-pane`. At default density single-line
+  fields are 34 px high with a 7 px radius. Keep fill and dimensions
   unchanged through selection, invalid input and opening a selector.
   Keyboard focus uses `--tm-focus-ring`. Pointer focus keeps the caret
   without the ring. In forced colors use the system selection and edge.
@@ -162,14 +163,16 @@ clamp the box 8 px inside the window (`design/position.ts`).
   a 22 px `--tm-elev` bar on the block's first row, right-aligned, 12 px
   `--tm-dim` text, failed exit in `--tm-red`, 22 px icon buttons. Only its
   buttons take the pointer.
-- Panes are cards: 10 px radius, no border, 4 px apart. Separators paint
+- Clip the workspace once at 10 px. Keep internal corners at 2 px and gaps at 4 px. Separators paint
   nothing on hover, focus or drag; only the cursor changes. The tab strip and
-  the work area share one 8 px gutter. The selected tab is a pill
-  (`surface-3`, `r-md`) with no outline; "+" follows the last tab, and the
+  the work area share one 8 px gutter. The selected tab uses `--tm-tab-active` with no underline. "+" follows the last tab, and the
   24 px Pane layout button sits in the same row. A shared pane uses the share
   teal (`--tm-share`).
 - Desktop chrome uses a 40 px title bar and a 24 px status bar at pointer
-  reference sizes. Keep the two sidebar controls neutral. Change the glyph
+  reference sizes. HOSTS, tabs, launcher and Pane layout share a 32 px row
+  below the title bar. Leave 4 px below the tabs. In view 01 the row center
+  is at y=56 and the workspace spans y=76 to 876. The Inspector visibility
+  button remains in the title bar per the measured HTML. Keep the two sidebar controls neutral. Change the glyph
   and `aria-expanded` together when a tree, dock or sheet opens or closes.
   Keep the Hosts and Agents labels and counts in monospace above independent
   scrolling lists. Check [shell geometry](../apps/desktop/e2e/layout.spec.ts)
@@ -183,7 +186,7 @@ clamp the box 8 px inside the window (`design/position.ts`).
   28 px tall with 13 px text.
 - Files tree: an ignored row's name uses `--tm-git-ignored` and its icon is at
   60% opacity.
-- Inspector tabs are 32 px tall with a 10 px corner radius. Changes appears
+- Inspector tabs are 32 px tall with a 7 px corner radius. Changes appears
   only for verified repositories on desktop. Keep the project root visible,
   reveal the file filter from the magnifier and put the commit message above
   the changes list. The selected tab uses `--tm-elev`, with no underline and

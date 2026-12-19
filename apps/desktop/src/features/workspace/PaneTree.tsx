@@ -116,7 +116,7 @@ export function PaneTree({
       ref={container}
       data-split-root
       data-maximized={filling !== undefined}
-      className="relative h-full w-full overflow-hidden rounded-[var(--tm-radius-xl)]"
+      className="relative h-full w-full overflow-hidden rounded-[var(--tm-workspace-radius)]"
     >
       <Covered value={covered}>
         <Node
@@ -549,7 +549,7 @@ function TerminalPane({
       className={cx(
         // The root clips the outer perimeter, including nested splits.
         "group/pane flex min-h-0 min-w-0 flex-col overflow-hidden bg-terminal",
-        split && !fills ? "rounded-[var(--tm-radius-xs)]" : "rounded-[var(--tm-radius-xl)]",
+        split && !fills ? "rounded-[var(--tm-split-radius)]" : "rounded-[var(--tm-workspace-radius)]",
         // The containing block is the tab's container: the groups between are static.
         fills ? "absolute inset-0 z-10" : "relative h-full",
         hidden && "invisible",

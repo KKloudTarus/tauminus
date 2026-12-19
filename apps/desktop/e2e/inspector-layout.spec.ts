@@ -18,7 +18,7 @@ for (const width of [200, 248, 360]) {
     const panel = page.getByRole("region", { name: "Project Inspector" });
     await Promise.all(
       ["Files", "Ports"].map((name) =>
-        expect(panel.getByRole("tab", { name, exact: true })).toHaveCSS("border-radius", "10px"),
+        expect(panel.getByRole("tab", { name, exact: true })).toHaveCSS("border-radius", "7px"),
       ),
     );
     // The default Home project has no repository.

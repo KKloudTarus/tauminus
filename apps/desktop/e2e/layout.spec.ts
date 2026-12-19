@@ -4,7 +4,7 @@
 // Layout across window sizes, host navigation, adaptive dialogs, touch targets and theme changes.
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { TEN_HOSTS } from "./fixtures/index.ts";
+import { bootScenario, TEN_HOSTS } from "./fixtures/index.ts";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 import { expectPhoneDialogBounds } from "./phone-controls.ts";
 
@@ -17,6 +17,78 @@ const phoneTab = (page: Page, name: string) =>
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 const PHONE = { width: 390, height: 844 };
+
+for (const theme of ["dark", "light"] as const) {
+  for (const [width, height] of [
+    [1440, 900],
+    [1080, 720],
+  ] as const) {
+    test(`aligns desktop headers and theme surfaces at ${width} in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await page.addInitScript((mode) => localStorage.setItem("tauminus.theme", mode), theme);
+      await bootScenario(page, "ten-hosts");
+      await page.evaluate(() => document.fonts.ready);
+      const f = frame(page);
+      const terminal = f.tab({ selected: true });
+      const inspector = page.getByRole("region", { name: "Project Inspector" });
+      const files = inspector.getByRole("tab", { name: "Files", exact: true });
+      const hosts = f.sidebar.getByRole("button", { name: "Hosts", exact: true });
+      await expect(inspector.getByRole("tab", { name: "Changes" })).toHaveCount(0);
+      const controls = [
+        hosts,
+        terminal,
+        f.newTabButton,
+        page.getByRole("button", { name: "Pane layout" }),
+        files,
+        inspector.getByRole("tab", { name: "Ports", exact: true }),
+      ];
+      const centers = await Promise.all(
+        controls.map((control) =>
+          control.evaluate((el) => {
+            const { y, height } = el.getBoundingClientRect();
+            return y + height / 2;
+          }),
+        ),
+      );
+      expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
+      expect(await f.newTabButton.boundingBox()).toMatchObject({ y: 40, width: 36, height: 32 });
+      expect(await f.panes.first().boundingBox()).toMatchObject({ y: 76, height: height - 100 });
+      const tab = terminal.locator("..");
+      for (const item of [tab, files]) {
+        await expect(item).toHaveCSS("height", "32px");
+        await expect(item).toHaveCSS("border-radius", "7px");
+      }
+      const root = inspector.locator(".inspector-root");
+      await expect(root).toHaveCSS("margin-top", "6px");
+      await expect(root).toHaveCSS("margin-bottom", "6px");
+      const samples = await Promise.all(
+        [page.getByRole("banner"), f.panes.first(), tab, files].map((surface) =>
+          surface.evaluate((el) => {
+            const ctx = document.createElement("canvas").getContext("2d")!;
+            ctx.fillStyle = getComputedStyle(el).backgroundColor;
+            ctx.fillRect(0, 0, 1, 1);
+            return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+          }),
+        ),
+      );
+      expect(samples).toEqual(
+        theme === "dark"
+          ? [
+              [14, 14, 14, 255],
+              [18, 18, 18, 255],
+              [24, 24, 24, 255],
+              [24, 24, 24, 255],
+            ]
+          : [
+              [241, 244, 246, 255],
+              [255, 255, 255, 255],
+              [255, 255, 255, 255],
+              [228, 236, 247, 255],
+            ],
+      );
+    });
+  }
+}
 
 test("the terminal grid fits inside its padded pane after maximizing and restoring", async ({
   page,

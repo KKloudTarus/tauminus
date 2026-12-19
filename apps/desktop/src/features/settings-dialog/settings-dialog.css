@@ -6,8 +6,7 @@
 .tm-settings {
   --tm-dlg-w: 980px;
   border: 0;
-  border-radius: 18px;
-  background: var(--tm-dialog-inset);
+  background: var(--tm-elev);
 }
 
 .tm-settings .tm-dialog-main > .tm-dialog-body {
@@ -119,7 +118,7 @@
 
 .tm-set-nav button[data-on] {
   background: var(--tm-select);
-  color: var(--tm-text);
+  color: var(--tm-select-text);
   font-weight: 600;
 }
 
@@ -227,7 +226,11 @@
   flex-direction: column;
   padding: var(--tm-space-1) var(--tm-space-4);
   border-radius: var(--tm-field-radius);
-  background: var(--tm-elev);
+  background: var(--tm-dialog-inset);
+}
+
+.tm-set-rows + .tm-set-rows {
+  margin-block-start: var(--tm-space-4);
 }
 
 .tm-set-row {

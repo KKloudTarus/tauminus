@@ -510,7 +510,7 @@ own message and action.
   one host and project.
 - One shared tab row; panes live inside a tab. Split horizontally or
   vertically, resize, move focus, maximise and restore, close one pane.
-- Keep one 12 px perimeter around the workspace, 3 px interior corners and
+- Keep one 10 px perimeter around the workspace, 2 px interior corners and
   4 px resize gaps. Single and maximised panes retain the full outer radius.
   Terminal focus alone leaves the output clear. Reveal the pane controls on
   hover, when a control has keyboard focus and for coarse pointers.

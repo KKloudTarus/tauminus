@@ -23,7 +23,7 @@ test("opens a project diff from Changes without launching another terminal", asy
   if (!(await inspector.isVisible()))
     await page.getByRole("button", { name: "Show Inspector" }).click();
   const changesTab = inspector.getByRole("tab", { name: "Changes" });
-  await expect(changesTab).toHaveCSS("border-radius", "10px");
+  await expect(changesTab).toHaveCSS("border-radius", "7px");
   await changesTab.click();
   // Unversioned Files starts closed; a box includes a file without staging it.
   const changes = inspector.getByRole("tree", { name: "Changes" });
