@@ -23,6 +23,29 @@ language context and hook into the shared layer, update every importer and
 verify the same English and Vietnamese action names on desktop and phone.
 Keep the provider in the shell and user content outside translation.
 
+### Shared API review
+
+Keep the named exports in `design/icons.tsx`. Define `IconProps` locally
+with native SVG attributes, optional numeric or CSS `size` (default 16),
+`weight` limited to regular, bold or fill, and optional `mirrored` for the
+right panel. Preserve decorative defaults and explicit accessible attributes.
+Map bold phone selection and filled favorites to supported glyphs. Keep
+state dots and the TabStrip origin marks distinct. Verify every export with
+its callers before removing the vendor type. Track `useMenu` consumers
+including HostFlyout and HostTree separately from direct Menu renderers.
+
+Review against #1012 at `d8680eb4` and refresh the comparison when it moves.
+Preserve disabled Choice change suppression and its enabled callback tests,
+tooltip newlines and long-word wrapping, and Antigravity executable lookup
+and attribution in the brand registry if that change lands. Keep the
+registry separate from general controls. Recheck disabled input with
+keyboard and pointer, long reasons at minimum width, and path-based marks.
+
+In W09, remove the duplicate compact height and font rules from
+`.sftp-edit .tm-input` and `.sftp-restart .tm-input` in `files/sftp.css`.
+Use one shared compact field treatment and leave flex constraints with
+the caller. Verify rename and restart input at both endpoint widths.
+
 | Owner and source | Existing inputs and behavior to preserve | Representative callers and checks |
 | --- | --- | --- |
 | W01 foundations, `tokens.css`, `primitives.css`, `phone.css` | Theme values, type, density, radius, elevation, status, motion, focus and coarse targets. Change defaults centrally. | Settings theme switch and phone host actions. Run `design-rules.test.ts`, `primitives-rules.test.ts` and contrast checks in both themes. |
