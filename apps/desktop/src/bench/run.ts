@@ -137,9 +137,14 @@ export async function probe(
   const marker = pendingNotes.get(terminal);
   if (marker) {
     // The marked note finishes before the shell prints its next prompt.
+    const expected = `flood-done ${marker}`;
     const ready = await waitFor(() => {
       const lines = tail(pane, terminal.rows).split("\n");
-      return !!lines.at(-1)?.trim() && lines.slice(0, -1).includes(`flood-done ${marker}`);
+      // ConPTY can repaint a completed line with explicit spaces to the right edge.
+      return (
+        !!lines.at(-1)?.trim() &&
+        lines.slice(0, -1).some((line) => line === expected.padEnd(line.length))
+      );
     }, 30_000);
     if (!ready) throw new Error(`Quiet shell did not return to its prompt after ${marker}`);
     pendingNotes.delete(terminal);
