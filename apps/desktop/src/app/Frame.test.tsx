@@ -410,15 +410,19 @@ describe("Frame", () => {
     expect(rail()).not.toBeNull();
   });
 
-  it("keeps the tree docked over the rail form while it is held", async () => {
+  it("keeps the rail mounted while a workspace dialog is open", async () => {
     const { view } = await at(1200, {
       sidebarLayout: { form: "rail", width: 256 },
-      treeHeld: true,
+      children: <Native />,
     });
-    await expect
-      .element(view.getByRole("navigation", { name: "Hosts", exact: true }))
-      .toBeVisible();
-    expect(rail()).toBeNull();
+    const original = rail();
+    expect(original).not.toBeNull();
+    await userEvent.click(view.getByRole("button", { name: "Open editor" }));
+    await expect.element(view.getByRole("dialog", { name: "Editor" })).toBeVisible();
+    expect(rail()).toBe(original);
+    expect(tree()).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(rail()).toBe(original);
   });
 
   it("resizes the tree by dragging its edge and saves once, on release", async () => {

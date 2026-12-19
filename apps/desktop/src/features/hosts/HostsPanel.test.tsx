@@ -953,7 +953,7 @@ describe("HostsPanel", () => {
     expect(app.hosts.getSnapshot().notice).toBeUndefined();
   });
 
-  it("shows touch-sized host, project and tab rows, connection actions and the full-screen Add host form", async () => {
+  it("shows touch-sized host, project and tab rows, and connection actions", async () => {
     const links = new DrivenLinks();
     const { app, web, api } = await setup({ alpha: true, links, prod: true });
     const done = vi.fn<() => void>();
@@ -1019,6 +1019,20 @@ describe("HostsPanel", () => {
       .click();
     await expect.element(page.getByRole("dialog", { name: "Add project" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
+  });
+
+  it("opens the full-screen Add host form from both phone entry points", async ({
+    onTestFinished,
+  }) => {
+    const { app } = await setup();
+    const { innerWidth, innerHeight } = window;
+    onTestFinished(() => page.viewport(innerWidth, innerHeight));
+    await page.viewport(390, 844);
+    await render(<Root shell={app} />);
+    await page
+      .getByRole("navigation", { name: "Workspace views" })
+      .getByRole("button", { name: "Hosts" })
+      .click();
     const addButtons = page.getByRole("button", { name: "Add host", exact: true });
     expect(addButtons.elements()).toHaveLength(2);
     for (const add of addButtons.elements()) {
@@ -1471,7 +1485,7 @@ describe("HostsPanel", () => {
   });
   it("gives focus back to what opened Add host, and to the pane only once that is gone", async () => {
     const { app } = await setup();
-    await show(app);
+    await render(<Root shell={app} />);
     const focusPane = vi.spyOn(app, "focusActivePane");
     const dialog = page.getByRole("dialog", { name: "Add host" });
     // Its shortcut over a focused row of the docked tree: focus comes back to the row.

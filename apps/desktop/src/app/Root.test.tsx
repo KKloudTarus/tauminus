@@ -634,7 +634,7 @@ describe("Root", () => {
     expect(dock()).toBeNull();
   });
 
-  it("keeps an editor opened from the rail of a narrow window when the window widens, then shows the rail again", async () => {
+  it("keeps Add host and the rail in place when a narrow window widens", async () => {
     const app = shell();
     app.windowLayout.setSidebar({ form: "rail", width: 256 });
     app.workspace.newTab(HOME_TERMINAL);
@@ -650,22 +650,23 @@ describe("Root", () => {
 
     await view.rerender(box(740));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
-    // Add host on the rail opens the tree's sheet and its editor.
+    // The dialog belongs to the window, independent of the sidebar.
     await userEvent.click(
       view.getByRole("navigation", { name: "Hosts (collapsed)" }).getByRole("button", {
         name: "Add host",
       }),
     );
     await vi.waitFor(() => expect(name()).not.toBeNull());
-    expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="Sidebar"]')).toBeNull();
+    expect(rail()).not.toBeNull();
     await userEvent.type(view.getByRole("textbox", { name: "Name", exact: true }), "db-prod");
     await userEvent.type(view.getByRole("textbox", { name: "Host name or IP" }), "10.0.0.5");
     const addr = view.getByRole("textbox", { name: "Host name or IP" }).element();
 
     await view.rerender(box(1200));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
-    // The user chose the rail, but the editor has nowhere else to show.
-    await vi.waitFor(() => expect(dock()).not.toBeNull());
+    expect(dock()).toBeNull();
+    expect(rail()).not.toBeNull();
     expect(name()?.value).toBe("db-prod");
     expect(modal()).not.toBeNull();
     expect(document.activeElement).toBe(addr);
@@ -673,8 +674,7 @@ describe("Root", () => {
     expect(addr instanceof HTMLInputElement && addr.value).toBe("10.0.0.50");
     expect(name()?.value).toBe("db-prod");
 
-    // Closing the editor returns the sidebar to the rail the user chose. What
-    // was typed is asked about first.
+    // Closing a dirty form still asks before discarding its values.
     await userEvent.keyboard("{Escape}");
     await userEvent.click(view.getByRole("button", { name: "Discard" }));
     await vi.waitFor(() => expect(dock()).toBeNull());

@@ -23,7 +23,6 @@ import {
 import { flushSync } from "react-dom";
 
 import { Button, IconButton } from "@/design/Button.tsx";
-import { focusFellBack } from "@/design/focus.ts";
 import {
   Close,
   CollapseAll,
@@ -183,7 +182,7 @@ export function HostsPanel({
     shell.workspace.getSnapshot,
   );
   // Picking a project with no tab changes the shell's state, not the workspace's.
-  const { maximized, pickedProject, addingHost, addHostMode, treeFocus } = useSyncExternalStore(
+  const { maximized, pickedProject, treeFocus } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
@@ -325,21 +324,13 @@ export function HostsPanel({
     });
   }, [matches, deferredQuery, saved, tabRefs, hostLabels, state.status, state.error, inventory]);
 
-  // Add host chosen on the rail: the frame docks this tree (or opens its
-  // sheet), then Add host opens here, where its dialog is in the page.
   const aside = useRef<HTMLElement>(null);
-  const addFromRail = useRef(false);
   // The mode Add host shows, while it is open.
   const [adding, setAdding] = useState<AddHostMode>();
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
   const [checking, setChecking] = useState<HostView>();
   // A host whose changed key is verified: its Check dialog connects at once.
   const [verifying, setVerifying] = useState<HostView>();
-  useEffect(() => {
-    if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
-    addFromRail.current = true;
-    setAdding(addHostMode);
-  }, [addingHost, addHostMode]);
   // The tree was asked to take the keyboard as it showed: its search does.
   const search = useRef<HTMLInputElement>(null);
   const focusSeen = useRef(treeFocus);
@@ -361,20 +352,6 @@ export function HostsPanel({
     focusSeen.current = treeFocus;
     takeFocus();
   }, [treeFocus]);
-  const closeAdd = () => {
-    setAdding(undefined);
-    if (addFromRail.current) {
-      addFromRail.current = false;
-      shell.hostActions.addHostDone();
-      // The dialog gives focus back to what opened it: a row, or the pane the
-      // palette focused before it ran Add host. When that is gone, focus
-      // falls to the page: it goes to the pane, or the view over it, as
-      // after a Host tools dialog.
-      requestAnimationFrame(() => {
-        if (focusFellBack()) shell.focusActivePane();
-      });
-    }
-  };
   // A pane's session kind never changes, so the set follows the tabs. O(panes).
   const sessionTabs = useMemo(
     () =>
@@ -1292,7 +1269,7 @@ export function HostsPanel({
           shell={shell}
           identities={identities}
           mode={adding}
-          onClose={closeAdd}
+          onClose={() => setAdding(undefined)}
           onOpened={onHostOpened}
         />
       )}
