@@ -216,6 +216,7 @@ export function FileImportForm({
                 </div>
                 <Button
                   size="sm"
+                  className="mb-0.5"
                   disabled={disabled}
                   onClick={() =>
                     void run(async () => {

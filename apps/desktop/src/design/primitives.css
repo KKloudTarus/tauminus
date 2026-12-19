@@ -890,6 +890,13 @@
   .tm-form-dialog .tm-btn {
     border-radius: var(--tm-radius);
   }
+  .tm-form-dialog .tm-btn:where(:not(.tm-btn-ghost.tm-btn-sm)) {
+    gap: var(--tm-form-action-gap);
+    letter-spacing: var(--tm-form-action-tracking);
+  }
+  .tm-form-dialog .tm-btn:where(:not(.tm-btn-sm)) {
+    padding-inline: 1em;
+  }
   .tm-form-dialog .tm-btn-ghost.tm-btn-sm {
     height: max(28px, var(--tm-ctl-h-sm));
     gap: var(--tm-space-1-5);
@@ -909,7 +916,6 @@
     font-weight: 550;
   }
   .tm-form-dialog .tm-dialog-foot .tm-btn {
-    padding-inline: 1em;
     min-height: 36px;
   }
   .tm-validation {

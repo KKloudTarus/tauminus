@@ -558,6 +558,8 @@
   --tm-strip-height: calc(var(--tm-header-height) + var(--tm-space-1));
   --tm-dialog-shadow: 0 14px 44px rgb(0 0 0 / 16%), 0 2px 8px rgb(0 0 0 / 6%);
   --tm-dialog-blur: 2px;
+  --tm-form-action-gap: 7px;
+  --tm-form-action-tracking: -0.01em;
   --tm-space-1: 4px;
   --tm-space-2: 8px;
   --tm-space-3: 12px;

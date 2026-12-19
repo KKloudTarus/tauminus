@@ -73,6 +73,8 @@ for (const theme of ["light", "dark"] as const) {
       expect(advanced).toMatchObject({ x: 452, height: 30 });
       expect(advanced?.width).toBeCloseTo(94.72, 0);
       expect(advanced?.y).toBeCloseTo(624.81, 0);
+      const save = dialog.getByRole("button", { name: "Save host" });
+      expect((await save.boundingBox())?.width).toBeCloseTo(87.72, 0);
       const alert = await error.boundingBox();
       expect(alert).toMatchObject({ x: 460, width: 512, height: 18 });
       expect(Math.abs(alert!.y - 701)).toBeLessThanOrEqual(1);
@@ -84,6 +86,9 @@ for (const theme of ["light", "dark"] as const) {
       await sidebar.addHostButton.click();
       const dialog = sidebar.addHostDialog;
       await dialog.getByRole("tab", { name: "File or cloud" }).click();
+      const list = dialog.getByRole("button", { name: "List hosts" });
+      await settle(dialog);
+      expect((await list.boundingBox())?.width).toBeCloseTo(107.58, 0);
       await dialog.getByText("CSV", { exact: true }).first().click();
       const preview = dialog.getByRole("region", { name: "CSV import preview" });
       const apply = preview.getByRole("button", { name: "Import selected hosts" });
@@ -92,6 +97,11 @@ for (const theme of ["light", "dark"] as const) {
       const tab = dialog.getByRole("tab", { name: "File or cloud" });
       expect(await tab.boundingBox()).toMatchObject({ y: 201, height: 32 });
       const action = await apply.boundingBox();
+      const refresh = preview.getByRole("button", { name: "Refresh preview" });
+      const box = await refresh.boundingBox();
+      expect(box?.width).toBeCloseTo(112, 0);
+      expect(box?.y).toBeCloseTo(367.7, 0);
+      expect(action?.width).toBeCloseTo(143.66, 0);
       expect(action?.height).toBe(30);
       expect(action?.y).toBeCloseTo(653, 0);
       const cloud = dialog.getByText("From a cloud account", { exact: false }).first();
