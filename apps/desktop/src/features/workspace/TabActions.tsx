@@ -46,7 +46,7 @@ export const NO_RELAY = "Sharing needs a relay, which this build does not have";
 const ONE_PANE = "Only one pane in this tab";
 const ONE_PANE_CLOSE = "Only one pane; close the tab instead";
 
-const withHint = (hint: string | undefined) => (hint ? { hint } : {});
+const withShortcut = (kbd: string | undefined) => (kbd ? { kbd } : {});
 const unpinned = (list: readonly Tab[]) => list.filter((t) => !t.pinned).map((t) => t.id);
 
 export function tabCancelReason(
@@ -204,7 +204,7 @@ export function tabActions(
           {
             label: maximized ? "Restore Panes" : "Maximize Pane",
             icon: maximized ? <Restore /> : <Maximize />,
-            ...withHint(chord("pane.maximize")),
+            ...withShortcut(chord("pane.maximize")),
             ...(split
               ? { run: showFirst(() => shell.commands.run("pane.maximize")) }
               : { reason: ONE_PANE }),
@@ -212,7 +212,7 @@ export function tabActions(
           {
             label: "Close Pane",
             icon: <Close />,
-            ...withHint(chord("pane.close")),
+            ...withShortcut(chord("pane.close")),
             ...(split
               ? { run: showFirst(() => shell.commands.run("pane.close")) }
               : { reason: ONE_PANE_CLOSE }),
@@ -270,7 +270,7 @@ export function tabActions(
       // It asks first when that ends what runs in the tab.
       label: "Close",
       icon: <Close />,
-      ...withHint(chord("tab.close")),
+      ...withShortcut(chord("tab.close")),
       run: () => shell.tabs.requestCloseTab(tab.id),
     },
     bulk("Close Other Tabs", <CloseOthers />, others, "No other tabs", "No other unpinned tabs"),
@@ -304,14 +304,14 @@ export function tabActions(
     {
       label: "Split Right",
       icon: <SplitPane />,
-      ...withHint(chord("pane.splitRight")),
+      ...withShortcut(chord("pane.splitRight")),
       ...splitEntry("pane.splitRight"),
     },
     moveEntry("Split and Move Right", <ArrowRight />, "row"),
     {
       label: "Split Down",
       icon: <SplitDown />,
-      ...withHint(chord("pane.splitDown")),
+      ...withShortcut(chord("pane.splitDown")),
       ...splitEntry("pane.splitDown"),
     },
     moveEntry("Split and Move Down", <ArrowDown />, "column"),
@@ -321,7 +321,7 @@ export function tabActions(
       run: () => shell.workspace.togglePin(tab.id),
     },
     "sep",
-    { label: "Rename Tab…", icon: <Pencil />, hint: "F2", run: onRename },
+    { label: "Rename Tab…", icon: <Pencil />, kbd: "F2", run: onRename },
     ...(extras.onRenamePane
       ? [
           session

@@ -222,6 +222,30 @@ test("shows the title a program sets", async ({ page }) => {
   await expect(tabs(page).first()).toContainText("deploy@prod-db-2");
 });
 
+test("keeps the command palette stable on long empty searches and restores keyboard focus", async ({
+  page,
+}) => {
+  const opener = page.getByRole("banner").getByRole("button", { name: "Search commands" });
+  await expect(opener.locator("kbd")).toHaveText(/Ctrl\+Shift\+P|\u2318\u21e7P/u);
+  await opener.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const query = dialog.getByRole("combobox");
+  await expect(query).toBeFocused();
+  await expect(dialog.getByRole("option").first()).toBeVisible();
+  await expect(dialog).toHaveCSS("height", "520px");
+  const longQuery = "nomatch".repeat(70);
+  await query.fill(longQuery);
+  await expect(dialog.getByText(/No command or project matches/)).toBeVisible();
+  await expect(dialog).toHaveCSS("height", "520px");
+  await expect(query).toHaveValue(longQuery);
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await query.fill("");
+  await expect(dialog.getByRole("option").first()).toBeVisible();
+  await query.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
 test("runs commands from the palette", async ({ page }) => {
   await page.keyboard.press("Control+Shift+P");
   const palette = dialogs(page).named();

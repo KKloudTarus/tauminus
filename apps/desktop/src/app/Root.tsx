@@ -1225,11 +1225,7 @@ function EmptyState({
             >
               <row.Icon className="size-4 text-muted group-hover:text-accent" />
               <span className="flex-1">{row.label}</span>
-              {row.hint && (
-                <kbd className="inline-flex h-5 min-w-5 items-center rounded border border-line-strong px-1 text-xs text-muted">
-                  {row.hint}
-                </kbd>
-              )}
+              {row.hint && <kbd className="tm-keycap">{row.hint}</kbd>}
             </button>
           ))}
         </div>

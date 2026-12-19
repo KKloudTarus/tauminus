@@ -316,6 +316,19 @@ describe("Menu keyboard and reasons", () => {
     expect(document.activeElement).toBe(anchor.element());
   });
 
+  it("keeps a shortcut distinct from a text hint and announces both with the reason", async () => {
+    const screen = await render(
+      <Custom
+        items={[{ label: "Paste", hint: "Terminal", kbd: "Ctrl+V", reason: "Clipboard is empty" }]}
+      />,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    const item = screen.getByRole("menuitem", { name: "Paste", exact: true });
+    await expect.element(item).toHaveAccessibleDescription("Clipboard is empty Terminal Ctrl+V");
+    expect(item.element().querySelector("kbd")?.textContent).toBe("Ctrl+V");
+    expect(item.element().querySelectorAll("small")).toHaveLength(2);
+  });
+
   it("shows the reason and shortcut when a menu opens from the keyboard", async () => {
     const screen = await render(
       <Custom items={[{ label: "Paste", hint: "Ctrl+V", reason: "Clipboard is empty" }]} />,

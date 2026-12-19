@@ -31,8 +31,10 @@ export interface MenuItem {
   /** Why the item is unavailable. Shown beside the label, together with `hint`. */
   reason?: string;
   danger?: boolean;
-  /** Text at the right edge, such as a shortcut. */
+  /** Text at the right edge. */
   hint?: string;
+  /** A formatted keyboard shortcut. Other details stay in hint. */
+  kbd?: string;
   /** An additional description already rendered by the menu's caller. */
   descriptionId?: string;
   /**
@@ -198,6 +200,7 @@ export function Menu({
         aria-describedby={describedBy(
           reason ? `${baseId}-${i}` : undefined,
           it.hint ? `${baseId}-h${i}` : undefined,
+          it.kbd ? `${baseId}-k${i}` : undefined,
           it.descriptionId,
         )}
         tabIndex={-1}
@@ -212,12 +215,17 @@ export function Menu({
         <span id={`${baseId}-l${i}`} className="shrink-0 whitespace-nowrap">
           {it.label}
         </span>
-        {reason || it.hint ? (
+        {reason || it.hint || it.kbd ? (
           <span className="tm-menu-note">
             {reason ? (
               <small id={`${baseId}-${i}`} data-tip={reason}>
                 {reason}
               </small>
+            ) : null}
+            {it.kbd ? (
+              <kbd className="tm-keycap" id={`${baseId}-k${i}`}>
+                {it.kbd}
+              </kbd>
             ) : null}
             {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
           </span>

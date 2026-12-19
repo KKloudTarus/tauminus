@@ -387,10 +387,7 @@ export function Frame({
             <Button
               size="sm"
               icon={<Search />}
-              className={cx(
-                PALETTE_CENTRE,
-                "tm-palette-btn justify-start pointer-coarse:h-10 max-[1100px]:min-w-0",
-              )}
+              className={cx(PALETTE_CENTRE, "tm-search-trigger")}
               aria-label="Search commands"
               {...(shortcuts?.palette ? { kbd: shortcuts.palette } : {})}
               onClick={onSearch}

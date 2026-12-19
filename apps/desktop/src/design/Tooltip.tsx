@@ -277,7 +277,7 @@ export function TooltipLayer() {
   return createPortal(
     <div ref={box} className="tm-tooltip" role="tooltip">
       {tip.text}
-      {tip.kbd ? <kbd>{tip.kbd}</kbd> : null}
+      {tip.kbd ? <kbd className="tm-keycap">{tip.kbd}</kbd> : null}
     </div>,
     document.body,
   );
