@@ -12,15 +12,18 @@ export function HostSelect({
   context,
   ...props
 }: ComponentProps<typeof Select> & { context: "target" | "endpoint" }) {
-  const Local = context === "target" ? Monitor : TerminalMark;
+  const target = context === "target";
+  const Local = target ? Monitor : TerminalMark;
   const Icon = props.value ? Server : Local;
   return (
-    <FieldControl icon={<Icon size={context === "target" ? 15 : 16} />}>
+    <FieldControl icon={<Icon size={target ? 15 : 16} className={target ? "ms-px" : undefined} />}>
       <Select
         {...props}
         className={cx(
           "font-medium",
-          context === "endpoint" && "text-[length:var(--tm-fs-lg)]",
+          target
+            ? "grid grid-cols-[1fr_auto] ps-[34px]"
+            : "gap-1.5 pe-[9px] text-[length:var(--tm-fs-lg)]",
           props.className,
         )}
       />
