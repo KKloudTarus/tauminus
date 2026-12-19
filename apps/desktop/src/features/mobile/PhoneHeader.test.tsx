@@ -83,8 +83,13 @@ describe("Phone screen headers", () => {
     await expect.element(view.getByText("2 need attention")).toBeVisible();
     await expect.element(view.getByText("1 running")).toBeVisible();
     await view.rerender(
+      <PhoneHeader screen="Agents" groups={groupRows([agent("b", "needsInput", null)])} />,
+    );
+    await expect.element(view.getByText("1 needs attention")).toBeVisible();
+    await view.rerender(
       <PhoneHeader screen="Agents" groups={groupRows([agent("c", "idle", null)])} />,
     );
+    expect(view.getByText(/needs? attention/u).query()).toBeNull();
     expect(view.getByText("1 running").query()).toBeNull();
   });
 

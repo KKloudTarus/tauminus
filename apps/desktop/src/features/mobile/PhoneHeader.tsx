@@ -4,7 +4,7 @@
 import type { ReactNode } from "react";
 import { useUiText } from "@/design/language.ts";
 import { ArrowLeft, Plus } from "@/design/icons.tsx";
-import type { AgentGroupRows } from "@/features/agents/agents-list.ts";
+import { needsCountLabel, type AgentGroupRows } from "@/features/agents/agents-list.ts";
 import type { MainScreen, SubScreen } from "./phone-routes.ts";
 import "./phone-header.css";
 
@@ -50,7 +50,9 @@ function AgentSummary({ groups }: { groups: readonly AgentGroupRows[] }) {
   const running = groups.find((group) => group.id === "progress")?.rows.length ?? 0;
   return (
     <>
-      {attention > 0 && <span className="tm-phone-chip attention">{attention} need attention</span>}
+      {attention > 0 && (
+        <span className="tm-phone-chip attention">{needsCountLabel(attention, "attention")}</span>
+      )}
       {running > 0 && <span className="tm-phone-chip running">{running} running</span>}
       <span className="tm-phone-chip">all hosts</span>
     </>
