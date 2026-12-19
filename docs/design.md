@@ -10,7 +10,8 @@ the issue before changing a reference. The [spec](spec.md) and accepted
 [ADRs](adr/) govern data, security and lifecycle. Record conflicts before
 changing behavior. Keep phone navigation separate.
 
-Start with the [control map](design-controls.md) and
+Find the caller in the [task guide](desktop-tasks.md) and record changes
+with the [review template](desktop-review.md). Start with the [control map](design-controls.md) and
 [proposed boundaries](adr/0050-desktop-controls.md). The sections below
 describe the current implementation. As each surface migrates, update this
 standard, production tokens, components, tests and comparison evidence together.
