@@ -100,6 +100,9 @@ The end-to-end tests are described in
 
 ## Rules
 
+For desktop changes, start with the [design standard](docs/design.md) and
+[control ownership map](docs/design-controls.md).
+
 - **Tests ship with the change.** A behavior change without a test is not
   ready for review. Fakes of our own ports are fine; mocks of third-party
   types are not.

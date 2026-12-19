@@ -1,5 +1,21 @@
 # Design system
 
+## Desktop authority
+
+During migration, [#1013](https://github.com/KKloudTarus/tauminus/issues/1013)
+sets desktop presentation and interactions. Compare the numbered views in both
+themes using the portable inspector attached to the issue. Use the written
+transitions for states the pictures omit. Record differences and approval on
+the issue before changing a reference. The [spec](spec.md) and accepted
+[ADRs](adr/) govern data, security and lifecycle. Record conflicts before
+changing behavior. Keep phone navigation separate.
+
+Start with the [control map](design-controls.md) and
+[proposed boundaries](adr/0050-desktop-controls.md). The sections below
+describe the current implementation. As each surface migrates, update this
+standard, production tokens, components, tests and comparison evidence together.
+Historical prototypes carry no authority. No external service is needed.
+
 Build desktop controls with the components in `apps/desktop/src/design`.
 `design/primitives.css` styles them with the theme values in `design/tokens.css`.
 `app/styles.css` exposes those tokens as Tailwind utilities for feature views.
@@ -47,16 +63,14 @@ buttons take their durations from `--tm-dur` and `--tm-dur-fast`, so the
 attribute reaches all of them. Without them the defaults in
 `tokens.css` apply.
 
-Focus has no colour, as the UI reference draws it: a button or switch with
-keyboard focus gets a 1 px `--tm-muted` outline, and a focused menu item or
-highlighted option is its fill alone. Fields and dropdowns stay minimal (the
-user's call, over the reference): a faint `--tm-line` edge at rest that steps
-up only to `--tm-line-strong` on focus or while open, with no outline, ring
-or glow.
-
-The palette, the scales and the size of each control follow the UI reference
-(the `remote-workbench` prototype). Where this file and the reference
-disagree, the reference wins and this file is brought in line with it.
+For W01, keep field fill stable through focus and selection. Show the caret
+and a keyboard-only focus cue without moving adjacent content. Selection is
+neutral white in dark mode and restrained blue in light mode. Preserve forced
+colors. W01 replaces the current icon adapter with Hugeicons for controls and
+folders and Catppuccin for file types. W06 changes hover help to 800 ms while
+keyboard help stays immediate. W08 owns the fixed dialog measurements and
+reserved validation space. Update each implementation rule and its checks in
+the owning change.
 
 Fonts are Geist (UI) and JetBrains Mono (code and terminal), bundled through
 fontsource, so the app never fetches a font.

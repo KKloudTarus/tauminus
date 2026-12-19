@@ -17,6 +17,12 @@ helpers as private. The examples identify regression routes. Use the W11
 source inventory for the complete caller list, including phone consumers.
 Record each caller's replacement, deletion or reviewed exception in its PR.
 
+One current dependency runs in the opposite direction. `design/Dialog.tsx`
+reads `useUiText` from `app/language.ts`. W01 should move the existing pure
+language context and hook into the shared layer, update every importer and
+verify the same English and Vietnamese action names on desktop and phone.
+Keep the provider in the shell and user content outside translation.
+
 | Owner and source | Existing inputs and behavior to preserve | Representative callers and checks |
 | --- | --- | --- |
 | W01 foundations, `tokens.css`, `primitives.css`, `phone.css` | Theme values, type, density, radius, elevation, status, motion, focus and coarse targets. Change defaults centrally. | Settings theme switch and phone host actions. Run `design-rules.test.ts`, `primitives-rules.test.ts` and contrast checks in both themes. |
