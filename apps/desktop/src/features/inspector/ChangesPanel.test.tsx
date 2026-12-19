@@ -16,12 +16,14 @@ async function setup(
   options?: RenderOptions,
   openPath?: string,
   projectRoot = "/demo",
+  checkoutContext = "host:one",
 ) {
   const toast = vi.fn<(text: string) => void>();
   const open = vi.fn<(path: string, scope: string, editorPath?: string) => void>();
   const view = await render(
     <ChangesPanel
       project="p"
+      checkoutContext={checkoutContext}
       projectRoot={projectRoot}
       git={git}
       onUnavailable={stable}
@@ -45,6 +47,68 @@ const item = (name: string) =>
   page.getByRole("treeitem", { name: new RegExp(`^${escape(name)},`, "u") });
 const box = (name: string) =>
   page.getByRole("checkbox", { name: `Include ${name} in the commit`, exact: true });
+
+it("restores commit choices and PR edits only for the same checkout after remount", async () => {
+  const git = await resolved();
+  const current = await git.status("p", "manual");
+  const status = vi.spyOn(git, "status");
+  vi.spyOn(git, "pullRequestText").mockResolvedValue("Generated");
+  const { view } = await setup(git);
+  const message = page.getByRole("textbox", { name: /Commit message/u });
+  const description = page.getByRole("textbox", { name: "Pull request description" });
+  await message.fill("Only this checkout");
+  await box("README.md").click();
+  await view.getByRole("button", { name: "Draft pull request" }).click();
+  await view.getByRole("textbox", { name: "Base branch" }).fill("base");
+  await view.getByRole("button", { name: "Generate from committed changes" }).click();
+  await description.fill("Edited PR");
+  await view.unmount();
+  const other = await setup(git, undefined, undefined, "/demo", "host:two");
+  await expect.element(message).toHaveValue("");
+  await expect.element(box("README.md")).toBeChecked();
+  await expect.element(description).not.toBeInTheDocument();
+  await other.view.unmount();
+  status.mockResolvedValueOnce({ ...current, repoRoot: "/different" });
+  const changed = await setup(git);
+  await expect.element(message).toHaveValue("");
+  await expect.element(description).not.toBeInTheDocument();
+  await changed.view.unmount();
+  status.mockRejectedValueOnce(new Error("Offline"));
+  const back = await setup(git);
+  await back.view.getByRole("button", { name: "Retry Git status" }).click();
+  await expect.element(message).toHaveValue("Only this checkout");
+  await expect.element(box("README.md")).not.toBeChecked();
+  await expect.element(description).toHaveValue("Edited PR");
+});
+
+it("never retries an uncertain write on stale status or another checkout", async () => {
+  const git = await resolved();
+  const current = await git.status("p", "manual");
+  const status = vi.spyOn(git, "status");
+  const commit = vi.spyOn(git, "commit").mockRejectedValue(new Error("Lost reply"));
+  const { view } = await setup(git);
+  await view.getByRole("textbox").fill("Reviewed");
+  status.mockResolvedValueOnce({ ...current, stale: true });
+  await view.getByRole("button", { name: "Commit", exact: true }).click();
+  const retry = page.getByRole("button", { name: "Retry Commit", exact: true });
+  await expect.element(retry).toBeDisabled();
+  view.getByRole("textbox").element().focus();
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  expect(commit).toHaveBeenCalledTimes(1);
+  await view.unmount();
+  const other = await setup(git, undefined, undefined, "/demo", "host:two");
+  await expect.element(other.view.getByRole("textbox")).toHaveValue("");
+  await expect.element(retry).not.toBeInTheDocument();
+  await other.view.unmount();
+  status.mockResolvedValueOnce({ ...current, repoRoot: "/different" });
+  const changed = await setup(git);
+  await expect.element(changed.view.getByRole("textbox")).toHaveValue("");
+  await expect.element(retry).not.toBeInTheDocument();
+  await changed.view.unmount();
+  await setup(git);
+  await expect.element(retry).toBeEnabled();
+  expect(commit).toHaveBeenCalledTimes(1);
+});
 
 it("lists Merge Conflicts, Changes and Unversioned Files with names coloured by state", async () => {
   const { view, open } = await setup(undefined, undefined, "README.md");
@@ -801,6 +865,8 @@ it.each(["Commit", "Amend"])(
       .toHaveTextContent("Status temporarily unavailable");
     await expect.element(reopened.view.getByRole("textbox")).not.toBeInTheDocument();
     const retry = reopened.view.getByRole("button", { name: `Retry ${action}`, exact: true });
+    await expect.element(retry).not.toBeInTheDocument();
+    await reopened.view.getByRole("button", { name: "Retry Git status" }).click();
     await retry.click();
     const feedback = amend ? "Amended the last commit on main" : "Committed 1 file to main";
     await vi.waitFor(() => expect(reopened.toast).toHaveBeenCalledWith(feedback + ": " + message));

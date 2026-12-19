@@ -3052,3 +3052,24 @@ it("ignores a late verified repository after switching to another project", asyn
     .element(view.getByRole("tab", { name: "Files" }))
     .toHaveAttribute("aria-selected", "true");
 });
+
+it("keeps commit edits when switching Inspector tabs or hiding the sidebar", async () => {
+  const f = await fixture();
+  f.shell.inspectorRequests.show("p", "changes");
+  const panel = (visible: boolean) => <Inspector {...f} project={project} visible={visible} />;
+  const view = await render(panel(true));
+  const message = view.getByRole("textbox", { name: /Commit message/u });
+  await message.fill("Do not lose this");
+  await view.getByRole("tab", { name: "Files", exact: true }).click();
+  await expect.element(message).not.toBeInTheDocument();
+  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect.element(message).toHaveValue("Do not lose this");
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await expect.element(message).not.toBeInTheDocument();
+  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect.element(message).toHaveValue("Do not lose this");
+  await view.rerender(panel(false));
+  await expect.element(message).not.toBeInTheDocument();
+  await view.rerender(panel(true));
+  await expect.element(message).toHaveValue("Do not lose this");
+});

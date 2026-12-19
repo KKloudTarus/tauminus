@@ -928,6 +928,7 @@ function TreePane({
         ) : tab === "changes" && gitClient ? (
           visible && (
             <ChangesPanel
+              checkoutContext={JSON.stringify([tree.project.host, tree.context])}
               projectRoot={tree.project.path}
               openPath={openDoc?.path}
               openOnTap={!!phone}

@@ -41,7 +41,7 @@ import { SessionCommandError } from "@/ipc/sessions.ts";
 import { belowRoot, gitRoot } from "./git-root.ts";
 import { draftIncludedMessage, draftRequest } from "./staged-message.ts";
 import { Textarea } from "@/design/Field.tsx";
-import { PullRequestDraft } from "./PullRequestDraft.tsx";
+import { PullRequestDraft, type PullRequestEdits } from "./PullRequestDraft.tsx";
 import { FileIcon } from "@/design/FileIcon.tsx";
 import {
   type ChangeRow,
@@ -122,11 +122,38 @@ type SubmittedReview =
   | { kind: "commit"; project: string; branch: GitBranchView; commit: ReviewedCommit; retry: true };
 // A lost commit reply must be reconciled against the original HEAD and tree, even after remount.
 type Submission = SubmittedReview | "submitting";
-const pendingCommits = new WeakMap<GitClient, Map<string, Submission>>();
-const submissionUpdates = new EventTarget();
-function subscribeSubmission(listener: () => void) {
-  submissionUpdates.addEventListener("change", listener);
-  return () => submissionUpdates.removeEventListener("change", listener);
+// Session-only state survives sidebar and tab unmounts. The client owns its
+// lifetime. Never persist draft text or reuse a review in another checkout.
+interface ChangesEdits {
+  message: string;
+  amend: boolean;
+  prefilled?: string | undefined;
+  picked: ReadonlyMap<string, boolean>;
+  submission?: Submission | undefined;
+  pullRequest?: { head: string; edits: PullRequestEdits };
+}
+const sessions = new WeakMap<GitClient, Map<string, ChangesEdits>>();
+const emptyEdits: ChangesEdits = { message: "", amend: false, picked: new Map() };
+const updates = new EventTarget();
+function subscribe(listener: () => void) {
+  updates.addEventListener("change", listener);
+  return () => updates.removeEventListener("change", listener);
+}
+
+function useChangesEdits(git: GitClient, key: string) {
+  const read = useCallback(() => sessions.get(git)?.get(key) ?? emptyEdits, [git, key]);
+  const edits = useSyncExternalStore(subscribe, read);
+  const update = useCallback(
+    (change: Partial<ChangesEdits>) => {
+      if (!key) return;
+      const saved = sessions.get(git) ?? new Map<string, ChangesEdits>();
+      sessions.set(git, saved);
+      saved.set(key, { ...read(), ...change });
+      updates.dispatchEvent(new Event("change"));
+    },
+    [git, key, read],
+  );
+  return { edits, read, update };
 }
 
 /**
@@ -138,6 +165,7 @@ function subscribeSubmission(listener: () => void) {
  * and Commit and Push….
  */
 export function ChangesPanel({
+  checkoutContext,
   git,
   project,
   open,
@@ -151,6 +179,7 @@ export function ChangesPanel({
 }: {
   /** On a phone one tap opens a file's diff; elsewhere a click selects and a double click opens. */
   openOnTap?: boolean;
+  checkoutContext: string;
   git: GitClient;
   project: string;
   open: (path: string, scope: GitDiffScopeSpec, editorPath?: string) => void;
@@ -168,31 +197,22 @@ export function ChangesPanel({
   const [noRepository, setNoRepository] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState("");
-  const [amend, setAmend] = useState(false);
   const [confirm, setConfirm] = useState<Confirm>();
-  const submissions = useMemo(() => {
-    const saved = pendingCommits.get(git) ?? new Map<string, Submission>();
-    pendingCommits.set(git, saved);
-    return saved;
-  }, [git]);
-  const projectKey = JSON.stringify([project, projectRoot]);
-  const submission = useSyncExternalStore(subscribeSubmission, () => submissions.get(projectKey));
+  const key = status
+    ? JSON.stringify([project, projectRoot, checkoutContext, status.repoRoot])
+    : "";
+  const { edits, read, update } = useChangesEdits(git, key);
+  const { message, amend, picked, submission, prefilled } = edits;
   const retry = submission === "submitting" ? undefined : submission;
-  const setSubmission = (next?: Submission) => {
-    if (next) submissions.set(projectKey, next);
-    else submissions.delete(projectKey);
-    submissionUpdates.dispatchEvent(new Event("change"));
-  };
+  const setSubmission = (next?: Submission) => update({ submission: next });
+  const setPicked = (change: (old: ReadonlyMap<string, boolean>) => ReadonlyMap<string, boolean>) =>
+    update({ picked: change(read().picked) });
   const [pushing, setPushing] = useState("");
-  /** The boxes the person changed, by path; the rest follow the index. */
-  const [picked, setPicked] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const head = JSON.stringify([status?.branch.name, status?.branch.oid]);
   const [byDir, setByDir] = useState(false);
   const [shut, setShut] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [selected, setSelected] = useState<string>();
   const [menu, setMenu] = useState<{ row: ChangeRow; x: number; y: number; opener: HTMLElement }>();
-  /** The message Amend filled in, until it is unticked or the commit is made. */
-  const prefilled = useRef<string>(undefined);
   const amendNoteId = useId();
   const whyId = useId();
   const mounted = useRef(false);
@@ -204,7 +224,12 @@ export function ChangesPanel({
    * written. Each fresh status starts the draft again and only the newest
    * run writes; typing, Amend or another request drops it.
    */
-  const draftRequested = useRef<{ boxes: ReadonlyMap<string, boolean>; run?: number }>(undefined);
+  const draftRequested = useRef<{
+    boxes: ReadonlyMap<string, boolean>;
+    root: string;
+    apply: (text: string) => void;
+    run?: number;
+  }>(undefined);
   /**
    * Drafts from the tree the commit would record: the backend previews the
    * index plan on a private index and lists what that tree changes against
@@ -213,7 +238,7 @@ export function ChangesPanel({
   const writeDraft = useCallback(
     async (next: GitStatusView, ticket: number) => {
       const request = draftRequested.current;
-      if (!request) return;
+      if (!request || request.root !== next.repoRoot) return;
       request.run = ticket;
       const current = () =>
         mounted.current && draftRequested.current === request && request.run === ticket;
@@ -232,7 +257,7 @@ export function ChangesPanel({
         // Formatting can refuse an empty change; the catch must still see this request.
         const text = draftIncludedMessage(changed, counted);
         draftRequested.current = undefined;
-        setMessage(text);
+        request.apply(text);
       } catch (cause) {
         if (!current()) return;
         draftRequested.current = undefined;
@@ -332,8 +357,12 @@ export function ChangesPanel({
           ? "Resolve conflicts before drafting"
           : "");
   const draft = () => {
-    if (locked || draftReason) return;
-    draftRequested.current = { boxes: picked };
+    if (locked || draftReason || !status) return;
+    draftRequested.current = {
+      boxes: picked,
+      root: status.repoRoot,
+      apply: (text) => update({ message: text }),
+    };
     void refresh("manual");
   };
   const current = rows.find((r) => r.key === selected);
@@ -341,8 +370,8 @@ export function ChangesPanel({
   const shownFile = current?.kind === "file" ? current.change : undefined;
   const target = rollbackTarget(current);
   const noRollback = target.reason || rollbackReason(target.items);
-  const run = async (action: () => Promise<void>, refreshAfter = true, retrying = false) => {
-    if (mutation.current || (retrying ? loading || busy : locked)) return;
+  const run = async (action: () => Promise<void>, refreshAfter = true) => {
+    if (mutation.current || locked) return;
     mutation.current = true;
     setBusy(true);
     let failure = "";
@@ -379,19 +408,15 @@ export function ChangesPanel({
   const applySelection = (plan: ReviewedCommit, branch: GitBranchView) =>
     git.selectCommitTree(project, plan.stage, plan.unstage, plan.statusId, branch, plan.trees);
   const submit = (action: () => Promise<void>, original?: SubmittedReview) => {
-    if (submissions.get(projectKey) !== original) return;
-    void run(
-      async () => {
-        setSubmission("submitting");
-        try {
-          await action();
-        } finally {
-          if (submissions.get(projectKey) === "submitting") setSubmission();
-        }
-      },
-      true,
-      !!original,
-    );
+    if (read().submission !== original) return;
+    void run(async () => {
+      setSubmission("submitting");
+      try {
+        await action();
+      } finally {
+        if (read().submission === "submitting") setSubmission();
+      }
+    }, true);
   };
   const commitNow = async (
     plan: ReviewedCommit,
@@ -411,12 +436,7 @@ export function ChangesPanel({
       }
       throw cause;
     }
-    if (mounted.current) {
-      setMessage("");
-      setAmend(false);
-      setPicked(new Map());
-      prefilled.current = undefined;
-    }
+    update({ message: "", amend: false, picked: new Map(), prefilled: undefined });
     const count =
       result.fileCount === null
         ? ""
@@ -447,19 +467,17 @@ export function ChangesPanel({
   const toggleAmend = (on: boolean) => {
     // Amend starts its own message; a draft still reading the status yields to it.
     draftRequested.current = undefined;
-    setAmend(on);
     if (!on) {
-      if (prefilled.current !== undefined && message === prefilled.current) setMessage("");
-      prefilled.current = undefined;
+      update({ amend: false, prefilled: undefined, message: message === prefilled ? "" : message });
       return;
     }
+    update({ amend: true });
     if (message.trim()) return;
     void git
       .headMessage(project)
       .then((last) => {
         if (!mounted.current || last === null) return;
-        prefilled.current = last;
-        setMessage((typed) => (typed.trim() ? typed : last));
+        if (read().amend && !read().message.trim()) update({ prefilled: last, message: last });
       })
       // Without the last message, Amend starts from an empty one.
       .catch(() => {});
@@ -467,7 +485,7 @@ export function ChangesPanel({
   const noPush = status ? pushReason(status.branch) : "";
   const noCommitPush = commitReason || (status ? pushReason(status.branch, amending ? 0 : 1) : "");
   const requestPush = (withCommit: boolean) => {
-    if (!status || submissions.has(projectKey)) return;
+    if (!status || read().submission) return;
     const branch = { ...status.branch };
     if (!withCommit) {
       setConfirm({ kind: "push", project, branch, commit: null });
@@ -696,7 +714,7 @@ export function ChangesPanel({
             readOnly={!!submission}
             onChange={(e) => {
               draftRequested.current = undefined;
-              setMessage(e.target.value);
+              update({ message: e.target.value });
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -782,14 +800,14 @@ export function ChangesPanel({
             {retry.kind === "push" ? (
               <>
                 <p>Check the previous commit before pushing to {retry.branch.upstream}.</p>
-                <Button size="sm" disabled={loading} onClick={() => setConfirm(retry)}>
+                <Button size="sm" disabled={locked} onClick={() => setConfirm(retry)}>
                   Retry Commit and Push…
                 </Button>
               </>
             ) : (
               <>
                 <p>Git has not confirmed “{retry.commit.message}”.</p>
-                <Button size="sm" disabled={loading} onClick={commit}>
+                <Button size="sm" disabled={locked} onClick={commit}>
                   {retry.commit.amend ? "Retry Amend" : "Retry Commit"}
                 </Button>
               </>
@@ -825,7 +843,9 @@ export function ChangesPanel({
             )}
             {status.branch.name && status.branch.oid && (
               <PullRequestDraft
-                key={JSON.stringify([project, projectRoot, status.branch.name, status.branch.oid])}
+                key={JSON.stringify([key, head])}
+                value={edits.pullRequest?.head === head ? edits.pullRequest.edits : undefined}
+                onEdit={(value) => update({ pullRequest: { head, edits: value } })}
                 disabled={status.stale}
                 compare={(base) => git.pullRequestText(project, base)}
               />
@@ -1007,7 +1027,7 @@ export function ChangesPanel({
               <Button
                 variant="primary"
                 data-autofocus
-                disabled={confirm.retry ? loading || busy : locked}
+                disabled={locked}
                 reason={loading ? "Refreshing Git status" : ""}
                 onClick={() => push(confirm)}
               >
