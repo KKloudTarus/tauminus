@@ -869,7 +869,13 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
     <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]">
       {heading}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <AgentsList byHost={byHost} store={store} shell={shell} open={openTarget} opening={opening} />
+        <AgentsList
+          byHost={byHost}
+          store={store}
+          shell={shell}
+          open={openTarget}
+          opening={opening}
+        />
       </div>
       {dialog}
     </section>
