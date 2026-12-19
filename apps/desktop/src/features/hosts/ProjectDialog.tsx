@@ -472,7 +472,11 @@ function FolderDialog({
       }
     >
       <div className="relative">
-        <form id={formId} className="flex flex-col gap-3" onSubmit={(e) => void submit(e)}>
+        <form
+          id={formId}
+          className="tm-project-form flex flex-col gap-3"
+          onSubmit={(e) => void submit(e)}
+        >
           {!changing && (
             <div className="tm-field">
               <span id={hostLabelId} className="tm-field-label">
@@ -1018,7 +1022,7 @@ function FolderBrowser({
           );
         })}
       </div>
-      <div className="max-h-16 overflow-y-auto px-3 py-1.5 text-xs break-words text-faint">
+      <div className="tm-folder-status max-h-16 overflow-y-auto px-3 py-1.5 text-xs break-words text-faint">
         <output className="block">
           {loading
             ? "Loading folders…"

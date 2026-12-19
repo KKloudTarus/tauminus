@@ -168,7 +168,7 @@ export function FileImportForm({
         <div
           // oxlint-disable-next-line react/no-array-index-key -- CSV headers can repeat. Their positions identify mappings.
           key={i}
-          className="grid grid-cols-[minmax(0,45%)_minmax(0,1fr)] items-center gap-2"
+          className="grid grid-cols-[minmax(0,45%)_minmax(0,1fr)] items-center gap-[1%]"
         >
           <span className="break-words">{column.name}</span>
           <Select
@@ -187,7 +187,7 @@ export function FileImportForm({
     });
   }
   return (
-    <div className="mt-2 space-y-2">
+    <div className="mt-2 space-y-2 empty:hidden">
       {ref ? null : (
         <div className="flex flex-wrap gap-1">
           <Button size="sm" disabled={disabled} onClick={() => void run(() => choose("putty"))}>
@@ -208,8 +208,8 @@ export function FileImportForm({
           className="tm-file-preview space-y-2 text-xs"
         >
           {kind === "csv" && (
-            <fieldset className="grid min-w-0 gap-1" aria-label="Map CSV columns">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <fieldset className="tm-file-mapping grid min-w-0" aria-label="Map CSV columns">
+              <div className="flex flex-wrap items-end justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold">CSV import preview</h3>
                   Map CSV columns
@@ -234,8 +234,8 @@ export function FileImportForm({
               </div>
               {columns}
               {locked.length > 0 && (
-                <details>
-                  <summary className="cursor-pointer py-1">
+                <details className="mt-1">
+                  <summary className="cursor-pointer py-1.5">
                     Ignored credential columns ({locked.length})
                   </summary>
                   <div className="grid gap-1">{locked}</div>
@@ -328,7 +328,7 @@ export function FileImportForm({
               </Button>
             </div>
           )}
-          <div className="flex flex-wrap gap-2 border-t border-line pt-2">
+          <div className="tm-file-actions flex flex-wrap gap-2 border-t border-line pt-2">
             <Button
               size="sm"
               variant="primary"

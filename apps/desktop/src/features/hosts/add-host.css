@@ -4,18 +4,18 @@
 /* Connection sources and account selection. */
 .tm-ah-section {
   min-width: 0;
-  margin: 0 0 var(--tm-space-4);
-  padding: var(--tm-space-4);
+  margin: 0 0 10px;
+  padding: var(--tm-space-3) var(--tm-space-4) 14px;
   border: 0;
   border-radius: var(--tm-field-radius);
-  background: var(--tm-pane);
+  background: var(--tm-elev);
 }
 .tm-ah-section > legend {
   float: left;
   display: inline-flex;
   align-items: center;
   gap: var(--tm-space-1);
-  margin-bottom: var(--tm-space-2);
+  margin-bottom: 6px;
   padding: 0;
   color: var(--tm-muted);
   font-size: var(--tm-fs-sm);
@@ -27,8 +27,8 @@
 .tm-ah-about {
   display: inline-grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: var(--tm-touch-target);
+  height: var(--tm-touch-target);
   padding: 0;
   border: 0;
   border-radius: var(--tm-radius-sm);
@@ -116,6 +116,9 @@
   margin-inline-end: auto;
   gap: var(--tm-space-3);
 }
+.tm-ah-section:has(.tm-file-preview) {
+  margin-bottom: var(--tm-space-6);
+}
 .tm-ah-section:has(.tm-file-preview) .tm-ah-sources {
   display: flex;
   flex-wrap: wrap;
@@ -130,7 +133,7 @@
 }
 .tm-ah-address {
   flex-direction: row;
-  gap: 0;
+  gap: 2px;
   background: var(--tm-field-bg);
   border-radius: var(--tm-field-radius);
   padding: 3px;
@@ -147,7 +150,7 @@
   }
   .tm-ah-address .tm-choice:has(:checked) {
     color: var(--tm-select-text);
-    background: var(--tm-pane);
+    background: var(--tm-elev);
     box-shadow: var(--tm-elev-1);
     font-weight: 600;
   }
@@ -159,9 +162,19 @@
   }
 }
 .tm-file-preview {
-  margin-top: var(--tm-space-4);
+  margin-top: 14px;
   padding-top: var(--tm-space-3);
   border-top: 1px solid var(--tm-line);
+}
+.tm-file-preview .tm-btn {
+  font-size: var(--tm-fs-sm);
+}
+.tm-file-preview .tm-file-actions {
+  --tm-ctl-h-sm: var(--tm-ctl-h);
+}
+.tm-file-mapping {
+  --tm-field-h: var(--tm-ctl-h);
+  gap: 5px;
 }
 .tm-ah-actions {
   display: flex;
@@ -197,7 +210,10 @@
   gap: var(--tm-space-1);
   margin-inline: -8px;
   padding-block: 5px;
-  background: var(--tm-elev);
+  background: var(--tm-dialog-surface);
+}
+.tm-ah-tabs:has(~ .tm-ah-fileOrCloud) {
+  margin-top: 7px;
 }
 .tm-ah-tabs > button {
   flex: 1;
@@ -207,13 +223,16 @@
   color: var(--tm-muted);
 }
 .tm-ah-tabs > button[aria-selected="true"] {
-  background: var(--tm-pane);
+  background: var(--tm-elev);
   font-weight: 600;
   color: var(--tm-text);
 }
 .tm-ah-panel {
   margin-inline: -8px;
   margin-top: 10px;
+}
+.tm-ah-fileOrCloud {
+  margin-top: 0;
 }
 .tm-ah-create,
 .tm-ah-sshConfig {
@@ -272,9 +291,31 @@
   overflow-y: auto;
 }
 .tm-folder-picker [role="listbox"] {
-  background: var(--tm-pane);
+  background: var(--tm-elev);
   border-radius: var(--tm-field-radius);
   margin-inline: var(--tm-space-1);
+}
+@container dialog-viewport (height >= 742px) {
+  .tm-project-dialog .tm-project-form {
+    padding-top: var(--tm-space-3);
+    gap: 0;
+  }
+  .tm-project-dialog .tm-project-form .tm-folder-picker {
+    height: 226px;
+    margin-block: var(--tm-space-3);
+  }
+  .tm-project-dialog .tm-project-form .tm-field-label {
+    font-size: var(--tm-fs-sm);
+  }
+  .tm-project-dialog .tm-project-form [role="listbox"] {
+    margin-inline: 6px;
+  }
+  .tm-project-dialog .tm-project-form [role="option"] {
+    height: var(--tm-field-h);
+  }
+  .tm-project-dialog .tm-project-form .tm-folder-status {
+    min-height: 32px;
+  }
 }
 .tm-folder-picker:has(> button) {
   display: grid;
