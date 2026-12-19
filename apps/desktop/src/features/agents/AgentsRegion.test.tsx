@@ -513,6 +513,8 @@ describe("AgentsRegion", () => {
     agents.report(b, { activity: "needsInput", inputKind: "permission" });
     agents.report(c, { activity: "idle", result: "failed" });
     await show(app);
+    const row = region().getByRole("listitem").first().element();
+    expect(row.getBoundingClientRect().height).toBe(42);
     const shapes = ["Working", "Needs input: permission", "Failed"].map(
       (name) => svgOf(name)?.outerHTML,
     );
@@ -525,6 +527,7 @@ describe("AgentsRegion", () => {
       const header = region()
         .getByRole("heading", { name: new RegExp(heading, "u") })
         .element();
+      expect(header.getBoundingClientRect().height).toBe(24);
       expect(getComputedStyle(svgOf(name)!).color).toBe(getComputedStyle(header).color);
     }
     expect(svgOf("Working")?.classList.contains("tm-spinner-arc")).toBe(true);

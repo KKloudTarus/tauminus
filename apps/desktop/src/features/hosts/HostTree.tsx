@@ -1101,7 +1101,7 @@ function Item({
       ))}
       {children}
       {(menu || rowActions || trailing) && (
-        <span className="ml-auto flex shrink-0 items-center self-stretch">
+        <span className="ml-auto flex items-center self-stretch justify-end has-[.truncate]:min-w-20 has-[.truncate]:flex-1">
           {(menu || rowActions) && (
             <RowActions>
               {rowActions}

@@ -521,6 +521,20 @@ describe("HostTree", () => {
     expect(names()).not.toContain("Add project");
   });
 
+  it("keeps the host name visible beside a long runtime warning", async () => {
+    await show({
+      renderHostStatus: (_, id) => (
+        <span id={id} className="truncate">
+          Check failed: Current remote runtime could not be verified
+        </span>
+      ),
+    });
+    const host = item("web");
+    const name = host.getByText("web", { exact: true }).element();
+    expect(name.clientWidth).toBe(name.scrollWidth);
+    expect(host.element().scrollWidth).toBeLessThanOrEqual(host.element().clientWidth);
+  });
+
   it("shows a saved host's address in its tooltip, and no status on This computer", async () => {
     const saved = savedView("web", "web.test", "ops");
     await show({ hosts: [LOCAL, { ...WEB, saved }] });

@@ -534,6 +534,7 @@ const AgentRow = memo(function AgentRow({
     <button
       type="button"
       data-flyout-row
+      data-tip-side={phone ? undefined : "right"}
       onClick={openItem.run}
       aria-disabled={(phone && opening !== null) || undefined}
       aria-label={accessible}
@@ -550,7 +551,7 @@ const AgentRow = memo(function AgentRow({
       onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
       className={cx(
         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
-        !phone && "min-h-[42px] items-center rounded-sm px-2 py-[5px]",
+        !phone && "min-h-[42px] items-center rounded-(--tm-row-radius) px-2 leading-[15px]",
         phone && "items-center",
       )}
     >
@@ -642,7 +643,7 @@ const AgentRow = memo(function AgentRow({
   return (
     <li
       id={rowId}
-      className="group relative mx-1 flex items-center rounded-sm hover:bg-hover [content-visibility:auto] [contain-intrinsic-block-size:auto_42px]"
+      className="group relative mx-1 flex items-center rounded-(--tm-row-radius) hover:bg-hover [content-visibility:auto] [contain-intrinsic-block-size:auto_42px]"
     >
       {content}
       <span
@@ -750,11 +751,13 @@ export function AgentsList({
         aria-label={`${group.heading} (${group.rows.length})`}
         className={cx(
           "flex items-center gap-2 font-semibold",
-          phone ? "px-3.5 pt-2 pb-1 text-[length:var(--tm-fs-sm)]" : "mx-1 px-2 py-1 text-[12px]",
+          phone
+            ? "px-3.5 pt-2 pb-1 text-[length:var(--tm-fs-sm)]"
+            : "mx-1 px-2 py-1 text-[12px] leading-4",
         )}
         style={{ color: `var(${group.colourToken})` }}
       >
-        {group.heading}
+        {phone ? group.heading : <span className="truncate">{group.heading}</span>}
         <span className="sr-only"> (</span>
         <span className="ml-auto font-normal text-faint">{group.rows.length}</span>
         <span className="sr-only">)</span>
