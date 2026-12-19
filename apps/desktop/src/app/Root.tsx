@@ -634,7 +634,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
               files={editor && project ? fileTabsView(project.id, editor) : undefined}
             />
           )}
-          <FirstLaunchHint shell={shell} />
+          <FirstLaunchHint shell={shell} phone={phone} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
           {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does.

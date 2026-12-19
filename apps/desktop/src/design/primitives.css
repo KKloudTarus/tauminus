@@ -11,6 +11,69 @@
  */
 
 @layer components {
+  /* Notices sit between a region header and its independently scrolling content. */
+  .tm-notice-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--tm-space-2);
+    margin-block: var(--tm-space-2);
+    max-height: 50%;
+    overflow-y: auto;
+  }
+  .tm-notice {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--tm-space-1-5);
+    margin-inline: var(--tm-space-2);
+    padding: var(--tm-space-1-5) var(--tm-space-2) var(--tm-space-1-5) var(--tm-space-3);
+    border-radius: var(--tm-field-radius);
+    background: var(--tm-elev);
+    color: var(--tm-muted);
+    font-size: var(--tm-fs-sm);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .tm-notice-error {
+    background: var(--tm-danger-bg);
+    color: var(--tm-red);
+  }
+  .tm-notice .tm-btn-secondary {
+    flex: none;
+    padding-inline: 10px;
+    border-color: transparent;
+    font-size: inherit;
+    font-weight: 500;
+  }
+  .tm-notice .tm-btn-secondary:not(:hover, :active) {
+    background: var(--tm-field-bg);
+  }
+  .tm-notice-content,
+  .tm-notice-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    min-width: 0;
+    gap: var(--tm-space-1-5);
+  }
+  .tm-notice-content {
+    column-gap: 10px;
+  }
+  .tm-notice.tm-first-launch-hint {
+    container: launch-hint / inline-size;
+    /* The tab strip already includes the first 4 px. */
+    margin-block: var(--tm-space-1) var(--tm-space-2);
+  }
+  @container launch-hint (width < 600px) {
+    .tm-notice-content > span {
+      flex-basis: 100%;
+    }
+  }
+  @media (forced-colors: active) {
+    .tm-notice .tm-btn-secondary {
+      border-color: ButtonText;
+    }
+  }
   .tm-pane-badge {
     display: inline-flex;
     align-items: center;
