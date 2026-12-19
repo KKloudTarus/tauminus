@@ -344,8 +344,17 @@ function TreePane({
         files.focus();
     }
   }, []);
-  // Consume a rejected request so a later repository cannot reopen a stale selection.
-  if (!phone && !screenTab && desired === "changes" && !repository && !changesError) {
+  // A folder may have become a repository since the last menu request.
+  const changesRequest = asked?.view === "changes" ? asked.seq : 0;
+  const [checkedRequest, setCheckedRequest] = useState(0);
+  if (
+    !phone &&
+    !screenTab &&
+    desired === "changes" &&
+    !repository &&
+    !changesError &&
+    checkedRequest === changesRequest
+  ) {
     setPicked({ tab: "files", seq: asked?.seq ?? 0 });
   }
   const probeRepository = useCallback(async () => {
@@ -376,13 +385,15 @@ function TreePane({
     const probe = probeRevision.current;
     let active = true;
     queueMicrotask(() => {
-      if (active && !changesIsOpen()) void probeRepository();
+      if (!active) return;
+      setCheckedRequest(changesRequest);
+      if (!changesIsOpen()) void probeRepository();
     });
     return () => {
       active = false;
       probe.revision++;
     };
-  }, [visible, probeRepository]);
+  }, [visible, probeRepository, changesRequest]);
   const [query, setQuery] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
   const filterButton = useRef<HTMLButtonElement>(null);

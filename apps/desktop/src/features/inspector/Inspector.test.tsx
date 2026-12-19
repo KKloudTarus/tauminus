@@ -3014,6 +3014,20 @@ it("dims what Git ignores, with the folders below it, and asks once per listing"
   expect(ignored.mock.calls.length).toBe(asked);
 });
 
+it("rechecks a plain folder when the project menu requests Changes after git init", async () => {
+  const f = await fixture();
+  const pending = deferred<never>();
+  f.gitStatus.mockReturnValueOnce(pending.promise);
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(1));
+  pending.reject(new SessionCommandError({ code: "not_a_repository", message: "Plain folder" }));
+  await view.rerender(<Inspector {...f} project={project} visible />);
+  const changes = view.getByRole("tab", { name: "Changes" });
+  expect(changes.query()).toBeNull();
+  f.shell.inspectorRequests.show("p", "changes");
+  await expect.element(changes).toHaveAttribute("aria-selected", "true");
+});
+
 it("keeps focus on Ports when a delayed Git probe confirms a plain folder", async () => {
   const f = await fixture();
   const pending = deferred<never>();
