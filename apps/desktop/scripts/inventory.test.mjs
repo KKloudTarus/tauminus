@@ -21,6 +21,7 @@ test("inventory tracks aliases, private components, test references and drift", 
   );
   write("src/design/Button.tsx", "export function Button(){return <button/>}");
   write("src/design/index.ts", 'export { Button } from "./Button";');
+  write("src/design/audit.ts", "export function testAudit(){}");
   write("src/design/gallery.tsx", "function Gallery(){return null}");
   write("src/design/test-support.tsx", "function TestOnly(){return null}");
   write("src/design/Button.test.tsx", 'import {Button} from "./Button"; const test = <Button/>;');
@@ -28,8 +29,27 @@ test("inventory tracks aliases, private components, test references and drift", 
     "src/app.tsx",
     'import {Button as Save} from "./design/index"; const Row = memo(()=> <Save/>); export function App(){return <Row/>}',
   );
+  write(
+    "src/design/menu.ts",
+    "export interface MenuProps {} export function useMenu(){} export const DELAY = 350;",
+  );
+  write("src/vendor.ts", "export type IconProps = {size: number};");
+  write(
+    "src/design/icons.tsx",
+    'import type {IconProps} from "../vendor"; export type {IconProps};',
+  );
+  write(
+    "src/tree.tsx",
+    'import {useMenu as open, type MenuProps} from "./design/menu"; import type {IconProps} from "./design/icons"; export function Tree(p: MenuProps & IconProps){open(); return null}',
+  );
   const expected = inventory(root);
-  assert.doesNotMatch(expected, /Gallery|TestOnly/);
+  assert.match(expected, /#useMenu .*hook @\/design\/menu.ts.*tree.tsx/);
+  assert.match(expected, /#MenuProps .*type @\/design\/menu.ts.*tree.tsx/);
+  assert.match(expected, /#IconProps .*type @\/design\/icons.tsx.*tree.tsx/);
+  assert.match(expected, /#DELAY .*utility @\/design\/menu.ts/);
+  assert.doesNotMatch(expected, /#Button .*tree.tsx/);
+  assert.equal(expected.match(/#Button /g).length, 1);
+  assert.doesNotMatch(expected, /Gallery|TestOnly|testAudit/);
   assert.match(expected, /#Row .*private to this module.*app.tsx/);
   assert.match(
     expected,

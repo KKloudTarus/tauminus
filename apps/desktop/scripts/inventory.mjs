@@ -50,6 +50,7 @@ function production(file) {
     !file.startsWith("src/bench/") &&
     !file.includes("/test-support.") &&
     file !== "src/design/gallery.tsx" &&
+    file !== "src/design/audit.ts" &&
     !isTest(file)
   );
 }
@@ -79,6 +80,38 @@ function* components(source) {
   }
 }
 
+function* entries(project, source, file) {
+  const { checker } = project;
+  const remaining = new Map(
+    checker
+      .getExportsOfModule(checker.getSymbolAtLocation(source))
+      .map((symbol) => [symbol.name, symbol]),
+  );
+  const module = file.replace("src/", "@/");
+  if (file.endsWith(".tsx")) {
+    for (const { name } of components(source)) {
+      yield [name, remaining.delete(name.text) ? module : "private to this module"];
+    }
+  }
+  if (owner(file) !== "design") return;
+  for (const symbol of remaining.values()) {
+    const decl = symbol.declarations[0].resolve(project);
+    // Record local declarations and imported types exposed here, once per defining module.
+    if (
+      decl.getSourceFile().path !== source.path ||
+      (decl.kind === K.ExportSpecifier && decl.parent.parent.moduleSpecifier)
+    )
+      continue;
+    const { name } = decl;
+    const type =
+      decl.kind === K.InterfaceDeclaration ||
+      decl.kind === K.TypeAliasDeclaration ||
+      (decl.kind === K.ExportSpecifier && (decl.isTypeOnly || decl.parent.parent.isTypeOnly));
+    const kind = type ? "type" : /^use[A-Z]/.test(name.text) ? "hook" : "utility";
+    yield [name, kind + " " + module];
+  }
+}
+
 function link(file, label = path.basename(file)) {
   return "[" + label + "](../apps/desktop/" + file + ")";
 }
@@ -92,14 +125,9 @@ function scan(project, desktop) {
   const rows = [];
   for (const root of project.rootFiles) {
     const file = relative(root);
-    if (!production(file) || !file.endsWith(".tsx")) continue;
+    if (!production(file) || (!file.endsWith(".tsx") && owner(file) !== "design")) continue;
     const source = project.program.getSourceFile(root);
-    const exports = new Set(
-      project.checker
-        .getExportsOfModule(project.checker.getSymbolAtLocation(source))
-        .map((s) => s.name),
-    );
-    for (const { name } of components(source)) {
+    for (const [name, access] of entries(project, source, file)) {
       const callers = new Set(),
         tests = new Set();
       for (const group of project.checker.getReferencedSymbolsForNode(name, name.getStart())) {
@@ -117,7 +145,6 @@ function scan(project, desktop) {
       }
       const uses = [...callers].toSorted(comparePaths);
       const area = owner(file);
-      const access = exports.has(name.text) ? file.replace("src/", "@/") : "private to this module";
       const context = area === "design" ? uses.find((f) => owner(f) !== "design") : file;
       const scenario = scenarios[context ? owner(context) : area];
       const status = !uses.length
@@ -162,11 +189,14 @@ component belongs to its linked module. Follow its caller there. Prefer an
 existing caller's import convention for exported components.
 
 Discovery covers named top-level PascalCase functions, function variables,
-memo, lazy, forwardRef and adapted icons in production TSX. Benchmarks,
-the gallery and tests are excluded from production callers. A caller is a
-static reference including values passed to other components. Dynamic
-dispatch and indirect test coverage require inspection. Scenarios are
-starting points for review. No row establishes fixture or live results.
+memo, lazy, forwardRef and adapted icons in production TSX. Shared design
+hooks, types and utilities have separate rows at their defining modules.
+For example, check useMenu and MenuProps alongside Menu before changing
+the menu contract. Hook and type consumers may never render Menu directly.
+Benchmarks, the gallery and tests are excluded from production callers.
+A caller is a static reference including values passed to other components.
+Dynamic dispatch and indirect test coverage require inspection. Scenarios
+are starting points for review. No row establishes fixture or live results.
 
 Source and symbol | Owner | Import or scope | Callers | Direct tests | Scenario | Evidence gap and next check
 --- | --- | --- | --- | --- | --- | ---
