@@ -135,7 +135,10 @@ def compare(data, baseline_sha, candidate_sha):
                             require(values[key] > 0, f"{where}: invalid {key}")
                     if name == "mixed":
                         # The peak is itself a busy sample in the deviation window.
-                        require(values["maxWebDeviation"] >= abs(values["peakWeb"] - values["idleWeb"]),
+                        idle, peak = values["idleWeb"], values["peakWeb"]
+                        deviation = values["maxWebDeviation"]
+                        # A larger deviation can only come from a positive sample below idle.
+                        require(deviation == peak - idle or abs(peak - idle) <= deviation < idle,
                                 f"{where}: inconsistent RSS deviation")
                         drops = ("gapDrop", "lostDrop", "emptyDrop", "stalledDrop")
                         require(values["droppedShare"] == max(values[k] for k in drops),

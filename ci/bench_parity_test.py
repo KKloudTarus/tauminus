@@ -20,6 +20,8 @@ def fixture():
             pins["cacheProtocol"] = name if name in ("cold", "warm") else "fixed"
             values = {k: 60 if rule[0] == "fps" else 0 if rule[0] == "%" else 1
                       for k, rule in metrics.items()}
+            if name == "mixed":
+                values.update(idleWeb=100_000_000, peakWeb=100_000_000)
             if "inputP99" in values:
                 values.update(inputP50=Decimal("0.25"), inputP95=Decimal("0.5"), inputMax=60)
             pairs = []
@@ -82,6 +84,14 @@ class Parity(unittest.TestCase):
             self.failures()
         values.update(peakWeb=80_000_000, maxWebDeviation=20_000_000)
         self.failures()  # Busy memory can stay below idle.
+
+    def test_mixed_rss_deviation_requires_a_positive_sample(self):
+        values = self.pairs[0][1]["values"]
+        values.update(idleWeb=10_000_000, peakWeb=10_000_000, maxWebDeviation=20_000_000)
+        with self.assertRaisesRegex(ValueError, "inconsistent RSS"):
+            self.failures()
+        values.update(peakWeb=30_000_000)
+        self.failures()  # The peak itself accounts for the deviation.
 
     def test_process_tree_requires_memory(self):
         self.data["platforms"]["Linux"]["processTree"]["pairs"][0][0]["values"]["idle30s"] = 0
