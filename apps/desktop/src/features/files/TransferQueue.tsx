@@ -255,7 +255,7 @@ const TransferRow = memo(function TransferRow({
         {row.status.kind === "completed" && !row.publicationPending && (
           <button
             type="button"
-            className="tm-icon-btn tm-icon-btn-sm"
+            className="tm-icon-btn"
             data-reveal-transfer={row.id}
             aria-label={"Reveal " + name + " in destination" + detail}
             data-tip="Reveal in destination"

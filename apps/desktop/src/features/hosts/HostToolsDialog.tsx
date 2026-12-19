@@ -34,6 +34,7 @@ import {
   Server,
   Star,
   TerminalMark,
+  Trash,
   TunnelMark,
 } from "@/design/icons.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
@@ -605,7 +606,20 @@ export function HostToolsDialog({
               {section === "Hosts" && (
                 <>
                   <div className="tm-ht-head">
-                    <h3>{host?.label ?? (missing ? "Saved host unavailable" : "This computer")}</h3>
+                    <div>
+                      <h3>
+                        {host?.label ?? (missing ? "Saved host unavailable" : "This computer")}
+                      </h3>
+                      {!missing && (
+                        <div className="tm-ht-mono">
+                          {host
+                            ? host.protocol === "ssh" && host.target
+                              ? hostPort(hostAddress(host), host.target.destination.port)
+                              : hostAddress(host)
+                            : "Local, no SSH"}
+                        </div>
+                      )}
+                    </div>
                     <button
                       className="tm-btn"
                       type="button"
@@ -617,17 +631,7 @@ export function HostToolsDialog({
                     </button>
                   </div>
                   {!missing && (
-                    // As the reference: one list of eight rows, where it
-                    // connects first; the protocol only when it is not SSH.
                     <dl>
-                      <dt>Address</dt>
-                      <dd className="tm-ht-mono">
-                        {host
-                          ? host.protocol === "ssh" && host.target
-                            ? hostPort(hostAddress(host), host.target.destination.port)
-                            : hostAddress(host)
-                          : "Local, no SSH"}
-                      </dd>
                       {!host && (
                         <>
                           <dt>Identity</dt>
@@ -700,7 +704,7 @@ export function HostToolsDialog({
                   <div className="tm-ht-actions">
                     {!missing && (
                       <button
-                        className="tm-btn"
+                        className="tm-btn tm-btn-primary"
                         type="button"
                         disabled={hostDisabled}
                         onClick={() => void openTerminal()}
@@ -799,10 +803,11 @@ export function HostToolsDialog({
                         disabled={deleting}
                         onClick={() => askDelete(host.id)}
                       >
-                        Delete host…
+                        <Trash aria-hidden="true" /> Delete host…
                       </button>
                     )}
                   </div>
+                  {!missing && (!host || host.protocol === "ssh") && <h3>Access</h3>}
                   {!missing && host?.protocol === "ssh" ? (
                     <GuardHelperSection
                       key={`guard-helper-${host.id}`}

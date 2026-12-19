@@ -97,6 +97,7 @@ export function FilePane({
   failure: string | undefined;
 }) {
   const { side, which, store } = model;
+  const browsing = model.snapshot.status === "open";
   const [sort, setSort] = useState<{ key: Column; asc: boolean }>({ key: "name", asc: true });
   const rows = useMemo(() => sortEntries(side.entries, sort.key, sort.asc), [side.entries, sort]);
   const [typed, setTyped] = useState<string>();
@@ -322,7 +323,11 @@ export function FilePane({
     >
       <div className="sftp-endpoint">
         <span>{name}</span>
-        {model.host && <span className="sftp-connection">{model.connection}</span>}
+        {model.host && (
+          <span className="sftp-connection" data-connected={browsing || undefined}>
+            {model.connection}
+          </span>
+        )}
       </div>
       <div className="sftp-bar">
         <HostSelect
@@ -333,7 +338,8 @@ export function FilePane({
             ...hosts
               .filter((h) => h.protocol !== "telnet")
               .map((h) => {
-                const state = connectionOf(links.get(h.id))?.kind;
+                const state =
+                  h.id === model.host && browsing ? undefined : connectionOf(links.get(h.id))?.kind;
                 return {
                   value: h.id,
                   label: state && state !== "connected" ? `${h.label} (${state})` : h.label,

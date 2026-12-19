@@ -58,6 +58,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.sftp-connection[data-connected]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: var(--tm-space-1);
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--tm-green);
+}
 .sftp-page .tm-icon-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -400,8 +410,8 @@ svg.sftp-folder {
 .transfer-queue {
   flex-shrink: 0;
   background: var(--tm-elev);
-  border-radius: 10px;
-  font-size: var(--tm-fs-sm);
+  border-radius: var(--tm-field-radius);
+  font-size: var(--tm-fs-md);
 }
 .transfer-head {
   display: flex;
@@ -464,6 +474,8 @@ svg.sftp-folder {
 .transfer-tools .tm-btn {
   height: auto;
   min-height: 40px;
+  padding-inline: var(--tm-space-4);
+  font-size: var(--tm-fs-sm);
   border-radius: 0;
 }
 .transfer-empty {

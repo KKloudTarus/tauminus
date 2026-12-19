@@ -3,9 +3,8 @@
 
 .tm-host-tools {
   --tm-dlg-w: 980px;
-  background: var(--tm-rail);
   border: 0;
-  border-radius: 18px;
+  border-radius: var(--tm-dialog-radius);
 }
 
 /* Keep the target on the title line when there is room for it. */
@@ -90,14 +89,14 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 38px;
-  padding: 0 12px;
+  padding: 9px var(--tm-space-3);
   border: 0;
-  border-radius: var(--tm-radius-lg);
+  border-radius: var(--tm-field-radius);
   background: transparent;
   color: var(--tm-muted);
   font: inherit;
-  font-size: var(--tm-fs-sm);
+  font-size: var(--tm-fs-md);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
   transition:
@@ -110,8 +109,7 @@
 }
 .tm-ht-nav > button[aria-current="page"] {
   background: var(--tm-select);
-  color: var(--tm-text);
-  font-weight: 500;
+  color: var(--tm-select-text);
 }
 .tm-ht-nav > button:disabled {
   opacity: 0.5;
@@ -132,8 +130,8 @@
   overflow: auto;
   padding: 22px var(--tm-space-6);
   background: var(--tm-elev);
-  border-radius: 12px;
-  font-size: var(--tm-fs-sm);
+  border-radius: var(--tm-radius-xl);
+  font-size: var(--tm-fs-md);
 }
 .tm-ht-page:has(> .sftp-page) {
   padding: 3px 0 0 var(--tm-space-1);
@@ -168,12 +166,11 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--tm-space-2);
 }
 .tm-ht-head > .tm-btn,
 .tm-ht-actions .tm-btn {
   gap: var(--tm-space-1);
-  border-color: var(--tm-line-strong);
 }
 .tm-ht-head > .tm-btn svg,
 .tm-ht-actions .tm-btn svg {
@@ -185,7 +182,7 @@
    gap, label and value on one baseline. */
 .tm-host-tools-layout dl {
   display: grid;
-  grid-template-columns: 120px minmax(0, 1fr);
+  grid-template-columns: minmax(100px, min(160px, 30%)) minmax(0, 1fr);
   align-items: baseline;
   gap: var(--tm-space-2) var(--tm-space-3);
   margin: 0;
@@ -203,9 +200,18 @@
   font-weight: 500;
   overflow-wrap: anywhere;
 }
-.tm-host-tools-layout dd.tm-ht-mono {
+.tm-ht-head > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tm-ht-mono {
+  font-size: var(--tm-fs-sm);
+  color: var(--tm-muted);
   font-family: var(--tm-font-mono);
   font-weight: 400;
+}
+.tm-ht-page > output:empty {
+  position: absolute;
 }
 .tm-host-tools-layout output {
   display: block;
@@ -337,7 +343,7 @@
 .tm-ht-tabs > button {
   min-height: 32px;
   padding: 0 var(--tm-space-2);
-  border-radius: var(--tm-radius);
+  border-radius: var(--tm-field-radius);
   color: var(--tm-muted);
   font-size: var(--tm-fs-md);
   white-space: nowrap;
@@ -356,16 +362,26 @@
 
 /* The guard helper and the agent tokens sit under the host's actions, each
    apart from what is above it. */
-.tm-ht-actions ~ section:is([aria-label="Guard helper"], [aria-label="Agent tokens"]) {
+.tm-ht-actions + h3,
+.tm-ht-actions ~ section[aria-label="Agent tokens"] {
   margin-top: var(--tm-space-3);
 }
-/* Heading, note and controls one step apart, the controls at their own width. */
-.tm-ht-actions ~ section[aria-label="Agent tokens"] {
+.tm-ht-actions ~ section {
   display: grid;
   justify-items: start;
   gap: var(--tm-space-2);
 }
-.tm-ht-actions ~ section[aria-label="Agent tokens"] > :is(h4, p) {
+@container dialog-viewport (width >= 900px) {
+  .tm-ht-actions ~ section:has(> h4 + p + button) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--tm-space-1);
+  }
+  .tm-ht-actions ~ section > h4 + p + button {
+    grid-area: 1 / 2 / 3 / 3;
+    align-self: center;
+  }
+}
+.tm-ht-actions ~ section > :is(h4, p) {
   margin: 0;
 }
 .tm-ht-actions ~ section[aria-label="Agent tokens"] > h4 {
@@ -373,7 +389,8 @@
   align-items: center;
   gap: var(--tm-space-1);
 }
-.tm-ht-actions ~ section[aria-label="Agent tokens"] > p {
+.tm-ht-actions ~ section > h4 + p {
+  font-size: var(--tm-fs-sm);
   color: var(--tm-muted);
 }
 
