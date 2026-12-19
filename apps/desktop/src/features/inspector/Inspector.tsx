@@ -32,6 +32,8 @@ import {
   Reveal,
   Search,
 } from "@/design/icons.tsx";
+import { BrandMark } from "@/design/BrandMark.tsx";
+import { vsCodeMark } from "@/design/brand.ts";
 import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
@@ -1368,6 +1370,7 @@ function TreePane({
                     ? [
                         {
                           label: "Open in VS Code",
+                          icon: <BrandMark mark={vsCodeMark} />,
                           reason:
                             tree.project.host === null
                               ? "No launcher in this build"

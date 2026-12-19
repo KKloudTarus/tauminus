@@ -239,6 +239,12 @@ PDF.js
    END OF TERMS AND CONDITIONS
 
 
+Visual Studio Code stable icon (public/logos/vscode.svg)
+  Copyright Microsoft Corporation. All rights reserved.
+  Visual Studio Code and its icon are Microsoft trademarks.
+  Used unchanged to identify the Open in VS Code action.
+  https://code.visualstudio.com/brand
+
 Vendor marks (public/logos)
   These marks are trademarks of their owners. Tauminus shows them only to
   identify the operating system, agent CLI or Git forge a row refers to.

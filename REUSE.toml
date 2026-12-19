@@ -106,6 +106,12 @@ precedence = "override"
 SPDX-FileCopyrightText = ["2021 Hercules Labs Inc. (Fig)", "2026 Tauminus contributors"]
 SPDX-License-Identifier = "MIT"
 
+[[annotations]]
+path = ["apps/desktop/public/logos/vscode.svg"]
+precedence = "override"
+SPDX-FileCopyrightText = "Microsoft Corporation"
+SPDX-License-Identifier = "LicenseRef-VSCode-Brand"
+
 # Vendor marks of operating systems, agent CLIs and Git forges, kept as
 # their sources publish them. They are their owners' trademarks, shown
 # only to say which system, CLI or forge a row refers to. Sources are in

@@ -41,6 +41,9 @@ const mark = (file: string, label: string, extra: Omit<Mark, "src" | "label"> = 
   ...extra,
 });
 
+/** Unmodified stable action mark from https://code.visualstudio.com/brand. */
+export const vsCodeMark = mark("vscode", "Visual Studio Code");
+
 /** This computer when no distribution was identified. */
 export const linuxMark = mark("linux", "Linux", { mono: true });
 

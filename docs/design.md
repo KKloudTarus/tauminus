@@ -123,7 +123,7 @@ SVG props, numeric or CSS size (default 16), regular, bold or fill weight
 and mirrored direction. Icons default to decorative. Label the control.
 Use bold for selected phone navigation and fill for favorites and activity.
 Keep the MIT notice in `public/THIRD-PARTY-NOTICES.txt` with the build.
-Vendor marks (agent CLIs, operating systems, Git forges) come only from
+Vendor marks (agent CLIs, operating systems, Git forges and the VS Code project action) come only from
 `BrandMark` and `AgentIcon` in `@/design/BrandMark.tsx` and the registry in
 `@/design/brand.ts`, which names each file's source. The files are in
 `public/logos`. A colored mark loads as an image. A one-color mark paints

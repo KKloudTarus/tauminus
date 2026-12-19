@@ -434,6 +434,10 @@ it("disables remote OS Reveal and starts a new project with Files, not previous 
   await expect
     .element(view.getByRole("menuitem", { name: "Open in VS Code" }))
     .toHaveAccessibleDescription("Remote launch unavailable");
+  const editorAction = view.getByRole("menuitem", { name: "Open in VS Code" }).element();
+  expect(editorAction.getAttribute("aria-disabled")).toBe("true");
+  const mark = editorAction.querySelector<HTMLImageElement>('img[data-mark="Visual Studio Code"]')!;
+  await expect.poll(() => mark.naturalWidth).toBeGreaterThan(0);
   await userEvent.keyboard("{Escape}");
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
