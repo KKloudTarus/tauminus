@@ -45,6 +45,7 @@ import {
   EqualSignIcon,
   File01Icon,
   File02Icon,
+  FileLockIcon,
   FilterIcon,
   Folder01Icon,
   FolderAddIcon,
@@ -236,6 +237,7 @@ export const CollapseAll = adapt(MinusSignSquareIcon);
 export const ExpandAll = adapt(AddSquareIcon);
 export const Reveal = adapt(Target01Icon);
 export const File = adapt(File01Icon);
+export const FileLock = adapt(FileLockIcon);
 export const FileText = adapt(File02Icon);
 export const Folder = adapt(Folder01Icon);
 export const FolderPlus = adapt(FolderAddIcon);
