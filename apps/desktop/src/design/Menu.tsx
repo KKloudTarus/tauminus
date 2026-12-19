@@ -346,6 +346,7 @@ export function Menu({
       id={id}
       className={cx("tm-menu", compact && "tm-menu-compact")}
       role="menu"
+      data-tip-side="inline"
       aria-label={label}
       aria-describedby={describedBy(
         description ? `${baseId}-description` : undefined,

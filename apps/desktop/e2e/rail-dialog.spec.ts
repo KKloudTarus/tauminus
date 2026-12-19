@@ -121,6 +121,21 @@ for (const theme of ["light", "dark"] as const) {
       await expect(ui.sidebarToggle).toHaveAccessibleName("Expand sidebar");
     });
 
+    test("restores the Add host launcher after a phone round trip", async ({ page }) => {
+      const ui = frame(page);
+      await page.setViewportSize({ width: 1080, height: 720 });
+      await ui.sidebarToggle.click();
+      const launch = ui.rail.getByRole("button", { name: "Add host", exact: true });
+      await launch.press("Enter");
+      await expect(ui.addHostDialog).toBeVisible();
+      await page.setViewportSize({ width: 640, height: 400 });
+      await expect(ui.rail).toHaveCount(0);
+      await page.setViewportSize({ width: 1080, height: 720 });
+      await expect(launch).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(launch).toBeFocused();
+    });
+
     test("keyboard launch, discard and Cancel preserve the rail and custom tree width", async ({
       page,
     }) => {

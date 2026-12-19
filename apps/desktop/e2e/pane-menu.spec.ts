@@ -10,6 +10,7 @@ for (const hasTouch of [false, true]) {
     for (const theme of ["light", "dark"] as const) {
       test("Pane layout stays on one line in " + theme, async ({ page }) => {
         await page.addInitScript((mode) => localStorage.setItem("tauminus.theme", mode), theme);
+        if (!hasTouch) await page.setViewportSize({ width: 780, height: 420 });
         await bootScenario(page, "ten-hosts");
         await page.evaluate(() => document.fonts.ready);
         const button = page.getByRole("button", { name: "Pane layout", exact: true });
@@ -57,9 +58,23 @@ for (const hasTouch of [false, true]) {
             await page.keyboard.press("ArrowDown");
             await expect(grid).toBeFocused();
             await expect(page.getByRole("tooltip")).toContainText("Needs 3 or more panes");
-            await menu
-              .getByRole("menuitem", { name: count === 1 ? "Split Right" : "Split Down" })
-              .click();
+            await page.keyboard.press("ArrowDown");
+            await expect(menu.getByRole("menuitemradio", { name: "Main and Side" })).toBeFocused();
+            await expect(page.getByRole("tooltip")).toContainText("Needs 3 or more panes");
+            const action = menu.getByRole("menuitem", {
+              name: count === 1 ? "Split Right" : "Split Down",
+            });
+            await expect
+              .poll(() =>
+                action.evaluate((el) => {
+                  const r = el.getBoundingClientRect();
+                  return el.contains(
+                    document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
+                  );
+                }),
+              )
+              .toBe(true);
+            await action.click();
           } else await page.keyboard.press("Escape");
         };
         await check(1);

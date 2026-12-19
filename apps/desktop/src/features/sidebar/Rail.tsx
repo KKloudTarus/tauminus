@@ -314,6 +314,8 @@ export function Rail({ shell }: RailProps) {
           onClick={() => shell.commands.run("app.settings")}
         />
         <IconButton
+          id="rail-add-host"
+          data-restore-on-remount=""
           label="Add host"
           icon={<Plus />}
           className="tm-rail-btn"
