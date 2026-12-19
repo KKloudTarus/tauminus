@@ -16,7 +16,9 @@ function Fields() {
   useFieldFocus();
   return (
     <>
-      <TextInput aria-label="Search" type="search" />
+      <div className="tm-dialog-toolbar">
+        <TextInput aria-label="Search" type="search" />
+      </div>
       <Field label="Name">{(control) => <TextInput {...control} defaultValue="example" />}</Field>
       <TextInput type="password" aria-label="Password" />
       <Textarea aria-label="Notes" />
@@ -26,6 +28,7 @@ function Fields() {
         options={[{ value: "system", label: "System" }]}
         onChange={() => {}}
       />
+      <TextInput aria-label="Search snippets" type="search" />
     </>
   );
 }
@@ -43,7 +46,7 @@ function paint(field: Element) {
 test.each(THEMES)("fields keep their surface and dimensions in %s", async (theme) => {
   setTheme(theme);
   const screen = await render(<Fields />);
-  const search = screen.getByRole("searchbox");
+  const search = screen.getByRole("searchbox", { name: "Search", exact: true });
   const name = screen.getByRole("textbox", { name: "Name" });
   const select = screen.getByRole("button", { name: "Theme" });
   const field = name.element();
@@ -57,6 +60,9 @@ test.each(THEMES)("fields keep their surface and dimensions in %s", async (theme
   for (const other of [screen.getByLabelText("Password"), screen.getByLabelText("Notes"), select]) {
     expect(paint(other.element()).background).toBe(initial.background);
   }
+  expect(
+    paint(screen.getByRole("searchbox", { name: "Search snippets" }).element()).background,
+  ).toBe(initial.background);
   expect(paint(search.element()).background).toBe(
     theme === "dark" ? "oklch(0.225 0 0)" : "oklch(1 0 0)",
   );
@@ -86,7 +92,7 @@ test("forced colors keep the field edge and keyboard cue visible", async () => {
   });
   try {
     const screen = await render(<Fields />);
-    await screen.getByRole("searchbox").click();
+    await screen.getByRole("searchbox", { name: "Search", exact: true }).click();
     await userEvent.keyboard("{Tab}");
     const field = screen.getByRole("textbox", { name: "Name" }).element();
     const style = getComputedStyle(field);

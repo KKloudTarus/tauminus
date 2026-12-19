@@ -241,7 +241,7 @@ describe("motion", () => {
   test("fields share a stable fill and keyboard outline", () => {
     const css = read(join(design, "primitives.css"));
     expect(css).toMatch(/\.tm-input,\s*\.tm-select \{[^}]*background: var\(--tm-field-bg\)/u);
-    expect(css).toMatch(/\.tm-input\[type="search"\] \{\s*background: var\(--tm-elev\)/u);
+    expect(css).not.toMatch(/\.tm-input\[type="search"\][^{}]*\{[^}]*background:/u);
     expect(css).toMatch(
       /:root:not\(\[data-pointer-focus\]\)[^{]+:focus-visible \{\s*outline: var\(--tm-focus-ring\)/u,
     );

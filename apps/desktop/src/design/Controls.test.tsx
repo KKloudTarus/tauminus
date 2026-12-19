@@ -86,6 +86,11 @@ describe("Switch", () => {
   it("is a switch that Space and Enter toggle", async () => {
     const screen = await render(<Toggle />);
     const sw = screen.getByRole("switch", { name: "Reconnect on start" });
+    expect(sw.element().getBoundingClientRect()).toMatchObject({ width: 38, height: 22 });
+    expect(sw.element().querySelector("span")!.getBoundingClientRect()).toMatchObject({
+      width: 18,
+      height: 18,
+    });
     await expect.element(sw).toHaveAttribute("aria-checked", "false");
     html(sw.element()).focus();
     await userEvent.keyboard("{ }");

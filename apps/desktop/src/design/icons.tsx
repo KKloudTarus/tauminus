@@ -81,7 +81,8 @@ import {
   RecordIcon,
   RefreshIcon,
   Robot01Icon,
-  RotateCcwIcon,
+  ComputerIcon,
+  UndoIcon,
   RotateCwIcon,
   ScrollIcon,
   Search01Icon,
@@ -148,7 +149,8 @@ export const ArrowLeft = adapt(ArrowLeft02Icon);
 export const ArrowRight = adapt(ArrowRight02Icon);
 export const ArrowDown = adapt(ArrowDown02Icon);
 export const Refresh = adapt(RefreshIcon);
-export const Undo = adapt(RotateCcwIcon);
+export const Undo = adapt(UndoIcon);
+export const Monitor = adapt(ComputerIcon);
 export const AppMark = adapt(AppWindowIcon);
 export const Funnel = adapt(FilterIcon);
 export const Star = adapt(StarIcon);
