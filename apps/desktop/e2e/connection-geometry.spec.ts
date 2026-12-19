@@ -159,6 +159,24 @@ for (const theme of ["light", "dark"] as const) {
       await expect(dialog.getByRole("button", { name: "Save host" })).toBeInViewport({ ratio: 1 });
     });
 
+    test("Folder choices retain keyboard focus in forced colors", async ({ page }) => {
+      await page.emulateMedia({ forcedColors: "active" });
+      const sidebar = frame(page);
+      await sidebar.host("dev-box").getByRole("button", { name: "Add project on dev-box" }).click();
+      const dialog = page.getByRole("dialog", { name: "Add project" });
+      const home = dialog.getByRole("option", { name: "home", exact: true });
+      await home.dblclick();
+      const list = dialog.getByRole("listbox", { name: "Folders in /home", exact: true });
+      const choices = list.getByRole("option");
+      await expect(choices.first()).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      const next = choices.nth(1);
+      await expect(next).toBeFocused();
+      await expect(next).toHaveCSS("outline-style", "solid");
+      await expect(next).toHaveCSS("outline-width", "2px");
+      await expect(next).toHaveCSS("outline-offset", "-2px");
+    });
+
     test("Add project reserves the picker through navigation, invalid paths and local Browse", async ({
       page,
     }) => {
