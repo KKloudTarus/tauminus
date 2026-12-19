@@ -302,7 +302,7 @@ test("a coarse pointer gives the primitives 40 px targets and 16 px field text",
   });
   expect(hit.h).toBeGreaterThanOrEqual(40);
   expect(hit.w).toBeGreaterThanOrEqual(40);
-  expect(hit.look).toEqual([34, 20]);
+  expect(hit.look).toEqual([38, 22]);
   // A choice row is 40 px high.
   expect((await size(".tm-choice")).h).toBeGreaterThanOrEqual(40);
   // Rows of an open listbox and menu.

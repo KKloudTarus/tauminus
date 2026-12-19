@@ -20,8 +20,8 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-dialog-inset: oklch(0.97 0.002 250);
-  --tm-select: color-mix(in oklab, var(--tm-accent) 12%, var(--tm-pane));
-  --tm-select-text: color-mix(in oklab, var(--tm-accent) 76%, var(--tm-text));
+  --tm-select: oklch(0.94 0.0168 255);
+  --tm-select-text: oklch(0.4328 0.11 254.84);
   --tm-tab-active: var(--tm-pane);
   --tm-inspector-active: var(--tm-select);
   --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));
@@ -395,8 +395,8 @@
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
   --tm-dialog-inset: oklch(0.97 0.002 250);
-  --tm-select: color-mix(in oklab, var(--tm-accent) 12%, var(--tm-pane));
-  --tm-select-text: color-mix(in oklab, var(--tm-accent) 76%, var(--tm-text));
+  --tm-select: oklch(0.94 0.0168 255);
+  --tm-select-text: oklch(0.4328 0.11 254.84);
   --tm-tab-active: var(--tm-pane);
   --tm-inspector-active: var(--tm-select);
   --tm-field-selection: color-mix(in oklab, var(--tm-accent) 28%, var(--tm-field-bg));

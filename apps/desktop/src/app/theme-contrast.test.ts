@@ -130,6 +130,9 @@ describe.each([".dark", ".light"])("%s", (selector) => {
 
   test("selection keeps text readable", () => {
     expect(contrast(color("--tm-text"), color("--tm-select"))).toBeGreaterThanOrEqual(7);
+    const selectedText =
+      vars.get("--tm-select-text") === "var(--tm-text)" ? "--tm-text" : "--tm-select-text";
+    expect(contrast(color(selectedText), color("--tm-select"))).toBeGreaterThanOrEqual(4.5);
   });
 
   test("buttons, chips and banners keep their text readable", () => {

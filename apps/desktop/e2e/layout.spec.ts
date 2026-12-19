@@ -45,8 +45,8 @@ for (const theme of ["dark", "light"] as const) {
       const centers = await Promise.all(
         controls.map((control) =>
           control.evaluate((el) => {
-            const { y, height } = el.getBoundingClientRect();
-            return y + height / 2;
+            const box = el.getBoundingClientRect();
+            return box.y + box.height / 2;
           }),
         ),
       );
@@ -54,10 +54,12 @@ for (const theme of ["dark", "light"] as const) {
       expect(await f.newTabButton.boundingBox()).toMatchObject({ y: 40, width: 36, height: 32 });
       expect(await f.panes.first().boundingBox()).toMatchObject({ y: 76, height: height - 100 });
       const tab = terminal.locator("..");
-      for (const item of [tab, files]) {
-        await expect(item).toHaveCSS("height", "32px");
-        await expect(item).toHaveCSS("border-radius", "7px");
-      }
+      await Promise.all(
+        [tab, files].map(async (item) => {
+          await expect(item).toHaveCSS("height", "32px");
+          await expect(item).toHaveCSS("border-radius", "7px");
+        }),
+      );
       const root = inspector.locator(".inspector-root");
       await expect(root).toHaveCSS("margin-top", "6px");
       await expect(root).toHaveCSS("margin-bottom", "6px");
