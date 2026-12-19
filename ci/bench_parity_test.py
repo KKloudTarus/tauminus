@@ -75,6 +75,19 @@ class Parity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "effective dropped share"):
             self.failures()
 
+    def test_mixed_rss_cannot_understate_peak_deviation(self):
+        values = self.pairs[0][1]["values"]
+        values.update(idleWeb=100_000_000, peakWeb=200_000_000, maxWebDeviation=1)
+        with self.assertRaisesRegex(ValueError, "inconsistent RSS"):
+            self.failures()
+        values.update(peakWeb=80_000_000, maxWebDeviation=20_000_000)
+        self.failures()  # Busy memory can stay below idle.
+
+    def test_process_tree_requires_memory(self):
+        self.data["platforms"]["Linux"]["processTree"]["pairs"][0][0]["values"]["idle30s"] = 0
+        with self.assertRaisesRegex(ValueError, "invalid idle30s"):
+            self.failures()
+
     def test_native_metrics_required(self):
         batch = self.data["platforms"]["Linux"]["full shell idle for 10 s"]
         values = batch["pairs"][0][0]["values"]

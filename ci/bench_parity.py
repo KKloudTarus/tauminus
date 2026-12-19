@@ -130,10 +130,13 @@ def compare(data, baseline_sha, candidate_sha):
                             times = [values[prefix + k] for k in ("P50", "P95", "P99", "Max")]
                             require(times == sorted(times), f"{where}: inconsistent {prefix} percentiles")
                     for key in ("idleApp", "idleWeb", "idleTotal", "peakApp", "peakWeb", "peakTotal",
-                                "webBefore", "webAfter", "appBefore", "appAfter", "backendPeak", "webPeak"):
+                                "webBefore", "webAfter", "appBefore", "appAfter", "backendPeak", "webPeak", "idle30s"):
                         if key in values:
                             require(values[key] > 0, f"{where}: invalid {key}")
                     if name == "mixed":
+                        # The peak is itself a busy sample in the deviation window.
+                        require(values["maxWebDeviation"] >= abs(values["peakWeb"] - values["idleWeb"]),
+                                f"{where}: inconsistent RSS deviation")
                         drops = ("gapDrop", "lostDrop", "emptyDrop", "stalledDrop")
                         require(values["droppedShare"] == max(values[k] for k in drops),
                                 f"{where}: inconsistent effective dropped share")
