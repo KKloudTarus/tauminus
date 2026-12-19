@@ -273,11 +273,7 @@ export function Menu({
                 {reason}
               </small>
             ) : null}
-            {it.kbd ? (
-              <kbd className="tm-keycap" id={`${baseId}-k${i}`}>
-                {it.kbd}
-              </kbd>
-            ) : null}
+            {it.kbd ? <kbd id={`${baseId}-k${i}`}>{it.kbd}</kbd> : null}
             {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
           </span>
         ) : null}

@@ -1357,7 +1357,7 @@ function TreePane({
                   ...(!mobile
                     ? [
                         {
-                          label: "Expand all folders",
+                          label: "Expand all",
                           icon: <ExpandAll />,
                           ...(state.expansion === "running"
                             ? { reason: "Expansion in progress" }

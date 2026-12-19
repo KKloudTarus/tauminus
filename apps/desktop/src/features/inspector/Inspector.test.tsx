@@ -316,7 +316,7 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   // the folder menu offers Expand all.
   await view.getByRole("button", { name: "Collapse all folders" }).click();
   await view.getByRole("button", { name: "Project folder actions" }).click();
-  await expect.element(view.getByRole("menuitem", { name: "Expand all folders" })).toBeVisible();
+  await expect.element(view.getByRole("menuitem", { name: "Expand all" })).toBeVisible();
   await userEvent.keyboard("{Escape}");
   expect(row("src")?.checkVisibility()).toBe(false);
   // The root alone opens with its folders closed, and a closed one counts its changes.
@@ -326,7 +326,7 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   // Expand all opens the root and its top folders again.
   await view.getByRole("button", { name: "Collapse all folders" }).click();
   await view.getByRole("button", { name: "Project folder actions" }).click();
-  await view.getByRole("menuitem", { name: "Expand all folders" }).click();
+  await view.getByRole("menuitem", { name: "Expand all" }).click();
   await vi.waitFor(() => expect(row("src")?.getAttribute("aria-expanded")).toBe("true"));
   await expect.element(view.getByRole("button", { name: "Collapse all folders" })).toBeVisible();
 });
@@ -340,7 +340,7 @@ it("shows a continuation while more than 200 directories await expansion", async
   const view = await render(<Inspector {...f} project={project} visible />);
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   await view.getByRole("button", { name: "Project folder actions" }).click();
-  await view.getByRole("menuitem", { name: "Expand all folders" }).click();
+  await view.getByRole("menuitem", { name: "Expand all" }).click();
   const more = view.getByRole("button", { name: "Continue expanding" });
   await expect.element(more).toBeVisible();
   await more.click();

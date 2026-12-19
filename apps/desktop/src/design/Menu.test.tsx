@@ -60,6 +60,28 @@ const settled = async (el: Element | null | undefined) => {
 };
 
 describe("Menu", () => {
+  it("fits desktop actions to their labels and wraps unavailable reasons inside the menu", async () => {
+    const screen = await render(
+      <Custom
+        items={[
+          { label: "Close", kbd: "Ctrl+Shift+W", run: vi.fn() },
+          { label: "Locate opened file", reason: "Open a project file before locating it" },
+        ]}
+      />,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await settled(menu());
+    const box = screen.getByRole("menu").element();
+    const close = screen.getByRole("menuitem", { name: "Close" }).element();
+    expect(box.clientWidth).toBe(212);
+    expect(close.getBoundingClientRect().left - box.getBoundingClientRect().left).toBe(4);
+    expect(close.clientHeight).toBe(26);
+    expect(getComputedStyle(close.querySelector("kbd")!).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    const reason = box.querySelector("small")!;
+    expect(reason.scrollWidth).toBeLessThanOrEqual(reason.clientWidth);
+    expect(reason.scrollHeight).toBeLessThanOrEqual(reason.clientHeight);
+  });
+
   it("opens at the pointer on right-click", async () => {
     const screen = await render(<Row log={[]} />);
     const row = screen.getByTestId("row").element();
