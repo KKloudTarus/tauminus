@@ -9,7 +9,7 @@ import test from "node:test";
 import { marked } from "marked";
 import { check, inventory } from "./inventory.mjs";
 
-test("inventory tracks aliases, private components, test references and drift", (t) => {
+void test("inventory tracks aliases, private components, test references and drift", (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "desktop-inventory-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, "src/design"), { recursive: true });
@@ -112,7 +112,7 @@ function taskRows(tokens) {
   return streams;
 }
 
-test("design guides resolve locally and each workstream points to production callers and tests", () => {
+void test("design guides resolve locally and each workstream points to production callers and tests", () => {
   for (const file of ["design.md", "design-controls.md", "desktop-review.md", "desktop-tasks.md"]) {
     const tokens = guideLinks(readFileSync(path.join(docs, file), "utf8"));
     if (file === "desktop-tasks.md") {
@@ -124,7 +124,7 @@ test("design guides resolve locally and each workstream points to production cal
   }
 });
 
-test("guide checks detect moved files and references in the wrong column", () => {
+void test("guide checks detect moved files and references in the wrong column", () => {
   const row =
     "| Task and caller | Steps | Test |\n|---|---|---|\n| W08 [Add host](../apps/desktop/src/features/hosts/AddHostDialog.tsx) | Open | [Add host](../apps/desktop/e2e/add-host.spec.ts) |";
   assert.deepEqual(taskRows(guideLinks(row)), new Set(["W08"]));
