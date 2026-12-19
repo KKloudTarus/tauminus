@@ -716,6 +716,38 @@
   .tm-size-sm {
     --tm-dlg-w: 440px;
   }
+  .tm-size-confirmation {
+    --tm-dlg-w: 464px;
+    overflow-wrap: anywhere;
+  }
+
+  @container dialog-viewport (width >= 640px) and (height >= 560px) {
+    .tm-size-confirmation .tm-dialog-head {
+      padding: 19px 19px var(--tm-space-4) 23px;
+    }
+
+    .tm-size-confirmation .tm-dialog-head h2 {
+      font-size: var(--tm-fs-xl);
+    }
+
+    .tm-size-confirmation .tm-dialog-head p,
+    .tm-size-confirmation .tm-dialog-body {
+      font-size: var(--tm-fs-md);
+    }
+
+    .tm-size-confirmation .tm-dialog-body {
+      padding: 0 23px;
+    }
+
+    .tm-size-confirmation .tm-dialog-foot {
+      padding: 23px 23px 19px;
+      border: 0;
+    }
+
+    .tm-size-confirmation .tm-dialog-foot .tm-btn {
+      min-height: 36px;
+    }
+  }
   .tm-size-md {
     --tm-dlg-w: 540px;
   }

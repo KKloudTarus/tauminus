@@ -4,7 +4,6 @@
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 
-import "./herdr-attach.css";
 import { HERDR_ATTACH_NOTICE, type SessionRef, sessionDetail } from "./session-rows.ts";
 
 /**
@@ -27,8 +26,7 @@ export function HerdrAttachDialog({
 }) {
   return (
     <Dialog
-      size="sm"
-      className="tm-herdr-attach"
+      size="confirmation"
       title={`Attach Herdr terminal ${session.name}?`}
       description={`${session.id} on ${host}, ${sessionDetail(session)}.`}
       onClose={onClose}

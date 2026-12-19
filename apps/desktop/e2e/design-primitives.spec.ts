@@ -118,6 +118,7 @@ test("data-motion=reduced does the same without the media query", async ({ page 
 
 for (const [size, width] of [
   ["sm", 440],
+  ["confirmation", 464],
   ["md", 540],
   ["lg", 900],
   ["palette", 600],
