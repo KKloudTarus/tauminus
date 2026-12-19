@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { expect, test } from "@playwright/test";
+import { bootScenario } from "./fixtures/index.ts";
+
+for (const hasTouch of [false, true]) {
+  test.describe(hasTouch ? "touch" : "pointer", () => {
+    test.use({ hasTouch });
+    for (const theme of ["light", "dark"] as const) {
+      test("Pane layout stays on one line in " + theme, async ({ page }) => {
+        await page.addInitScript((mode) => localStorage.setItem("tauminus.theme", mode), theme);
+        await bootScenario(page, "ten-hosts");
+        await page.evaluate(() => document.fonts.ready);
+        const button = page.getByRole("button", { name: "Pane layout", exact: true });
+        const menu = page.getByRole("menu", { name: "Pane layout" });
+        const check = async (count: number) => {
+          await expect(page.locator("section[data-pane-id]")).toHaveCount(count);
+          if (hasTouch) await button.tap();
+          else await button.press("Enter");
+          await expect(menu).toBeVisible();
+          const sizes = await menu.locator(".tm-menu-item").evaluateAll((rows) =>
+            rows.map((row) => {
+              const label = row.querySelector("span[id]")!;
+              const note = row.querySelector("small");
+              return {
+                height: row.clientHeight,
+                overflow:
+                  row.scrollWidth > row.clientWidth ||
+                  (!!note &&
+                    (note.scrollWidth > note.clientWidth ||
+                      note.getBoundingClientRect().left - label.getBoundingClientRect().right < 6)),
+                hint: note?.textContent ?? "",
+              };
+            }),
+          );
+          expect(sizes).toHaveLength(8);
+          expect(new Set(sizes.map((s) => s.height)).size, JSON.stringify(sizes)).toBe(1);
+          expect(
+            sizes.every((s) => !s.overflow),
+            JSON.stringify(sizes),
+          ).toBe(true);
+          expect(sizes.map((s) => s.hint)).toEqual(
+            [0, 2, 2, 3, 3, 0, 0, 2].map((n) => (hasTouch && count < n ? n + "+ panes" : "")),
+          );
+          const grid = menu.getByRole("menuitemradio", { name: "Grid" });
+          if (count < 3) {
+            await expect(grid).toHaveAccessibleDescription("Needs 3 or more panes");
+            if (!hasTouch && count === 1) {
+              await menu.getByRole("menuitemradio", { name: "Stacked" }).hover();
+              await expect(page.getByRole("tooltip")).toContainText("Needs 2 or more panes");
+              await page.mouse.move(0, 0);
+            }
+            await page.keyboard.press("Home");
+            await page.keyboard.press("ArrowDown");
+            await page.keyboard.press("ArrowDown");
+            await page.keyboard.press("ArrowDown");
+            await expect(grid).toBeFocused();
+            await expect(page.getByRole("tooltip")).toContainText("Needs 3 or more panes");
+            await menu
+              .getByRole("menuitem", { name: count === 1 ? "Split Right" : "Split Down" })
+              .click();
+          } else await page.keyboard.press("Escape");
+        };
+        await check(1);
+        await check(2);
+        await check(3);
+      });
+    }
+  });
+}

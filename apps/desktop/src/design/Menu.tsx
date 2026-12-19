@@ -32,6 +32,8 @@ export interface MenuItem {
   toggled?: boolean;
   /** Why the item is unavailable. Announced separately from the label and shortcut. */
   reason?: string;
+  /** Short inline alternative. The full reason remains the accessible description. */
+  shortReason?: string;
   danger?: boolean;
   /** Text at the right edge. */
   hint?: string;
@@ -211,7 +213,7 @@ export function Menu({
     if (composing(e.nativeEvent)) return;
     // Arrows reach explanations. Home and End keep their existing command targets.
     const arrows = e.key === "ArrowDown" || e.key === "ArrowUp";
-    const selector = explainOnFocus && arrows ? ITEM : focusable;
+    const selector = arrows ? `${focusable},${ITEM}[data-reason-tip]` : focusable;
     const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(selector) ?? []);
     const i = els.findIndex((el) => el === document.activeElement);
     const move = (to: number) => {
@@ -266,7 +268,7 @@ export function Menu({
         )}
         tabIndex={-1}
         data-reason={it.reason}
-        data-reason-tip={explainOnFocus ? "" : undefined}
+        data-reason-tip={explainOnFocus || it.shortReason ? "" : undefined}
         onClick={() => {
           if (off) return;
           if (it.submenu) {
@@ -281,14 +283,16 @@ export function Menu({
         <span id={`${baseId}-l${i}`} className="shrink-0 whitespace-nowrap">
           {it.label}
         </span>
-        {reason && explainOnFocus ? (
+        {reason && (explainOnFocus || it.shortReason) ? (
           <span hidden id={`${baseId}-${i}`}>
             {reason}
           </span>
         ) : null}
         {(reason && !explainOnFocus) || it.hint || it.kbd ? (
           <span className="tm-menu-note">
-            {reason && !explainOnFocus ? (
+            {reason && !explainOnFocus && it.shortReason ? (
+              <small aria-hidden>{it.shortReason}</small>
+            ) : reason && !explainOnFocus ? (
               <small id={`${baseId}-${i}`} data-tip={reason}>
                 {reason}
               </small>
