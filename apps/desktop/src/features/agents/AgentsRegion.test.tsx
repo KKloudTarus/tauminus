@@ -142,8 +142,24 @@ describe("AgentsRegion", () => {
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await show(app);
     const heading = region().getByRole("heading", { level: 2 });
-    await expect.element(heading.getByRole("button", { name: "Agents" })).toBeVisible();
-    await expect.element(heading.getByRole("img", { name: "1 needs input" })).toBeVisible();
+    const disclosure = heading.getByRole("button", { name: "Agents" });
+    const badge = heading.getByRole("img", { name: "1 needs input" });
+    await expect.element(disclosure).toBeVisible();
+    await expect.element(disclosure).toHaveAccessibleDescription(/1 needs input/u);
+    await userEvent.hover(region().getByRole("heading", { name: "Need attention (1)" }));
+    expect(getComputedStyle(badge.element()).opacity).toBe("0");
+    disclosure.element().focus();
+    expect(getComputedStyle(badge.element()).opacity).toBe("1");
+    disclosure.element().blur();
+    await userEvent.hover(disclosure);
+    await expect.element(badge).toBeVisible();
+    expect(getComputedStyle(badge.element()).opacity).toBe("1");
+    await disclosure.click();
+    await expect.element(disclosure).toHaveAttribute("aria-expanded", "false");
+    await userEvent.unhover(disclosure);
+    disclosure.element().blur();
+    expect(getComputedStyle(badge.element()).opacity).toBe("1");
+    await disclosure.click();
     const groups = region()
       .getByRole("heading", { level: 3 })
       .elements()

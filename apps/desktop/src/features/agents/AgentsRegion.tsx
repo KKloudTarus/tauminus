@@ -836,14 +836,18 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
       open={!chrome.collapsed}
       onToggle={() => store.setCollapsed(!chrome.collapsed)}
       badge={
-        // The reference marks waiting input with an icon; its name says how many.
+        // The rows show waiting sessions. Keep the count visible when the list is collapsed.
         waiting > 0 && (
           <span
             // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
             role="img"
             aria-label={inputCountLabel(waiting)}
             data-tip={inputCountLabel(waiting)}
-            className="ml-auto inline-flex pl-2 text-status-attention [&_svg]:size-3.5"
+            className={cx(
+              "ml-auto inline-flex pl-2 text-status-attention [&_svg]:size-3.5",
+              !chrome.collapsed &&
+                "opacity-0 group-hover/region:opacity-100 group-focus-within/region:opacity-100 pointer-coarse:opacity-100",
+            )}
           >
             <AsksInput aria-hidden />
           </span>
