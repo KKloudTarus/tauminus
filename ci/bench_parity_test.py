@@ -87,10 +87,12 @@ class Parity(unittest.TestCase):
 
     def test_mixed_rss_deviation_requires_a_positive_sample(self):
         values = self.pairs[0][1]["values"]
-        values.update(idleWeb=10_000_000, peakWeb=10_000_000, maxWebDeviation=20_000_000)
-        with self.assertRaisesRegex(ValueError, "inconsistent RSS"):
-            self.failures()
-        values.update(peakWeb=30_000_000)
+        values.update(idleWeb=10_000_000, peakWeb=10_000_000)
+        for deviation in (10_000_000, 20_000_000):
+            values.update(maxWebDeviation=deviation)
+            with self.assertRaisesRegex(ValueError, "inconsistent RSS"):
+                self.failures()
+        values.update(peakWeb=30_000_000, maxWebDeviation=20_000_000)
         self.failures()  # The peak itself accounts for the deviation.
 
     def test_process_tree_requires_memory(self):
