@@ -17,7 +17,16 @@ for (const theme of ["light", "dark"]) {
     await expect(search.options.first()).toHaveAttribute("aria-selected", "true");
     await expect(page.locator("html")).toHaveClass(new RegExp(theme, "u"));
     const colors = await dialog.evaluate((root) => {
-      const color = (name: string) => getComputedStyle(root).getPropertyValue(name).trim();
+      // Bundling can serialize the same OKLCH lightness as a percentage.
+      const color = (name: string) => {
+        const sample = document.createElement("span");
+        sample.hidden = true;
+        sample.style.color = `var(${name})`;
+        root.append(sample);
+        const value = getComputedStyle(sample).color;
+        sample.remove();
+        return value;
+      };
       const input = root.querySelector('[role="combobox"]')!;
       return {
         surface: getComputedStyle(root).backgroundColor,

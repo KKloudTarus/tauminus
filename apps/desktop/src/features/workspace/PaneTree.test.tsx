@@ -672,6 +672,39 @@ describe("the look of a split", () => {
 });
 
 describe("separators", () => {
+  it("retains a bottom prompt while shrinking a stacked DOM terminal", async () => {
+    const { app, sessions } = await opened("dom");
+    const id = paneIds(tab(app).root)[0]!;
+    const term = app.workspace.terminal(id)!.terminal;
+    const full = term.rows;
+    await split(app, "column");
+    await expect.poll(() => term.rows).toBeLessThan(full);
+    const rows = section(id).querySelector(".xterm-rows")!;
+    const initial = term.rows;
+    const output = "\r\n".repeat(initial) + "W".repeat(term.cols + 1) + "bottom-prompt";
+    await new Promise<void>((done) => term.write(output, done));
+    await expect.poll(() => rows.lastElementChild?.textContent).toContain("bottom-prompt");
+    const frames: string[] = [];
+    const sub = term.onResize(() => frames.push(rows.lastElementChild?.textContent ?? ""));
+    onTestFinished(() => sub.dispose());
+    let writes = 0;
+    const stream = window.setInterval(() => {
+      term.write("\rWbottom-prompt " + ++writes);
+    }, 16);
+    onTestFinished(() => window.clearInterval(stream));
+    await expect.poll(() => writes).toBeGreaterThan(0);
+    focusOn(page.getByRole("separator", { name: SEPARATOR_LABEL.column }));
+    await userEvent.keyboard("{ArrowUp}");
+    await expect.poll(() => term.rows).toBeLessThan(initial);
+    window.clearInterval(stream);
+    await expect.poll(() => sessionSize(app, sessions.sizes, id)).toEqual(gridOf(app, id));
+    await expect
+      .poll(() => rows.lastElementChild?.textContent)
+      .toContain("bottom-prompt " + writes);
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames) expect(frame).toContain("bottom-prompt");
+  });
+
   it("keeps the last rendered DOM prompt through a split grid resize until repaint", async () => {
     const { app, sessions } = await opened("dom");
     await split(app, "row");
