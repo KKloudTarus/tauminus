@@ -334,33 +334,6 @@
 .inspector-row svg.inspector-folder {
   color: var(--tm-fi-folder);
 }
-.inspector-file-icon[data-tone="ts"] {
-  color: var(--tm-fi-ts);
-}
-.inspector-file-icon[data-tone="js"] {
-  color: var(--tm-fi-js);
-}
-.inspector-file-icon[data-tone="rs"] {
-  color: var(--tm-fi-rs);
-}
-.inspector-file-icon[data-tone="py"] {
-  color: var(--tm-fi-py);
-}
-.inspector-file-icon[data-tone="json"] {
-  color: var(--tm-fi-json);
-}
-.inspector-file-icon[data-tone="key"] {
-  color: var(--tm-fi-key);
-}
-.inspector-file-icon[data-tone="md"] {
-  color: var(--tm-fi-md);
-}
-.inspector-file-icon[data-tone="cfg"] {
-  color: var(--tm-fi-cfg);
-}
-.inspector-file-icon[data-tone="sh"] {
-  color: var(--tm-fi-sh);
-}
 .inspector-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -636,7 +609,8 @@ output.inspector-note {
 .inspector-row.vcs-ignored .inspector-name {
   color: var(--tm-git-ignored);
 }
-.inspector-row.vcs-ignored > svg {
+.inspector-row.vcs-ignored > svg,
+.inspector-row.vcs-ignored > [data-file-icon] {
   opacity: 0.6;
 }
 .changes-tools {

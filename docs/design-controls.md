@@ -81,8 +81,13 @@ the caller. Verify rename and restart input at both endpoint widths.
    Keep secrets out of captures.
 3. **W01 icons.** Replace the vendor IconProps re-export with the reviewed
    set of caller props. Resolve weight uses by semantic state. Route
-   controls and folders through Hugeicons and move `inspector/FileIcon`'s
-   fileKind and ICONS into one shared Catppuccin filename resolver.
+   controls and folders through Hugeicons. Use [FileIcon](../apps/desktop/src/design/FileIcon.tsx)
+   for file names. Pass a base name, including its extension. The shared
+   `fileMark` resolver selects a bundled Catppuccin mask and theme token.
+   A test suffix precedes the language rule. An unknown name gets the
+   generic file mark. Git decorations, file capabilities and open actions
+   remain with the caller. When adding a glyph, update the source notice
+   and [resolver cases](../apps/desktop/src/design/FileIcon.test.ts).
    Delete the old lookup and Phosphor imports, dependency and lint
    assumptions together. Cover Files, editor tabs, Changes, SFTP,
    conflicts and preview fallbacks with the same 16 px marks. Check

@@ -255,43 +255,6 @@
 svg.sftp-folder {
   color: var(--tm-fi-folder);
 }
-/* File kinds take the Files tree's colours. */
-.sftp-page .inspector-file-icon[data-tone="ts"],
-.sftp-conflict .inspector-file-icon[data-tone="ts"] {
-  color: var(--tm-fi-ts);
-}
-.sftp-page .inspector-file-icon[data-tone="js"],
-.sftp-conflict .inspector-file-icon[data-tone="js"] {
-  color: var(--tm-fi-js);
-}
-.sftp-page .inspector-file-icon[data-tone="rs"],
-.sftp-conflict .inspector-file-icon[data-tone="rs"] {
-  color: var(--tm-fi-rs);
-}
-.sftp-page .inspector-file-icon[data-tone="py"],
-.sftp-conflict .inspector-file-icon[data-tone="py"] {
-  color: var(--tm-fi-py);
-}
-.sftp-page .inspector-file-icon[data-tone="json"],
-.sftp-conflict .inspector-file-icon[data-tone="json"] {
-  color: var(--tm-fi-json);
-}
-.sftp-page .inspector-file-icon[data-tone="key"],
-.sftp-conflict .inspector-file-icon[data-tone="key"] {
-  color: var(--tm-fi-key);
-}
-.sftp-page .inspector-file-icon[data-tone="md"],
-.sftp-conflict .inspector-file-icon[data-tone="md"] {
-  color: var(--tm-fi-md);
-}
-.sftp-page .inspector-file-icon[data-tone="cfg"],
-.sftp-conflict .inspector-file-icon[data-tone="cfg"] {
-  color: var(--tm-fi-cfg);
-}
-.sftp-page .inspector-file-icon[data-tone="sh"],
-.sftp-conflict .inspector-file-icon[data-tone="sh"] {
-  color: var(--tm-fi-sh);
-}
 .sftp-row {
   cursor: default;
 }

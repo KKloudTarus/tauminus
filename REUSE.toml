@@ -189,3 +189,9 @@ path = ["apps/desktop/src/app/pager-native/MUSL-COPYRIGHT"]
 precedence = "override"
 SPDX-FileCopyrightText = "2005-2020 Rich Felker, et al."
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["apps/desktop/public/file-icons/*.svg"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2023 Catppuccin", "2023 thang-nm"]
+SPDX-License-Identifier = "MIT"

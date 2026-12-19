@@ -7,6 +7,7 @@
 // sideways; the selected tab is kept in view. Tabs reorder by drag and drop
 // within the strip, and the order is saved with the workspace (ADR 0042).
 
+import { FileIcon } from "@/design/FileIcon.tsx";
 import {
   type KeyboardEvent,
   useCallback,
@@ -23,7 +24,6 @@ import {
   AsksInput,
   Close,
   Dot,
-  File,
   HerdrMark,
   Layers,
   MoreVertical,
@@ -756,7 +756,7 @@ function FileTab({
           }
         }}
       >
-        <File className={cx("size-3.5 shrink-0", file.selected ? "text-muted" : "text-faint")} />
+        <FileIcon name={name} />
         {/* Italics lean past the box; the padding keeps the last letter whole. */}
         <span className={cx("min-w-0 flex-1 truncate", preview && "pr-0.5 italic")}>{name}</span>
         {file.dirty && (
