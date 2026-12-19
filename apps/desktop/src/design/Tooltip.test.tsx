@@ -90,6 +90,8 @@ describe("Tooltip", () => {
     await expect.poll(tip).toBeNull();
     await shownAfter();
     expect(tip()?.textContent).toBe("Second session");
+    expect(tip()?.offsetHeight).toBe(23);
+    expect(getComputedStyle(tip()!).fontWeight).toBe("400");
     window.dispatchEvent(new Event("scroll"));
     await expect.poll(tip).toBeNull();
   });

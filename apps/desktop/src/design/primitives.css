@@ -717,6 +717,11 @@
     animation: tm-pop var(--tm-dur-fast) var(--tm-ease) both;
   }
   .tm-tooltip[data-side="right"] {
+    padding: var(--tm-space-1) 7px;
+    border: 1px solid var(--tm-line);
+    box-shadow: var(--tm-elev-1);
+    font-weight: 400;
+    line-height: 1.2;
     color: var(--tm-text);
     background: var(--tm-elev);
     border-radius: var(--tm-radius);
