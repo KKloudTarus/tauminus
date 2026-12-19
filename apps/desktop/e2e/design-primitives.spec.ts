@@ -152,7 +152,7 @@ test("Dialog keeps focus, asks before discarding and returns focus to the opener
   await expect(opener).toBeFocused();
 });
 
-test("a tooltip waits 350 ms on hover, shows a disabled control's reason, and shows at once on focus", async ({
+test("a tooltip waits 800 ms on hover, shows a disabled control's reason, and shows at once on focus", async ({
   page,
 }) => {
   await page.goto(GALLERY);
@@ -161,7 +161,7 @@ test("a tooltip waits 350 ms on hover, shows a disabled control's reason, and sh
   await upload.hover();
   const tip = page.getByRole("tooltip");
   await expect(tip).toBeVisible();
-  expect(Date.now() - started).toBeGreaterThanOrEqual(340);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(800);
   await expect(tip).toHaveText("Upload. Connect the host first");
   await page.mouse.move(600, 600);
   await expect(tip).toHaveCount(0);

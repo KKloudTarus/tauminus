@@ -50,7 +50,7 @@ function Page() {
 }
 
 describe("Tooltip", () => {
-  it("shows after 350 ms of hover, not before", async () => {
+  it("shows after 800 ms of hover, not before", async () => {
     const screen = await render(<Page />);
     await settle();
     const start = performance.now();
@@ -62,7 +62,19 @@ describe("Tooltip", () => {
     expect(waited).toBeGreaterThanOrEqual(TOOLTIP_DELAY_MS - 1);
     expect(tip()?.textContent).toContain("More actions");
     expect(tip()?.textContent).toContain("Ctrl+M");
-    expect(TOOLTIP_DELAY_MS).toBe(350);
+    expect(TOOLTIP_DELAY_MS).toBe(800);
+  });
+
+  it("cancels pending hover help when the pointer leaves the window", async () => {
+    const screen = await render(<Page />);
+    await settle();
+    const button = screen.getByRole("button", { name: "More actions" });
+    await userEvent.hover(button);
+    button
+      .element()
+      .dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }));
+    await sleep(TOOLTIP_DELAY_MS + 100);
+    expect(tip()).toBeNull();
   });
 
   it("does not show for touch, and hides when the pointer leaves", async () => {
@@ -91,7 +103,7 @@ describe("Tooltip", () => {
       screen.getByRole("button", { name: "More actions" }).element(),
     );
     const waited = await shownAfter(start);
-    expect(waited).toBeLessThan(TOOLTIP_DELAY_MS);
+    expect(waited).toBeLessThan(350);
     expect(tip()?.textContent).toContain("More actions");
   });
 

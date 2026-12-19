@@ -8,7 +8,7 @@ import { composing } from "./focus.ts";
 import { clampAxis } from "./position.ts";
 
 /** Delay before a tooltip shows on pointer hover. Keyboard focus shows it at once. */
-export const TOOLTIP_DELAY_MS = 350;
+export const TOOLTIP_DELAY_MS = 800;
 
 /** Grace period for the pointer to travel from the control onto the tooltip (WCAG 1.4.13, hoverable). */
 export const TOOLTIP_LEAVE_MS = 150;
@@ -173,6 +173,9 @@ export function TooltipLayer() {
         leave = setTimeout(hide, TOOLTIP_LEAVE_MS);
       }
     };
+    const exit = (e: PointerEvent) => {
+      if (!e.relatedTarget && !pinned && !focusedHelp && e.pointerType !== "touch") hide();
+    };
     const move = (e: PointerEvent) => {
       if (!focusedHelp || pinned || e.pointerType === "touch" || !(e.target instanceof Node))
         return;
@@ -209,6 +212,7 @@ export function TooltipLayer() {
       hide();
     };
     document.addEventListener("pointerover", over);
+    document.addEventListener("pointerout", exit);
     document.addEventListener("pointermove", move);
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
@@ -244,6 +248,7 @@ export function TooltipLayer() {
       clearTimeout(timer);
       clearTimeout(leave);
       document.removeEventListener("pointerover", over);
+      document.removeEventListener("pointerout", exit);
       document.removeEventListener("pointermove", move);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);
