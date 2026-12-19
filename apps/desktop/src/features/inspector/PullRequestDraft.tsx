@@ -2,12 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useState } from "react";
-import { GitChanges } from "@/design/icons.tsx";
+import { Button } from "@/design/Button.tsx";
+import { Field, TextInput, Textarea } from "@/design/Field.tsx";
+import { ChevronDown, ChevronRight, GitChanges } from "@/design/icons.tsx";
 
 import "./pull-request-draft.css";
 
 /** Mounted per checkout and head. The comparison reads committed Git objects only. */
-export function PullRequestDraft({ compare }: { compare: (base: string) => Promise<string> }) {
+export function PullRequestDraft({
+  compare,
+  disabled = false,
+}: {
+  disabled?: boolean;
+  compare: (base: string) => Promise<string>;
+}) {
   const [open, setOpen] = useState(false);
   const [base, setBase] = useState("");
   const [text, setText] = useState<string>();
@@ -26,55 +34,54 @@ export function PullRequestDraft({ compare }: { compare: (base: string) => Promi
     }
   };
   return (
-    <fieldset aria-label="Pull request draft" className="tm-pr-draft">
-      <button
-        type="button"
-        className="tm-btn tm-btn-secondary tm-btn-sm"
+    <fieldset disabled={disabled} aria-label="Pull request draft" className="tm-pr-draft">
+      <Button
+        variant="ghost"
+        size="sm"
+        icon={<GitChanges />}
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <GitChanges aria-hidden="true" />
-        <span className="tm-btn-text">Draft pull request</span>
-      </button>
+        Draft pull request {open ? <ChevronDown /> : <ChevronRight />}
+      </Button>
       {open && (
         <>
-          <label className="tm-field">
-            <span className="tm-field-label">Base branch</span>
-            <input
-              className="tm-input"
-              value={base}
-              placeholder="main or refs/remotes/origin/main"
-              disabled={pending || text !== undefined}
-              onChange={(e) => setBase(e.target.value)}
-            />
-          </label>
+          <Field label="Base branch">
+            {(control) => (
+              <TextInput
+                {...control}
+                value={base}
+                placeholder="main or refs/remotes/origin/main"
+                disabled={pending || text !== undefined}
+                onChange={(e) => setBase(e.target.value)}
+              />
+            )}
+          </Field>
           {text === undefined ? (
-            <button
-              type="button"
-              className="tm-btn tm-btn-primary tm-btn-sm"
+            <Button
+              variant="primary"
+              size="sm"
+              reason={pending ? "Comparing branches" : "Enter a base branch"}
               disabled={!base.trim() || pending}
               onClick={() => void generate()}
             >
               Generate from committed changes
-            </button>
+            </Button>
           ) : (
             <>
-              <label className="tm-field">
-                <span className="tm-field-label">Pull request description</span>
-                <textarea
-                  className="tm-input tm-textarea"
-                  value={text}
-                  rows={8}
-                  onChange={(e) => setText(e.target.value)}
-                />
-              </label>
-              <button
-                type="button"
-                className="tm-btn tm-btn-secondary tm-btn-sm"
-                onClick={() => setText(undefined)}
-              >
+              <Field label="Pull request description">
+                {(control) => (
+                  <Textarea
+                    {...control}
+                    value={text}
+                    rows={8}
+                    onChange={(e) => setText(e.target.value)}
+                  />
+                )}
+              </Field>
+              <Button size="sm" onClick={() => setText(undefined)}>
                 Discard draft and compare again
-              </button>
+              </Button>
             </>
           )}
           {pending && <output>Comparing branches…</output>}

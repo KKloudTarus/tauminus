@@ -40,6 +40,7 @@ import { SessionCommandError } from "@/ipc/sessions.ts";
 
 import { belowRoot, gitRoot } from "./git-root.ts";
 import { draftIncludedMessage, draftRequest } from "./staged-message.ts";
+import { Textarea } from "@/design/Field.tsx";
 import { PullRequestDraft } from "./PullRequestDraft.tsx";
 import { FileIcon } from "@/design/FileIcon.tsx";
 import {
@@ -144,6 +145,7 @@ export function ChangesPanel({
   projectRoot,
   reveal,
   onUnavailable,
+  onVerified,
   openPath,
   openOnTap = false,
 }: {
@@ -154,7 +156,8 @@ export function ChangesPanel({
   open: (path: string, scope: GitDiffScopeSpec, editorPath?: string) => void;
   toast: (message: string) => void;
   projectRoot: string;
-  onUnavailable: (reason: string) => void;
+  onUnavailable: (reason: string, plain?: boolean) => void;
+  onVerified?: (status: GitStatusView) => void;
   /** Shows a file in the Files tree; the row's menu offers it. */
   reveal?: ((path: string) => void) | undefined;
   /** The project path of the file open in the editor, marked in the list. */
@@ -245,20 +248,21 @@ export function ChangesPanel({
       try {
         const next = await git.status(project, trigger, true);
         if (mounted.current && ticket === generation.current) {
-          onUnavailable("");
+          if (!next.stale) onVerified?.(next);
           setNoRepository(false);
-          setStatus(next);
+          setStatus((last) => (next.stale && last ? { ...last, stale: true } : next));
           if (announce && !next.stale)
             notifyGitRefresh(project, trigger, { statusAlreadyRead: true });
           setError("");
-          void writeDraft(next, ticket);
+          if (next.stale) draftRequested.current = undefined;
+          else void writeDraft(next, ticket);
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
           draftRequested.current = undefined;
-          setStatus(undefined);
-          onUnavailable(reason(e));
           const plain = e instanceof Error && "code" in e && e.code === "not_a_repository";
+          onUnavailable(reason(e), plain);
+          setStatus((last) => (plain || !last ? undefined : { ...last, stale: true }));
           setNoRepository(plain);
           setError(plain ? "Not a Git repository" : reason(e));
         }
@@ -266,7 +270,7 @@ export function ChangesPanel({
         if (mounted.current && ticket === generation.current) setLoading(false);
       }
     },
-    [git, project, onUnavailable, writeDraft],
+    [git, project, onUnavailable, onVerified, writeDraft],
   );
   useEffect(() => {
     mounted.current = true;
@@ -647,7 +651,6 @@ export function ChangesPanel({
             {...(!shownFile && { reason: "Select a file to show its diff" })}
             onClick={() => shownFile && showDiff(shownFile)}
           />
-          <span className="changes-sep" aria-hidden="true" />
           {/* One button that turns, as the reference has. */}
           <IconButton
             size="sm"
@@ -680,11 +683,99 @@ export function ChangesPanel({
           </span>
         )}
       </div>
+      {status && !!changes.length && (
+        <div className="changes-commit">
+          <Textarea
+            className="changes-message"
+            aria-label={"Commit message for " + branchName}
+            placeholder="Commit message"
+            rows={4}
+            spellCheck
+            value={message}
+            disabled={busy}
+            readOnly={!!submission}
+            onChange={(e) => {
+              draftRequested.current = undefined;
+              setMessage(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                commit();
+              }
+            }}
+          />
+          <div className="changes-commit-row">
+            <label className="changes-amend" title={noAmend || undefined}>
+              <input
+                type="checkbox"
+                className="tm-checkbox"
+                checked={amending}
+                disabled={busy || !!submission || !!noAmend}
+                aria-describedby={noAmend ? amendNoteId : undefined}
+                onChange={(e) => toggleAmend(e.target.checked)}
+              />
+              Amend
+            </label>
+            {noAmend && (
+              <span id={amendNoteId} className="sr-only">
+                {noAmend}
+              </span>
+            )}
+            <span className="changes-commit-meta" aria-live="polite">
+              {stagedNameReason
+                ? "Included file count unavailable"
+                : included
+                  ? `${plural(included, "file")} included`
+                  : "No files included"}
+            </span>
+            <IconButton
+              size="sm"
+              label="Draft commit message"
+              icon={<Pencil />}
+              disabled={locked || !!draftReason}
+              {...(draftReason && { reason: draftReason })}
+              onClick={draft}
+            />
+          </div>
+          <span className="changes-commit-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={locked || !!commitReason}
+              title={commitReason}
+              aria-describedby={commitReason ? whyId : undefined}
+              aria-keyshortcuts="Control+Enter"
+              onClick={commit}
+            >
+              Commit
+            </Button>
+            <Button
+              size="sm"
+              disabled={locked || !!noCommitPush}
+              title={noCommitPush}
+              onClick={() => requestPush(true)}
+            >
+              Commit and Push…
+            </Button>
+          </span>
+          {commitReason && (
+            <small id={whyId} className="changes-commit-reason">
+              {commitReason}
+            </small>
+          )}
+        </div>
+      )}
       <div ref={scroller} className="changes-list">
         {error && (
           <p role="alert" className="changes-note">
             {error}
           </p>
+        )}
+        {!loading && (!status || status.stale) && (
+          <Button size="sm" disabled={busy} onClick={() => void refresh("manual", true)}>
+            Retry Git status
+          </Button>
         )}
         {retry && !busy && (
           <div className="changes-note">
@@ -732,9 +823,10 @@ export function ChangesPanel({
                 )}
               </div>
             )}
-            {status.branch.name && status.branch.oid && !status.stale && (
+            {status.branch.name && status.branch.oid && (
               <PullRequestDraft
                 key={JSON.stringify([project, projectRoot, status.branch.name, status.branch.oid])}
+                disabled={status.stale}
                 compare={(base) => git.pullRequestText(project, base)}
               />
             )}
@@ -856,90 +948,7 @@ export function ChangesPanel({
           </>
         )}
       </div>
-      {status && !!changes.length && (
-        <footer className="changes-commit">
-          {/* As in the reference: Amend and the count, the message, then the buttons. */}
-          <div className="changes-commit-row">
-            <label className="changes-amend" title={noAmend || undefined}>
-              <input
-                type="checkbox"
-                className="tm-checkbox"
-                checked={amending}
-                disabled={busy || !!submission || !!noAmend}
-                aria-describedby={noAmend ? amendNoteId : undefined}
-                onChange={(e) => toggleAmend(e.target.checked)}
-              />
-              Amend
-            </label>
-            {noAmend && (
-              <span id={amendNoteId} className="sr-only">
-                {noAmend}
-              </span>
-            )}
-            <span className="changes-commit-meta" aria-live="polite">
-              {stagedNameReason
-                ? "Included file count unavailable"
-                : included
-                  ? `${plural(included, "file")} included`
-                  : "No files included"}
-            </span>
-            <IconButton
-              size="sm"
-              label="Draft commit message"
-              icon={<Pencil />}
-              disabled={locked || !!draftReason}
-              {...(draftReason && { reason: draftReason })}
-              onClick={draft}
-            />
-          </div>
-          <textarea
-            className="changes-message"
-            aria-label={"Commit message for " + branchName}
-            placeholder="Commit message"
-            rows={4}
-            spellCheck
-            value={message}
-            disabled={busy}
-            readOnly={!!submission}
-            onChange={(e) => {
-              draftRequested.current = undefined;
-              setMessage(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                commit();
-              }
-            }}
-          />
-          <span className="changes-commit-actions">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={locked || !!commitReason}
-              title={commitReason}
-              aria-describedby={commitReason ? whyId : undefined}
-              aria-keyshortcuts="Control+Enter"
-              onClick={commit}
-            >
-              Commit
-            </Button>
-            <Button
-              size="sm"
-              disabled={locked || !!noCommitPush}
-              title={noCommitPush}
-              onClick={() => requestPush(true)}
-            >
-              Commit and Push…
-            </Button>
-          </span>
-          {commitReason && (
-            <small id={whyId} className="changes-commit-reason">
-              {commitReason}
-            </small>
-          )}
-        </footer>
-      )}
+
       {menu && (
         <Menu
           label={`Actions for ${menu.row.label}`}

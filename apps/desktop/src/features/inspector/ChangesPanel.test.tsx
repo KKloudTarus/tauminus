@@ -361,7 +361,7 @@ it("refuses to draft from a fresh status with new conflicts", async () => {
 it("prepares an editable pull request description from a base on a clean checkout", async () => {
   const git = new FakeGitClient();
   const status = await git.status("p", "manual");
-  vi.spyOn(git, "status").mockResolvedValue({ ...status, entries: [] });
+  const refreshStatus = vi.spyOn(git, "status").mockResolvedValue({ ...status, entries: [] });
   const read = vi
     .spyOn(git, "pullRequestText")
     .mockRejectedValueOnce(new Error("Base branch not found in this checkout"))
@@ -382,6 +382,13 @@ it("prepares an editable pull request description from a base on a clean checkou
   const draft = view.getByRole("textbox", { name: "Pull request description" });
   await expect.element(draft).toHaveValue("## Summary\n\nOnly committed changes.");
   await draft.fill("Edited description");
+  refreshStatus.mockRejectedValueOnce(new Error("Disconnected"));
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(draft).toHaveValue("Edited description");
+  await expect.element(draft).toBeDisabled();
+  await view.getByRole("button", { name: "Retry Git status" }).click();
+  await expect.element(draft).toBeEnabled();
+  await expect.element(draft).toHaveValue("Edited description");
   await view.getByRole("button", { name: "Draft pull request" }).click();
   await view.getByRole("button", { name: "Draft pull request" }).click();
   await expect.element(draft).toHaveValue("Edited description");

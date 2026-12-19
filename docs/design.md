@@ -183,8 +183,10 @@ clamp the box 8 px inside the window (`design/position.ts`).
   28 px tall with 13 px text.
 - Files tree: an ignored row's name uses `--tm-git-ignored` and its icon is at
   60% opacity.
-- Inspector: the Files, Changes and Ports tabs are 28 px pills on the
-  chrome; the selected one is filled with `--tm-elev`, with no underline and
+- Inspector tabs are 32 px tall with a 10 px corner radius. Changes appears
+  only for verified repositories on desktop. Keep the project root visible,
+  reveal the file filter from the magnifier and put the commit message above
+  the changes list. The selected tab uses `--tm-elev`, with no underline and
   no border, and no line separates them from the panel. Git states colour
   names with `--tm-git-m` (modified, renamed), `--tm-git-a` (added),
   `--tm-git-new` (unversioned), `--tm-git-d` with strike-through (deleted)

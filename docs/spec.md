@@ -999,10 +999,14 @@ runtime reports):
 
 - Finds the repository and branch. Git state is kept apart from session and
   agent state. Files heads its tree with the project folder as the first row
-  (its name, then its path dimmed), not a breadcrumb. When there is no
-  repository, or Git cannot be reached, the **Changes** tab still opens, as the
-  UI reference does, and its panel says why: a plain folder shows **Not a Git
-  repository** and that its files are in Files.
+  (its name, then its path dimmed), not a breadcrumb.
+  Desktop shows **Changes** only after Git verifies a repository, including
+  clean repositories. Tabs, keyboard navigation, project actions and restored
+  requests use the same check. A confirmed plain folder returns Changes to
+  Files. A failed check offers retry and retains the same project's last
+  verified context and drafts. Ignore replies for a previous project.
+  Phone navigation keeps its Changes screen and explains missing repositories.
+  Place the commit message above the changed files.
 - Lists changed files once each in **Merge Conflicts**, **Changes** and
   **Unversioned Files** (closed at first), optionally grouped by directory,
   with names coloured by state. A toolbar offers Refresh, Roll back, Show
