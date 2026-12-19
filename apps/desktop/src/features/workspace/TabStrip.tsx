@@ -226,7 +226,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
   return (
     // No line under the strip: tone and space set it apart. Its 8 px gutter
     // is the work area's, so the first tab starts where the pane card does.
-    <div className="flex h-[38px] min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 pt-1 text-[12px] select-none">
+    <div className="flex h-11 min-w-0 shrink-0 items-center gap-1 bg-surface-1 px-2 pt-1 text-[12px] select-none">
       {/* The strip scrolls inside itself; New tab follows the last tab and
       stays in view at the right edge while the strip scrolls. */}
       <div
@@ -245,7 +245,7 @@ export function TabStrip({ shell, files }: TabStripProps) {
           role="tablist"
           aria-label="Terminal tabs"
           data-testid="tab-strip"
-          className="flex h-6 shrink-0 items-stretch gap-0.5"
+          className="flex h-8 shrink-0 items-stretch gap-0.5"
         >
           {tabs.map((tab, index) => (
             <TabItem

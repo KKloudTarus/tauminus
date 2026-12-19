@@ -271,7 +271,12 @@ describe("TabStrip", () => {
     await document.fonts.ready;
     const launcher = page.getByRole("button", { name: "New tab", exact: true });
     await expect.element(launcher).toBeVisible();
-    expect(launcher.element().getBoundingClientRect()).toMatchObject({ width: 36, height: 32 });
+    const launchBox = launcher.element().getBoundingClientRect();
+    expect(launchBox).toMatchObject({ width: 36, height: 32 });
+    expect(wrap(first!)!.getBoundingClientRect().top).toBe(launchBox.top);
+    expect(
+      launcher.element().parentElement!.getBoundingClientRect().bottom - launchBox.bottom,
+    ).toBe(4);
     const tab = tabEl(first!)!;
     const more = wrap(first!)!.querySelector('button[aria-label^="More actions"]')!;
     const close = wrap(first!)!.querySelector('button[aria-label^="Close "]')!;
