@@ -29,6 +29,7 @@ import {
   CircleIcon,
   CircleDashedIcon,
   CircleSlashIcon,
+  ClipboardIcon,
   CloudUploadIcon,
   CodeIcon,
   CommandIcon,
@@ -37,7 +38,7 @@ import {
   Delete02Icon,
   Download01Icon,
   EqualSignIcon,
-  File01Icon,
+  FileEmpty01Icon,
   File02Icon,
   FileLockIcon,
   FilterIcon,
@@ -89,14 +90,14 @@ import {
   SquareTerminalIcon,
   StarIcon,
   StopIcon,
-  Target01Icon,
+  Target02Icon,
   TerminalIcon,
   TextWrapIcon,
   Tick02Icon,
   Upload01Icon,
   UserIcon,
   ViewIcon,
-  ViewOffIcon,
+  EyeOffIcon,
   WifiOff01Icon,
   Wrench01Icon,
 } from "@hugeicons/core-free-icons";
@@ -159,6 +160,7 @@ export const NotInstalled = adapt(CircleDashedIcon);
 export const UpdateAvailable = adapt(ArrowUpRight01Icon);
 export const CommandKey = adapt(CommandIcon);
 export const Copy = adapt(Copy01Icon);
+export const Paste = adapt(ClipboardIcon);
 export const Play = adapt(PlayIcon);
 export const Stop = adapt(StopIcon);
 export const Download = adapt(Download01Icon);
@@ -185,9 +187,9 @@ export const SendTo = adapt(SentIcon);
 export const Dot = adapt(CircleIcon);
 export const AsksInput = adapt(BubbleChatIcon);
 /** Dedicated activity signals use the surrounding group's foreground. */
-export function StatusRing({ dashed = false }: { dashed?: boolean }) {
+export function StatusRing({ dashed = false, size = 16 }: { dashed?: boolean; size?: number }) {
   return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden>
+    <svg width={size} height={size} viewBox="0 0 12 12" fill="none" aria-hidden>
       <circle
         cx="6"
         cy="6"
@@ -219,7 +221,7 @@ export const AgentMark = adapt(Robot01Icon);
 export const WebPage = adapt(GlobeIcon);
 /** Hidden files shown, and hidden, as the Files tab's toggle. */
 export const Eye = adapt(ViewIcon);
-export const EyeOff = adapt(ViewOffIcon);
+export const EyeOff = adapt(EyeOffIcon);
 /** The Git branch a project folder is on. */
 export const GitBranch = adapt(GitBranchIcon);
 /** A project's Git changes, as the reference marks them. */
@@ -234,8 +236,8 @@ export const SyncMark = adapt(CloudUploadIcon);
 export const Connected = adapt(Link01Icon);
 export const CollapseAll = adapt(MinusSignSquareIcon);
 export const ExpandAll = adapt(AddSquareIcon);
-export const Reveal = adapt(Target01Icon);
-export const File = adapt(File01Icon);
+export const Reveal = adapt(Target02Icon);
+export const File = adapt(FileEmpty01Icon);
 export const FileLock = adapt(FileLockIcon);
 export const FileText = adapt(File02Icon);
 export const Fingerprint = adapt(FingerPrintIcon);

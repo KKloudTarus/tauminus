@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useRef, useState, type DragEvent } from "react";
-import { File, FolderPlus, Copy } from "@/design/icons.tsx";
+import { File, FolderPlus, Paste } from "@/design/icons.tsx";
 import type { MenuEntry } from "@/design/Menu.tsx";
 import type { ProjectTree } from "./inspector-store.ts";
 import { join, parentOf, type Row } from "./tree.ts";
@@ -185,7 +185,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
           ]
         : []),
       {
-        icon: <Copy />,
+        icon: <Paste />,
         label: clipboard?.kind === "rename" ? "Move here" : "Paste",
         ...(clipboard && (!row || row.entry.kind === "dir")
           ? { run: () => begin(clipboard, folder) }

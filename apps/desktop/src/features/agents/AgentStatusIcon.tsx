@@ -31,9 +31,9 @@ const STATUS_ICON: Record<StatusWord, React.JSX.Element> = {
   "Cancelling…": <Cancelled size={12} />,
   Completed: <Check size={12} weight="bold" />,
   Cancelled: <Minus size={12} weight="bold" />,
-  "No result": <StatusRing />,
+  "No result": <StatusRing size={12} />,
   Unconfirmed: <More size={12} />,
-  Unknown: <StatusRing dashed />,
+  Unknown: <StatusRing size={12} dashed />,
 };
 
 export type AgentStatus =
