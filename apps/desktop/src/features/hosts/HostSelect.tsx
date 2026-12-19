@@ -23,7 +23,7 @@ export function HostSelect({
           "font-medium",
           target
             ? "grid grid-cols-[1fr_auto] ps-[34px]"
-            : "gap-1.5 pe-[9px] text-[length:var(--tm-fs-lg)]",
+            : "gap-1.5 pe-[9px] pointer-fine:text-[length:var(--tm-fs-lg)]",
           props.className,
         )}
       />
