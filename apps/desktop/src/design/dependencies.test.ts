@@ -106,7 +106,7 @@ function checkIconPackage(file: string, request: string) {
     .slice(0, request.startsWith("@") ? 2 : 1)
     .join("/");
   if (
-    !/(?:^|[-/@])(?:icons?|lucide|phosphor|fontawesome|fortawesome|heroicons|hugeicons|octicons|iconify|tabler|feather|bootstrap-icons|remixicon)(?:[-/]|$)/iu.test(
+    !/(?:^|[-/@])(?:icons?|mdi|lucide|phosphor|fontawesome|fortawesome|heroicons|hugeicons|octicons|iconify|tabler|feather|bootstrap-icons|remixicon)(?:[-/]|$)/iu.test(
       name,
     )
   )
@@ -149,6 +149,7 @@ test.each([
   'import "@hugeicons/core-free-icons";',
   'export { X } from "@phosphor-icons/react";',
   'import("lucide-react");',
+  'import { mdiPlus } from "@mdi/js";',
   'import * as Icons from "react-icons/fa";',
   'import { X } from "@tabler/icons-react";',
 ])("blocks icon registry bypass and third-party families in %s", (source) => {
@@ -173,6 +174,10 @@ test("the registry may use Hugeicons and features may use local marks", () => {
   expect(() =>
     checkManifest({ dependencies: { glyphs: "npm:@hugeicons/core-free-icons@4" } }),
   ).toThrow(/icon dependency/u);
+  expect(() => checkManifest({ dependencies: { "@mdi/react": "1" } })).toThrow(/icon dependency/u);
+  expect(() => checkManifest({ dependencies: { glyphs: "npm:@mdi/js@7" } })).toThrow(
+    /icon dependency/u,
+  );
   expect(() => checkManifest({ devDependencies: { glyphs: "npm:lucide-react@1" } })).toThrow(
     /icon dependency/u,
   );
