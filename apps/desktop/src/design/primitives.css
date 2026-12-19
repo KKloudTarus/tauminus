@@ -286,6 +286,22 @@
     outline: none;
     transition: border-color var(--tm-dur-fast) var(--tm-ease);
   }
+  .tm-field-control {
+    position: relative;
+    min-width: 0;
+  }
+  .tm-field-control > span:first-child {
+    position: absolute;
+    inset-inline-start: var(--tm-field-padding);
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    pointer-events: none;
+    color: var(--tm-muted);
+  }
+  .tm-field-control > :is(.tm-input, .tm-select) {
+    padding-inline-start: 33px;
+  }
   .tm-textarea {
     height: auto;
     padding: var(--tm-space-2) var(--tm-field-padding);
@@ -609,6 +625,54 @@
   .tm-size-lg {
     --tm-dlg-w: 900px;
     height: min(720px, calc(100cqh - 40px));
+  }
+  .tm-form-dialog {
+    --tm-dlg-w: 588px;
+    --tm-validation-height: 36px;
+    background: var(--tm-rail);
+    border-radius: 18px;
+    overflow-wrap: anywhere;
+  }
+  .tm-connection-dialog {
+    height: 640px;
+  }
+  .tm-project-dialog {
+    height: 625px;
+  }
+  .tm-form-dialog .tm-dialog-head {
+    padding: var(--tm-space-2) var(--tm-space-4);
+    align-items: center;
+  }
+  .tm-form-dialog .tm-dialog-titles {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--tm-space-1) 20px;
+  }
+  .tm-form-dialog .tm-dialog-titles p {
+    margin: 0;
+  }
+  .tm-form-dialog .tm-dialog-body {
+    padding-inline: 23px;
+  }
+  .tm-form-dialog .tm-dialog-foot {
+    flex-wrap: wrap;
+    padding: var(--tm-space-3) var(--tm-space-4);
+    border: 0;
+    background: transparent;
+  }
+  .tm-form-dialog .tm-dialog-foot .tm-btn {
+    min-height: 36px;
+    font-size: var(--tm-fs-md);
+    border-radius: var(--tm-field-radius);
+  }
+  .tm-validation {
+    color: var(--tm-red);
+    overflow-wrap: anywhere;
+  }
+  .tm-form-dialog .tm-validation {
+    height: var(--tm-validation-height);
+    overflow-y: auto;
   }
   .tm-size-palette {
     --tm-dlg-w: 600px;

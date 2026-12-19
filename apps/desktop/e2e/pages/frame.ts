@@ -84,7 +84,7 @@ export class FramePage {
   async importSshConfig(): Promise<void> {
     await this.addHostButton.click();
     await this.addHostDialog
-      .getByRole("tab", { name: "Import from SSH config", exact: true })
+      .getByRole("button", { name: "Import from SSH config", exact: true })
       .click();
     await this.importListedSshConfig();
   }

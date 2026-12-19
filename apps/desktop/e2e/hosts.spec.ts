@@ -91,8 +91,8 @@ test.describe("saved hosts", () => {
     await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
     // Add host opens on the list of ~/.ssh/config, where the hosts are chosen.
     await expect(
-      frame(page).addHostDialog.getByRole("tab", { name: "Import from SSH config" }),
-    ).toHaveAttribute("aria-selected", "true");
+      frame(page).addHostDialog.getByRole("button", { name: "Import from SSH config" }),
+    ).toHaveAttribute("aria-pressed", "true");
     await frame(page).importListedSshConfig();
     await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
     await Promise.all(

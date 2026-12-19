@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { type Locator, expect, test } from "@playwright/test";
+
+import { TEN_HOSTS } from "./fixtures/index.ts";
+import { frame } from "./pages/index.ts";
+
+test.use({ viewport: { width: 1080, height: 720 } });
+
+async function geometry(dialog: Locator) {
+  return dialog.evaluate((panel) => {
+    const body = panel.querySelector(".tm-dialog-body");
+    if (!body) throw new Error("Missing dialog body");
+    // oxlint-disable-next-line unicorn/consistent-function-scoping -- Playwright serializes this callback.
+    const rect = (el: Element) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return {
+      panel: rect(panel),
+      overflow: body.scrollHeight - body.clientHeight,
+      controls: Array.from(
+        panel.querySelectorAll(".tm-dialog-main :is(input, .tm-select, .tm-dialog-foot)"),
+        rect,
+      ),
+    };
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test.describe(theme, () => {
+    test.use({ colorScheme: theme });
+    test.beforeEach(async ({ page }) => {
+      await page.addInitScript((seed) => {
+        window.tauminusSeed = seed;
+      }, TEN_HOSTS);
+      await page.goto("/");
+      await frame(page).ready();
+      await page.evaluate((name) => {
+        document.documentElement.classList.remove("light", "dark");
+        document.documentElement.classList.add(name);
+      }, theme);
+    });
+
+    test("Add host holds every control still during validation and lookup", async ({ page }) => {
+      const sidebar = frame(page);
+      await sidebar.addHostButton.click();
+      const dialog = sidebar.addHostDialog;
+      const quick = dialog.getByRole("textbox", { name: "Quick connect" });
+      const port = dialog.getByRole("textbox", { name: "Port" });
+      await quick.fill("alice@build.test:22");
+      await dialog.evaluate(async (el) => {
+        await Promise.all(el.getAnimations().map((animation) => animation.finished));
+      });
+      const before = await geometry(dialog);
+      expect(before.panel).toMatchObject({ width: 588, height: 640 });
+      expect(before.overflow).toBe(0);
+      await expect(dialog.locator(".tm-validation")).toHaveCSS("height", "36px");
+      await quick.fill("alice@build.test:70000");
+      expect(await geometry(dialog)).toEqual(before);
+      await quick.press("Tab");
+      await expect(quick).toHaveAttribute("aria-invalid", "true");
+      await expect(quick).toHaveAccessibleDescription(/port/i);
+      expect(await geometry(dialog)).toEqual(before);
+      await quick.fill("alice@build.test:2222");
+      await expect(quick).not.toHaveAttribute("aria-invalid");
+      await port.fill("70000");
+      await port.press("Tab");
+      await expect(port).toHaveAccessibleDescription("Port must be 1 to 65535");
+      expect(await geometry(dialog)).toEqual(before);
+      await port.fill("22");
+      await port.press("Tab");
+      await expect(port).not.toHaveAttribute("aria-invalid");
+      // Cover the 150 ms debounced login lookup and the following paints.
+      await dialog.evaluate(async (el) => {
+        const start = performance.now();
+        const body = el.querySelector(".tm-dialog-body")!;
+        while (performance.now() - start < 300) {
+          if (
+            body.scrollHeight > body.clientHeight ||
+            el.textContent?.includes("A vault key this host inherits")
+          )
+            throw new Error("Unstable login hint");
+          // oxlint-disable-next-line no-await-in-loop -- Inspect every successive frame during lookup.
+          await new Promise(requestAnimationFrame);
+        }
+      });
+      expect(await geometry(dialog)).toEqual(before);
+      await dialog.getByRole("button", { name: "Advanced" }).click();
+      await dialog.locator(".tm-dialog-body").evaluate((body) => {
+        body.scrollTop = body.scrollHeight;
+      });
+      await expect(dialog.getByRole("tab", { name: "File or cloud" })).toBeInViewport({ ratio: 1 });
+      await expect(dialog.getByRole("button", { name: "Save host" })).toBeInViewport({ ratio: 1 });
+    });
+
+    test("Add project reserves the picker through navigation, invalid paths and local Browse", async ({
+      page,
+    }) => {
+      const sidebar = frame(page);
+      await sidebar.host("dev-box").getByRole("button", { name: "Add project on dev-box" }).click();
+      const dialog = page.getByRole("dialog", { name: "Add project" });
+      const folder = dialog.getByRole("textbox", { name: "Folder" });
+      await expect(folder).toBeFocused();
+      await dialog.evaluate(async (el) => {
+        await Promise.all(el.getAnimations().map((animation) => animation.finished));
+      });
+      const picker = dialog.locator(".tm-folder-picker");
+      const box = await picker.boundingBox();
+      expect(box).toMatchObject({ width: 540, height: 204 });
+      const before = await geometry(dialog);
+      expect(before.panel).toMatchObject({ width: 588, height: 625 });
+      expect(before.overflow).toBe(0);
+      await dialog.getByRole("option", { name: "home", exact: true }).dblclick();
+      await expect(
+        dialog.getByRole("listbox", { name: "Folders in /home", exact: true }),
+      ).toBeVisible();
+      expect(await picker.boundingBox()).toEqual(box);
+      await folder.fill("relative");
+      await expect(folder).toHaveAttribute("aria-invalid", "true");
+      expect(await geometry(dialog)).toEqual(before);
+      await dialog.getByRole("button", { name: "Host", exact: true }).click();
+      await page.getByRole("option", { name: "This computer" }).click();
+      await expect(dialog.getByRole("button", { name: /Browse/ })).toBeVisible();
+      expect(await picker.boundingBox()).toEqual(box);
+      expect(await geometry(dialog)).toEqual(before);
+    });
+  });
+}

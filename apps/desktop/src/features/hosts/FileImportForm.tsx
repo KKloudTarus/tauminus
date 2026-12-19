@@ -3,6 +3,7 @@
 
 import { type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
 
+import { Select } from "@/design/Select.tsx";
 import { Button } from "@/design/Button.tsx";
 import type { VaultStore } from "@/features/vault/vault-store.ts";
 import type { CsvField, CsvPreview, IdentityView, PreviewImportKind } from "@/ipc/index.ts";
@@ -174,10 +175,10 @@ export function FileImportForm({
       {preview && (
         <section
           aria-label={(kind === "csv" ? "CSV" : IMPORT_SOURCES[kind]) + " import preview"}
-          className="space-y-2 text-sm"
+          className="tm-file-preview space-y-2 text-sm"
         >
           {kind === "csv" && (
-            <fieldset className="grid gap-1">
+            <fieldset className="grid min-w-0 gap-1">
               <legend>Map CSV columns</legend>
               <Button
                 size="sm"
@@ -197,26 +198,26 @@ export function FileImportForm({
                 Refresh preview
               </Button>
               {preview.columns.map((column, i) => (
-                // oxlint-disable-next-line react/no-array-index-key -- CSV headers can repeat; the source column position identifies each mapping
-                <label key={i} className="flex flex-wrap items-center gap-2">
-                  <span>{column.name}</span>
-                  <select
+                <div
+                  // oxlint-disable-next-line react/no-array-index-key -- CSV headers can repeat. Their positions identify mappings.
+                  key={i}
+                  className="grid grid-cols-[minmax(0,45%)_minmax(0,1fr)] items-center gap-2"
+                >
+                  <span className="break-words">{column.name}</span>
+                  <Select
                     aria-label={`Column ${i + 1}: ${column.name}`}
                     disabled={disabled || column.locked}
+                    reason={
+                      column.locked ? "Credential columns cannot be imported" : "Import in progress"
+                    }
                     value={column.field ?? ""}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      void run(() => remap(i, isField(value) ? value : null));
-                    }}
-                  >
-                    <option value="">{column.locked ? "Ignore credential" : "Ignore"}</option>
-                    {Object.entries(DESTINATIONS).map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    onChange={(value) => void run(() => remap(i, isField(value) ? value : null))}
+                    options={[
+                      { value: "", label: column.locked ? "Ignore credential" : "Ignore" },
+                      ...Object.entries(DESTINATIONS).map(([value, label]) => ({ value, label })),
+                    ]}
+                  />
+                </div>
               ))}
             </fieldset>
           )}
