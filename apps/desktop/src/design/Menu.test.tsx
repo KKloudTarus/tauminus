@@ -195,6 +195,24 @@ describe("Menu", () => {
     expect(document.activeElement).toBe(row);
   });
 
+  it("scrolls long menus below a top trigger without covering it", async () => {
+    const items = Array.from({ length: 80 }, (_, i) => ({
+      label: `Item ${i}`,
+      run: vi.fn<() => void>(),
+    }));
+    const screen = await render(<Custom items={items} />);
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    await trigger.click();
+    const box = screen.getByRole("menu").element();
+    await settled(box);
+    const bounds = box.getBoundingClientRect();
+    expect(bounds.top).toBeGreaterThanOrEqual(trigger.element().getBoundingClientRect().bottom);
+    expect(bounds.bottom).toBeLessThanOrEqual(window.innerHeight - 8);
+    expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
+    await userEvent.keyboard("{End}");
+    await expect.element(screen.getByRole("menuitem", { name: "Item 79" })).toHaveFocus();
+  });
+
   it("stays 8 px inside the window", async () => {
     const screen = await render(<Row log={[]} />);
     screen

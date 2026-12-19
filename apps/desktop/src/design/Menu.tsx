@@ -16,7 +16,7 @@ import { createPortal } from "react-dom";
 import { cx, uniqueKeys } from "./cx.ts";
 import { ArrowLeft, Check, ChevronRight } from "./icons.tsx";
 import { composing, FOCUSABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "./focus.ts";
-import { clampToWindow } from "./position.ts";
+import { clampToWindow, EDGE } from "./position.ts";
 import { describedBy } from "./reason.tsx";
 
 export interface MenuItem {
@@ -142,8 +142,12 @@ export function Menu({
     if (!el) return;
     const moved = lastAnchor.current?.x !== x || lastAnchor.current.y !== y;
     lastAnchor.current = { x, y };
-    // Cut to the window so a long menu scrolls instead of overflowing it.
-    el.style.maxHeight = `${window.innerHeight - 16}px`;
+    // Keep a top-half trigger reachable as asynchronous items and reasons arrive.
+    // Pointer menus and triggers with more room above still clamp to the window.
+    const below =
+      opener && y <= window.innerHeight / 2 && y >= opener.getBoundingClientRect().bottom;
+    const start = below ? Math.max(EDGE, y) : EDGE;
+    el.style.maxHeight = `${window.innerHeight - start - EDGE}px`;
     // Measure away from the right edge, where an auto width could shrink.
     el.style.left = "0px";
     el.style.top = "0px";
