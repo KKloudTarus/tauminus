@@ -41,6 +41,7 @@ import {
   FileEmpty01Icon,
   File02Icon,
   FileLockIcon,
+  FilterHorizontalIcon,
   FilterIcon,
   FingerPrintIcon,
   Folder01Icon,
@@ -50,6 +51,7 @@ import {
   GitBranchIcon,
   GitCompareIcon,
   GitPullRequestIcon,
+  Globe02Icon,
   GlobeIcon,
   HierarchyIcon,
   HistoryIcon,
@@ -85,7 +87,6 @@ import {
   ServerStack01Icon,
   Settings01Icon,
   Share08Icon,
-  SlidersHorizontalIcon,
   SquareIcon,
   SquareTerminalIcon,
   StarIcon,
@@ -209,7 +210,7 @@ export const UserMark = adapt(UserIcon);
 export const Search = adapt(Search01Icon);
 export const Settings = adapt(Settings01Icon);
 /** The app's own Settings in the sidebar and rail, as the reference draws it. */
-export const Preferences = adapt(SlidersHorizontalIcon);
+export const Preferences = adapt(FilterHorizontalIcon);
 export const Power = adapt(PowerIcon);
 export const StartScreen = adapt(Layout01Icon);
 export const TerminalMark = adapt(TerminalIcon);
@@ -218,7 +219,7 @@ export const TerminalTab = adapt(SquareTerminalIcon);
 /** A coding agent, as the launcher lists one. */
 export const AgentMark = adapt(Robot01Icon);
 /** A web page, as the launcher's Web preview. */
-export const WebPage = adapt(GlobeIcon);
+export const WebPage = adapt(Globe02Icon);
 /** Hidden files shown, and hidden, as the Files tab's toggle. */
 export const Eye = adapt(ViewIcon);
 export const EyeOff = adapt(EyeOffIcon);

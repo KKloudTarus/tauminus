@@ -567,8 +567,8 @@
     background: var(--tm-elev);
     color: var(--tm-text);
     box-shadow: var(--tm-elev-3);
-    font-size: var(--tm-fs-md);
-    font-weight: 450;
+    font-size: var(--tm-fs-sm);
+    font-weight: 400;
     line-height: 18px;
     overflow-y: auto;
     animation: tm-pop var(--tm-dur-fast) var(--tm-ease);
@@ -585,6 +585,8 @@
     background: transparent;
     color: inherit;
     font: inherit;
+    font-size: var(--tm-fs-md);
+    font-weight: 450;
     text-align: left;
     cursor: pointer;
   }
@@ -697,8 +699,7 @@
   .tm-menu-heading {
     padding: 10px var(--tm-space-2) var(--tm-space-1);
     color: var(--tm-dim);
-    font-size: var(--tm-fs-xs);
-    font-weight: 500;
+    font-weight: 550;
   }
 
   /* ---------- Tooltip ---------- */
