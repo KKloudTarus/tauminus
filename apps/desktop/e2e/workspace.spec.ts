@@ -461,6 +461,70 @@ test("maximises a pane from the tab menu and restores the panes", async ({ page 
   await expect(shown).toHaveCount(2);
 });
 
+test("keeps terminal rows visible while dragging nested and four-pane splits", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const f = frame(page);
+  await page.keyboard.press("Control+Shift+D");
+  await expect(f.panes).toHaveCount(2);
+  await page.keyboard.press("Control+Shift+E");
+  await expect(f.panes).toHaveCount(3);
+
+  async function drag(name: string, dx: number, dy: number) {
+    const input = f.inputOf(f.pane(await f.focusedPaneId()));
+    await expect(input).toBeFocused();
+    const handle = page.getByRole("separator", { name }).first();
+    const start = await handle.boundingBox();
+    if (!start) throw new Error("Missing split handle");
+    const x = start.x + start.width / 2;
+    const y = start.y + start.height / 2;
+    await page.mouse.move(x, y);
+    // The browser fixture renders DOM rows. WebGL pixels have a separate renderer test.
+    const watch = await page.evaluateHandle(() => {
+      const screens = Array.from(document.querySelectorAll(".xterm-rows"));
+      let frames = 0;
+      let blank = 0;
+      let next = 0;
+      function sample() {
+        frames++;
+        if (screens.some((s) => !s.checkVisibility() || !s.textContent?.includes("$"))) blank++;
+        next = requestAnimationFrame(sample);
+      }
+      sample();
+      return () => {
+        cancelAnimationFrame(next);
+        return { frames, blank };
+      };
+    });
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 12 });
+    await page.mouse.up();
+    await expect(input).toBeFocused();
+    await expect
+      .poll(async () => {
+        const end = await handle.boundingBox();
+        return end && Math.abs(end.x - start.x - dx) + Math.abs(end.y - start.y - dy);
+      })
+      .toBeLessThan(2);
+    const result = await watch.evaluate((stop) => stop());
+    await watch.dispose();
+    expect(result.frames).toBeGreaterThan(1);
+    expect(result.blank).toBe(0);
+  }
+
+  async function dragBoth(count: number, delta: number) {
+    await expect(f.screens).toHaveText(Array<RegExp>(count).fill(/\$/u));
+    await drag("Resize panes side by side", delta, 0);
+    await drag("Resize panes top and bottom", 0, delta);
+  }
+
+  await dragBoth(3, 48);
+  await f.panes.first().locator(".xterm-screen").click();
+  await page.keyboard.press("Control+Shift+E");
+  await dragBoth(4, -48);
+  await typeIn(page, "echo after-drag");
+  await expect(f.focusedScreen).toContainText("after-drag");
+});
+
 test("keeps a keyboard resize of the panes across a reload", async ({ page }) => {
   // Leave room for the real docked Inspector and the deliberate asymmetric split.
   await page.setViewportSize({ width: 1440, height: 900 });
