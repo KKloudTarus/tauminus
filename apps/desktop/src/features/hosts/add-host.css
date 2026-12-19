@@ -10,6 +10,7 @@
   border-radius: var(--tm-field-radius);
   background: var(--tm-elev);
 }
+.tm-ah-legend,
 .tm-ah-section > legend {
   float: left;
   display: inline-flex;
@@ -21,6 +22,7 @@
   font-size: var(--tm-fs-sm);
   font-weight: 600;
 }
+.tm-ah-legend + *,
 .tm-ah-section > legend + * {
   clear: both;
 }
@@ -206,17 +208,12 @@
 }
 
 .tm-ah-tabs {
-  position: sticky;
-  top: 0;
-  z-index: 2;
+  flex: none;
   display: flex;
   gap: var(--tm-space-1);
-  margin-inline: -8px;
+  margin-inline: 15px;
   padding-bottom: 10px;
   background: var(--tm-dialog-surface);
-}
-.tm-connection-dialog:has(.tm-ah-fileOrCloud) {
-  --tm-form-header-gap: var(--tm-space-3);
 }
 .tm-ah-tabs > button {
   flex: 1;
@@ -235,7 +232,24 @@
   margin-top: 10px;
 }
 .tm-ah-fileOrCloud {
-  margin-top: 0;
+  margin-top: var(--tm-space-2);
+}
+.tm-ah-fileOrCloud,
+.tm-ah-fileOrCloud .tm-ah-overview,
+.tm-ah-fileOrCloud .tm-ah-section:first-child:not(:has(.tm-file-preview)) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+.tm-ah-fileOrCloud .tm-ah-section:last-child {
+  margin-bottom: 0;
+}
+.tm-ah-fileOrCloud .tm-ah-sources {
+  flex: 1 0 auto;
+}
+.tm-ah-fileOrCloud .tm-ah-section:not(:has(.tm-file-preview)) .tm-ah-source {
+  height: auto;
+  min-height: var(--tm-field-h);
 }
 .tm-ah-create,
 .tm-ah-sshConfig {

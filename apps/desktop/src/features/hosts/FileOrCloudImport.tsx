@@ -233,17 +233,18 @@ export function useFileOrCloudImport({
     [preview],
   );
   const cloudFormId = useId();
+  const sourcesId = useId();
 
   const body = (
-    <div>
-      <fieldset className="tm-ah-section">
-        <legend>
+    <div className="tm-ah-overview">
+      <section className="tm-ah-section" aria-labelledby={sourcesId}>
+        <div id={sourcesId} className="tm-ah-legend">
           From another client
           <About
             topic="importing from another client"
             text="Choose a file or folder, or review the PuTTY and KiTTY sessions saved on this computer. The report lists skipped sessions."
           />
-        </legend>
+        </div>
         <div className="tm-ah-sources">
           {FILE_SOURCES.map((source) => (
             <button
@@ -288,7 +289,7 @@ export function useFileOrCloudImport({
             {file.text}
           </p>
         )}
-      </fieldset>
+      </section>
       <fieldset className="tm-ah-section">
         <legend>
           From a cloud account

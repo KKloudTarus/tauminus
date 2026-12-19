@@ -44,6 +44,29 @@ test("keeps the selected host and tool width through every section and terminal 
   ).toHaveAttribute("data-value", host!);
 });
 
+test("long tool panels scroll independently of their navigation", async ({ page }) => {
+  const tools = page.getByRole("dialog", { name: "Host tools" });
+  const nav = tools.getByRole("navigation", { name: "Host tools sections" });
+  // Exercise the same overflow regardless of the local vault and history size.
+  async function checkPanel(section: string, selector: string) {
+    await nav.getByRole("button", { name: section, exact: true }).click();
+    const tabs = tools.locator(".tm-ht-tabs");
+    const panel = tools.locator(selector);
+    const before = await tabs.boundingBox();
+    await panel.evaluate((el) => {
+      const spacer = document.createElement("div");
+      spacer.style.minHeight = "1200px";
+      el.append(spacer);
+    });
+    await panel.hover();
+    await page.mouse.wheel(0, 400);
+    await expect.poll(() => panel.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    expect(await tabs.boundingBox()).toEqual(before);
+  }
+  await checkPanel("Keys & vaults", ".tm-vault");
+  await checkPanel("Terminal tools", '[role="tabpanel"]');
+});
+
 test("keeps file dates and both metadata sort controls visible in a narrow pane", async ({
   page,
 }) => {
