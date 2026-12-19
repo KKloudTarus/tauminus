@@ -286,6 +286,34 @@ function Custom({
 }
 
 describe("Menu keyboard and reasons", () => {
+  it("returns from a submenu to the right trigger before dismissing the menu", async () => {
+    const screen = await render(
+      <Custom
+        items={[
+          { label: "One", run: () => undefined },
+          { label: "Session", submenu: [{ label: "Record", reason: "Offline" }] },
+        ]}
+      />,
+    );
+    const opener = screen.getByTestId("anchor");
+    opener.element().focus();
+    await userEvent.keyboard("{Enter}{End}");
+    const session = screen.getByRole("menuitem", { name: "Session" });
+    await expect.element(session).toHaveAttribute("aria-haspopup", "menu");
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(screen.getByRole("menuitem", { name: "Back" })).toHaveFocus();
+    await expect
+      .element(screen.getByRole("menuitem", { name: "Record" }))
+      .toHaveAccessibleDescription("Offline");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(session).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await screen.getByRole("menuitem", { name: "Back" }).click();
+    await expect.element(session).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(opener).toHaveFocus();
+  });
+
   it("closes on Tab and puts focus back on the opener, so Tab moves on from it", async () => {
     const screen = await render(<Custom items={[{ label: "One", run: () => undefined }]} />);
     const anchor = screen.getByRole("button", { name: "Actions" });

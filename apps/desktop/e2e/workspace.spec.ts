@@ -427,12 +427,6 @@ test("opens the tab menu from the keyboard, and opens the local sharing preview"
   const menu = page.getByRole("menu", { name: /^Actions for /u });
   await expect(menu).toBeVisible();
   await expect(menu.getByRole("menuitem")).toHaveText([
-    /Maximize Pane/u,
-    /Close Pane/u,
-    /Share Session Preview…/u,
-    /Session Info/u,
-    /Start Recording/u,
-    /Captured Lines/u,
     /^Close/u,
     /Close Other Tabs/u,
     /Close All Tabs/u,
@@ -443,11 +437,27 @@ test("opens the tab menu from the keyboard, and opens the local sharing preview"
     /Split and Move Right/u,
     /Split Down/u,
     /Split and Move Down/u,
+    /Maximize Pane/u,
+    /Close Pane/u,
     /Pin Tab/u,
     /Rename Tab…/u,
     /Rename Pane…/u,
+    /^Session$/u,
   ]);
-  await menu.getByRole("menuitem", { name: /Share Session/u }).press("Enter");
+  const session = menu.getByRole("menuitem", { name: "Session", exact: true });
+  await session.press("ArrowRight");
+  const level = page.getByRole("menu", { name: "Session", exact: true });
+  await expect(level.getByRole("menuitem")).toHaveText([
+    /Back/u,
+    /Share Session Preview/u,
+    /Session Info/u,
+    /Start Recording/u,
+    /Captured Lines/u,
+  ]);
+  await page.keyboard.press("ArrowLeft");
+  await expect(session).toBeFocused();
+  await session.press("Enter");
+  await level.getByRole("menuitem", { name: /Share Session/u }).press("Enter");
   const share = page.getByRole("dialog", { name: "Session sharing preview" });
   await expect(share.getByRole("radio", { name: /From now on/u })).toBeChecked();
   await share.getByRole("button", { name: "Cancel" }).click();
@@ -462,7 +472,8 @@ test("opens the tab menu from the keyboard, and opens the local sharing preview"
   await expect(tabs(page).first()).toBeFocused();
 
   await page.keyboard.press("Shift+F10");
-  await menu.getByRole("menuitem", { name: "Captured Lines", exact: true }).press("Enter");
+  await session.press("Enter");
+  await level.getByRole("menuitem", { name: "Captured Lines", exact: true }).press("Enter");
   const captures = page.getByRole("region", { name: "Captured lines" });
   await expect(captures.getByRole("button", { name: "Close" })).toBeFocused();
 });

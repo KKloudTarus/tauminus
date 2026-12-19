@@ -18,17 +18,14 @@ import {
   ArrowDown02Icon,
   ArrowExpandIcon,
   ArrowLeft02Icon,
-  ArrowLeftToLineIcon,
   ArrowRight01Icon,
   ArrowRight02Icon,
-  ArrowRightToLineIcon,
   ArrowShrinkIcon,
   ArrowUp02Icon,
   ArrowUpRight01Icon,
   BubbleChatIcon,
   Cancel01Icon,
   CancelCircleIcon,
-  CancelSquareIcon,
   CheckmarkCircle02Icon,
   CircleIcon,
   CircleDashedIcon,
@@ -92,7 +89,6 @@ import {
   Share08Icon,
   SlidersHorizontalIcon,
   SquareIcon,
-  SquareSlashIcon,
   SquareTerminalIcon,
   StarIcon,
   StopIcon,
@@ -224,10 +220,6 @@ export const GitBranch = adapt(GitBranchIcon);
 /** A project's Git changes, as the reference marks them. */
 export const GitChanges = adapt(GitPullRequestIcon);
 /** Tab menu marks, so every item of the reference's tab menu has one. */
-export const CloseAll = adapt(CancelSquareIcon);
-export const CloseOthers = adapt(SquareSlashIcon);
-export const CloseLeft = adapt(ArrowLeftToLineIcon);
-export const CloseRight = adapt(ArrowRightToLineIcon);
 export const SplitDown = adapt(Layout2RowIcon);
 export const RecordMark = adapt(RecordIcon);
 export const CapturesMark = adapt(ListViewIcon);

@@ -1488,6 +1488,7 @@ describe("the seen watcher", () => {
       .getByRole("tablist")
       .getByRole("button", { name: `More actions for ${app.tabNames.nameOf(destinationTab.id)}` })
       .click();
+    await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
     await page.getByRole("menuitem", { name: "Cancel Agent Task" }).click();
     expect(agents.cancels).toEqual([key]);
     agents.report(key, { activity: "needsInput", inputKind: "permission" });
@@ -1506,6 +1507,7 @@ describe("the seen watcher", () => {
       .getByRole("tablist")
       .getByRole("button", { name: `More actions for ${app.tabNames.nameOf(destinationTab.id)}` })
       .click();
+    await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
     const cancel = page.getByRole("menuitem", { name: "Cancel Agent Task" });
     await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
     expect(cancel.element().textContent).toContain("no longer attached");

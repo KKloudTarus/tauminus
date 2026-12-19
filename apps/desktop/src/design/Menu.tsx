@@ -14,7 +14,7 @@ import {
 import { createPortal } from "react-dom";
 
 import { cx, uniqueKeys } from "./cx.ts";
-import { Check } from "./icons.tsx";
+import { ArrowLeft, Check, ChevronRight } from "./icons.tsx";
 import { composing, FOCUSABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "./focus.ts";
 import { clampToWindow } from "./position.ts";
 import { describedBy } from "./reason.tsx";
@@ -22,7 +22,9 @@ import { describedBy } from "./reason.tsx";
 export interface MenuItem {
   label: string;
   icon?: ReactNode;
-  /** Absent means the item is unavailable. */
+  /** Drill into another level of this menu, without moving its anchor. */
+  submenu?: readonly MenuEntry[];
+  /** Absent on unavailable items and submenu triggers. */
   run?: () => void;
   /** Disclosure items change the menu in place. */
   expanded?: boolean;
@@ -52,6 +54,7 @@ export type MenuEntry = MenuItem | MenuHeading | "sep";
 export interface MenuProps {
   id?: string;
   focusDisabled?: boolean;
+  compact?: boolean;
   x: number;
   y: number;
   label: string;
@@ -91,8 +94,9 @@ export function Menu({
   id,
   x,
   y,
-  label,
-  items,
+  label: rootLabel,
+  items: rootItems,
+  compact,
   onClose,
   opener,
   refocusOnOutside = false,
@@ -104,6 +108,29 @@ export function Menu({
   const lastAnchor = useRef<{ x: number; y: number }>(undefined);
   const baseId = useId();
   const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
+  // Resolve each level against fresh props so agent activity, availability
+  // and callbacks remain live while a submenu is open.
+  const [trail, setTrail] = useState<string[]>([]);
+  const previousTrail = useRef(trail);
+  let label = rootLabel;
+  let items = rootItems;
+  for (const [depth, name] of trail.entries()) {
+    const parent = items.find(
+      (it): it is MenuItem => it !== "sep" && "label" in it && it.label === name && !!it.submenu,
+    );
+    if (!parent?.submenu) {
+      setTrail(trail.slice(0, depth));
+      break;
+    }
+    label = parent.label.replace(/\u2026$/u, "");
+    items = parent.submenu;
+  }
+  const back = () => {
+    setTrail(trail.slice(0, -1));
+  };
+  if (trail.length) {
+    items = [{ label: "Back", icon: <ArrowLeft />, expanded: true, run: back }, "sep", ...items];
+  }
   const keys = uniqueKeys(items.map(entryKey));
 
   // The rendered contents can resize the menu even when its anchor stays put.
@@ -130,8 +157,15 @@ export function Menu({
     el.style.left = `${at.left}px`;
     el.style.top = `${at.top}px`;
     el.style.visibility = "visible";
-    if (moved || document.activeElement === document.body) {
-      (el.querySelector<HTMLElement>(focusable) ?? el).focus();
+    const old = previousTrail.current;
+    previousTrail.current = trail;
+    if (old !== trail || moved || document.activeElement === document.body) {
+      const triggers = el.querySelectorAll<HTMLElement>('[aria-haspopup="menu"]');
+      const previous =
+        old.length > trail.length &&
+        Array.from(triggers).find((item) => item.dataset["submenu"] === old[trail.length]);
+      const first = el.querySelectorAll<HTMLElement>(focusable);
+      (previous || (trail.length ? first[1] : undefined) || first[0] || el).focus();
     }
   });
 
@@ -167,7 +201,15 @@ export function Menu({
       e.preventDefault();
       if (els.length > 0) els[((to % els.length) + els.length) % els.length]?.focus();
     };
-    if (e.key === "Escape") {
+    if (e.key === "ArrowRight" && els[i]?.hasAttribute("data-submenu")) {
+      e.preventDefault();
+      e.stopPropagation();
+      els[i]?.click();
+    } else if (trail.length && (e.key === "Escape" || e.key === "ArrowLeft")) {
+      e.preventDefault();
+      e.stopPropagation();
+      back();
+    } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       onClose(true);
@@ -179,7 +221,7 @@ export function Menu({
   };
 
   const renderItem = (it: MenuItem, i: number) => {
-    const off = !it.run;
+    const off = !it.run && !it.submenu;
     const reason = off ? it.reason : undefined;
     return (
       <button
@@ -194,7 +236,9 @@ export function Menu({
         }
         aria-checked={it.toggled ?? it.checked}
         className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
-        aria-expanded={it.expanded}
+        aria-expanded={it.submenu ? false : it.expanded}
+        aria-haspopup={it.submenu ? "menu" : undefined}
+        data-submenu={it.submenu ? it.label : undefined}
         aria-disabled={off || undefined}
         aria-labelledby={`${baseId}-l${i}`}
         aria-describedby={describedBy(
@@ -207,6 +251,10 @@ export function Menu({
         data-reason={it.reason}
         onClick={() => {
           if (off) return;
+          if (it.submenu) {
+            setTrail([...trail, it.label]);
+            return;
+          }
           if (it.expanded === undefined && it.toggled === undefined) onClose(true);
           it.run?.();
         }}
@@ -230,6 +278,7 @@ export function Menu({
             {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
           </span>
         ) : null}
+        {it.submenu ? <ChevronRight className="ml-auto size-3.5 shrink-0 text-muted" /> : null}
         {it.checked ? (
           <Check aria-hidden className="ml-auto size-3.5 shrink-0 text-foreground" />
         ) : null}
@@ -272,7 +321,7 @@ export function Menu({
     <div
       ref={ref}
       id={id}
-      className="tm-menu"
+      className={cx("tm-menu", compact && "tm-menu-compact")}
       role="menu"
       aria-label={label}
       aria-describedby={head ? `${baseId}-head` : undefined}

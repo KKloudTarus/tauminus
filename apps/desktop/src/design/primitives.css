@@ -522,6 +522,24 @@
     text-align: left;
     cursor: pointer;
   }
+  @media (pointer: fine) {
+    .tm-menu-compact {
+      min-width: min(252px, calc(100vw - 16px));
+      font-size: var(--tm-fs-md);
+      font-weight: 500;
+    }
+    .tm-menu-compact .tm-menu-item {
+      min-height: 26px;
+      padding-block: 3px;
+      gap: 6px;
+    }
+    .tm-menu-compact .tm-menu-item:not(:has(> svg:first-child)) {
+      padding-left: calc(var(--tm-space-2) + 21px);
+    }
+    .tm-menu-compact .tm-menu-note {
+      padding-left: var(--tm-space-1);
+    }
+  }
   .tm-menu-item:hover:not([aria-disabled="true"]),
   .tm-menu-item:focus-visible {
     background: var(--tm-hover);
@@ -558,7 +576,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .tm-menu-note:has(> small + small) > small {
+  .tm-menu-note:has(> small + :is(small, kbd)) > small {
     white-space: normal;
     overflow-wrap: anywhere;
     text-align: right;

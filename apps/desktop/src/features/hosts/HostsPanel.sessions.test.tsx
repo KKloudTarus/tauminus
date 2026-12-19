@@ -396,6 +396,7 @@ it("bounds and escapes oversized questions, transfer paths, and status explanati
     .getByRole("tablist")
     .getByRole("button", { name: /^More actions/ })
     .click();
+  await page.getByRole("menuitem", { name: "Session", exact: true }).click();
   await page.getByRole("menuitem", { name: "Session Info", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const status = dialog.getByRole("region", { name: "Agent status", exact: true });

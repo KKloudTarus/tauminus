@@ -347,7 +347,6 @@ function TabItem({
   const menu = useMenu();
   const keymap = useKeymap(shell);
   // The menu's Copy Path/Reference level, and Rename Pane…'s dialog.
-  const [copyOpen, setCopyOpen] = useState(false);
   const [renamingPane, setRenamingPane] = useState<string | undefined>(undefined);
   // The most urgent thing that happened in any of its panes while hidden.
   const subscribePanes = useCallback(
@@ -649,16 +648,13 @@ function TabItem({
         <Menu
           x={menu.at.x}
           y={menu.at.y}
-          label={copyOpen ? "Copy Path/Reference" : `Actions for ${name}`}
+          compact
+          label={`Actions for ${name}`}
           items={tabActions(shell, keymap, tab, maximized, onRename, menuAgent, cancelUnavailable, {
-            copyOpen,
-            onCopy: setCopyOpen,
+            includeCopy: true,
             onRenamePane: () => setRenamingPane(tab.focused),
           })}
-          onClose={(refocus) => {
-            setCopyOpen(false);
-            menu.close(refocus);
-          }}
+          onClose={menu.close}
           opener={menu.at.opener}
         />
       )}

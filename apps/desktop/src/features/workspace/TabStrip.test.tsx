@@ -567,11 +567,7 @@ describe("TabStrip", () => {
       .getByRole("menuitem")
       .elements()
       .map((el) => el.querySelector("span")?.textContent ?? "");
-    expect(labels.filter((l) => !/Recording|Captured|Upload|Cancel/u.test(l))).toEqual([
-      "Maximize Pane",
-      "Close Pane",
-      "Share Session Preview…",
-      "Session Info",
+    expect(labels).toEqual([
       "Close",
       "Close Other Tabs",
       "Close All Tabs",
@@ -582,9 +578,12 @@ describe("TabStrip", () => {
       "Split and Move Right",
       "Split Down",
       "Split and Move Down",
+      "Maximize Pane",
+      "Close Pane",
       "Pin Tab",
       "Rename Tab…",
       "Rename Pane…",
+      "Session",
     ]);
     await expect
       .element(menu.getByRole("menuitem", { name: /Maximize Pane/u }))
@@ -730,6 +729,7 @@ describe("TabStrip", () => {
     const [a] = open(app, home, 1);
     await show(app);
     await strip().getByRole("button", { name: "More actions for Terminal" }).click();
+    await page.getByRole("menuitem", { name: "Session", exact: true }).click();
     await page.getByRole("menuitem", { name: /Share Session/u }).click();
     const dialog = page.getByRole("dialog", { name: "Session sharing preview" });
     await expect.element(dialog.getByRole("radio", { name: /From now on/u })).toBeChecked();
@@ -1004,6 +1004,7 @@ describe("TabStrip", () => {
     await show(app);
     await running(app, a!);
     await strip().getByRole("button", { name: "More actions for Terminal" }).click();
+    await page.getByRole("menuitem", { name: "Session", exact: true }).click();
     await page.getByRole("menuitem", { name: /Session Info/u }).click();
     const dialog = page.getByRole("dialog", { name: "Terminal", exact: true });
     await expect.element(dialog.getByText("This computer", { exact: true })).toBeVisible();
@@ -1023,10 +1024,12 @@ describe("TabStrip", () => {
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
     const menu = page.getByRole("menu", { name: "Actions for Terminal" });
     await expect.element(menu).toBeVisible();
-    const infoItem = menu.getByRole("menuitem", { name: /Session Info/u });
+    await userEvent.keyboard("{End}{ArrowRight}");
+    const level = page.getByRole("menu", { name: "Session", exact: true });
+    const infoItem = level.getByRole("menuitem", { name: /Session Info/u });
     // The first item that can run takes focus; Session Info is the one after it.
     await expect
-      .element(menu.getByRole("menuitem", { name: "Share Session Preview…" }))
+      .element(level.getByRole("menuitem", { name: "Share Session Preview…" }))
       .toHaveFocus();
     await userEvent.keyboard("{ArrowDown}");
     await expect.element(infoItem).toHaveFocus();
@@ -1050,6 +1053,7 @@ describe("TabStrip", () => {
       expect(app.runtimeTabs.runtimeInfo(tab.focused)?.attachState).toBe("Attached");
     });
     await strip().getByRole("button", { name: "More actions for jobs" }).click();
+    await page.getByRole("menuitem", { name: "Session", exact: true }).click();
     await page.getByRole("menuitem", { name: /Session Info/u }).click();
     const runtimeDialog = page.getByRole("dialog", { name: "build", exact: true });
     await expect.element(runtimeDialog.getByText("tmux", { exact: true })).toBeVisible();

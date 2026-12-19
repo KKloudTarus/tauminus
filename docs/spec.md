@@ -580,17 +580,20 @@ own message and action.
   panes. Escape closes it and gives the terminal the focus; the term stays
   for the next time. In the bar's field, copy, paste and Clear scrollback
   keys act on the field, as in every text field.
-- The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
-  Share Session…, Session Info, Cancel Agent Task, and the session's own
-  actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to
-  the Left or Right; bulk closes skip pinned tabs); **Copy Path/Reference…**
-  (working directory, host and path, session name, tab name); splitting
-  (Split Right, Split and Move Right, Split Down, Split and Move Down: the
-  tab's panes join the active tab and no session ends); **Pin Tab** or
-  **Unpin Tab** (pinned tabs come first and have no Close button); **Rename
-  Tab…** and **Rename Pane…**. Closing several tabs at once closes at once
-  the tabs with nothing running and asks one question for the rest, which
-  says what closing them ends or detaches.
+- The tab menu starts with Close, Close Other Tabs, Close All Tabs and
+  Close Tabs to the Left or Right. Bulk closes skip pinned tabs.
+  **Copy Path/Reference…** offers working directory, host and path,
+  session name and tab name. Split Right and Split Down each have a
+  Split and Move action that joins the panes to the active tab without
+  ending a session. Maximize Pane (or Restore Panes) and Close Pane
+  follow in the same group. Pin Tab or Unpin Tab, Rename Tab and Rename
+  Pane form one group. Pinned tabs come first and have no Close button.
+  **Session** offers Share Session Preview, Session Info, recording and
+  Captured Lines. **Agent** groups cancellation and upload when applicable.
+  Right or Enter opens a submenu. Back, Left or Escape returns focus to
+  its trigger. Escape at the top level returns to the opener.
+  A bulk close immediately closes tabs with nothing running. For the
+  remaining tabs, one confirmation explains what ends or detaches.
 - A project with no tab shows **Open terminal** and **New tab…** side by
   side, the same size.
   In a split, the panes without focus are slightly dimmed; no frame is drawn
