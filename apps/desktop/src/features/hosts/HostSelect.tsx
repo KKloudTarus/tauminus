@@ -16,7 +16,7 @@ export function HostSelect({
   const Local = target ? Monitor : TerminalMark;
   const Icon = props.value ? Server : Local;
   return (
-    <FieldControl icon={<Icon size={target ? 15 : 16} className={target ? "ms-px" : undefined} />}>
+    <FieldControl icon={<Icon size={target ? 15 : 16} className={target ? "ms-px" : "-ms-px"} />}>
       <Select
         {...props}
         className={cx(
