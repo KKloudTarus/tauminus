@@ -64,9 +64,12 @@ and terminal contents out of evidence.
 
 From a clean checkout find `TextInput` in [Field.tsx](../apps/desktop/src/design/Field.tsx).
 Search for `tm-input` in [primitives.css](../apps/desktop/src/design/primitives.css)
-and its consumers. Check direct class users too. Vault currently applies
-the class to a native password input via `FIELD`. Search also has its own
-focus selector. A search limited to JSX component names misses both details.
+and its consumers. Settings search, Add host and Vault use `TextInput`.
+Check `FieldControl` for leading icons and the shared `:focus-visible` rule
+for keyboard focus. Also search for direct class users. For example,
+[HistoryPanel](../apps/desktop/src/features/history/HistoryPanel.tsx) and
+[Player](../apps/desktop/src/features/recording/Player.tsx) apply `tm-input`
+through a local `FIELD` constant. Check those callers when changing shared CSS.
 
 On an isolated branch make one temporary change to the shared caret
 color using a semantic token. Repeat the Settings search, Add host Port
