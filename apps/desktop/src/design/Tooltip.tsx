@@ -294,7 +294,16 @@ export function TooltipLayer() {
     if (!tip || !el) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
-    if (tip.side === "right" && tip.right + 6 + w <= window.innerWidth - 8) {
+    // Menu help must leave adjacent actions available to the pointer.
+    if (tip.side === "inline" && tip.left - 6 - w >= 8) {
+      el.style.left = `${tip.left - 6 - w}px`;
+      el.style.top = `${clampAxis((tip.top + tip.bottom - h) / 2, h, window.innerHeight)}px`;
+      return;
+    }
+    if (
+      (tip.side === "right" || tip.side === "inline") &&
+      tip.right + 6 + w <= window.innerWidth - 8
+    ) {
       el.style.left = `${tip.right + 6}px`;
       el.style.top = `${clampAxis((tip.top + tip.bottom - h) / 2, h, window.innerHeight)}px`;
       return;

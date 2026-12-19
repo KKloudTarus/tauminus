@@ -11,6 +11,69 @@
  */
 
 @layer components {
+  /* Notices sit between a region header and its independently scrolling content. */
+  .tm-notice-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--tm-space-2);
+    margin-block: var(--tm-space-2);
+    max-height: 50%;
+    overflow-y: auto;
+  }
+  .tm-notice {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--tm-space-1-5);
+    margin-inline: var(--tm-space-2);
+    padding: var(--tm-space-1-5) var(--tm-space-2) var(--tm-space-1-5) var(--tm-space-3);
+    border-radius: var(--tm-field-radius);
+    background: var(--tm-elev);
+    color: var(--tm-muted);
+    font-size: var(--tm-fs-sm);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .tm-notice-error {
+    background: var(--tm-danger-bg);
+    color: var(--tm-red);
+  }
+  .tm-notice .tm-btn-secondary {
+    flex: none;
+    padding-inline: 10px;
+    border-color: transparent;
+    font-size: inherit;
+    font-weight: 500;
+  }
+  .tm-notice .tm-btn-secondary:not(:hover, :active) {
+    background: var(--tm-field-bg);
+  }
+  .tm-notice-content,
+  .tm-notice-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    min-width: 0;
+    gap: var(--tm-space-1-5);
+  }
+  .tm-notice-content {
+    column-gap: 10px;
+  }
+  .tm-notice.tm-first-launch-hint {
+    container: launch-hint / inline-size;
+    /* The tab strip already includes the first 4 px. */
+    margin-block: var(--tm-space-1) var(--tm-space-2);
+  }
+  @container launch-hint (width < 600px) {
+    .tm-notice-content > span {
+      flex-basis: 100%;
+    }
+  }
+  @media (forced-colors: active) {
+    .tm-notice .tm-btn-secondary {
+      border-color: ButtonText;
+    }
+  }
   .tm-pane-badge {
     display: inline-flex;
     align-items: center;
@@ -857,7 +920,7 @@
     --tm-form-header-gap: var(--tm-space-2);
     height: clamp(640px, calc(100cqh - 80px), 646px);
   }
-  .tm-project-dialog {
+  .tm-form-stacked {
     height: clamp(625px, calc(100cqh - 95px), 646.73px);
   }
   .tm-form-dialog .tm-dialog-head {
@@ -879,10 +942,21 @@
     gap: var(--tm-space-1) 20px;
   }
   @container dialog-viewport (height >= 742px) {
-    .tm-project-dialog .tm-dialog-head {
-      padding: 20px 23px var(--tm-space-2);
+    .tm-form-stacked .tm-dialog-head {
+      align-items: flex-start;
+      padding: 20px 19px var(--tm-space-2) 23px;
     }
-    .tm-project-dialog .tm-dialog-titles {
+    .tm-form-stacked .tm-dialog-head h2 {
+      font-size: var(--tm-fs-xl);
+    }
+    .tm-form-stacked .tm-dialog-head p {
+      line-height: 1.4;
+    }
+    .tm-form-stacked label.tm-field-label {
+      font-size: var(--tm-fs-sm);
+      color: var(--tm-text);
+    }
+    .tm-form-stacked .tm-dialog-titles {
       flex-direction: column;
     }
   }
@@ -897,6 +971,11 @@
     padding: var(--tm-space-3) var(--tm-space-4);
     border: 0;
     background: transparent;
+  }
+  @container dialog-viewport (height >= 742px) {
+    .tm-form-stacked .tm-dialog-foot {
+      padding: var(--tm-space-3) 23px 19px;
+    }
   }
   .tm-form-dialog .tm-btn {
     border-radius: var(--tm-radius);
@@ -1012,7 +1091,7 @@
       border-radius: 0;
       padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
     }
-    .tm-dialog-head {
+    .tm-dialog .tm-dialog-head {
       align-items: center;
       padding-top: max(var(--tm-space-3), env(safe-area-inset-top));
     }
@@ -1027,7 +1106,7 @@
     .tm-palette-close {
       display: none;
     }
-    .tm-dialog-foot {
+    .tm-dialog .tm-dialog-foot {
       padding-bottom: max(var(--tm-space-3), env(safe-area-inset-bottom));
     }
     .tm-dialog .tm-switch {

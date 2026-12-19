@@ -18,6 +18,7 @@ import type { Workbench } from "@/app/workbench.ts";
 
 import {
   LAYOUT_CHOICES,
+  MIN_PANES,
   type LayoutChoice,
   layoutChoiceOf,
   layoutReason,
@@ -82,11 +83,18 @@ function layoutEntries(shell: Workbench, maximized: boolean): MenuEntry[] {
   // A tab that cannot split (a web preview) has no layouts either.
   const cannot = tab ? splitReason(tab, workspace.focusedSpec()) : "No tab is open";
   const layouts: MenuEntry[] = LAYOUT_CHOICES.map(({ id, label }) => {
-    const reason = cannot ?? layoutReason(id, count);
+    const reason = layoutReason(id, count);
     const checked = current === id;
     const icon = <LayoutPreview choice={id} current={checked} />;
+    if (cannot) return { label, icon, checked, reason: cannot };
     return reason
-      ? { label, icon, checked, reason }
+      ? {
+          label,
+          icon,
+          checked,
+          reason,
+          shortReason: String(MIN_PANES[id]) + "+ panes",
+        }
       : { label, icon, checked, run: () => shell.tabs.setLayout(id) };
   });
   const command = (
@@ -104,7 +112,7 @@ function layoutEntries(shell: Workbench, maximized: boolean): MenuEntry[] {
     command("pane.splitDown", "Split Down", <SplitDown />),
     count > 1
       ? { label: "Equalize Sizes", icon: <Equalize />, run: () => shell.tabs.equalize() }
-      : { label: "Equalize Sizes", icon: <Equalize />, reason: ONE_PANE },
+      : { label: "Equalize Sizes", icon: <Equalize />, reason: ONE_PANE, shortReason: "2+ panes" },
   ];
 }
 
@@ -137,6 +145,7 @@ export function LayoutMenu({ shell }: { shell: Workbench }) {
           align="end"
           y={menu.at.opener.getBoundingClientRect().bottom + 4}
           id="pane-layout-menu"
+          disabledReason="tooltip"
           label="Pane layout"
           items={layoutEntries(shell, tab !== undefined && maximized === tab.id)}
           onClose={menu.close}

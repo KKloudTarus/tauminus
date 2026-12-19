@@ -243,7 +243,7 @@ describe("Workbench sidebar", () => {
     expect(app.getState().sidebar.form).toBe("tree");
   });
 
-  it("holds the tree for Add host until its editor closes, in the sheet of a narrow window", () => {
+  it("opens Add host without changing the desktop sidebar or opening its sheet", () => {
     const app = shell(fakeLayout());
     app.windowLayout.setFrameMode("wide");
     app.windowLayout.setSidebarForm("rail");
@@ -255,7 +255,7 @@ describe("Workbench sidebar", () => {
     expect(app.getState().addingHost).toBe(false);
     app.windowLayout.setFrameMode("narrow");
     app.hostActions.addHost();
-    expect(app.getState()).toMatchObject({ addingHost: true, navSheet: true });
+    expect(app.getState()).toMatchObject({ addingHost: true, navSheet: false });
   });
 
   it("opens Add host on the list of ~/.ssh/config from the palette's import", () => {

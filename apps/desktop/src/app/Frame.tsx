@@ -149,8 +149,6 @@ export interface FrameProps {
   sidebarLayout: SidebarLayout;
   /** The user switched the form or moved the edge, by drag, key or the header's toggle. */
   onSidebarLayoutChange: (next: SidebarLayout) => void;
-  /** Keeps the tree docked over the rail form, as Add host from the rail needs. */
-  treeHeld?: boolean;
   /** The app menu's entries. An entry with no `run` is unavailable and shows its reason. */
   menu: readonly MenuEntry[];
   onSearch: () => void;
@@ -201,7 +199,6 @@ export function Frame({
   statusExtra,
   sidebarLayout,
   onSidebarLayoutChange,
-  treeHeld = false,
   menu,
   onSearch,
   onDismiss,
@@ -282,7 +279,7 @@ export function Frame({
   const shownLayout = drag ?? sidebarLayout;
   // An editor open in the tree keeps it docked over the rail form, so a
   // draft is never left with nowhere to show; the rail comes back when it closes.
-  const navDocked = mode !== "narrow" && (shownLayout.form === "tree" || editing || treeHeld);
+  const navDocked = mode !== "narrow" && (shownLayout.form === "tree" || editing);
   const railDocked = !navDocked;
   // Each panel keeps its pixel width and the work area takes the rest. A
   // window too small for both narrows the tree first, then the Inspector,
@@ -357,10 +354,8 @@ export function Frame({
         >
           {mac && windowControls}
           <IconButton
-            // The sidebar toggle's glyph and the logo sit 14 px apart; with
-            // the sidebar folded to the rail, the toggle centres over the
-            // rail's icon column.
-            className={cx(PANEL_TOGGLE, "-mr-[3px]", !mac && railDocked && "ml-[9px]")}
+            // Keep the rail axis and adjacent app identity fixed across layout changes.
+            className={cx(PANEL_TOGGLE, "-mr-[3px]", !mac && "ml-[9px]")}
             label={toggleLabel}
             icon={navShown ? <PanelLeft /> : <PanelLeftClosed />}
             aria-expanded={navShown}

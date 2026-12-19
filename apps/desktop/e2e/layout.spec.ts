@@ -51,12 +51,20 @@ for (const theme of ["dark", "light"] as const) {
         ),
       );
       expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
+      const toggle = await f.inspectorToggle.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return box.y + box.height / 2;
+      });
+      expect(toggle).toBe(20);
+      expect(centers[0]).toBe(56);
       expect(await f.newTabButton.boundingBox()).toMatchObject({ y: 40, width: 36, height: 32 });
       expect(await f.panes.first().boundingBox()).toMatchObject({ y: 76, height: height - 100 });
       const tab = terminal.locator("..");
       await Promise.all(
         [tab, files].map(async (item) => {
           await expect(item).toHaveCSS("height", "32px");
+          await expect(item).toHaveCSS("border-bottom-width", "0px");
+          await expect(item).toHaveCSS("text-decoration-line", "none");
           await expect(item).toHaveCSS("border-radius", "7px");
         }),
       );
