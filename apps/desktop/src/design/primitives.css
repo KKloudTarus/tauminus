@@ -249,12 +249,6 @@
     color: inherit;
   }
 
-  @media (pointer: coarse) {
-    .tm-btn.tm-search-trigger {
-      height: var(--tm-touch-target);
-    }
-  }
-
   .tm-icon-btn {
     display: inline-flex;
     align-items: center;
@@ -1157,6 +1151,7 @@
   @media (pointer: coarse) {
     .tm-btn,
     .tm-btn-sm,
+    .tm-btn.tm-search-trigger,
     .tm-input:not(.tm-textarea),
     .tm-select {
       height: var(--tm-touch-target);
