@@ -43,7 +43,7 @@
   flex: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--tm-space-2);
+  gap: var(--tm-space-1-5);
   padding: 6px var(--tm-space-4);
   color: var(--tm-muted);
   font-size: var(--tm-fs-xs);
@@ -54,6 +54,9 @@
   align-items: center;
   gap: 10px;
   font-size: var(--tm-fs-sm);
+}
+.tm-host-tools-pick {
+  font-weight: 500;
 }
 .tm-host-tools-pick > .tm-field-control {
   width: 190px;
@@ -117,8 +120,8 @@
 }
 .tm-ht-nav svg {
   flex: none;
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
 }
 
 .tm-ht-page {

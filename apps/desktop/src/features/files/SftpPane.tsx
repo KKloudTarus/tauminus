@@ -478,7 +478,7 @@ export function FilePane({
                         onClick={() => setSort({ key: k, asc: sort.key === k ? !sort.asc : true })}
                       >
                         {labels[k]}
-                        {sort.key === k && <SortArrow aria-hidden size={10} className="shrink-0" />}
+                        {sort.key === k && <SortArrow aria-hidden size={11} className="shrink-0" />}
                       </button>
                     </th>
                   ))}

@@ -73,10 +73,6 @@
   opacity: 0.4;
   cursor: not-allowed;
 }
-.sftp-page .tm-icon-btn svg {
-  width: 14px;
-  height: 14px;
-}
 
 /* Where the pane is: crumbs; the typed path takes their place while focused. */
 .sftp-where {
@@ -101,8 +97,9 @@
   align-items: center;
 }
 .sftp-crumbs svg {
-  width: 14px;
-  height: 14px;
+  margin-inline-start: 2px;
+  width: 12px;
+  height: 12px;
   color: var(--tm-dim);
 }
 .sftp-crumbs button {
@@ -250,7 +247,7 @@
   }
   .sftp-table th.c-mode button {
     justify-content: center;
-    gap: 1px;
+    gap: 0;
     padding-inline: 0;
   }
 }
@@ -575,10 +572,6 @@ svg.sftp-folder {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 2px;
-}
-.transfer-acts svg {
-  width: 14px;
-  height: 14px;
 }
 
 /* ---------- Name conflicts ---------- */
