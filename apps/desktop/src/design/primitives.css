@@ -23,6 +23,11 @@
     overflow-wrap: anywhere;
   }
 
+  .tm-pane-badge-lined {
+    border-width: 1px;
+    line-height: calc(var(--tm-badge-height) - 2px);
+  }
+
   .tm-sr {
     position: absolute;
     width: 1px;
@@ -1135,6 +1140,17 @@
     background: var(--tm-hover);
     border-color: var(--tm-line);
     cursor: not-allowed;
+  }
+  @media (forced-colors: active) {
+    /* Let the OS draw both the mixed dash and the checked mark. */
+    .tm-checkbox,
+    .tm-radio {
+      appearance: auto;
+    }
+    .tm-checkbox::after,
+    .tm-radio::after {
+      display: none;
+    }
   }
   .tm-radio-group {
     display: flex;

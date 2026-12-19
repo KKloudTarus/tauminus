@@ -37,7 +37,6 @@ import {
   Copy01Icon,
   CubeIcon,
   Delete02Icon,
-  DiffIcon,
   Download01Icon,
   EqualSignIcon,
   File01Icon,
@@ -48,7 +47,9 @@ import {
   Folder01Icon,
   FolderAddIcon,
   FolderOpenIcon,
+  FolderTreeIcon,
   GitBranchIcon,
+  GitCompareIcon,
   GitPullRequestIcon,
   GlobeIcon,
   HelpCircleIcon,
@@ -62,7 +63,6 @@ import {
   Layout2ColumnIcon,
   Layout2RowIcon,
   Link01Icon,
-  ListTreeIcon,
   ListViewIcon,
   Loading03Icon,
   LockKeyIcon,
@@ -71,13 +71,13 @@ import {
   MoreHorizontalIcon,
   MoreVerticalIcon,
   PauseIcon,
-  PencilIcon,
+  PencilEdit02Icon,
   PlayIcon,
   PlugIcon,
   PowerIcon,
   RadioTowerIcon,
   RecordIcon,
-  RefreshIcon,
+  RefreshCwIcon,
   Robot01Icon,
   ComputerIcon,
   UndoIcon,
@@ -145,7 +145,7 @@ function adapt(glyph: typeof Add01Icon) {
 export const ArrowLeft = adapt(ArrowLeft02Icon);
 export const ArrowRight = adapt(ArrowRight02Icon);
 export const ArrowDown = adapt(ArrowDown02Icon);
-export const Refresh = adapt(RefreshIcon);
+export const Refresh = adapt(RefreshCwIcon);
 export const Undo = adapt(UndoIcon);
 export const Monitor = adapt(ComputerIcon);
 export const AppMark = adapt(AppWindowIcon);
@@ -171,7 +171,7 @@ export const More = adapt(MoreHorizontalIcon);
 export const MoreVertical = adapt(MoreVerticalIcon);
 export const Info = adapt(InformationCircleIcon);
 export const Minus = adapt(MinusSignIcon);
-export const Pencil = adapt(PencilIcon);
+export const Pencil = adapt(PencilEdit02Icon);
 export const Plus = adapt(Add01Icon);
 export const Trash = adapt(Delete02Icon);
 export const Warning = adapt(Alert02Icon);
@@ -280,6 +280,6 @@ export function PanelRight(props: IconProps) {
   return <PanelLeft mirrored {...props} />;
 }
 /** Show diff, in the Changes toolbar. */
-export const ShowDiff = adapt(DiffIcon);
+export const ShowDiff = adapt(GitCompareIcon);
 /** Group by directory, in the Changes toolbar. */
-export const GroupByFolder = adapt(ListTreeIcon);
+export const GroupByFolder = adapt(FolderTreeIcon);

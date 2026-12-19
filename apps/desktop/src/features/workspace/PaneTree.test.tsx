@@ -1445,6 +1445,7 @@ describe("maximise and restore", () => {
       const alert = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
       await expect.element(alert).toBeVisible();
       await checkStatus("Broadcast paused", "Restore panes", [alert.element()]);
+      expect(alert.element().getBoundingClientRect().height).toBe(18);
       checkBadges();
     },
   );

@@ -218,7 +218,7 @@ export function TerminalView({
         <output
           data-connecting
           data-block-obstacle
-          className="tm-pane-badge absolute top-2 right-3 gap-2 border border-line bg-surface-3 text-muted"
+          className="tm-pane-badge tm-pane-badge-lined absolute top-2 right-3 gap-2 border-line bg-surface-3 text-muted"
         >
           <span aria-hidden className="size-1.5 rounded-full bg-accent" />
           Connecting to {controller.defaultTitle}…

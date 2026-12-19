@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { userEvent } from "vitest/browser";
+import { cdp, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Button, IconButton } from "./Button.tsx";
@@ -132,6 +132,29 @@ describe("Checkbox and Radio", () => {
         const token = theme === "dark" ? "--tm-text" : "--tm-primary";
         expect(style.getPropertyValue("--tm-check-fill")).toBe(style.getPropertyValue(token));
       }
+    }
+  });
+
+  it("uses native mixed and unchecked checkboxes in forced colors", async () => {
+    const browser = cdp();
+    await browser.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "forced-colors", value: "active" }],
+    });
+    try {
+      const screen = await render(
+        <>
+          <Checkbox label="Group" indeterminate />
+          <Checkbox label="File" />
+        </>,
+      );
+      for (const name of ["Group", "File"]) {
+        const box = html(screen.getByRole("checkbox", { name }).element());
+        expect(box instanceof HTMLInputElement && box.indeterminate).toBe(name === "Group");
+        expect(getComputedStyle(box).appearance).toBe("auto");
+        expect(getComputedStyle(box, "::after").display).toBe("none");
+      }
+    } finally {
+      await browser.send("Emulation.setEmulatedMedia", { features: [] });
     }
   });
 

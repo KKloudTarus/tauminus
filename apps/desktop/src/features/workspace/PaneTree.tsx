@@ -203,7 +203,7 @@ function HiddenMark({
     most === "unread" ? activity !== "idle" : activity === "waiting" || activity === "error",
   ).length;
   const badge = cx(
-    "tm-pane-badge absolute top-2 left-1/2 z-20 -translate-x-1/2 border",
+    "tm-pane-badge tm-pane-badge-lined absolute top-2 left-1/2 z-20 -translate-x-1/2",
     HIDDEN_TONE[most],
   );
   const label = hiddenLabel(most, count);
