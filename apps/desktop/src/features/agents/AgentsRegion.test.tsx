@@ -278,11 +278,11 @@ describe("AgentsRegion", () => {
       const header = page.getByRole("banner");
       const list = page.getByRole("main", { name: "Agents" });
       await expect.element(list.getByRole("heading", { name: "Need attention (1)" })).toBeVisible();
-      await expect.element(header.getByText("1 need attention")).toBeVisible();
+      await expect.element(header.getByText("1 needs attention")).toBeVisible();
       await expect.element(list.getByRole("heading", { name: "In progress (1)" })).toBeVisible();
       await expect.element(header.getByText("1 running")).toBeVisible();
       const attention = getComputedStyle(
-        header.getByText("1 need attention").element(),
+        header.getByText("1 needs attention").element(),
       ).backgroundColor;
       const running = getComputedStyle(header.getByText("1 running").element()).backgroundColor;
       const neutral = getComputedStyle(header.getByText("all hosts").element()).backgroundColor;
@@ -292,7 +292,7 @@ describe("AgentsRegion", () => {
       agents.report(waiting, { activity: "working", inputKind: null });
       await expect.element(list.getByRole("heading", { name: "In progress (2)" })).toBeVisible();
       await expect.element(header.getByText("2 running")).toBeVisible();
-      expect(header.getByText("1 need attention").elements()).toHaveLength(0);
+      expect(header.getByText("1 needs attention").elements()).toHaveLength(0);
     } finally {
       await page.viewport(1280, 900);
     }
