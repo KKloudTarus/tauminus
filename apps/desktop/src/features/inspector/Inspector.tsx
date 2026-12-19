@@ -50,7 +50,7 @@ import { ChangesPanel } from "./ChangesPanel.tsx";
 import { ProjectPorts, usePortScan } from "./ProjectPorts.tsx";
 import type { GitClient, GitStatusView } from "@/ipc/git.ts";
 import "./inspector.css";
-import { FileIcon } from "./FileIcon.tsx";
+import { FileIcon } from "@/design/FileIcon.tsx";
 import type { FsEntryView } from "@/ipc/project-files.ts";
 
 import { belowRoot, gitRoot } from "./git-root.ts";

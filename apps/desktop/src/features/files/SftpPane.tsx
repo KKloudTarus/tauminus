@@ -5,7 +5,7 @@ import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Select } from "@/design/Select.tsx";
 import { cx } from "@/design/cx.ts";
-import { FileIcon } from "@/features/inspector/FileIcon.tsx";
+import { FileIcon } from "@/design/FileIcon.tsx";
 import {
   ArrowUp,
   ChevronRight,

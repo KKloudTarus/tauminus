@@ -41,7 +41,7 @@ import { SessionCommandError } from "@/ipc/sessions.ts";
 import { belowRoot, gitRoot } from "./git-root.ts";
 import { draftIncludedMessage, draftRequest } from "./staged-message.ts";
 import { PullRequestDraft } from "./PullRequestDraft.tsx";
-import { FileIcon } from "./FileIcon.tsx";
+import { FileIcon } from "@/design/FileIcon.tsx";
 import {
   type ChangeRow,
   type FileChange,
