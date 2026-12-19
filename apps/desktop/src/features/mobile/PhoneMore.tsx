@@ -82,7 +82,9 @@ function Rows({
               <span
                 className="phone-more-icon"
                 style={
-                  tone ? { backgroundColor: `var(--tm-more-${tone})`, color: "white" } : undefined
+                  tone
+                    ? { backgroundColor: `var(--tm-more-${tone})`, color: "var(--tm-on-primary)" }
+                    : undefined
                 }
               >
                 <Icon />

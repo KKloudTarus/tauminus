@@ -66,6 +66,20 @@ describe("icon-only buttons", () => {
     expect(iconButtonsWithoutLabel("<IconButton\n label={name}\n icon={i} />")).toEqual([]);
   });
 
+  test("labels must be explicit and nonblank even with spread props", () => {
+    for (const attrs of [
+      'label=""',
+      'label="  "',
+      'label={" "}',
+      "label={''}",
+      "label={undefined}",
+      "{...props}",
+    ]) {
+      expect(iconButtonsWithoutLabel(`<IconButton ${attrs} icon={<X />} />`)).toEqual([1]);
+    }
+    expect(iconButtonsWithoutLabel("<IconButton {...props} label={name} />")).toEqual([]);
+  });
+
   test("the source check is not fooled by a > inside a prop", () => {
     expect(iconButtonsWithoutLabel("<IconButton icon={<X />} onClick={() => f()} />")).toEqual([1]);
     expect(
