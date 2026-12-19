@@ -25,11 +25,9 @@ import {
   ArrowUpRight01Icon,
   BubbleChatIcon,
   Cancel01Icon,
-  CancelCircleIcon,
   CheckmarkCircle02Icon,
   CircleIcon,
   CircleDashedIcon,
-  CircleMinusIcon,
   CircleSlashIcon,
   CloudUploadIcon,
   CodeIcon,
@@ -52,7 +50,6 @@ import {
   GitCompareIcon,
   GitPullRequestIcon,
   GlobeIcon,
-  HelpCircleIcon,
   HierarchyIcon,
   HistoryIcon,
   InformationCircleIcon,
@@ -81,7 +78,6 @@ import {
   Robot01Icon,
   ComputerIcon,
   UndoIcon,
-  RotateCwIcon,
   ScrollIcon,
   Search01Icon,
   SentIcon,
@@ -99,7 +95,6 @@ import {
   Tick02Icon,
   Upload01Icon,
   UserIcon,
-  UserQuestion01Icon,
   ViewIcon,
   ViewOffIcon,
   WifiOff01Icon,
@@ -189,15 +184,24 @@ export const SendTo = adapt(SentIcon);
 /** Activity marks: each has its own shape, so none is told apart by color alone. */
 export const Dot = adapt(CircleIcon);
 export const AsksInput = adapt(BubbleChatIcon);
-/** Agent status marks: one distinct shape per status word (9.2-R5). */
-export const Failed = adapt(CancelCircleIcon);
+/** Dedicated activity signals use the surrounding group's foreground. */
+export function StatusRing({ dashed = false }: { dashed?: boolean }) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden>
+      <circle
+        cx="6"
+        cy="6"
+        r="3.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeDasharray={dashed ? "2 2.4" : undefined}
+      />
+    </svg>
+  );
+}
 export const Interrupted = adapt(PauseIcon);
-export const Starting = adapt(RotateCwIcon);
 export const Working = adapt(Loading03Icon);
 export const Cancelled = adapt(CircleSlashIcon);
-export const NoResult = adapt(CircleMinusIcon);
-export const Unconfirmed = adapt(HelpCircleIcon);
-export const Unknown = adapt(UserQuestion01Icon);
 /** A person: the account a host signs in as. */
 export const UserMark = adapt(UserIcon);
 export const Search = adapt(Search01Icon);

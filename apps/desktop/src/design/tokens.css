@@ -80,7 +80,7 @@
   --tm-git-new: oklch(0.525 0.13 40);
   --tm-status-attention: oklch(0.515 0.12 65);
   --tm-status-progress: oklch(0.5 0.14 255);
-  --tm-status-completed: oklch(0.5 0.09 190);
+  --tm-status-completed: var(--tm-green);
   --tm-status-idle: oklch(0.51 0.015 250);
   --tm-status-unknown: oklch(0.48 0.15 300);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
@@ -208,7 +208,7 @@
     --tm-git-new: oklch(0.72 0.11 40);
     --tm-status-attention: oklch(0.82 0.09 80);
     --tm-status-progress: oklch(0.77 0.07 250);
-    --tm-status-completed: oklch(0.8 0.08 190);
+    --tm-status-completed: var(--tm-green);
     --tm-status-idle: oklch(0.685 0 0);
     --tm-status-unknown: oklch(0.78 0.08 300);
     /* Vendor marks: a brand hex too dark to read here takes the text color. */
@@ -335,7 +335,7 @@
   --tm-git-new: oklch(0.72 0.11 40);
   --tm-status-attention: oklch(0.82 0.09 80);
   --tm-status-progress: oklch(0.77 0.07 250);
-  --tm-status-completed: oklch(0.8 0.08 190);
+  --tm-status-completed: var(--tm-green);
   --tm-status-idle: oklch(0.685 0 0);
   --tm-status-unknown: oklch(0.78 0.08 300);
   /* Vendor marks: a brand hex too dark to read here takes the text color. */
@@ -461,7 +461,7 @@
   --tm-git-new: oklch(0.525 0.13 40);
   --tm-status-attention: oklch(0.515 0.12 65);
   --tm-status-progress: oklch(0.5 0.14 255);
-  --tm-status-completed: oklch(0.5 0.09 190);
+  --tm-status-completed: var(--tm-green);
   --tm-status-idle: oklch(0.51 0.015 250);
   --tm-status-unknown: oklch(0.48 0.15 300);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */

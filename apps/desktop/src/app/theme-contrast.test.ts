@@ -102,7 +102,11 @@ test("each theme's two copies match", () => {
 
 describe.each([".dark", ".light"])("%s", (selector) => {
   const vars = block(selector);
-  const color = (name: string): Rgba => parse(vars.get(name) ?? `missing ${name}`);
+  const color = (name: string): Rgba => {
+    const value = vars.get(name) ?? `missing ${name}`;
+    const alias = /^var\((--[\w-]+)\)$/u.exec(value)?.[1];
+    return parse(alias ? (vars.get(alias) ?? `missing ${alias}`) : value);
+  };
   const solid = (name: string, base: string): Rgba => over(color(name), color(base));
 
   /** The names whose color falls under `min` against `bg`; empty when all pass. */
@@ -130,9 +134,10 @@ describe.each([".dark", ".light"])("%s", (selector) => {
 
   test("selection keeps text readable", () => {
     expect(contrast(color("--tm-text"), color("--tm-select"))).toBeGreaterThanOrEqual(7);
-    const selectedText =
-      vars.get("--tm-select-text") === "var(--tm-text)" ? "--tm-text" : "--tm-select-text";
-    expect(contrast(color(selectedText), color("--tm-select"))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(color("--tm-select-text"), color("--tm-select"))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(color("--tm-check-mark"), color("--tm-check-fill"))).toBeGreaterThanOrEqual(
+      4.5,
+    );
   });
 
   test("buttons, chips and banners keep their text readable", () => {

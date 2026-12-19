@@ -531,6 +531,7 @@ describe("AgentsRegion", () => {
       expect(getComputedStyle(svgOf(name)!).color).toBe(getComputedStyle(header).color);
     }
     expect(svgOf("Working")?.classList.contains("tm-spinner-arc")).toBe(true);
+    expect(svgOf("Needs input: permission")?.getAttribute("fill")).toBe("currentColor");
   });
 
   it("shows the session name as the main line and names the input kind in the status mark", async () => {
