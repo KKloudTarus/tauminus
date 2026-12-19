@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { LanguageContext, useUiText } from "@/app/language.ts";
+import { LanguageContext, useUiText } from "@/design/language.ts";
 import {
   lazy,
   Suspense,
