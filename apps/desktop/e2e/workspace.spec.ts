@@ -560,6 +560,59 @@ test("keeps terminal rows visible while dragging nested and four-pane splits", a
   await expect(f.focusedScreen).toContainText("after-drag");
 });
 
+test("releases each split after touch cancellation and keeps terminal input", async ({ page }) => {
+  const f = frame(page);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  async function cancelSplit(key: string, name: string, dx: number, dy: number) {
+    await page.keyboard.press(`Control+Shift+${key}`);
+    const handle = page.getByRole("separator", { name });
+    await expect(handle).toBeVisible();
+    const input = f.inputOf(f.pane(await f.focusedPaneId()));
+    await expect(input).toBeFocused();
+    const start = await handle.boundingBox();
+    if (!start) throw new Error("Missing split handle");
+    const x = start.x + start.width / 2;
+    const y = start.y + start.height / 2;
+    const pointer = await handle.evaluateHandle((el) => {
+      if (!(el instanceof HTMLElement)) throw new Error("Expected a split handle");
+      let id = -1;
+      el.addEventListener(
+        "gotpointercapture",
+        (event) => {
+          id = event.pointerId;
+        },
+        { once: true },
+      );
+      return () => el.hasPointerCapture(id);
+    });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: x + dx, y: y + dy }],
+    });
+    const captured = () => pointer.evaluate((check) => check());
+    await expect.poll(captured).toBe(true);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+    await expect.poll(captured).toBe(false);
+    await pointer.dispose();
+    await expect(input).toBeFocused();
+    await typeIn(page, `echo cancelled-${key}`);
+    await expect(f.focusedScreen).toContainText(`cancelled-${key}`);
+    const after = await handle.boundingBox();
+    if (!after) throw new Error("Missing split handle after cancel");
+    await page.mouse.move(after.x + after.width / 2, after.y + after.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(after.x + after.width / 2 - dx, after.y + after.height / 2 - dy);
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await handle.boundingBox())?.[dx ? "x" : "y"])
+      .toBeCloseTo((dx ? after.x : after.y) - 42, 0);
+  }
+  await cancelSplit("D", "Resize panes side by side", 42, 0);
+  await cancelSplit("E", "Resize panes top and bottom", 0, 42);
+});
+
 test("keeps a keyboard resize of the panes across a reload", async ({ page }) => {
   // Leave room for the real docked Inspector and the deliberate asymmetric split.
   await page.setViewportSize({ width: 1440, height: 900 });
