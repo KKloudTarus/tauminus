@@ -4,6 +4,7 @@
 // Layout across window sizes, host navigation, adaptive dialogs, touch targets and theme changes.
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
+import { TEN_HOSTS } from "./fixtures/index.ts";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 import { expectPhoneDialogBounds } from "./phone-controls.ts";
 
@@ -248,6 +249,85 @@ test("keeps the saved host-list choice through a narrow window", async ({ page }
   await page.reload();
   await page.setViewportSize({ width: 1200, height: 760 });
   await expect(sidebar(page)).toBeVisible();
+});
+
+for (const [width, height, left, right] of [
+  [1440, 900, 232, 248],
+  [1120, 720, 184, 200],
+] as const) {
+  test(`keeps independent sidebars and steady chrome at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.addInitScript((seed) => {
+      window.tauminusSeed = seed;
+    }, TEN_HOSTS);
+    await page.goto("/");
+    const shell = frame(page);
+    await shell.ready();
+    const inspector = page.getByRole("separator", { name: "Resize Inspector" });
+    if (width === 1120) {
+      await shell.sidebarEdge.press("Home");
+      await inspector.press("Home");
+    }
+    const geometry = async () => {
+      await expect(shell.sidebarEdge).toHaveAttribute("aria-valuenow", String(left));
+      await expect(inspector).toHaveAttribute("aria-valuenow", String(right));
+      await expect(shell.header).toHaveCSS("height", "40px");
+      await expect(shell.statusBar).toHaveCSS("height", "24px");
+      expect(await shell.searchButton.boundingBox()).toEqual({
+        x: (width - 280) / 2,
+        y: 6,
+        width: 280,
+        height: 28,
+      });
+      expect(
+        await shell.hostTree.evaluate((tree) => {
+          const list = tree.parentElement!;
+          return list.scrollWidth - list.clientWidth;
+        }),
+      ).toBe(0);
+    };
+    await geometry();
+    const checkToggle = async (toggle: Locator, other: Locator) => {
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const glyph = toggle.locator("svg");
+      const open = await glyph.innerHTML();
+      const color = await toggle.evaluate((el) => getComputedStyle(el).color);
+      await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await toggle.press("Enter");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(other).toHaveAttribute("aria-expanded", "true");
+      expect(await glyph.innerHTML()).not.toBe(open);
+      await expect(toggle).toHaveCSS("color", color);
+      await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await toggle.press("Enter");
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await geometry();
+    };
+    await checkToggle(shell.sidebarToggle, shell.inspectorToggle);
+    await checkToggle(shell.inspectorToggle, shell.sidebarToggle);
+    await page.reload();
+    await shell.ready();
+    await geometry();
+  });
+}
+
+test.describe("minimum touch sidebar", () => {
+  test.use({ hasTouch: true, viewport: { width: 1120, height: 720 } });
+  test("keeps the host name, production tag and touch actions within the row", async ({ page }) => {
+    await page.addInitScript((seed) => {
+      window.tauminusSeed = seed;
+    }, TEN_HOSTS);
+    await page.goto("/");
+    const shell = frame(page);
+    await shell.ready();
+    await shell.sidebarEdge.press("Home");
+    const host = shell.host("prod-web");
+    const title = (await host.getByText("prod-web", { exact: true }).boundingBox())!;
+    const badge = (await host.locator(".tm-host-tag").boundingBox())!;
+    expect(title.width).toBeGreaterThanOrEqual(badge.width);
+    expect(title.y + title.height).toBeLessThanOrEqual(badge.y);
+    expect(await host.evaluate((row) => row.scrollWidth - row.clientWidth)).toBe(0);
+  });
 });
 
 test("keeps the sidebar's width through a restart, and Reset layout puts it back and keeps the tabs", async ({

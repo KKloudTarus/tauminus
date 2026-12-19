@@ -787,27 +787,23 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
 
   if (chrome.collapsed) {
     return (
-      <section
-        aria-label="Agents"
-        className="flex shrink-0 flex-col overflow-y-auto bg-surface-1 text-[13px]"
-      >
+      <section aria-label="Agents" className="flex shrink-0 flex-col bg-surface-1 text-[13px]">
         {heading}
       </section>
     );
   }
 
   return (
-    <section
-      aria-label="Agents"
-      className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-1 text-[13px]"
-    >
+    <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]">
       {heading}
-      <AgentsList
-        store={store}
-        shell={shell}
-        open={(target) => void open(target)}
-        opening={opening}
-      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <AgentsList
+          store={store}
+          shell={shell}
+          open={(target) => void open(target)}
+          opening={opening}
+        />
+      </div>
       {dialog}
     </section>
   );

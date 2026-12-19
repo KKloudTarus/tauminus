@@ -168,6 +168,13 @@ clamp the box 8 px inside the window (`design/position.ts`).
   (`surface-3`, `r-md`) with no outline; "+" follows the last tab, and the
   24 px Pane layout button sits in the same row. A shared pane uses the share
   teal (`--tm-share`).
+- Desktop chrome uses a 40 px title bar and a 24 px status bar at pointer
+  reference sizes. Keep the two sidebar controls neutral. Change the glyph
+  and `aria-expanded` together when a tree, dock or sheet opens or closes.
+  Keep the Hosts and Agents labels and counts in monospace above independent
+  scrolling lists. Check [shell geometry](../apps/desktop/e2e/layout.spec.ts)
+  at 1440 by 900 with 232 and 248 px docks and at 1120 by 720 with 184 and
+  200 px docks. Keep saved widths on restart and clamp them to available space.
 - Sidebar: host and project names use weight 400 at 13 px; secondary sidebar
   text is 12 px. Host tags are mono 11 px, weight 500, on a 16 px line with
   0 5 px padding and no border. Neutral is muted text on an 8% text tint;

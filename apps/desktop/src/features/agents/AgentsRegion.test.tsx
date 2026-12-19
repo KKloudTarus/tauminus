@@ -91,6 +91,36 @@ class PendingAgents extends FakeAgents {
 }
 
 describe("AgentsRegion", () => {
+  it("keeps the monospace header above an independently scrolling list", async () => {
+    const { app, agents } = await setup();
+    agents.trackHooks(null);
+    await agents.start({
+      hostId: null,
+      cli: "claude",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    });
+    await render(
+      <div style={{ width: 184, height: 68, display: "flex", flexDirection: "column" }}>
+        <AgentsRegion store={app.agentSessions!} shell={app} />
+      </div>,
+    );
+    const heading = region().getByRole("heading", { level: 2 }).element();
+    const top = heading.getBoundingClientRect().top;
+    expect(
+      getComputedStyle(region().getByText("Agents", { exact: true }).element()).fontFamily,
+    ).toContain("Mono");
+    const row = region().getByRole("listitem");
+    await expect.element(row).toBeInTheDocument();
+    row.element().scrollIntoView({ block: "end" });
+    expect(row.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      region().element().getBoundingClientRect().bottom,
+    );
+    expect(heading.getBoundingClientRect().top).toBe(top);
+  });
+
   it("renders the non-empty groups in order and hides the empty ones", async () => {
     const { app, agents } = await setup();
     agents.trackHooks(null);

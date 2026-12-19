@@ -1063,7 +1063,7 @@ function Item({
         onKeyDown(event);
       }}
       className={cx(
-        "group relative flex shrink-0 cursor-default items-center gap-2 rounded-md pr-1 outline-none select-none",
+        "group relative flex shrink-0 cursor-default items-center gap-2 rounded-md pr-1 outline-none select-none pointer-coarse:gap-0.5",
         "hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         // One fill at a time, as the reference does: an open project lets
         // its current tab carry the selection.
@@ -1101,7 +1101,7 @@ function Item({
       ))}
       {children}
       {(menu || rowActions || trailing) && (
-        <span className="ml-auto flex max-w-[50%] min-w-0 items-center self-stretch">
+        <span className="ml-auto flex shrink-0 items-center self-stretch">
           {(menu || rowActions) && (
             <RowActions>
               {rowActions}
@@ -1300,18 +1300,23 @@ function HostRow({
       ) : (
         <OsMark host={host} localOs={localOs} systems={systems} />
       )}
-      <span className="min-w-0 truncate font-normal text-foreground" data-tip={hostTip(host)}>
-        {label}
-      </span>
-      {tag && (
+      <span className="flex min-w-0 items-center gap-2 pointer-coarse:flex-col pointer-coarse:items-start pointer-coarse:gap-0">
         <span
-          className="tm-host-tag"
-          data-color={tag.color}
-          data-tip={host.prod ? "Production host" : "Host tag"}
+          className="max-w-full min-w-0 truncate font-normal text-foreground"
+          data-tip={hostTip(host)}
         >
-          {tag.label}
+          {label}
         </span>
-      )}
+        {tag && (
+          <span
+            className="tm-host-tag max-w-full truncate"
+            data-color={tag.color}
+            data-tip={host.prod ? "Production host" : "Host tag"}
+          >
+            {tag.label}
+          </span>
+        )}
+      </span>
     </Item>
   );
 }

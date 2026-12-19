@@ -40,7 +40,7 @@ export function RegionHead({
           aria-label={label}
           aria-describedby={count !== undefined || badge ? detailId : undefined}
           onClick={onToggle}
-          className="flex h-6 min-w-0 flex-1 items-center gap-1 rounded-[4px] px-1 text-left text-xs font-semibold tracking-[0.06em] text-faint uppercase hover:text-muted"
+          className="flex h-6 min-w-0 flex-1 items-center gap-1 rounded-(--tm-radius-sm) px-1 text-left text-xs font-semibold tracking-[0.06em] text-faint uppercase hover:text-muted"
         >
           <ChevronRight
             aria-hidden
@@ -49,10 +49,12 @@ export function RegionHead({
               open && "rotate-90",
             )}
           />
-          <span className="truncate">{label}</span>
+          <span className="truncate font-mono">{label}</span>
           <span id={detailId} className="flex min-w-0 flex-1 items-center">
             {count !== undefined && (
-              <span className="ml-1 font-normal tracking-normal tabular-nums">{count}</span>
+              <span className="ml-1 font-mono font-normal tracking-normal tabular-nums">
+                {count}
+              </span>
             )}
             {badge}
           </span>
