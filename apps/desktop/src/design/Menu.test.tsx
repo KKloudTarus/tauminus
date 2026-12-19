@@ -64,7 +64,7 @@ describe("Menu", () => {
     const screen = await render(
       <Custom
         items={[
-          { label: "Close", kbd: "Ctrl+Shift+W", run: vi.fn() },
+          { label: "Close", kbd: "Ctrl+Shift+W", run: vi.fn<() => void>() },
           { label: "Locate opened file", reason: "Open a project file before locating it" },
         ]}
       />,
