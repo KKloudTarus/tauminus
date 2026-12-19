@@ -352,9 +352,13 @@ test.describe("saved hosts", () => {
     await expect(frame(page).focusedPane).toHaveAttribute("data-prod-host", "true");
     const strip = frame(page).tab({ name: "db", exact: true });
     await expect(strip).toBeVisible();
-    // The strip's tab says prod too, by text and by name.
+    // The tab marks production visually and announces it to assistive technology.
     await expect(strip).toHaveAccessibleDescription("Production host");
-    await expect(strip.getByText("prod", { exact: true })).toBeVisible();
+    const tabWrap = strip.locator("xpath=..");
+    await expect(tabWrap).toHaveAttribute("data-prod-host", "true");
+    const tabLine = tabWrap.locator(".bg-prod");
+    await expect(tabLine).toBeVisible();
+    expect((await tabLine.boundingBox())?.height).toBe(2);
     // The work area's 2 px line marks production; no pane gets a frame.
     const line = page.getByTestId("prod-line");
     await expect(line).toBeVisible();
