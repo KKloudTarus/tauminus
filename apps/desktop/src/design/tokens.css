@@ -19,7 +19,7 @@
   --tm-rail: oklch(0.965 0.004 250);
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
-  --tm-dialog-surface: oklch(0.97 0.001 250);
+  --tm-dialog-surface: oklch(0.9688 0.0006 250);
   --tm-select: oklch(0.94 0.0168 255);
   --tm-select-text: oklch(0.4328 0.11 254.84);
   --tm-tab-active: var(--tm-pane);
@@ -147,7 +147,7 @@
     --tm-rail: oklch(0.165 0 0);
     --tm-pane: oklch(0.18 0 0);
     --tm-elev: oklch(0.225 0 0);
-    --tm-dialog-surface: oklch(0.248 0 0);
+    --tm-dialog-surface: oklch(0.24615 0 0);
     --tm-select: oklch(0.255 0 0);
     --tm-select-text: var(--tm-text);
     --tm-tab-active: color-mix(in oklab, var(--tm-text) 4%, var(--tm-pane));
@@ -274,7 +274,7 @@
   --tm-rail: oklch(0.165 0 0);
   --tm-pane: oklch(0.18 0 0);
   --tm-elev: oklch(0.225 0 0);
-  --tm-dialog-surface: oklch(0.248 0 0);
+  --tm-dialog-surface: oklch(0.24615 0 0);
   --tm-select: oklch(0.255 0 0);
   --tm-select-text: var(--tm-text);
   --tm-tab-active: color-mix(in oklab, var(--tm-text) 4%, var(--tm-pane));
@@ -400,7 +400,7 @@
   --tm-rail: oklch(0.965 0.004 250);
   --tm-pane: oklch(1 0 0);
   --tm-elev: oklch(1 0 0);
-  --tm-dialog-surface: oklch(0.97 0.001 250);
+  --tm-dialog-surface: oklch(0.9688 0.0006 250);
   --tm-select: oklch(0.94 0.0168 255);
   --tm-select-text: oklch(0.4328 0.11 254.84);
   --tm-tab-active: var(--tm-pane);

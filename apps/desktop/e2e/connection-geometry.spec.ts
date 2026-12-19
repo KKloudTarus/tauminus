@@ -117,6 +117,13 @@ for (const theme of ["light", "dark"] as const) {
       await expect(folder).toBeFocused();
       await settle(dialog);
       const name = dialog.getByRole("textbox", { name: "Name", exact: true });
+      const list = dialog.getByRole("listbox");
+      await expect(list).toBeVisible();
+      const surface = await dialog.evaluate((node) => getComputedStyle(node).backgroundColor);
+      await expect(list).toHaveCSS("background-color", surface);
+      expect(
+        await list.evaluate((node) => getComputedStyle(node.parentElement!).backgroundColor),
+      ).not.toBe(surface);
       const before = await name.boundingBox();
       expect(before?.y).toBeCloseTo(646.36, 0);
       await folder.fill("relative");

@@ -299,7 +299,7 @@
 }
 
 .tm-folder-picker {
-  background: var(--tm-field-bg);
+  background: var(--tm-dialog-surface);
   border-radius: var(--tm-field-radius);
   height: 204px;
   overflow-y: auto;

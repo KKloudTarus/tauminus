@@ -835,7 +835,7 @@
     --tm-dlg-w: 540px;
   }
   .tm-size-lg,
-  .tm-form-dialog {
+  .tm-connection-dialog {
     background: var(--tm-dialog-surface);
   }
   .tm-size-lg {
