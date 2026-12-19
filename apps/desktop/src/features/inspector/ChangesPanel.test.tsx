@@ -9,6 +9,7 @@ import type { GitCommitView } from "@/ipc/git.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
+import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { ChangesPanel } from "./ChangesPanel.tsx";
 const stable = () => {};
 async function setup(
@@ -81,6 +82,29 @@ it("restores commit choices and PR edits only for the same checkout after remoun
   await expect.element(description).toHaveValue("Edited PR");
 });
 
+it("explains a missing upstream on keyboard focus when Commit is available", async () => {
+  const git = await resolved();
+  const status = await git.status("p", "manual");
+  vi.spyOn(git, "status").mockResolvedValue({
+    ...status,
+    branch: { ...status.branch, upstream: null },
+  });
+  await render(<TooltipLayer />);
+  const { view } = await setup(git);
+  await view.getByRole("textbox").fill("Ready");
+  const commit = view.getByRole("button", { name: "Commit", exact: true });
+  const push = view.getByRole("button", { name: /Commit and Push/u });
+  await expect.element(commit).toBeEnabled();
+  commit.element().focus();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(push).toHaveFocus();
+  await expect.element(push).toHaveAccessibleDescription(/has no upstream branch/u);
+  const tip = page.getByRole("tooltip");
+  await expect.element(tip).toBeVisible();
+  expect(tip.element().textContent).toContain("has no upstream branch");
+  expect(push.element().hasAttribute("title")).toBe(false);
+});
+
 it("never retries an uncertain write on stale status or another checkout", async () => {
   const git = await resolved();
   const current = await git.status("p", "manual");
@@ -107,6 +131,11 @@ it("never retries an uncertain write on stale status or another checkout", async
   await changed.view.unmount();
   await setup(git);
   await expect.element(retry).toBeEnabled();
+  await expect.element(box("README.md")).toBeChecked();
+  item("README.md").element().focus();
+  await userEvent.keyboard(" ");
+  await expect.element(box("README.md")).toBeChecked();
+  await expect.element(box("README.md")).toBeDisabled();
   expect(commit).toHaveBeenCalledTimes(1);
 });
 
@@ -526,7 +555,8 @@ it("follows the focused file across chunks on refresh without stealing focus", a
 });
 
 it("keeps a tab stop before first focus and preserves focus while scrolling a large list", async () => {
-  const { git } = await largeList();  const { view, open } = await setup(git, {
+  const { git } = await largeList();
+  const { view, open } = await setup(git, {
     wrapper: ({ children }) => (
       <div className="inspector-panel" style={{ height: 260 }}>
         {children}
@@ -959,6 +989,7 @@ it.each(["Commit", "Amend"])(
     await view.getByRole("textbox").fill("First attempt");
     await button.click();
     await expect.element(view.getByRole("alert")).toHaveTextContent("Commit timed out");
+    await expect.element(box("b.txt")).toBeDisabled();
     await retry.click();
     await expect.element(view.getByRole("alert")).toHaveTextContent("Commit definitely refused");
     await expect.element(retry).not.toBeInTheDocument();

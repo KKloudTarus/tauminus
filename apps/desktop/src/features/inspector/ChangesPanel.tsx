@@ -339,8 +339,9 @@ export function ChangesPanel({
     : "";
   const noAmend = stagedNameReason || (status ? amendReason(status.branch) : "");
   const amending = amend && !noAmend;
+  const pendingReason = submission ? "Resolve the previous commit first" : "";
   const commitReason =
-    (submission && "Resolve the previous commit first") ||
+    pendingReason ||
     stagedNameReason ||
     (!included && !amending
       ? "Select at least one file to commit"
@@ -370,7 +371,7 @@ export function ChangesPanel({
   const current = rows[currentIndex];
   const shownFile = current?.kind === "file" ? current.change : undefined;
   const target = rollbackTarget(current);
-  const noRollback = target.reason || rollbackReason(target.items);
+  const noRollback = pendingReason || target.reason || rollbackReason(target.items);
   const run = async (action: () => Promise<void>, refreshAfter = true) => {
     if (mutation.current || locked) return;
     mutation.current = true;
@@ -558,7 +559,7 @@ export function ChangesPanel({
   };
   const check = (r: ChangeRow) => {
     const items = r.items.filter(includable);
-    if (!items.length || locked) return;
+    if (!items.length || locked || submission) return;
     const on =
       (r.kind === "file"
         ? fileCheck(r.change!, picked, index)
@@ -598,7 +599,7 @@ export function ChangesPanel({
   const menuItems = (r: ChangeRow): MenuEntry[] => {
     const c = r.change;
     const back = rollbackTarget(r);
-    const why = back.reason || rollbackReason(back.items);
+    const why = pendingReason || back.reason || rollbackReason(back.items);
     const inTree = c ? treePath(c.path) : undefined;
     return [
       ...(c
@@ -777,7 +778,6 @@ export function ChangesPanel({
               variant="primary"
               size="sm"
               disabled={locked || !!commitReason}
-              title={commitReason}
               aria-describedby={commitReason ? whyId : undefined}
               aria-keyshortcuts="Control+Enter"
               onClick={commit}
@@ -787,7 +787,8 @@ export function ChangesPanel({
             <Button
               size="sm"
               disabled={locked || !!noCommitPush}
-              title={noCommitPush}
+              aria-describedby={commitReason ? whyId : undefined}
+              reason={commitReason ? "" : noCommitPush}
               onClick={() => requestPush(true)}
             >
               Commit and Push…
@@ -946,8 +947,8 @@ export function ChangesPanel({
                           ref={(el) => {
                             if (el) el.indeterminate = state === "mixed";
                           }}
-                          disabled={!can || locked}
-                          title={why}
+                          disabled={!can || locked || !!submission}
+                          title={pendingReason || why}
                           aria-label={`Include ${r.label} in the commit`}
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => e.stopPropagation()}
