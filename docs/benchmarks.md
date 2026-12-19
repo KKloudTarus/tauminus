@@ -71,6 +71,64 @@ harness setup and timing windows below.
   block the batch. Publish the cause before repeating a whole invalid batch.
   Retain every genuine budget failure, including inherited failures.
 
+### Split drag traces
+
+The [split analyzer](../ci/bench_resize.mjs) generates inputs and reduces
+observations from one native run. Node 24 runs it outside the app bundle.
+The OS input driver and presented-frame capture are still required. Without
+those artifacts the workload remains blocked.
+
+```sh
+node --test ci/bench_resize.test.mjs
+node ci/bench_resize.mjs nested-horizontal > path.json
+node ci/bench_resize.mjs nested-horizontal trace.json > resize.json
+```
+
+Repeat for `nested-vertical`, `four-horizontal` and `four-vertical`. Use
+the label in the path to find the central `Separator` in
+[PaneTree](../apps/desktop/src/features/workspace/PaneTree.tsx). Horizontal
+means moving along x, so the separator itself is vertical. The 4 px gap
+is transparent. Track its edges between adjacent pane surfaces. Inject
+OS pointer input relative to the original center, retaining the offset
+between drags. Keep the same four sessions under the mixed workload.
+
+Follow the [synthetic fixture](../ci/bench_resize.test.mjs) for the JSON
+shape. Keep the raw native trace at `artifact` with the mixed-load report.
+Verify the declared layout, handle, ordered session IDs and complete mixed
+checks against those artifacts. Before the timed series drag and cancel,
+verify capture release and test a subsequent drag. Reset the starting
+geometry. Record actual outcomes for both cancellation flags.
+
+For each drag use a single monotonic clock in milliseconds from pointer
+down. Record actual injected events in `inputs`. Reject events outside
+their nearest 60 Hz slot. In `frames` include every distinct presented
+app frame through final fit, with its timestamp `at`. Use compositor
+presentation evidence correlated with the visible pane edges and terminal
+content. Animation callbacks, DOM rectangles and xterm render callbacks
+alone cannot establish presentation. Keep uncorrelatable traces blocked.
+
+- `moves` lists the number of injected moves represented by each delivered
+  pointer move since the previous frame. A single ordinary event gives
+  `[1]`, one event containing three inputs gives `[3]`.
+- `divider` and `repaint` are independent cumulative input indices, starting
+  at zero. Record the latest move visibly reflected by the divider and
+  by all affected terminals respectively. Retain the previous index during
+  unrelated redraws. A jump charges all covered inputs to that presentation.
+- `fitAt` is the earliest time at or after release when the final layout is
+  presented and all four terminal and PTY sizes agree with measured pane
+  capacity. In `panes` record session identity and [columns, rows] separately
+  for expected capacity, visible grid and independently observed PTY size.
+  [The controller](../apps/desktop/src/features/terminal/controller.ts)
+  schedules fitting and sends resize requests asynchronously. A request
+  cannot prove that the PTY accepted it.
+
+Keep raw inputs, delivered counts, coalescing and timings. Frame intervals
+include the initial delay and any tail to final fit. Sum the largest of
+gap losses, empty slots and elapsed frame deficit for each drag and divide
+by total complete 60 Hz slots. A drop percentage of 5 or above fails.
+Use the returned `values` in the matching parity workload only after
+checking the original capture and input records.
+
 ### Comparing the evidence
 
 Store raw reports, traces, commands and logs under
