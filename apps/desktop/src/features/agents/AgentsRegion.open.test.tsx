@@ -1202,8 +1202,7 @@ describe("opening a plain agent's row", () => {
 
     app.workspace.renameTab(shell.id, "Shell work");
     await page.getByRole("tab", { name: "Shell work", exact: true }).click();
-    await page.getByRole("button", { name: "More actions for claude" }).click();
-    await page.getByRole("menuitem", { name: "Split and Move Right" }).click();
+    expect(app.workspace.mergeTab(agentTab, shell.id, "row").ok).toBe(true);
     await expect.poll(() => app.workspace.activeTab!.id).toBe(shell.id);
     app.workspace.focusPane(shell.focused);
     expect(app.commands.run("pane.close").status).toBe("ran");

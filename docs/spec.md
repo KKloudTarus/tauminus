@@ -583,9 +583,8 @@ own message and action.
 - The tab menu starts with Close, Close Other Tabs, Close All Tabs and
   Close Tabs to the Left or Right. Bulk closes skip pinned tabs.
   **Copy Path/Reference…** offers working directory, host and path,
-  session name and tab name. Split Right and Split Down each have a
-  Split and Move action that joins the panes to the active tab without
-  ending a session. Maximize Pane (or Restore Panes) and Close Pane
+  session name and tab name. Split Right and Split Down create a pane
+  in the chosen tab. The menu does not merge tabs. Maximize Pane (or Restore Panes) and Close Pane
   follow in the same group. Pin Tab or Unpin Tab, Rename Tab and Rename
   Pane form one group. Pinned tabs come first and have no Close button.
   **Session** offers Share Session Preview, Session Info, recording and

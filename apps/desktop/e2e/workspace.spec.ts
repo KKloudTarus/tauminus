@@ -158,13 +158,15 @@ test("keeps the first click on an unfocused pane control when the tab mixes a sh
   page,
 }) => {
   const ui = frame(page);
-  const shell = ui.pane(await ui.focusedPaneId());
   const hint = page.getByRole("region", { name: "Getting started" });
   await expect(hint).toBeVisible();
-  await typeIn(page, "echo still-here");
   const agent = await launchOpenCode(page);
-  await ui.tab({ name: "Terminal", exact: true }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Split and Move Right" }).click();
+  await ui.inputOf(agent).press("Control+Shift+D");
+  await expect(ui.panes).toHaveCount(2);
+  const shell = ui.pane(await ui.focusedPaneId());
+  await expect(ui.screenOf(shell)).toContainText("$");
+  await typeIn(page, "echo still-here");
+  await expect(ui.screenOf(shell)).toContainText("still-here");
   await expect(shell).toHaveAttribute("data-focused", "true");
   await agent.hover();
   await agent.getByRole("button", { name: "Maximize pane" }).click();
@@ -435,9 +437,7 @@ test("opens the tab menu from the keyboard, and opens the local sharing preview"
     /Close Tabs to the Right/u,
     /Copy Path\/Reference…/u,
     /Split Right/u,
-    /Split and Move Right/u,
     /Split Down/u,
-    /Split and Move Down/u,
     /Maximize Pane/u,
     /Close Pane/u,
     /Pin Tab/u,

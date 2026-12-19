@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactElement, useRef, useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import {
-  ArrowDown,
-  ArrowRight,
   CapturesMark,
   Copy,
   Info,
@@ -24,13 +22,7 @@ import type { Workbench } from "@/app/workbench.ts";
 
 import { isRelocatedAgentPane, paneAgent } from "@/features/agents/pane-agent.ts";
 import { cancelAgentAction, cancelReason } from "@/features/agents/cancel-action.tsx";
-import {
-  HOME_PROJECT,
-  MAX_TAB_NAME_BYTES,
-  mergeReason,
-  splitReason,
-  type Tab,
-} from "./workspace.ts";
+import { HOME_PROJECT, MAX_TAB_NAME_BYTES, splitReason, type Tab } from "./workspace.ts";
 
 /** Why Share session is unavailable (D23). */
 export const NO_RELAY = "Sharing needs a relay, which this build does not have";
@@ -158,26 +150,6 @@ export function tabActions(
       }),
     };
   };
-  // Split and Move: this tab's panes join the active tab of its strip.
-  const active = shell.workspace.activeTab;
-  const target = active && shell.workspace.groupKey(active) === group ? active : undefined;
-  const moveEntry = (label: string, icon: ReactElement, direction: "row" | "column") => {
-    const why = mergeReason(tab, target, (t) => shell.workspace.specOf(t.focused));
-    return why || !target
-      ? { label, icon, reason: why ?? "No active tab in this project" }
-      : {
-          label,
-          icon,
-          run: () => {
-            const done = shell.workspace.mergeTab(tab.id, target.id, direction);
-            if (!done.ok) shell.toast(done.reason);
-            else
-              shell.toast(
-                `Moved ${shell.tabNames.nameOf(tab.id) || "Terminal"} into ${shell.tabNames.nameOf(target.id) || "Terminal"}`,
-              );
-          },
-        };
-  };
   const recording = shell.workspace.terminal(tab.focused)?.getRecording();
   const sessionItems: MenuEntry[] = [
     {
@@ -254,14 +226,12 @@ export function tabActions(
       ...withShortcut(chord("pane.splitRight")),
       ...splitEntry("pane.splitRight"),
     },
-    moveEntry("Split and Move Right", <ArrowRight />, "row"),
     {
       label: "Split Down",
       icon: <SplitDown />,
       ...withShortcut(chord("pane.splitDown")),
       ...splitEntry("pane.splitDown"),
     },
-    moveEntry("Split and Move Down", <ArrowDown />, "column"),
   );
   if (session) {
     items.push(

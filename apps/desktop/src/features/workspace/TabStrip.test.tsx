@@ -581,9 +581,7 @@ describe("TabStrip", () => {
       "Close Tabs to the Right",
       "Copy Path/Reference…",
       "Split Right",
-      "Split and Move Right",
       "Split Down",
-      "Split and Move Down",
       "Maximize Pane",
       "Close Pane",
       "Pin Tab",
@@ -595,8 +593,8 @@ describe("TabStrip", () => {
       .element(menu.getByRole("menuitem", { name: /Maximize Pane/u }))
       .toHaveAttribute("aria-disabled", "true");
     await expect
-      .element(menu.getByRole("menuitem", { name: /Split and Move Right/u }))
-      .toHaveAttribute("data-reason", "Already the active tab");
+      .element(menu.getByRole("menuitem", { name: /Split and Move/u }))
+      .not.toBeInTheDocument();
     await userEvent.keyboard("{Escape}");
     await expect.element(menu).not.toBeInTheDocument();
     expect(document.activeElement).toBe(tabEl(a!));
@@ -654,7 +652,7 @@ describe("TabStrip", () => {
     expect(app.workspace.getSnapshot().tabs[0]?.pinned).toBeUndefined();
   });
 
-  it("moves a tab's panes into the active tab with Split and Move Right", async () => {
+  it("omits move actions on inactive tabs and preserves the sessions in a joined layout", async () => {
     const { app, home } = await setup();
     const [a, b] = open(app, home, 2);
     app.workspace.renameTab(a!, "one");
@@ -662,7 +660,12 @@ describe("TabStrip", () => {
     await show(app, WIDE);
     const moved = app.workspace.getSnapshot().tabs[0]!.focused;
     await strip().getByRole("button", { name: "More actions for one" }).click();
-    await page.getByRole("menuitem", { name: "Split and Move Right" }).click();
+    await expect
+      .element(page.getByRole("menuitem", { name: /Split and Move/u }))
+      .not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(tabIds(app)).toEqual([a, b]);
+    expect(app.workspace.mergeTab(a!, b!, "row").ok).toBe(true);
     await expect.poll(() => tabIds(app)).toEqual([b]);
     const root = app.workspace.activeTab!.root;
     expect(root.kind === "split" && root.direction).toBe("row");
