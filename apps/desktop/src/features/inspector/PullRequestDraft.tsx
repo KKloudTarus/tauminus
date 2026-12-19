@@ -53,7 +53,11 @@ export function PullRequestDraft({
     }
   };
   return (
-    <fieldset disabled={disabled} aria-label="Pull request draft" className="tm-pr-draft">
+    <fieldset
+      disabled={disabled}
+      aria-label="Pull request draft"
+      className="tm-pr-draft tm-form-actions"
+    >
       <Button
         variant="ghost"
         size="sm"
@@ -69,6 +73,7 @@ export function PullRequestDraft({
             {(control) => (
               <TextInput
                 {...control}
+                className="font-mono"
                 value={base}
                 placeholder="main or refs/remotes/origin/main"
                 disabled={pending || text !== undefined}

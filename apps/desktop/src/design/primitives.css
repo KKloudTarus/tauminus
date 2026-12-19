@@ -186,11 +186,29 @@
     border-color: transparent;
     color: var(--tm-muted);
   }
-  :where(.tm-dialog) .tm-btn:where(:not(.tm-btn-sm)) {
+  :where(.tm-form-actions) .tm-btn-sm {
+    min-height: var(--tm-header-height);
+    height: auto;
+    white-space: normal;
+    line-height: 1.4;
+    border-radius: var(--tm-field-radius);
+    font-size: var(--tm-fs-sm);
+  }
+  :where(.tm-form-actions) .tm-btn[aria-expanded] {
+    color: var(--tm-text);
+  }
+  :where(.tm-form-actions) .tm-btn[aria-expanded] .tm-btn-text {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    justify-content: space-between;
+  }
+  :where(.tm-dialog, .tm-form-actions) .tm-btn:where(:not(.tm-btn-sm)) {
     height: var(--tm-field-h);
     border-radius: var(--tm-popover-radius);
   }
-  .tm-dialog .tm-btn:where(:not(.tm-btn-primary, .tm-btn-danger, .tm-btn-ghost, :hover, :active)) {
+  :is(.tm-dialog, .tm-form-actions)
+    .tm-btn:where(:not(.tm-btn-primary, .tm-btn-danger, .tm-btn-ghost, :hover, :active)) {
     background: var(--tm-field-bg);
     border-color: transparent;
   }
@@ -318,6 +336,13 @@
     color: var(--tm-muted);
     font-size: var(--tm-fs-xs);
     font-weight: 500;
+  }
+  .tm-form-actions .tm-field {
+    gap: 5px;
+  }
+  .tm-form-actions .tm-field-label {
+    font-size: var(--tm-fs-sm);
+    color: var(--tm-text);
   }
   .tm-field-hint {
     margin: 0;
@@ -1060,13 +1085,18 @@
       border-color var(--tm-dur-fast) var(--tm-ease);
   }
   .tm-checkbox {
+    width: 18px;
+    height: 18px;
     border-radius: var(--tm-radius-sm);
   }
   .tm-radio {
     border-radius: 50%;
   }
   .tm-checkbox:checked,
-  .tm-checkbox:indeterminate,
+  .tm-checkbox:indeterminate {
+    background: var(--tm-check-fill);
+    border-color: var(--tm-check-fill);
+  }
   .tm-radio:checked {
     background: var(--tm-primary);
     border-color: var(--tm-primary);
@@ -1074,22 +1104,22 @@
   .tm-checkbox:checked::after {
     content: "";
     position: absolute;
-    left: 4px;
-    top: 1px;
+    left: 5px;
+    top: 2px;
     width: 4px;
     height: 8px;
-    border: solid var(--tm-on-primary);
+    border: solid var(--tm-check-mark);
     border-width: 0 2px 2px 0;
     transform: rotate(45deg);
   }
   .tm-checkbox:indeterminate::after {
     content: "";
     position: absolute;
-    left: 3px;
-    top: 6px;
+    left: 4px;
+    top: 7px;
     width: 8px;
     height: 2px;
-    background: var(--tm-on-primary);
+    background: var(--tm-check-mark);
   }
   .tm-radio:checked::after {
     content: "";

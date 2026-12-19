@@ -124,6 +124,15 @@ describe("Checkbox and Radio", () => {
     await expect.element(box).toBeChecked();
     const all = html(screen.getByRole("checkbox", { name: "All" }).element());
     expect(all instanceof HTMLInputElement && all.indeterminate).toBe(true);
+    for (const theme of THEMES) {
+      setTheme(theme);
+      for (const control of [box.element(), all]) {
+        const style = getComputedStyle(control);
+        expect(style.width).toBe("18px");
+        const token = theme === "dark" ? "--tm-text" : "--tm-primary";
+        expect(style.getPropertyValue("--tm-check-fill")).toBe(style.getPropertyValue(token));
+      }
+    }
   });
 
   it("moves a radio group with the arrow keys", async () => {

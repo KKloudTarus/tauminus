@@ -25,6 +25,18 @@ test("opens a project diff from Changes without launching another terminal", asy
   const changesTab = inspector.getByRole("tab", { name: "Changes" });
   await expect(changesTab).toHaveCSS("border-radius", "7px");
   await changesTab.click();
+  const disclosure = inspector.getByRole("button", { name: "Draft pull request" });
+  await expect(disclosure).toHaveCSS("height", "32px");
+  await disclosure.press("Enter");
+  const centers = await disclosure.evaluate((button) =>
+    [...button.querySelectorAll("svg")].map((icon) => {
+      const rect = icon.getBoundingClientRect();
+      return rect.y + rect.height / 2;
+    }),
+  );
+  expect(centers).toHaveLength(2);
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
+  await disclosure.press("Enter");
   // Unversioned Files starts closed; a box includes a file without staging it.
   const changes = inspector.getByRole("tree", { name: "Changes" });
   await changes.getByRole("treeitem", { name: /^Unversioned Files,/u }).dblclick();
@@ -32,6 +44,11 @@ test("opens a project diff from Changes without launching another terminal", asy
     name: "Include new notes.txt in the commit",
     exact: true,
   });
+  await expect(notes).toHaveCSS("width", "18px");
+  await expect(changes.getByRole("treeitem", { name: /^new notes.txt,/u })).toHaveCSS(
+    "height",
+    "28px",
+  );
   await notes.click();
   await expect(notes).toBeChecked();
   await inspector.getByTitle("new notes.txt", { exact: true }).dblclick();

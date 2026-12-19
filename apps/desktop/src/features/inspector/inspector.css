@@ -22,7 +22,8 @@
 }
 /* Project services, after the reference's Ports panel: a quiet title row,
    an empty state, one block per service, and a full-width Add forward. */
-.inspector-ports {
+.inspector-ports.inspector-note {
+  padding-top: 14px;
   overflow-wrap: anywhere;
 }
 .inspector-ports .ports-title {
@@ -33,11 +34,18 @@
   font-size: var(--tm-fs-xs);
 }
 .inspector-ports .ports-title h3 {
-  font: inherit;
+  font-size: var(--tm-fs-md);
+  font-weight: 500;
+  color: var(--tm-text);
   margin: 0;
 }
 .inspector-ports .ports-empty {
-  padding: 28px 6px 10px;
+  padding: 32px 0 3px;
+  max-width: 170px;
+  margin-inline: auto;
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.6;
   color: var(--tm-muted);
   font-size: var(--tm-fs-sm);
 }
@@ -45,7 +53,9 @@
   display: block;
   margin-bottom: 4px;
   color: var(--tm-text);
+  font-size: var(--tm-fs-lg);
   font-weight: 500;
+  line-height: 1.5;
 }
 .inspector-ports ul {
   list-style: none;
@@ -104,7 +114,7 @@
   justify-content: center;
 }
 .inspector-ports .ports-wide + .ports-wide {
-  margin-top: 8px;
+  margin-top: var(--tm-space-1);
 }
 .inspector-ports ul[aria-label="Listening ports"] li {
   display: flex;
@@ -514,8 +524,7 @@ output.inspector-note {
   display: flex;
   align-items: center;
   gap: 1px;
-  min-height: 36px;
-  padding: 6px 8px 6px 6px;
+  padding: 9px 10px;
   flex-shrink: 0;
   min-width: 0;
 }
@@ -615,15 +624,22 @@ output.inspector-note {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  min-height: 28px;
   min-width: 0;
-  padding-right: 8px;
+  padding-right: var(--tm-space-3);
+  border-radius: var(--tm-row-radius);
   font-size: 13px;
   color: var(--tm-text2);
   white-space: nowrap;
   cursor: default;
   user-select: none;
   outline: none;
+}
+.change-row.k-group {
+  min-height: var(--tm-header-height);
+}
+.change-group-name + .change-meta {
+  text-align: right;
 }
 .change-row:hover {
   background: var(--tm-hover);
@@ -654,11 +670,6 @@ output.inspector-note {
 }
 .change-chevron svg.open {
   transform: rotate(90deg);
-}
-.change-row input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
 }
 .change-row > svg {
   width: 16px;
@@ -696,7 +707,7 @@ output.inspector-note {
 .changes-commit {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   padding: 0 10px 10px;
   flex-shrink: 0;
 }
@@ -711,6 +722,7 @@ output.inspector-note {
   color: var(--tm-muted);
 }
 .changes-commit-meta {
+  font-size: var(--tm-fs-xs);
   margin-left: auto;
   overflow: hidden;
   color: var(--tm-dim);

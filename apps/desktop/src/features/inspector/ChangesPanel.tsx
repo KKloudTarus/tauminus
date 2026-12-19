@@ -756,7 +756,7 @@ export function ChangesPanel({
               onClick={draft}
             />
           </div>
-          <span className="changes-commit-actions">
+          <span className="changes-commit-actions tm-form-actions">
             <Button
               variant="primary"
               size="sm"
@@ -855,7 +855,7 @@ export function ChangesPanel({
                 <WindowedRows
                   rows={rows}
                   scroller={scroller}
-                  estimatedRowHeight={24}
+                  estimatedRowHeight={28}
                   {...(currentIndex >= 0 && { activeIndex: currentIndex })}
                   renderRow={(r) => {
                     const i = rows.indexOf(r);
