@@ -10,6 +10,7 @@ import { IconButton } from "./Button.tsx";
 import { Dialog } from "./Dialog.tsx";
 import { More } from "./icons.tsx";
 import { Menu, type MenuEntry, useMenu } from "./Menu.tsx";
+import { TooltipLayer } from "./Tooltip.tsx";
 import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
 
 afterEach(resetTheme);
@@ -297,10 +298,12 @@ function Custom({
   items,
   head,
   focusDisabled,
+  disabledReason = "inline",
 }: {
   items: MenuEntry[];
   head?: ReactNode;
   focusDisabled?: boolean;
+  disabledReason?: "inline" | "tooltip";
 }) {
   const m = useMenu();
   return (
@@ -318,6 +321,7 @@ function Custom({
           onClose={m.close}
           opener={m.at.opener}
           head={head}
+          disabledReason={disabledReason}
           {...(focusDisabled === undefined ? {} : { focusDisabled })}
         />
       ) : null}
@@ -326,6 +330,37 @@ function Custom({
 }
 
 describe("Menu keyboard and reasons", () => {
+  it("explains compact actions on focus without moving their shortcuts or closing on Escape", async () => {
+    const screen = await render(
+      <>
+        <TooltipLayer />
+        <Custom
+          disabledReason="tooltip"
+          items={[
+            { label: "Copy", run: () => {} },
+            { label: "Paste", reason: "The clipboard is empty", kbd: "Ctrl+V" },
+          ]}
+        />
+      </>,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await settled(menu());
+    await userEvent.keyboard("{ArrowDown}");
+    const paste = screen.getByRole("menuitem", { name: "Paste" });
+    await expect.element(paste).toHaveAccessibleDescription("The clipboard is empty Ctrl+V");
+    expect(paste.element().clientHeight).toBe(26);
+    expect(paste.element().querySelector("kbd")?.textContent).toBe("Ctrl+V");
+    const tip = screen.getByRole("tooltip");
+    await expect.element(tip).toHaveTextContent("Paste. The clipboard is empty");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(tip).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(paste.element());
+    await userEvent.keyboard("{Enter}");
+    expect(menu()).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(menu()).toBeNull();
+  });
+
   it("returns from a submenu to the right trigger before dismissing the menu", async () => {
     const screen = await render(
       <Custom

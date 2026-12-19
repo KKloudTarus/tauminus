@@ -649,6 +649,7 @@ function TabItem({
           x={menu.at.x}
           y={menu.at.y}
           compact
+          disabledReason="tooltip"
           label={`Actions for ${name}`}
           items={tabActions(shell, keymap, tab, maximized, onRename, menuAgent, cancelUnavailable, {
             includeCopy: true,

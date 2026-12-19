@@ -43,6 +43,8 @@ for (const width of [200, 248, 360]) {
     await actions.getByRole("button", { name: "Project folder actions" }).tap();
     await expect(page.getByRole("menuitem", { name: "Hide hidden files" })).toBeVisible();
     await expect(page.getByRole("menu", { name: "Project folder actions" })).toBeVisible();
+    const locate = page.getByRole("menuitem", { name: "Locate opened file" });
+    await expect(locate.getByText("No file is open")).toBeVisible();
   });
 }
 

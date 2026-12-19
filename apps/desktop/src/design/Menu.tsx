@@ -30,7 +30,7 @@ export interface MenuItem {
   expanded?: boolean;
   /** An independent checkbox that stays open while the user picks a command. */
   toggled?: boolean;
-  /** Why the item is unavailable. Shown beside the label, together with `hint`. */
+  /** Why the item is unavailable. Announced separately from the label and shortcut. */
   reason?: string;
   danger?: boolean;
   /** Text at the right edge. */
@@ -54,6 +54,8 @@ export type MenuEntry = MenuItem | MenuHeading | "sep";
 export interface MenuProps {
   id?: string;
   focusDisabled?: boolean;
+  /** Tooltip reasons require keyboard stops. Touch devices always show the reason inline. */
+  disabledReason?: "inline" | "tooltip";
   compact?: boolean;
   x: number;
   y: number;
@@ -103,6 +105,7 @@ export function Menu({
   opener,
   refocusOnOutside = false,
   focusDisabled = false,
+  disabledReason = "inline",
   head,
   description,
   align = "start",
@@ -110,7 +113,11 @@ export function Menu({
   const ref = useRef<HTMLDivElement>(null);
   const lastAnchor = useRef<{ x: number; y: number }>(undefined);
   const baseId = useId();
-  const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
+  const explainOnFocus =
+    disabledReason === "tooltip" &&
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
+    !window.matchMedia("(any-pointer: coarse)").matches;
+  const focusable = focusDisabled || explainOnFocus ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
   // Resolve each level against fresh props so agent activity, availability
   // and callbacks remain live while a submenu is open.
   const [trail, setTrail] = useState<string[]>([]);
@@ -256,6 +263,7 @@ export function Menu({
         )}
         tabIndex={-1}
         data-reason={it.reason}
+        data-reason-tip={reason && explainOnFocus ? "" : undefined}
         onClick={() => {
           if (off) return;
           if (it.submenu) {
@@ -270,9 +278,14 @@ export function Menu({
         <span id={`${baseId}-l${i}`} className="shrink-0 whitespace-nowrap">
           {it.label}
         </span>
-        {reason || it.hint || it.kbd ? (
+        {reason && explainOnFocus ? (
+          <span hidden id={`${baseId}-${i}`}>
+            {reason}
+          </span>
+        ) : null}
+        {(reason && !explainOnFocus) || it.hint || it.kbd ? (
           <span className="tm-menu-note">
-            {reason ? (
+            {reason && !explainOnFocus ? (
               <small id={`${baseId}-${i}`} data-tip={reason}>
                 {reason}
               </small>
