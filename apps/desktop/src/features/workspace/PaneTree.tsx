@@ -428,6 +428,7 @@ function ChildPanel({
   hidden: boolean;
   children: React.ReactNode;
 }) {
+  const previous = useRef<HTMLElement | null>(null);
   return (
     <>
       {index > 0 && (
@@ -440,6 +441,18 @@ function ChildPanel({
             hidden && "invisible",
           )}
           aria-label={label}
+          onFocusCapture={({ relatedTarget }) => {
+            previous.current =
+              relatedTarget instanceof HTMLElement && relatedTarget.closest("[data-pane-id]")
+                ? relatedTarget
+                : null;
+          }}
+          onLostPointerCapture={() => {
+            // The splitter blurs itself after a drag. Keep keyboard resizing and new focus intact.
+            if (document.activeElement === document.body)
+              previous.current?.focus({ preventScroll: true });
+            previous.current = null;
+          }}
           disabled={hidden}
           inert={hidden}
         />
