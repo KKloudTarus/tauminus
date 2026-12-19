@@ -429,6 +429,14 @@ function ChildPanel({
   children: React.ReactNode;
 }) {
   const previous = useRef<HTMLElement | null>(null);
+  // The splitter only captures and blurs after movement. A click or immediate
+  // cancellation leaves focus on the separator instead of the document body.
+  function finishPointer({ currentTarget }: { currentTarget: HTMLElement }) {
+    const target = previous.current;
+    previous.current = null;
+    if (document.activeElement === currentTarget || document.activeElement === document.body)
+      target?.focus({ preventScroll: true });
+  }
   return (
     <>
       {index > 0 && (
@@ -447,12 +455,9 @@ function ChildPanel({
                 ? relatedTarget
                 : null;
           }}
-          onLostPointerCapture={() => {
-            // The splitter blurs itself after a drag. Keep keyboard resizing and new focus intact.
-            if (document.activeElement === document.body)
-              previous.current?.focus({ preventScroll: true });
-            previous.current = null;
-          }}
+          onPointerUp={finishPointer}
+          onPointerCancel={finishPointer}
+          onLostPointerCapture={finishPointer}
           disabled={hidden}
           inert={hidden}
         />
@@ -549,7 +554,9 @@ function TerminalPane({
       className={cx(
         // The root clips the outer perimeter, including nested splits.
         "group/pane flex min-h-0 min-w-0 flex-col overflow-hidden bg-terminal",
-        split && !fills ? "rounded-[var(--tm-split-radius)]" : "rounded-[var(--tm-workspace-radius)]",
+        split && !fills
+          ? "rounded-[var(--tm-split-radius)]"
+          : "rounded-[var(--tm-workspace-radius)]",
         // The containing block is the tab's container: the groups between are static.
         fills ? "absolute inset-0 z-10" : "relative h-full",
         hidden && "invisible",

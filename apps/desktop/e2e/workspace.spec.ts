@@ -561,6 +561,34 @@ test("keeps terminal rows visible while dragging nested and four-pane splits", a
   await expect(f.focusedScreen).toContainText("after-drag");
 });
 
+test("a separator click or immediate cancel returns typing to the same terminal", async ({
+  page,
+}) => {
+  const f = frame(page);
+  await page.keyboard.press("Control+Shift+D");
+  await expect(f.panes).toHaveCount(2);
+  const input = f.inputOf(f.pane(await f.focusedPaneId()));
+  await expect(input).toBeFocused();
+  const handle = page.getByRole("separator", { name: "Resize panes side by side" });
+  await handle.click();
+  await expect(input).toBeFocused();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  const box = await handle.boundingBox();
+  if (!box) throw new Error("Missing split handle");
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+  await expect(input).toBeFocused();
+  await typeIn(page, "echo immediately");
+  await expect(f.focusedScreen).toContainText("immediately");
+  await handle.focus();
+  await handle.press("ArrowRight");
+  await expect(handle).toBeFocused();
+});
+
 test("releases each split after touch cancellation and keeps terminal input", async ({ page }) => {
   const f = frame(page);
   const cdp = await page.context().newCDPSession(page);
