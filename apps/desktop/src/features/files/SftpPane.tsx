@@ -3,7 +3,7 @@
 
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
-import { Select } from "@/design/Select.tsx";
+import { HostSelect } from "../hosts/HostSelect.tsx";
 import { cx } from "@/design/cx.ts";
 import { FileIcon } from "@/design/FileIcon.tsx";
 import {
@@ -320,8 +320,12 @@ export function FilePane({
         }
       }}
     >
+      <div className="sftp-endpoint">
+        <span>{name}</span>
+        {model.host && <span className="sftp-connection">{model.connection}</span>}
+      </div>
       <div className="sftp-bar">
-        <Select
+        <HostSelect
           aria-label={name + " host"}
           value={model.host}
           options={[
@@ -342,10 +346,9 @@ export function FilePane({
             setHost(value);
           }}
         />
-        {model.host && <span className="sftp-connection">{model.connection}</span>}
         <button
           type="button"
-          className="tm-icon-btn tm-icon-btn-sm"
+          className="tm-icon-btn"
           aria-label="Parent folder"
           data-tip="Parent folder"
           disabled={!model.ready || !side.parent}
@@ -355,7 +358,7 @@ export function FilePane({
         </button>
         <button
           type="button"
-          className="tm-icon-btn tm-icon-btn-sm"
+          className="tm-icon-btn"
           aria-label="Refresh"
           data-tip="Refresh"
           disabled={!model.ready || !side.path}
@@ -529,8 +532,13 @@ export function FilePane({
             )}
           </div>
           <div className="sftp-tools">
+            {!rowMenu && (
+              <span className="sftp-count">
+                {rows.length} {rows.length === 1 ? "item" : "items"}
+              </span>
+            )}
             <button
-              className="tm-icon-btn tm-icon-btn-sm"
+              className="tm-icon-btn"
               type="button"
               aria-label="New folder"
               data-tip="New folder"
@@ -541,7 +549,7 @@ export function FilePane({
             {!compact && (
               <>
                 <button
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   type="button"
                   aria-label="Pick files"
                   data-tip="Copy files from this computer here"
@@ -550,7 +558,7 @@ export function FilePane({
                   <Upload />
                 </button>
                 <button
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   type="button"
                   aria-label="Pick folder"
                   data-tip="Copy a folder from this computer here"
@@ -562,10 +570,9 @@ export function FilePane({
             )}
             {one && (
               <>
-                <span className="sftp-tools-sep" aria-hidden="true" />
                 <button
                   type="button"
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   aria-label="Row actions"
                   data-tip={"Actions for " + one.name}
                   aria-expanded={rowMenu}

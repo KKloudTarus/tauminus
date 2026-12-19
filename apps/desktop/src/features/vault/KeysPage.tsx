@@ -108,7 +108,7 @@ export function KeysPage({
     <div className="tm-keys">
       <div className="tm-keys-head">
         <h3>Keys &amp; vaults</h3>
-        <fieldset className="tm-keys-seg" aria-label="Keys view">
+        <fieldset className="tm-ht-tabs" aria-label="Keys view">
           {["Identities", "Known hosts"].map((item) => (
             <button
               key={item}

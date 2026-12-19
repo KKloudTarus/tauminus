@@ -58,6 +58,18 @@ test("the status bar reopens running SFTP work and reveals the completed destina
   await expect(list.getByRole("button", { name: "Reveal cat.jpg in destination" })).toBeVisible();
   const resume = list.getByRole("button", { name: "Resume notes.txt" });
   await expect(resume).toBeVisible();
+  const clear = tools.getByRole("button", { name: "Clear history" });
+  await summary.hover();
+  const left = await summary.boundingBox();
+  const right = await clear.boundingBox();
+  expect(left!.x + left!.width).toBe(right!.x);
+  expect(left!.y).toBe(right!.y);
+  expect(left!.height).toBe(right!.height);
+  await expect(summary).toHaveCSS("border-top-right-radius", "0px");
+  await expect(clear).toHaveCSS("border-top-left-radius", "0px");
+  await clear.click();
+  await expect(list.getByText("cat.jpg", { exact: true })).toHaveCount(0);
+  await expect(resume).toBeVisible();
   await resume.click();
   await page.clock.runFor(2500);
   await expect(summary).toContainText("No running transfers");
@@ -70,4 +82,7 @@ test("the status bar reopens running SFTP work and reveals the completed destina
     "aria-selected",
     "true",
   );
+  await clear.click();
+  await expect(tools.getByText("No transfers in history yet.")).toBeVisible();
+  await expect(dest.getByRole("row").filter({ hasText: "notes.txt" })).toBeVisible();
 });

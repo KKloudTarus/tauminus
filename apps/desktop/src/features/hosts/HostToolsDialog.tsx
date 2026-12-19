@@ -22,6 +22,7 @@ import type {
   PromptKind,
 } from "@/ipc/index.ts";
 import { Dialog } from "@/design/Dialog.tsx";
+import { HostSelect } from "./HostSelect.tsx";
 import { Select, type SelectOption } from "@/design/Select.tsx";
 import {
   FolderOpen,
@@ -487,16 +488,16 @@ export function HostToolsDialog({
       }
     >
       <div className="tm-host-tools-target">
-        <span className="tm-host-tools-pick">
+        <div className="tm-host-tools-pick">
           <span id={`${titleId}-target`}>Target host</span>
-          <Select
+          <HostSelect
             aria-labelledby={`${titleId}-target`}
             disabled={Boolean(editing) || tunnelEditing || snippetEditing}
             value={target}
             options={targetOptions}
             onChange={changeTarget}
           />
-        </span>
+        </div>
         {host && !editing && (
           <button
             className="tm-host-tools-icon"
@@ -871,11 +872,7 @@ export function HostToolsDialog({
               {section === "Terminal tools" && (
                 <>
                   <div className="tm-tt-head">
-                    <div
-                      role="tablist"
-                      aria-label="Terminal tools"
-                      className="tm-keys-seg tm-tt-tabs"
-                    >
+                    <div role="tablist" aria-label="Terminal tools" className="tm-ht-tabs">
                       {(["Snippets", "Session logs", "History"] as const).map((tab) => (
                         <button
                           key={tab}
