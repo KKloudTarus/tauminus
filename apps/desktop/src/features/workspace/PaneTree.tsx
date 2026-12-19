@@ -116,7 +116,7 @@ export function PaneTree({
       ref={container}
       data-split-root
       data-maximized={filling !== undefined}
-      className="relative h-full w-full overflow-hidden"
+      className="relative h-full w-full overflow-hidden rounded-[var(--tm-radius-xl)]"
     >
       <Covered value={covered}>
         <Node
@@ -203,7 +203,7 @@ function HiddenMark({
     most === "unread" ? activity !== "idle" : activity === "waiting" || activity === "error",
   ).length;
   const badge = cx(
-    "absolute top-2 left-1/2 z-20 -translate-x-1/2 rounded-full border px-2 py-0.5 text-[length:var(--tm-fs-xs)] font-medium",
+    "tm-pane-badge absolute top-2 left-1/2 z-20 -translate-x-1/2 border",
     HIDDEN_TONE[most],
   );
   const label = hiddenLabel(most, count);
@@ -547,8 +547,9 @@ function TerminalPane({
       data-share-preview={sharePreview}
       inert={hidden}
       className={cx(
-        // A card: rounded, no border; the space around it sets it apart.
-        "group/pane flex min-h-0 min-w-0 flex-col overflow-hidden rounded-[10px] bg-terminal",
+        // The root clips the outer perimeter, including nested splits.
+        "group/pane flex min-h-0 min-w-0 flex-col overflow-hidden bg-terminal",
+        split && !fills ? "rounded-[var(--tm-radius-xs)]" : "rounded-[var(--tm-radius-xl)]",
         // The containing block is the tab's container: the groups between are static.
         fills ? "absolute inset-0 z-10" : "relative h-full",
         hidden && "invisible",
@@ -569,7 +570,7 @@ function TerminalPane({
           data-testid="broadcast-badge"
           data-block-obstacle
           className={cx(
-            "pointer-events-none absolute z-10 rounded-full bg-warn px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap text-black",
+            "tm-pane-badge pointer-events-none absolute z-10 bg-warn whitespace-nowrap text-black",
             !fills && "broadcast-live",
             // Leave the controls' row clear. In a narrow split the badge
             // fits below REC instead of beside it.
@@ -651,7 +652,7 @@ function PaneControls({
         sharePreview ? "top-8" : "top-1.5",
         "absolute right-1.5 z-20 flex gap-0.5 rounded-[var(--tm-radius-sm)] bg-terminal",
         "pointer-events-none opacity-0 transition-opacity motion-reduce:transition-none",
-        "group-focus-within/pane:pointer-events-auto group-focus-within/pane:opacity-100",
+        "focus-within:pointer-events-auto focus-within:opacity-100",
         "group-hover/pane:pointer-events-auto group-hover/pane:opacity-100",
         "pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
       )}

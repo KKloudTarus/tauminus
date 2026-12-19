@@ -259,6 +259,22 @@ function checkOverlays(pane: Element, overlays: Element[]) {
 }
 
 describe("the look of a split", () => {
+  it("reveals the actions for keyboard focus inside the controls only", async () => {
+    const { app } = await opened();
+    await split(app, "row");
+    const [left, right] = paneIds(tab(app).root);
+    await userEvent.hover(section(left!));
+    const controls = section(right!).querySelector<HTMLElement>("[data-pane-controls]")!;
+    const terminal = app.workspace.terminal(right!)!.terminal.textarea!;
+    terminal.focus();
+    expect(document.activeElement).toBe(terminal);
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("0");
+    controls.querySelector("button")!.focus();
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("1");
+    terminal.focus();
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("0");
+  });
+
   it.each([
     { name: "Maximize pane", atStart: false, both: false },
     { name: "Close pane", atStart: false, both: false },
@@ -294,6 +310,7 @@ describe("the look of a split", () => {
         expect(pane.querySelector(".tm-block-sticky")).toBeNull();
       };
       await document.fonts.ready;
+      await userEvent.hover(pane);
       await vi.waitFor(visible);
       const target = pane.querySelector(
         name === "Broadcast"
@@ -449,6 +466,7 @@ describe("the look of a split", () => {
           done,
         ),
       );
+      await userEvent.hover(pane);
       const cells = grid.getBoundingClientRect();
       grid.dispatchEvent(
         new PointerEvent("pointermove", {
@@ -543,6 +561,7 @@ describe("the look of a split", () => {
       await userEvent.hover(pane);
       const corner = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
       await vi.waitFor(() => expect(getComputedStyle(corner).pointerEvents).toBe("auto"));
+      await userEvent.hover(pane);
       const cells = grid.getBoundingClientRect();
       grid.dispatchEvent(
         new PointerEvent("pointermove", {
@@ -573,7 +592,7 @@ describe("the look of a split", () => {
     expect(section(only!).classList.contains("pane-dim")).toBe(false);
     expect(getComputedStyle(container()).borderTopWidth).toBe("0px");
     // The one pane is a card of its own.
-    expect(getComputedStyle(section(only!)).borderTopLeftRadius).toBe("10px");
+    expect(getComputedStyle(section(only!)).borderTopLeftRadius).toBe("12px");
     expect(document.querySelector('[role="separator"]')).toBeNull();
   });
 
@@ -594,11 +613,14 @@ describe("the look of a split", () => {
       expect(style.borderTopWidth).toBe("0px");
       expect(style.outlineStyle).toBe("none");
     }
-    // No frame round the tab: every pane is a 10 px rounded card, 4 px apart.
+    // The shared perimeter clips the outside, with smaller radii facing the gap.
     const outer = getComputedStyle(container());
     expect(outer.borderTopWidth).toBe("0px");
     expect(outer.backgroundColor).toBe("rgba(0, 0, 0, 0)");
-    expect(getComputedStyle(section(left!)).borderTopLeftRadius).toBe("10px");
+    expect(outer.borderTopLeftRadius).toBe("12px");
+    expect(outer.overflow).toBe("hidden");
+    expect(getComputedStyle(section(left!)).borderTopRightRadius).toBe("3px");
+    expect(getComputedStyle(section(right!)).borderTopLeftRadius).toBe("3px");
     const gap =
       section(right!).getBoundingClientRect().left - section(left!).getBoundingClientRect().right;
     expect(gap).toBeCloseTo(4, 0);
@@ -649,6 +671,25 @@ describe("the look of a split", () => {
 });
 
 describe("separators", () => {
+  it("keeps the last rendered prompt through a split grid resize until repaint", async () => {
+    const { app, sessions } = await opened();
+    await split(app, "row");
+    const id = paneIds(tab(app).root)[0]!;
+    const term = app.workspace.terminal(id)!.terminal;
+    const rows = section(id).querySelector(".xterm-rows")!;
+    await new Promise<void>((done) => term.write("steady-prompt", done));
+    await expect.poll(() => rows.textContent).toContain("steady-prompt");
+    const frames: string[] = [];
+    const sub = term.onResize(() => frames.push(rows.textContent ?? ""));
+    onTestFinished(() => sub.dispose());
+    focusOn(page.getByRole("separator", { name: SEPARATOR_LABEL.row }));
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.poll(() => frames.length).toBeGreaterThan(0);
+    await expect.poll(() => sessionSize(app, sessions.sizes, id)).toEqual(gridOf(app, id));
+    for (const frame of frames) expect(frame).toContain("steady-prompt");
+    await expect.poll(() => rows.textContent).toContain("steady-prompt");
+  });
+
   it("are separators with a name and a value that arrow keys move", async () => {
     const { app } = await opened();
     await split(app, "row");
@@ -930,6 +971,7 @@ describe("maximise and restore", () => {
     expect(app.getState().maximized).toBe(tabId);
     // The pane fills the tab; the other stays mounted, inert and hidden.
     await expect.poll(() => section(right).dataset["maximized"]).toBe("true");
+    expect(getComputedStyle(section(right)).borderTopRightRadius).toBe("12px");
     const box = container().getBoundingClientRect();
     await expect.poll(() => section(right).getBoundingClientRect().width).toBe(box.width);
     expect(section(left).hasAttribute("inert")).toBe(true);
@@ -1060,6 +1102,7 @@ describe("maximise and restore", () => {
       await document.fonts.ready;
       pane.style.width = width + "px";
       pane.style.height = (height === 111 ? 112 : height) + "px";
+      await userEvent.hover(pane);
       const screen = pane.querySelector(".xterm-screen")!;
       await vi.waitFor(() => {
         expect(screen.getBoundingClientRect().width).toBeLessThan(width);
