@@ -385,7 +385,7 @@ const AgentRow = memo(function AgentRow({
   row,
   rowId,
   labels,
-  now,
+  when,
   shell,
   store,
   open,
@@ -396,7 +396,7 @@ const AgentRow = memo(function AgentRow({
   row: ListedAgent;
   rowId: string;
   labels: Labels;
-  now: number;
+  when: string;
   shell: Workbench;
   store: AgentsStore;
   open: (target: OpenRow) => void;
@@ -440,7 +440,6 @@ const AgentRow = memo(function AgentRow({
   const project = labels.project(row, listed);
   const place = project === undefined ? host : `${project} on ${host}`;
   const subtitle = project && labels.sharedProject(project) ? place : (project ?? host);
-  const when = relativeTime(row.confirmedMs, now);
   const cli = cliName(row.cli);
   const detail = [cli, host, listed?.runtime].filter(Boolean).join(" \u00b7 ");
   const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
@@ -772,7 +771,7 @@ export function AgentsList({
           rowId={rowId}
           row={row}
           labels={labels}
-          now={at}
+          when={relativeTime(row.confirmedMs, at)}
           shell={shell}
           store={store}
           open={open}

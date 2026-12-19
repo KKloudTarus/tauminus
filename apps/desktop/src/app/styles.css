@@ -527,10 +527,10 @@
   .broadcast-live:has(~ .tm-terminal-view .tm-find) {
     padding-inline: 2px;
   }
-  .broadcast-live:has(~ .tm-terminal-view .tm-find) > span {
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > .tm-broadcast-label {
     @apply sr-only;
   }
-  .broadcast-live:has(~ .tm-terminal-view .tm-find) > svg {
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > .tm-broadcast-icon {
     display: block;
   }
 }
@@ -558,10 +558,10 @@
   height: 3px;
   overflow: hidden;
 }
-.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > svg {
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > .tm-broadcast-icon {
   display: none;
 }
-.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > span {
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > .tm-broadcast-label {
   @apply sr-only;
 }
 

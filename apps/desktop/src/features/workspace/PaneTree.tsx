@@ -587,8 +587,8 @@ function TerminalPane({
             "Broadcast paused"
           ) : (
             <>
-              <span className="@max-[11.5rem]/pane:sr-only">Broadcast</span>
-              <BroadcastIcon className="hidden @max-[11.5rem]/pane:block" />
+              <span className="tm-broadcast-label @max-[11.5rem]/pane:sr-only">Broadcast</span>
+              <BroadcastIcon className="tm-broadcast-icon hidden @max-[11.5rem]/pane:block" />
             </>
           )}
         </span>
