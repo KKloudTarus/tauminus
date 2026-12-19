@@ -331,6 +331,23 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   await expect.element(view.getByRole("button", { name: "Collapse all folders" })).toBeVisible();
 });
 
+it("shows a continuation while more than 200 directories await expansion", async () => {
+  const f = await fixture();
+  await Promise.all(
+    Array.from({ length: 200 }, (_, i) => f.files.create("p", "dir" + String(i), "dir")),
+  );
+  await f.files.create("p", "src/nested", "dir");
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await view.getByRole("button", { name: "Project folder actions" }).click();
+  await view.getByRole("menuitem", { name: "Expand all folders" }).click();
+  const more = view.getByRole("button", { name: "Continue expanding" });
+  await expect.element(more).toBeVisible();
+  await more.click();
+  await expect.element(more).not.toBeInTheDocument();
+  await vi.waitFor(() => expect(row("src/nested")?.getAttribute("aria-expanded")).toBe("true"));
+});
+
 it.each([false, true])("keeps virtual file rows reachable with phone layout %s", async (phone) => {
   const f = await fixture();
   await Promise.all(

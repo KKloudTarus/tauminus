@@ -71,8 +71,6 @@ import {
 const noStore = () => () => {};
 const noSnapshot = () => undefined;
 
-/** Expand all looks at the first rows only, so a huge folder lists a bounded number of folders. */
-const EXPAND_LIMIT = 200;
 /** Where a level of the Files tree starts, in px: 6 px, then 16 px a level. */
 const indent = (level: number): number => 6 + level * 16;
 
@@ -850,11 +848,15 @@ function TreePane({
         : listing === "done" && root?.state === "ready"
           ? `Listed just now, ${rows.length} visible`
           : "";
+  const expansionScope = useRef({ hidden, query });
+  useEffect(() => {
+    const previous = expansionScope.current;
+    if (!rootOpen || previous.hidden !== hidden || previous.query !== query) tree.cancelExpansion();
+    expansionScope.current = { hidden, query };
+  }, [tree, rootOpen, hidden, query]);
   const expandAll = () => {
     setRootOpen(true);
-    for (const row of rows.slice(0, EXPAND_LIMIT)) {
-      if (row.depth === 0 && row.entry.kind === "dir" && !row.open) void tree.toggle(row.path);
-    }
+    void tree.expandAll(hidden, query ? new Set(rows.map((row) => row.path)) : undefined);
   };
   const refreshListing = () => {
     const run = ++listingRun.current;
@@ -1097,6 +1099,17 @@ function TreePane({
               </span>
               <output className="sr-only">{listingStatus}</output>
             </div>
+            {state.expansion === "running" && (
+              <output className="inspector-note">Expanding folders…</output>
+            )}
+            {state.expansion === "partial" && (
+              <div className="inspector-note">
+                <output>Some folders remain closed.</output>{" "}
+                <Button size="sm" onClick={expandAll}>
+                  Continue expanding
+                </Button>
+              </div>
+            )}
             {root?.offline && (
               // The status above announces it; this line shows it.
               <p className="inspector-note" aria-hidden="true">
@@ -1342,7 +1355,15 @@ function TreePane({
               : [
                   ...(!mobile
                     ? [
-                        { label: "Expand all folders", icon: <ExpandAll />, run: expandAll },
+                        {
+                          label: "Expand all folders",
+                          icon: <ExpandAll />,
+                          ...(state.expansion === "running"
+                            ? { reason: "Expansion in progress" }
+                            : root?.state !== "ready"
+                              ? { reason: "The project folder has not been listed" }
+                              : { run: expandAll }),
+                        },
                         {
                           label: hidden ? "Hide hidden files" : "Show hidden files",
                           icon: hidden ? <Eye /> : <EyeOff />,

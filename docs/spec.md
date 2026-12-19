@@ -927,9 +927,12 @@ runtime reports):
 ## 11 Files and the light editor
 
 - Browse local and remote folders, open by path, refresh.
-- One toolbar button folds the tree: **Collapse all** closes every folder down
-  to the project's root row, and the same button then reads **Expand all**,
-  which opens the root and its top-level folders.
+- **Collapse all** closes every folder down to the project root row.
+  **Expand all folders** in the desktop project menu or the folded phone
+  toolbar opens real directories breadth first. Respect hidden-file settings
+  and active filter results. Skip symlinks and leave failed folders for Retry.
+  After 200 folder attempts, offer **Continue expanding** if more remain.
+  Saved expansion limits still apply.
 - Files, folders, symlinks and entries without permission are told apart.
 - Search and filter by name, show or hide hidden files, copy the relative or
   absolute path, **Reveal in tree**.
