@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { LanguageContext, uiText } from "@/app/language.ts";
+import { LanguageContext, uiText } from "@/design/language.ts";
 import { translatedCatalog } from "./catalog-language.ts";
 import { useContext } from "react";
 import { ManagedServiceSettings } from "./ManagedServiceSettings.tsx";
