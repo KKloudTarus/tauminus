@@ -476,7 +476,7 @@ it("refreshes for a successful project file save and project command end", async
   expect(status).toHaveBeenCalledTimes(2);
 });
 
-it("keeps a tab stop before first focus and preserves focus while scrolling a large list", async () => {
+async function largeList() {
   const git = new FakeGitClient();
   const status = await git.status("p", "manual");
   status.entries = Array.from({ length: 500 }, (_, i) => ({
@@ -486,8 +486,47 @@ it("keeps a tab stop before first focus and preserves focus while scrolling a la
     exactPath: true,
     origPath: null,
   }));
-  vi.spyOn(git, "status").mockResolvedValue(status);
-  const { view, open } = await setup(git, {
+  const readStatus = vi.spyOn(git, "status").mockResolvedValue(status);
+  return { git, status, readStatus };
+}
+
+it("keeps keyboard focus when collapsing and reopening a windowed group", async () => {
+  const { git } = await largeList();
+  await setup(git);
+  const group = item("Changes");
+  await expect.element(group).toBeVisible();
+  group.element().focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect.element(group).toHaveAttribute("aria-expanded", "false");
+  expect(group.element().matches(":focus")).toBe(true);
+  await userEvent.keyboard("{Enter}");
+  await expect.element(group).toHaveAttribute("aria-expanded", "true");
+  expect(group.element().matches(":focus")).toBe(true);
+});
+
+it("follows the focused file across chunks on refresh without stealing focus", async () => {
+  const { git, status, readStatus } = await largeList();
+  await setup(git);
+  const file = item("file-022");
+  await expect.element(file).toBeVisible();
+  file.element().focus();
+  readStatus.mockResolvedValue({
+    ...status,
+    entries: [{ ...status.entries[0]!, path: "a" }, ...status.entries],
+  });
+  notifyGitRefresh("p", "editorSaved");
+  await expect.element(item("a")).toBeVisible();
+  expect(file.element().matches(":focus")).toBe(true);
+  const message = page.getByRole("textbox", { name: /Commit message/u });
+  message.element().focus();
+  readStatus.mockResolvedValue(status);
+  notifyGitRefresh("p", "editorSaved");
+  await expect.element(item("a")).not.toBeInTheDocument();
+  expect(message.element().matches(":focus")).toBe(true);
+});
+
+it("keeps a tab stop before first focus and preserves focus while scrolling a large list", async () => {
+  const { git } = await largeList();  const { view, open } = await setup(git, {
     wrapper: ({ children }) => (
       <div className="inspector-panel" style={{ height: 260 }}>
         {children}

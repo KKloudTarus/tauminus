@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -568,16 +569,31 @@ export function ChangesPanel({
       return next;
     });
   };
+  // A group toggle or status refresh can move a keyed row to another window.
+  const detachedFocus = useRef<string | undefined>(undefined);
+  const trackRow = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return undefined;
+    return () => {
+      if (document.activeElement === node) detachedFocus.current = node.dataset["changeKey"];
+    };
+  }, []);
+  const focusKey = useCallback((rowKey: string) => {
+    scroller.current
+      ?.querySelector<HTMLElement>(`[data-change-key="${CSS.escape(rowKey)}"]`)
+      ?.focus();
+  }, []);
+  useLayoutEffect(() => {
+    const rowKey = detachedFocus.current;
+    detachedFocus.current = undefined;
+    if (rowKey && document.activeElement === document.body && rows.some((r) => r.key === rowKey))
+      focusKey(rowKey);
+  }, [rows, focusKey]);
   const toggleNode = (r: ChangeRow) => setShut((old) => new Map(old).set(r.key, r.open));
   const focusRow = (i: number) => {
     const row = rows[i];
     if (!row) return;
     setSelected(row.key);
-    requestAnimationFrame(() =>
-      scroller.current
-        ?.querySelector<HTMLElement>(`[data-change-key="${CSS.escape(row.key)}"]`)
-        ?.focus(),
-    );
+    requestAnimationFrame(() => focusKey(row.key));
   };
   const menuItems = (r: ChangeRow): MenuEntry[] => {
     const c = r.change;
@@ -881,6 +897,7 @@ export function ChangesPanel({
                       <div
                         key={r.key}
                         role="treeitem"
+                        ref={trackRow}
                         data-change-key={r.key}
                         data-state={c?.state}
                         aria-level={r.depth + 1}
