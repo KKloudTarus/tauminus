@@ -266,7 +266,7 @@ export function Menu({
         )}
         tabIndex={-1}
         data-reason={it.reason}
-        data-reason-tip={reason && explainOnFocus ? "" : undefined}
+        data-reason-tip={explainOnFocus ? "" : undefined}
         onClick={() => {
           if (off) return;
           if (it.submenu) {

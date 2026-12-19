@@ -32,6 +32,21 @@ async function shownAfter(start = performance.now()): Promise<number> {
 
 const tip = () => document.body.querySelector<HTMLElement>('[role="tooltip"]');
 
+it("refreshes an open tip when its host is renamed", async () => {
+  const view = await render(
+    <>
+      <TooltipLayer />
+      <button data-tip="CLI on dev">Session</button>
+    </>,
+  );
+  await settle();
+  const session = view.getByRole("button", { name: "Session" });
+  await userEvent.hover(session);
+  await expect.element(view.getByRole("tooltip")).toHaveTextContent("CLI on dev");
+  session.element().setAttribute("data-tip", "CLI on build");
+  await expect.element(view.getByRole("tooltip")).toHaveTextContent("CLI on build");
+});
+
 function Page() {
   return (
     <>

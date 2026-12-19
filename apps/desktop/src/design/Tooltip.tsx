@@ -62,7 +62,7 @@ function target(node: EventTarget | null): HTMLElement | null {
   if (!(node instanceof Element)) return null;
   // Hovering a choice's label text counts as hovering its control.
   const el =
-    node.closest<HTMLElement>("[data-tip], button[aria-label], [data-reason]") ??
+    node.closest<HTMLElement>("[data-tip], button[aria-label], [data-reason], [data-reason-tip]") ??
     node.closest("label")?.querySelector<HTMLElement>("[data-reason]") ??
     null;
   if (!el) return null;
@@ -72,7 +72,7 @@ function target(node: EventTarget | null): HTMLElement | null {
     !el.matches(".tm-menu-note > [data-tip], [data-reason-tip]")
   )
     return null;
-  if (el.dataset["tip"]) return el;
+  if (el.dataset["tip"] || el.hasAttribute("data-reason-tip")) return el;
   // A control with visible text names itself; it gets a tooltip only for its reason.
   const text = (el.querySelector(".tm-btn-text") ?? el).textContent?.trim() ?? "";
   if (text !== "" && !(unavailable(el) && el.dataset["reason"])) return null;
@@ -115,12 +115,19 @@ export function TooltipLayer() {
       setTip(null);
     };
     const show = (el: HTMLElement, delay: number) => {
-      if (visible && owner !== el) hide();
+      if (armed && owner !== el) hide();
       owner = el;
       clearTimeout(timer);
       clearTimeout(leave);
       armed = true;
+      const reason = el.hasAttribute("data-reason-tip");
       const update = () => {
+        // A compact action can change availability without another focus or hover event.
+        if (reason && !(unavailable(el) && el.dataset["reason"])) {
+          visible = false;
+          setTip(null);
+          return;
+        }
         const text = tooltipText(el);
         if (text === null) {
           hide();
@@ -151,8 +158,7 @@ export function TooltipLayer() {
         if (el.matches(":focus-visible:is([data-tip-toggle], [data-reason-tip])")) {
           focusedHelp = { anchor: el, update };
         }
-        const reason = el.hasAttribute("data-reason-tip");
-        if (!reason && !el.hasAttribute("data-tip-toggle")) return;
+        if (!reason && !el.hasAttribute("data-tip")) return;
         changes = new MutationObserver((records) => {
           if (
             !el.isConnected ||
@@ -163,7 +169,9 @@ export function TooltipLayer() {
         });
         changes.observe(el, {
           attributes: true,
-          attributeFilter: reason ? ["data-reason", "data-reason-tip"] : ["data-tip"],
+          attributeFilter: reason
+            ? ["data-reason", "data-reason-tip", "aria-disabled"]
+            : ["data-tip"],
         });
         // A refresh may replace the trigger or its container. Observe direct
         // children only, so output in an unrelated terminal is ignored.

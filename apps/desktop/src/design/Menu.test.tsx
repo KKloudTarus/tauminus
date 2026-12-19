@@ -337,6 +337,26 @@ const agentLauncher = (agent: MenuEntry) => (
 );
 
 describe("Menu keyboard and reasons", () => {
+  it("explains a compact action that becomes unavailable without losing focus", async () => {
+    const ready = agentLauncher({ label: "Agent", run: () => {} });
+    const unavailable = agentLauncher({ label: "Agent", reason: "Host offline" });
+    const view = await render(ready);
+    await view.getByRole("button", { name: "Actions" }).click();
+    await settled(menu());
+    await userEvent.keyboard("{ArrowDown}");
+    const agent = view.getByRole("menuitem", { name: "Agent" });
+    const tip = view.getByRole("tooltip");
+    await expect.element(agent).toHaveFocus();
+    await expect.element(tip).not.toBeInTheDocument();
+    await view.rerender(unavailable);
+    await expect.element(tip).toHaveTextContent("Agent. Host offline");
+    await view.rerender(ready);
+    await expect.element(tip).not.toBeInTheDocument();
+    await view.rerender(unavailable);
+    await expect.element(tip).toHaveTextContent("Agent. Host offline");
+    await expect.element(agent).toHaveFocus();
+  });
+
   it("updates a hovered reason as inventory changes and dismisses it when available", async () => {
     const view = await render(agentLauncher({ label: "Agent", reason: "Checking inventory" }));
     await view.getByRole("button", { name: "Actions" }).click();
