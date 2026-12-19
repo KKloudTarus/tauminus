@@ -12,10 +12,11 @@ HEAD = "b" * 40
 
 def fixture():
     platforms = {}
-    pins = dict.fromkeys(PINS, "fixed")
     for platform in PLATFORMS:
         batches = platforms[platform] = {}
         for name, metrics in workloads(platform).items():
+            pins = dict.fromkeys(PINS, "fixed")
+            pins["cacheProtocol"] = name if name in ("cold", "warm") else "fixed"
             values = {k: 60 if rule[0] == "fps" else 0 if rule[0] == "%" else 1
                       for k, rule in metrics.items()}
             pairs = []
@@ -34,7 +35,7 @@ class Parity(unittest.TestCase):
         self.pairs = self.data["platforms"]["Windows"]["mixed"]["pairs"]
 
     def failures(self):
-        return [row for row in compare(self.data) if row["verdict"] == "fail"]
+        return [row for row in compare(self.data, BASE, HEAD) if row["verdict"] == "fail"]
 
     def test_ties_and_improvements(self):
         for i, pair in enumerate(self.pairs):
@@ -43,9 +44,42 @@ class Parity(unittest.TestCase):
 
     def test_one_regression_cannot_be_offset(self):
         for i, pair in enumerate(self.pairs):
-            pair[1 - i % 2]["values"].update(fps=61, gapDrop=Decimal("0.00000001"))
+            pair[1 - i % 2]["values"].update(fps=61, inputP95=Decimal("1.00000000000000000000000000001"))
         failure, = self.failures()
-        self.assertEqual(failure["metric"], "gapDrop")
+        self.assertEqual(failure["metric"], "inputP95")
+        self.assertEqual(failure["delta"], Decimal("1e-29"))
+
+    def test_wrong_revisions(self):
+        with self.assertRaisesRegex(ValueError, "unexpected build"):
+            list(compare(self.data, HEAD, BASE))
+
+    def test_changed_machine_or_cache(self):
+        pins = self.data["platforms"]["Windows"]["warm"]["pins"]
+        pins["cacheProtocol"] = "cold"
+        with self.assertRaisesRegex(ValueError, "cache protocol"):
+            self.failures()
+        pins.update(cacheProtocol="warm", machine="different")
+        with self.assertRaisesRegex(ValueError, "machine changed"):
+            self.failures()
+
+    def test_effective_drop_can_regress_when_individual_medians_tie(self):
+        for i, pair in enumerate(self.pairs[:6]):
+            values = pair[1 - i % 2]["values"]
+            values["gapDrop" if i % 2 else "stalledDrop"] = values["droppedShare"] = 1
+        failure, = self.failures()
+        self.assertEqual(failure["metric"], "droppedShare")
+        values["droppedShare"] = 0
+        with self.assertRaisesRegex(ValueError, "effective dropped share"):
+            self.failures()
+
+    def test_native_metrics_required(self):
+        batch = self.data["platforms"]["Linux"]["full shell idle for 10 s"]
+        values = batch["pairs"][0][0]["values"]
+        for key in ("maxGapMs", "appBefore", "appAfter", "webBefore", "webAfter", "webSettleBand"):
+            saved = values.pop(key)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "metric mismatch"):
+                self.failures()
+            values[key] = saved
 
     def test_even_median_preserves_precision(self):
         for i, pair in enumerate(self.pairs[:5]):

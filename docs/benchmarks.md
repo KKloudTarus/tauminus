@@ -35,11 +35,18 @@ harness setup and timing windows below.
   gzip closures for each editor and language download.
 - Keep each native scenario in `ci/bench_summary.py` separate. Use raw times,
   rendered frames per second, parsed PTY bytes per elapsed second, percentage
-  drops, latency statistics, WebView peak and absolute change between the
-  post-round WebView readings. Retain all existing checks, including Linux
+  drops, maximum frame gap, input p50/p95/p99/max, app and WebView RSS
+  before start and 25 s after completion, peak WebView RSS and the WebView
+  range from 5 to 25 s after completion. Follow the sampler windows in
+  `bench_summary.py` before rounding. Compare the absolute post-round change.
+  Keep the 30 s process tree RSS from `ci/idle.sh` on Linux and macOS and
+  mapped window latency on Linux. Retain all existing checks, including Linux
   session load and any tracked misses. In mixed load use the timed flood
   interval for parsed PTY and downloaded bytes per second, rendered FPS,
-  input and each drop percentage (per-gap, missing, empty and stalled).
+  maximum frame gap, idle and peak WebView RSS, input p50/p95/p99/max and
+  each drop percentage (per-gap, missing, empty and stalled). Record their
+  maximum per run as `droppedShare` before taking medians. Include the full
+  typing summary (p50/p95/p99/max) for the editor.
   Take the maximum absolute WebView deviation from the idle median.
 - Keep list results in the production Chromium fixture harness. In addition
   to the existing burst, alternate host and status grouping 50 times with
@@ -74,13 +81,17 @@ comparison. Verify the raw evidence and its links separately.
 
 ```sh
 python -B ci/bench_parity_test.py
-python -B ci/bench_parity.py batch.json > parity.csv
+python -B ci/bench_parity.py batch.json --baseline "$BASE_SHA" --candidate "$INTEGRATED_SHA" > parity.csv
 ```
 
-The JSON root has `baseline` and `candidate` (full lowercase commit hashes)
+Set the expected SHAs independently from the frozen revision or merge
+base and the integrated Git revision. The JSON root has `baseline` and `candidate` (full lowercase commit hashes)
 and `platforms`, keyed by Linux, Windows and macOS. Each platform maps every
 workload returned by [workloads](../ci/bench_parity.py) to an object with
-`pins` (nonempty strings for every key in `PINS`) and `pairs`. Each pair
+`pins` (nonempty strings for every key in `PINS`) and `pairs`. Keep one machine identifier
+per OS across all workloads. Use `cold` and `warm` for `cacheProtocol` on
+the corresponding startup workloads and describe the cache preparation
+for each other workload. Each pair
 contains two run objects in execution order. Each run supplies its `sha`,
 observed `pins`, unique `evidence` path, `valid` (sample quality),
 `checksPassed` (all source gates including integrity) and `values` keyed
