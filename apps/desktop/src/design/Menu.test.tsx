@@ -344,8 +344,14 @@ describe("Menu keyboard and reasons", () => {
       </>,
     );
     await screen.getByRole("button", { name: "Actions" }).click();
-    await settled(menu());
+    const box = screen.getByRole("menu").element();
+    await settled(box);
+    box.style.maxHeight = "36px";
+    const scrolled = new Promise((resolve) =>
+      box.addEventListener("scroll", resolve, { once: true }),
+    );
     await userEvent.keyboard("{ArrowDown}");
+    await scrolled;
     const paste = screen.getByRole("menuitem", { name: "Paste" });
     await expect.element(paste).toHaveAccessibleDescription("The clipboard is empty Ctrl+V");
     expect(paste.element().clientHeight).toBe(26);

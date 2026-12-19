@@ -148,8 +148,10 @@ export function TooltipLayer() {
           return;
         }
         update();
+        if (el.matches(":focus-visible:is([data-tip-toggle], [data-reason-tip])")) {
+          focusedHelp = { anchor: el, update };
+        }
         if (!el.hasAttribute("data-tip-toggle")) return;
-        if (el.matches(":focus-visible")) focusedHelp = { anchor: el, update };
         changes = new MutationObserver((records) => {
           if (!el.isConnected || !el.dataset["tip"]) hide();
           else if (records.some((record) => record.type === "attributes")) update();
@@ -234,7 +236,7 @@ export function TooltipLayer() {
       const { anchor, update } = focusedHelp;
       const pane = event.target instanceof Element ? event.target : null;
       if (pane && !pane.contains(anchor)) return;
-      // Tab can focus the button before its pane scrolls it into view.
+      // Keyboard focus can arrive before the pane scrolls the control into view.
       const rect = anchor.getBoundingClientRect();
       const clip = pane?.getBoundingClientRect();
       if (
