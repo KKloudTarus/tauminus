@@ -545,6 +545,10 @@
   --tm-ctl-h: 30px;
   --tm-field-h: calc(var(--tm-ctl-h) + var(--tm-space-1));
   --tm-field-radius: 10px;
+  --tm-theme-sample-light: oklch(1 0 0);
+  --tm-theme-sample-dark: oklch(0.25 0.01 250);
+  --tm-theme-sample-rail: oklch(0.88 0.015 250);
+  --tm-theme-sample-rail-dark: oklch(0.39 0.028 250);
   --tm-field-padding: 11px;
   --tm-field-bg: color-mix(in oklab, var(--tm-text) 6%, var(--tm-elev));
   --tm-ctl-h-sm: 24px;

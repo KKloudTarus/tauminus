@@ -147,11 +147,17 @@ describe("Pill", () => {
   it("states the status in text and shows the busy mark with it", async () => {
     const screen = await render(
       <>
-        <Pill tone="ok">Saved</Pill>
+        <Pill tone="ok" tip="Saved locally">
+          Saved
+        </Pill>
         <Pill tone="busy">Saving</Pill>
       </>,
     );
     await expect.element(screen.getByText("Saved")).toBeVisible();
+    const saved = screen.getByText("Saved").element();
+    expect(saved.getAttribute("data-tip")).toBe("Saved locally");
+    expect(saved.getBoundingClientRect().height).toBe(18);
+    expect(getComputedStyle(saved).paddingInlineStart).toBe("6px");
     const busy = screen.getByText("Saving").element();
     expect(busy.querySelector(".tm-spinner")).not.toBeNull();
     expect(busy.querySelector(".tm-spinner")?.getBoundingClientRect().width).toBeLessThanOrEqual(

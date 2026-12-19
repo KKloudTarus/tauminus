@@ -316,6 +316,35 @@ test.describe("saved hosts", () => {
     await expect(sidebar(page)).toBeVisible();
   });
 
+  test("a production label stays visible and announced in the phone host card", async ({
+    page,
+  }) => {
+    await newHost(page, { name: "db", address: "prompt.test", user: "ops", tags: "prod" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole("navigation", { name: "Workspace views" })
+      .getByRole("button", { name: "Hosts" })
+      .click();
+    const card = page.getByRole("region", { name: "db", exact: true });
+    const toggle = card.getByRole("button", { name: /projects on db/ });
+    await expect(toggle).toHaveAccessibleDescription(/prod/);
+    const label = toggle.getByText("prod", { exact: true });
+    await expect(label).toBeVisible();
+    expect(
+      await label.evaluate((e) => {
+        const rect = e.getBoundingClientRect();
+        const button = e.closest("button")?.getBoundingClientRect();
+        return (
+          button &&
+          rect.left >= button.left &&
+          rect.right <= button.right &&
+          rect.top >= button.top &&
+          rect.bottom <= button.bottom
+        );
+      }),
+    ).toBe(true);
+  });
+
   test("marks a prod host's pane and tab, and runs its commands as on any host", async ({
     page,
   }) => {

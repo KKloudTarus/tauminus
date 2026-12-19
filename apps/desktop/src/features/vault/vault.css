@@ -107,7 +107,7 @@
   align-items: flex-end;
   gap: var(--tm-space-2);
 }
-.tm-keys-row > .tm-keys-field,
+.tm-keys-row > .tm-field,
 .tm-keys-row > .tm-select {
   flex: 1 1 220px;
 }
@@ -355,6 +355,7 @@
   padding: 0;
   border: 0;
 }
+.tm-keys-slot > .tm-field,
 .tm-keys-slot > .tm-keys-field {
   flex: 1 1 220px;
 }

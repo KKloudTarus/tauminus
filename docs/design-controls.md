@@ -52,8 +52,8 @@ the caller. Verify rename and restart input at both endpoint widths.
 | W01 Button, IconButton, direct Spinner in `Button.tsx` | Native button props and ref, md/sm, icon, kbd, disabled and reason. Button defaults to secondary, also primary/danger/ghost. Busy suppresses activation, sets aria-busy and replaces the icon. IconButton requires label and icon, supports ghost/danger and pressed. Spinner takes className. | `vault/KeysPage` submit, `workspace/TabStrip` actions, `hosts/HostTree` progress. Run `Button.test.tsx`. Verify disabled reasons, repeat clicks and a readable saving label with reduced motion. |
 | W01 Field, TextInput, direct Textarea in `Field.tsx` | Field takes label, hint, error and a render function. Spread its id, aria-describedby and aria-invalid onto the actual control. Error is an alert. Use FieldControl for a leading icon. Dialog toolbar search and scope sit on the elevated surface inside tm-dialog-toolbar. A search in the body inherits the same fill as a text field. Native input and textarea forward props and ref, defaulting to text and three rows respectively. | `hosts/AddHostDialog`, `settings-dialog/SettingRow`, `inspector/GitDiffTab`. Verify a focused invalid port, numeric input and multiline editing. |
 | W01 Checkbox, Radio, RadioGroup, Switch in `Controls.tsx` | Native labeled choices with disabled reason. Checkbox also supports indeterminate. RadioGroup supplies a label and children, radios share a name. Switch takes checked, onChange(boolean), label or aria-label and optional id, disabled and reason. Space and Enter toggle the 38 by 22 px track with an 18 px thumb. | `hosts/AddHostEnvironment`, `files/TransferConflicts`, `settings-dialog/SettingRow`. Run `Controls.test.tsx` including disabled input. |
-| W01 Select in `Select.tsx` | Controlled string or undefined, onChange(string), options with value, label, searchLabel, disabled and reason. Preserve placeholder, describeValue, trigger naming, invalid and description props. Keep active option separate from committed value. | `hosts/AddHostDialog`, `vault/KeysPage`, `files/SftpPane`. Run `Select.test.tsx` and `typeahead.test.ts`. Check portal placement, arrow navigation, Escape and unavailable options. |
-| W01 Pill in `Pill.tsx` | Children, icon and tone neutral/ok/warn/err/prod/busy. Keep a readable label independent of color. | `hosts/HostTree` and `mobile/PhoneHostCards`. Check unknown, warning and production states. |
+| W01 Select in `Select.tsx` | Controlled string or undefined, onChange(string), options with value, label, searchLabel, disabled, reason and optional decorative icon. Settings scope and theme marks share the same aria-hidden slot in the trigger and list. Keep names and typeahead textual. Preserve placeholder, describeValue, trigger naming, invalid and description props. Keep active option separate from committed value. | `hosts/AddHostDialog`, `vault/KeysPage`, `files/SftpPane`. Run `Select.test.tsx` and `typeahead.test.ts`. Check portal placement, arrow navigation, Escape and unavailable options. |
+| W01 Pill in `Pill.tsx` | Children, icon, optional tip for supplementary context, and tone neutral/ok/warn/err/prod/busy. Default height 18px with 6px horizontal padding. Keep a readable label independent of color. | `hosts/HostTree`, `mobile/PhoneHostCards` and `settings-dialog/HookEntries`. Check unknown, warning, tooltip and production states. |
 | W01 Dialog in `Dialog.tsx`, W08 sizing | sm/md/lg/palette, center/top anchor, title or label, description, children, footer, bare and destructive modes. Preserve onClose, dirty, dismissBlocked, leaveRef, returnFocusRef, portalRoot, onOpenerDoubleClick, compact and Back callbacks, label and block reason. | `hosts/AddHostDialog` and `settings-dialog/SettingsDialog`. Run `Dialog.test.tsx` and `focus.test.tsx`. Check blocked close, nested confirmation, focus return and small screens. |
 | W02 Sheet in `Sheet.tsx` | Left/right/bottom, label, children and onClose. Keep overlay dismissal independent of persisted sidebar state. | `app/Frame`, `app/ResponsiveFrame`, `agents/PhoneAgentRow`. Check touch dismissal and restored focus. |
 | W01 Menu and useMenu in `Menu.tsx` | Label, x/y, opener, onClose(refocus), focusDisabled, refocusOnOutside, headings, separators and items with icon, label, run, reason, hint, descriptionId, danger, expanded, toggled or checked. Use triggerProps for rows and buttonProps for buttons. | `hosts/HostTree`, `workspace/TabStrip`. Open with Shift+F10 or the menu button, pass at.opener and close(true) on Escape. Check actual focus after dismissal in `Menu.test.tsx` and the host tree. |
@@ -111,13 +111,18 @@ the caller. Verify rename and restart input at both endpoint widths.
    Compare measured height, padding and radius for all four, then exercise
    tiny panes, simultaneous warnings and Find with `PaneTree.test.tsx`,
    `FindBar.test.tsx` and real recording and broadcast.
-6. **W07 through W09 after reviewed W01 contracts.** Replace local Field
-   wrappers in `vault/KeysPage`, `sync/SyncSettings` and
-   `hosts/HostEditForm` including SelectField. Remove direct tm-input
-   wiring, retain password autocomplete, refs, errors and select names.
-   Replace `settings-dialog/parts` Pill and tm-set-pill after mapping
-   off/bad/info, preserving tips and status meaning. Keep its Chip for
-   literal code values. Replace `ssh/PromptDialog`'s private Button,
+6. **W07 through W09 after reviewed W01 contracts.** Settings uses the bare
+   desktop Dialog slot for its scope, search and Close controls. Compact
+   mode retains the standard back header. Search and password inputs in
+   `vault/KeysPage` and `sync/SyncSettings` share FieldControl with Add Host.
+   Field owns the labels and ids in both forms. Preserve autocomplete, refs,
+   errors and select names. The local SlotSource label still pairs its
+   separate help button with the reference field. Migrate
+   `hosts/HostEditForm` including SelectField separately.
+   Settings and Sync use the shared Pill. The off and bad states map to
+   neutral and err. Keep ok and warn, including the unconfirmed hook
+   ownership tip. The unused info style was removed. Keep Chip for literal
+   code values. Replace `ssh/PromptDialog`'s private Button,
    preserving submit, focus and protected input. Reserve validation
    space in shared dialog layout and test W08 dimensions separately.
    Review native CSV mapping in `hosts/FileImportForm` against Select.
