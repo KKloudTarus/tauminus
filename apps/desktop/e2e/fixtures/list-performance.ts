@@ -206,7 +206,7 @@ export async function agents() {
     labels().toSorted((a, b) => (a === b ? 0 : (a ?? "") < (b ?? "") ? -1 : 1));
   const expected = orderedLabels();
   const toggles: number[] = [];
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 50; i++) {
     const byHost = i % 2 === 0;
     const button = element(
       `button[aria-label="Group agents by ${byHost ? "host" : "status"}"]`,
