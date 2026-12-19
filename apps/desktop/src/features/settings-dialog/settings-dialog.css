@@ -1048,7 +1048,7 @@ fieldset.tm-set-confirm {
 .tm-set-cards {
   display: flex;
   flex-direction: column;
-  gap: var(--tm-space-3);
+  gap: var(--tm-space-2);
   margin-top: var(--tm-space-3);
 }
 

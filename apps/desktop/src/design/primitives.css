@@ -212,6 +212,15 @@
     height: var(--tm-field-h);
     border-radius: var(--tm-popover-radius);
   }
+  :where(.tm-dialog) .tm-btn:not(.tm-btn-sm) {
+    padding-inline: calc(var(--tm-space-3) - 1px);
+    gap: var(--tm-space-1-5);
+    font-size: var(--tm-fs-md);
+    font-weight: 550;
+  }
+  :where(.tm-dialog) .tm-btn-danger:not(:hover, :active) {
+    border-color: transparent;
+  }
   :is(.tm-dialog, .tm-form-actions)
     .tm-btn:where(:not(.tm-btn-primary, .tm-btn-danger, .tm-btn-ghost, :hover, :active)) {
     background: var(--tm-field-bg);
@@ -867,11 +876,14 @@
     border-radius: var(--tm-field-radius);
     font-size: var(--tm-fs-md);
   }
+  .tm-form-dialog .tm-btn-sm:where(:not(.tm-btn-ghost)) {
+    padding-inline: 10px;
+    font-size: var(--tm-fs-sm);
+    font-weight: 550;
+  }
   .tm-form-dialog .tm-dialog-foot .tm-btn {
     padding-inline: 1em;
-    font-weight: 550;
     min-height: 36px;
-    font-size: var(--tm-fs-md);
   }
   .tm-validation {
     color: var(--tm-red);

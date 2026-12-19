@@ -205,13 +205,13 @@ export function FileImportForm({
       {preview && (
         <section
           aria-label={(kind === "csv" ? "CSV" : IMPORT_SOURCES[kind]) + " import preview"}
-          className="tm-file-preview space-y-2 text-xs"
+          className="tm-file-preview space-y-2"
         >
           {kind === "csv" && (
             <fieldset className="tm-file-mapping grid min-w-0" aria-label="Map CSV columns">
               <div className="flex flex-wrap items-end justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold">CSV import preview</h3>
+                  <h3>CSV import preview</h3>
                   Map CSV columns
                 </div>
                 <Button
@@ -328,7 +328,7 @@ export function FileImportForm({
               </Button>
             </div>
           )}
-          <div className="tm-file-actions flex flex-wrap gap-2 border-t border-line pt-2">
+          <div className="tm-file-actions flex flex-wrap gap-2 border-t border-line pt-3">
             <Button
               size="sm"
               variant="primary"

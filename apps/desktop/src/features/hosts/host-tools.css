@@ -79,7 +79,7 @@
 .tm-ht-nav {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-height: 0;
   overflow: auto;
   padding: 0 10px;
@@ -109,6 +109,7 @@
 .tm-ht-nav > button[aria-current="page"] {
   background: var(--tm-select);
   color: var(--tm-select-text);
+  font-weight: 600;
 }
 .tm-ht-nav > button:disabled {
   opacity: 0.5;
@@ -166,10 +167,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--tm-space-2);
-}
-.tm-ht-head > .tm-btn,
-.tm-ht-actions .tm-btn {
-  gap: var(--tm-space-1);
+  margin-top: 10px;
 }
 .tm-ht-head > .tm-btn svg,
 .tm-ht-actions .tm-btn svg {

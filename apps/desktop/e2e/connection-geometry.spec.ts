@@ -8,6 +8,13 @@ import { frame } from "./pages/index.ts";
 
 test.use({ viewport: { width: 1080, height: 720 } });
 
+async function settle(dialog: Locator) {
+  await dialog.evaluate(async (el) => {
+    await document.fonts.ready;
+    await Promise.all(el.getAnimations().map((animation) => animation.finished));
+  });
+}
+
 async function geometry(dialog: Locator) {
   return dialog.evaluate((panel) => {
     const body = panel.querySelector(".tm-dialog-body");
@@ -55,10 +62,7 @@ for (const theme of ["light", "dark"] as const) {
       await quick.press("Tab");
       const error = dialog.getByRole("alert").filter({ hasText: /port/i });
       await expect(error).toBeVisible();
-      await dialog.evaluate(async (el) => {
-        await document.fonts.ready;
-        await Promise.all(el.getAnimations().map((animation) => animation.finished));
-      });
+      await settle(dialog);
       const advanced = await dialog.getByRole("button", { name: "Advanced" }).boundingBox();
       expect(advanced).toMatchObject({ x: 452, height: 30 });
       expect(advanced?.width).toBeCloseTo(94.72, 0);
@@ -68,6 +72,40 @@ for (const theme of ["light", "dark"] as const) {
       expect(Math.abs(alert!.y - 701)).toBeLessThanOrEqual(1);
     });
 
+    test("CSV mapping keeps the preview actions in view", async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const sidebar = frame(page);
+      await sidebar.addHostButton.click();
+      const dialog = sidebar.addHostDialog;
+      await dialog.getByRole("tab", { name: "File or cloud" }).click();
+      await dialog.getByText("CSV", { exact: true }).first().click();
+      const preview = dialog.getByRole("region", { name: "CSV import preview" });
+      const apply = preview.getByRole("button", { name: "Import selected hosts" });
+      await expect(apply).toBeInViewport({ ratio: 1 });
+      await settle(dialog);
+      const action = await apply.boundingBox();
+      expect(action?.height).toBe(30);
+      expect(action?.y).toBeCloseTo(653, 0);
+      const cloud = dialog.getByText("From a cloud account", { exact: false }).first();
+      await expect(cloud).not.toBeInViewport();
+    });
+
+    test("Add project keeps space for folder feedback at desktop size", async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const sidebar = frame(page);
+      await sidebar.host("dev-box").getByRole("button", { name: "Add project on dev-box" }).click();
+      const dialog = page.getByRole("dialog", { name: "Add project" });
+      const folder = dialog.getByRole("textbox", { name: "Folder" });
+      await expect(folder).toBeFocused();
+      await settle(dialog);
+      const name = dialog.getByRole("textbox", { name: "Name", exact: true });
+      const before = await name.boundingBox();
+      expect(before?.y).toBeCloseTo(646.36, 0);
+      await folder.fill("relative");
+      await expect(folder).toHaveAttribute("aria-invalid", "true");
+      expect(await name.boundingBox()).toEqual(before);
+    });
+
     test("Add host holds every control still during validation and lookup", async ({ page }) => {
       const sidebar = frame(page);
       await sidebar.addHostButton.click();
@@ -75,9 +113,7 @@ for (const theme of ["light", "dark"] as const) {
       const quick = dialog.getByRole("textbox", { name: "Quick connect" });
       const port = dialog.getByRole("textbox", { name: "Port" });
       await quick.fill("alice@build.test:22");
-      await dialog.evaluate(async (el) => {
-        await Promise.all(el.getAnimations().map((animation) => animation.finished));
-      });
+      await settle(dialog);
       const before = await geometry(dialog);
       expect(before.panel).toMatchObject({ width: 588, height: 640 });
       expect(before.overflow).toBe(0);
@@ -131,9 +167,7 @@ for (const theme of ["light", "dark"] as const) {
       const dialog = page.getByRole("dialog", { name: "Add project" });
       const folder = dialog.getByRole("textbox", { name: "Folder" });
       await expect(folder).toBeFocused();
-      await dialog.evaluate(async (el) => {
-        await Promise.all(el.getAnimations().map((animation) => animation.finished));
-      });
+      await settle(dialog);
       const picker = dialog.locator(".tm-folder-picker");
       const box = await picker.boundingBox();
       expect(box).toMatchObject({ width: 540, height: 204 });

@@ -117,7 +117,7 @@
   gap: var(--tm-space-3);
 }
 .tm-ah-section:has(.tm-file-preview) {
-  margin-bottom: var(--tm-space-6);
+  margin-bottom: var(--tm-validation-height);
 }
 .tm-ah-section:has(.tm-file-preview) .tm-ah-sources {
   display: flex;
@@ -165,9 +165,12 @@
   margin-top: 14px;
   padding-top: var(--tm-space-3);
   border-top: 1px solid var(--tm-line);
-}
-.tm-file-preview .tm-btn {
   font-size: var(--tm-fs-sm);
+  line-height: calc(10 / 7);
+}
+.tm-file-preview h3 {
+  font-size: var(--tm-fs-md);
+  font-weight: 550;
 }
 .tm-file-preview .tm-file-actions {
   --tm-ctl-h-sm: var(--tm-ctl-h);
@@ -314,6 +317,13 @@
   .tm-project-dialog .tm-project-form .tm-folder-picker {
     height: 226px;
     margin-block: var(--tm-space-3);
+  }
+  .tm-project-dialog .tm-project-form :is(.tm-path-field, .tm-path-field + .tm-field) {
+    gap: 5px;
+  }
+  .tm-project-dialog .tm-project-form .tm-path-field {
+    line-height: 1.4;
+    height: calc(var(--tm-field-h) + 2lh + 10px + var(--tm-space-3));
   }
   .tm-project-dialog .tm-project-form .tm-field-label {
     font-size: var(--tm-fs-sm);
