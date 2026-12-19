@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { marked } from "marked";
 import { check, inventory } from "./inventory.mjs";
 
 test("inventory tracks aliases, private components, test references and drift", (t) => {
@@ -60,4 +61,89 @@ test("inventory tracks aliases, private components, test references and drift", 
   check(file, inventory(root));
   write("src/app.tsx", "export function App(){return null}");
   assert.throws(() => check(file, inventory(root)), /Stale component inventory/);
+});
+
+// Parse the same Markdown links a reader follows, including table cells and
+// reference links. Code samples and the remote issue are outside this check.
+const docs = path.resolve(import.meta.dirname, "../../../docs");
+function guideLinks(source) {
+  const tokens = marked.lexer(source);
+  void marked.walkTokens(tokens, (token) => {
+    if (token.type !== "link" && token.type !== "image") return;
+    const { href } = token;
+    if (/^https?:/u.test(href)) return;
+    const [file] = href.split(/[?#]/u);
+    if (!file) return;
+    const target = path.resolve(docs, decodeURIComponent(file));
+    assert.ok(statSync(target, { throwIfNoEntry: false }), "Missing guide reference " + href);
+  });
+  return tokens;
+}
+
+function links(cell) {
+  return cell.tokens.filter((item) => item.type === "link").map((item) => item.href);
+}
+
+function taskRows(tokens) {
+  const streams = new Set();
+  for (const token of tokens) {
+    if (token.type !== "table" || token.header[0].text !== "Task and caller") continue;
+    for (const [caller, , tests] of token.rows) {
+      const id = /^W0[2-9]\b/u.exec(caller.text)?.[0];
+      if (id) streams.add(id);
+      const sources = links(caller);
+      assert.ok(
+        sources.length > 0 &&
+          sources.every((file) =>
+            /^\.\.\/apps\/desktop\/src\/(?!.*\.test\.)[^#]+\.tsx?(?:#.*)?$/u.test(file),
+          ),
+        "Missing production caller for " + caller.text,
+      );
+      const cases = links(tests);
+      assert.ok(
+        cases.length > 0 &&
+          cases.every((file) =>
+            /^\.\.\/apps\/desktop\/(?:src\/.+\.test|e2e\/.+\.spec)\.tsx?(?:#.*)?$/u.test(file),
+          ),
+        "Missing test for " + caller.text,
+      );
+    }
+  }
+  return streams;
+}
+
+test("design guides resolve locally and each workstream points to production callers and tests", () => {
+  for (const file of ["design.md", "design-controls.md", "desktop-review.md", "desktop-tasks.md"]) {
+    const tokens = guideLinks(readFileSync(path.join(docs, file), "utf8"));
+    if (file === "desktop-tasks.md") {
+      assert.deepEqual(
+        taskRows(tokens),
+        new Set(["W02", "W03", "W04", "W05", "W06", "W07", "W08", "W09"]),
+      );
+    }
+  }
+});
+
+test("guide checks detect moved files and references in the wrong column", () => {
+  const row =
+    "| Task and caller | Steps | Test |\n|---|---|---|\n| W08 [Add host](../apps/desktop/src/features/hosts/AddHostDialog.tsx) | Open | [Add host](../apps/desktop/e2e/add-host.spec.ts) |";
+  assert.deepEqual(taskRows(guideLinks(row)), new Set(["W08"]));
+  assert.throws(
+    () => guideLinks(row.replace("add-host.spec", "missing.spec")),
+    /Missing guide reference/,
+  );
+  assert.throws(
+    () =>
+      taskRows(
+        guideLinks(row.replace("src/features/hosts/AddHostDialog.tsx", "e2e/add-host.spec.ts")),
+      ),
+    /Missing production caller/,
+  );
+  assert.throws(
+    () =>
+      taskRows(
+        guideLinks(row.replace("e2e/add-host.spec.ts", "src/features/hosts/AddHostDialog.tsx")),
+      ),
+    /Missing test/,
+  );
 });
