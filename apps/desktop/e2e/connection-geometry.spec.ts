@@ -199,6 +199,9 @@ for (const theme of ["light", "dark"] as const) {
       const close = dialog.getByRole("button", { name: "Close", exact: true });
       expect((await close.boundingBox())?.y).toBeCloseTo((await title.boundingBox())!.y, 1);
       const foreground = await title.evaluate((el) => getComputedStyle(el).color);
+      const host = dialog.getByText("Host", { exact: true });
+      await expect(host).toHaveCSS("font-size", "11px");
+      await expect(host).not.toHaveCSS("color", foreground);
       await Promise.all(
         ["Folder", "Name"].map(async (label) => {
           const field = dialog.getByText(label, { exact: true });
