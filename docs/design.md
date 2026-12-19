@@ -116,8 +116,13 @@ after the components layer.
 `design/primitives.css` (classes `tm-*`, in the `components` layer). Import shared
 primitives from `@/design/index.ts` or their component modules. For example,
 `Textarea` comes from `@/design/Field.tsx`. Icons come from `@/design/icons.tsx`, the only
-file that imports the icon package (`@phosphor-icons/react`, regular weight,
-16 px), enforced by oxlint and `primitives-rules.test.ts`.
+file that imports the icon package (`@hugeicons/core-free-icons`), enforced by oxlint
+and `primitives-rules.test.ts`. Add a named glyph to that registry and
+export its semantic name through `adapt`. The local `IconProps` accepts native
+SVG props, numeric or CSS size (default 16), regular, bold or fill weight
+and mirrored direction. Icons default to decorative. Label the control.
+Use bold for selected phone navigation and fill for favorites and activity.
+Keep the MIT notice in `public/THIRD-PARTY-NOTICES.txt` with the build.
 Vendor marks (agent CLIs, operating systems, Git forges) come only from
 `BrandMark` and `AgentIcon` in `@/design/BrandMark.tsx` and the registry in
 `@/design/brand.ts`, which names each file's source. The files are in

@@ -53,14 +53,13 @@ import {
   FolderPlus,
   HerdrMark,
   Layers,
-  LinuxMark,
   More,
   Plus,
   Server,
   TerminalTab,
   Warning,
 } from "@/design/icons.tsx";
-import { osMark } from "@/design/brand.ts";
+import { linuxMark, osMark } from "@/design/brand.ts";
 import { BrandMark } from "@/design/BrandMark.tsx";
 import { type MenuProps, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
@@ -1220,7 +1219,7 @@ export function OsMark({
   }
   const props = { className: "shrink-0 text-muted", "data-os": os ?? "" };
   if (id !== null) return <Server {...props} />;
-  return <LinuxMark {...props} />;
+  return <BrandMark mark={linuxMark} {...props} />;
 }
 
 /** A host's tooltip: a saved host names where it connects. */
