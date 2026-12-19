@@ -334,7 +334,7 @@ fieldset.tm-set-confirm {
 }
 
 /* The control sits at the row's right, as wide as it needs (the reference's
-   pickers are at least 120 px, numbers 96 px, text 220 px). */
+   pickers are at least 128 px, numbers 96 px, text 220 px). */
 .tm-set-ctl {
   display: flex;
   flex: none;
@@ -345,11 +345,13 @@ fieldset.tm-set-confirm {
   max-width: min(320px, 50%);
 }
 
+.tm-set-ctl:has(> .tm-select) {
+  min-width: min(128px, 50%);
+}
+
 .tm-set-ctl > .tm-select {
-  width: auto;
-  min-width: min(128px, 100%);
-  max-width: 100%;
-  font-weight: 500;
+  width: 100%;
+  font-weight: 400;
 }
 
 .tm-set-num {

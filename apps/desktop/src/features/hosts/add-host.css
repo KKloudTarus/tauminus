@@ -229,7 +229,7 @@
 }
 .tm-ah-panel {
   margin-inline: -8px;
-  margin-top: 10px;
+  margin-top: 9px;
 }
 .tm-ah-fileOrCloud {
   margin-top: 0;
@@ -242,16 +242,13 @@
 .tm-ah-create .tm-ah-import {
   position: absolute;
   inset-inline-end: 18px;
-  top: -2px;
+  top: -6px;
+  padding-inline: 0;
 }
-.tm-dialog-body:has(> .tm-ah-create),
 .tm-ah-create,
 .tm-ah-create > form {
   display: flex;
   flex-direction: column;
-}
-.tm-ah-create,
-.tm-ah-create > form {
   flex: 1 0 auto;
   align-items: stretch;
 }
@@ -260,12 +257,26 @@
 }
 .tm-ah-create .tm-validation {
   margin-top: auto;
-  font-weight: 600;
+  align-content: safe end;
+  padding-inline-end: var(--tm-space-2);
+  font-weight: 550;
 }
 .tm-ah-quick input[aria-invalid="true"] {
   background: var(--tm-danger-bg);
 }
+/* The first section follows the quick field. Subsequent legends sit
+   11px below the preceding control in the desktop form. */
+.tm-ah-quick + fieldset {
+  margin-top: var(--tm-space-3);
+}
+.tm-ah-quick ~ fieldset + fieldset {
+  margin-top: 11px;
+}
+.tm-ah-quick {
+  gap: var(--tm-space-1-5);
+}
 .tm-ah-quick .tm-field-label {
+  color: var(--tm-text);
   font-weight: 600;
   font-size: var(--tm-fs-md);
 }

@@ -650,7 +650,10 @@ export function AddHostDialog({
       }
       footer={footer}
     >
-      <div ref={content} className="relative">
+      <div
+        ref={content}
+        className={grouped && mode === "create" ? "relative flex min-h-full flex-col" : "relative"}
+      >
         {inHostTools && <h3 className="mb-3 font-semibold">Add host</h3>}
         {switchable && (
           <ModeTabs
@@ -1246,7 +1249,7 @@ function ConnectionStep({
         </div>
         {(form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE && (
           <Field
-            className="mt-3"
+            className="mt-2"
             label="Key file"
             error={shown("keyFile")}
             {...(order && !shown("identity") && { hint: order })}
@@ -1286,20 +1289,23 @@ function ConnectionStep({
           </p>
         )}
       </Fieldset>
-      <button
-        type="button"
+      <Button
+        variant="ghost"
+        size="sm"
         aria-expanded={advanced}
         aria-controls={advancedId}
-        className="mt-3 inline-flex items-center gap-1 text-sm font-semibold"
+        className="mt-2 -ms-2"
         onClick={() => setAdvanced(!advanced)}
+        icon={
+          advanced ? (
+            <ChevronDown className="size-3" aria-hidden />
+          ) : (
+            <ChevronRight className="size-3" aria-hidden />
+          )
+        }
       >
-        {advanced ? (
-          <ChevronDown className="size-3" aria-hidden />
-        ) : (
-          <ChevronRight className="size-3" aria-hidden />
-        )}
         Advanced
-      </button>
+      </Button>
       <div className="tm-validation">
         {quickError && (
           <p id={`${validationId}-quick`} role="alert">
@@ -1430,8 +1436,8 @@ function signsHint(signs: SignsAs | undefined): string | undefined {
 
 function Fieldset({ legend, children }: { legend: string; children: ReactNode }) {
   return (
-    <fieldset className="m-0 mt-2 min-w-0 border-0 p-0 pt-1">
-      <legend className="inline-flex items-center gap-1.5 text-[length:var(--tm-fs-lg)] font-medium">
+    <fieldset className="m-0 min-w-0 border-0 p-0 pt-1">
+      <legend className="inline-flex items-center gap-1.5 text-[length:var(--tm-fs-lg)] leading-[1.3333] font-medium">
         {legend}
       </legend>
       {children}

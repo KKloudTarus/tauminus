@@ -337,13 +337,21 @@
     flex-direction: column;
     gap: var(--tm-space-1);
   }
+  /* A screen-reader-only hint must not add another visible field gap. */
+  .tm-field-hint:has(> .sr-only:only-child) {
+    position: absolute;
+  }
   .tm-field-label {
     color: var(--tm-muted);
     font-size: var(--tm-fs-xs);
     font-weight: 500;
   }
+  .tm-form-dialog fieldset .tm-field,
   .tm-form-actions .tm-field {
     gap: 5px;
+  }
+  .tm-form-dialog fieldset .tm-field-label {
+    font-size: var(--tm-fs-sm);
   }
   .tm-form-actions .tm-field-label {
     font-size: var(--tm-fs-sm);
@@ -516,6 +524,7 @@
     background: var(--tm-pressed);
   }
   .tm-select-opt[aria-selected="true"] {
+    background: var(--tm-select);
     font-weight: 500;
     color: var(--tm-select-text);
   }
@@ -845,7 +854,22 @@
   .tm-form-dialog .tm-btn {
     border-radius: var(--tm-radius);
   }
+  .tm-form-dialog .tm-btn-ghost.tm-btn-sm {
+    height: max(28px, var(--tm-ctl-h-sm));
+    gap: var(--tm-space-1-5);
+    border: 0;
+    border-radius: var(--tm-row-radius);
+    font-size: var(--tm-fs-sm);
+  }
+  .tm-form-dialog .tm-btn-ghost[aria-expanded] {
+    height: max(30px, var(--tm-ctl-h-sm));
+    color: var(--tm-text);
+    border-radius: var(--tm-field-radius);
+    font-size: var(--tm-fs-md);
+  }
   .tm-form-dialog .tm-dialog-foot .tm-btn {
+    padding-inline: 1em;
+    font-weight: 550;
     min-height: 36px;
     font-size: var(--tm-fs-md);
   }

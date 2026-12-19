@@ -21,7 +21,9 @@ async function geometry(dialog: Locator) {
       panel: rect(panel),
       overflow: body.scrollHeight - body.clientHeight,
       controls: Array.from(
-        panel.querySelectorAll(".tm-dialog-main :is(input, .tm-select, .tm-dialog-foot)"),
+        panel.querySelectorAll(
+          ".tm-dialog-main :is(input, .tm-connection-dialog button, .tm-select, .tm-dialog-foot, .tm-dialog-foot button)",
+        ),
         rect,
       ),
     };
@@ -43,6 +45,29 @@ for (const theme of ["light", "dark"] as const) {
       }, theme);
     });
 
+    test("Quick connect keeps validation next to the footer at desktop size", async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const sidebar = frame(page);
+      await sidebar.addHostButton.click();
+      const dialog = sidebar.addHostDialog;
+      const quick = dialog.getByRole("textbox", { name: "Quick connect" });
+      await quick.fill("alice@build.test:70000");
+      await quick.press("Tab");
+      const error = dialog.getByRole("alert").filter({ hasText: /port/i });
+      await expect(error).toBeVisible();
+      await dialog.evaluate(async (el) => {
+        await document.fonts.ready;
+        await Promise.all(el.getAnimations().map((animation) => animation.finished));
+      });
+      const advanced = await dialog.getByRole("button", { name: "Advanced" }).boundingBox();
+      expect(advanced).toMatchObject({ x: 452, height: 30 });
+      expect(advanced?.width).toBeCloseTo(94.72, 0);
+      expect(advanced?.y).toBeCloseTo(624.81, 0);
+      const alert = await error.boundingBox();
+      expect(alert).toMatchObject({ x: 460, width: 512, height: 18 });
+      expect(Math.abs(alert!.y - 701)).toBeLessThanOrEqual(1);
+    });
+
     test("Add host holds every control still during validation and lookup", async ({ page }) => {
       const sidebar = frame(page);
       await sidebar.addHostButton.click();
@@ -57,6 +82,9 @@ for (const theme of ["light", "dark"] as const) {
       expect(before.panel).toMatchObject({ width: 588, height: 640 });
       expect(before.overflow).toBe(0);
       await expect(dialog.locator(".tm-validation")).toHaveCSS("height", "36px");
+      const advanced = dialog.getByRole("button", { name: "Advanced" });
+      await expect(advanced).toHaveCSS("height", "30px");
+      await expect(advanced).toHaveCSS("font-weight", "500");
       await quick.fill("alice@build.test:70000");
       expect(await geometry(dialog)).toEqual(before);
       await quick.press("Tab");

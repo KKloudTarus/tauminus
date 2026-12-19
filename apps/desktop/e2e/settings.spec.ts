@@ -582,6 +582,14 @@ for (const viewport of [
         ).toBe(true);
       }),
     );
+    const selectors = dialog.locator(".tm-set-ctl > .tm-select");
+    await expect(selectors.first()).toBeVisible();
+    await Promise.all(
+      (await selectors.all()).map(async (selector) => {
+        await expect(selector).toHaveCSS("width", "128px");
+        await expect(selector).toHaveCSS("font-weight", "400");
+      }),
+    );
     await dialog.getByRole("button", { name: "Theme", exact: true }).click();
     const list = page.getByRole("listbox");
     await Promise.all(
