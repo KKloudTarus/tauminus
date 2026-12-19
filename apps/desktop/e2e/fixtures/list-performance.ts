@@ -132,7 +132,7 @@ export async function agents() {
     Array.from(region.querySelectorAll("[data-flyout-row]"), (row) =>
       row.getAttribute("aria-label"),
     );
-  await until(() => region.querySelectorAll("li").length === 500, "500 sessions");
+  await until(() => region.querySelectorAll("[data-flyout-row]").length === 500, "500 sessions");
   const initial = labels();
   if (new Set(initial).size !== 500) throw new Error("Agent fixture has duplicate labels");
   const sent: number[] = [];
@@ -140,10 +140,15 @@ export async function agents() {
   const order = new Map(keys.map((key, i) => [key.runtimeId, i]));
   let unstable = false;
   const observer = new MutationObserver(() => {
-    const groups = region.querySelectorAll('section[aria-labelledby^="agents-group-"]');
-    const count =
-      region.querySelector("#agents-group-progress")?.parentElement?.querySelectorAll("li")
-        .length ?? 0;
+    const groups = new Map<string, Element[]>();
+    let current: Element[] = [];
+    for (const item of region.querySelectorAll('h3[id^="agents-group-"], [data-flyout-row]')) {
+      if (item.matches("h3")) {
+        current = [];
+        groups.set(item.id, current);
+      } else current.push(item);
+    }
+    const count = groups.get("agents-group-progress")?.length ?? 0;
     const now = performance.now();
     while (samples.length < count) {
       const started = sent.at(samples.length);
@@ -154,14 +159,13 @@ export async function agents() {
       samples.push(now - started);
     }
     const seen = new Set<number>();
-    for (const group of groups) {
+    for (const [group, rows] of groups) {
       let previous = -1;
-      for (const row of group.querySelectorAll("[data-flyout-row]")) {
+      for (const row of rows) {
         const id = row.getAttribute("aria-label")?.split(". ")[0] ?? "";
         const index = order.get(id) ?? -1;
         if (index <= previous || seen.has(index)) unstable = true;
-        if (group.getAttribute("aria-labelledby") === "agents-group-progress" && index >= count)
-          unstable = true;
+        if (group === "agents-group-progress" && index >= count) unstable = true;
         seen.add(index);
         previous = index;
       }
@@ -180,10 +184,38 @@ export async function agents() {
     await until(() => unstable || samples.length === 50, "50 rendered status changes");
     if (unstable)
       throw new Error("Regrouping lost, duplicated or reordered sessions during the burst");
-    return [metric("agent regroup p95 (ms)", summarize(samples).p95, 16)];
   } finally {
     observer.disconnect();
   }
+  const orderedLabels = () =>
+    labels().toSorted((a, b) => (a === b ? 0 : (a ?? "") < (b ?? "") ? -1 : 1));
+  const expected = orderedLabels();
+  const toggles: number[] = [];
+  for (let i = 0; i < 24; i++) {
+    const byHost = i % 2 === 0;
+    const button = element(
+      `button[aria-label="Group agents by ${byHost ? "host" : "status"}"]`,
+      region,
+    );
+    const start = performance.now();
+    button.click();
+    await until(
+      () => !!region.querySelector(byHost ? "#agents-group-local" : "#agents-group-progress"),
+      "regrouped headings",
+    );
+    element("[data-flyout-row]", region).getBoundingClientRect();
+    toggles.push(performance.now() - start);
+    const actual = orderedLabels();
+    if (
+      actual.length !== expected.length ||
+      actual.some((label, index) => label !== expected[index])
+    )
+      throw new Error("Changing grouping lost a session or changed its status");
+  }
+  return [
+    metric("agent regroup p95 (ms)", summarize(samples).p95, 16),
+    metric("agent status/host toggle p95 (ms)", summarize(toggles).p95, 16),
+  ];
 }
 
 export async function files() {

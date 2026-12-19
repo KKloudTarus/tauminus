@@ -67,13 +67,12 @@ const follows = (a: Element, b: Element) =>
   (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 
 function visibleGroups(list: Element) {
-  return Array.from(list.querySelectorAll("h3"), (heading) => ({
-    heading: heading.textContent,
-    rows: Array.from(
-      heading.closest("section")!.querySelectorAll("li button[data-flyout-row]"),
-      (row) => row.getAttribute("aria-label")?.split(". ")[0],
-    ),
-  }));
+  const groups: { heading: string | null; rows: string[] }[] = [];
+  for (const item of list.querySelectorAll("h3, li button[data-flyout-row]")) {
+    if (item.matches("h3")) groups.push({ heading: item.textContent, rows: [] });
+    else groups.at(-1)!.rows.push(item.getAttribute("aria-label")!.split(". ")[0]!);
+  }
+  return groups;
 }
 
 /** A client whose `list` rejects, so the region shows its load error. */
@@ -150,6 +149,24 @@ describe("AgentsRegion", () => {
       .elements()
       .map((el) => el.textContent);
     expect(groups).toEqual(["Need attention (1)", "In progress (1)"]);
+    const toggle = region().getByRole("button", { name: "Group agents by host" });
+    const sessions = Array.from(region().element().querySelectorAll("[data-flyout-row]"));
+    await toggle.click();
+    await expect
+      .element(region().getByRole("heading", { name: "This computer (2)" }))
+      .toBeVisible();
+    const group = region().getByRole("region", { name: "This computer (2)" }).element();
+    const members = group.querySelector("ul")!.getAttribute("aria-owns")!.split(" ");
+    expect(members).toHaveLength(2);
+    for (const session of sessions) {
+      expect(session.isConnected).toBe(true);
+      expect(members).toContain(session.closest("li")!.id);
+    }
+    await userEvent.keyboard("{Enter}");
+    await expect.element(toggle).toBeVisible();
+    await expect
+      .element(region().getByRole("heading", { name: "Need attention (1)" }))
+      .toBeVisible();
   });
 
   it("keeps the desktop group and row order on the phone and shows the status word for both pointers", async () => {
@@ -500,11 +517,17 @@ describe("AgentsRegion", () => {
       (name) => svgOf(name)?.outerHTML,
     );
     expect(new Set(shapes).size).toBe(3);
-    expect(svgOf("Needs input: permission")?.getAttribute("class")).toContain(
-      "text-status-attention",
-    );
-    expect(svgOf("Failed")?.getAttribute("class")).toContain("text-danger");
-    expect(svgOf("Working")?.getAttribute("class")).toContain("text-muted");
+    for (const [name, heading] of [
+      ["Needs input: permission", "Need attention"],
+      ["Failed", "Need attention"],
+      ["Working", "In progress"],
+    ] as const) {
+      const header = region()
+        .getByRole("heading", { name: new RegExp(heading, "u") })
+        .element();
+      expect(getComputedStyle(svgOf(name)!).color).toBe(getComputedStyle(header).color);
+    }
+    expect(svgOf("Working")?.classList.contains("tm-spinner-arc")).toBe(true);
   });
 
   it("shows the session name as the main line and names the input kind in the status mark", async () => {

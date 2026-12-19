@@ -13,7 +13,14 @@ import {
   Unconfirmed,
   Working,
 } from "@/design/icons.tsx";
-import { type ListedAgent, type StatusWord, statusLabel, statusWord } from "./agents-list.ts";
+import { Spinner } from "@/design/Button.tsx";
+import {
+  type ListedAgent,
+  type StatusWord,
+  groupOf,
+  statusLabel,
+  statusWord,
+} from "./agents-list.ts";
 
 /** The status icon: its own shape per status, with an accessible name and tooltip (9.2-R5). */
 const STATUS_ICON: Record<StatusWord, (props: { className?: string }) => React.JSX.Element> = {
@@ -40,12 +47,7 @@ export function AgentStatusIcon({ status, id }: { status: AgentStatus; id?: stri
   const description = row ? statusLabel(row) : word;
   const label = row?.stale ? `${description} (last known)` : description;
   const Icon = STATUS_ICON[word];
-  const colour =
-    word === "Needs input"
-      ? "text-status-attention"
-      : word === "Failed"
-        ? "text-danger"
-        : "text-muted";
+  const group = row ? groupOf(row) : word === "Starting" ? "progress" : "unknown";
   return (
     <span
       id={id}
@@ -53,9 +55,14 @@ export function AgentStatusIcon({ status, id }: { status: AgentStatus; id?: stri
       role="img"
       aria-label={label}
       data-tip={label}
+      style={{ color: `var(--tm-status-${group})` }}
       className="inline-flex shrink-0 items-center gap-1"
     >
-      <Icon className={`size-3 ${colour}`} aria-hidden />
+      {word === "Working" ? (
+        <Spinner className="size-3 [&_svg]:size-3" />
+      ) : (
+        <Icon className="size-3" aria-hidden />
+      )}
       <span
         aria-hidden="true"
         className={row?.cancelling ? "text-muted" : "hidden text-muted any-pointer-coarse:inline"}

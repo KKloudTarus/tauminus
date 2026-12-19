@@ -1350,6 +1350,21 @@ describe("the seen watcher", () => {
     expect(agents.seenCalls).toEqual([key]);
   });
 
+  it("distinguishes matching project names on different hosts without opening either", async () => {
+    const { app, agents, host, projects } = await setup({ links: new DrivenLinks() });
+    for (const hostId of [null, host.id]) {
+      projects.setFolder({ host: hostId, path: "/srv/ops" });
+      // oxlint-disable-next-line no-await-in-loop -- each save updates the project snapshot
+      const { added } = await app.projects.add({ host: hostId, path: "/srv/ops", name: "Ops" });
+      const key = { hostId, instance: "local", runtimeId: "same-title" };
+      agents.restore(key, "codex", null);
+      agents.report(key, { projectId: added.id, activity: "working" });
+    }
+    await show(app);
+    await expect.element(region().getByText("Ops on This computer")).toBeVisible();
+    await expect.element(region().getByText("Ops on " + host.label)).toBeVisible();
+  });
+
   it.each([0, 1])(
     "matches the moved agent in control window %i for the tab, activity and Send notes",
     async (agentWindow) => {
@@ -1692,19 +1707,31 @@ describe("the seen watcher", () => {
     // Mark it unread on this device.
     app.agentSessions!.markUnread(key);
     await waitFor(() =>
-      expect(region().getByRole("img", { name: "Unseen" }).elements()).toHaveLength(1),
+      expect(
+        region()
+          .getByRole("button", { name: /Not opened yet/u })
+          .elements(),
+      ).toHaveLength(1),
     );
     // Another event of the same result keeps it unread and sends no seen.
     agents.report(key, { activity: "idle", result: "completed" });
     await settle();
-    expect(region().getByRole("img", { name: "Unseen" }).elements()).toHaveLength(1);
+    expect(
+      region()
+        .getByRole("button", { name: /Not opened yet/u })
+        .elements(),
+    ).toHaveLength(1);
     expect(agents.seenCalls).toHaveLength(1);
     // Switching away and back clears the unread override.
     app.workspace.newTab(HOME_TERMINAL);
     await settle();
     app.tabs.showTab(sessionTabId);
     await waitFor(() =>
-      expect(region().getByRole("img", { name: "Unseen" }).elements()).toHaveLength(0),
+      expect(
+        region()
+          .getByRole("button", { name: /Not opened yet/u })
+          .elements(),
+      ).toHaveLength(0),
     );
     expect(agents.seenCalls).toHaveLength(1);
   });
@@ -1856,12 +1883,20 @@ describe("the row menu", () => {
     await page.getByRole("menuitem", { name: "Mark as unread" }).click();
     await waitFor(() => expect(app.agentSessions!.getSnapshot().rows[0]?.unseen).toBe(true));
     await waitFor(() =>
-      expect(region().getByRole("img", { name: "Unseen" }).elements()).toHaveLength(1),
+      expect(
+        region()
+          .getByRole("button", { name: /Not opened yet/u })
+          .elements(),
+      ).toHaveLength(1),
     );
     // A status change drops the unread override.
     agents.report(key, { activity: "working", result: null });
     await settle();
-    expect(region().getByRole("img", { name: "Unseen" }).elements()).toHaveLength(0);
+    expect(
+      region()
+        .getByRole("button", { name: /Not opened yet/u })
+        .elements(),
+    ).toHaveLength(0);
     // Mark as read now that it is finished again.
     agents.report(key, { activity: "idle", result: "failed", unseen: true });
     await settle();

@@ -122,7 +122,9 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     expect(below(states, color(surface), 4.5)).toEqual([]);
     const git = ["--tm-git-m", "--tm-git-a", "--tm-git-d", "--tm-git-new"];
     expect(below(git, color(surface), 4.5)).toEqual([]);
-    const status = ["attention", "progress", "completed", "idle"].map((n) => `--tm-status-${n}`);
+    const status = ["attention", "progress", "completed", "idle", "unknown"].map(
+      (n) => `--tm-status-${n}`,
+    );
     expect(below(status, color(surface), 4.5)).toEqual([]);
   });
 

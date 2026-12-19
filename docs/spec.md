@@ -809,7 +809,13 @@ rebound.
 
   Empty groups are hidden. Colour tells the groups apart on their headings:
   the attention colour, the accent, aqua for Completed, grey for Idle and
-  Unknown.
+  violet for Unknown. On desktop the Agents header can regroup by host.
+  This preserves session identities, unseen results and each status colour.
+  The first match also applies during a device-local cancel request. An
+  outstanding Needs input, Failed or Interrupted match stays under Need
+  attention with the Cancelling… label until fresh evidence or timeout.
+  This refines the placement described in ADR 0037. The device-local
+  request, timeout, evidence and result rules are unchanged.
 - Each row: the agent, the session or task name, the project on its host, and
   the time of the last update. Rows repeat no status word the heading already
   gives; a row's status icon names its exact status (Needs input, Failed or
@@ -818,8 +824,9 @@ rebound.
   result not seen yet carries an **unseen** mark, and Needs input names its
   kind, when the source gives one, the same way: in the icon's name and
   tooltip, and as a word on touch screens.
-- As in the UI reference, a desktop row has two lines: the name, then the
-  project on its host with the time at the line's end. Its menu button shows
+- A desktop row shows the title and time above the project and status.
+  Its accessible name and tooltip identify the agent and host. Stronger
+  title weight and accessible text identify unseen results. Its menu button shows
   over the row's end on hover or keyboard focus, and always on a touch screen.
   A group heading shows its row count at the heading's end.
 - No filter bar and no search field in the Agents region; the command palette
