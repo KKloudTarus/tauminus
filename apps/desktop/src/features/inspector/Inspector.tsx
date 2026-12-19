@@ -1202,7 +1202,7 @@ function TreePane({
                 }}
               >
                 <ChevronRight aria-hidden className={rootOpen ? "open" : undefined} />
-                <FolderOpen aria-hidden />
+                <Folder aria-hidden />
                 <span className="inspector-root-name">{tree.project.name}</span>
                 <span className="inspector-root-path">{tree.project.path}</span>
               </button>

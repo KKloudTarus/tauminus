@@ -166,14 +166,17 @@
 .inspector-tool-row {
   display: inline-flex;
   align-items: center;
-  gap: var(--tm-space-1);
+  gap: 5px;
   flex: 1 0 auto;
+}
+.inspector-tool-row .tm-icon-btn:where(:enabled:not([aria-disabled="true"])) {
+  color: var(--tm-text);
 }
 .inspector-tool-row .inspector-refresh {
   margin-right: auto;
 }
-.inspector-tool-row
-  .tm-icon-btn:not(
+.inspector-refresh
+  ~ .tm-icon-btn:not(
     :hover,
     :focus-visible,
     :active,
@@ -185,8 +188,8 @@
   color: var(--tm-dim);
 }
 .inspector-tool-row .tm-icon-btn svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
 }
 @media (pointer: coarse) {
   .inspector-tool-row {
@@ -205,7 +208,7 @@
 .inspector-root {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
   margin-block: 6px;
   padding: 0 6px;
@@ -264,7 +267,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--tm-fs-sm);
-  color: var(--tm-dim);
+  color: var(--tm-muted);
 }
 .inspector-search {
   flex: 1 1 80px;
