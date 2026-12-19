@@ -432,10 +432,11 @@
     background: var(--tm-field-selection);
     color: var(--tm-text);
   }
-  .tm-field-focus {
+  .tm-field-focus > input {
     outline: none;
   }
-  :root:not([data-pointer-focus]) :is(.tm-input, .tm-select, .tm-field-focus):focus-visible {
+  :root:not([data-pointer-focus]) .tm-field-focus:has(> input:focus-visible),
+  :root:not([data-pointer-focus]) :is(.tm-input, .tm-select):focus-visible {
     outline: var(--tm-focus-ring);
     outline-offset: 1px;
   }

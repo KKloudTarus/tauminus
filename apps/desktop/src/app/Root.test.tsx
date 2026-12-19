@@ -300,7 +300,9 @@ describe("Root", () => {
       const part = result.getByText(text, { exact: false }).element();
       expect.soft(part.scrollWidth).toBeLessThanOrEqual(part.clientWidth);
     }
-    expect(getComputedStyle(search.element()).outlineStyle).toBe("solid");
+    const field = getComputedStyle(search.element().parentElement!);
+    expect(field.outlineStyle).toBe("solid");
+    expect(field.borderRadius).toBe("7px");
   });
 
   it("opens the palette from the header and explains unavailable sync under Settings", async () => {

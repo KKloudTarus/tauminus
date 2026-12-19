@@ -32,6 +32,27 @@ async function shownAfter(start = performance.now()): Promise<number> {
 
 const tip = () => document.body.querySelector<HTMLElement>('[role="tooltip"]');
 
+it("keeps a hovered icon's label, reason and shortcut current", async () => {
+  const view = await render(
+    <>
+      <TooltipLayer />
+      <IconButton icon={<More />} label="Refresh" disabled reason="Refreshing" />
+    </>,
+  );
+  await settle();
+  await userEvent.hover(view.getByRole("button", { name: "Refresh" }));
+  const help = view.getByRole("tooltip");
+  await expect.element(help).toHaveTextContent("Refresh. Refreshing");
+  await view.rerender(
+    <>
+      <TooltipLayer />
+      <IconButton icon={<More />} label="Refresh status" kbd="F5" />
+    </>,
+  );
+  await expect.element(help).toHaveTextContent("Refresh statusF5");
+  await expect.element(help).not.toHaveTextContent("Refreshing");
+});
+
 it("refreshes an open tip when its host is renamed", async () => {
   const view = await render(
     <>

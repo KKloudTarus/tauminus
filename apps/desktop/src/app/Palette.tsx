@@ -27,7 +27,7 @@ import {
   Settings,
   SplitDown,
   SplitPane,
-  TerminalTab,
+  TerminalMark,
   Wrench,
 } from "@/design/icons.tsx";
 import { composing } from "@/design/focus.ts";
@@ -249,7 +249,7 @@ function PaletteSearch({
         </div>
       }
     >
-      <div className="flex shrink-0 items-center gap-2 mx-2.5 mt-2.5 rounded-[var(--tm-field-radius)] bg-[var(--tm-elev)] px-3">
+      <div className="tm-field-focus flex shrink-0 items-center gap-2 mx-2.5 mt-2.5 rounded-[var(--tm-field-radius)] bg-[var(--tm-elev)] px-3">
         <IconButton className="tm-palette-back" label="Back" icon={<ArrowLeft />} onClick={close} />
         <input
           data-autofocus
@@ -260,7 +260,7 @@ function PaletteSearch({
           aria-controls={listId}
           aria-activedescendant={selected?.id}
           placeholder={scoped ? "Find a project or tab…" : "Type a command, host or project…"}
-          className="tm-field-focus h-[46px] min-w-0 flex-1 bg-transparent text-[15px] font-medium placeholder:text-muted pointer-coarse:text-[length:var(--tm-touch-field-text)]"
+          className="h-[46px] min-w-0 flex-1 bg-transparent text-[15px] font-medium placeholder:text-muted pointer-coarse:text-[length:var(--tm-touch-field-text)]"
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -303,7 +303,7 @@ function PaletteSearch({
                     aria-posinset={position}
                     aria-selected={active}
                     aria-disabled={unavailable !== undefined ? true : undefined}
-                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-row-radius)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold aria-selected:text-[color:var(--tm-select-text)] [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-[color:var(--tm-select-text)] pointer-coarse:min-h-[var(--tm-touch-target)]"
+                    className="flex min-h-[34px] w-full cursor-default items-center gap-2.5 rounded-[var(--tm-radius-lg)] px-2.5 py-1.5 text-left leading-[18px] text-[13px] font-medium text-foreground aria-disabled:text-muted aria-selected:bg-select aria-selected:font-semibold aria-selected:text-[color:var(--tm-select-text)] [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted aria-selected:[&>svg]:text-[color:var(--tm-select-text)] pointer-coarse:min-h-[var(--tm-touch-target)]"
                     onMouseDown={(event) => event.preventDefault()}
                     onPointerMove={() => {
                       if (!active) {
@@ -366,7 +366,7 @@ function CommandIcon({ command }: { command: Command }) {
   }
   const Glyph = {
     Navigate: CommandKey,
-    "Terminal & agents": TerminalTab,
+    "Terminal & agents": TerminalMark,
     "Project & sessions": Folder,
     "Host tools": Wrench,
   }[command.group];
