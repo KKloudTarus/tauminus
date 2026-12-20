@@ -799,10 +799,16 @@ test.describe("frame modes", () => {
     await expect.poll(() => inspector.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
     await app.inspectorToggle.click();
     await expect(sheet).toHaveCount(0);
+    await expect(app.inspectorToggle).toBeFocused();
+    await app.inspectorToggle.click();
+    await expect(sheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(app.inspectorToggle).toBeFocused();
     await app.inspectorToggle.click();
     await expect(sheet).toBeVisible();
     await page.mouse.click(320, 320);
     await expect(sheet).toHaveCount(0);
+    await expect(app.inspectorToggle).toBeFocused();
   });
 
   test("opens the Inspector dock or sheet in every window mode", async ({ page }) => {
