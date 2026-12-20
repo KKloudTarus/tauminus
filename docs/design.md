@@ -204,9 +204,11 @@ clamp the box 8 px inside the window (`design/position.ts`).
   at most 54 px; a longer name ends in an ellipsis, and the button's name
   and tooltip keep it whole.
 
-- `app/phone-layout.ts` and the `phone.css` import in `app/styles.css` use
-  the same rule. The phone frame applies below 760 px wide, or below 500 px
-  high when the primary pointer is coarse.
+- Desktop builds retain the desktop frame and its saved layout at every
+  width. Set `VITE_TAUMINUS_PHONE_LAYOUT=1` at build time to opt into
+  [phone navigation](../apps/desktop/src/app/phone-layout.ts). The test
+  and e2e modes enable it for regression coverage. Keep the media query
+  for `phone.css` aligned with the [phone breakpoints](spec.md).
 - `Dialog` uses its own container. Below 640 px wide or 560 px high it fills
   the container and shows Back in the header. At 640 × 560 px it still shows
   Close. Use `Sheet` for an edge panel.

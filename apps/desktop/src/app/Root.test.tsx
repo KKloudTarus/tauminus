@@ -217,6 +217,38 @@ describe("Root", () => {
     expect(view.getByRole("banner").element().getBoundingClientRect().top).toBe(0);
   });
 
+  it("keeps the desktop workspace on launch and resize without the phone flag", async ({
+    onTestFinished,
+  }) => {
+    const { innerWidth, innerHeight } = window;
+    vi.stubEnv("VITE_TAUMINUS_PHONE_LAYOUT", undefined);
+    vi.stubGlobal("isTauri", true);
+    onTestFinished(async () => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      await page.viewport(innerWidth, innerHeight);
+    });
+    await page.viewport(683, 760);
+    const app = shell();
+    app.workspace.newTab(HOME_TERMINAL);
+    const view = await render(<Root shell={app} />);
+    const tabs = view.getByRole("tablist", { name: "Terminal tabs" });
+    await expect.element(tabs).toBeVisible();
+    const original = tabs.element();
+    const resize = async (width: number, mode: "wide" | "medium" | "narrow") => {
+      await page.viewport(width, 760);
+      await vi.waitFor(() => expect(app.getState().frameMode).toBe(mode));
+      expect(tabs.element()).toBe(original);
+      expect(app.windowLayout.isPhone).toBe(false);
+      expect(document.querySelector(".tm-phone-frame")).toBeNull();
+      await expect.element(view.getByRole("group", { name: "Window" })).toBeVisible();
+    };
+    await resize(1200, "wide");
+    await resize(759, "medium");
+    await resize(480, "narrow");
+    await resize(1200, "wide");
+  });
+
   it("keeps a title bar with the window buttons in a phone-sized native window", async () => {
     vi.stubGlobal("isTauri", true);
     const app = shell();
