@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { displayPath } from "@/ipc/file-names.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { HostSelect } from "../hosts/HostSelect.tsx";
@@ -51,8 +52,7 @@ function sortEntries(entries: readonly EntryView[], key: Column, asc: boolean) {
  * (`\\?\C:\` reads `C:`, `\\?\UNC\srv\share` reads `\\srv\share`).
  */
 function rootLabel(root: string): string {
-  const unc = /^\\\\[?.]\\UNC\\/u;
-  const clean = unc.test(root) ? "\\\\" + root.replace(unc, "") : root.replace(/^\\\\[?.]\\/u, "");
+  const clean = displayPath(root);
   return /^[A-Za-z]:[\\/]$/u.test(clean)
     ? clean.slice(0, 2)
     : clean.replace(/[\\/]$/u, "") || clean;
@@ -412,7 +412,7 @@ export function FilePane({
             className="sftp-path"
             aria-label={name + " path"}
             spellCheck={false}
-            value={typed ?? side.path}
+            value={typed ?? displayPath(side.path)}
             onChange={(e) => setTyped(e.target.value)}
             onBlur={() => setTyped(undefined)}
             onKeyDown={(e) => {
