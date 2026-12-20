@@ -385,19 +385,22 @@ export function FilePane({
             if (typed) go(typed);
           }}
         >
-          <nav className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
-            {crumbs(side.path).map((c, i, all) => (
-              <span key={c.path}>
-                {i > 0 && <ChevronRight aria-hidden="true" />}
-                <button
-                  type="button"
-                  aria-current={i === all.length - 1 ? "location" : undefined}
-                  onClick={() => go(c.path)}
-                >
-                  {c.name}
-                </button>
-              </span>
-            ))}
+          <nav key={side.path} className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
+            <div>
+              {crumbs(side.path).map((c, i, all) => (
+                <span key={c.path}>
+                  {i > 0 && <ChevronRight aria-hidden="true" />}
+                  <button
+                    type="button"
+                    aria-current={i === all.length - 1 ? "location" : undefined}
+                    data-tip={c.name}
+                    onClick={() => go(c.path)}
+                  >
+                    {c.name}
+                  </button>
+                </span>
+              ))}
+            </div>
           </nav>
           {/* Typing a path: hidden until focused, then it takes the crumbs' place. */}
           <TextInput
