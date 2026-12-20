@@ -1,0 +1,5052 @@
+{
+  "baseCommit": "fb9d4321db4b9c84660e38f50c3fce6bcc5c3270",
+  "branch": "docs/product-cleanup-inventory",
+  "capturedAt": "2026-12-20T14:15:59.631Z",
+  "platform": "Windows 10.0.26300 · Chromium 159.0.8154.6 · Playwright 1.65.2",
+  "screenshots": [
+    {
+      "id": "workspace-01-workspace-default-dark",
+      "path": "screenshots/01-workspace/01-workspace-default-dark.png",
+      "surface": "workspace",
+      "feature": "workspace-default",
+      "state": "Lần đầu · Home, terminal và status bar",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lần đầu · Home, terminal và status bar",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:55.722Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9b8db37721a055f70ea04c6e51ce15434158d0124722aeceb76110467c27bfbf"
+    },
+    {
+      "id": "workspace-02-workspace-rail-dark",
+      "path": "screenshots/01-workspace/02-workspace-rail-dark.png",
+      "surface": "workspace",
+      "feature": "workspace-rail",
+      "state": "Sidebar thu gọn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sidebar thu gọn",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:56.279Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4ce368c81a6076deb6922e95868bfa32bcf688601ad3852a19941ba211249f13"
+    },
+    {
+      "id": "workspace-03-app-menu-dark",
+      "path": "screenshots/01-workspace/03-app-menu-dark.png",
+      "surface": "workspace",
+      "feature": "app-menu",
+      "state": "App menu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "App menu",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:56.916Z",
+      "deviceScaleFactor": 1,
+      "sha256": "45199872480f558065a740a6b0e79be6912e7761acf48b25eb3ba4d94278e216"
+    },
+    {
+      "id": "workspace-04-palette-dark",
+      "path": "screenshots/01-workspace/04-palette-dark.png",
+      "surface": "workspace",
+      "feature": "palette",
+      "state": "Command palette",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Command palette",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:57.677Z",
+      "deviceScaleFactor": 1,
+      "sha256": "1d1ba98794065a4267dbafdc34a1afd1a127f282806f3497eeb0d7d4c4eb0f1a"
+    },
+    {
+      "id": "workspace-05-new-tab-dark",
+      "path": "screenshots/01-workspace/05-new-tab-dark.png",
+      "surface": "workspace",
+      "feature": "new-tab",
+      "state": "New tab · launcher",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New tab · launcher",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:58.288Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2f98cc3d5791af9c57eafa58408a13b78da022a686c9b73673bbd93d8332c129"
+    },
+    {
+      "id": "workspace-06-pane-layout-dark",
+      "path": "screenshots/01-workspace/06-pane-layout-dark.png",
+      "surface": "workspace",
+      "feature": "pane-layout",
+      "state": "Pane layout",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Pane layout",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:58.837Z",
+      "deviceScaleFactor": 1,
+      "sha256": "70e31cc3cc9389d61b84b883d339b895865062751bed82d2b7f3488d078bb908"
+    },
+    {
+      "id": "workspace-07-split-two-dark",
+      "path": "screenshots/01-workspace/07-split-two-dark.png",
+      "surface": "workspace",
+      "feature": "split-two",
+      "state": "Hai pane · active/inactive",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Hai pane · active/inactive",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:59.379Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5e1b7b0792eb3609d8da7b1644f2fff8943f9ad0007dd40939b3a07441baa359"
+    },
+    {
+      "id": "workspace-08-tab-menu-dark",
+      "path": "screenshots/01-workspace/08-tab-menu-dark.png",
+      "surface": "workspace",
+      "feature": "tab-menu",
+      "state": "Tab context menu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tab context menu",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:59.922Z",
+      "deviceScaleFactor": 1,
+      "sha256": "691656a87d6700b635462750a0284721dfa067dd8b7c110b976d73c872a04758"
+    },
+    {
+      "id": "workspace-09-maximized-dark",
+      "path": "screenshots/01-workspace/09-maximized-dark.png",
+      "surface": "workspace",
+      "feature": "maximized",
+      "state": "Maximize Pane",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Maximize Pane",
+      "sourceReferences": [
+        "apps/desktop/e2e/workspace.spec.ts",
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:00.428Z",
+      "deviceScaleFactor": 1,
+      "sha256": "c4008d09b3491798305c320ac00f0bd47de015b6e50f6ff4370cf655bccce249"
+    },
+    {
+      "id": "workspace-10-split-four-dark",
+      "path": "screenshots/01-workspace/10-split-four-dark.png",
+      "surface": "workspace",
+      "feature": "split-four",
+      "state": "Bốn pane trong một tab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Bốn pane trong một tab",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/scenarios.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:03.400Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2c0cececd19a3244f507f4c775c10550bb174e63b5f5e051efcdcb0bb74a3206"
+    },
+    {
+      "id": "workspace-11-broadcast-dark",
+      "path": "screenshots/01-workspace/11-broadcast-dark.png",
+      "surface": "workspace",
+      "feature": "broadcast",
+      "state": "Broadcast input · bốn pane",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Broadcast input · bốn pane",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/scenarios.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:04.009Z",
+      "deviceScaleFactor": 1,
+      "sha256": "7c546a1867a90f80ee36d71ff0d398fea5a49b65bc5fb0c8bfa5123c5dcfab27"
+    },
+    {
+      "id": "workspace-12-broadcast-typing-dark",
+      "path": "screenshots/01-workspace/12-broadcast-typing-dark.png",
+      "surface": "workspace",
+      "feature": "broadcast-typing",
+      "state": "Soạn lệnh khi broadcast",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Soạn lệnh khi broadcast",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/scenarios.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:04.509Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2cbac9ef888b63f0038037cae06f577c58af78c561a2275dcecb2cc8f665f980"
+    },
+    {
+      "id": "workspace-15-host-tree-dark",
+      "path": "screenshots/01-workspace/15-host-tree-dark.png",
+      "surface": "workspace",
+      "feature": "host-tree",
+      "state": "Nhóm host và các project giả",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Nhóm host và các project giả",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/data.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:08.583Z",
+      "deviceScaleFactor": 1,
+      "sha256": "100da34ddcf2fb32d3c93e9be6458488e3776e1bc1354aa01fdbd512c8a56946"
+    },
+    {
+      "id": "workspace-16-tab-overflow-dark",
+      "path": "screenshots/01-workspace/16-tab-overflow-dark.png",
+      "surface": "workspace",
+      "feature": "tab-overflow",
+      "state": "12 tab · thanh tab tràn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "12 tab · thanh tab tràn",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/data.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:12.068Z",
+      "deviceScaleFactor": 1,
+      "sha256": "835b71d16671cfb59121b955dd21a3a6caaa5046fb57804be84ec1a6797d21eb"
+    },
+    {
+      "id": "workspace-17-small-many-tabs-dark",
+      "path": "screenshots/01-workspace/17-small-many-tabs-dark.png",
+      "surface": "workspace",
+      "feature": "small-many-tabs",
+      "state": "1280 · danh sách nhiều tab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "backend": "e2e-fake",
+      "description": "1280 · danh sách nhiều tab",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/data.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:12.528Z",
+      "deviceScaleFactor": 1,
+      "sha256": "e8285e2653b0e20bd86d0cc678069097ec6ccf6ae3f90769896168a5c1ce4f72"
+    },
+    {
+      "id": "workspace-18-after-reload-dark",
+      "path": "screenshots/01-workspace/18-after-reload-dark.png",
+      "surface": "workspace",
+      "feature": "after-reload",
+      "state": "Sau reload · so sánh trạng thái tab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "backend": "e2e-fake",
+      "description": "Sau reload · so sánh trạng thái tab",
+      "sourceReferences": [
+        "apps/desktop/e2e/fixtures/data.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:15.463Z",
+      "deviceScaleFactor": 1,
+      "sha256": "29fc0c2b40ad05304fcbc4aab54de55603ead56ed92079a577adfae7e0f951e3"
+    },
+    {
+      "id": "hosts-01-add-host-dark",
+      "path": "screenshots/02-hosts/01-add-host-dark.png",
+      "surface": "hosts",
+      "feature": "add-host",
+      "state": "Add host · Create connection",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Add host · Create connection",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:58.941Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d6c06a0018442246844ccfcf965dd61e168bd7c66276df21fd4c3b684b2dd863"
+    },
+    {
+      "id": "hosts-02-quick-connect-dark",
+      "path": "screenshots/02-hosts/02-quick-connect-dark.png",
+      "surface": "hosts",
+      "feature": "quick-connect",
+      "state": "Quick connect · SSH",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Quick connect · SSH",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:59.530Z",
+      "deviceScaleFactor": 1,
+      "sha256": "530c43024b2a7b4bd4f0732621e8a8fcb196c7852d811a158ad1eb450e50fa34"
+    },
+    {
+      "id": "hosts-03-verify-host-dark",
+      "path": "screenshots/02-hosts/03-verify-host-dark.png",
+      "surface": "hosts",
+      "feature": "verify-host",
+      "state": "Verify identity · fingerprint giả lập",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Verify identity · fingerprint giả lập",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:00.208Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4df07be2eb913e4d345f165b934059795e1cc1f483c8e50f13013c1d8748eaac"
+    },
+    {
+      "id": "hosts-04-authentication-dark",
+      "path": "screenshots/02-hosts/04-authentication-dark.png",
+      "surface": "hosts",
+      "feature": "authentication",
+      "state": "Hộp Password trước khi nhập",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Hộp Password trước khi nhập",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:00.984Z",
+      "deviceScaleFactor": 1,
+      "sha256": "722b59a2580aaea2d1bbe1404548d1a22a8df9620978efbdeb4c842847431103"
+    },
+    {
+      "id": "hosts-05-preflight-dark",
+      "path": "screenshots/02-hosts/05-preflight-dark.png",
+      "surface": "hosts",
+      "feature": "preflight",
+      "state": "Kết quả kiểm tra môi trường",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Kết quả kiểm tra môi trường",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:01.791Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ac8a7d2627b8ba0af424a4e0a65e4e77e0b1ff0b0f75955154c7bb2dd58c74cf"
+    },
+    {
+      "id": "hosts-06-host-options-dark",
+      "path": "screenshots/02-hosts/06-host-options-dark.png",
+      "surface": "hosts",
+      "feature": "host-options",
+      "state": "Tùy chọn sau kiểm tra",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tùy chọn sau kiểm tra",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:02.388Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d2b95b9ab645fd53ba3a8a05f3374e3fdc955d89e6e7b5fa400cfa58021cd0b7"
+    },
+    {
+      "id": "hosts-07-ssh-open-dark",
+      "path": "screenshots/02-hosts/07-ssh-open-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-open",
+      "state": "Open prompt · xác nhận lại fingerprint khi mở phiên",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Open prompt · xác nhận lại fingerprint khi mở phiên",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:03.558Z",
+      "deviceScaleFactor": 1,
+      "sha256": "dc6635c6348cbced82ea64cd6650df87f3bd37386b4a71a53746649e720ddce6"
+    },
+    {
+      "id": "hosts-09-ssh-edit-dark",
+      "path": "screenshots/02-hosts/09-ssh-edit-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-edit",
+      "state": "Edit prompt · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Edit prompt · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts",
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:05.226Z",
+      "deviceScaleFactor": 1,
+      "sha256": "a2dd553935fe49a982589b3658a6bd6cf931dfaa42f05fa9008cb831cc53621a"
+    },
+    {
+      "id": "hosts-12-import-dark",
+      "path": "screenshots/02-hosts/12-import-dark.png",
+      "surface": "hosts",
+      "feature": "import",
+      "state": "Add host · File or cloud",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Add host · File or cloud",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:24.749Z",
+      "deviceScaleFactor": 1,
+      "sha256": "701cb75ec2f1f485151482de7128bb4c2126037450f0299c2afbf3d671c7eb77"
+    },
+    {
+      "id": "hosts-15-saved-host-dark",
+      "path": "screenshots/02-hosts/15-saved-host-dark.png",
+      "surface": "hosts",
+      "feature": "saved-host",
+      "state": "Lab chưa kết nối",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lab chưa kết nối",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:28.536Z",
+      "deviceScaleFactor": 1,
+      "sha256": "1933a676683a35ed88e6b449b7b5b41c93604746b631ae323c42539b6f22632c"
+    },
+    {
+      "id": "hosts-16-host-menu-dark",
+      "path": "screenshots/02-hosts/16-host-menu-dark.png",
+      "surface": "hosts",
+      "feature": "host-menu",
+      "state": "Menu của Lab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Menu của Lab",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:29.136Z",
+      "deviceScaleFactor": 1,
+      "sha256": "3d7c8f42a4104546f27704b3560507dfb2ea3a47bf6f3c87dedd172a15541f78"
+    },
+    {
+      "id": "hosts-17-failed-dark",
+      "path": "screenshots/02-hosts/17-failed-dark.png",
+      "surface": "hosts",
+      "feature": "failed",
+      "state": "Lab · kết nối thất bại",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lab · kết nối thất bại",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:30.304Z",
+      "deviceScaleFactor": 1,
+      "sha256": "abd05e9261ba2e5697d0f074cb204cafdd1982f8f6cc6b21357fd572e079fe32"
+    },
+    {
+      "id": "hosts-20-build-saved-dark",
+      "path": "screenshots/02-hosts/20-build-saved-dark.png",
+      "surface": "hosts",
+      "feature": "build-saved",
+      "state": "Build lab · chưa kết nối",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Build lab · chưa kết nối",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:09.331Z",
+      "deviceScaleFactor": 1,
+      "sha256": "1bc51c91a4d0882c2ff3edbc24662f81232b3cc7ba489531b5453be1e236aa2f"
+    },
+    {
+      "id": "hosts-21-saved-menu-dark",
+      "path": "screenshots/02-hosts/21-saved-menu-dark.png",
+      "surface": "hosts",
+      "feature": "saved-menu",
+      "state": "Actions for Build lab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Actions for Build lab",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:09.851Z",
+      "deviceScaleFactor": 1,
+      "sha256": "e441daeaaccc620c2a443f5c74883bee28d56de9dd0e74cd6d346b57c81b41e9"
+    },
+    {
+      "id": "hosts-22-build-shell-dark",
+      "path": "screenshots/02-hosts/22-build-shell-dark.png",
+      "surface": "hosts",
+      "feature": "build-shell",
+      "state": "Terminal · sau Connect",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal · sau Connect",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:10.972Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f6334870b3e8e7e79785c58ee113f7f1e828e0833837d853e7d3619771a1ff04"
+    },
+    {
+      "id": "hosts-26-auth-method-dark",
+      "path": "screenshots/02-hosts/26-auth-method-dark.png",
+      "surface": "hosts",
+      "feature": "auth-method",
+      "state": "Authentication · Method",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Authentication · Method",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:16.667Z",
+      "deviceScaleFactor": 1,
+      "sha256": "1385ac63defd84dbdf040bff8f61380d6c3805baacd58c5935eb190bdaf84c8f"
+    },
+    {
+      "id": "hosts-27-advanced-dark",
+      "path": "screenshots/02-hosts/27-advanced-dark.png",
+      "surface": "hosts",
+      "feature": "advanced",
+      "state": "Advanced · SSH",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Advanced · SSH",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:17.501Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d65b7ba9542221d334ddea71abf6a0d41547a7d6ce046e00844bd076399c8ea6"
+    },
+    {
+      "id": "hosts-28-ssh-config-dark",
+      "path": "screenshots/02-hosts/28-ssh-config-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-config",
+      "state": "Import from SSH config",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Import from SSH config",
+      "sourceReferences": [
+        "apps/desktop/e2e/add-host.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:18.247Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f1ab07721715100c7543a6b58b08d64e5cf16943f1ee4e7c1165b326872b5842"
+    },
+    {
+      "id": "hosts-30-reconnect-offline-dark",
+      "path": "screenshots/02-hosts/30-reconnect-offline-dark.png",
+      "surface": "hosts",
+      "feature": "reconnect-offline",
+      "state": "Reconnecting · input bị khóa",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Reconnecting · input bị khóa",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:41.959Z",
+      "deviceScaleFactor": 1,
+      "sha256": "c87b2322dfd891f7ed7b4c89212395fedf3c72207c48d66fad22c7362f7e7844"
+    },
+    {
+      "id": "hosts-31-reconnect-check-dark",
+      "path": "screenshots/02-hosts/31-reconnect-check-dark.png",
+      "surface": "hosts",
+      "feature": "reconnect-check",
+      "state": "Reconnect host · Check failed, còn màn hình cache",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Reconnect host · Check failed, còn màn hình cache",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:43.301Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9ad5ba00e6f6af074f07a68622ba20629bed57c9142d64bb96ef91559bda97f6"
+    },
+    {
+      "id": "hosts-32-reconnect-terminal-dark",
+      "path": "screenshots/02-hosts/32-reconnect-terminal-dark.png",
+      "surface": "hosts",
+      "feature": "reconnect-terminal",
+      "state": "New terminal · phiên mới bên cạnh tab cũ",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New terminal · phiên mới bên cạnh tab cũ",
+      "sourceReferences": [
+        "apps/desktop/e2e/reconnect.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:44.287Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5c7aac466239ef4cec8a51a51e544e9fd5fa2377bfa06e302865c7700af7eb32"
+    },
+    {
+      "id": "hosts-35-ssh-aliases-dark",
+      "path": "screenshots/02-hosts/35-ssh-aliases-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-aliases",
+      "state": "Alias từ SSH config giả · chưa nhập",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Alias từ SSH config giả · chưa nhập",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T14:00:02.500Z",
+      "deviceScaleFactor": 1,
+      "sha256": "44307e40eb03e69b33c1e6e40829a046046cba0dbbc0e99233de8689907dcc29"
+    },
+    {
+      "id": "hosts-40-ssh-password-dark",
+      "path": "screenshots/02-hosts/40-ssh-password-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-password",
+      "state": "Xác thực của phiên SSH sau wizard",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Xác thực của phiên SSH sau wizard",
+      "sourceReferences": [
+        "apps/desktop/e2e/ssh.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:09.988Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f9523a51807ea2dfad75107e2c7fd11a68d77f3c4d16561d5146b2a33f118100"
+    },
+    {
+      "id": "hosts-41-ssh-usable-dark",
+      "path": "screenshots/02-hosts/41-ssh-usable-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-usable",
+      "state": "Prompt sẵn sàng",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Prompt sẵn sàng",
+      "sourceReferences": [
+        "apps/desktop/e2e/ssh.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:10.518Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b1eec61b54bdc4f41047d8c0c6a30c75f0f6b42f6a77f93780b725c307e04d84"
+    },
+    {
+      "id": "hosts-42-ssh-echo-dark",
+      "path": "screenshots/02-hosts/42-ssh-echo-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-echo",
+      "state": "Chạy echo để xác nhận phiên nhận input",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Chạy echo để xác nhận phiên nhận input",
+      "sourceReferences": [
+        "apps/desktop/e2e/ssh.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:11.037Z",
+      "deviceScaleFactor": 1,
+      "sha256": "0e5e2f2b05c0787b03488b07a335a7bc906c989b546ce03a04bd80d2d5cb1460"
+    },
+    {
+      "id": "hosts-43-ssh-actions-dark",
+      "path": "screenshots/02-hosts/43-ssh-actions-dark.png",
+      "surface": "hosts",
+      "feature": "ssh-actions",
+      "state": "Menu host đã kết nối",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Menu host đã kết nối",
+      "sourceReferences": [
+        "apps/desktop/e2e/ssh.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:11.573Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6cd1c7d62e2fc93c74189e3466f5588fb27f04a74cc5846760c56817278cf9a5"
+    },
+    {
+      "id": "hosts-46-edit-lab-dark",
+      "path": "screenshots/02-hosts/46-edit-lab-dark.png",
+      "surface": "hosts",
+      "feature": "edit-lab",
+      "state": "Edit Lab · host chưa kết nối",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Edit Lab · host chưa kết nối",
+      "sourceReferences": [
+        "apps/desktop/src/features/hosts/HostEditForm.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:04:54.416Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9a9bf113a72a19c9c75e162e3e92ac615a25c427bedc9ed9b6d63fbd4e8eff12"
+    },
+    {
+      "id": "hosts-47-edit-host-part-1-dark",
+      "path": "screenshots/02-hosts/47-edit-host-part-1-dark.png",
+      "surface": "hosts",
+      "feature": "edit-host-part-1",
+      "state": "Edit Lab · phần dưới",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Edit Lab · phần dưới",
+      "sourceReferences": [
+        "apps/desktop/src/features/hosts/HostEditForm.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:04:55.020Z",
+      "deviceScaleFactor": 1,
+      "sha256": "405e91163cc1a9d9d78e68198ad52b05191b85fded0101e5e1e5f8c6e3fdb766"
+    },
+    {
+      "id": "terminal-01-unicode-dark",
+      "path": "screenshots/03-terminal/01-unicode-dark.png",
+      "surface": "terminal",
+      "feature": "unicode",
+      "state": "Local shell · tiếng Việt, CJK và ký tự vùng private use",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Local shell · tiếng Việt, CJK và ký tự vùng private use",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:41.322Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f48cc3fefb0945ec35c89a2765186b407c8e1508420903de8ef5deb6cf18e9eb"
+    },
+    {
+      "id": "terminal-02-long-command-dark",
+      "path": "screenshots/03-terminal/02-long-command-dark.png",
+      "surface": "terminal",
+      "feature": "long-command",
+      "state": "Lệnh và output xuống dòng",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lệnh và output xuống dòng",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:42.171Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b72da90bb90aab80e61cb1caecb8308f7cd7e436a3486968568e20a3d3ad007c"
+    },
+    {
+      "id": "terminal-03-command-blocks-dark",
+      "path": "screenshots/03-terminal/03-command-blocks-dark.png",
+      "surface": "terminal",
+      "feature": "command-blocks",
+      "state": "Shell integration · lệnh lỗi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Shell integration · lệnh lỗi",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:42.686Z",
+      "deviceScaleFactor": 1,
+      "sha256": "0d852d014708c301887370bbff6c5229b7781d69ad56eb4325a9097ba6d5db81"
+    },
+    {
+      "id": "terminal-04-terminal-search-dark",
+      "path": "screenshots/03-terminal/04-terminal-search-dark.png",
+      "surface": "terminal",
+      "feature": "terminal-search",
+      "state": "Find in terminal · module",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Find in terminal · module",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:43.183Z",
+      "deviceScaleFactor": 1,
+      "sha256": "bba46fb00a3633babdfc66465a287d66d12d8f976d874952fad6d350f6ddfda0"
+    },
+    {
+      "id": "terminal-05-completion-dark",
+      "path": "screenshots/03-terminal/05-completion-dark.png",
+      "surface": "terminal",
+      "feature": "completion",
+      "state": "Git completion",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Git completion",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:43.687Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d5ce4994db2f533fa66c121e9972add1052ce6d884f28603427477ab10728e0b"
+    },
+    {
+      "id": "terminal-06-selection-dark",
+      "path": "screenshots/03-terminal/06-selection-dark.png",
+      "surface": "terminal",
+      "feature": "selection",
+      "state": "Chọn bằng chuột trong xterm",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Chọn bằng chuột trong xterm",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts",
+        "apps/desktop/e2e/terminal-find.spec.ts",
+        "apps/desktop/e2e/complete.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:44.342Z",
+      "deviceScaleFactor": 1,
+      "sha256": "147c8297ff5a926b428024adb3328053768c712ef0cab5e9f7bc63e0dacf899b"
+    },
+    {
+      "id": "terminal-10-ssh-production-dark",
+      "path": "screenshots/03-terminal/10-ssh-production-dark.png",
+      "surface": "terminal",
+      "feature": "ssh-production",
+      "state": "SSH · prod · prompt giả",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "SSH · prod · prompt giả",
+      "sourceReferences": [
+        "apps/desktop/e2e/hosts.spec.ts",
+        "apps/desktop/src/features/terminal/PasteConfirmDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:48.801Z",
+      "deviceScaleFactor": 1,
+      "sha256": "05c20de05d2a309537f4dccd3f5a61bd3ddb3ac88005e2c93cc0b2cb8296e859"
+    },
+    {
+      "id": "terminal-11-paste-dark",
+      "path": "screenshots/03-terminal/11-paste-dark.png",
+      "surface": "terminal",
+      "feature": "paste",
+      "state": "Multiline paste · ClipboardEvent giả lập",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Multiline paste · ClipboardEvent giả lập",
+      "sourceReferences": [
+        "apps/desktop/e2e/hosts.spec.ts",
+        "apps/desktop/src/features/terminal/PasteConfirmDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:49.497Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d65a0834f1d61849207ca517c88a20676099d383bd5f9bebaaeaab07f68e14be"
+    },
+    {
+      "id": "terminal-13-long-output-dark",
+      "path": "screenshots/03-terminal/13-long-output-dark.png",
+      "surface": "terminal",
+      "feature": "long-output",
+      "state": "44 lệnh echo · cuối buffer",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "44 lệnh echo · cuối buffer",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:53.404Z",
+      "deviceScaleFactor": 1,
+      "sha256": "47c14c96fa0916da7cdb09373de3fd8b6e53541bc359d8aef4eb0202df0385ec"
+    },
+    {
+      "id": "terminal-14-scrollback-dark",
+      "path": "screenshots/03-terminal/14-scrollback-dark.png",
+      "surface": "terminal",
+      "feature": "scrollback",
+      "state": "Scrollback · cuộn lên",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Scrollback · cuộn lên",
+      "sourceReferences": [
+        "apps/desktop/src/ipc/fake.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:54.242Z",
+      "deviceScaleFactor": 1,
+      "sha256": "298db3aa5c213661cfa7452ee365048ef798a0a73230628a64b0601847a86afe"
+    },
+    {
+      "id": "terminal-16-history-suggestion-dark",
+      "path": "screenshots/03-terminal/16-history-suggestion-dark.png",
+      "surface": "terminal",
+      "feature": "history-suggestion",
+      "state": "Gợi ý history, recording và broadcast",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Gợi ý history, recording và broadcast",
+      "sourceReferences": [
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:37.018Z",
+      "deviceScaleFactor": 1,
+      "sha256": "738802a9fae54f6fe2e5b92867af101aee55dd4a319e9bdb6b7f7fe1899a8cd6"
+    },
+    {
+      "id": "terminal-17-suggestion-accepted-dark",
+      "path": "screenshots/03-terminal/17-suggestion-accepted-dark.png",
+      "surface": "terminal",
+      "feature": "suggestion-accepted",
+      "state": "Sau phím End",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sau phím End",
+      "sourceReferences": [
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:37.498Z",
+      "deviceScaleFactor": 1,
+      "sha256": "47a0a694406f4ec25b5463f8a8a24e05bf973743212b7e80aa149b41ae2f4c54"
+    },
+    {
+      "id": "terminal-19-terminal-zoom-dark",
+      "path": "screenshots/03-terminal/19-terminal-zoom-dark.png",
+      "surface": "terminal",
+      "feature": "terminal-zoom",
+      "state": "Sau Increase terminal font size",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sau Increase terminal font size",
+      "sourceReferences": [
+        "apps/desktop/src/app/commands.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:30.505Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f5f71d77f7be706e63ecd0e631ae88be6bfa3c845b69fe765e6abea34ca2830e"
+    },
+    {
+      "id": "terminal-20-zoom-settings-dark",
+      "path": "screenshots/03-terminal/20-zoom-settings-dark.png",
+      "surface": "terminal",
+      "feature": "zoom-settings",
+      "state": "Font size sau lệnh zoom",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Font size sau lệnh zoom",
+      "sourceReferences": [
+        "apps/desktop/src/app/commands.ts"
+      ],
+      "capturedAt": "2026-12-20T14:03:31.449Z",
+      "deviceScaleFactor": 1,
+      "sha256": "457de711d8b32bf4bf8299d10fe31e93215bb383528381accb4a17cef2c47cce"
+    },
+    {
+      "id": "terminal-25-ansi-highlight-dark",
+      "path": "screenshots/03-terminal/25-ansi-highlight-dark.png",
+      "surface": "terminal",
+      "feature": "ansi-highlight",
+      "state": "Highlight sets · ANSI Yellow trên ERROR và FAILED",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Highlight sets · ANSI Yellow trên ERROR và FAILED",
+      "sourceReferences": [
+        "apps/desktop/e2e/highlights.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:11:06.908Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6b060c218cdb2ed6b60d3312350cdd3c8ed41333def7b84431479f40d1672f9f"
+    },
+    {
+      "id": "settings-01-settings-appearance-app-01-dark",
+      "path": "screenshots/04-settings/01-settings-appearance-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-appearance-app-01",
+      "state": "Appearance & preferences · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Appearance & preferences · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:21.524Z",
+      "scope": "App",
+      "group": "appearance",
+      "scrollTop": 0,
+      "scrollHeight": 723,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "348d84d03e45362c55270c1f598ddbc46b74a5fab9095273a0fef08eca4cc110"
+    },
+    {
+      "id": "settings-01-settings-appearance-app-02-dark",
+      "path": "screenshots/04-settings/01-settings-appearance-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-appearance-app-02",
+      "state": "Appearance & preferences · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Appearance & preferences · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:22.009Z",
+      "scope": "App",
+      "group": "appearance",
+      "scrollTop": 61,
+      "scrollHeight": 723,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "2675df4ab22ea0920611f4e27df0fc501f661c79b99f4486ab2e157ecd5b0ee0"
+    },
+    {
+      "id": "settings-02-settings-workspace-app-01-dark",
+      "path": "screenshots/04-settings/02-settings-workspace-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-workspace-app-01",
+      "state": "Workspace & navigation · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Workspace & navigation · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:22.924Z",
+      "scope": "App",
+      "group": "workspace",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "b664c1bd440df281dd538093d05e58d0d1ae248852907095d878888f152ba4ff"
+    },
+    {
+      "id": "settings-03-settings-terminal-app-01-dark",
+      "path": "screenshots/04-settings/03-settings-terminal-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-terminal-app-01",
+      "state": "Terminal · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:23.883Z",
+      "scope": "App",
+      "group": "terminal",
+      "scrollTop": 0,
+      "scrollHeight": 1050,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "6b403c4f722b3f21c3ce8f0ecd9f75c3b0bd66ee0babe7e14a0febcf4c5e674e"
+    },
+    {
+      "id": "settings-03-settings-terminal-app-02-dark",
+      "path": "screenshots/04-settings/03-settings-terminal-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-terminal-app-02",
+      "state": "Terminal · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:24.364Z",
+      "scope": "App",
+      "group": "terminal",
+      "scrollTop": 388,
+      "scrollHeight": 1050,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "83703d25ccab04f495133171aef0709ea26c32bd6f17aff86493fefd506fbd69"
+    },
+    {
+      "id": "settings-04-settings-connections-app-01-dark",
+      "path": "screenshots/04-settings/04-settings-connections-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-connections-app-01",
+      "state": "Connections & hosts · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Connections & hosts · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:25.324Z",
+      "scope": "App",
+      "group": "connections",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "6190c1fc0b1d12d16ebc7b1cdcbeaa2cf77765c703dd26e47882ff05b63c12f6"
+    },
+    {
+      "id": "settings-05-settings-agents-app-01-dark",
+      "path": "screenshots/04-settings/05-settings-agents-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-agents-app-01",
+      "state": "Agents & sessions · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agents & sessions · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:26.273Z",
+      "scope": "App",
+      "group": "agents",
+      "scrollTop": 0,
+      "scrollHeight": 1072,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "3947699afeac80e419a1a74d31eaa490d93a31a8173fff0521971c0de8da1036"
+    },
+    {
+      "id": "settings-05-settings-agents-app-02-dark",
+      "path": "screenshots/04-settings/05-settings-agents-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-agents-app-02",
+      "state": "Agents & sessions · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agents & sessions · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:26.808Z",
+      "scope": "App",
+      "group": "agents",
+      "scrollTop": 410,
+      "scrollHeight": 1072,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "f38de2e57eb0fdd2ef16fae7ec7d9d7791f2db44de6da81e4332ff92ecb5e3e2"
+    },
+    {
+      "id": "settings-06-settings-files-app-01-dark",
+      "path": "screenshots/04-settings/06-settings-files-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-files-app-01",
+      "state": "Files & transfers · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Files & transfers · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:27.833Z",
+      "scope": "App",
+      "group": "files",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "babd01da296e005eb6a6e430a6d3347b987f6dc5400e016b585d3e6905371532"
+    },
+    {
+      "id": "settings-07-settings-notifications-app-01-dark",
+      "path": "screenshots/04-settings/07-settings-notifications-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-notifications-app-01",
+      "state": "Notifications · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Notifications · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:28.901Z",
+      "scope": "App",
+      "group": "notifications",
+      "scrollTop": 0,
+      "scrollHeight": 847,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "51282dff23706424de52b2d0148f4a313327d5a9d6012ed74d609abd362b5ec4"
+    },
+    {
+      "id": "settings-07-settings-notifications-app-02-dark",
+      "path": "screenshots/04-settings/07-settings-notifications-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-notifications-app-02",
+      "state": "Notifications · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Notifications · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:29.498Z",
+      "scope": "App",
+      "group": "notifications",
+      "scrollTop": 185,
+      "scrollHeight": 847,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "f2a45cc8768272f9c658095d0b3d5b7b9a84b91439b35659a173f71723050952"
+    },
+    {
+      "id": "settings-08-settings-shortcuts-app-01-dark",
+      "path": "screenshots/04-settings/08-settings-shortcuts-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-shortcuts-app-01",
+      "state": "Keyboard shortcuts · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keyboard shortcuts · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:30.730Z",
+      "scope": "App",
+      "group": "shortcuts",
+      "scrollTop": 0,
+      "scrollHeight": 2672,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "8af104d337184e1146201a6f2ef452f2f7595f95c5d6739c8531798a97b4ba4f"
+    },
+    {
+      "id": "settings-08-settings-shortcuts-app-02-dark",
+      "path": "screenshots/04-settings/08-settings-shortcuts-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-shortcuts-app-02",
+      "state": "Keyboard shortcuts · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keyboard shortcuts · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:31.209Z",
+      "scope": "App",
+      "group": "shortcuts",
+      "scrollTop": 550,
+      "scrollHeight": 2672,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "3f22d9edb49450cbb4ca91c3913d9c65eb6e66e96226c7fad1b2d978b2d3d6bc"
+    },
+    {
+      "id": "settings-08-settings-shortcuts-app-03-dark",
+      "path": "screenshots/04-settings/08-settings-shortcuts-app-03-dark.png",
+      "surface": "settings",
+      "feature": "settings-shortcuts-app-03",
+      "state": "Keyboard shortcuts · App · 3",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keyboard shortcuts · App · 3",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:31.661Z",
+      "scope": "App",
+      "group": "shortcuts",
+      "scrollTop": 1100,
+      "scrollHeight": 2672,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "cc1dcee7f6b8279a8e9dd58b51effdd96a8f41e36d6eab9e045c4d2a62c626c1"
+    },
+    {
+      "id": "settings-08-settings-shortcuts-app-04-dark",
+      "path": "screenshots/04-settings/08-settings-shortcuts-app-04-dark.png",
+      "surface": "settings",
+      "feature": "settings-shortcuts-app-04",
+      "state": "Keyboard shortcuts · App · 4",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keyboard shortcuts · App · 4",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:32.112Z",
+      "scope": "App",
+      "group": "shortcuts",
+      "scrollTop": 1650,
+      "scrollHeight": 2672,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "8efbeeaba23ac661eedd3844cf4ba210e62403421480f671d818c2cbf69130bc"
+    },
+    {
+      "id": "settings-08-settings-shortcuts-app-05-dark",
+      "path": "screenshots/04-settings/08-settings-shortcuts-app-05-dark.png",
+      "surface": "settings",
+      "feature": "settings-shortcuts-app-05",
+      "state": "Keyboard shortcuts · App · 5",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keyboard shortcuts · App · 5",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:32.557Z",
+      "scope": "App",
+      "group": "shortcuts",
+      "scrollTop": 2010,
+      "scrollHeight": 2672,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "9e1f514e411df1a8911c827c2a576c2b22e8eccaca36a9ab347cc592b5a47184"
+    },
+    {
+      "id": "settings-09-settings-security-app-01-dark",
+      "path": "screenshots/04-settings/09-settings-security-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-security-app-01",
+      "state": "Security, vault & sync · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Security, vault & sync · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:33.509Z",
+      "scope": "App",
+      "group": "security",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "1195cfa6b1b242d331a71d321d9ea2fd81d90eb98cc7e6bbe07b802f4e10045d"
+    },
+    {
+      "id": "settings-10-settings-history-app-01-dark",
+      "path": "screenshots/04-settings/10-settings-history-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-history-app-01",
+      "state": "History & recordings · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "History & recordings · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:34.436Z",
+      "scope": "App",
+      "group": "history",
+      "scrollTop": 0,
+      "scrollHeight": 720,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "c0ef5014f673542e89e7f9715a0357deb780ad2e72b5846f29423b7614cce99e"
+    },
+    {
+      "id": "settings-10-settings-history-app-02-dark",
+      "path": "screenshots/04-settings/10-settings-history-app-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-history-app-02",
+      "state": "History & recordings · App · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "History & recordings · App · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:34.902Z",
+      "scope": "App",
+      "group": "history",
+      "scrollTop": 58,
+      "scrollHeight": 720,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "b69985a0bea59c5cad8cfb7c4737d5ef1cff1361f4f9714c64c8629f0c37b673"
+    },
+    {
+      "id": "settings-11-settings-updates-app-01-dark",
+      "path": "screenshots/04-settings/11-settings-updates-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-updates-app-01",
+      "state": "Updates & dependencies · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Updates & dependencies · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:35.798Z",
+      "scope": "App",
+      "group": "updates",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "500dd922e0dd86602809a5e11ad05639f25aa930cc96e910c71272b5f947edfc"
+    },
+    {
+      "id": "settings-12-settings-about-app-01-dark",
+      "path": "screenshots/04-settings/12-settings-about-app-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-about-app-01",
+      "state": "About & diagnostics · App · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "About & diagnostics · App · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:57:36.691Z",
+      "scope": "App",
+      "group": "about",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "d834aedbbfd52300b1a5f899d623d4db7d40f491f7d10ac5f03f16e291d97665"
+    },
+    {
+      "id": "settings-23-settings-terminal-host-01-dark",
+      "path": "screenshots/04-settings/23-settings-terminal-host-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-terminal-host-01",
+      "state": "Terminal · Host Lab · History suggestions đã override",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal · Host Lab · History suggestions đã override",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:13.721Z",
+      "scope": "Host",
+      "group": "terminal",
+      "scrollTop": 0,
+      "scrollHeight": 662,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "d3cea035cd39a5e6883d84816eb64a24bdd10416fe23248df9fbe782d31119b6"
+    },
+    {
+      "id": "settings-24-settings-connections-host-01-dark",
+      "path": "screenshots/04-settings/24-settings-connections-host-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-connections-host-01",
+      "state": "Connections & hosts · Host · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Connections & hosts · Host · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:14.732Z",
+      "scope": "Host",
+      "group": "connections",
+      "scrollTop": 0,
+      "scrollHeight": 743,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "ee0004a6173fb826f14b4e12f38e8878d87c3571de30cd59eb72400063dbee3d"
+    },
+    {
+      "id": "settings-24-settings-connections-host-02-dark",
+      "path": "screenshots/04-settings/24-settings-connections-host-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-connections-host-02",
+      "state": "Connections & hosts · Host · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Connections & hosts · Host · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:15.254Z",
+      "scope": "Host",
+      "group": "connections",
+      "scrollTop": 81,
+      "scrollHeight": 743,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "dfbfbdec7ee32ea3bdf8abe68385588779b594633ce629bf72313fbd2a33e586"
+    },
+    {
+      "id": "settings-25-settings-agents-host-01-dark",
+      "path": "screenshots/04-settings/25-settings-agents-host-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-agents-host-01",
+      "state": "Agents & sessions · Host · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agents & sessions · Host · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:16.384Z",
+      "scope": "Host",
+      "group": "agents",
+      "scrollTop": 0,
+      "scrollHeight": 1072,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "ae83a01471c3c0ac78b8a66b6be2db67aadb9d7b28ea066321d3631f61b9123f"
+    },
+    {
+      "id": "settings-25-settings-agents-host-02-dark",
+      "path": "screenshots/04-settings/25-settings-agents-host-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-agents-host-02",
+      "state": "Agents & sessions · Host · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agents & sessions · Host · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:16.984Z",
+      "scope": "Host",
+      "group": "agents",
+      "scrollTop": 410,
+      "scrollHeight": 1072,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "eb20ba52fde5061e9033322e81ab07fa61457810fa3bf2447c78332e554a6e11"
+    },
+    {
+      "id": "settings-27-settings-notifications-host-01-dark",
+      "path": "screenshots/04-settings/27-settings-notifications-host-01-dark.png",
+      "surface": "settings",
+      "feature": "settings-notifications-host-01",
+      "state": "Notifications · Host · 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Notifications · Host · 1",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:18.016Z",
+      "scope": "Host",
+      "group": "notifications",
+      "scrollTop": 0,
+      "scrollHeight": 695,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "0015cf642fbf1d2a33f1939e0b6becfccfa2d00298ad4170e6bc4541d92235f7"
+    },
+    {
+      "id": "settings-27-settings-notifications-host-02-dark",
+      "path": "screenshots/04-settings/27-settings-notifications-host-02-dark.png",
+      "surface": "settings",
+      "feature": "settings-notifications-host-02",
+      "state": "Notifications · Host · 2",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Notifications · Host · 2",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx",
+        "apps/desktop/src/features/settings-dialog/catalog.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:18.588Z",
+      "scope": "Host",
+      "group": "notifications",
+      "scrollTop": 33,
+      "scrollHeight": 695,
+      "clientHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "21092af9f68e3e92daaeba3e89eee325dd158b44dbe586864ce2c9a2e62b89c7"
+    },
+    {
+      "id": "settings-40-scope-app-dark",
+      "path": "screenshots/04-settings/40-scope-app-dark.png",
+      "surface": "settings",
+      "feature": "scope-app",
+      "state": "App · có host Lab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "App · có host Lab",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:08.966Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 723,
+      "deviceScaleFactor": 1,
+      "sha256": "6721cd6a41ee2ebcacb4f072539110069531adce57edb79905ef53a6f3a280d8"
+    },
+    {
+      "id": "settings-41-scope-list-dark",
+      "path": "screenshots/04-settings/41-scope-list-dark.png",
+      "surface": "settings",
+      "feature": "scope-list",
+      "state": "Scope · danh sách",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Scope · danh sách",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:09.613Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 723,
+      "deviceScaleFactor": 1,
+      "sha256": "faf8f61f795570377229ed70131a0791d58a5490d2830e1dac36366314159cc9"
+    },
+    {
+      "id": "settings-42-scope-lab-dark",
+      "path": "screenshots/04-settings/42-scope-lab-dark.png",
+      "surface": "settings",
+      "feature": "scope-lab",
+      "state": "Host · Lab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Host · Lab",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:10.211Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "582a909fe6582a897f6e11aa20dd39d9894892a2fd349a8cbee1fb4706ef0ebd"
+    },
+    {
+      "id": "settings-43-scope-inherited-dark",
+      "path": "screenshots/04-settings/43-scope-inherited-dark.png",
+      "surface": "settings",
+      "feature": "scope-inherited",
+      "state": "Host · Inherited",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Host · Inherited",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:10.879Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "45be932a081855bd2cbdec38a7f458877093dfff25e0fad8368ab9ad1c7565ac"
+    },
+    {
+      "id": "settings-44-override-enabled-dark",
+      "path": "screenshots/04-settings/44-override-enabled-dark.png",
+      "surface": "settings",
+      "feature": "override-enabled",
+      "state": "Bật Override",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Bật Override",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:11.563Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "1111cbb49a702a1686125ffd24345b2d338b5c6fc10314050d637ed2359b1da0"
+    },
+    {
+      "id": "settings-51-font-menu-dark",
+      "path": "screenshots/04-settings/51-font-menu-dark.png",
+      "surface": "settings",
+      "feature": "font-menu",
+      "state": "Terminal font · lựa chọn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal font · lựa chọn",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:49.791Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 1050,
+      "deviceScaleFactor": 1,
+      "sha256": "9dd05873d2d5ba4e147b36d9645e82553eb967341db569ed80bbc230f4ab6980"
+    },
+    {
+      "id": "settings-52-font-changed-dark",
+      "path": "screenshots/04-settings/52-font-changed-dark.png",
+      "surface": "settings",
+      "feature": "font-changed",
+      "state": "Terminal font · sau chọn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal font · sau chọn",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:51.245Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 1050,
+      "deviceScaleFactor": 1,
+      "sha256": "b0728ee21f9870e2328cc2ad2e78d13cc62ffb43daa21e30ebc2d2c8a6a4e5c9"
+    },
+    {
+      "id": "settings-53-reset-dark",
+      "path": "screenshots/04-settings/53-reset-dark.png",
+      "surface": "settings",
+      "feature": "reset",
+      "state": "Reset · xác nhận",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Reset · xác nhận",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:51.962Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 1078,
+      "deviceScaleFactor": 1,
+      "sha256": "a8c173e8a8cd06bac6d41d7717e3e68f6d18bcbec48302db906dd7de4ab83cb7"
+    },
+    {
+      "id": "settings-56-runtime-menu-dark",
+      "path": "screenshots/04-settings/56-runtime-menu-dark.png",
+      "surface": "settings",
+      "feature": "runtime-menu",
+      "state": "Default runtime",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Default runtime",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/AgentRuntimeSetting.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:23.406Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 1072,
+      "deviceScaleFactor": 1,
+      "sha256": "746169adb4cb3c9a7aade18dc88380b76e70045a26fb61800f999eb8af2173ea"
+    },
+    {
+      "id": "settings-57-runtime-pending-dark",
+      "path": "screenshots/04-settings/57-runtime-pending-dark.png",
+      "surface": "settings",
+      "feature": "runtime-pending",
+      "state": "tmux · sau khi chọn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "tmux · sau khi chọn",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/AgentRuntimeSetting.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:24.165Z",
+      "scrollTop": 0,
+      "clientHeight": 611,
+      "scrollHeight": 1072,
+      "deviceScaleFactor": 1,
+      "sha256": "8a2f0744c93696692dcf42188d6204a3e61a914b02e46f42c79359eda411a2ac"
+    },
+    {
+      "id": "settings-58-runtime-apply-dark",
+      "path": "screenshots/04-settings/58-runtime-apply-dark.png",
+      "surface": "settings",
+      "feature": "runtime-apply",
+      "state": "tmux · Apply",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "tmux · Apply",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/AgentRuntimeSetting.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:25.391Z",
+      "scrollTop": 0,
+      "clientHeight": 621,
+      "scrollHeight": 1072,
+      "deviceScaleFactor": 1,
+      "sha256": "7224d87b4f1995a673ec338b1b4b7ae4d37da0c1c82496d940046f62bc05ef96"
+    },
+    {
+      "id": "settings-61-shortcut-edit-dark",
+      "path": "screenshots/04-settings/61-shortcut-edit-dark.png",
+      "surface": "settings",
+      "feature": "shortcut-edit",
+      "state": "Ghi tổ hợp phím",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Ghi tổ hợp phím",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/ShortcutsPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:57.102Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 2672,
+      "deviceScaleFactor": 1,
+      "sha256": "c687650ca94f86709381dc54ee95453307e945f8b6676630791bf0471709a3bf"
+    },
+    {
+      "id": "settings-62-shortcut-saved-dark",
+      "path": "screenshots/04-settings/62-shortcut-saved-dark.png",
+      "surface": "settings",
+      "feature": "shortcut-saved",
+      "state": "New local terminal · Ctrl+Alt+N",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New local terminal · Ctrl+Alt+N",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/ShortcutsPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:57.930Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 2697,
+      "deviceScaleFactor": 1,
+      "sha256": "bd7c156a4a7f292d34593c528a3c21133d8c4e2bc16461830012b17d5ac0fcd0"
+    },
+    {
+      "id": "settings-63-shortcut-conflict-dark",
+      "path": "screenshots/04-settings/63-shortcut-conflict-dark.png",
+      "surface": "settings",
+      "feature": "shortcut-conflict",
+      "state": "Close tab · phím đã gán",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Close tab · phím đã gán",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/ShortcutsPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:58.725Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 2701,
+      "deviceScaleFactor": 1,
+      "sha256": "01112c27dc59774226261b7728b3bc88250f95d71a68cf292d4500e356df9f3d"
+    },
+    {
+      "id": "settings-64-shortcut-reserved-dark",
+      "path": "screenshots/04-settings/64-shortcut-reserved-dark.png",
+      "surface": "settings",
+      "feature": "shortcut-reserved",
+      "state": "Ctrl+R · Reverse search",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Ctrl+R · Reverse search",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/ShortcutsPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:57:59.513Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 2690,
+      "deviceScaleFactor": 1,
+      "sha256": "aa9159f84a5a1870ac5e9e2c9a2a57f2856697a43b84736a52a74fc81f5f8443"
+    },
+    {
+      "id": "settings-66-search-font-dark",
+      "path": "screenshots/04-settings/66-search-font-dark.png",
+      "surface": "settings",
+      "feature": "search-font",
+      "state": "Tìm font",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tìm font",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/search.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:02.509Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "ac24a84924c63b27df01dbec0b66e2119b98dc6d59bd05209026608258dbf8b3"
+    },
+    {
+      "id": "settings-67-search-empty-dark",
+      "path": "screenshots/04-settings/67-search-empty-dark.png",
+      "surface": "settings",
+      "feature": "search-empty",
+      "state": "Không có kết quả",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Không có kết quả",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/search.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:03.120Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "20f9ca77d036a4b07563d78ed604cce7a2a4bfb30e7cad57a0e65818a8edca3d"
+    },
+    {
+      "id": "settings-68-environment-dark",
+      "path": "screenshots/04-settings/68-environment-dark.png",
+      "surface": "settings",
+      "feature": "environment",
+      "state": "Check environment · This computer",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Check environment · This computer",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/search.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:03.869Z",
+      "scrollTop": 388,
+      "clientHeight": 662,
+      "scrollHeight": 1381,
+      "deviceScaleFactor": 1,
+      "sha256": "a4e37718197b3cbf88ca53054a72e93371998f82c854de43ff8b95ff68fec934"
+    },
+    {
+      "id": "settings-70-scrollback-edit-dark",
+      "path": "screenshots/04-settings/70-scrollback-edit-dark.png",
+      "surface": "settings",
+      "feature": "scrollback-edit",
+      "state": "Scrollback lines · bản nháp",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Scrollback lines · bản nháp",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:29.419Z",
+      "scrollTop": 0,
+      "clientHeight": 611,
+      "scrollHeight": 1050,
+      "deviceScaleFactor": 1,
+      "sha256": "80ecb28279489cc87a8aee351c192128c6ad7a1c3ece3eec86acc138e4636882"
+    },
+    {
+      "id": "settings-72-scrollback-apply-dark",
+      "path": "screenshots/04-settings/72-scrollback-apply-dark.png",
+      "surface": "settings",
+      "feature": "scrollback-apply",
+      "state": "Sau Apply",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sau Apply",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingsDialog.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:31.427Z",
+      "scrollTop": 0,
+      "clientHeight": 621,
+      "scrollHeight": 1050,
+      "deviceScaleFactor": 1,
+      "sha256": "431f39dd2e76397f2fc8bd4b9b717aabbfbb35a5e871a2875c74f97d3d24ee20"
+    },
+    {
+      "id": "settings-75-environment-results-dark",
+      "path": "screenshots/04-settings/75-environment-results-dark.png",
+      "surface": "settings",
+      "feature": "environment-results",
+      "state": "Environment · đã kiểm tra",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Environment · đã kiểm tra",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/EnvironmentPanel.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:27.796Z",
+      "scrollTop": 719,
+      "clientHeight": 662,
+      "scrollHeight": 1381,
+      "deviceScaleFactor": 1,
+      "sha256": "9051883b95e549d8cff13ed569676b11bc45cfd4f2692116542c60cda260f902"
+    },
+    {
+      "id": "settings-76-install-confirm-dark",
+      "path": "screenshots/04-settings/76-install-confirm-dark.png",
+      "surface": "settings",
+      "feature": "install-confirm",
+      "state": "Install Herdr Core · chỉ dẫn cài thủ công",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Install Herdr Core · chỉ dẫn cài thủ công",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/EnvironmentPanel.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:29.278Z",
+      "scrollTop": 719,
+      "clientHeight": 662,
+      "scrollHeight": 1381,
+      "deviceScaleFactor": 1,
+      "sha256": "1a66c29eec85e73ca2965ea65f5f69847532528ada2052ec2e6e5ea3bb855473"
+    },
+    {
+      "id": "settings-76-missing-agents-dark",
+      "path": "screenshots/04-settings/76-missing-agents-dark.png",
+      "surface": "settings",
+      "feature": "missing-agents",
+      "state": "Agent CLI vắng mặt",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agent CLI vắng mặt",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/EnvironmentPanel.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:28.461Z",
+      "scrollTop": 719,
+      "clientHeight": 662,
+      "scrollHeight": 1381,
+      "deviceScaleFactor": 1,
+      "sha256": "9f5763a8099dd4967ac501f77c1fe0fc5a362aee0a9c7c5796669f600bfa8356"
+    },
+    {
+      "id": "settings-81-update-status-dark",
+      "path": "screenshots/04-settings/81-update-status-dark.png",
+      "surface": "settings",
+      "feature": "update-status",
+      "state": "Fake update · status bar",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Fake update · status bar",
+      "sourceReferences": [
+        "apps/desktop/e2e/updates.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:46.447Z",
+      "deviceScaleFactor": 1,
+      "sha256": "192db17fd9d4daff9b35ca3e7c835547e9810260ffa8961a28d2511da3d82125"
+    },
+    {
+      "id": "settings-82-update-offer-dark",
+      "path": "screenshots/04-settings/82-update-offer-dark.png",
+      "surface": "settings",
+      "feature": "update-offer",
+      "state": "Application update · chưa tải",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Application update · chưa tải",
+      "sourceReferences": [
+        "apps/desktop/e2e/updates.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:47.142Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "e2ab1421505dd599b4ea77a07211fee3f3c65c55b74a86684f45112052c8325b"
+    },
+    {
+      "id": "settings-86-ui-font-dark",
+      "path": "screenshots/04-settings/86-ui-font-dark.png",
+      "surface": "settings",
+      "feature": "ui-font",
+      "state": "Interface font · dropdown",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Interface font · dropdown",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:00:03.656Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 723,
+      "deviceScaleFactor": 1,
+      "sha256": "c08a819d36bc7a1ac6a629540aba41ff44af3ab73fd9e2913a8e78452d1ba088"
+    },
+    {
+      "id": "settings-87-terminal-colours-dark",
+      "path": "screenshots/04-settings/87-terminal-colours-dark.png",
+      "surface": "settings",
+      "feature": "terminal-colours",
+      "state": "Colour scheme · dropdown",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Colour scheme · dropdown",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:00:04.539Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 1050,
+      "deviceScaleFactor": 1,
+      "sha256": "83534ea35cea4f5f82ec7b3faff36a3ed3dd776037de5c650ddd7ad745a850cb"
+    },
+    {
+      "id": "settings-88-editor-indent-dark",
+      "path": "screenshots/04-settings/88-editor-indent-dark.png",
+      "surface": "settings",
+      "feature": "editor-indent",
+      "state": "Editor indent · menu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Editor indent · menu",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/SettingRow.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:00:05.403Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "b000dcd2262d589b6c90c7c8d40ee13476659fb3645dbf981abd3514208fe5a9"
+    },
+    {
+      "id": "settings-90-diagnostic-report-dark",
+      "path": "screenshots/04-settings/90-diagnostic-report-dark.png",
+      "surface": "settings",
+      "feature": "diagnostic-report",
+      "state": "View diagnostics · báo cáo giả",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "View diagnostics · báo cáo giả",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/AboutDiagnostics.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:01:50.648Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 662,
+      "deviceScaleFactor": 1,
+      "sha256": "8981acd5ae819d66f3c72af8b991e12b6a34c4f06606e9698fd066488e51b9de"
+    },
+    {
+      "id": "settings-96-history-scope-dark",
+      "path": "screenshots/04-settings/96-history-scope-dark.png",
+      "surface": "settings",
+      "feature": "history-scope",
+      "state": "Delete scope · các phạm vi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Delete scope · các phạm vi",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/HistoryStorage.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:02:00.376Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 720,
+      "deviceScaleFactor": 1,
+      "sha256": "22ed9b81aa22a9e6b71a240c80892a4851425400b84c88c81169aa43309b21c8"
+    },
+    {
+      "id": "settings-97-invalid-rule-dark",
+      "path": "screenshots/04-settings/97-invalid-rule-dark.png",
+      "surface": "settings",
+      "feature": "invalid-rule",
+      "state": "Highlight sets · lỗi pattern",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Highlight sets · lỗi pattern",
+      "sourceReferences": [
+        "apps/desktop/e2e/highlights.spec.ts",
+        "apps/desktop/src/ipc/fake-triggers.ts"
+      ],
+      "capturedAt": "2026-12-20T14:11:04.684Z",
+      "scrollTop": 331,
+      "clientHeight": 662,
+      "scrollHeight": 1147,
+      "deviceScaleFactor": 1,
+      "sha256": "e5b48b58bdae527f1227cbaecaac353d0f92319346e2f98173c05e1a05bccd10"
+    },
+    {
+      "id": "settings-98-rule-editor-dark",
+      "path": "screenshots/04-settings/98-rule-editor-dark.png",
+      "surface": "settings",
+      "feature": "rule-editor",
+      "state": "New set · Rule 1",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New set · Rule 1",
+      "sourceReferences": [
+        "apps/desktop/e2e/highlights.spec.ts",
+        "apps/desktop/src/ipc/fake-triggers.ts"
+      ],
+      "capturedAt": "2026-12-20T14:11:05.547Z",
+      "scrollTop": 465,
+      "clientHeight": 662,
+      "scrollHeight": 1127,
+      "deviceScaleFactor": 1,
+      "sha256": "16afcecda7a7a01d5597aa18b549c6ae51f7928e7287b6762f3a7e424abb0307"
+    },
+    {
+      "id": "settings-99-highlight-sets-dark",
+      "path": "screenshots/04-settings/99-highlight-sets-dark.png",
+      "surface": "settings",
+      "feature": "highlight-sets",
+      "state": "Apply Errors to every session",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Apply Errors to every session",
+      "sourceReferences": [
+        "apps/desktop/e2e/highlights.spec.ts",
+        "apps/desktop/src/ipc/fake-triggers.ts"
+      ],
+      "capturedAt": "2026-12-20T14:11:06.253Z",
+      "scrollTop": 227,
+      "clientHeight": 662,
+      "scrollHeight": 889,
+      "deviceScaleFactor": 1,
+      "sha256": "69a1ac3ff589e819b497955d7b97b93c86835bf6a0f4c46c94e2ac7b374860a6"
+    },
+    {
+      "id": "settings-100-host-tag-dark",
+      "path": "screenshots/04-settings/100-host-tag-dark.png",
+      "surface": "settings",
+      "feature": "host-tag",
+      "state": "Lab · Tag text và Tag colour",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lab · Tag text và Tag colour",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/TagEditor.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:14:59.181Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 743,
+      "deviceScaleFactor": 1,
+      "sha256": "a305672aebdd418c871870703d2435a9e575a7e87e2b9e561053c62678286bfd"
+    },
+    {
+      "id": "settings-101-host-dependencies-dark",
+      "path": "screenshots/04-settings/101-host-dependencies-dark.png",
+      "surface": "settings",
+      "feature": "host-dependencies",
+      "state": "Host dependencies · Lab",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Host dependencies · Lab",
+      "sourceReferences": [
+        "apps/desktop/src/features/updates/HostDependenciesSection.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:15:24.442Z",
+      "scrollTop": 0,
+      "clientHeight": 662,
+      "scrollHeight": 756,
+      "deviceScaleFactor": 1,
+      "sha256": "6742b625dcf1c928b380cb2b659a483d33b305522c018ab605389b279e70125b"
+    },
+    {
+      "id": "settings-102-shell-selector-dark",
+      "path": "screenshots/04-settings/102-shell-selector-dark.png",
+      "surface": "settings",
+      "feature": "shell-selector",
+      "state": "Default shell · sau Check environment",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Default shell · sau Check environment",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/EnvironmentPanel.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:15:25.775Z",
+      "scrollTop": 388,
+      "clientHeight": 662,
+      "scrollHeight": 1381,
+      "deviceScaleFactor": 1,
+      "sha256": "385a6049f965b95810828f88dcb91f30496846de592d172d8a1a18159ca4105e"
+    },
+    {
+      "id": "settings-104-dependencies-end-dark",
+      "path": "screenshots/04-settings/104-dependencies-end-dark.png",
+      "surface": "settings",
+      "feature": "dependencies-end",
+      "state": "Host dependencies · cuối danh sách",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Host dependencies · cuối danh sách",
+      "sourceReferences": [
+        "apps/desktop/src/features/updates/HostDependenciesSection.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:15:58.622Z",
+      "scrollTop": 94,
+      "clientHeight": 662,
+      "scrollHeight": 756,
+      "deviceScaleFactor": 1,
+      "sha256": "1dbaba217947c9e8b45042b0297bbf8cc135926ac0b5a9b9d49a1283150de1b1"
+    },
+    {
+      "id": "settings-105-codex-instructions-dark",
+      "path": "screenshots/04-settings/105-codex-instructions-dark.png",
+      "surface": "settings",
+      "feature": "codex-instructions",
+      "state": "Codex · hướng dẫn ở cuối danh sách",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Codex · hướng dẫn ở cuối danh sách",
+      "sourceReferences": [
+        "apps/desktop/src/features/updates/HostDependenciesSection.tsx"
+      ],
+      "capturedAt": "2026-12-20T14:15:59.631Z",
+      "scrollTop": 133,
+      "clientHeight": 662,
+      "scrollHeight": 795,
+      "deviceScaleFactor": 1,
+      "sha256": "7fc48246eafdda97fbf99df4909654e9250fe56e23b39f8c83377d94fa375c31"
+    },
+    {
+      "id": "projects-03-project-add-dark",
+      "path": "screenshots/05-projects/03-project-add-dark.png",
+      "surface": "projects",
+      "feature": "project-add",
+      "state": "Add project · folder trống",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Add project · folder trống",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:13.516Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6d42ae103581060136aab53c7d716180f8e08b7dd8eb02eb60d7b56ef6917a37"
+    },
+    {
+      "id": "projects-03-project-add-light",
+      "path": "screenshots/05-projects/03-project-add-light.png",
+      "surface": "projects",
+      "feature": "project-add",
+      "state": "Add project · folder trống",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Add project · folder trống",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:20.769Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b4f761f3ef3d4cbcfcf68e0ad79b83f39bd05da72e7073a703696021a37a5e55"
+    },
+    {
+      "id": "projects-04-project-ready-dark",
+      "path": "screenshots/05-projects/04-project-ready-dark.png",
+      "surface": "projects",
+      "feature": "project-ready",
+      "state": "Kiểm tra /demo và tên Atlas",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Kiểm tra /demo và tên Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:14.072Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9cf3f30d117aa5e962da3f6a639bb68cd9ca410f5fda4358a25f9a0ae33388fd"
+    },
+    {
+      "id": "projects-04-project-ready-light",
+      "path": "screenshots/05-projects/04-project-ready-light.png",
+      "surface": "projects",
+      "feature": "project-ready",
+      "state": "Kiểm tra /demo và tên Atlas",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Kiểm tra /demo và tên Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:21.355Z",
+      "deviceScaleFactor": 1,
+      "sha256": "093710052624a71d226d8c4a25bddaa0d166a6bce50858cb9252c40ca34f8f4b"
+    },
+    {
+      "id": "projects-06-project-actions-dark",
+      "path": "screenshots/05-projects/06-project-actions-dark.png",
+      "surface": "projects",
+      "feature": "project-actions",
+      "state": "Actions for Atlas",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Actions for Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:18.206Z",
+      "deviceScaleFactor": 1,
+      "sha256": "fba089f452f7c2d9e12c88be44e09fc685286cdfc5db57cfe02e1933d5cfb8b4"
+    },
+    {
+      "id": "projects-07-project-change-dark",
+      "path": "screenshots/05-projects/07-project-change-dark.png",
+      "surface": "projects",
+      "feature": "project-change",
+      "state": "Change path of Atlas",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Change path of Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:18.869Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5c954d989c70e9afa0892afdf56e638dea9d1d1d63fd54d3b21e79f4b9808a42"
+    },
+    {
+      "id": "projects-11-project-launcher-dark",
+      "path": "screenshots/05-projects/11-project-launcher-dark.png",
+      "surface": "projects",
+      "feature": "project-launcher",
+      "state": "Project launcher",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Project launcher",
+      "sourceReferences": [
+        "apps/desktop/e2e/preview.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:34.746Z",
+      "deviceScaleFactor": 1,
+      "sha256": "28aa472048c3cfe294ebe73a43a7d8e34c2df5df4a3ceefda3fbbaad9433be00"
+    },
+    {
+      "id": "projects-12-web-preview-dark",
+      "path": "screenshots/05-projects/12-web-preview-dark.png",
+      "surface": "projects",
+      "feature": "web-preview",
+      "state": "Web preview · chưa có dịch vụ",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Web preview · chưa có dịch vụ",
+      "sourceReferences": [
+        "apps/desktop/e2e/preview.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:35.296Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5bd9c603ec0508bf96029ed4f374360667b97726b20c359a375e85b281e6280f"
+    },
+    {
+      "id": "projects-13-new-forward-dark",
+      "path": "screenshots/05-projects/13-new-forward-dark.png",
+      "surface": "projects",
+      "feature": "new-forward",
+      "state": "Add forward từ Web preview",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Add forward từ Web preview",
+      "sourceReferences": [
+        "apps/desktop/e2e/preview.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:35.970Z",
+      "deviceScaleFactor": 1,
+      "sha256": "a20e55fe6c5d4f00dc95b48ce9de25d493e204e96f10e363ec905ac82b1c8d65"
+    },
+    {
+      "id": "projects-19-session-tab-menu-dark",
+      "path": "screenshots/05-projects/19-session-tab-menu-dark.png",
+      "surface": "projects",
+      "feature": "session-tab-menu",
+      "state": "Tab SSH · menu phiên",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tab SSH · menu phiên",
+      "sourceReferences": [
+        "apps/desktop/e2e/sessions-scan.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:02:04.856Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2bf0e070d2a1aad0a918239f3830eb6eb230a683036f72c0c788adcbf67f5961"
+    },
+    {
+      "id": "projects-21-tmux-ops-dark",
+      "path": "screenshots/05-projects/21-tmux-ops-dark.png",
+      "surface": "projects",
+      "feature": "tmux-ops",
+      "state": "Attach tmux session ops · 6 windows",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Attach tmux session ops · 6 windows",
+      "sourceReferences": [
+        "apps/desktop/e2e/runtime.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:31.167Z",
+      "deviceScaleFactor": 1,
+      "sha256": "a6604073b474bf81b53c0a1cb558228f922f70b4658f042c6d7fbbd3990f7609"
+    },
+    {
+      "id": "projects-22-session-submenu-dark",
+      "path": "screenshots/05-projects/22-session-submenu-dark.png",
+      "surface": "projects",
+      "feature": "session-submenu",
+      "state": "Session · menu tab tmux",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Session · menu tab tmux",
+      "sourceReferences": [
+        "apps/desktop/e2e/runtime.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:31.683Z",
+      "deviceScaleFactor": 1,
+      "sha256": "1f2ba7b2254a200fd25d5a88d22d4b06b66b687c459c0166101c9b374d752751"
+    },
+    {
+      "id": "projects-24-session-assignment-dark",
+      "path": "screenshots/05-projects/24-session-assignment-dark.png",
+      "surface": "projects",
+      "feature": "session-assignment",
+      "state": "Assign · chọn project cho session",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Assign · chọn project cho session",
+      "sourceReferences": [
+        "apps/desktop/e2e/sessions-scan.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:41.132Z",
+      "deviceScaleFactor": 1,
+      "sha256": "0fdb81b9224bb00f7c8038bf8635b153bb73213eb76b52aca1017842a3c50401"
+    },
+    {
+      "id": "agents-01-connected-dark",
+      "path": "screenshots/06-agents/01-connected-dark.png",
+      "surface": "agents",
+      "feature": "connected",
+      "state": "demo · preflight giả đã hoàn thành",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "demo · preflight giả đã hoàn thành",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:37.103Z",
+      "deviceScaleFactor": 1,
+      "sha256": "951c463fe0c7c12a5b51345f8a9997cc0fa58c03dbb179bbc13aee96218687a7"
+    },
+    {
+      "id": "agents-02-project-dark",
+      "path": "screenshots/06-agents/02-project-dark.png",
+      "surface": "agents",
+      "feature": "project",
+      "state": "sample · project đang chọn",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "sample · project đang chọn",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:37.686Z",
+      "deviceScaleFactor": 1,
+      "sha256": "02b10da8753e7b991325b29c5a514fdd4496a424042bf3a40f0e93c448c5587b"
+    },
+    {
+      "id": "agents-03-launcher-dark",
+      "path": "screenshots/06-agents/03-launcher-dark.png",
+      "surface": "agents",
+      "feature": "launcher",
+      "state": "New tab · lựa chọn CLI",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New tab · lựa chọn CLI",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:38.294Z",
+      "deviceScaleFactor": 1,
+      "sha256": "89941ada730dd40d5ee98c30805030b5d1f86b3be1f1ba4521f494bf55f7632f"
+    },
+    {
+      "id": "agents-04-agent-started-dark",
+      "path": "screenshots/06-agents/04-agent-started-dark.png",
+      "surface": "agents",
+      "feature": "agent-started",
+      "state": "Codex · tab mới",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Codex · tab mới",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:39.580Z",
+      "deviceScaleFactor": 1,
+      "sha256": "618b3d46ffb9e4d0d01bff0970da6620d5575c7803a55a4ccb74b3c04109a974"
+    },
+    {
+      "id": "agents-05-actions-dark",
+      "path": "screenshots/06-agents/05-actions-dark.png",
+      "surface": "agents",
+      "feature": "actions",
+      "state": "Agent actions",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agent actions",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:40.122Z",
+      "deviceScaleFactor": 1,
+      "sha256": "afb22fe0a88e8bee79a545ebfb13bc8815d93711a3fedfbbeaeb0ac280eb77e9"
+    },
+    {
+      "id": "agents-06-working-dark",
+      "path": "screenshots/06-agents/06-working-dark.png",
+      "surface": "agents",
+      "feature": "working",
+      "state": "Working · fake hook",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Working · fake hook",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:40.629Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5e32e13ac80b794af7d18c1d7f7e7c26aae7a92dbb584965e5b1e532b5dae404"
+    },
+    {
+      "id": "agents-07-waiting-dark",
+      "path": "screenshots/06-agents/07-waiting-dark.png",
+      "surface": "agents",
+      "feature": "waiting",
+      "state": "Needs input · permission",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Needs input · permission",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:41.098Z",
+      "deviceScaleFactor": 1,
+      "sha256": "8c5823b4767203018bcfa00aed54d659f9272ffd21a29050cf1552c94fe87c52"
+    },
+    {
+      "id": "agents-08-detach-dialog-dark",
+      "path": "screenshots/06-agents/08-detach-dialog-dark.png",
+      "surface": "agents",
+      "feature": "detach-dialog",
+      "state": "Close · session tmux",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Close · session tmux",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:41.777Z",
+      "deviceScaleFactor": 1,
+      "sha256": "037764e217851e92a07a4d23dd406690a66933b56025140f306091d96ce20d2a"
+    },
+    {
+      "id": "agents-09-detached-dark",
+      "path": "screenshots/06-agents/09-detached-dark.png",
+      "surface": "agents",
+      "feature": "detached",
+      "state": "Đã detach, agent vẫn có trong Agents",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Đã detach, agent vẫn có trong Agents",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:42.316Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f7af4f4553f73fd0e3c98b4d46049a390c5f81327e631290d85a00ff079b7811"
+    },
+    {
+      "id": "agents-10-reattached-dark",
+      "path": "screenshots/06-agents/10-reattached-dark.png",
+      "surface": "agents",
+      "feature": "reattached",
+      "state": "Mở lại tab từ Agents · Needs input",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Mở lại tab từ Agents · Needs input",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:43.317Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4ac49607539f9c25b9a70d81b8f31f0bf4d99a2d0f20beb4dbbe73ea36643893"
+    },
+    {
+      "id": "agents-11-completed-dark",
+      "path": "screenshots/06-agents/11-completed-dark.png",
+      "surface": "agents",
+      "feature": "completed",
+      "state": "Completed · unseen",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Completed · unseen",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:43.908Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f96c1cea475925d0a25619ab2231af2d5d514595bb38ab6c14103e630c4ed606"
+    },
+    {
+      "id": "agents-12-failed-dark",
+      "path": "screenshots/06-agents/12-failed-dark.png",
+      "surface": "agents",
+      "feature": "failed",
+      "state": "Failed · fake hook",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Failed · fake hook",
+      "sourceReferences": [
+        "apps/desktop/e2e/demo-m5.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:44.386Z",
+      "deviceScaleFactor": 1,
+      "sha256": "fe8d0b1085a4f4a62ee2e85c6e2dfbfb49134b934bad9f1e5273daf67b7f9b45"
+    },
+    {
+      "id": "agents-20-agent-inventory-dark",
+      "path": "screenshots/06-agents/20-agent-inventory-dark.png",
+      "surface": "agents",
+      "feature": "agent-inventory",
+      "state": "Agent CLIs · sau Rescan",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Agent CLIs · sau Rescan",
+      "sourceReferences": [
+        "apps/desktop/src/features/settings-dialog/AgentInventory.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:32.680Z",
+      "deviceScaleFactor": 1,
+      "sha256": "292341d7cda784ccabc1a98c5f3aa4c4c7af83316fbbe0822ede7e56cc0a92e8"
+    },
+    {
+      "id": "files-01-files-menu-dark",
+      "path": "screenshots/07-files/01-files-menu-dark.png",
+      "surface": "files",
+      "feature": "files-menu",
+      "state": "Archive · menu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Archive · menu",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:50.894Z",
+      "deviceScaleFactor": 1,
+      "sha256": "318d4acb4a1bb0c0e0dfb4cc0dead698fafcaaad5029bd175d09647760f91820"
+    },
+    {
+      "id": "files-02-sftp-offline-dark",
+      "path": "screenshots/07-files/02-sftp-offline-dark.png",
+      "surface": "files",
+      "feature": "sftp-offline",
+      "state": "SFTP · chưa duyệt đích",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · chưa duyệt đích",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:51.680Z",
+      "deviceScaleFactor": 1,
+      "sha256": "81f477723bbfbe591d827cefe764516dad7966f2459cb4486fde09ac2ad8c552"
+    },
+    {
+      "id": "files-03-sftp-ready-dark",
+      "path": "screenshots/07-files/03-sftp-ready-dark.png",
+      "surface": "files",
+      "feature": "sftp-ready",
+      "state": "Hai danh sách thư mục",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Hai danh sách thư mục",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:52.329Z",
+      "deviceScaleFactor": 1,
+      "sha256": "77f21617b9524fba8eab40516d59ea507ebbb5640b6c14eabe468cd9ed33a225"
+    },
+    {
+      "id": "files-04-upload-selection-dark",
+      "path": "screenshots/07-files/04-upload-selection-dark.png",
+      "surface": "files",
+      "feature": "upload-selection",
+      "state": "Source · chọn notes.txt",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Source · chọn notes.txt",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:52.989Z",
+      "deviceScaleFactor": 1,
+      "sha256": "fabb84ba1d8ede94819a1599a1f4474c573b49505f36249d8356207397986703"
+    },
+    {
+      "id": "files-05-upload-result-dark",
+      "path": "screenshots/07-files/05-upload-result-dark.png",
+      "surface": "files",
+      "feature": "upload-result",
+      "state": "Destination có notes.txt",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Destination có notes.txt",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:54.983Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6cf82a497176438df560826fab3e4a002b42df89b7c8d6e958eecbba32e7b558"
+    },
+    {
+      "id": "files-06-transfer-queue-dark",
+      "path": "screenshots/07-files/06-transfer-queue-dark.png",
+      "surface": "files",
+      "feature": "transfer-queue",
+      "state": "Transfers · hàng đợi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Transfers · hàng đợi",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:55.750Z",
+      "deviceScaleFactor": 1,
+      "sha256": "3c042bbf95a75c9a78189af631884b1a00b7ac9ecedd4403aae3a01ea15e1cf8"
+    },
+    {
+      "id": "files-07-second-selection-dark",
+      "path": "screenshots/07-files/07-second-selection-dark.png",
+      "surface": "files",
+      "feature": "second-selection",
+      "state": "Source · chọn thêm photos",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Source · chọn thêm photos",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:56.537Z",
+      "deviceScaleFactor": 1,
+      "sha256": "501986d13e8248bed3a7f250b928f6aedaba38ff8a35f13591f737bb16a1930e"
+    },
+    {
+      "id": "files-08-conflict-dark",
+      "path": "screenshots/07-files/08-conflict-dark.png",
+      "surface": "files",
+      "feature": "conflict",
+      "state": "Resolve name conflicts",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Resolve name conflicts",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:57.327Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d25813df988893a354dbae70f10c7f9c70586de8bfeb03d1975d7558f3aa4f01"
+    },
+    {
+      "id": "files-09-keep-both-dark",
+      "path": "screenshots/07-files/09-keep-both-dark.png",
+      "surface": "files",
+      "feature": "keep-both",
+      "state": "Keep both all · trước khi tiếp tục",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keep both all · trước khi tiếp tục",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:58.032Z",
+      "deviceScaleFactor": 1,
+      "sha256": "f78f5cb63b74b1d3f78f755c56171a4e62fa2b265666318b1fbb01ed5bc5a83d"
+    },
+    {
+      "id": "files-10-conflict-result-dark",
+      "path": "screenshots/07-files/10-conflict-result-dark.png",
+      "surface": "files",
+      "feature": "conflict-result",
+      "state": "Destination · giữ cả hai bản",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Destination · giữ cả hai bản",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:00.433Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d92ccc2c219ebe7d5ff89e4a0d5e759d88bf0377676465b45ca537957cb35d43"
+    },
+    {
+      "id": "files-11-download-selection-dark",
+      "path": "screenshots/07-files/11-download-selection-dark.png",
+      "surface": "files",
+      "feature": "download-selection",
+      "state": "Chọn app.log ở Destination",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Chọn app.log ở Destination",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:00.990Z",
+      "deviceScaleFactor": 1,
+      "sha256": "60bdf2082e5630fa8d7cf2245cae400b007cdca611d653debf6f8ffeb1206406"
+    },
+    {
+      "id": "files-12-download-complete-dark",
+      "path": "screenshots/07-files/12-download-complete-dark.png",
+      "surface": "files",
+      "feature": "download-complete",
+      "state": "app.log có trong Source",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "app.log có trong Source",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts",
+        "apps/desktop/src/features/files/SftpPage.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:59:02.927Z",
+      "deviceScaleFactor": 1,
+      "sha256": "69c060f96d8979e6f469efe901905c0639e48c79094b6a3fd7a977202515aa92"
+    },
+    {
+      "id": "files-15-sftp-900-dark",
+      "path": "screenshots/07-files/15-sftp-900-dark.png",
+      "surface": "files",
+      "feature": "sftp-900",
+      "state": "SFTP · 900 px",
+      "theme": "dark",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · 900 px",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:06.349Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5c7a81194a640e2dea370f77cf64d1111d378a06321a3f077380306b5a8bd800"
+    },
+    {
+      "id": "files-16-sftp-connected-900-dark",
+      "path": "screenshots/07-files/16-sftp-connected-900-dark.png",
+      "surface": "files",
+      "feature": "sftp-connected-900",
+      "state": "SFTP · kết nối 900 px",
+      "theme": "dark",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · kết nối 900 px",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:06.899Z",
+      "deviceScaleFactor": 1,
+      "sha256": "700027d91288a2a11ead1f40d0cd3a9da382343aafacb5d8dab4e79e373b5b2a"
+    },
+    {
+      "id": "files-18-sftp-1440-light",
+      "path": "screenshots/07-files/18-sftp-1440-light.png",
+      "surface": "files",
+      "feature": "sftp-1440",
+      "state": "SFTP · 1440 px",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · 1440 px",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:09.920Z",
+      "deviceScaleFactor": 1,
+      "sha256": "73ec3b41db8e09a00d611ef798e48b2d817558265ba9c11b0761067a389012bc"
+    },
+    {
+      "id": "files-19-sftp-connected-1440-light",
+      "path": "screenshots/07-files/19-sftp-connected-1440-light.png",
+      "surface": "files",
+      "feature": "sftp-connected-1440",
+      "state": "SFTP · kết nối 1440 px",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · kết nối 1440 px",
+      "sourceReferences": [
+        "apps/desktop/e2e/files.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:10.505Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9c408cfcee78d94d305c8a72a5e1e845ce68142b69fb80bea724e730b72e97aa"
+    },
+    {
+      "id": "files-22-project-folder-menu-dark",
+      "path": "screenshots/07-files/22-project-folder-menu-dark.png",
+      "surface": "files",
+      "feature": "project-folder-menu",
+      "state": "Project folder actions",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Project folder actions",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:26.741Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6be0570e9a04a6c3df7b93f5c26c11aea15af5023ce0b88e9fa8143e5d8f4c28"
+    },
+    {
+      "id": "files-23-new-file-dark",
+      "path": "screenshots/07-files/23-new-file-dark.png",
+      "surface": "files",
+      "feature": "new-file",
+      "state": "Tạo overview.ts",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tạo overview.ts",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:28.360Z",
+      "deviceScaleFactor": 1,
+      "sha256": "cd715cc501c764e43261b8133017f47dc783346653c56a5055884e8b5a2da3ca"
+    },
+    {
+      "id": "files-24-file-actions-dark",
+      "path": "screenshots/07-files/24-file-actions-dark.png",
+      "surface": "files",
+      "feature": "file-actions",
+      "state": "Menu của overview.ts",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Menu của overview.ts",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:28.893Z",
+      "deviceScaleFactor": 1,
+      "sha256": "84e80546c8211a1251e2ca11267b1d4a833b5aa6acd3215b6444a8953cb2e4b2"
+    },
+    {
+      "id": "files-25-file-preview-dark",
+      "path": "screenshots/07-files/25-file-preview-dark.png",
+      "surface": "files",
+      "feature": "file-preview",
+      "state": "Tab xem trước",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tab xem trước",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:29.555Z",
+      "deviceScaleFactor": 1,
+      "sha256": "50030a77a2dee5f47d543e8c847e6e252d00b8893b8f65b1d79241739c1e5a3e"
+    },
+    {
+      "id": "files-26-editor-unsaved-dark",
+      "path": "screenshots/07-files/26-editor-unsaved-dark.png",
+      "surface": "files",
+      "feature": "editor-unsaved",
+      "state": "TypeScript · thay đổi chưa lưu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "TypeScript · thay đổi chưa lưu",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:30.152Z",
+      "deviceScaleFactor": 1,
+      "sha256": "7410aab5c9d1b94774d63a152fdee3b542a6fc20fc88b4e54efe7aafafdcddf1"
+    },
+    {
+      "id": "files-27-editor-saved-dark",
+      "path": "screenshots/07-files/27-editor-saved-dark.png",
+      "surface": "files",
+      "feature": "editor-saved",
+      "state": "TypeScript · sau Ctrl+S",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "TypeScript · sau Ctrl+S",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:30.699Z",
+      "deviceScaleFactor": 1,
+      "sha256": "7218b3315ab95011f36b62da5edf021382ba5d75784a53e451c5ead009014350"
+    },
+    {
+      "id": "files-28-editor-settings-dark",
+      "path": "screenshots/07-files/28-editor-settings-dark.png",
+      "surface": "files",
+      "feature": "editor-settings",
+      "state": "Files & transfers khi editor mở",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Files & transfers khi editor mở",
+      "sourceReferences": [
+        "apps/desktop/e2e/editor.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:31.588Z",
+      "deviceScaleFactor": 1,
+      "sha256": "16ad87ee55f33a88044bffae4051c663befa15958227ebbd41e27a8e4b990b56"
+    },
+    {
+      "id": "inspector-01-files-tree-dark",
+      "path": "screenshots/08-inspector/01-files-tree-dark.png",
+      "surface": "inspector",
+      "feature": "files-tree",
+      "state": "Atlas · Files sau Add project",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Atlas · Files sau Add project",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:15.090Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6e427c9db3bb61ae62d704a814f4bb86ee701568dff0a734cd6c19fa6d7e33e5"
+    },
+    {
+      "id": "inspector-01-files-tree-light",
+      "path": "screenshots/08-inspector/01-files-tree-light.png",
+      "surface": "inspector",
+      "feature": "files-tree",
+      "state": "Atlas · Files sau Add project",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Atlas · Files sau Add project",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:22.353Z",
+      "deviceScaleFactor": 1,
+      "sha256": "30dbe3dc77052f9780f128951f1f543aa73d86c47b581bfd56988d0d1d538411"
+    },
+    {
+      "id": "inspector-02-ports-dark",
+      "path": "screenshots/08-inspector/02-ports-dark.png",
+      "surface": "inspector",
+      "feature": "ports",
+      "state": "Ports · Atlas",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Ports · Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:15.560Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ec30b8a15cb37a61e540a7f39085713e5856ac0b4de813595611a641ff48bc3a"
+    },
+    {
+      "id": "inspector-02-ports-light",
+      "path": "screenshots/08-inspector/02-ports-light.png",
+      "surface": "inspector",
+      "feature": "ports",
+      "state": "Ports · Atlas",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Ports · Atlas",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:22.839Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ac90a1c9734a80dfb7a47fc6784c4d1518140a60f695fcf6a78ac410d91a4ebd"
+    },
+    {
+      "id": "inspector-03-changes-dark",
+      "path": "screenshots/08-inspector/03-changes-dark.png",
+      "surface": "inspector",
+      "feature": "changes",
+      "state": "Changes · Draft pull request",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Changes · Draft pull request",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:16.060Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5ac3fee5bb05faddea27957d5480742156f90eb459f2bb34f5dfff273f9603c6"
+    },
+    {
+      "id": "inspector-03-changes-light",
+      "path": "screenshots/08-inspector/03-changes-light.png",
+      "surface": "inspector",
+      "feature": "changes",
+      "state": "Changes · Draft pull request",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Changes · Draft pull request",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:23.384Z",
+      "deviceScaleFactor": 1,
+      "sha256": "dd8ba6ccd22dc9f1b5161c9e3a4f64e39514eb42c506f80af0e138a4131aac0e"
+    },
+    {
+      "id": "inspector-04-git-unversioned-dark",
+      "path": "screenshots/08-inspector/04-git-unversioned-dark.png",
+      "surface": "inspector",
+      "feature": "git-unversioned",
+      "state": "Unversioned Files",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Unversioned Files",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:16.613Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ea50a3b06ca5b09d1b2785b5d18182206d2d071a158dc2a781bd19ccf6bea63d"
+    },
+    {
+      "id": "inspector-05-git-included-dark",
+      "path": "screenshots/08-inspector/05-git-included-dark.png",
+      "surface": "inspector",
+      "feature": "git-included",
+      "state": "Đã chọn new notes.txt",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Đã chọn new notes.txt",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:17.129Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6d8bdf5312bc22bd8e2845af25fda494040778373a1c2ceec21977a795c3d4ea"
+    },
+    {
+      "id": "inspector-06-git-diff-dark",
+      "path": "screenshots/08-inspector/06-git-diff-dark.png",
+      "surface": "inspector",
+      "feature": "git-diff",
+      "state": "Working tree diff",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Working tree diff",
+      "sourceReferences": [
+        "apps/desktop/e2e/changes-panel.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:17.672Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ba7f0af4b79b9f4f22469943eaa9e0ccd1ebc326d364f585dccb97432f9007d3"
+    },
+    {
+      "id": "host-tools-01-host-tools-hosts-dark",
+      "path": "screenshots/09-host-tools/01-host-tools-hosts-dark.png",
+      "surface": "host-tools",
+      "feature": "host-tools-hosts",
+      "state": "Hosts · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Hosts · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:33.836Z",
+      "deviceScaleFactor": 1,
+      "sha256": "fccc984774c559f2a1c45ef913e9971a5e94c05bf4d14b204f01a49c58792dd2"
+    },
+    {
+      "id": "host-tools-02-host-tools-sftp-dark",
+      "path": "screenshots/09-host-tools/02-host-tools-sftp-dark.png",
+      "surface": "host-tools",
+      "feature": "host-tools-sftp",
+      "state": "SFTP · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "SFTP · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:34.590Z",
+      "deviceScaleFactor": 1,
+      "sha256": "a07041db6ba6970f67894c658cdf4a710c6637cfb182554cf90a368bbbc65bde"
+    },
+    {
+      "id": "host-tools-03-host-tools-keys-vaults-dark",
+      "path": "screenshots/09-host-tools/03-host-tools-keys-vaults-dark.png",
+      "surface": "host-tools",
+      "feature": "host-tools-keys-vaults",
+      "state": "Keys & vaults · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Keys & vaults · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:35.343Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9011d8b1161be44738abce5dfc8eaf563f045d7b62964fe9fdb097e6a0226b61"
+    },
+    {
+      "id": "host-tools-04-host-tools-tunnels-dark",
+      "path": "screenshots/09-host-tools/04-host-tools-tunnels-dark.png",
+      "surface": "host-tools",
+      "feature": "host-tools-tunnels",
+      "state": "Tunnels · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tunnels · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:35.994Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b380db12a2f86dcc847595a69dfa4c24f6d317c9e7561d3fccccb4ee9cb7f5e1"
+    },
+    {
+      "id": "host-tools-05-host-tools-terminal-tools-dark",
+      "path": "screenshots/09-host-tools/05-host-tools-terminal-tools-dark.png",
+      "surface": "host-tools",
+      "feature": "host-tools-terminal-tools",
+      "state": "Terminal tools · Host tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal tools · Host tools",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:36.617Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6e2d404b4aeefa35f318b8e2853e89fed846c74cd3f034c883555517b7da7c4f"
+    },
+    {
+      "id": "host-tools-10-target-dark",
+      "path": "screenshots/09-host-tools/10-target-dark.png",
+      "surface": "host-tools",
+      "feature": "target",
+      "state": "Target host · chọn đích",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Target host · chọn đích",
+      "sourceReferences": [
+        "apps/desktop/e2e/forwards.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:47.897Z",
+      "deviceScaleFactor": 1,
+      "sha256": "882809b9e659f9783ee99003ba45ae1fe9fabcc0a8b0567bc5679e7578089b5a"
+    },
+    {
+      "id": "host-tools-11-tunnel-invalid-dark",
+      "path": "screenshots/09-host-tools/11-tunnel-invalid-dark.png",
+      "surface": "host-tools",
+      "feature": "tunnel-invalid",
+      "state": "New tunnel · trường bắt buộc",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New tunnel · trường bắt buộc",
+      "sourceReferences": [
+        "apps/desktop/e2e/forwards.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:48.838Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2592e62d2f7248f81cb10151e8061b6d52b27fdf22ea66c27458a0c01bf3f843"
+    },
+    {
+      "id": "host-tools-12-tunnel-form-dark",
+      "path": "screenshots/09-host-tools/12-tunnel-form-dark.png",
+      "surface": "host-tools",
+      "feature": "tunnel-form",
+      "state": "Local forward · trước Save",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Local forward · trước Save",
+      "sourceReferences": [
+        "apps/desktop/e2e/forwards.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:49.462Z",
+      "deviceScaleFactor": 1,
+      "sha256": "c3932a30bdf196ac93006010c4f2c0ac5128bb7abdd71442ce5a8139a73bbc6e"
+    },
+    {
+      "id": "host-tools-13-tunnel-saved-dark",
+      "path": "screenshots/09-host-tools/13-tunnel-saved-dark.png",
+      "surface": "host-tools",
+      "feature": "tunnel-saved",
+      "state": "Preview · đã lưu trong fake",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Preview · đã lưu trong fake",
+      "sourceReferences": [
+        "apps/desktop/e2e/forwards.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:50.178Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d52eccef0717af8dbaacd7fda33547e901fd4f78bbf959fe88b11a695600d23f"
+    },
+    {
+      "id": "host-tools-15-snippet-form-dark",
+      "path": "screenshots/09-host-tools/15-snippet-form-dark.png",
+      "surface": "host-tools",
+      "feature": "snippet-form",
+      "state": "New snippet · đã điền",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "New snippet · đã điền",
+      "sourceReferences": [
+        "apps/desktop/e2e/snippets.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:52.753Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9a1a5a1fec5b799ad343abc2bfe7467344944d6f5598e2bf663ff3ef6391c950"
+    },
+    {
+      "id": "host-tools-16-snippets-dark",
+      "path": "screenshots/09-host-tools/16-snippets-dark.png",
+      "surface": "host-tools",
+      "feature": "snippets",
+      "state": "Operations · Run/Paste",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Operations · Run/Paste",
+      "sourceReferences": [
+        "apps/desktop/e2e/snippets.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:53.375Z",
+      "deviceScaleFactor": 1,
+      "sha256": "075a8b015e154a2278ff770934046aa50fa36d71b152905d0790bf32b9009ee5"
+    },
+    {
+      "id": "host-tools-18-sidebar-actions-dark",
+      "path": "screenshots/09-host-tools/18-sidebar-actions-dark.png",
+      "surface": "host-tools",
+      "feature": "sidebar-actions",
+      "state": "More sidebar actions",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "More sidebar actions",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T14:00:05.444Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4aea068ac39470d6994f5748f5dfd8ff6c18ad78e331dc6aadf9bd982e4019a1"
+    },
+    {
+      "id": "host-tools-19-hosts-actions-dark",
+      "path": "screenshots/09-host-tools/19-hosts-actions-dark.png",
+      "surface": "host-tools",
+      "feature": "hosts-actions",
+      "state": "More host actions",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "More host actions",
+      "sourceReferences": [
+        "apps/desktop/e2e/pages/frame.ts"
+      ],
+      "capturedAt": "2026-12-20T14:00:05.985Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b866220bb68d3edae15b2a8c18d165674a153af386936ba93302050f1a909af4"
+    },
+    {
+      "id": "history-01-history-origin-dark",
+      "path": "screenshots/10-history/01-history-origin-dark.png",
+      "surface": "history",
+      "feature": "history-origin",
+      "state": "Hai lệnh đã chạy · vault mở",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Hai lệnh đã chạy · vault mở",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:52.472Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6722415f4965f7f114494cf161a4be07957155293dcdcfe3d2a667b983af0688"
+    },
+    {
+      "id": "history-02-history-list-dark",
+      "path": "screenshots/10-history/02-history-list-dark.png",
+      "surface": "history",
+      "feature": "history-list",
+      "state": "History · Commands",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "History · Commands",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:53.170Z",
+      "deviceScaleFactor": 1,
+      "sha256": "147b088d5adc6c6dc146017f80984bac7d8599da4d2d7cca222275b2a770204c"
+    },
+    {
+      "id": "history-03-history-search-dark",
+      "path": "screenshots/10-history/03-history-search-dark.png",
+      "surface": "history",
+      "feature": "history-search",
+      "state": "Lọc audit",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Lọc audit",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:53.727Z",
+      "deviceScaleFactor": 1,
+      "sha256": "6d000e16fb35b4542603422c4bfcd53a21d7d0e8ef2e17e43c665f6a0ebf341b"
+    },
+    {
+      "id": "history-04-history-output-dark",
+      "path": "screenshots/10-history/04-history-output-dark.png",
+      "surface": "history",
+      "feature": "history-output",
+      "state": "Xem output",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Xem output",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:54.372Z",
+      "deviceScaleFactor": 1,
+      "sha256": "7f6183911935b972036ecf0441e8b0f937454c1d11c923835466de77c2bdfb4c"
+    },
+    {
+      "id": "history-05-history-reuse-dark",
+      "path": "screenshots/10-history/05-history-reuse-dark.png",
+      "surface": "history",
+      "feature": "history-reuse",
+      "state": "Đã chèn, chưa chạy",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Đã chèn, chưa chạy",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:55.012Z",
+      "deviceScaleFactor": 1,
+      "sha256": "3de3f442207614d4a4d0446e52bad84aa39676b4fff1bb539ba4437e97d95e50"
+    },
+    {
+      "id": "history-06-palette-start-dark",
+      "path": "screenshots/10-history/06-palette-start-dark.png",
+      "surface": "history",
+      "feature": "palette-start",
+      "state": "Palette · start",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Palette · start",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:56.301Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d5450e27d14d2d7074af7f6216ba2a0061ea06631f34bcb3b49d6ce413bb1ec0"
+    },
+    {
+      "id": "history-07-command-start-dark",
+      "path": "screenshots/10-history/07-command-start-dark.png",
+      "surface": "history",
+      "feature": "command-start",
+      "state": "Record this pane, or stop recording it",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Record this pane, or stop recording it",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:56.903Z",
+      "deviceScaleFactor": 1,
+      "sha256": "305b4d6d3bf57fc7846ce7c69bbe449b8cc97f0a5e3b43333509a932af03132a"
+    },
+    {
+      "id": "history-08-recording-dark",
+      "path": "screenshots/10-history/08-recording-dark.png",
+      "surface": "history",
+      "feature": "recording",
+      "state": "Chỉ báo đang ghi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Chỉ báo đang ghi",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:57.385Z",
+      "deviceScaleFactor": 1,
+      "sha256": "48eed5ecbb66dbd16359a2d5c2304b72830d1afbbb55e49f8566bde2d0866410"
+    },
+    {
+      "id": "history-09-recording-output-dark",
+      "path": "screenshots/10-history/09-recording-output-dark.png",
+      "surface": "history",
+      "feature": "recording-output",
+      "state": "Nội dung đã ghi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Nội dung đã ghi",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:57.878Z",
+      "deviceScaleFactor": 1,
+      "sha256": "32b8f7a8a69a2f7b9ab496682e5457be1bfd8cd0759312b2d98e3600bdbcf6d6"
+    },
+    {
+      "id": "history-10-palette-stop-dark",
+      "path": "screenshots/10-history/10-palette-stop-dark.png",
+      "surface": "history",
+      "feature": "palette-stop",
+      "state": "Palette · stop",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Palette · stop",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:58.531Z",
+      "deviceScaleFactor": 1,
+      "sha256": "95b15007e0486d63aa6acb2e6dd560b0cc4dacd5742f978e3d4e062b8f77531d"
+    },
+    {
+      "id": "history-11-command-stop-dark",
+      "path": "screenshots/10-history/11-command-stop-dark.png",
+      "surface": "history",
+      "feature": "command-stop",
+      "state": "Record this pane, or stop recording it",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Record this pane, or stop recording it",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:59.143Z",
+      "deviceScaleFactor": 1,
+      "sha256": "db0a958f7d7c00193fc1dbbf24cedd2c14ae49860e98ec7bd8a1779a9286770e"
+    },
+    {
+      "id": "history-12-recording-stopped-dark",
+      "path": "screenshots/10-history/12-recording-stopped-dark.png",
+      "surface": "history",
+      "feature": "recording-stopped",
+      "state": "Dừng ghi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Dừng ghi",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:59.632Z",
+      "deviceScaleFactor": 1,
+      "sha256": "323776cd631adbcfb14201041b62de60c7ef639cca3ecf5082b14737c7bc4796"
+    },
+    {
+      "id": "history-13-palette-logs-dark",
+      "path": "screenshots/10-history/13-palette-logs-dark.png",
+      "surface": "history",
+      "feature": "palette-logs",
+      "state": "Palette sau khi dừng ghi",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Palette sau khi dừng ghi",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:00.307Z",
+      "deviceScaleFactor": 1,
+      "sha256": "2ebb20b445a1fd69299f22f22700634b473fecc47bd572f54be1672a32840a4d"
+    },
+    {
+      "id": "history-14-command-logs-dark",
+      "path": "screenshots/10-history/14-command-logs-dark.png",
+      "surface": "history",
+      "feature": "command-logs",
+      "state": "Recordings: play back recorded sessions",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Recordings: play back recorded sessions",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:00.850Z",
+      "deviceScaleFactor": 1,
+      "sha256": "824b0a27976801ffd49007dd2ddd73ca7f441c5ac7a26b590a9091acaaad35bf"
+    },
+    {
+      "id": "history-15-session-logs-dark",
+      "path": "screenshots/10-history/15-session-logs-dark.png",
+      "surface": "history",
+      "feature": "session-logs",
+      "state": "Session logs",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Session logs",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:01.480Z",
+      "deviceScaleFactor": 1,
+      "sha256": "5685dae4a9132a131c258e3ce7c98f0da7a50c300b9e46fd1f16277adde66957"
+    },
+    {
+      "id": "history-16-player-dark",
+      "path": "screenshots/10-history/16-player-dark.png",
+      "surface": "history",
+      "feature": "player",
+      "state": "Recording player",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Recording player",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts",
+        "apps/desktop/e2e/recording.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:02.096Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ced4689521785353d14be7a84cbbc7bb4796799a65ae05b81d13c55881edf61a"
+    },
+    {
+      "id": "security-01-vault-create-dark",
+      "path": "screenshots/11-security/01-vault-create-dark.png",
+      "surface": "security",
+      "feature": "vault-create",
+      "state": "Vault · trước khi tạo",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Vault · trước khi tạo",
+      "sourceReferences": [
+        "apps/desktop/e2e/vault.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:50.096Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b0edc0d401f4ddc83e91cf1198ce77f1431fbd345f37036e3f12b4d170df1bf9"
+    },
+    {
+      "id": "security-02-vault-open-dark",
+      "path": "screenshots/11-security/02-vault-open-dark.png",
+      "surface": "security",
+      "feature": "vault-open",
+      "state": "Vault · sau khởi tạo bộ nhớ tạm",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Vault · sau khởi tạo bộ nhớ tạm",
+      "sourceReferences": [
+        "apps/desktop/e2e/vault.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:58:50.869Z",
+      "deviceScaleFactor": 1,
+      "sha256": "43be7af4a7716a951970e2a217350d0a8366e414d93af817df58fcbbbae682a0"
+    },
+    {
+      "id": "security-04-known-hosts-dark",
+      "path": "screenshots/11-security/04-known-hosts-dark.png",
+      "surface": "security",
+      "feature": "known-hosts",
+      "state": "Known hosts · kho trống",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Known hosts · kho trống",
+      "sourceReferences": [
+        "apps/desktop/e2e/vault.spec.ts",
+        "apps/desktop/e2e/sync.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:56.448Z",
+      "deviceScaleFactor": 1,
+      "sha256": "a12f63f272ea05b257be10d87b970c52d90a0ea480c6b5c9eb70d163d6508b52"
+    },
+    {
+      "id": "security-06-sync-ready-dark",
+      "path": "screenshots/11-security/06-sync-ready-dark.png",
+      "surface": "security",
+      "feature": "sync-ready",
+      "state": "Sync sau khi tạo Vault",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sync sau khi tạo Vault",
+      "sourceReferences": [
+        "apps/desktop/e2e/vault.spec.ts",
+        "apps/desktop/e2e/sync.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:58.069Z",
+      "deviceScaleFactor": 1,
+      "sha256": "e356c01c5161e6da376c10d0c2f707e963b18f7fa2f3672375004c4f77bf3033"
+    },
+    {
+      "id": "security-07-sync-choose-dark",
+      "path": "screenshots/11-security/07-sync-choose-dark.png",
+      "surface": "security",
+      "feature": "sync-choose",
+      "state": "Sync · nguồn thư mục giả",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Sync · nguồn thư mục giả",
+      "sourceReferences": [
+        "apps/desktop/e2e/vault.spec.ts",
+        "apps/desktop/e2e/sync.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:58.857Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d897f3ba13241fe595cf44de681a6030d70990522296fec2b78a9e997663c869"
+    },
+    {
+      "id": "dialogs-01-disabled-tip-dark",
+      "path": "screenshots/12-dialogs/01-disabled-tip-dark.png",
+      "surface": "dialogs",
+      "feature": "disabled-tip",
+      "state": "Locate opened file · lý do vô hiệu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Locate opened file · lý do vô hiệu",
+      "sourceReferences": [
+        "apps/desktop/e2e/inspector-file-actions.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T13:59:27.837Z",
+      "deviceScaleFactor": 1,
+      "sha256": "13ca5f0f23d6e7cf9e628a0a90e1a1c729746016559aca5a8fe6e633c6ae4f34"
+    },
+    {
+      "id": "dialogs-02-app-tooltip-dark",
+      "path": "screenshots/12-dialogs/02-app-tooltip-dark.png",
+      "surface": "dialogs",
+      "feature": "app-tooltip",
+      "state": "Tooltip dưới app menu",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tooltip dưới app menu",
+      "sourceReferences": [
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:57.472Z",
+      "deviceScaleFactor": 1,
+      "sha256": "15fc2f4d28261328f992bf04eaeaf180ee39820bb701fa75542c34132d6d155b"
+    },
+    {
+      "id": "dialogs-03-shortcut-tooltip-dark",
+      "path": "screenshots/12-dialogs/03-shortcut-tooltip-dark.png",
+      "surface": "dialogs",
+      "feature": "shortcut-tooltip",
+      "state": "Tooltip Collapse sidebar và shortcut",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Tooltip Collapse sidebar và shortcut",
+      "sourceReferences": [
+        "apps/desktop/src/app/Frame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:58.610Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4e7b151ea13047f6d20342430554a25d80cef14358f1a09282e9b30808162c57"
+    },
+    {
+      "id": "dialogs-05-history-delete-dark",
+      "path": "screenshots/12-dialogs/05-history-delete-dark.png",
+      "surface": "dialogs",
+      "feature": "history-delete",
+      "state": "Delete history · chỉ mở xác nhận",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Delete history · chỉ mở xác nhận",
+      "sourceReferences": [
+        "apps/desktop/e2e/history.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:01:53.325Z",
+      "deviceScaleFactor": 1,
+      "sha256": "14f9c249edf8338bca73511b83b47eb020ac4b6aa8e8164fdb7e890f633c5559"
+    },
+    {
+      "id": "responsive-01-desktop-1440-light",
+      "path": "screenshots/13-responsive/01-desktop-1440-light.png",
+      "surface": "responsive",
+      "feature": "desktop-1440",
+      "state": "Cửa sổ 1440 px",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Cửa sổ 1440 px",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:18.769Z",
+      "deviceScaleFactor": 1,
+      "sha256": "815e39c6efe5d1aa203f22df6a91e1d6363f00725e141a9c288922ebeff15ffb"
+    },
+    {
+      "id": "responsive-02-settings-light",
+      "path": "screenshots/13-responsive/02-settings-light.png",
+      "surface": "responsive",
+      "feature": "settings",
+      "state": "Appearance & preferences",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Appearance & preferences",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:19.709Z",
+      "deviceScaleFactor": 1,
+      "sha256": "b17e41c753ad442690de326fa3610db5befcf75496b2ee46e2e94420c3c7b685"
+    },
+    {
+      "id": "responsive-03-terminal-light",
+      "path": "screenshots/13-responsive/03-terminal-light.png",
+      "surface": "responsive",
+      "feature": "terminal",
+      "state": "Terminal preferences",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "backend": "e2e-fake",
+      "description": "Terminal preferences",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:20.564Z",
+      "deviceScaleFactor": 1,
+      "sha256": "4c56b59b4a8e93bd81509c150271b98bb37458f17a39c0a7252f703d8cda79c7"
+    },
+    {
+      "id": "responsive-04-desktop-1280-dark",
+      "path": "screenshots/13-responsive/04-desktop-1280-dark.png",
+      "surface": "responsive",
+      "feature": "desktop-1280",
+      "state": "Cửa sổ 1280 px",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "backend": "e2e-fake",
+      "description": "Cửa sổ 1280 px",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:24.442Z",
+      "deviceScaleFactor": 1,
+      "sha256": "8ff430ce5dac2b317812633bfc3f539da49ba3f86de391773e11919aef931cda"
+    },
+    {
+      "id": "responsive-06-desktop-900-dark",
+      "path": "screenshots/13-responsive/06-desktop-900-dark.png",
+      "surface": "responsive",
+      "feature": "desktop-900",
+      "state": "Cửa sổ 900 px",
+      "theme": "dark",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "Cửa sổ 900 px",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:27.907Z",
+      "deviceScaleFactor": 1,
+      "sha256": "79da9d13f6f84e1f04c8efcb2a939eee2eae6cf8e73106e42f7ca2ba5ace8475"
+    },
+    {
+      "id": "responsive-06-desktop-900-light",
+      "path": "screenshots/13-responsive/06-desktop-900-light.png",
+      "surface": "responsive",
+      "feature": "desktop-900",
+      "state": "Cửa sổ 900 px",
+      "theme": "light",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "Cửa sổ 900 px",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:31.778Z",
+      "deviceScaleFactor": 1,
+      "sha256": "3e5cce2074617bbe565a8660f58ab35645133073b56faf1f92b4e27667c9a8ef"
+    },
+    {
+      "id": "responsive-07-inspector-900-dark",
+      "path": "screenshots/13-responsive/07-inspector-900-dark.png",
+      "surface": "responsive",
+      "feature": "inspector-900",
+      "state": "Inspector dạng sheet",
+      "theme": "dark",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "Inspector dạng sheet",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:28.482Z",
+      "deviceScaleFactor": 1,
+      "sha256": "dd2c775295ccc7b8ed8784b037cf6138992d435e61fc5012215e389c755a5912"
+    },
+    {
+      "id": "responsive-07-inspector-900-light",
+      "path": "screenshots/13-responsive/07-inspector-900-light.png",
+      "surface": "responsive",
+      "feature": "inspector-900",
+      "state": "Inspector dạng sheet",
+      "theme": "light",
+      "viewport": {
+        "width": 900,
+        "height": 700
+      },
+      "backend": "e2e-fake",
+      "description": "Inspector dạng sheet",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:32.348Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9a77c7120a4784b884ba51e909b850ed8abde63b807e864ef37890bf0140e5c4"
+    },
+    {
+      "id": "responsive-10-desktop-390-dark",
+      "path": "screenshots/13-responsive/10-desktop-390-dark.png",
+      "surface": "responsive",
+      "feature": "desktop-390",
+      "state": "Phone · Terminal trong E2E",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "Phone · Terminal trong E2E",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:35.519Z",
+      "deviceScaleFactor": 1,
+      "sha256": "52de6e09e77a22cbd9ed6166015d67e6a54c011d0442b78c67eb482fc8827024"
+    },
+    {
+      "id": "responsive-11-phone-hosts-dark",
+      "path": "screenshots/13-responsive/11-phone-hosts-dark.png",
+      "surface": "responsive",
+      "feature": "phone-hosts",
+      "state": "Phone · Hosts",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "Phone · Hosts",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:36.100Z",
+      "deviceScaleFactor": 1,
+      "sha256": "ba8f74288346ae7a54e2c7520d6c24b771746f5db9d9550eba75865a9113670e"
+    },
+    {
+      "id": "responsive-12-phone-agents-dark",
+      "path": "screenshots/13-responsive/12-phone-agents-dark.png",
+      "surface": "responsive",
+      "feature": "phone-agents",
+      "state": "Phone · Agents",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "Phone · Agents",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:36.601Z",
+      "deviceScaleFactor": 1,
+      "sha256": "d5afd456056d5098c94f861ae937fdab84de21bd9870baf5589d7879d7480818"
+    },
+    {
+      "id": "responsive-13-phone-more-dark",
+      "path": "screenshots/13-responsive/13-phone-more-dark.png",
+      "surface": "responsive",
+      "feature": "phone-more",
+      "state": "Phone · More",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "Phone · More",
+      "sourceReferences": [
+        "apps/desktop/src/app/ResponsiveFrame.tsx"
+      ],
+      "capturedAt": "2026-12-20T13:58:37.118Z",
+      "deviceScaleFactor": 1,
+      "sha256": "fef05c6c8953f63289d9eaee4c970cbcce778d929aee83321c27ea77099d33cc"
+    },
+    {
+      "id": "responsive-15-phone-queue-dark",
+      "path": "screenshots/13-responsive/15-phone-queue-dark.png",
+      "surface": "responsive",
+      "feature": "phone-queue",
+      "state": "Transfers · lịch sử từ desktop",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "Transfers · lịch sử từ desktop",
+      "sourceReferences": [
+        "apps/desktop/e2e/phone-more.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:48.609Z",
+      "deviceScaleFactor": 1,
+      "sha256": "9a8b80af23ced023f327e7fa14d760dee979604de3b0aa552e19f75558840130"
+    },
+    {
+      "id": "responsive-16-phone-transfer-dark",
+      "path": "screenshots/13-responsive/16-phone-transfer-dark.png",
+      "surface": "responsive",
+      "feature": "phone-transfer",
+      "state": "New transfer · Source",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "backend": "e2e-fake",
+      "description": "New transfer · Source",
+      "sourceReferences": [
+        "apps/desktop/e2e/phone-more.spec.ts"
+      ],
+      "capturedAt": "2026-12-20T14:04:49.117Z",
+      "deviceScaleFactor": 1,
+      "sha256": "bcf9d62a44d18cd5e50b1ac70608ec9fdc3f7729752331267e03547763329fa3"
+    }
+  ]
+}
