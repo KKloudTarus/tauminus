@@ -145,7 +145,6 @@ export function LayoutMenu({ shell }: { shell: Workbench }) {
           align="end"
           y={menu.at.opener.getBoundingClientRect().bottom + 4}
           id="pane-layout-menu"
-          disabledReason="tooltip"
           label="Pane layout"
           items={layoutEntries(shell, tab !== undefined && maximized === tab.id)}
           onClose={menu.close}

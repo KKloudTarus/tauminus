@@ -84,3 +84,25 @@ for (const hasTouch of [false, true]) {
     }
   });
 }
+
+test.describe("touch menu help", () => {
+  test.use({ hasTouch: true });
+  test("tap explains a disabled action without running it and one Escape closes the menu", async ({
+    page,
+  }) => {
+    await bootScenario(page, "ten-hosts");
+    const launcher = page.getByRole("button", { name: "Pane layout", exact: true });
+    await launcher.tap();
+    const menu = page.getByRole("menu", { name: "Pane layout" });
+    const grid = menu.getByRole("menuitemradio", { name: "Grid" });
+    const bounds = await grid.boundingBox();
+    if (!bounds) throw new Error("No Grid action");
+    await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await expect(page.getByRole("tooltip")).toContainText("Needs 3 or more panes");
+    await expect(menu).toBeVisible();
+    await expect(page.locator("section[data-pane-id]")).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(page.getByRole("tooltip")).toHaveCount(0);
+  });
+});

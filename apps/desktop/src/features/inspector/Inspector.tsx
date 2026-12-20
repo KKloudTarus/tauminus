@@ -1362,7 +1362,6 @@ function TreePane({
           x={menu.x}
           y={menu.y}
           id={`${panelId}-folder-menu`}
-          disabledReason={!mobile && !menu.row ? "tooltip" : "inline"}
           items={
             menu.row
               ? actions(menu.row)

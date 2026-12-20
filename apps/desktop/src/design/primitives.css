@@ -309,6 +309,27 @@
   .tm-btn[aria-busy="true"] {
     cursor: progress;
   }
+  /* Fit the busy mark and gap inside the existing horizontal padding.
+     An icon button already has a slot for the mark. */
+  .tm-btn.tm-btn-busy-text[aria-busy="true"] {
+    --busy-space: var(--tm-space-2);
+    column-gap: var(--tm-space-1);
+  }
+  .tm-btn.tm-btn-busy-text.tm-btn-sm[aria-busy="true"] {
+    --busy-space: var(--tm-space-1-5);
+  }
+  .tm-btn-busy-text > .tm-spinner {
+    width: calc(2 * var(--busy-space) - var(--tm-space-1));
+    height: auto;
+    margin-inline-start: calc(-1 * var(--busy-space));
+  }
+  .tm-btn-busy-text > .tm-spinner svg {
+    width: 100%;
+    height: auto;
+  }
+  .tm-btn-busy-text > .tm-btn-text {
+    margin-inline-end: calc(-1 * var(--busy-space));
+  }
   /* A button given min-width: 0 shrinks by cutting its label, never its icon or shortcut. */
   .tm-btn-text {
     min-width: 0;
@@ -697,8 +718,8 @@
   }
   .tm-menu-note {
     display: flex;
-    flex-direction: column;
-    align-items: flex-end;
+    align-items: center;
+    gap: var(--tm-space-1);
     min-width: 0;
     margin-left: auto;
   }
@@ -718,11 +739,6 @@
     font-weight: 400;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .tm-menu-note > small[data-tip] {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-align: right;
   }
   .tm-menu-item > small {
     margin-left: auto;

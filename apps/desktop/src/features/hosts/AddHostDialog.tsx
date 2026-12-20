@@ -201,6 +201,7 @@ export function AddHostDialog({
   const [verify, setVerify] = useState<Verify>();
   const [failure, setFailure] = useState<Failure>();
   const [busy, setBusy] = useState<string>();
+  const [savingOnly, setSavingOnly] = useState(false);
   // A replacement try may write the new key from the moment it is sent until
   // it ends: nothing closes the dialog in that time, as a closed dialog
   // cannot take the write back.
@@ -416,6 +417,7 @@ export function AddHostDialog({
   const connect = async (replace: KeyReplacementSpec | null = null): Promise<void> => {
     if (busy !== undefined) return;
     const mine = ++attempt.current;
+    setSavingOnly(false);
     const checked = await ready();
     if (!checked || mine !== attempt.current) return;
     setBusy(`Connecting to ${targetOf(checked.login)}…`);
@@ -459,6 +461,7 @@ export function AddHostDialog({
   const saveOnly = async (): Promise<void> => {
     if (busy !== undefined) return;
     const mine = ++attempt.current;
+    setSavingOnly(true);
     if (!(await ready()) || mine !== attempt.current) return;
     await persist(hostInput, mine, false);
   };
@@ -592,10 +595,20 @@ export function AddHostDialog({
         <Button variant="ghost" disabled={busy !== undefined} onClick={close}>
           Cancel
         </Button>
-        <Button disabled={busy !== undefined} onClick={() => void saveOnly()}>
+        <Button
+          busy={savingOnly && busy !== undefined}
+          disabled={busy !== undefined}
+          onClick={() => void saveOnly()}
+        >
           Save host
         </Button>
-        <Button variant="primary" type="submit" form={formId} busy={busy !== undefined}>
+        <Button
+          variant="primary"
+          type="submit"
+          form={formId}
+          disabled={busy !== undefined}
+          busy={!savingOnly && busy !== undefined}
+        >
           {failure ? "Connect again" : "Connect & check environment"}
         </Button>
       </>
@@ -1100,7 +1113,7 @@ function ConnectionStep({
           </div>
         </div>
       )}
-      {busy && <output className="mb-3 block text-xs text-muted">{busy}</output>}
+      <output className="sr-only">{busy}</output>
       <Field
         className="tm-ah-quick"
         label="Quick connect"

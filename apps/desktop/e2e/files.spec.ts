@@ -193,3 +193,56 @@ test("changes explicit permissions and confirms deletion scope", async ({ page }
   await dest.getByRole("button", { name: "Confirm delete" }).click();
   await expect(row(page, "Destination", "app.log")).toHaveCount(0);
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test.describe("SFTP header in " + theme, () => {
+    test.use({ colorScheme: theme });
+    test("selected rows scroll underneath opaque independently sortable headers", async ({
+      page,
+    }) => {
+      expect(await page.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches)).toBe(
+        theme === "dark",
+      );
+      await page.evaluate(() => document.fonts.ready);
+      // Keep the fixture's short listings scrollable without changing the table.
+      await page.addStyleTag({ content: ".sftp-scroll { max-height: 50px; }" });
+      const check = async (name: string, other: string) => {
+        const here = pane(page, name);
+        const scroll = here.locator(".sftp-scroll");
+        const peer = pane(page, other).locator(".sftp-scroll");
+        const offset = await peer.evaluate((el) => el.scrollTop);
+        const head = here.locator("thead");
+        const sort = head.getByRole("button").first();
+        await sort.click();
+        await expect(head.locator("th").first()).toHaveAttribute(
+          "aria-sort",
+          /ascending|descending/u,
+        );
+        const first = here.locator(".sftp-row").first();
+        await first.click();
+        await expect(first).toHaveAttribute("aria-selected", "true");
+        await page.mouse.move(0, 0);
+        await scroll.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        const box = await head.boundingBox();
+        if (!box) throw new Error("Missing header");
+        const capture = () =>
+          page.screenshot({
+            animations: "disabled",
+            clip: { x: box.x + 1, y: box.y + 1, width: box.width - 2, height: box.height - 2 },
+          });
+        const before = await capture();
+        await scroll.evaluate((el) => {
+          el.scrollTop = 22;
+        });
+        await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBe(22);
+        expect(await head.boundingBox()).toEqual(box);
+        expect(await peer.evaluate((el) => el.scrollTop)).toBe(offset);
+        expect((await capture()).equals(before)).toBe(true);
+      };
+      await check("Source", "Destination");
+      await check("Destination", "Source");
+    });
+  });
+}

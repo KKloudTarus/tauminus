@@ -709,7 +709,6 @@ export function Launcher({
       description={showLocation ? undefined : locationSummary}
       items={items}
       focusDisabled
-      disabledReason="tooltip"
       refocusOnOutside
       onClose={(refocus) => shell.tabs.closeTabLauncher(refocus)}
     />
