@@ -136,6 +136,8 @@ the theme. A system, CLI or forge without a mark keeps its generic icon.
 | `Button`, `IconButton` | `busy` shows the busy mark beside the unchanged text. `disabled` with a `reason` keeps the control (also `Select`, `Switch`, `Checkbox`, `Radio`) focusable with `aria-disabled`; the reason is the tooltip text and the control's `aria-describedby`, and stays out of its accessible name. `IconButton` requires `label`. |
 | `Field`, `TextInput`, `Textarea`, `Switch`, `Checkbox`, `Radio`, `RadioGroup`, `Pill`, `ToastProvider` | Label, hint and error wired by id; `role="switch"`; native checkbox and radio; status always in text; `role="status"` and `role="alert"` toasts. |
 
+Enabled buttons, tabs, selectable rows and menu actions inherit the shared pointer cursor from the base layer in `primitives.css`. Use native disabled or ARIA state for unavailable actions. Keep text, drag and resize cursors specific to their interaction.
+
 On a coarse pointer the primitives use `--tm-touch-target` (40 px) for buttons, icon buttons, fields, selects, menu and option rows and choice rows, give the switch a 40 px hit area, and set field text to `--tm-touch-field-text` (16 px).
 
 Menu and Select placement is O(1): they read the anchor and popup sizes once and

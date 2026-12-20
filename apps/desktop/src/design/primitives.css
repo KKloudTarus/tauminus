@@ -10,6 +10,37 @@
  * infinite animation in the app is .tm-spinner-arc.
  */
 
+@layer base {
+  /* Keep the default weak so drag handles and editable content can specialize it. */
+  :where(
+    button,
+    summary,
+    select,
+    input:is([type="button"], [type="submit"], [type="reset"], [type="checkbox"], [type="radio"]),
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="checkbox"],
+    [role="radio"],
+    [role="switch"],
+    [role="option"],
+    [role="treeitem"],
+    tr[aria-selected]
+  ) {
+    cursor: pointer;
+
+    &:is(:disabled, [aria-disabled="true"]) {
+      cursor: not-allowed;
+    }
+
+    &[aria-busy="true"] {
+      cursor: progress;
+    }
+  }
+}
+
 @layer components {
   /* Notices sit between a region header and its independently scrolling content. */
   .tm-notice-stack {
@@ -206,7 +237,6 @@
     font-weight: 500;
     line-height: 1;
     white-space: nowrap;
-    cursor: pointer;
     transition:
       background var(--tm-dur-fast) var(--tm-ease),
       border-color var(--tm-dur-fast) var(--tm-ease),
@@ -393,7 +423,6 @@
     border-radius: var(--tm-radius);
     background: transparent;
     color: var(--tm-muted);
-    cursor: pointer;
     transition:
       background var(--tm-dur-fast) var(--tm-ease),
       color var(--tm-dur-fast) var(--tm-ease);
@@ -555,7 +584,6 @@
     justify-content: space-between;
     gap: var(--tm-space-2);
     text-align: left;
-    cursor: pointer;
   }
   .tm-select[aria-disabled="true"] {
     cursor: not-allowed;
@@ -609,7 +637,6 @@
     min-height: 26px;
     padding: 0 var(--tm-space-2);
     border-radius: var(--tm-row-radius);
-    cursor: pointer;
   }
   .tm-select-opt:where(:has(.tm-select-icon)) {
     min-height: 32px;
@@ -676,7 +703,6 @@
     font-size: var(--tm-fs-md);
     font-weight: 450;
     text-align: left;
-    cursor: pointer;
   }
   @media (pointer: fine) {
     .tm-menu {
@@ -749,7 +775,6 @@
      colour, the icon faded, the row still readable for its reason. */
   .tm-menu-item[aria-disabled="true"] {
     color: var(--tm-dim);
-    cursor: default;
   }
   .tm-menu-item[aria-disabled="true"] > small {
     color: var(--tm-dim);
@@ -1216,7 +1241,6 @@
     border: 1px solid var(--tm-off);
     border-radius: 999px;
     background: var(--tm-off);
-    cursor: pointer;
     transition:
       background var(--tm-dur-fast) var(--tm-ease),
       border-color var(--tm-dur-fast) var(--tm-ease);
@@ -1258,6 +1282,9 @@
   .tm-choice {
     cursor: pointer;
   }
+  .tm-choice:has(:disabled, [aria-disabled="true"]) {
+    cursor: not-allowed;
+  }
   .tm-checkbox,
   .tm-radio {
     appearance: none;
@@ -1269,7 +1296,6 @@
     margin: 0;
     border: 1px solid var(--tm-line-strong);
     background: var(--tm-pane);
-    cursor: pointer;
     transition:
       background var(--tm-dur-fast) var(--tm-ease),
       border-color var(--tm-dur-fast) var(--tm-ease);

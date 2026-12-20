@@ -206,7 +206,6 @@
     border-radius: var(--tm-field-radius);
     background: transparent;
     color: var(--tm-muted);
-    cursor: pointer;
   }
   .tm-rail-host:hover {
     background: var(--tm-hover);
@@ -363,7 +362,6 @@
     color: inherit;
     font: inherit;
     text-align: left;
-    cursor: pointer;
   }
   .tm-flyout-row:hover {
     background: var(--tm-hover);
@@ -434,7 +432,6 @@
     border-radius: 50%;
     color: transparent;
     box-shadow: inset 0 0 0 0.5px var(--tm-tl-ring);
-    cursor: default;
   }
   .tm-tl svg {
     width: 8px;

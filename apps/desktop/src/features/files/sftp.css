@@ -271,9 +271,6 @@
 svg.sftp-folder {
   color: var(--tm-fi-folder);
 }
-.sftp-row {
-  cursor: default;
-}
 .sftp-row:hover {
   background: var(--tm-hover);
 }

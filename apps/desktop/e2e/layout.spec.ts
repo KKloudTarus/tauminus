@@ -140,6 +140,36 @@ async function importConfig(page: Page) {
   await expect(toast).toHaveCount(0);
 }
 
+async function expectPointer(control: Locator) {
+  await control.hover();
+  await expect(control).toHaveCSS("cursor", "pointer");
+}
+
+test("desktop cursors distinguish actions, disabled commands, typing and resize", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await expectPointer(page.getByRole("button", { name: "More sidebar actions" }));
+  await expectPointer(page.getByRole("treeitem").first());
+  await expectPointer(page.getByRole("tab").first());
+  await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveCSS(
+    "cursor",
+    "col-resize",
+  );
+  await page.keyboard.press("Control+Shift+P");
+  await expect(palettePage(page).input).toHaveCSS("cursor", "text");
+  const options = page.getByRole("option");
+  await expect(options.and(page.locator('[aria-disabled="true"]')).first()).toHaveCSS(
+    "cursor",
+    "not-allowed",
+  );
+  await expect(options.and(page.locator(':not([aria-disabled="true"])')).first()).toHaveCSS(
+    "cursor",
+    "pointer",
+  );
+});
+
 for (const width of [1200, 683, 390]) {
   test(`keeps the window controls and drag region usable over Add host at ${width} px`, async ({
     page,

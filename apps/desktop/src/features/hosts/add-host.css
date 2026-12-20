@@ -62,14 +62,12 @@
   color: var(--tm-text);
   font-size: var(--tm-fs-sm);
   text-align: left;
-  cursor: pointer;
 }
 .tm-ah-source:hover:not([aria-disabled="true"]) {
   background: var(--tm-hover);
 }
 .tm-ah-source[aria-disabled="true"] {
   opacity: 0.55;
-  cursor: not-allowed;
 }
 .tm-ah-source > svg {
   flex: none;
