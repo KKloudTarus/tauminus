@@ -118,21 +118,10 @@ test("the sidebar follows the pointer between stops and settles without changing
   await pull(150);
   await pull(200);
   await expect(f.rail).toBeVisible();
-  // Observe the return transition itself without assuming a frame rate.
-  const motion = await f.rail.evaluateHandle((rail) => {
-    const viewport = rail.parentElement;
-    if (!viewport) throw new Error("Missing rail viewport");
-    const state = { started: false };
-    viewport.addEventListener("transitionrun", (event) => {
-      if (event.target === viewport && event.propertyName === "max-width") state.started = true;
-    });
-    return state;
-  });
   await page.mouse.up();
-  await expect.poll(() => edgePosition(page)).toBe(60);
-  expect(await motion.jsonValue()).toEqual({ started: true });
-  await motion.dispose();
   await expect(edge).toHaveAttribute("aria-valuetext", "Icon rail");
+  expect(await edgePosition(page)).toBe(60);
+  expect(await f.rail.evaluate((rail) => rail.parentElement?.getAnimations().length)).toBe(0);
   await page.keyboard.press("Control+Shift+H");
   await expect.poll(() => width(page)).toBe(232);
 
@@ -147,7 +136,14 @@ test("the sidebar follows the pointer between stops and settles without changing
   await expect(f.sidebar).toBeVisible();
   await pull(155);
   await page.mouse.up();
-  await expect.poll(() => edgePosition(page)).toBe(184);
+  await expect(edge).toHaveAttribute("aria-valuenow", "184");
+  expect(await edgePosition(page)).toBe(184);
+  await f.sidebarToggle.click();
+  await expect(f.rail).toBeVisible();
+  expect(await edgePosition(page)).toBe(60);
+  await f.sidebarToggle.click();
+  await expect(f.sidebar).toBeVisible();
+  expect(await edgePosition(page)).toBe(184);
   await page.reload();
   await f.ready();
   expect(await width(page)).toBe(184);

@@ -176,8 +176,8 @@ clamp the box 8 px inside the window (`design/position.ts`).
   200 px docks. Keep saved widths on restart and clamp them to available space.
   During a [sidebar drag](../apps/desktop/e2e/rail.spec.ts), follow the pointer
   between stops. Expand above 200 px and collapse below 120 px. On release
-  ease back to the rail or minimum tree width if needed. Respect reduced
-  motion and save only the settled layout.
+  snap immediately to the rail or minimum tree width if needed. Save
+  only the settled layout.
 - Sidebar: host and project names use weight 400 at 13 px; secondary sidebar
   text is 12 px. Host tags are mono 11 px, weight 500, on a 16 px line with
   0 5 px padding and no border. Neutral is muted text on an 8% text tint;

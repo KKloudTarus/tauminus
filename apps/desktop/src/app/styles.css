@@ -399,16 +399,6 @@
     font-size: var(--tm-fs-sm);
   }
 
-  /* Clip the tree only while its edge is pulled inside the minimum.
-     The cap returns to its stop on release, never easing pointer motion. */
-  .tm-sidebar-viewport {
-    overflow: clip;
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .tm-sidebar-viewport:not([data-dragging]) {
-      transition: max-width var(--tm-dur) var(--tm-ease);
-    }
-  }
   /* The sidebar's and the Inspector's edges: a 6 px handle over the border, by pointer or key. */
   .tm-sidebar-edge,
   .tm-inspector-edge {

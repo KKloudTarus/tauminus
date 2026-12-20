@@ -32,7 +32,6 @@ import { Sheet } from "@/design/Sheet.tsx";
 import { type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 
 import {
-  EXPAND_AT,
   RAIL_WIDTH,
   type SidebarLayout,
   clampWidth,
@@ -411,14 +410,7 @@ export function Frame({
         {banner}
         {cover}
         <div ref={body} className="flex min-h-0 flex-1" hidden={cover ? true : undefined}>
-          <div
-            className="tm-sidebar-viewport flex min-h-0 min-w-0 shrink-0"
-            data-dragging={drag ? "" : undefined}
-            style={{
-              width: railDocked ? EXPAND_AT : treeWidth,
-              maxWidth: dockWidth <= MIN_WIDTH ? sidebarPx : undefined,
-            }}
-          >
+          <div className="flex min-h-0 min-w-0 shrink-0 overflow-clip" style={{ width: sidebarPx }}>
             {railDocked ? (
               rail
             ) : (
