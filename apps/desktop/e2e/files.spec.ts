@@ -61,6 +61,7 @@ for (const side of ["Source", "Destination"]) {
     const ancestor = trail.getByRole("button", { name: first });
     await expect(ancestor).toBeFocused();
     await expect(ancestor).toBeInViewport({ ratio: 1 });
+    await expect(ancestor).toHaveCSS("outline-offset", "-1px");
     await expect.poll(() => trail.evaluate((el) => Math.abs(el.scrollTop) % 28)).toBe(0);
     await ancestor.press("Enter");
     await expect(input).toHaveValue(base + "/" + first);

@@ -130,6 +130,9 @@
   border-radius: var(--tm-radius);
   color: var(--tm-muted);
 }
+.sftp-crumbs button:focus-visible {
+  outline-offset: -1px;
+}
 .sftp-crumbs button:hover {
   background: var(--tm-hover);
   color: var(--tm-text);
