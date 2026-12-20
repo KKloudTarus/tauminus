@@ -350,8 +350,9 @@ export function Frame({
           data-tauri-drag-region
           data-platform={platform}
           className={cx(
-            "tm-desktop-titlebar relative isolate flex h-(--tm-caption-height) shrink-0 items-center gap-1 bg-surface-1 pr-1.5",
+            "tm-desktop-titlebar relative isolate flex h-(--tm-caption-height) shrink-0 items-center gap-1 bg-surface-1",
             mac ? "pl-3.5" : "pl-1.5",
+            (mac || !windowControls) && "pr-1.5",
           )}
         >
           {mac && windowControls}

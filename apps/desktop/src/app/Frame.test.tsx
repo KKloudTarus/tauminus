@@ -224,6 +224,15 @@ describe("Frame", () => {
     );
     expect(last.slice(-3)).toEqual(["Minimize", "Maximize", "Close to tray"]);
     expect(last[0]).toBe("Collapse sidebar");
+    const bar = win.view.getByRole("banner").element().getBoundingClientRect();
+    const close = win.view
+      .getByRole("button", { name: "Close to tray" })
+      .element()
+      .getBoundingClientRect();
+    expect(close.right).toBe(bar.right);
+    expect(close.top).toBe(bar.top);
+    expect(close.height).toBe(bar.height);
+    expect(close.width).toBe(46);
   });
 
   it("draws no line between the title bar, sidebar, work area, Inspector and status bar", async () => {

@@ -198,7 +198,8 @@ clamp the box 8 px inside the window (`design/position.ts`).
 - Title bar: Search commands is 28 px tall, at least 280 px wide, with 12 px
   text. On macOS the traffic lights (12 px, 8 px apart) sit at the left edge
   and the right holds no window buttons; on Windows and Linux the caption
-  buttons stay at the right. The sidebar toggle's glyph is 14 px from the
+  buttons sit flush right. The Close target and its hover fill reach the top-right
+  corner. The sidebar toggle's glyph is 14 px from the
   logo (and from the last light on macOS); with the sidebar folded to the
   rail it centres over the rail's icon column. Rail labels are one line of
   at most 54 px; a longer name ends in an ellipsis, and the button's name

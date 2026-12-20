@@ -182,7 +182,12 @@ for (const width of [1200, 683, 390]) {
     const state = () => page.evaluate(() => globalThis.tauminusFakeLifecycle?.windowState);
     await controls.getByRole("button", { name: "Minimize", exact: true }).click();
     await expect.poll(state).toBe("minimized");
-    await controls.getByRole("button", { name: "Close to tray" }).click();
+    const close = controls.getByRole("button", { name: "Close to tray" });
+    await expect(close).toBeVisible();
+    // The last pixel belongs to Close even over a modal.
+    await page.mouse.move(width - 1, 1);
+    expect(await close.evaluate((button) => button.matches(":hover"))).toBe(true);
+    await page.mouse.click(width - 1, 1);
     await expect.poll(state).toBe("tray");
     await expect(address).toBeFocused();
     await expect(address).toHaveValue("draft.test");
