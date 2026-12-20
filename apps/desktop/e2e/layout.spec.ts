@@ -721,6 +721,31 @@ test.describe("frame modes", () => {
     });
   }
 
+  test("undocks Files during a split resize without a resize observer loop", async ({ page }) => {
+    await page.goto("/");
+    const app = frame(page);
+    await app.ready();
+    await page.locator("body").press("Control+Shift+D");
+    await expect(app.panes).toHaveCount(2);
+    const files = page.locator(".inspector-tree");
+    await expect(files).toBeVisible();
+    const errors = await page.evaluateHandle(() => {
+      const messages: string[] = [];
+      window.addEventListener("error", (event) => {
+        if (event.message.includes("ResizeObserver")) messages.push(event.message);
+      });
+      return messages;
+    });
+    await page.setViewportSize({ width: 900, height: 760 });
+    await expect(app.root).toHaveAttribute("data-frame-mode", "medium");
+    await expect(files).toBeHidden();
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await expect(files).toBeVisible();
+    await expect(app.panes).toHaveCount(2);
+    expect(await errors.jsonValue()).toEqual([]);
+    await errors.dispose();
+  });
+
   test("opens the Inspector dock or sheet in every window mode", async ({ page }) => {
     await page.goto("/");
     await frame(page).ready();

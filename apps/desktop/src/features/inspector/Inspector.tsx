@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useId,
   useRef,
@@ -470,14 +471,16 @@ function TreePane({
   const syncScroll = () =>
     setScroll((list.current?.scrollTop ?? 0) - (entries.current?.offsetTop ?? 0));
   const [height, setHeight] = useState(600);
-  useEffect(() => {
-    if (tab !== "files") return undefined;
+  // Disconnect before the dock leaves the document during a frame resize.
+  // A parked tree has no height and must keep its last usable row window.
+  useLayoutEffect(() => {
+    if (!visible || tab !== "files") return undefined;
     const element = list.current;
     if (!element) return undefined;
     const observer = new ResizeObserver(() => setHeight(element.clientHeight));
     observer.observe(element);
     return () => observer.disconnect();
-  }, [tab]);
+  }, [tab, visible]);
   const rows = useMemo(
     () => flatten(state.folders, state.open, hidden, query, state.index),
     [state.folders, state.open, hidden, query, state.index],
