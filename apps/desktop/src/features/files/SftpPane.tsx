@@ -20,7 +20,7 @@ import {
   Upload,
   Warning,
 } from "@/design/icons.tsx";
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { FilesClient, HostView, EntryView, ChangeSpec } from "@/ipc/index.ts";
@@ -108,6 +108,11 @@ export function FilePane({
   const beginEdit = (action: FileEdit) =>
     setEdit({ ...action, directory: side.path, originalText: action.text });
   if (edit && edit.directory !== side.path) setEdit(undefined);
+  const trail = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    // Reveal the new location without remounting the focused ancestor button.
+    if (side.path && trail.current) trail.current.scrollTop = 0;
+  }, [side.path]);
   const anchor = useRef<string | undefined>(undefined);
   const [active, setActive] = useState<string>();
   const [rowMenu, setRowMenu] = useState(false);
@@ -385,7 +390,7 @@ export function FilePane({
             if (typed) go(typed);
           }}
         >
-          <nav key={side.path} className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
+          <nav ref={trail} className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
             <div>
               {crumbs(side.path).map((c, i, all) => (
                 <span key={c.path}>

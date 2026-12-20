@@ -91,6 +91,7 @@
   flex-direction: column-reverse;
   min-width: 0;
   max-height: calc(2 * var(--crumb-height));
+  scroll-snap-type: y mandatory;
   overflow: auto;
   overscroll-behavior: contain;
   font-family: var(--tm-font-mono);
@@ -107,6 +108,7 @@
   flex-wrap: wrap;
 }
 .sftp-crumbs span {
+  scroll-snap-align: start;
   display: inline-flex;
   max-width: 100%;
   align-items: center;
