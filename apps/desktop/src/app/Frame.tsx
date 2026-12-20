@@ -468,7 +468,7 @@ export function Frame({
         </div>
         <footer
           aria-label="Status bar"
-          className="flex h-6 shrink-0 items-center gap-3 bg-surface-1 px-3 text-[11px] text-muted"
+          className="flex h-(--tm-status-bar-height) shrink-0 items-center gap-3 bg-surface-1 px-3 text-[11px] text-muted"
         >
           <StatusLocation status={status} project={statusProject} branch={statusBranch} />
           {statusExtra ? (

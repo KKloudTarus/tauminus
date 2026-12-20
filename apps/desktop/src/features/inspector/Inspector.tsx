@@ -599,7 +599,7 @@ function TreePane({
     }
     pendingLink.current = undefined;
     if (row.entry.kind === "noAccess") {
-      shell.toast("Permission denied. Refresh or Retry the containing folder.");
+      shell.toast("Permission denied. Refresh or Retry the containing folder.", { kind: "error" });
       return;
     }
     if (row.entry.kind === "link") {
@@ -625,6 +625,7 @@ function TreePane({
           if (current())
             shell.toast(
               error instanceof Error ? error.message : "The link target could not be opened.",
+              { kind: "error" },
             );
         })
         .finally(() => {
@@ -664,7 +665,9 @@ function TreePane({
     }
   };
   const notify = (error: unknown) =>
-    shell.toast(error instanceof Error ? error.message : "The action could not finish.");
+    shell.toast(error instanceof Error ? error.message : "The action could not finish.", {
+      kind: "error",
+    });
   const reconnect = async (failedPath: string) => {
     if (!tree.project.host) return;
     const current = tree.captureIntent();

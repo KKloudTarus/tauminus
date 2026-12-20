@@ -204,6 +204,11 @@ clamp the box 8 px inside the window (`design/position.ts`).
   at most 54 px; a longer name ends in an ellipsis, and the button's name
   and tooltip keep it whole.
 
+- Right-align notifications 8 px above the desktop status bar and 16 px
+  from the right. Each toast fits its content up to 360 px. A single
+  line is 36 px high with 7 px corners and a subtle shadow. Keep the
+  14 px success check and dismiss control neutral. Wrap long text and
+  preserve touch targets.
 - Desktop builds retain the desktop frame and its saved layout at every
   width. Set `VITE_TAUMINUS_PHONE_LAYOUT=1` at build time to opt into
   [phone navigation](../apps/desktop/src/app/phone-layout.ts). The test

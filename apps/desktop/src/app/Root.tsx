@@ -246,7 +246,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           return files.editorRequest(editor, path);
         })
         .catch((error: unknown) => {
-          if (current()) shell.toast(messageOf(error));
+          if (current()) shell.toast(messageOf(error), { kind: "error" });
         });
     },
     [project, editor, inspector, shell, activeTabId],
@@ -526,7 +526,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                   onClick={() => {
                     void focusedController
                       .allowClipboard("session")
-                      .catch((error: unknown) => shell.toast(messageOf(error)));
+                      .catch((error: unknown) => shell.toast(messageOf(error), { kind: "error" }));
                   }}
                 >
                   Allow for this session
@@ -538,7 +538,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                     onClick={() => {
                       void focusedController
                         .allowClipboard("host")
-                        .catch((error: unknown) => shell.toast(messageOf(error)));
+                        .catch((error: unknown) =>
+                          shell.toast(messageOf(error), { kind: "error" }),
+                        );
                     }}
                   >
                     Allow for this host
@@ -727,6 +729,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                               .catch((e: unknown) =>
                                 shell.toast(
                                   e instanceof Error ? e.message : "Could not open file.",
+                                  { kind: "error" },
                                 ),
                               );
                           },
@@ -1254,7 +1257,7 @@ function EmptyState({
 /** Shows the shell's workspace messages in the app-wide toast. */
 function ShellToasts({ shell }: { shell: Workbench }) {
   const toast = useToast();
-  useEffect(() => shell.onToast((message) => toast(message)), [shell, toast]);
+  useEffect(() => shell.onToast(toast), [shell, toast]);
   return null;
 }
 

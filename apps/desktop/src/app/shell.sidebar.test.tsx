@@ -852,11 +852,7 @@ describe("Workbench Reset layout", () => {
     expect(splitSizes(tabs[0]!.root)).toEqual([[50, 50]]);
     expect(app.tree.getSnapshot()).toBe(branches);
     // The toast waits until both defaults are saved for this device.
-    await expect
-      .poll(() => toasts)
-      .toEqual([
-        "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
-      ]);
+    await expect.poll(() => toasts).toEqual(["Layout reset."]);
     expect(await layout.sidebar()).toEqual({ form: "tree", width: 232 });
     expect(await layout.inspector()).toEqual({ width: 248 });
   });
@@ -913,7 +909,7 @@ describe("Workbench Reset layout", () => {
     expect(app.getState().sidebar).toEqual({ form: "tree", width: 232 });
     expect(app.getState().inspectorWidth).toBe(248);
     expect(toasts).toEqual([
-      "Layout reset for now, but the panel sizes could not be saved, so a restart brings the old ones back. Choose Reset layout again to retry.",
+      "Layout reset until restart. Some sizes could not be saved. Choose Reset layout again to retry.",
     ]);
     expect(app.hosts.getSnapshot().notice).toMatch(/ layout could not be saved: /u);
 
@@ -922,9 +918,7 @@ describe("Workbench Reset layout", () => {
     layout.fail(false);
     expect(await layout.sidebar()).toEqual({ form: "rail", width: 400 });
     await app.windowLayout.resetLayout();
-    expect(toasts.at(-1)).toBe(
-      "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
-    );
+    expect(toasts.at(-1)).toBe("Layout reset.");
     // A restart reads the defaults back.
     expect(await layout.sidebar()).toEqual({ form: "tree", width: 232 });
     expect(await layout.inspector()).toEqual({ width: 248 });
