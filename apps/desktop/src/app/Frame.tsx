@@ -32,6 +32,7 @@ import { Sheet } from "@/design/Sheet.tsx";
 import { type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 
 import {
+  EXPAND_AT,
   RAIL_WIDTH,
   type SidebarLayout,
   clampWidth,
@@ -272,11 +273,11 @@ export function Frame({
   if (mode === "wide" && inspectorSheet) setInspectorSheet(false);
   const inspectorDocked = mode === "wide" && (inspectorOpen || overlayOpen) && hasInspector;
   // A drag shows its sidebar live and saves it once, on release.
-  const [drag, setDrag] = useState<SidebarLayout>();
+  const [drag, setDrag] = useState<SidebarDrag>();
   // A narrow window takes the edge away mid-drag, with no release to end
   // it: the drag is dropped, so the saved layout shows again.
   if (mode === "narrow" && drag) setDrag(undefined);
-  const shownLayout = drag ?? sidebarLayout;
+  const shownLayout = drag?.layout ?? sidebarLayout;
   // An editor open in the tree keeps it docked over the rail form, so a
   // draft is never left with nowhere to show; the rail comes back when it closes.
   const navDocked = mode !== "narrow" && (shownLayout.form === "tree" || editing);
@@ -293,12 +294,14 @@ export function Frame({
   // and keys to this one value.
   const maxTree = clampWidth(MAX_WIDTH, width - MAIN_MIN - (inspectorDocked ? inspectorKept : 0));
   const treeWidth = clampWidth(shownLayout.width, maxTree);
+  // Only the viewport follows the pointer between stops. Keep the tree at
+  // its usable minimum and never save an intermediate rail width.
+  const dockWidth = navDocked ? treeWidth : RAIL_WIDTH;
+  const sidebarPx =
+    drag && !editing ? Math.max(RAIL_WIDTH, Math.min(maxTree, Math.round(drag.x))) : dockWidth;
   // The widest Inspector: the room the sidebar and the work area's minimum
   // leave, so its edge takes room from the work area only.
-  const maxInspector = clampInspector(
-    INSPECTOR_MAX,
-    width - MAIN_MIN - (navDocked ? treeWidth : RAIL_WIDTH),
-  );
+  const maxInspector = clampInspector(INSPECTOR_MAX, width - MAIN_MIN - sidebarPx);
   // A drag of the Inspector's edge shows live and saves once, on release; an
   // Inspector that stops docking drops it.
   const [inspectorDrag, setInspectorDrag] = useState<number | undefined>();
@@ -408,18 +411,28 @@ export function Frame({
         {banner}
         {cover}
         <div ref={body} className="flex min-h-0 flex-1" hidden={cover ? true : undefined}>
-          {railDocked && (
-            <div className="flex min-h-0 shrink-0" style={{ width: RAIL_WIDTH }}>
-              {rail}
-            </div>
-          )}
-          {navDocked && (
-            <Mount host={navHost} className="flex min-h-0 shrink-0" style={{ width: treeWidth }} />
-          )}
+          <div
+            className="tm-sidebar-viewport flex min-h-0 min-w-0 shrink-0"
+            data-dragging={drag ? "" : undefined}
+            style={{
+              width: railDocked ? EXPAND_AT : treeWidth,
+              maxWidth: dockWidth <= MIN_WIDTH ? sidebarPx : undefined,
+            }}
+          >
+            {railDocked ? (
+              rail
+            ) : (
+              <Mount
+                host={navHost}
+                className="flex min-h-0 shrink-0"
+                style={{ width: treeWidth }}
+              />
+            )}
+          </div>
           {mode !== "narrow" && (
             <SidebarEdge
               layout={shownLayout}
-              shown={navDocked ? treeWidth : RAIL_WIDTH}
+              shown={sidebarPx}
               max={maxTree}
               body={body}
               onDrag={setDrag}
@@ -487,6 +500,11 @@ export function Frame({
   );
 }
 
+interface SidebarDrag {
+  layout: SidebarLayout;
+  x: number;
+}
+
 /**
  * The sidebar's right edge, a separator the user moves by pointer or by
  * key (spec 7.4-R5, 24-R1). A drag shows the result live through `onDrag`
@@ -506,7 +524,7 @@ function SidebarEdge({
   shown: number;
   max: number;
   body: React.RefObject<HTMLDivElement | null>;
-  onDrag: (layout?: SidebarLayout) => void;
+  onDrag: (drag?: SidebarDrag) => void;
   onCommit: (layout: SidebarLayout) => void;
 }) {
   const dragging = useRef<{ pointer: number; layout: SidebarLayout; keep: number } | undefined>(
@@ -550,10 +568,10 @@ function SidebarEdge({
         const was = dragging.current;
         if (!was || was.pointer !== e.pointerId) return;
         const left = body.current?.getBoundingClientRect().left ?? 0;
-        const next = dragTo(was.layout, e.clientX - left, max, was.keep);
-        if (next === was.layout) return;
-        dragging.current = { ...was, layout: next };
-        onDrag(next);
+        const x = e.clientX - left;
+        const next = dragTo(was.layout, x, max, was.keep);
+        was.layout = next;
+        onDrag({ layout: next, x });
       }}
       onPointerUp={(e) => end(e.currentTarget, true, e.pointerId)}
       onPointerCancel={(e) => end(e.currentTarget, false, e.pointerId)}
