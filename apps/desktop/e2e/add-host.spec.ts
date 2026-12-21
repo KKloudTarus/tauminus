@@ -87,8 +87,15 @@ for (const entry of ["Host tools", "phone Hosts", "phone More"] as const) {
           .click();
       }
     }
-    const hostList = entry === "phone Hosts" ? page.getByRole("main", { name: "Hosts" }) : tools;
-    await hostList.getByRole("button", { name: "Add host", exact: true }).click();
+    if (entry === "phone Hosts") {
+      await page
+        .getByRole("main", { name: "Hosts" })
+        .getByRole("button", { name: "Add host", exact: true })
+        .click();
+    } else {
+      await tools.getByRole("button", { name: "Host actions", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Add host", exact: true }).click();
+    }
     await wizard.getByRole("textbox", { name: "Quick connect" }).fill("alice@prompt.test");
     await wizard.getByRole("button", { name: "Connect & check environment" }).click();
     await wizard.getByRole("button", { name: "Trust and continue" }).click();
