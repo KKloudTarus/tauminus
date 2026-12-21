@@ -288,14 +288,29 @@ describe("Terminal settings in the dialog", () => {
     expect(terminals(app).at(-1)?.controller.terminal.options.scrollback).toBe(3_000);
   });
 
-  it("changes the size of open terminals when the font size changes", async () => {
+  it("keeps the live terminal and preview on the same accepted typography", async () => {
     const { app } = await start(async () => {});
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);
     const terminal = terminals(app)[0]?.controller;
     app.settings.open({ group: "terminal" });
-    await page.getByRole("spinbutton", { name: "Size", exact: true }).fill("18");
-    await userEvent.keyboard("{Enter}");
-    await vi.waitFor(() => expect(terminal?.terminal.options.fontSize).toBe(18));
+    const sample = page.getByRole("figure", { name: /Terminal preview/ });
+    await expect.element(sample).toBeVisible();
+    const previewRows = sample.element().querySelector<HTMLElement>(".xterm-rows")!;
+    for (const [label, input, option, expected] of [
+      ["Size", "18", "fontSize", 18],
+      ["Line height", "135", "lineHeight", 1.35],
+      ["Font weight", "500", "fontWeight", 500],
+      ["Character spacing", "2", "letterSpacing", 2],
+    ] as const) {
+      await page.getByRole("spinbutton", { name: label, exact: true }).fill(input);
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => expect(terminal?.terminal.options[option]).toBe(expected));
+    }
+    await expect.poll(() => getComputedStyle(previewRows).fontSize).toBe("18px");
+    await expect
+      .poll(() => getComputedStyle(previewRows.querySelector("span:not(.xterm-bold)")!).fontWeight)
+      .toBe("500");
+    expect(previewRows.isConnected).toBe(true);
   });
 
   it("toasts that existing tabs are unchanged when the default shell changes", async () => {
