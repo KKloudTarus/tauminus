@@ -5176,10 +5176,11 @@ pub(super) mod runtime {
 
     #[test]
     fn only_an_accepted_stop_suppresses_the_pending_notice() {
-        use crate::notices::agents::tests::pending_notice;
+        use crate::notices::agents::tests::{enable_os_notices, pending_notice};
         use tauminus_domain::notify_gate::Notice;
 
         let (app, _scratch, tmux, _events) = app("agent-stop-notice");
+        enable_os_notices(&app);
         let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
         let mut request = start_request("custom", "web-app");
         request["request"]["executable"] = json!("/opt/agent/run");
@@ -5208,11 +5209,12 @@ pub(super) mod runtime {
 
     #[test]
     fn an_accepted_stop_does_not_mute_a_launch_that_reused_its_key_before_the_reply() {
-        use crate::notices::agents::tests::pending_notice;
+        use crate::notices::agents::tests::{enable_os_notices, pending_notice};
         use tauminus_domain::notify_gate::Notice;
         use tauri::Manager as _;
 
         let (app, _scratch, tmux, _events) = app("agent-stop-replaced-notice");
+        enable_os_notices(&app);
         let view: AgentKeyView = serde_json::from_value(
             call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap(),
         )
