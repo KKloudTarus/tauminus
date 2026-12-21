@@ -26,16 +26,6 @@ const EFFECT: Record<SettingView["apply"], string | undefined> = {
   restart: "Applies after restarting Tauminus",
 };
 
-/**
- * Where the shown value comes from, in words (spec 22.2-R3). As in the
- * reference, only Host scope says it: in App scope a value is the App's.
- */
-function sourceNote(view: SettingView, hostName: string | undefined): string | undefined {
-  if (hostName === undefined) return undefined;
-  if (view.source === "host") return `Overridden for ${hostName}`;
-  return view.source === "default" ? "Inherited from App (default)" : "Inherited from App";
-}
-
 /** The room a field leaves at its right for its unit. */
 function unitWidth(unit: string): CSSProperties & Record<`--${string}`, string> {
   return { "--tm-unit-w": `${unit.length}ch` };
@@ -79,6 +69,8 @@ function identityOptions(identities: readonly IdentityView[], value: string): Se
 }
 
 interface RowProps {
+  appValue?: SettingValue | undefined;
+  offline?: boolean;
   entry: Entry;
   identities?: readonly IdentityView[] | undefined;
   /** `undefined` when the store has no such setting. */
@@ -98,6 +90,8 @@ interface RowProps {
 /** One setting: label, description, control, and what it says about its value. */
 export function SettingRow({
   entry,
+  appValue,
+  offline,
   identities,
   view,
   host,
@@ -126,12 +120,9 @@ export function SettingRow({
   const current = settingFromSpec(view.value);
   const shown = pending ?? current;
   const inherited = host !== undefined && view.source !== "host";
-  const selectHost = entry.id === "notify.mute" && host === undefined;
-  const lockReason = selectHost
-    ? "Select a host scope to mute it."
-    : inherited
-      ? "Inherited from App. Choose Override to change it."
-      : undefined;
+  const lockReason =
+    offline && view.storedOnHost ? "Connect to this host to edit this setting." : undefined;
+  const disabled = Boolean(lockReason);
   const missing =
     entry.font && typeof shown === "string" && !fontAvailable(shown) ? shown : undefined;
   const control = (() => {
@@ -145,7 +136,7 @@ export function SettingRow({
             { value: "after", label: "After a short delay" },
             { value: "off", label: "Off" },
           ]}
-          disabled={inherited}
+          disabled={disabled}
           aria-describedby={noteId}
           onChange={(choice) => onChange(choice === "after")}
         />
@@ -156,7 +147,8 @@ export function SettingRow({
         <Switch
           id={controlId}
           checked={shown === true}
-          disabled={inherited || selectHost}
+          disabled={disabled}
+          aria-describedby={noteId}
           {...(lockReason ? { reason: lockReason } : {})}
           onChange={onChange}
         />
@@ -182,7 +174,7 @@ export function SettingRow({
           value={String(shown)}
           options={options}
           describeValue={entry.id === "connections.identity"}
-          disabled={inherited}
+          disabled={disabled}
           {...(lockReason ? { reason: lockReason } : {})}
           aria-describedby={noteId}
           onChange={onChange}
@@ -198,7 +190,7 @@ export function SettingRow({
         unit={entry.unit}
         placeholder={entry.placeholder}
         validateText={entry.validateText}
-        disabled={inherited}
+        disabled={disabled}
         // An instant setting takes effect on each write (a shorter retention deletes
         // history), so it waits until the edit is done; a pending one waits for Apply.
         whenDone={view.apply === "now"}
@@ -206,20 +198,30 @@ export function SettingRow({
       />
     );
   })();
-  const source = sourceNote(view, host?.name);
+  const app = inherited ? current : appValue;
+  const valueLabel =
+    entry.id === "connections.identity"
+      ? (identities?.find((i) => i.id === app)?.name ?? (app ? "Unavailable" : "None"))
+      : typeof app === "boolean"
+        ? app
+          ? "On"
+          : "Off"
+        : (app ?? "Unavailable");
   const effect = EFFECT[view.apply];
   return (
-    <div className="tm-set-row" data-inherited={inherited || undefined}>
+    <div className="tm-set-row" data-setting={entry.id}>
       <div className="tm-set-text">
         <label htmlFor={controlId} className="tm-set-label">
           {entry.label}
         </label>
         <p id={noteId} className="tm-set-meta">
-          {source ? (
-            <span className={view.source === "host" ? "tm-set-over" : undefined}>
-              {view.source === "host" ? source : t(source)}
+          {host && !inherited && <span className="tm-set-over">Custom</span>}
+          {host && (
+            <span className="tm-sr">
+              {inherited ? "Inherited from App" : "Host override"}. App value {valueLabel}
             </span>
-          ) : null}
+          )}
+          {lockReason && <span>{lockReason}</span>}
           <span>
             {t(
               host && view.storedOnHost
@@ -250,11 +252,17 @@ export function SettingRow({
         {control}
         {host ? (
           inherited ? (
-            <Button size="sm" onClick={onOverride}>
-              {overrideLabel ?? `Override for ${host.name}`}
+            <Button
+              className="tm-set-pin"
+              size="sm"
+              variant="ghost"
+              disabled={disabled || pending !== undefined}
+              onClick={onOverride}
+            >
+              {overrideLabel ?? "Pin value"}
             </Button>
           ) : (
-            <Button size="sm" onClick={onUseApp}>
+            <Button size="sm" variant="ghost" disabled={disabled} onClick={onUseApp}>
               Use app value
             </Button>
           )

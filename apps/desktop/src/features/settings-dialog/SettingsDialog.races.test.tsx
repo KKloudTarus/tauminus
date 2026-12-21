@@ -65,6 +65,7 @@ describe("Apply while saving", () => {
     const screen = await render(
       <SettingsDialog client={client} hosts={HOSTS} group="terminal" onClose={() => undefined} />,
     );
+    await screen.getByText("Appearance and behavior").click();
     const box = screen.getByRole("textbox", { name: "Scrollback lines" });
     await box.fill("20000");
     await screen.getByRole("button", { name: "Apply" }).click();
@@ -261,6 +262,7 @@ describe("returning to the previous value while Apply is saving", () => {
     const screen = await render(
       <SettingsDialog client={client} hosts={HOSTS} group="terminal" onClose={() => undefined} />,
     );
+    await screen.getByText("Appearance and behavior").click();
     const box = screen.getByRole("textbox", { name: "Scrollback lines" });
     await box.fill("20000");
     await screen.getByRole("button", { name: "Apply" }).click();
@@ -362,14 +364,12 @@ describe("Busy that does not commit", () => {
         onClose={() => undefined}
       />,
     );
-    await vi.waitFor(() =>
-      expect(rowButton("Scrollback lines", "Override for dev-box")).toBeTruthy(),
-    );
-    rowButton("Scrollback lines", "Override for dev-box").click();
+    await vi.waitFor(() => expect(rowButton("Scrollback lines", "Pin value")).toBeTruthy());
+    rowButton("Scrollback lines", "Pin value").click();
     await expect
       .element(screen.getByText("Not saved. the store was busy and did not take the change"))
       .toBeVisible();
-    const row = rowButton("Scrollback lines", "Override for dev-box").closest(".tm-set-row");
+    const row = rowButton("Scrollback lines", "Pin value").closest(".tm-set-row");
     expect(row?.textContent).toContain("Inherited from App");
   });
 });
@@ -391,7 +391,7 @@ describe("a host that is not saved", () => {
       .toBeVisible();
     await expect
       .poll(() => screen.getByRole("button", { name: "Settings scope" }).element().textContent)
-      .toContain("App:");
+      .toContain("App");
     await expect.element(screen.getByText("Interface font")).toBeVisible();
     await expect.element(screen.getByText("Overridden for")).not.toBeInTheDocument();
     await screen.getByRole("button", { name: "Theme" }).click();
@@ -406,7 +406,7 @@ describe("a host that is not saved", () => {
       <SettingsDialog client={client} hosts={HOSTS} host="h1" onClose={() => undefined} />,
     );
     await expect
-      .element(screen.getByText("Host scope for dev-box.", { exact: false }))
+      .element(screen.getByText("Edits apply only to dev-box.", { exact: false }))
       .toBeVisible();
     await screen.rerender(
       <SettingsDialog client={client} hosts={[]} host="h1" onClose={() => undefined} />,
@@ -416,7 +416,7 @@ describe("a host that is not saved", () => {
       .toBeVisible();
     await expect
       .poll(() => screen.getByRole("button", { name: "Settings scope" }).element().textContent)
-      .toContain("App:");
+      .toContain("App");
   });
 });
 
@@ -431,6 +431,7 @@ describe("Discard", () => {
     const screen = await render(
       <SettingsDialog client={client} hosts={HOSTS} group="terminal" onClose={() => undefined} />,
     );
+    await screen.getByText("Appearance and behavior").click();
     await screen.getByRole("textbox", { name: "Scrollback lines" }).fill("20000");
     await screen.getByRole("button", { name: "Apply" }).click();
     await expect.element(screen.getByText("Not saved. disk full")).toBeVisible();
@@ -539,7 +540,7 @@ describe("a scope read that started before a write committed", () => {
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     holdNext = true;
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: /^App:/ }).click();
+    await screen.getByRole("option", { name: /^App$/ }).click();
     // The App read has captured System. The write commits first, then the old answer arrives.
     writeGate.resolve();
     await expect.poll(() => value(real, "appearance.theme")).toBe("dark");
@@ -558,4 +559,29 @@ describe("a scope read that started before a write committed", () => {
     await screen.getByRole("option", { name: "Light" }).click();
     await expect.poll(() => value(real, "appearance.theme")).toBe("light");
   });
+});
+
+it("drops only a removed host's drafts while another host is selected", async () => {
+  const client = fakeSettings();
+  const override = vi.spyOn(client, "override");
+  const dialog = (hosts: typeof HOSTS) => (
+    <SettingsDialog
+      client={client}
+      hosts={hosts}
+      host="h1"
+      group="terminal"
+      onClose={() => undefined}
+    />
+  );
+  const screen = await render(dialog(HOSTS));
+  const field = screen.getByRole("textbox", { name: "Scrollback lines" });
+  await field.fill("20000");
+  await screen.getByRole("button", { name: "Settings scope" }).click();
+  await screen.getByRole("option", { name: "Host: db-1" }).click();
+  await field.fill("25000");
+  await expect.element(screen.getByText(/2 changes not applied/)).toBeVisible();
+  await screen.rerender(dialog(HOSTS.slice(1)));
+  await screen.getByRole("button", { name: "Apply" }).click();
+  await expect.poll(() => value(client, "terminal.scrollback", "h2")).toBe(25000);
+  expect(override.mock.calls).toEqual([["h2", "terminal.scrollback", 25000]]);
 });

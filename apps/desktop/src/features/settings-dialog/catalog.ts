@@ -537,3 +537,40 @@ export const CATALOG: readonly Entry[] = [
     keywords: "editor save automatic",
   },
 ];
+
+export const secondary: Partial<Record<GroupId, [string, string[]]>> = {
+  connections: [
+    "Connection options",
+    ["connections.keepalive", "connections.jump", "connections.identity"],
+  ],
+  files: [
+    "Editor and transfers",
+    [
+      "files.hidden",
+      "files.preview",
+      "files.wrap",
+      "files.tabSize",
+      "files.concurrent",
+      "files.historyKeep",
+    ],
+  ],
+  notifications: [
+    "More notifications",
+    ["notify.completed", "notify.transfer", "notify.connection", "notify.install", "notify.sound"],
+  ],
+  history: [
+    "Full output",
+    ["history.keepFullOutput", "history.fullOutputDays", "history.fullOutputMiB"],
+  ],
+  agents: [
+    "Custom command and launch arguments",
+    [
+      "agents.customExecutable",
+      "agents.claudeArgs",
+      "agents.codexArgs",
+      "agents.opencodeArgs",
+      "agents.geminiArgs",
+      "agents.customArgs",
+    ],
+  ],
+};

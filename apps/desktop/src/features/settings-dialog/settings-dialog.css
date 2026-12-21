@@ -52,7 +52,7 @@
 
 .tm-set-scope .tm-select {
   min-width: 0;
-  width: max-content;
+  width: 14rem;
   max-width: 100%;
 }
 
@@ -132,19 +132,9 @@
   white-space: nowrap;
 }
 
-.tm-set-count {
-  flex: none;
-  min-width: 18px;
-  padding: 0 5px;
-  border-radius: var(--tm-radius);
-  background: var(--tm-accent-soft);
-  color: var(--tm-text);
-  font-size: var(--tm-fs-xs);
-  text-align: center;
-}
-
 .tm-set-main {
   grid-area: main;
+  container-type: inline-size;
   min-height: 0;
   overflow: auto;
   padding: var(--tm-space-1) var(--tm-space-4) 20px var(--tm-space-2);
@@ -162,23 +152,37 @@
   overflow-wrap: anywhere;
 }
 
-.tm-set-head:has(> .tm-set-confirm) {
-  flex-wrap: wrap;
-}
-
 .tm-set-head > .tm-set-confirm {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, max-content));
+  grid-template-columns: minmax(0, auto) repeat(2, minmax(0, max-content));
+  padding: 0;
+  border: 0;
   align-items: stretch;
-  min-inline-size: 0;
-  max-inline-size: 100%;
+  min-width: 0;
+  margin: 0;
 }
-
-.tm-set-head > .tm-set-confirm > span {
-  grid-column: 1 / -1;
-  overflow-wrap: anywhere;
+.tm-set-small {
+  display: none;
 }
-
+@container (max-width: 580px) {
+  .tm-set-wide {
+    display: none;
+  }
+  .tm-set-small {
+    display: inline;
+    white-space: nowrap;
+  }
+}
+@container (max-width: 420px) {
+  .tm-set-head {
+    display: grid;
+    grid-template-rows: auto minmax(var(--tm-ctl-h-sm), auto);
+    gap: var(--tm-space-1);
+  }
+  .tm-set-head > .tm-btn {
+    justify-self: start;
+  }
+}
 .tm-set-head h2 {
   line-height: 1.35;
   margin: 0;
@@ -273,10 +277,20 @@ fieldset.tm-set-confirm {
   border-bottom: 1px solid var(--tm-line);
 }
 
-.tm-set-row[data-inherited] .tm-set-label {
-  color: var(--tm-text2);
+.tm-set-fold {
+  margin-block: var(--tm-space-3);
 }
-
+.tm-set-fold > summary {
+  cursor: pointer;
+  font-weight: 500;
+  padding-block: var(--tm-space-2);
+}
+@media (hover: hover) and (pointer: fine) {
+  .tm-set-row:not(:hover, :focus-within) .tm-set-pin,
+  .tm-dep:not(:hover, :focus-within) .tm-dep-act [aria-expanded="false"] {
+    opacity: 0;
+  }
+}
 .tm-set-text {
   min-width: 0;
   flex: 1;

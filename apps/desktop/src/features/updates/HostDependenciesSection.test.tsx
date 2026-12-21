@@ -215,38 +215,40 @@ describe("Host dependencies in Settings", () => {
     await expect.element(tmux().getByText("Update available", { exact: true })).toBeVisible();
   });
 
+  it("keeps supported actions unavailable while offline", async () => {
+    const { deps, installs } = await fixture();
+    await render(
+      <HostDependenciesSection
+        client={deps}
+        installs={installs}
+        hosts={[{ id: "h1", name: "Build server", ssh: true, online: false }]}
+        scope="h1"
+      />,
+    );
+    await expect
+      .element(tmux().getByRole("button", { name: "Update" }))
+      .toHaveAttribute("data-reason", "Host is offline");
+    expect(installs.calls).toEqual([]);
+  });
   it.each([
-    ["offline", false, {}, "Host is offline"],
     [
       "manual installation",
-      true,
       { action: null, reason: "Update from the original source" },
       "Update from the original source",
     ],
     [
       "missing permission",
-      true,
       { action: null, reason: "Passwordless sudo is required" },
       "Passwordless sudo is required",
     ],
-    ["no update", true, { action: null, status: "upToDate" }, "Up to date"],
-  ] as const)("blocks an update for %s with the reason", async (_case, online, row, reason) => {
+    ["no update", { action: null, status: "upToDate" }, "Up to date"],
+  ] as const)("blocks an update for %s with the reason", async (_case, row, reason) => {
     const { deps, installs } = await fixture(row);
     await render(
-      <HostDependenciesSection
-        client={deps}
-        installs={installs}
-        hosts={[{ id: "h1", name: "Build server", ssh: true, online }]}
-        scope="h1"
-      />,
+      <HostDependenciesSection client={deps} installs={installs} hosts={hosts} scope="h1" />,
     );
-    if (online) {
-      await expect.element(tmux().getByText(reason)).toBeVisible();
-      expect(tmux().getByRole("button", { name: "Update" }).query()).toBeNull();
-    } else
-      await expect
-        .element(tmux().getByRole("button", { name: "Update" }))
-        .toHaveAttribute("data-reason", reason);
+    await expect.element(tmux().getByText(reason)).toBeVisible();
+    expect(tmux().getByRole("button", { name: "Update" }).query()).toBeNull();
     expect(installs.calls).toEqual([]);
   });
 
