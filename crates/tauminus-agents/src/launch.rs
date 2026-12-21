@@ -123,6 +123,10 @@ pub enum LaunchError {
         "YOLO requires a verified CLI version and current local grant. Rescan Agent CLIs and review the selection."
     )]
     UnverifiedElevation,
+    #[error(
+        "YOLO requires a new interactive session. Remove unsupported arguments (you can keep --model) or turn off YOLO."
+    )]
+    UnsupportedYoloArguments,
     #[error("this CLI has no approval-mode arguments")]
     NoApprovalMode,
     #[error("the conversation id is not one this agent takes at launch")]
@@ -323,6 +327,9 @@ fn build_plan(
     mode_args: &[&str],
 ) -> Result<LaunchPlan, LaunchError> {
     check_args(request.cli, &request.args)?;
+    if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args) {
+        return Err(LaunchError::UnsupportedYoloArguments);
+    }
     if let Some(id) = &request.conversation
         && (request.cli != AgentCli::ClaudeCode || !is_conversation_uuid(id))
     {
@@ -373,6 +380,35 @@ fn claude_settings(journal: &HookCommand) -> String {
         .map(|event| (event, vec![entry.clone()]))
         .collect();
     serde_json::json!({ "hooks": hooks }).to_string()
+}
+
+// A local launch can still be a one-shot command through saved CLI arguments.
+fn interactive_yolo_args(cli: AgentCli, args: &[String]) -> bool {
+    match cli {
+        AgentCli::Codex => {
+            !args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "resume")
+                && tauminus_domain::agent_launch::first_disallowed_codex_arg(
+                    args.iter().map(String::as_str),
+                )
+                .is_none()
+        }
+        AgentCli::ClaudeCode | AgentCli::GeminiCli => match args {
+            [] => true,
+            [arg] => arg
+                .strip_prefix("--model=")
+                .is_some_and(|model| !model.is_empty()),
+            [flag, model] => {
+                (flag == "--model" || (cli == AgentCli::GeminiCli && flag == "-m"))
+                    && !model.is_empty()
+                    && !model.starts_with('-')
+            }
+            _ => false,
+        },
+        AgentCli::OpenCode | AgentCli::Custom => false,
+    }
 }
 
 fn check_args(cli: AgentCli, args: &[String]) -> Result<(), LaunchError> {

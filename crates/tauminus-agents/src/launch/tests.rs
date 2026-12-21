@@ -183,12 +183,12 @@ fn yolo_args_and_plan_use_full_access_flags_for_every_cli() {
             plan(executable, &req),
             Err(LaunchError::UnverifiedElevation)
         );
+        if yolo_args(cli).is_empty() {
+            assert!(direct_plan(executable, &req).is_err());
+            continue;
+        }
         let full = direct_plan(executable, &req).unwrap();
-        assert_eq!(
-            full.mode,
-            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom)).then_some(AgentMode::Yolo),
-            "{cli}"
-        );
+        assert_eq!(full.mode, Some(AgentMode::Yolo), "{cli}");
         assert_eq!(argv(&full), full_access_expected, "{cli} full-access");
     }
 }
@@ -791,6 +791,58 @@ fn interactive_normal_uses_the_cli_policy_and_yolo_requires_a_verified_release()
         assert!(!supports_yolo(cli, &tool));
         tool.version = Some("99.0.0".into());
         assert!(!supports_yolo(cli, &tool));
+    }
+}
+
+#[tokio::test]
+async fn a_local_grant_only_elevates_verified_interactive_arguments() {
+    for (cli, version, refused) in [
+        (
+            AgentCli::ClaudeCode,
+            "2.1.55",
+            &[
+                &["--print", "hello"][..],
+                &["-p", "hello"],
+                &["--from-pr", "1"],
+            ][..],
+        ),
+        (
+            AgentCli::GeminiCli,
+            "0.20.0",
+            &[&["--prompt=hello"], &["-p", "hello"], &["hello"]],
+        ),
+        (
+            AgentCli::Codex,
+            "0.175.0",
+            &[&["exec", "hello"], &["e", "hello"], &["resume", "--last"]],
+        ),
+    ] {
+        let tool = FoundAgent {
+            executable: format!("/bin/{}", cli.command().unwrap()),
+            version: Some(version.into()),
+        };
+        let inventory = Arc::new(Inventory {
+            granted: Some(tool.clone()),
+            ..Inventory::default()
+        });
+        inventory.found.lock().unwrap().insert(cli, Some(tool));
+        let launcher = Launcher::new(inventory);
+        for args in refused {
+            let mut req = request(cli, args);
+            req.mode = AgentMode::Normal;
+            assert!(launcher.plan(&HostRef::Local, "local", &req).await.is_ok());
+            req.mode = AgentMode::Yolo;
+            assert_eq!(
+                launcher.plan(&HostRef::Local, "local", &req).await,
+                Err(LaunchError::UnsupportedYoloArguments),
+                "{cli} {args:?}"
+            );
+        }
+        let mut req = request(cli, &["--model", "test"]);
+        req.mode = AgentMode::Yolo;
+        let plan = launcher.plan(&HostRef::Local, "local", &req).await.unwrap();
+        assert_eq!(plan.mode, Some(AgentMode::Yolo));
+        assert_eq!(&argv(&plan)[1..=yolo_args(cli).len()], yolo_args(cli));
     }
 }
 
