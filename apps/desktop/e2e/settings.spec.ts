@@ -279,7 +279,9 @@ test.describe("Environment help", () => {
     await page.keyboard.press("Escape");
     await help.tap();
     await expect(tip).toHaveText("What the last check found on This computer.");
-    await dialog.getByRole("heading", { name: "Terminal" }).click();
+    // Dismiss nearby. Jumping back to the group heading scrolls the anchor
+    // away and a later scroll event can dismiss the next mouse tooltip.
+    await dialog.getByText(/^Checked /).click();
     await expect(tip).toHaveCount(0);
     await help.click();
     await expect(tip).toHaveText("What the last check found on This computer.");

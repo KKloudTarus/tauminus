@@ -76,7 +76,7 @@ export class SettingsPage {
 
   /** Picks `option` in the select that `field` labels (Theme, Density, Interface font). */
   async choose(field: string, option: string | RegExp): Promise<void> {
-    await this.page.getByRole("button", { name: field }).click();
+    await this.page.getByRole("button", { name: field, exact: true }).click();
     await this.page.getByRole("option", { name: option }).click();
   }
 }
