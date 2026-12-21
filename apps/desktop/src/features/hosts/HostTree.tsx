@@ -1301,11 +1301,12 @@ function HostRow({
         </span>
         {host.prod && (
           <span
-            className="tm-host-tag"
+            className="tm-host-tag inline-flex items-center gap-0.5"
             data-color="neutral"
             data-tip="Production host"
             aria-label="Production host"
           >
+            <Warning size={12} aria-hidden="true" />
             prod
           </span>
         )}

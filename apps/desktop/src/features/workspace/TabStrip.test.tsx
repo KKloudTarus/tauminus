@@ -2282,8 +2282,7 @@ describe("New tab launcher", () => {
     expect(app.settings.controller.request).toEqual({ group: "connections", host: api.host });
     // The dialog itself opens on the Connections group, in Host scope for that host.
     const preview = page.getByRole("region", { name: "Next SSH connection" });
-    await expect.element(preview.getByText("Direct · Default")).toBeVisible();
-    await expect.element(preview.getByText("No preset · Default")).toBeVisible();
+    await expect.element(preview.getByText("Unknown · Default")).toHaveLength(2);
     await expect.element(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
     await expect
       .element(page.getByRole("button", { name: "Connections & hosts", exact: true }))

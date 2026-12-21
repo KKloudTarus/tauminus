@@ -469,8 +469,10 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       const via =
         settings.route && settings.route.kind !== "direct"
           ? "Custom route"
-          : settings.jumps?.map((hop) => hop.split("@").at(-1)).join(" → ") || "Direct";
-      return [via, settings.identity ? "Saved identity" : "No preset"];
+          : settings.jumps != null || settings.route != null
+            ? settings.jumps?.map((hop) => hop.split("@").at(-1)).join(" → ") || "Direct"
+            : "Unknown";
+      return [via, settings.identity ? "Saved identity" : "Unknown"];
     },
     login: async (input) => {
       const own = input.settings?.identity ?? null;
