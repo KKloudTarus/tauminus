@@ -96,12 +96,12 @@ export function AgentInventory({
             Rescan
           </Button>
         </div>
-        {!busy && error && (
+        {!busy && !needsConnection && error && (
           <p role="alert" className="tm-set-error">
             {error}
           </p>
         )}
-        {needsConnection && (
+        {!busy && needsConnection && (
           <p className="tm-set-desc">Connect to {label} to check installed agent CLIs.</p>
         )}
         {online && !busy && !error && !probes.length && (

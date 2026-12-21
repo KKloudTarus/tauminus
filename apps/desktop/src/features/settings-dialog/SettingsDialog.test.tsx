@@ -957,13 +957,15 @@ it("reviews local tools before granting YOLO, and keeps cancellation safe", asyn
 it("keeps unchecked offline agents separate from local launch authority", async () => {
   const agents = new FakeAgents();
   const policy = vi.spyOn(agents, "hostMode");
+  const preflight = new FakeInventory();
+  vi.spyOn(preflight, "get").mockRejectedValue(new Error("No inventory available"));
   const view = await render(
     <SettingsDialog
       client={fakeSettings()}
       hosts={[{ id: "h1", name: "Lab", ssh: true, online: false }]}
       host="h1"
       group="agents"
-      preflight={new FakeInventory()}
+      preflight={preflight}
       agents={async () => agents}
       onClose={() => {}}
     />,
@@ -974,6 +976,29 @@ it("keeps unchecked offline agents separate from local launch authority", async 
   await expect.element(view.getByRole("button", { name: "Rescan" })).toBeDisabled();
   expect(view.getByRole("region", { name: "Launch permissions" }).query()).toBeNull();
   expect(policy).not.toHaveBeenCalled();
+  expect(view.getByText(/No inventory available/).query()).toBeNull();
+});
+
+it("keeps a failed online inventory read actionable", async () => {
+  const preflight = new FakeInventory();
+  vi.spyOn(preflight, "get").mockRejectedValue(new Error("Could not load inventory"));
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={preflight}
+      onClose={() => {}}
+    />,
+  );
+  await expect.element(view.getByText("Could not load inventory")).toBeVisible();
+  const retry = view.getByRole("button", { name: "Rescan" });
+  await retry.click();
+  await expect.element(view.getByText("Could not load inventory")).not.toBeInTheDocument();
+  await expect
+    .element(view.getByRole("region", { name: "Agent CLIs" }).getByText("Codex", { exact: true }))
+    .toBeVisible();
 });
 
 it("reads the host agent inventory and rescans only when requested", async () => {
