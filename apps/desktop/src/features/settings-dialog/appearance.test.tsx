@@ -56,11 +56,10 @@ describe("applyAppearance", () => {
   });
 
   it("interface size changes the font tokens", () => {
-    const md = (size: Appearance["uiSize"]) => {
-      applyAppearance(root, { ...BASE, uiSize: size }, false);
-      return token("--tm-fs-md");
-    };
-    expect([md(11), md(14), md(18), md(13)]).toEqual(["11px", "14px", "18px", "13px"]);
+    for (const uiSize of [11, 14, 18, 13]) {
+      applyAppearance(root, { ...BASE, uiSize }, false);
+      expect(token("--tm-fs-md")).toBe(`${uiSize}px`);
+    }
   });
 
   it("density changes the control height", () => {

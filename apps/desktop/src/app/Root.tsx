@@ -374,10 +374,20 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       if (
         !event.defaultPrevented &&
         !shell.getState().paletteOpen &&
-        !shell.serialPicker.getSnapshot() &&
-        !layerOpen()
+        !shell.serialPicker.getSnapshot()
       ) {
-        shell.handleKey(event);
+        if (!layerOpen()) shell.handleKey(event);
+        else if (event.target instanceof Element && event.target.closest(".tm-set")) {
+          // The Settings zoom control also follows remapped shortcuts. Other layers own their keys.
+          const action = shell.keymap.match(event);
+          if (
+            action === "terminal.zoomIn" ||
+            action === "terminal.zoomOut" ||
+            action === "terminal.zoomReset"
+          ) {
+            shell.handleKey(event);
+          }
+        }
       }
       // Never let the webview apply a second, untracked zoom when a shortcut
       // is unbound or suppressed by a text field or a modal.

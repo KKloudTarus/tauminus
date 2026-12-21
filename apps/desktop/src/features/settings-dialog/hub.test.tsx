@@ -282,9 +282,9 @@ describe("SettingsHub.zoomApplication", () => {
   it("reports a webview refusal and retries without CSS double scaling", async () => {
     const settings = fakeSettings();
     const root = document.createElement("div");
-    const failed = vi.fn();
+    const failed = vi.fn<(error: unknown) => void>();
     const setZoom = vi
-      .fn()
+      .fn<(factor: number) => Promise<void>>()
       .mockRejectedValueOnce(new Error("unavailable"))
       .mockResolvedValue(undefined);
     const hub = new SettingsHub({ ...settings, setZoom }, root, () => {}, undefined, failed);

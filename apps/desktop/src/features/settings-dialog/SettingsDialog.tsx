@@ -1340,23 +1340,7 @@ export function SettingsDialog({
         ) : undefined
       }
     >
-      <div
-        className="tm-set"
-        role="group"
-        data-page={showGroup || searching}
-        onKeyDown={(event) => {
-          // Settings owns the keyboard, but its zoom control also follows remapped shortcuts.
-          if (!historyShell || event.defaultPrevented) return;
-          const action = historyShell.keymap.match(event.nativeEvent);
-          if (
-            action === "terminal.zoomIn" ||
-            action === "terminal.zoomOut" ||
-            action === "terminal.zoomReset"
-          ) {
-            historyShell.handleKey(event.nativeEvent);
-          }
-        }}
-      >
+      <div className="tm-set" data-page={showGroup || searching}>
         <div className="tm-set-top tm-dialog-toolbar">
           {!compact && <h2>{t("Settings")}</h2>}
           <div

@@ -133,8 +133,8 @@ describe("fake settings client", () => {
       ["terminal.boldWeight", 800],
       ["terminal.scrollSpeed", 175],
     ] as const) {
-      await expect(s.set(id, n + 1)).rejects.toThrow();
-      await expect(s.override("a", id, n)).rejects.toThrow();
+      await expect(s.set(id, n + 1)).rejects.toThrow("does not accept this value");
+      await expect(s.override("a", id, n)).rejects.toThrow("not overridable per host");
       await s.set(id, n);
       expect(value(await fakeSettings(storage).list(), id)).toEqual([
         n,
