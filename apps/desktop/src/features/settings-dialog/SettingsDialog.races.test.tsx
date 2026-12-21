@@ -601,7 +601,9 @@ it("pins an equal value until Use app value even when App changes elsewhere", as
   );
   const field = screen.getByRole("switch", { name: "History suggestions" });
   await expect.element(field).not.toBeChecked();
-  (field.element() as HTMLElement).focus();
+  const control = field.element();
+  if (!(control instanceof HTMLElement)) throw new Error("Missing switch");
+  control.focus();
   expect((await client.list("h1")).find((v) => v.id === id)?.source).not.toBe("host");
   rowButton("History suggestions", "Pin value").click();
   await expect.element(screen.getByText("Custom", { exact: true })).toBeVisible();
