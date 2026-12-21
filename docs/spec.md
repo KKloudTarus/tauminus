@@ -633,7 +633,8 @@ registry that feeds labels, key matching and the Settings editor. A few that a
 user meets daily: split right **Ctrl+Shift+D** and split down **Ctrl+Shift+E**
 (⌘D and ⌘⇧D), maximise pane **Ctrl+Shift+Enter**, close pane **Ctrl+Shift+X**,
 close tab **Ctrl+Shift+W** (⌘W), save **Ctrl+S** or **⌘S** only while the editor
-has focus, and Settings **Ctrl+,** or **⌘,**. `Ctrl+Shift+\` (`⌘\` on macOS) splits
+has focus, and Settings **⌘,** on macOS. Windows and Linux leave Settings
+unassigned by default. Open it from the sidebar or command palette. `Ctrl+Shift+\` (`⌘\` on macOS) splits
 one pane or cycles through layouts. [ADR 0040](adr/0040-shortcuts-leave-shell-keys.md)
 Interrupt, clear screen and reverse search go to the terminal and cannot be
 rebound.
@@ -741,9 +742,10 @@ rebound.
   write to the system clipboard (OSC 52) or read from it; the user allows it
   per host or per session.
 - Font, size, colour scheme, cursor and shortcuts.
-- Ctrl+= and Ctrl+- (Cmd on macOS), or Ctrl+wheel over a terminal, step the
-  App font size (`terminal.size`, 10 to 20 px) by one pixel; Ctrl+0 resets
-  it. Open terminals resize at once, and the page itself never zooms.
+- Ctrl+plus (also Ctrl+=) and Ctrl+minus (Cmd on macOS), or Ctrl+wheel over
+  a terminal, change application zoom by ten percentage points. Ctrl+0
+  (Cmd+0 on macOS) resets it to 100%. Zoom scales the whole window on this
+  device from 50% to 200%. Interface and terminal font sizes stay independent.
 - The terminal scrollbar is the app's thin scrollbar, not xterm's grey track.
 - Shell integration where supported: working directory, command boundaries,
   completion time, exit code. A local bash, zsh, fish or PowerShell starts
@@ -1353,9 +1355,9 @@ The device-local Agent CLIs selection is excluded from sync and import.
 
 | Group | Contents |
 |---|---|
-| Appearance | Theme **System, Dark, Light** (System follows the OS), interface font, size, density, reduced motion, language (deferred to #810). The interface font is separate from the terminal font. |
+| Appearance | Theme **System, Dark, Light** (System follows the OS), language, application zoom, interface font and size (11 to 18 px), density, avatars and reduced motion. The interface font is separate from the terminal font. |
 | Workspace & navigation | Restore last workspace or open a new local terminal at launch, layout and reset, tree state, rail, Agents, Close and Minimize behaviour. |
-| Terminal | Monospace font, size, line height, ligatures, colour scheme, cursor, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
+| Terminal | Monospace font, size, regular and bold weights, line height, character spacing, ligatures, colour scheme, cursor, scroll speed, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
 | Agents & sessions | Agent CLIs found, executables and arguments, default runtime per host, rescan, attach and restore, status sources, agent modes (section 27). |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
