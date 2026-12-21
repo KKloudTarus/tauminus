@@ -9,6 +9,21 @@
   border-radius: var(--tm-field-radius);
 }
 
+.tm-shell-label {
+  display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+}
+
+.tm-shell-label .tm-set-info {
+  display: inline-grid;
+  place-items: center;
+}
+
+.tm-set-env .tm-set-meta {
+  margin-inline-start: 0;
+}
+
 .tm-terminal-cursor {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -35,8 +50,8 @@
 
 /* The inert xterm never gains focus, so its own focused blink cannot run. */
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-motion="reduce"]) .tm-terminal-sample [data-blink="true"] .xterm-cursor {
-    animation: tm-sample-blink 1.2s steps(2, jump-none) infinite;
+  :root:not([data-motion="reduced"]) .tm-terminal-sample [data-blink="true"] .xterm-cursor {
+    animation: tm-sample-blink 1.2s steps(2, jump-none) 3;
   }
 }
 

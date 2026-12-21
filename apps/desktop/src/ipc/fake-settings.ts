@@ -639,7 +639,7 @@ const TEXT_CHECKS: Record<NonNullable<FakeDefinition["check"]>, (text: string) =
         )),
   identity: (text) => text === "" || /^[A-Za-z0-9_-]{1,128}$/u.test(text),
   // At most 12 letters, digits, dots, dashes and underscores; empty removes the tag.
-  fontFamily: (text) => text.trim() === text && /^[\p{L}\p{N} ._+()-]+$/u.test(text),
+  fontFamily: (text) => text.trim() === text && /^[\p{Alphabetic}\p{N} ._+()-]+$/u.test(text),
   hostTag: (text) => /^[\p{L}\p{N}._-]{0,12}$/u.test(text),
 };
 

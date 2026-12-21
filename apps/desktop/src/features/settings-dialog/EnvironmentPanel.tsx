@@ -318,9 +318,22 @@ export function EnvironmentPanel({
     <div className="tm-set-env">
       <div className="tm-set-row">
         <div className="tm-set-text">
-          <span className="tm-set-label" id="tm-env-shell">
-            Default shell
-          </span>
+          <div className="tm-shell-label">
+            <span className="tm-set-label" id="tm-env-shell">
+              Default shell
+            </span>
+            {!usable ? (
+              <EnvironmentHelp
+                className="tm-set-info"
+                label="About checking the environment"
+                text={
+                  choices.length > 0
+                    ? "The last check failed. Check again to change the default."
+                    : "No shell found yet. Check the environment first."
+                }
+              />
+            ) : null}
+          </div>
           <p className="tm-set-desc">Shell for new terminals on {label}.</p>
           <p className="tm-set-meta">
             {inventory?.defaultShell ? (
@@ -335,7 +348,7 @@ export function EnvironmentPanel({
               </EnvironmentHelp>
             ) : null}
             {inventory && inventory.probes.length === 0 ? <span>Not checked yet.</span> : null}
-            {inventory && !inventory.tmuxControl.enabled ? (
+            {inventory && inventory.probes.length > 0 && !inventory.tmuxControl.enabled ? (
               <EnvironmentHelp text={inventory.tmuxControl.reason}>
                 {inventory.tmuxControl.needsUpdate ? "tmux needs an update" : "tmux tabs are off"}
               </EnvironmentHelp>
@@ -368,17 +381,6 @@ export function EnvironmentPanel({
           >
             Check environment
           </Button>
-          {!usable ? (
-            <EnvironmentHelp
-              className="tm-set-info"
-              label="About checking the environment"
-              text={
-                choices.length > 0
-                  ? "The last check failed. Check again to change the default."
-                  : "No shell found yet. Check the environment first."
-              }
-            />
-          ) : null}
         </div>
       </div>
       {error ? (

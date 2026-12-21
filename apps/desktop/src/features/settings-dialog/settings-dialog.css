@@ -142,7 +142,8 @@
 
 .tm-set-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  min-height: var(--tm-ctl-h-sm);
   justify-content: space-between;
   gap: var(--tm-space-3);
   margin-bottom: var(--tm-space-4);
@@ -277,8 +278,8 @@ fieldset.tm-set-confirm {
   border-bottom: 1px solid var(--tm-line);
 }
 
-.tm-set-fold {
-  margin-block: var(--tm-space-3);
+details.tm-set-fold {
+  margin-block: var(--tm-space-1);
 }
 .tm-set-fold > summary {
   cursor: pointer;
@@ -999,7 +1000,7 @@ fieldset.tm-set-confirm {
 }
 
 /* Items folded into one quiet line, as the launcher folds agents not installed. */
-.tm-set-fold {
+li.tm-set-fold {
   padding: 8px 10px;
   border-top: 1px solid var(--tm-line);
   color: var(--tm-dim);

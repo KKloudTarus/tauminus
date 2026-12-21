@@ -74,7 +74,7 @@ export function validFont(family: unknown): family is string {
   return (
     typeof family === "string" &&
     family.trim() === family &&
-    /^[\p{L}\p{N} ._+()-]+$/u.test(family) &&
+    /^[\p{Alphabetic}\p{N} ._+()-]+$/u.test(family) &&
     new TextEncoder().encode(family).length <= 128
   );
 }

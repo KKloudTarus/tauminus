@@ -85,6 +85,13 @@ describe("the Terminal group", () => {
       const sample = screen.getByRole("figure", { name: /Terminal preview/ });
       await expect.element(sample).toBeVisible();
       const rows = sample.element().querySelector(".xterm-rows")!;
+      await screen.getByRole("switch", { name: "Blink" }).click();
+      await expect.poll(() => rows.querySelector(".xterm-cursor-block")).not.toBeNull();
+      expect(sample.element().querySelector("[data-blink=false]")).not.toBeNull();
+      await screen.getByRole("button", { name: "Cursor", exact: true }).click();
+      await screen.getByRole("option", { name: "Bar", exact: true }).click();
+      await expect.poll(() => rows.querySelector(".xterm-cursor-bar")).not.toBeNull();
+      expect(sample.element().contains(document.activeElement)).toBe(false);
       for (const [theme, ink, paper] of [
         ["light", "rgb(21, 27, 33)", "rgb(255, 255, 255)"],
         ["dark", "rgb(232, 232, 232)", "rgb(18, 18, 18)"],

@@ -974,11 +974,9 @@ export function SettingsDialog({
         <div className="tm-set-head">
           <div>
             <h2>{title(group)}</h2>
-            <p>
-              {hostScope
-                ? `Unchanged settings follow App. Edits apply only to ${hostScope.name}.`
-                : t("App scope. Hosts inherit these values unless they override them.")}
-            </p>
+            {hostScope && (
+              <p>Unchanged settings follow App. Edits apply only to {hostScope.name}.</p>
+            )}
           </div>
           {n > 0 ? (
             asking ? (
@@ -1168,7 +1166,7 @@ export function SettingsDialog({
               {historyShell && host?.ssh !== false && (
                 <NextSshConnection
                   views={views}
-                  key={hostScope.id}
+                  key={"ssh:" + hostScope.id}
                   shell={historyShell}
                   host={hostScope.id}
                 />

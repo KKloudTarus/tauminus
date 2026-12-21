@@ -65,8 +65,9 @@ function Preview({ config }: { config: TerminalConfig }) {
       if (cols) term.resize(Math.max(cols, 26), 5);
     };
     resize();
+    // xterm initializes the inactive cursor on alternate-buffer entry without focus.
     term.write(
-      "\x1b[?25h\x1b[36mthanh@dev\x1b[0m \x1b[34m~/project\x1b[0m\r\n❯ git status\r\nOn branch main\r\n\x1b[32m✓\x1b[0m Build completed in 1.2s\r\n❯ ",
+      "\x1b[?1049h\x1b[?25h\x1b[36mthanh@dev\x1b[0m \x1b[34m~/project\x1b[0m\r\n❯ git status\r\nOn branch main\r\n\x1b[32m✓\x1b[0m Build completed in 1.2s\r\n❯ ",
     );
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -163,11 +164,11 @@ export function TerminalSettings({
     </>
   );
   return (
-    <div className="tm-set-rows">
+    <>
       {host ? (
-        entries.map(row)
+        <div className="tm-set-rows">{entries.map(row)}</div>
       ) : (
-        <>
+        <div className="tm-set-rows">
           <div className="tm-terminal-primary">
             {primary("font", "Font")}
             {primary("size", "Size")}
@@ -178,9 +179,9 @@ export function TerminalSettings({
             {primary("scheme", "Colors")}
           </div>
           <Preview config={readTerminalConfig(views)} />
-        </>
+        </div>
       )}
       {children(secondary)}
-    </div>
+    </>
   );
 }
