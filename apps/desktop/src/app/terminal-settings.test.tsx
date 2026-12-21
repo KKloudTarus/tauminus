@@ -253,6 +253,7 @@ async function applyAndReopenConnections(app: Workbench, dialog: Locator) {
   await userEvent.keyboard("{Escape}");
   await expect.element(dialog).not.toBeInTheDocument();
   app.settings.open({ group: "connections" });
+  await page.getByText("Connection options", { exact: true }).click();
 }
 
 describe("Terminal settings in the dialog", () => {
@@ -262,6 +263,7 @@ describe("Terminal settings in the dialog", () => {
     const before = terminals(app);
     expect(before[0]?.controller.terminal.options.scrollback).toBe(10_000);
     app.settings.open({ group: "terminal" });
+    await page.getByText("Appearance and behavior", { exact: true }).click();
     const field = page.getByRole("textbox", { name: "Scrollback lines" });
     await field.fill("3000");
     // Typed but not applied: no terminal changes.
@@ -283,7 +285,7 @@ describe("Terminal settings in the dialog", () => {
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);
     const terminal = terminals(app)[0]?.controller;
     app.settings.open({ group: "terminal" });
-    await page.getByRole("textbox", { name: "Font size" }).fill("18");
+    await page.getByRole("textbox", { name: "Size", exact: true }).fill("18");
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(terminal?.terminal.options.fontSize).toBe(18));
   });
@@ -328,6 +330,7 @@ describe("Terminal settings in the dialog", () => {
     const dialog = page.getByRole("dialog", { name: "Settings" });
     const identity = dialog.getByRole("button", { name: "Identity", exact: true });
     app.settings.open({ group: "connections" });
+    await page.getByText("Connection options", { exact: true }).click();
     await expect.element(identity).toHaveTextContent("No default identity");
     await identity.click();
     await expect.element(page.getByRole("listbox")).toBeVisible();
@@ -387,6 +390,7 @@ describe("Terminal settings in the dialog", () => {
         (await settings.list()).find((view) => view.id === "connections.identity")?.value.text;
 
       app.settings.open({ group: "connections" });
+      await page.getByText("Connection options", { exact: true }).click();
       await expect.element(identity).toHaveTextContent("Saved identity unavailable");
       await expectPicked(identity, "missing-key");
       await identity.click();
@@ -420,6 +424,7 @@ describe("Terminal settings in the dialog", () => {
     await app.vault.lock();
 
     app.settings.open({ group: "connections" });
+    await page.getByText("Connection options", { exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Settings" });
     const identity = dialog.getByRole("button", { name: "Identity", exact: true });
     await expect.element(identity).toHaveTextContent("Saved identity unavailable");
@@ -432,6 +437,7 @@ describe("Terminal settings in the dialog", () => {
     await expect.element(identity).toHaveAttribute("data-value", id);
 
     app.settings.open({ group: "connections", host: web });
+    await dialog.getByText("Connection options", { exact: true }).click();
     await expect.element(identity).toHaveTextContent("Saved identity unavailable");
     await expect.element(identity).toHaveAttribute("data-value", "missing-key");
     await identity.click();
@@ -440,7 +446,7 @@ describe("Terminal settings in the dialog", () => {
     await expect.element(dialog.getByText(/^Applied 1 setting\./u)).toBeVisible();
     await expect.element(identity).toHaveTextContent("No default identity");
     await dialog.getByRole("button", { name: "Use app value" }).click();
-    await expect.element(identity).toHaveAttribute("aria-disabled", "true");
+    await expect.element(identity).toBeEnabled();
     await expect.element(identity).toHaveTextContent("Vault · Release key");
     await expect.element(identity).toHaveAccessibleDescription(/Release key.*Inherited from App/);
   });

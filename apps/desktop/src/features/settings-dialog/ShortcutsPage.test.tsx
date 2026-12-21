@@ -132,8 +132,8 @@ describe("the Keyboard shortcuts group", () => {
     await expect.element(keyOf(screen, "Open the vault")).toHaveTextContent("Ctrl+Alt+V");
     await expect.poll(() => saved(client)).toEqual({ other: { "vault.open": ["ctrl+alt+v"] } });
     await expect.element(screen.getByText("Ctrl+Alt+V now runs Open the vault.")).toBeVisible();
-    // The nav counts the changed action.
-    await expect.element(screen.getByLabelText("1 changed")).toBeVisible();
+    await expect.element(screen.getByLabelText("1 changed")).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Reset group" })).toBeEnabled();
   });
 
   it("names the other command on a clash and leaves both alone on Cancel", async () => {
@@ -611,14 +611,13 @@ describe("the Keyboard shortcuts group", () => {
     await expect.element(screen.getByText("No shortcut matches “zzz”.")).toBeVisible();
   });
 
-  it("points Host scope to App scope, since shortcuts are app-wide", async () => {
+  it("hides app-wide shortcuts until the user switches back to App", async () => {
     const screen = await open(fakeSettings(), "h1");
     await expect
-      .element(
-        screen.getByText("Keyboard shortcuts are app-wide. Switch to App scope to change them."),
-      )
-      .toBeVisible();
-    await screen.getByRole("button", { name: "Switch to App" }).click();
+      .element(screen.getByRole("button", { name: "Keyboard shortcuts" }))
+      .not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "Settings scope" }).click();
+    await screen.getByRole("option", { name: "App" }).click();
     await expect.element(keyOf(screen, "Open the vault")).toBeVisible();
   });
 });
