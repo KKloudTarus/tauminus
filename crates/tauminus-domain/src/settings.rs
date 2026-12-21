@@ -152,7 +152,20 @@ impl Kind {
         };
         match (self, value) {
             (Self::Bool, Value::Bool(_)) => Ok(()),
-            (Self::Int { min, max }, Value::Int(i)) if (*min..=*max).contains(i) => Ok(()),
+            (Self::Int { min, max }, Value::Int(i)) if (*min..=*max).contains(i) => {
+                let step = match id {
+                    "appearance.zoom" => 10,
+                    "terminal.weight" | "terminal.boldWeight" => 100,
+                    "terminal.lineHeight" => 5,
+                    "terminal.scrollSpeed" => 25,
+                    _ => 1,
+                };
+                if i % step == 0 {
+                    Ok(())
+                } else {
+                    Err(bad(format!("must be a multiple of {step}")))
+                }
+            }
             (Self::Int { min, max }, Value::Int(_)) => {
                 Err(bad(format!("must be from {min} to {max}")))
             }
@@ -255,6 +268,42 @@ pub struct Definition {
     /// The value belongs to this device: kept in `state.db`, never synced.
     pub device: bool,
     pub sync: SyncPolicy,
+}
+
+impl Definition {
+    /// Interpret historical choices without rewriting the stored or synced document.
+    /// Direct writes still require the current kind.
+    #[must_use]
+    pub fn stored_value(&self, value: &Value) -> Value {
+        let Value::Text(text) = value else {
+            return value.clone();
+        };
+        match (self.id, text.as_str()) {
+            ("appearance.uiSize", "small") => Value::Int(12),
+            ("appearance.uiSize", "default") => Value::Int(13),
+            ("appearance.uiSize", "large") => Value::Int(14),
+            ("terminal.lineHeight", "1.0") => Value::Int(100),
+            ("terminal.lineHeight", "1.2") => Value::Int(120),
+            ("terminal.lineHeight", "1.4") => Value::Int(140),
+            ("terminal.lineHeight", "1.6") => Value::Int(160),
+            ("terminal.lineHeight", "1.75") => Value::Int(175),
+            ("terminal.lineHeight", "2.0") => Value::Int(200),
+            _ => value.clone(),
+        }
+    }
+}
+
+const fn terminal_number(id: &'static str, min: i64, max: i64, default: i64) -> Definition {
+    Definition {
+        id,
+        group: "terminal",
+        kind: Kind::Int { min, max },
+        default: DefaultValue::Int(default),
+        apply: ApplyMode::Now,
+        host: false,
+        device: false,
+        sync: SyncPolicy::Shared,
+    }
 }
 
 /// Where a value applies.
@@ -449,6 +498,7 @@ pub const READERS: &[&str] = &[
     "notify.mute",
     "appearance.theme",
     "appearance.language",
+    "appearance.zoom",
     "appearance.uiFont",
     "appearance.uiSize",
     "appearance.density",
@@ -482,7 +532,11 @@ pub const READERS: &[&str] = &[
     "vault.idleMinutes",
     "terminal.font",
     "terminal.size",
+    "terminal.weight",
+    "terminal.boldWeight",
     "terminal.lineHeight",
+    "terminal.spacing",
+    "terminal.scrollSpeed",
     "terminal.ligatures",
     "terminal.scheme",
     "terminal.cursor",
@@ -611,6 +665,16 @@ pub const BUILTIN: &[Definition] = &[
         sync: SyncPolicy::Shared,
     },
     Definition {
+        id: "appearance.zoom",
+        group: "appearance",
+        kind: Kind::Int { min: 50, max: 200 },
+        default: DefaultValue::Int(100),
+        apply: ApplyMode::Now,
+        host: false,
+        device: true,
+        sync: SyncPolicy::Local,
+    },
+    Definition {
         id: "appearance.uiFont",
         group: "appearance",
         kind: Kind::Choice(&[
@@ -629,8 +693,8 @@ pub const BUILTIN: &[Definition] = &[
     Definition {
         id: "appearance.uiSize",
         group: "appearance",
-        kind: Kind::Choice(&["small", "default", "large"]),
-        default: DefaultValue::Text("default"),
+        kind: Kind::Int { min: 11, max: 18 },
+        default: DefaultValue::Int(13),
         apply: ApplyMode::Now,
         host: false,
         device: false,
@@ -959,26 +1023,12 @@ pub const BUILTIN: &[Definition] = &[
         device: true,
         sync: SyncPolicy::Local,
     },
-    Definition {
-        id: "terminal.size",
-        group: "terminal",
-        kind: Kind::Int { min: 10, max: 20 },
-        default: DefaultValue::Int(13),
-        apply: ApplyMode::Now,
-        host: false,
-        device: false,
-        sync: SyncPolicy::Shared,
-    },
-    Definition {
-        id: "terminal.lineHeight",
-        group: "terminal",
-        kind: Kind::Choice(&["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"]),
-        default: DefaultValue::Text("1.0"),
-        apply: ApplyMode::Now,
-        host: false,
-        device: false,
-        sync: SyncPolicy::Shared,
-    },
+    terminal_number("terminal.size", 10, 20, 13),
+    terminal_number("terminal.weight", 100, 900, 400),
+    terminal_number("terminal.boldWeight", 100, 900, 700),
+    terminal_number("terminal.lineHeight", 100, 200, 100),
+    terminal_number("terminal.spacing", 0, 6, 0),
+    terminal_number("terminal.scrollSpeed", 25, 300, 100),
     Definition {
         id: "terminal.ligatures",
         group: "terminal",
@@ -1634,7 +1684,7 @@ mod tests {
         }
         let groups = |g: &str| r.definitions().filter(|d| d.group == g).count();
         // Five connection settings, then the host tag's text and colour.
-        assert_eq!((groups("terminal"), groups("connections")), (14, 7));
+        assert_eq!((groups("terminal"), groups("connections")), (18, 7));
     }
 
     #[test]
@@ -1671,13 +1721,41 @@ mod tests {
     }
 
     #[test]
+    fn typography_is_app_only_and_validates_exact_steps() {
+        let registry = Registry::builtin();
+        for (id, min, max, step, default) in [
+            ("appearance.zoom", 50, 200, 10, 100),
+            ("appearance.uiSize", 11, 18, 1, 13),
+            ("terminal.weight", 100, 900, 100, 400),
+            ("terminal.boldWeight", 100, 900, 100, 700),
+            ("terminal.lineHeight", 100, 200, 5, 100),
+            ("terminal.spacing", 0, 6, 1, 0),
+            ("terminal.scrollSpeed", 25, 300, 25, 100),
+        ] {
+            let def = registry.get(id).unwrap();
+            assert!(!def.host);
+            assert_eq!(def.device, id == "appearance.zoom");
+            assert_eq!(def.default.value(), Value::Int(default));
+            for n in min - 1..=max + 1 {
+                let valid = (min..=max).contains(&n) && n % step == 0;
+                assert_eq!(
+                    def.kind.check(id, &Value::Int(n)).is_ok(),
+                    valid,
+                    "{id} {n}"
+                );
+                assert_eq!(
+                    def.kind.from_plain(id, &n.to_string()).is_ok(),
+                    valid,
+                    "{id} {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_choice_of_the_terminal_group_takes_only_its_options() {
         let r = Registry::builtin();
         let table: &[(&str, &[&str])] = &[
-            (
-                "terminal.lineHeight",
-                &["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"],
-            ),
             ("terminal.scheme", &["follow", "contrast"]),
             ("terminal.cursor", &["block", "bar", "underline"]),
             ("terminal.paste", &["ask", "always"]),

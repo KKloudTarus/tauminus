@@ -8,6 +8,7 @@
 // under `e2e.tauminus.settings`, so a page reload in a browser test finds
 // the values again, as the backend's files would.
 
+import { typographyStep } from "./typography.ts";
 import type { LegacyEntryInput, LegacyReportView, SettingView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 import { normalisePath } from "./fake-projects.ts";
@@ -46,6 +47,16 @@ const notice = (id: string, value: boolean, host: boolean, device = false): Fake
   apply: "now",
   host,
   device,
+});
+
+const terminalNumber = (id: string, min: number, max: number, value: number): FakeDefinition => ({
+  id,
+  group: "terminal",
+  kind: { type: "int", min, max },
+  default: value,
+  apply: "now",
+  host: false,
+  device: false,
 });
 
 export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
@@ -117,6 +128,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: false,
   },
   {
+    id: "appearance.zoom",
+    group: "appearance",
+    kind: { type: "int", min: 50, max: 200 },
+    default: 100,
+    apply: "now",
+    host: false,
+    device: true,
+  },
+  {
     id: "appearance.uiFont",
     group: "appearance",
     kind: {
@@ -131,8 +151,8 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
   {
     id: "appearance.uiSize",
     group: "appearance",
-    kind: { type: "choice", options: ["small", "default", "large"] },
-    default: "default",
+    kind: { type: "int", min: 11, max: 18 },
+    default: 13,
     apply: "now",
     host: false,
     device: false,
@@ -408,24 +428,12 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: true,
     check: "fontFamily",
   },
-  {
-    id: "terminal.size",
-    group: "terminal",
-    kind: { type: "int", min: 10, max: 20 },
-    default: 13,
-    apply: "now",
-    host: false,
-    device: false,
-  },
-  {
-    id: "terminal.lineHeight",
-    group: "terminal",
-    kind: { type: "choice", options: ["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"] },
-    default: "1.0",
-    apply: "now",
-    host: false,
-    device: false,
-  },
+  terminalNumber("terminal.size", 10, 20, 13),
+  terminalNumber("terminal.weight", 100, 900, 400),
+  terminalNumber("terminal.boldWeight", 100, 900, 700),
+  terminalNumber("terminal.lineHeight", 100, 200, 100),
+  terminalNumber("terminal.spacing", 0, 6, 0),
+  terminalNumber("terminal.scrollSpeed", 25, 300, 100),
   {
     id: "terminal.ligatures",
     group: "terminal",
@@ -643,11 +651,15 @@ const TEXT_CHECKS: Record<NonNullable<FakeDefinition["check"]>, (text: string) =
   hostTag: (text) => /^[\p{L}\p{N}._-]{0,12}$/u.test(text),
 };
 
-function fits(kind: Kind, value: SettingValue, check?: FakeDefinition["check"]): boolean {
+function fits({ id, kind, check }: FakeDefinition, value: SettingValue): boolean {
   if (kind.type === "bool") return typeof value === "boolean";
   if (kind.type === "int") {
     return (
-      typeof value === "number" && Number.isInteger(value) && value >= kind.min && value <= kind.max
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= kind.min &&
+      value <= kind.max &&
+      value % (typographyStep(id) ?? 1) === 0
     );
   }
   if (typeof value !== "string") return false;
@@ -670,7 +682,7 @@ function parseLegacy(def: FakeDefinition, raw: string): SettingValue | undefined
     default:
       value = raw;
   }
-  return fits(def.kind, value, def.check) ? value : undefined;
+  return fits(def, value) ? value : undefined;
 }
 
 function load(storage: Storage | undefined): State {
@@ -709,6 +721,18 @@ export function fakeSettings(
   options: FakeSettingsOptions = {},
 ): SettingsClient {
   const state = load(storage);
+  const appSetting = (id: string) => {
+    const saved = state.app[id];
+    if (typeof saved !== "string") return saved;
+    if (id === "appearance.uiSize") {
+      if (saved === "small") return 12;
+      if (saved === "default") return 13;
+      if (saved === "large") return 14;
+    }
+    if (id === "terminal.lineHeight" && ["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"].includes(saved))
+      return Number(saved) * 100;
+    return saved;
+  };
   /** Refuses a change of `ids` on `host` while it is offline, as the backend does. */
   const reachable = (host: string, ids: readonly string[]) => {
     if (ids.some((id) => STORED_ON_HOST.has(id)) && options.offline?.(host)) {
@@ -733,20 +757,20 @@ export function fakeSettings(
   };
   const checked = (def: FakeDefinition, value: SettingValue) => {
     // The refusal never repeats the value: it may hold control characters or a secret.
-    if (!fits(def.kind, value, def.check)) throw new Error(`${def.id} does not accept this value`);
+    if (!fits(def, value)) throw new Error(`${def.id} does not accept this value`);
   };
   /** The App value of `def` as `list` shows it: the saved value, else the default. */
   const appValue = (def: FakeDefinition): SettingValue => {
-    const app = state.app[def.id];
-    return app !== undefined && fits(def.kind, app, def.check) ? app : def.default;
+    const app = appSetting(def.id);
+    return app !== undefined && fits(def, app) ? app : def.default;
   };
   const view = (host: string | undefined): SettingView[] =>
     definitions.map((def) => {
       // A stored value that no longer fits reads as absent, as in the backend.
       const held = (value: SettingValue | undefined) =>
-        value !== undefined && fits(def.kind, value, def.check) ? value : undefined;
+        value !== undefined && fits(def, value) ? value : undefined;
       const own = def.host && host !== undefined ? held(state.hosts[host]?.[def.id]) : undefined;
-      const app = held(state.app[def.id]);
+      const app = held(appSetting(def.id));
       const [value, source] =
         own !== undefined
           ? ([own, "host"] as const)
@@ -774,7 +798,7 @@ export function fakeSettings(
         Object.entries(state.hosts).flatMap(([host, record]) => {
           const values = Object.entries(record).flatMap(([id, value]) => {
             const def = byId.get(id);
-            return def?.host && fits(def.kind, value, def.check) ? [{ id, value }] : [];
+            return def?.host && fits(def, value) ? [{ id, value }] : [];
           });
           return values.length > 0 ? [{ host, values }] : [];
         }),

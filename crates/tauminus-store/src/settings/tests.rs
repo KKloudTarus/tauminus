@@ -58,7 +58,7 @@ async fn plaintext_settings_shape_has_only_reviewed_fields() {
         agents.geminiArgs agents.customArgs agents.customExecutable agents.sleepAfter
         notify.input notify.completed notify.failed notify.interrupted notify.transfer
         notify.connection notify.install notify.sound notify.os notify.quiet notify.mute
-        appearance.theme appearance.language appearance.uiFont appearance.uiSize appearance.density
+        appearance.theme appearance.language appearance.zoom appearance.uiFont appearance.uiSize appearance.density
         appearance.motion appearance.avatars workspace.onLaunch workspace.railLabels
         workspace.agentsRegion workspace.closeButton workspace.minimizeButton input.keymap
         files.hidden files.open files.preview files.wrap files.tabSize files.confirmDuplicate
@@ -66,7 +66,7 @@ async fn plaintext_settings_shape_has_only_reviewed_fields() {
         history.enabled history.retentionDays history.keepFullOutput history.fullOutputDays
         history.fullOutputMiB layout.sidebarOpen start.hintShown
         updates.auto updates.lastCheck vault.idleMinutes
-        terminal.font terminal.size terminal.lineHeight terminal.ligatures terminal.scheme
+        terminal.font terminal.size terminal.weight terminal.boldWeight terminal.spacing terminal.scrollSpeed terminal.lineHeight terminal.ligatures terminal.scheme
         terminal.cursor terminal.cursorBlink terminal.scrollback terminal.copyOnSelect
         terminal.paste terminal.clipboard terminal.bell terminal.historySuggestions
         terminal.shellIntegration connections.autoReconnect connections.timeout
