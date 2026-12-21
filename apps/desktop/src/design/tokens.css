@@ -593,6 +593,7 @@
   --tm-dur-fast: 120ms;
   --tm-dur: 180ms;
   --tm-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --tm-switch-off: oklch(0.62 0.008 250);
   /* Keyboard focus without colour, as the reference draws it: a 1 px neutral ring. */
   --tm-focus-ring: 1px solid var(--tm-muted);
   /* A field or chip drawn as a tinted fill instead of an outline. */
