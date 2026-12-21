@@ -2767,7 +2767,16 @@ async fn resize(
         return false;
     }
     drop(control);
-    !(reply.await.is_ok_and(|result| result.ok)
+    // A refused resize has no tmux reply and this pane may be the only source of new commands.
+    let result = if let Some(decision) = delivery.and_then(crate::ports::InputDelivery::decision) {
+        tokio::select! {
+            result = reply => result,
+            () = decision.wait_for_refusal() => return true,
+        }
+    } else {
+        reply.await
+    };
+    !(result.is_ok_and(|result| result.ok)
         && display.send(TerminalEvent::Resized(size)).await.is_err())
 }
 

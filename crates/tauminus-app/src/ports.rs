@@ -108,9 +108,20 @@ pub(crate) struct WriteDecision {
     check: WriteCheck,
     first_attempt: std::sync::Mutex<()>,
     allowed: std::sync::OnceLock<bool>,
+    refusal: tokio::sync::Notify,
 }
 
 impl WriteDecision {
+    fn decide(&self, allowed: bool) {
+        if self.allowed.set(allowed).is_ok() && !allowed {
+            self.refusal.notify_one();
+        }
+    }
+
+    pub(crate) async fn wait_for_refusal(&self) {
+        self.refusal.notified().await;
+    }
+
     pub(crate) fn refused(&self) -> bool {
         self.allowed.get() == Some(&false)
     }
@@ -263,6 +274,7 @@ impl InputDelivery {
                         check,
                         first_attempt: std::sync::Mutex::new(()),
                         allowed: std::sync::OnceLock::new(),
+                        refusal: tokio::sync::Notify::new(),
                     })
                 }),
             }),
@@ -408,12 +420,12 @@ impl InputDelivery {
                             .pending
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
-                    let _ = decision.allowed.set(accepted);
+                    decision.decide(accepted);
                     outcome = Poll::Ready(Some(value));
                 }
             });
             if !authorized {
-                let _ = decision.allowed.set(false);
+                decision.decide(false);
                 return Poll::Ready(None);
             }
             if decision.allowed.get() == Some(&true) {
@@ -441,7 +453,7 @@ impl InputDelivery {
                 delivered
             })
         });
-        let _ = decision.allowed.set(allowed);
+        decision.decide(allowed);
         drop(check);
         if !allowed {
             // Preserve a ready error or zero-byte result for the adapter.
@@ -506,7 +518,7 @@ impl InputDelivery {
                 std::task::Poll::Pending
             }
         });
-        let _ = decision.allowed.set(allowed);
+        decision.decide(allowed);
         allowed
     }
 
