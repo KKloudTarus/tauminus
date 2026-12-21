@@ -585,3 +585,52 @@ it("drops only a removed host's drafts while another host is selected", async ()
   await expect.poll(() => value(client, "terminal.scrollback", "h2")).toBe(25000);
   expect(override.mock.calls).toEqual([["h2", "terminal.scrollback", 25000]]);
 });
+
+it("pins an equal value until Use app value even when App changes elsewhere", async () => {
+  const client = fakeSettings();
+  const id = "terminal.historySuggestions";
+  await client.set(id, false);
+  const screen = await render(
+    <SettingsDialog
+      client={client}
+      hosts={HOSTS}
+      group="terminal"
+      host="h1"
+      onClose={() => undefined}
+    />,
+  );
+  const field = screen.getByRole("switch", { name: "History suggestions" });
+  await expect.element(field).not.toBeChecked();
+  (field.element() as HTMLElement).focus();
+  expect((await client.list("h1")).find((v) => v.id === id)?.source).not.toBe("host");
+  rowButton("History suggestions", "Pin value").click();
+  await expect.element(screen.getByText("Custom", { exact: true })).toBeVisible();
+  await client.set(id, true);
+  expect(await value(client, id, "h1")).toBe(false);
+  expect(await value(client, id, "h2")).toBe(true);
+  rowButton("History suggestions", "Use app value").click();
+  await expect.element(field).toBeChecked();
+  expect((await client.list("h1")).find((v) => v.id === id)?.source).not.toBe("host");
+});
+
+it("reveals Keepalive from search and routes a host font match to App", async () => {
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="terminal"
+      onClose={() => undefined}
+    />,
+  );
+  const search = screen.getByRole("searchbox", { name: "Search all settings" });
+  await search.fill("Keepalive");
+  await screen.getByRole("button", { name: "Connections & hosts" }).nth(1).click();
+  await expect.element(screen.getByRole("textbox", { name: "Keepalive interval" })).toHaveFocus();
+  await search.fill("font");
+  await screen.getByRole("button", { name: /App .* Font/ }).click();
+  await expect.element(screen.getByRole("button", { name: "Font", exact: true })).toHaveFocus();
+  await expect
+    .element(screen.getByRole("button", { name: "Settings scope" }))
+    .toHaveTextContent("App");
+});
