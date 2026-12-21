@@ -716,7 +716,9 @@ describe("scope", () => {
     expect(nav.getByRole("button").elements()).toHaveLength(6);
     expect(nav.getByRole("button", { name: "Dependencies", exact: true }).query()).not.toBeNull();
     await select.click();
-    await screen.getByRole("option", { name: "App", exact: true }).click();
+    await screen
+      .getByRole("option", { name: "App: This computer and synced devices", exact: true })
+      .click();
     await expect.element(screen.getByText("Interface font")).toBeVisible();
     expect(nav.getByRole("button").elements()).toHaveLength(12);
   });

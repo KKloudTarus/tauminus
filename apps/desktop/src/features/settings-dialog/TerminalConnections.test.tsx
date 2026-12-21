@@ -510,11 +510,11 @@ describe("scope switches", () => {
         if (event === "R") held[0]?.();
         else {
           await screen.getByRole("button", { name: "Settings scope" }).click();
-          await screen.getByRole("option", { name: /^App$/ }).click();
+          await screen.getByRole("option", { name: /^App: / }).click();
         }
       }
       await screen.getByRole("button", { name: "Settings scope" }).click();
-      await screen.getByRole("option", { name: /^App$/ }).click();
+      await screen.getByRole("option", { name: /^App: / }).click();
       await screen.getByText("Appearance and behavior").click();
       // Back in App scope the row names no host and shows the App value.
       await vi.waitFor(() =>
@@ -540,7 +540,7 @@ describe("scope switches", () => {
     await screen.getByRole("button", { name: "Settings scope" }).click();
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: /^App$/ }).click();
+    await screen.getByRole("option", { name: /^App: / }).click();
     await expect.element(screen.getByText("Not saved. disk full")).toBeVisible();
     expect(inputValue(screen.getByRole("textbox", { name: "Scrollback lines" }))).toBe("2000");
   });

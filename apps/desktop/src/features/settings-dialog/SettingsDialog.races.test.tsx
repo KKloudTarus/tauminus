@@ -540,7 +540,7 @@ describe("a scope read that started before a write committed", () => {
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     holdNext = true;
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: /^App$/ }).click();
+    await screen.getByRole("option", { name: /^App: / }).click();
     // The App read has captured System. The write commits first, then the old answer arrives.
     writeGate.resolve();
     await expect.poll(() => value(real, "appearance.theme")).toBe("dark");
@@ -634,5 +634,5 @@ it("reveals Keepalive from search and routes a host font match to App", async ()
   await expect.element(screen.getByRole("button", { name: "Font", exact: true })).toHaveFocus();
   await expect
     .element(screen.getByRole("button", { name: "Settings scope" }))
-    .toHaveTextContent("App");
+    .toHaveTextContent("App: This computer and synced devices");
 });

@@ -154,7 +154,7 @@ describe("a read never marks a row as unsaved", () => {
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     await vi.waitFor(() => expect(typed("Scrollback lines")).toBe("30000"));
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: /^App$/ }).click();
+    await screen.getByRole("option", { name: /^App: / }).click();
     await vi.waitFor(() => expect(typed("Scrollback lines")).toBe("20000"));
     for (const label of ["Scrollback lines", "Bell", "Shell integration"]) {
       expect(row(label).textContent).not.toContain("Not applied yet");

@@ -52,8 +52,17 @@
 
 .tm-set-scope .tm-select {
   min-width: 0;
-  width: 14rem;
+  width: 24rem;
   max-width: 100%;
+}
+
+@container dialog-viewport (width < 800px) {
+  .tm-set-scope .tm-select {
+    height: calc(2lh + 2 * var(--tm-space-1) + 2px);
+  }
+  .tm-set-scope .tm-select[data-value=""] .tm-select-value {
+    white-space: normal;
+  }
 }
 
 .tm-set-top > .tm-field-control {

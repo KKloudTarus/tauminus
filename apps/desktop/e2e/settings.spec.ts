@@ -554,6 +554,27 @@ test("Files describes manual saves and Security opens the known-hosts tool", asy
   await expect(page.getByRole("heading", { name: "Known hosts", exact: true })).toBeVisible();
 });
 
+for (const width of [820, 680, 390, 320]) {
+  test(`the full App scope stays readable at ${width}px`, async ({ page }) => {
+    await page.goto("/");
+    await expect(frame(page).tabs.first()).toBeVisible();
+    await settings(page).openWithShortcut();
+    const scope = settings(page).dialog.getByRole("button", { name: "Settings scope" });
+    const label = scope.locator(".tm-select-value");
+    await expect(label).toHaveText("App: This computer and synced devices");
+    await page.evaluate(() => document.fonts.ready);
+    await page.setViewportSize({ width, height: 800 });
+    await expect(scope).toBeInViewport({ ratio: 1 });
+    await expect
+      .poll(() =>
+        label.evaluate(
+          (e) => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.parentElement!.clientHeight,
+        ),
+      )
+      .toBe(true);
+  });
+}
+
 for (const viewport of [
   { width: 1120, height: 720 },
   { width: 1440, height: 900 },

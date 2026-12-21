@@ -623,7 +623,7 @@ describe("the Keyboard shortcuts group", () => {
       .element(screen.getByRole("button", { name: "Keyboard shortcuts" }))
       .not.toBeInTheDocument();
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: "App" }).click();
+    await screen.getByRole("option", { name: /^App: / }).click();
     await expect.element(keyOf(screen, "Open the vault")).toBeVisible();
   });
 });

@@ -1294,7 +1294,7 @@ export function SettingsDialog({
               options={[
                 {
                   value: "",
-                  label: t("App"),
+                  label: t("App: This computer and synced devices"),
                   icon: <Monitor />,
                 },
                 ...hosts.map((h) => ({ value: h.id, label: `Host: ${h.name}`, icon: <Server /> })),

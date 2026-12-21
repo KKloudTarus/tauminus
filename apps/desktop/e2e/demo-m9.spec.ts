@@ -126,7 +126,7 @@ test("M9 demo: use a key and snippet, export the log, customise the workspace an
   });
 
   await test.step("Rebind Split right and Maximise pane, read their hints and use both chords", async () => {
-    await prefs.choose("Settings scope", "App");
+    await prefs.choose("Settings scope", "App: This computer and synced devices");
     await prefs.group("Keyboard shortcuts");
     await prefs.record("Split pane right", "Control+Alt+J");
     await prefs.record("Maximise pane", "Control+Alt+M");
