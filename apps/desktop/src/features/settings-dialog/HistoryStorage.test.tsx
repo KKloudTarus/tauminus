@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -95,6 +95,40 @@ it("keeps deletion on Lab with no tab, local, or all-device choice", async () =>
     await expect.poll(message).toContain("Kept 1 active recording");
     expect(clear).toHaveBeenCalledWith(lab.id);
     expect(remove).toHaveBeenCalledWith({ kind: "host", host: lab.id });
+    const log = {
+      id: "session-lab",
+      host: lab.id,
+      title: "Lab session",
+      project: null,
+      session: null,
+      startedMs: null,
+      durationMs: null,
+      bytes: null,
+      truncated: false,
+      complete: true,
+    };
+    vi.spyOn(recordings, "list").mockResolvedValue([
+      log,
+      { ...log, id: "other", host: "build", title: "Build session" },
+    ]);
+    const trigger = page.getByRole("button", { name: "Export one log..." });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "Export a log from Lab" });
+    await expect.element(dialog.getByRole("button", { name: "Export Lab session" })).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Export Build session" }).query()).toBeNull();
+    expect(dialog.getByRole("checkbox").query()).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(trigger).toHaveFocus();
+    await shell.hosts.saveHost({ id: lab.id, label: "Staging", address: "lab.test" });
+    await trigger.click();
+    await expect
+      .element(page.getByRole("dialog", { name: "Export a log from Staging" }))
+      .toBeVisible();
+    await shell.hosts.deleteHost(lab.id);
+    await expect
+      .element(page.getByRole("alert"))
+      .toHaveTextContent("This host is no longer saved.");
+    expect(page.getByRole("dialog").query()).toBeNull();
     expect(focus).not.toHaveBeenCalled();
   } finally {
     shell.dispose();

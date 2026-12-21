@@ -56,7 +56,7 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   await wizard.getByRole("button", { name: "Default shell" }).click();
   await page.getByRole("option", { name: /zsh.*\/usr\/bin\/zsh/u }).click();
   await expect(wizard.getByRole("radio", { name: /Reuse installed/u })).toBeChecked();
-  await wizard.getByRole("button", { name: "Continue" }).click();
+  await wizard.getByRole("button", { name: "Save and review" }).click();
   await expect(step).toHaveText("5Ready");
   await expect(wizard.getByText("/usr/bin/zsh", { exact: true })).toBeVisible();
   await wizard.getByRole("button", { name: "Open dev-box" }).click();

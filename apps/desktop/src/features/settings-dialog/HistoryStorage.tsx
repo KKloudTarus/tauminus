@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
-import { Button, Select } from "@/design/index.ts";
+import { Button, Dialog, Select } from "@/design/index.ts";
+import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
 import { Download } from "@/design/icons.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { sizeText } from "@/features/command-output/records.ts";
@@ -28,18 +29,17 @@ export function HistoryStorage({
   const [origin] = useState(() => {
     const tab = hostId === undefined ? shell.workspace.activeTab : undefined;
     const host = hostId ?? null;
-    const label =
-      shell.hosts.getSnapshot().view.hosts.find((item) => item.id === host)?.label ??
-      host ??
-      "Local shell";
     const sessions = tab ? shell.terminalTools.historySessionsForTab(tab) : Promise.resolve([]);
     return {
       host,
-      label,
       tab: tab?.name || (tab ? shell.tabNames.getSnapshot().get(tab.id) : undefined),
       sessions,
     };
   });
+  const { view } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const host = origin.host === null ? undefined : view.hosts.find((h) => h.id === origin.host);
+  const label = host?.label ?? labels.host;
+  const [exporting, setExporting] = useState(false);
   const [scope, setScope] = useState<Scope>(hostId === undefined ? "tab" : "host");
   const [location, setLocation] = useState("");
   const [sessionIds, setSessionIds] = useState<readonly string[]>([]);
@@ -49,7 +49,7 @@ export function HistoryStorage({
   const locationId = useId();
   useEffect(() => {
     let current = true;
-    if (origin.host !== null) return;
+    if (origin.host !== null) return undefined;
     void history?.storage().then(
       (path) => {
         if (current) setLocation(path);
@@ -75,7 +75,7 @@ export function HistoryStorage({
     scope === "tab"
       ? `This tab (${origin.tab ?? "terminal"})`
       : scope === "host"
-        ? origin.label
+        ? label
         : labels.all;
   const missing = () =>
     origin.host !== null && !shell.hosts.getSnapshot().view.hosts.some((h) => h.id === origin.host);
@@ -134,8 +134,23 @@ export function HistoryStorage({
     }
   };
 
+  if (origin.host !== null && !host) return <p role="alert">This host is no longer saved.</p>;
   return (
     <>
+      {exporting && host && recordings && (
+        <Dialog
+          size="lg"
+          title={"Export a log from " + host.label}
+          onClose={() => setExporting(false)}
+        >
+          <SessionLogsPanel
+            exportOnly
+            client={recordings}
+            host={host.id}
+            onUnlock={(retry) => shell.hostActions.unlockVaultThen(retry)}
+          />
+        </Dialog>
+      )}
       <section aria-label="History storage" className="tm-set-rows">
         {location && (
           <div className="tm-set-row">
@@ -163,7 +178,8 @@ export function HistoryStorage({
             <div className="tm-set-text">
               <span className="tm-set-label">Export</span>
               <p className="tm-set-desc">
-                One session log at a time. Secrets typed at sign-in prompts are never recorded.
+                One session log at a time{host ? " from " + host.label : ""}. Secrets typed at
+                sign-in prompts are never recorded.
               </p>
             </div>
             <Button
@@ -172,7 +188,9 @@ export function HistoryStorage({
               onClick={() =>
                 missing()
                   ? setMessage("This host is no longer saved.")
-                  : shell.hostActions.openTerminalTools("Session logs", origin.host)
+                  : host
+                    ? setExporting(true)
+                    : shell.hostActions.openTerminalTools("Session logs", null)
               }
             >
               Export…
@@ -183,7 +201,7 @@ export function HistoryStorage({
           <div className="tm-set-inline">
             <span className="tm-set-label">Delete history</span>
             {origin.host !== null ? (
-              <span>{origin.label}</span>
+              <span>{label}</span>
             ) : (
               <>
                 <span className="tm-set-desc">Scope</span>
