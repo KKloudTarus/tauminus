@@ -5,6 +5,7 @@ import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import type { Workbench } from "@/app/workbench.ts";
 import { Button, Dialog, Select } from "@/design/index.ts";
 import { SessionLogsPanel } from "@/features/recording/SessionLogsPanel.tsx";
+import { Unlock } from "@/features/vault/KeysPage.tsx";
 import { Download } from "@/design/icons.tsx";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { sizeText } from "@/features/command-output/records.ts";
@@ -137,18 +138,9 @@ export function HistoryStorage({
   if (origin.host !== null && !host) return <p role="alert">This host is no longer saved.</p>;
   return (
     <>
-      {exporting && host && recordings && (
-        <Dialog
-          size="lg"
-          title={"Export a log from " + host.label}
-          onClose={() => setExporting(false)}
-        >
-          <SessionLogsPanel
-            exportOnly
-            client={recordings}
-            host={host.id}
-            onUnlock={(retry) => shell.hostActions.unlockVaultThen(retry)}
-          />
+      {exporting && recordings && (
+        <Dialog size="lg" title={"Export a log from " + label} onClose={() => setExporting(false)}>
+          <ExportLogs shell={shell} host={origin.host} />
         </Dialog>
       )}
       <h3 className="tm-set-gh">{host ? "Session logs · " + label : "Storage and export"}</h3>
@@ -186,11 +178,7 @@ export function HistoryStorage({
               icon={<Download />}
               aria-label="Export one log..."
               onClick={() =>
-                missing()
-                  ? setMessage("This host is no longer saved.")
-                  : host
-                    ? setExporting(true)
-                    : shell.hostActions.openTerminalTools("Session logs", null)
+                missing() ? setMessage("This host is no longer saved.") : setExporting(true)
               }
             >
               Export…
@@ -252,6 +240,37 @@ export function HistoryStorage({
       </section>
       {origin.host === null && shell.terminalTools.outputsClient && (
         <FullOutputStorage client={shell.terminalTools.outputsClient} />
+      )}
+    </>
+  );
+}
+
+/** Keep the export and its retry mounted without closing Settings and losing pending edits. */
+function ExportLogs({ shell, host }: { shell: Workbench; host: string | null }) {
+  const [retry, setRetry] = useState<() => void>();
+  useEffect(() => {
+    if (!retry) return undefined;
+    const unsubscribe = shell.vault.subscribe(() => {
+      if (!shell.vault.getSnapshot().status?.unlocked) return;
+      unsubscribe();
+      setRetry(undefined);
+      retry();
+    });
+    return unsubscribe;
+  }, [retry, shell]);
+  if (!shell.recordings) return null;
+  return (
+    <>
+      <SessionLogsPanel
+        exportOnly
+        client={shell.recordings}
+        host={host}
+        onUnlock={(resume) => void shell.vault.retryOrAsk(resume, () => setRetry(() => resume))}
+      />
+      {retry && (
+        <Dialog title="Unlock vault to export" onClose={() => setRetry(undefined)}>
+          <Unlock store={shell.vault} />
+        </Dialog>
       )}
     </>
   );

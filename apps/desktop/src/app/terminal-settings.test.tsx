@@ -265,6 +265,55 @@ async function applyAndReopenConnections(app: Workbench, dialog: Locator) {
 }
 
 describe("Terminal settings in the dialog", () => {
+  it.each(["stepper", "shortcut", "direct"])(
+    "orders overlapping zoom writes starting with %s",
+    async (first) => {
+      const { app, settings } = await start(async () => {});
+      const write = settings.set.bind(settings);
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const set = vi.spyOn(settings, "set").mockImplementationOnce(async (...args) => {
+        await waiting;
+        return write(...args);
+      });
+      app.settings.open({ group: "appearance" });
+      const button = page.getByRole("button", { name: "Increase Application zoom" });
+      const field = page.getByRole("spinbutton", { name: "Application zoom" });
+      await expect.element(field).toHaveValue(100);
+      try {
+        if (first === "shortcut") void app.settings.zoomApplication(1);
+        else if (first === "direct") {
+          await field.fill("150");
+          await userEvent.keyboard("{Enter}");
+        } else await button.click();
+        await vi.waitFor(() =>
+          expect(set).toHaveBeenCalledWith("appearance.zoom", first === "direct" ? 150 : 110),
+        );
+        if (first === "shortcut") await button.click();
+        else void app.settings.zoomApplication(1);
+      } finally {
+        release();
+      }
+      await expect.element(field).toHaveValue(first === "direct" ? 160 : 120);
+    },
+  );
+
+  it("refreshes synced App preferences without dropping a pending edit", async () => {
+    const { app, settings } = await start(async () => {});
+    app.settings.open({ group: "terminal" });
+    await page.getByText("Appearance and behavior", { exact: true }).click();
+    const scrollback = page.getByRole("textbox", { name: "Scrollback lines" });
+    await scrollback.fill("3000");
+    app.settings.take(await settings.set("terminal.size", 18));
+    await expect
+      .element(page.getByRole("spinbutton", { name: "Size", exact: true }))
+      .toHaveValue(18);
+    await expect.element(scrollback).toHaveValue("3000");
+    await expect.element(page.getByRole("button", { name: "Apply", exact: true })).toBeEnabled();
+  });
+
   it("applies scrollback to new sessions after Apply and leaves existing tabs unchanged", async () => {
     const { app } = await start(async () => {});
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);

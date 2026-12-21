@@ -317,20 +317,16 @@ function HostInventory({
           {error}
         </p>
       ) : null}
-      {(online || checked !== null) && (
-        <>
-          <DependencyList
-            title={null}
-            rows={rows.filter((row) => row.id === "tmux" || row.id === "herdr")}
-            render={renderRow}
-          />
-          <DependencyList
-            title="Agent CLIs"
-            rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
-            render={renderRow}
-          />
-        </>
-      )}
+      <DependencyList
+        title={null}
+        rows={rows.filter((row) => row.id === "tmux" || row.id === "herdr")}
+        render={renderRow}
+      />
+      <DependencyList
+        title="Agent CLIs"
+        rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
+        render={renderRow}
+      />
       {dialog && installs ? (
         <InstallDialog
           client={installs}

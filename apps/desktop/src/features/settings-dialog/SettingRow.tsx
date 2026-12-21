@@ -84,7 +84,7 @@ interface RowProps {
   pending: SettingValue | undefined;
   error: string | undefined;
   fontAvailable: (family: string) => boolean;
-  onChange: (value: SettingValue) => void;
+  onChange: (value: SettingValue, direction?: -1 | 1) => void;
   onOverride: () => void;
   overrideLabel?: string;
   onUseApp: () => void;
@@ -323,7 +323,7 @@ function NumberStepper({
   initial: number;
   pendingEdit: boolean;
   disabled: boolean;
-  onChange: (n: number) => void;
+  onChange: (n: number, direction?: -1 | 1) => void;
 }) {
   const t = useUiText();
   const [draft, setDraft] = useState<string>();
@@ -338,9 +338,10 @@ function NumberStepper({
       : (problem(kind, draft) ??
         (precision && Number(draft) % precision ? `${t("Step size")} ${step}${unit}` : undefined));
   const current = draft === undefined || error ? value : Number(draft);
-  const commit = (n: number) => {
+  const commit = (n: number, direction?: -1 | 1) => {
     setDraft(undefined);
-    if (!disabled && n !== value && n >= min && n <= max) onChange(n);
+    if (!disabled && n !== value && n >= min && n <= max)
+      onChange(n, draft === undefined ? direction : undefined);
   };
   const button = (action: "Increase" | "Decrease" | "Reset", target: number) => (
     <IconButton
@@ -349,7 +350,9 @@ function NumberStepper({
       icon={action === "Reset" ? <Undo /> : action === "Increase" ? <Plus /> : <Minus />}
       disabled={disabled || target === current || target < min || target > max}
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => commit(target)}
+      onClick={() =>
+        commit(target, action === "Increase" ? 1 : action === "Decrease" ? -1 : undefined)
+      }
     />
   );
   return (
@@ -387,10 +390,10 @@ function NumberStepper({
                   commit(current);
                   break;
                 case "ArrowUp":
-                  commit(Math.min(max, current + step));
+                  commit(Math.min(max, current + step), 1);
                   break;
                 case "ArrowDown":
-                  commit(Math.max(min, current - step));
+                  commit(Math.max(min, current - step), -1);
                   break;
                 case "Home":
                   if (!precision) return;

@@ -2272,7 +2272,7 @@ describe("New tab launcher", () => {
     expect(rowDescription(launcherRow("Coding agent")!)).toBe(NO_AGENTS);
   });
 
-  it("opens Settings on Connections & hosts, scoped to the saved host or App for This computer", async () => {
+  it("opens Host connections for a saved host and App Terminal for This computer", async () => {
     const { app, home, api } = await setup({ settings: fakeSettings() });
     open(app, api, 1);
     await show(app);
@@ -2304,7 +2304,7 @@ describe("New tab launcher", () => {
     expect(app.settings.controller.request).toEqual({ group: "terminal" });
     await expect
       .element(page.getByRole("button", { name: "Settings scope" }))
-      .toHaveTextContent("App");
+      .toHaveTextContent("App: This computer and synced devices");
   });
 });
 

@@ -215,10 +215,12 @@ describe("Host dependencies in Settings", () => {
     await expect.element(tmux().getByText("Update available", { exact: true })).toBeVisible();
   });
 
-  it("offers a connection prerequisite for an offline host with no saved scan", async () => {
+  it("keeps instructions available offline before the first scan", async () => {
+    const deps = new FakeHostDependencies();
+    const check = vi.spyOn(deps, "check");
     await render(
       <HostDependenciesSection
-        client={new FakeHostDependencies()}
+        client={deps}
         hosts={[{ id: "h1", name: "Lab", ssh: true, online: false }]}
         scope="h1"
       />,
@@ -227,6 +229,10 @@ describe("Host dependencies in Settings", () => {
       .element(page.getByText("Connect to Lab to check installed runtimes and agent CLIs."))
       .toBeVisible();
     await expect.element(button("Check dependencies")).toBeDisabled();
+    const codex = page.getByRole("region", { name: "Codex", exact: true });
+    await codex.getByRole("button", { name: "Open instructions" }).click();
+    await expect.element(codex.getByText(/original installation instructions/)).toBeVisible();
+    expect(check).not.toHaveBeenCalled();
     expect(page.getByText("Check failed").query()).toBeNull();
   });
 

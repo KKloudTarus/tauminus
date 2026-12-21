@@ -860,6 +860,43 @@ describe("reset", () => {
     await expect.poll(() => value(client, "terminal.scrollback", host.id)).not.toBe(30000);
   });
 
+  it("counts label and colour overrides without counting App values or other hosts", async () => {
+    const client = fakeSettings();
+    await client.override("h1", "connections.tag", "lab");
+    await client.override("h1", "connections.tagColor", "blue");
+    await client.override("h2", "connections.tag", "other");
+    await client.set("connections.timeout", 25);
+    const screen = await render(
+      <SettingsDialog
+        group="connections"
+        host="h1"
+        client={client}
+        hosts={HOSTS}
+        onClose={() => undefined}
+      />,
+    );
+    await screen.getByRole("button", { name: "Reset overrides" }).click();
+    const confirm = screen.getByRole("group", { name: /Remove 2 dev-box overrides/ });
+    await confirm.getByRole("button", { name: "Reset", exact: true }).click();
+    await expect.poll(() => value(client, "connections.tag", "h1")).toBe("");
+    expect(await value(client, "connections.tagColor", "h1")).toBe("neutral");
+    expect(await value(client, "connections.tag", "h2")).toBe("other");
+    expect(await value(client, "connections.timeout")).toBe(25);
+  });
+
+  it("counts file choices saved outside Settings in the reset confirmation", async () => {
+    const client = fakeSettings();
+    await client.set("files.confirmDuplicate", false);
+    await client.set("files.tabSize", "4");
+    const screen = await render(
+      <SettingsDialog group="files" client={client} hosts={HOSTS} onClose={() => undefined} />,
+    );
+    await screen.getByRole("button", { name: "Reset group" }).click();
+    const confirm = screen.getByRole("group", { name: /Reset 2 App settings in Files/ });
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    expect(await value(client, "files.confirmDuplicate")).toBe(false);
+  });
+
   it("hides Reset when nothing changed", async () => {
     const screen = await render(
       <SettingsDialog client={fakeSettings()} hosts={HOSTS} onClose={() => undefined} />,

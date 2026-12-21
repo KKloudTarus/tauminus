@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { settingsQueue } from "./settings-queue.ts";
 import {
   type HostOverrides,
   type SettingValue,
@@ -80,7 +81,7 @@ export class SettingsHub {
   readonly #reportZoomError: (error: unknown) => void;
   #scaleQueue: Promise<void> = Promise.resolve();
   #requestedZoom: number | undefined;
-  #zoomQueue: Promise<void> = Promise.resolve();
+  readonly enqueue = settingsQueue();
   readonly #watches = new Set<Watch>();
   /** Told after every change of the App scope, its first read included. */
   readonly #appChanged = new Set<() => void>();
@@ -436,9 +437,7 @@ export class SettingsHub {
       const next = Math.min(200, Math.max(50, now + step * 10));
       if (next !== now) this.take(await client.set("appearance.zoom", next));
     };
-    const done = this.#zoomQueue.then(run);
-    this.#zoomQueue = done.catch(() => {});
-    return done;
+    return this.enqueue(run);
   }
 
   /**

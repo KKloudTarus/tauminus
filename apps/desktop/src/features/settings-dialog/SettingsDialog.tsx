@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { settingsQueue } from "./settings-queue.ts";
 import { LanguageContext, uiText } from "@/design/language.ts";
 import { translatedCatalog } from "./catalog-language.ts";
 import { useContext, useLayoutEffect } from "react";
@@ -55,7 +56,6 @@ import {
   fontInstalled,
   osPrefersReducedMotion,
   readAppearance,
-  valueOf,
 } from "./appearance.ts";
 import { changedCount } from "@/features/keymap/editing.ts";
 import type { HostDependenciesClient } from "@/ipc/index.ts";
@@ -185,13 +185,6 @@ function stored(list: readonly SettingView[], id: string): SettingValue | undefi
   return view ? settingFromSpec(view.value) : undefined;
 }
 
-/** Runs `job` after every job queued before it on `chain`, whether those worked or not. */
-function queued<T>(chain: { current: Promise<unknown> }, job: () => Promise<T>): Promise<T> {
-  const next = chain.current.then(job, job);
-  chain.current = next.catch(() => undefined);
-  return next;
-}
-
 /** The list with the unconfirmed instant edits laid over it, so a late answer never undoes one. */
 function lay(
   edits: ReadonlyMap<string, { value: SettingValue }>,
@@ -204,11 +197,13 @@ function lay(
   });
 }
 
-/** Whether a reset of group `g` left the scope as asked: defaults in App, no override in a host. */
-function resetApplied(list: readonly SettingView[], g: string, host: string | undefined): boolean {
-  return list
-    .filter((v) => v.group === g && (host === undefined || v.host))
-    .every((v) => (host === undefined ? v.source === "default" : v.source !== "host"));
+/** Group reset also clears settings edited outside the catalog, such as display labels. */
+function resetCount(list: readonly SettingView[], group: string, host: string | undefined): number {
+  return list.filter(
+    (v) =>
+      v.group === group &&
+      (host === undefined ? v.source !== "default" : v.host && v.source === "host"),
+  ).length;
 }
 
 /** `view` showing `value` as an edit of its scope would leave it. */
@@ -342,24 +337,22 @@ export function SettingsDialog({
   // number of the newest read.
   const live = useRef<{ host: string | undefined; list: SettingView[] } | undefined>(undefined);
   const inflight = useRef(new Map<string, { value: SettingValue; host: string | undefined }>());
-  const chain = useRef<Promise<unknown>>(Promise.resolve());
+  const localQueue = useMemo(() => settingsQueue(), []);
+  const enqueue = historyShell?.settings.enqueue ?? localQueue;
   const newest = useRef<object | undefined>(undefined);
   /** Per scope, how many answers from the store were taken in. A read that started before one is stale. */
   const revisions = useRef(new Map<string, number>());
   /** The drafts an Apply is writing right now, by key: the value each will leave in the store. */
   const saving = useRef(new Map<string, SettingValue>());
+  const lastAppWrite = useRef<readonly SettingView[] | undefined>(undefined);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const hub = historyShell?.settings;
     if (!hub) return undefined;
     return hub.subscribeApp(() => {
-      const current = live.current;
-      if (
-        hostId !== undefined ||
-        !current ||
-        current.host !== undefined ||
-        valueOf(current.list, "appearance.zoom") !== valueOf(hub.getViews(), "appearance.zoom")
-      ) {
+      // Our own accepted App list is already on screen. External changes (including sync)
+      // need a fresh read, with the same stale-read and draft handling as a scope switch.
+      if (hostId !== undefined || lastAppWrite.current !== hub.getViews()) {
         setAttempt((n) => n + 1);
       }
     });
@@ -392,11 +385,9 @@ export function SettingsDialog({
       setList({ host: forHost, list: next });
       if (forHost === undefined) showAppearance(next);
     }
+    if (forHost === undefined) lastAppWrite.current = list;
     onChange?.(list, forHost);
   };
-
-  /** Runs `job` after every job queued before it, whether those worked or not. */
-  const enqueue = <T,>(job: () => Promise<T>): Promise<T> => queued(chain, job);
 
   /** One write or reset through the queue, settled when the store answers Busy, then taken in. */
   const send = (forHost: string | undefined, op: () => Promise<SettingView[]>) =>
@@ -429,7 +420,7 @@ export function SettingsDialog({
         }
         // A write was taken in since this read began, so the list may be older than the store.
         // Read again behind the writes still queued, which cannot overlap it.
-        queued(chain, () => client.list(hostId)).then(
+        enqueue(() => client.list(hostId)).then(
           (fresh) => {
             if (newest.current === mine) show(fresh);
           },
@@ -445,7 +436,7 @@ export function SettingsDialog({
     return () => {
       newest.current = undefined;
     };
-  }, [client, hostId, attempt, inflight, live, newest, revisions, chain]);
+  }, [client, hostId, attempt, inflight, live, newest, revisions, enqueue]);
 
   const host = hostId === undefined ? undefined : hosts.find((h) => h.id === hostId);
   const hostScope = host && hostId !== undefined ? { id: hostId, name: host.name } : undefined;
@@ -615,16 +606,9 @@ export function SettingsDialog({
   const keymapText = views && hostId === undefined ? readKeymap(views) : undefined;
   /** Changed shortcuts count in App scope only: they have no host overrides. */
   const changedIn = (g: GroupId): number =>
-    g === "shortcuts" ? shortcutsChanged() : catalogChanged(g);
+    g === "shortcuts" ? shortcutsChanged() : resetCount(views ?? [], g, hostId);
   const shortcutsChanged = () =>
     shortcuts && views && hostId === undefined ? changedCount(keymapText, shortcuts.platform) : 0;
-  const catalogChanged = (g: GroupId): number =>
-    entriesOf(g).filter((e) => {
-      const v = byId.get(e.id);
-      return (
-        v !== undefined && (hostId === undefined ? v.source !== "default" : v.source === "host")
-      );
-    }).length;
 
   const pendingList = Object.values(pending);
   const scopeName = (id: string | undefined) =>
@@ -752,7 +736,7 @@ export function SettingsDialog({
     );
     send(forHost, () => client.resetGroup(g, forHost)).then(
       (list) => {
-        if (!resetApplied(list, g, forHost)) {
+        if (resetCount(list, g, forHost) !== 0) {
           // The store answered Busy and did not take it: report what it holds, keep the drafts.
           setStatus(
             `Could not reset ${t(groupLabel(g))}. The store was busy and did not apply it.`,
@@ -818,7 +802,14 @@ export function SettingsDialog({
       pending: pending[key]?.value,
       error: errors[key],
       fontAvailable,
-      onChange: (v: SettingValue) => change(entry, v),
+      onChange: (v: SettingValue, direction?: -1 | 1) => {
+        if (entry.id === "appearance.zoom" && historyShell && direction) {
+          clearError(key);
+          void historyShell.settings
+            .zoomApplication(direction)
+            .catch((error: unknown) => fail(key, error));
+        } else change(entry, v);
+      },
       onOverride: () => override(entry),
       onUseApp: () => clearHostOverride(entry),
     };

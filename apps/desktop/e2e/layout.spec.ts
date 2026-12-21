@@ -789,11 +789,14 @@ test.describe("frame modes", () => {
     await expect(sheet).toBeVisible();
     await page.mouse.move(320, 320);
     const selected = await app.inspectorToggle.evaluate((el) => {
-      const style = getComputedStyle(el);
-      return {
-        color: style.getPropertyValue("--tm-select-text").trim(),
-        background: style.getPropertyValue("--tm-select").trim(),
-      };
+      // Compare computed colors even when the build rewrites OKLCH lightness as a percentage.
+      const sample = document.createElement("span");
+      sample.style.color = "var(--tm-select-text)";
+      sample.style.backgroundColor = "var(--tm-select)";
+      el.append(sample);
+      const { color, backgroundColor } = getComputedStyle(sample);
+      sample.remove();
+      return { color, background: backgroundColor };
     });
     await expect(app.inspectorToggle).toHaveCSS("color", selected.color);
     await expect(app.inspectorToggle).toHaveCSS("background-color", selected.background);

@@ -118,7 +118,7 @@ function Logs({ client, host, exportOnly, allHosts, hosts, onUnlock, locked, pro
   });
   return (
     <section role={exportOnly ? undefined : "tabpanel"} aria-label="Session logs" className="tm-tt">
-      {(locked || allHosts || host === null) && (
+      {!exportOnly && (locked || allHosts || host === null) && (
         <div className="tm-tt-bar">
           {locked && (
             <p
