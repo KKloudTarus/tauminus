@@ -73,6 +73,7 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
   const keys = useRef(new Map<Action, HTMLButtonElement>());
   const promptCancel = useRef<HTMLButtonElement>(null);
   const askCancel = useRef<HTMLButtonElement>(null);
+  const search = useRef<HTMLInputElement>(null);
   const resetButton = useRef<HTMLButtonElement>(null);
   const wasAsking = useRef(false);
   const hintId = useId();
@@ -83,6 +84,8 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
 
   const troubled = new Set<string>(problems.map((p) => p.action));
   const changed = ACTIONS.filter((action) => isChanged(keymap, action, platform)).length;
+  const count = changed + problems.length;
+  const resetLabel = `Reset ${count} App keyboard shortcut ${count === 1 ? "entry" : "entries"} to defaults`;
   const needle = query.trim().toLowerCase();
   const matches = (words: string) => needle === "" || words.toLowerCase().includes(needle);
   const rows = ACTIONS.map((action) => ({ action, label: labelOf(action) })).filter(
@@ -230,6 +233,8 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
   };
 
   const resetAll = async () => {
+    wasAsking.current = false;
+    search.current?.focus();
     setAsking(false);
     setPrompt(undefined);
     try {
@@ -290,8 +295,9 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
           </p>
         </div>
         {asking ? (
-          <fieldset className="tm-set-confirm" aria-label="Confirm reset">
-            <span>Reset Keyboard shortcuts to defaults?</span>
+          <fieldset className="tm-set-confirm" aria-label={resetLabel}>
+            <span className="tm-set-wide">{resetLabel}?</span>
+            <span className="tm-set-small">Reset ({count})?</span>
             <Button
               size="sm"
               ref={askCancel}
@@ -309,21 +315,14 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
               Reset
             </Button>
           </fieldset>
-        ) : (
-          <Button
-            size="sm"
-            ref={resetButton}
-            disabled={changed === 0 && problems.length === 0}
-            {...(changed === 0 && problems.length === 0
-              ? { reason: "Nothing changed in this group" }
-              : {})}
-            onClick={() => setAsking(true)}
-          >
+        ) : count > 0 ? (
+          <Button size="sm" ref={resetButton} onClick={() => setAsking(true)}>
             Reset group
           </Button>
-        )}
+        ) : null}
       </div>
       <TextInput
+        ref={search}
         type="search"
         className="tm-kbd-search"
         aria-label="Search shortcuts"

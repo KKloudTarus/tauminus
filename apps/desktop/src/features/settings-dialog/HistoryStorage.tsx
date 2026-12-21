@@ -294,6 +294,11 @@ function FullOutputStorage({ client }: { client: CommandOutputsClient }) {
     client.usage().then(setUsage, () => setUsage(undefined));
   };
   const empty = usage?.files === 0;
+  const reason = empty
+    ? "No full output is stored"
+    : message
+      ? "Full output storage could not be checked"
+      : "Checking full output storage";
   return (
     <section aria-label="Full output storage" className="tm-set-rows">
       <div className="tm-set-row tm-set-row-center">
@@ -310,6 +315,7 @@ function FullOutputStorage({ client }: { client: CommandOutputsClient }) {
             variant="danger"
             aria-label="Delete all full output..."
             disabled={busy || !usage || empty}
+            reason={busy ? "Deleting full output" : reason}
             onClick={() => {
               setMessage("");
               setAsking(true);

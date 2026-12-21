@@ -20,6 +20,37 @@ const picker = "Default runtime";
 const tmux = "tmux";
 
 describe("agent session runtime", () => {
+  it.each([false, true])(
+    "explains an offline runtime once on both controls (custom %s)",
+    async (custom) => {
+      const client = fakeSettings();
+      if (custom) await client.override(host.id, key, "plain");
+      const view = await render(
+        <SettingsDialog
+          client={client}
+          hosts={[{ ...host, online: false }]}
+          host={host.id}
+          group="agents"
+          onClose={() => {}}
+        />,
+      );
+      const reason = "Connect to this host to edit this setting.";
+      const control = view.getByRole("button", { name: picker });
+      const action = view.getByRole("button", { name: custom ? "Use app value" : "Pin value" });
+      await expect.element(control).toHaveAttribute("aria-disabled", "true");
+      await expect
+        .element(control)
+        .toHaveAccessibleDescription(
+          /^[\s\S]*Stored on the host Applies in new sessions Connect to this host to edit this setting\.$/u,
+        );
+      await expect
+        .element(control)
+        .not.toHaveAccessibleDescription(/Connect to this host.*Connect to this host/u);
+      await expect.element(action).toHaveAttribute("aria-disabled", "true");
+      await expect.element(action).toHaveAccessibleDescription(reason);
+    },
+  );
+
   it("shows only the SSH default in App scope, with no runtime row for This computer", async () => {
     const client = fakeSettings();
     await client.set(key, "tmux");

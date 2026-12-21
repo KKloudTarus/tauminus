@@ -499,20 +499,26 @@ describe("the Keyboard shortcuts group", () => {
     );
     const screen = await open(client);
     await screen.getByRole("button", { name: "Reset group" }).click();
+    await expect
+      .element(
+        screen.getByRole("group", { name: "Reset 1 App keyboard shortcut entry to defaults" }),
+      )
+      .toBeVisible();
     // Escape on the confirm keeps the group and Settings as they were.
     await expect.element(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     await expect
       .element(screen.getByRole("button", { name: "Reset", exact: true }))
       .not.toBeInTheDocument();
-    await expect.element(screen.getByRole("button", { name: "Reset group" })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Reset group" })).toHaveFocus();
     await screen.getByRole("button", { name: "Reset group" }).click();
     await screen.getByRole("button", { name: "Reset", exact: true }).click();
     await expect.poll(() => saved(client)).toEqual({ mac: { "tab.new": ["meta+n"] } });
     await expect.element(keyOf(screen, "New local terminal")).toHaveTextContent("Ctrl+Shift+T");
     await expect
       .element(screen.getByRole("button", { name: "Reset group" }))
-      .toHaveAttribute("aria-disabled", "true");
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByRole("searchbox", { name: "Search shortcuts" })).toHaveFocus();
   });
 
   it("clears the setting when the group reset leaves nothing saved", async () => {

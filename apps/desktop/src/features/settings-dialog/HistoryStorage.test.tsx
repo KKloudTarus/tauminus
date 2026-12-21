@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
+import { fakeCommandOutputs } from "@/ipc/fake-command-outputs.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHistory } from "@/ipc/fake-history.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -26,6 +27,7 @@ it("explains retained incomplete recordings and requires confirmation to include
     sessions: fakeSessions,
     hosts: fakeHosts(),
     history: fakeHistory(),
+    commandOutputs: fakeCommandOutputs(() => true),
     recordings,
     vault,
     userAgent: "test",
@@ -35,6 +37,9 @@ it("explains retained incomplete recordings and requires confirmation to include
   });
   try {
     await render(<HistoryStorage shell={shell} />);
+    const clear = page.getByRole("button", { name: "Delete all full output..." });
+    await expect.element(clear).toBeDisabled();
+    await expect.element(clear).toHaveAccessibleDescription("No full output is stored");
     const scope = page.getByRole("button", { name: "Delete scope" });
     const choose = async (label: string) => {
       await scope.click();

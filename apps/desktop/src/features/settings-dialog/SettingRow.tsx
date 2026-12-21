@@ -221,7 +221,7 @@ export function SettingRow({
               {inherited ? "Inherited from App" : "Host override"}. App value {valueLabel}
             </span>
           )}
-          {lockReason && <span>{lockReason}</span>}
+          {lockReason && <span aria-hidden="true">{lockReason}</span>}
           <span>
             {t(
               host && view.storedOnHost
@@ -257,12 +257,19 @@ export function SettingRow({
               size="sm"
               variant="ghost"
               disabled={disabled || pending !== undefined}
+              reason={lockReason ?? "Apply or discard the pending change first."}
               onClick={onOverride}
             >
               {overrideLabel ?? "Pin value"}
             </Button>
           ) : (
-            <Button size="sm" variant="ghost" disabled={disabled} onClick={onUseApp}>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              {...(lockReason ? { reason: lockReason } : {})}
+              onClick={onUseApp}
+            >
               Use app value
             </Button>
           )
