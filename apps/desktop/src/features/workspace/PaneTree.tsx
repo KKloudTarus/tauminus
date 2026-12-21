@@ -80,8 +80,7 @@ export const SEPARATOR_LABEL = {
  * Renders one tab's layout: nested resizable groups with a terminal in each
  * leaf, every pane a rounded card and 4 px of space between cards. The
  * space resizes the panes and paints nothing, only the pointer changes.
- * In a split, the active pane has a focus edge. Each pane shows
- * Maximize and Close in its corner on hover.
+ * In a split, each pane shows Maximize and Close in its corner on hover.
  */
 export function PaneTree({
   workspace,
@@ -560,7 +559,6 @@ function TerminalPane({
         // The containing block is the tab's container: the groups between are static.
         fills ? "absolute inset-0 z-10" : "relative h-full",
         hidden && "invisible",
-        split && focused && !fills && "pane-focus-edge",
         broadcasting && "[container:pane_/size]",
         // Outline the pane whose sharing options are being previewed.
         sharePreview &&

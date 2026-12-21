@@ -511,16 +511,6 @@
   }
 }
 
-.pane-focus-edge::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  z-index: 1;
-  pointer-events: none;
-  border-top: var(--tm-focus-ring);
-  border-color: var(--tm-focus-border);
-}
-
 /* The percentage minimum of a nested split can leave less than one
    terminal row below the controls. Keep the live marker on their left. */
 @container pane (height < 7rem) {
