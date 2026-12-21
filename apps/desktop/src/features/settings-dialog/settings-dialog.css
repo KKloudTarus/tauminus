@@ -56,11 +56,15 @@
   max-width: 100%;
 }
 
-@container dialog-viewport (width < 800px) {
+@container dialog-viewport (width < 900px) {
   .tm-set-scope .tm-select {
     height: calc(2lh + 2 * var(--tm-space-1) + 2px);
   }
-  .tm-set-scope .tm-select[data-value=""] .tm-select-value {
+  .tm-set-scope .tm-select-value {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
     white-space: normal;
   }
 }

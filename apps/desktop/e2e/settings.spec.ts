@@ -562,9 +562,13 @@ for (const width of [820, 680, 390, 320]) {
     await page.goto("/");
     await expect(frame(page).tabs.first()).toBeVisible();
     await settings(page).open();
-    const scope = settings(page).dialog.getByRole("button", { name: "Settings scope" });
+    const scope = page.getByRole("button", { name: /^(Settings scope|Phạm vi cài đặt)$/u });
     const label = scope.locator(".tm-select-value");
     await expect(label).toHaveText("App: This computer and synced devices");
+    if (width === 820) {
+      await settings(page).choose("Interface language", "Tiếng Việt");
+      await expect(label).toHaveText("Ứng dụng: máy tính này và các thiết bị đồng bộ");
+    }
     await page.evaluate(() => document.fonts.ready);
     await page.setViewportSize({ width, height: 800 });
     await expect(scope).toBeInViewport({ ratio: 1 });
