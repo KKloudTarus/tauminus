@@ -132,7 +132,7 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
   const matches = (words: string) => needle === "" || words.toLowerCase().includes(needle);
   const rows = ACTIONS.map((action) => ({ action, label: labelOf(action) })).filter(
     ({ action, label }) =>
-      matches(category(action)) || matches(`${label} app ${showAll(keymap.chords(action))}`),
+      matches(category(action)) || matches(`${label} ${showAll(keymap.chords(action))}`),
   );
   const terminalRows = Object.entries(terminalShortcuts(platform)).filter(([chord, label]) =>
     matches(`${label} sent to terminal fixed ${show(chord)}`),
@@ -296,14 +296,14 @@ export function ShortcutsPage({ platform, labelOf, text, update }: ShortcutsPage
         <div className="tm-kbd-clash-text" role="alert">
           {prompt.clashes.map(({ chord, owner }) => (
             <p key={chord}>
-              Fixed <kbd className="tm-keycap">{show(chord)}</kbd> is already used by{" "}
+              <kbd className="tm-keycap">{show(chord)}</kbd> is already used by{" "}
               <strong>{labelOf(owner)}</strong>.
             </p>
           ))}
           {prompt.shellKeys.map((chord) => (
             <p key={chord}>
-              Fixed <kbd className="tm-keycap">{show(chord)}</kbd> is a key the shell uses for
-              editing. The terminal will no longer receive it.
+              <kbd className="tm-keycap">{show(chord)}</kbd> is a key the shell uses for editing.
+              The terminal will no longer receive it.
             </p>
           ))}
         </div>

@@ -65,9 +65,17 @@ describe("global shortcuts and the design layers", () => {
     document.activeElement?.dispatchEvent(event);
     expect(handled).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(false);
-    for (const key of ["+", "-", "0"]) {
+    for (const [key, code] of [
+      ["+", "Equal"],
+      ["-", "Minus"],
+      ["0", "Digit0"],
+      ["^", "Equal"],
+      ["?", "Minus"],
+      ["@", "Digit0"],
+    ] as const) {
       const zoom = new KeyboardEvent("keydown", {
         key,
+        code,
         ctrlKey: true,
         bubbles: true,
         cancelable: true,

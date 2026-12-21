@@ -1059,7 +1059,7 @@ function Item({
         "hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         // One fill at a time, as the reference does: an open project lets
         // its current tab carry the selection.
-        (current || (selected && expanded !== true)) && "bg-select",
+        (current || (selected && expanded !== true)) && "bg-accent-soft text-accent",
         disabledReason && "text-faint",
         "transition-opacity motion-reduce:transition-none",
         dimmed && "opacity-65 focus-within:opacity-100 focus:opacity-100",
@@ -1374,7 +1374,10 @@ function ProjectRow({
     >
       <ProjectIcon store={avatars} id={project.id} path={project.path} />
       <span
-        className={cx("min-w-0 truncate font-normal", selected ? "text-foreground" : "text-text-2")}
+        className={cx(
+          "min-w-0 truncate font-normal",
+          selected ? (row.open ? "text-foreground" : "text-accent") : "text-text-2",
+        )}
       >
         {project.name}
       </span>
@@ -1447,7 +1450,7 @@ function TabRow({
       }}
       rowRef={rowRef}
       {...(menu && { menu: (props: MenuPresentation) => menu(props, rename) })}
-      className="text-[13px] text-muted"
+      className={cx("text-[13px]", !active && "text-muted")}
     >
       {icon ?? <TerminalTab size={15} className="shrink-0 text-muted" />}
       {renaming ? (
@@ -1463,10 +1466,7 @@ function TabRow({
           }}
         />
       ) : (
-        <span
-          data-tab-id={row.tab.id}
-          className={cx("min-w-0 truncate", active && "text-foreground")}
-        >
+        <span data-tab-id={row.tab.id} className="min-w-0 truncate">
           {label}
         </span>
       )}

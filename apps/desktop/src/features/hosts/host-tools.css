@@ -116,13 +116,13 @@
     background var(--tm-dur-fast) var(--tm-ease),
     color var(--tm-dur-fast) var(--tm-ease);
 }
-.tm-ht-nav > button:hover:not(:disabled) {
+.tm-ht-nav > button:hover:not(:disabled, [aria-current="page"]) {
   background: var(--tm-hover);
   color: var(--tm-text);
 }
 .tm-ht-nav > button[aria-current="page"] {
-  background: var(--tm-select);
-  color: var(--tm-select-text);
+  background: var(--tm-accent-soft);
+  color: var(--tm-accent);
   font-weight: 600;
 }
 .tm-ht-nav > button:disabled {
@@ -323,7 +323,7 @@
 }
 .tm-host-tools-icon[aria-expanded="true"],
 .tm-host-tools-icon[data-active] {
-  background: var(--tm-select);
+  background: var(--tm-hover);
   color: var(--tm-text);
 }
 .tm-host-tools-filter {
@@ -428,7 +428,7 @@
   color: var(--tm-text);
 }
 .tm-ht-tabs > button:is([aria-selected="true"], [aria-pressed="true"]) {
-  background: var(--tm-select);
+  background: var(--tm-hover);
   color: var(--tm-text);
   font-weight: 500;
 }

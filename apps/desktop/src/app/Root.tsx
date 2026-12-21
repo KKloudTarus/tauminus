@@ -388,7 +388,10 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         (shell.platform === "mac"
           ? event.metaKey && !event.ctrlKey
           : event.ctrlKey && !event.metaKey) &&
-        ["+", "=", "-", "0"].includes(event.key)
+        (["+", "=", "-", "0"].includes(event.key) ||
+          ["Equal", "Minus", "Digit0", "NumpadAdd", "NumpadSubtract", "Numpad0"].includes(
+            event.code,
+          ))
       ) {
         event.preventDefault();
       }

@@ -402,10 +402,20 @@ describe("the Keyboard shortcuts group", () => {
       />,
     );
     const row = keyOf(screen, "Open the vault").element();
-    row.scrollIntoView({ block: "center" });
-    const y = row.getBoundingClientRect().top;
-    await record(screen, "Open the vault", "{Escape}");
-    expect(row.getBoundingClientRect().top).toBe(y);
+    if (!(row instanceof HTMLElement)) throw new Error("Missing shortcut button");
+    await Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.effect?.getTiming().iterations !== Infinity)
+        .map((a) => a.finished),
+    );
+    row.focus();
+    const top = row.getBoundingClientRect().top;
+    await userEvent.keyboard("{Enter}");
+    await expect.element(keyOf(screen, "Open the vault")).toHaveAccessibleName(/^Recording/);
+    expect(row.getBoundingClientRect().top).toBe(top);
+    await userEvent.keyboard("{Escape}");
+    expect(row.getBoundingClientRect().top).toBe(top);
     await expect.element(keyOf(screen, "Open the vault")).toHaveAccessibleName(/^Edit shortcut/);
     expect(closed).toBe(0);
     expect(await saved(client)).toBeUndefined();
@@ -614,6 +624,9 @@ describe("the Keyboard shortcuts group", () => {
   it("filters by name, key and where the key goes", async () => {
     const screen = await open();
     const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    await search.fill("app");
+    await expect.element(screen.getByRole("heading", { name: "Application" })).toBeVisible();
+    await expect.element(keyOf(screen, "Open the vault")).not.toBeInTheDocument();
     await search.fill("vault");
     expect(screen.getByRole("button", { name: /^Edit shortcut for / }).elements()).toHaveLength(2);
     await search.fill("ctrl+shift+t");
