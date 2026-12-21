@@ -511,12 +511,14 @@
   }
 }
 
-/* Dim the terminal in an unfocused pane. */
-.terminal-host {
-  transition: opacity var(--tm-dur) var(--tm-ease);
-}
-.pane-dim .terminal-host {
-  opacity: 0.62;
+.pane-focus-edge::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  pointer-events: none;
+  border-top: var(--tm-focus-ring);
+  border-color: var(--tm-focus-border);
 }
 
 /* The percentage minimum of a nested split can leave less than one

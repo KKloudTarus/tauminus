@@ -51,7 +51,7 @@ function viewOf(id: string, value: SettingValue): SettingView {
 
 /** Each Terminal setting, a value other than its default, and the field it must change. */
 const READERS: readonly (readonly [string, SettingValue, Partial<TerminalConfig>])[] = [
-  ["terminal.font", "Fira Code", { font: "Fira Code" }],
+  ["terminal.font", "Iosevka Term", { font: "Iosevka Term" }],
   ["terminal.size", 18, { size: 18 }],
   ["terminal.lineHeight", "1.6", { lineHeight: 1.6 }],
   ["terminal.ligatures", true, { ligatures: true }],
@@ -95,7 +95,7 @@ describe("readTerminalConfig", () => {
       ["terminal.bell", "loud", {}],
       ["terminal.cursor", 3, {}],
       ["terminal.lineHeight", "3.0", {}],
-      ["terminal.font", "Comic Sans", {}],
+      ["terminal.font", "Foo, serif", {}],
       ["terminal.ligatures", "yes", {}],
     ];
     for (const [id, value, field] of table) {

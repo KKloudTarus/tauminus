@@ -77,11 +77,65 @@ function inputValue(field: { element(): Element }): string {
 const catalog = (group: string) => CATALOG.filter((e) => e.group === group);
 
 describe("the Terminal group", () => {
+  it("refreshes preview ink and paper together without replacing xterm", async () => {
+    const root = document.documentElement;
+    const previous = root.className;
+    try {
+      const screen = await open({});
+      const sample = screen.getByRole("figure", { name: /Terminal preview/ });
+      await expect.element(sample).toBeVisible();
+      const rows = sample.element().querySelector(".xterm-rows")!;
+      for (const [theme, ink, paper] of [
+        ["light", "rgb(21, 27, 33)", "rgb(255, 255, 255)"],
+        ["dark", "rgb(232, 232, 232)", "rgb(18, 18, 18)"],
+        ["light", "rgb(21, 27, 33)", "rgb(255, 255, 255)"],
+      ] as const) {
+        root.className = theme;
+        await expect.poll(() => getComputedStyle(rows).color).toBe(ink);
+        expect(getComputedStyle(sample.element()).backgroundColor).toBe(paper);
+      }
+      await screen.unmount();
+      expect(rows.isConnected).toBe(false);
+    } finally {
+      root.className = previous;
+    }
+  });
+  it("keeps a fifth font through failed discovery and updates the same inert xterm", async () => {
+    const client = { ...fakeSettings(), fonts: async () => ["Iosevka Term"] };
+    const screen = await open({ client });
+    await screen.getByRole("button", { name: "Font", exact: true }).click();
+    await screen.getByRole("option", { name: /Iosevka Term/ }).click();
+    await expect.poll(() => value(client, "terminal.font")).toBe("Iosevka Term");
+    const sample = document.querySelector(".tm-terminal-sample [inert] .xterm");
+    expect(sample).not.toBeNull();
+    const size = screen.getByRole("textbox", { name: "Size" });
+    for (const n of [17, 13]) {
+      await size.fill(String(n));
+      await userEvent.keyboard("{Enter}");
+      await expect.poll(() => value(client, "terminal.size")).toBe(n);
+      expect(document.querySelector(".tm-terminal-sample .xterm")).toBe(sample);
+    }
+    await screen.unmount();
+    await open({
+      client: {
+        ...client,
+        fonts: async () => {
+          throw new Error("unavailable");
+        },
+      },
+    });
+    await expect.poll(() => row("Font").textContent).toContain("Iosevka Term");
+    expect(row("Font").textContent).toContain("Showing JetBrains Mono");
+  });
   it("lists every setting of the group with a labelled control", async () => {
     await open({});
     for (const entry of catalog("terminal")) {
-      await vi.waitFor(() => expect(row(entry.label)).toBeTruthy());
-      const label = row(entry.label).querySelector<HTMLLabelElement>("label.tm-set-label");
+      await vi.waitFor(() =>
+        expect(document.querySelector(`[data-setting="${entry.id}"]`)).toBeTruthy(),
+      );
+      const label = document
+        .querySelector(`[data-setting="${entry.id}"]`)!
+        .querySelector<HTMLLabelElement>("label.tm-set-label");
       expect(label?.htmlFor).toBeTruthy();
       const control = document.getElementById(label?.htmlFor ?? "");
       expect(control).not.toBeNull();
@@ -98,7 +152,7 @@ describe("the Terminal group", () => {
     await vi.waitFor(() => expect(row("Bell")).toBeTruthy());
     for (const [label, text] of says) expect(row(label).textContent).toContain(text);
     // A setting that applies at once says nothing about it.
-    for (const label of ["Terminal font", "Font size", "Bell"]) {
+    for (const label of ["Font", "Size", "Bell"]) {
       expect(row(label).textContent).not.toContain("Applies");
     }
   });
@@ -106,7 +160,7 @@ describe("the Terminal group", () => {
   it("writes a font size once the edit is done, and refuses a number outside 10 to 20", async () => {
     const client = fakeSettings();
     const screen = await open({ client });
-    const size = screen.getByRole("textbox", { name: "Font size" });
+    const size = screen.getByRole("textbox", { name: "Size" });
     // Both edges of the range, and one past each.
     for (const [text, stored] of [
       ["9", 13],
@@ -127,6 +181,7 @@ describe("the Terminal group", () => {
   it("holds a scrollback until Apply and refuses a number outside 1000 to 100000", async () => {
     const client = fakeSettings();
     const screen = await open({ client });
+    await screen.getByText("Appearance and behavior").click();
     const field = screen.getByRole("textbox", { name: "Scrollback lines" });
     for (const text of ["999", "100001", "abc", "", "1e3"]) {
       await field.fill(text);
@@ -164,10 +219,10 @@ describe("the Terminal group", () => {
         onClose={() => undefined}
       />,
     );
-    await screen.getByRole("button", { name: "Terminal font" }).click();
+    await screen.getByRole("button", { name: "Font" }).click();
     await screen.getByRole("option", { name: /Fira Code/ }).click();
     await expect
-      .poll(() => row("Terminal font").textContent)
+      .poll(() => row("Font").textContent)
       .toContain("Not installed on this device. Showing JetBrains Mono.");
   });
 });
@@ -176,6 +231,7 @@ describe("the Connections group", () => {
   it("reads 'Applies after reconnecting' on every setting and holds changes until Apply", async () => {
     const client = fakeSettings();
     const screen = await open({ client, group: "connections" });
+    await screen.getByText("Connection options").click();
     await vi.waitFor(() => expect(row("Jump host")).toBeTruthy());
     for (const entry of catalog("connections")) {
       expect(row(entry.label).textContent).toContain("Applies after reconnecting");
@@ -191,6 +247,7 @@ describe("the Connections group", () => {
 
   it("stages a timeout and a keepalive that fit, at both edges", async () => {
     const screen = await open({ group: "connections" });
+    await screen.getByText("Connection options").click();
     const table: readonly (readonly [string, string])[] = [
       ["Connect timeout", "5"],
       ["Connect timeout", "120"],
@@ -206,6 +263,7 @@ describe("the Connections group", () => {
 
   it("stages nothing for a timeout or a keepalive one past either edge", async () => {
     const screen = await open({ group: "connections" });
+    await screen.getByText("Connection options").click();
     const table: readonly (readonly [string, number, number, string])[] = [
       ["Connect timeout", 5, 120, "4"],
       ["Connect timeout", 5, 120, "121"],
@@ -237,6 +295,7 @@ describe("hostile values", () => {
           : real.set(id, v),
     };
     const screen = await open({ client, group: "connections" });
+    await screen.getByText("Connection options").click();
     await screen.getByRole("textbox", { name: "Jump host" }).fill(hostile);
     await screen.getByRole("button", { name: "Apply" }).click();
     await expect
@@ -267,6 +326,7 @@ describe("hostile values", () => {
   it("does not stage a text longer than the limit", async () => {
     const client = fakeSettings();
     const screen = await open({ client, group: "connections" });
+    await screen.getByText("Connection options").click();
     await screen.getByRole("textbox", { name: "Jump host" }).fill("h".repeat(1025));
     await expect.element(screen.getByText("Use at most 1024 bytes.")).toBeVisible();
     await expect.element(screen.getByText("Not applied yet")).not.toBeInTheDocument();
@@ -359,9 +419,6 @@ describe("Host scope of the Connections group", () => {
         />,
       );
       await vi.waitFor(() => expect(row("Connect timeout")).toBeTruthy());
-      [...row("Connect timeout").querySelectorAll("button")]
-        .find((b) => b.textContent?.startsWith("Override for dev-box"))
-        ?.click();
       await vi.waitFor(() =>
         expect(screen.getByRole("textbox", { name: "Connect timeout" }).element()).toBeEnabled(),
       );
@@ -401,10 +458,6 @@ describe("Host scope of the Connections group", () => {
     await client.set("connections.timeout", 30);
     const screen = await open({ client, group: "connections", host: "h1" });
     await vi.waitFor(() => expect(row("Connect timeout")).toBeTruthy());
-    const button = [...row("Connect timeout").querySelectorAll("button")].find((b) =>
-      b.textContent?.startsWith("Override for dev-box"),
-    );
-    button?.click();
     await expect.poll(() => value(client, "connections.timeout", "h1")).toBe(30);
     await screen.getByRole("textbox", { name: "Connect timeout" }).fill("90");
     await screen.getByRole("button", { name: "Apply" }).click();
@@ -454,11 +507,12 @@ describe("scope switches", () => {
         if (event === "R") held[0]?.();
         else {
           await screen.getByRole("button", { name: "Settings scope" }).click();
-          await screen.getByRole("option", { name: /^App:/ }).click();
+          await screen.getByRole("option", { name: /^App$/ }).click();
         }
       }
       await screen.getByRole("button", { name: "Settings scope" }).click();
-      await screen.getByRole("option", { name: /^App:/ }).click();
+      await screen.getByRole("option", { name: /^App$/ }).click();
+      await screen.getByText("Appearance and behavior").click();
       // Back in App scope the row names no host and shows the App value.
       await vi.waitFor(() =>
         expect(screen.getByRole("button", { name: "Bell" }).element().textContent).toContain("Off"),
@@ -476,13 +530,14 @@ describe("scope switches", () => {
         id === "terminal.scrollback" ? Promise.reject(new Error("disk full")) : real.set(id, v),
     };
     const screen = await open({ client });
+    await screen.getByText("Appearance and behavior").click();
     await screen.getByRole("textbox", { name: "Scrollback lines" }).fill("2000");
     await screen.getByRole("button", { name: "Apply" }).click();
     await expect.element(screen.getByText("Not saved. disk full")).toBeVisible();
     await screen.getByRole("button", { name: "Settings scope" }).click();
     await screen.getByRole("option", { name: "Host: dev-box" }).click();
     await screen.getByRole("button", { name: "Settings scope" }).click();
-    await screen.getByRole("option", { name: /^App:/ }).click();
+    await screen.getByRole("option", { name: /^App$/ }).click();
     await expect.element(screen.getByText("Not saved. disk full")).toBeVisible();
     expect(inputValue(screen.getByRole("textbox", { name: "Scrollback lines" }))).toBe("2000");
   });
@@ -492,7 +547,7 @@ describe("keyboard", () => {
   it("reaches the font size by Tab from the search and sets it from the keyboard", async () => {
     const client = fakeSettings();
     const screen = await open({ client });
-    const size = screen.getByRole("textbox", { name: "Font size" });
+    const size = screen.getByRole("textbox", { name: "Size" });
     size.element().focus();
     await expect.element(size).toHaveFocus();
     await userEvent.fill(size, "16");

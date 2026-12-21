@@ -97,6 +97,7 @@ pub enum TextCheck {
     /// Empty, or a host tag: at most [`MAX_TAG_CHARS`] letters, digits,
     /// dots, dashes and underscores.
     HostTag,
+    FontFamily,
 }
 
 /// The longest host tag, in characters (spec 7.4).
@@ -108,6 +109,13 @@ impl TextCheck {
     fn run(self, text: &str) -> Result<(), &'static str> {
         match self {
             Self::Any => Ok(()),
+            Self::FontFamily => (!text.is_empty()
+                && text.trim() == text
+                && text
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " ._-+()".contains(c)))
+            .then_some(())
+            .ok_or("is not a font family"),
             Self::ProxyJump | Self::IdentityRef | Self::HostTag if text.is_empty() => Ok(()),
             Self::ProxyJump => match Hop::parse_list(text) {
                 Ok(hops) if (1..=SshTarget::MAX_JUMPS).contains(&hops.len()) => Ok(()),
@@ -941,7 +949,10 @@ pub const BUILTIN: &[Definition] = &[
     Definition {
         id: "terminal.font",
         group: "terminal",
-        kind: Kind::Choice(&["JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas"]),
+        kind: Kind::Text {
+            max: 128,
+            check: TextCheck::FontFamily,
+        },
         default: DefaultValue::Text("JetBrains Mono"),
         apply: ApplyMode::Now,
         host: false,
@@ -1606,6 +1617,21 @@ mod tests {
         assert_eq!(clipboard.apply, ApplyMode::Now);
         let font = r.get("terminal.font").unwrap();
         assert!(font.device && !font.host);
+        for name in [
+            "JetBrains Mono",
+            "Cascadia Code",
+            "Fira Code",
+            "Consolas",
+            "Iosevka Term",
+        ] {
+            assert_eq!(
+                font.kind.from_plain(font.id, name).unwrap(),
+                Value::Text(name.into())
+            );
+        }
+        for invalid in ["", " Arial", "x, serif", "x\n", &"x".repeat(129)] {
+            assert!(font.kind.from_plain(font.id, invalid).is_err());
+        }
         let groups = |g: &str| r.definitions().filter(|d| d.group == g).count();
         // Five connection settings, then the host tag's text and colour.
         assert_eq!((groups("terminal"), groups("connections")), (14, 7));
@@ -1648,10 +1674,6 @@ mod tests {
     fn every_choice_of_the_terminal_group_takes_only_its_options() {
         let r = Registry::builtin();
         let table: &[(&str, &[&str])] = &[
-            (
-                "terminal.font",
-                &["JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas"],
-            ),
             (
                 "terminal.lineHeight",
                 &["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"],

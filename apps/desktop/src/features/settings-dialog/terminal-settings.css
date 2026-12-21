@@ -1,0 +1,47 @@
+/* SPDX-FileCopyrightText: 2026 Tauminus contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+.tm-terminal-sample {
+  margin: 0;
+  overflow: auto;
+  background: var(--terminal-background);
+  padding: var(--tm-space-3);
+  border-radius: var(--tm-field-radius);
+}
+
+.tm-terminal-cursor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--tm-space-4);
+}
+
+.tm-terminal-primary .tm-set-row {
+  flex-direction: row;
+  align-items: center;
+  padding-block: var(--tm-space-2);
+  gap: var(--tm-space-2);
+}
+
+.tm-terminal-primary .tm-set-ctl {
+  min-width: 0;
+  width: auto;
+  max-width: 72%;
+}
+
+.tm-terminal-primary .tm-set-desc,
+.tm-terminal-primary .tm-set-meta:not(:has(.tm-set-warn)) {
+  display: none;
+}
+
+/* The inert xterm never gains focus, so its own focused blink cannot run. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .tm-terminal-sample [data-blink="true"] .xterm-cursor {
+    animation: tm-sample-blink 1.2s steps(2, jump-none) infinite;
+  }
+}
+
+@keyframes tm-sample-blink {
+  to {
+    opacity: 0;
+  }
+}

@@ -338,7 +338,7 @@ test("a font size chosen in Terminal settings resizes the open terminal and surv
   expect(await size()).toBe("13px");
   await settings(page).openWithShortcut();
   await settings(page).group("Terminal");
-  const field = settings(page).dialog.getByRole("textbox", { name: "Font size" });
+  const field = settings(page).dialog.getByRole("textbox", { name: "Size" });
   // A size outside 10 to 20 is refused and changes nothing.
   await field.fill("21");
   await expect(
@@ -413,11 +413,11 @@ for (const { scenario, width, name } of [
     await expect(prefs.dialog.getByRole("button", { name: "Settings scope" })).toBeInViewport({
       ratio: 1,
     });
-    await expect(pane.getByRole("button", { name: `Override for ${name}` }).first()).toBeInViewport(
-      {
-        ratio: 1,
-      },
-    );
+    const pin = pane.getByRole("button", { name: "Pin value" }).first();
+    await pin.focus();
+    await expect(pin).toBeInViewport({
+      ratio: 1,
+    });
     await prefs.tagText.focus();
     await page.keyboard.press("Tab");
     await expect(run).toBeFocused();

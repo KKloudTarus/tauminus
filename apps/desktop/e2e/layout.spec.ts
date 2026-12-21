@@ -150,7 +150,7 @@ test("desktop cursors distinguish actions, disabled commands, typing and resize"
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
-  await expectPointer(page.getByRole("button", { name: "More sidebar actions" }));
+  await expect(page.getByRole("button", { name: "More sidebar actions" })).toHaveCount(0);
   await expectPointer(page.getByRole("treeitem").first());
   await expectPointer(page.getByRole("tab").first());
   await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveCSS(
@@ -463,8 +463,7 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(focusedScreen(page)).toContainText("$");
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "264");
   const tabs = await frame(page).tabs.count();
-  await sidebar(page).getByRole("button", { name: "More sidebar actions" }).click();
-  await page.getByRole("menuitem", { name: "Reset layout" }).click();
+  await palettePage(page).runFromHeader("Reset layout");
   await expect(page.getByRole("status").filter({ hasText: "Layout reset" })).toBeVisible();
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
   await expect(frame(page).tabs).toHaveCount(tabs);
@@ -479,7 +478,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut in i
   await expect(focusedScreen(page)).toContainText("$");
   const side = (await sidebar(page).boundingBox())!;
   const settings = sidebar(page).getByRole("button", { name: "Settings" });
-  const names = ["Host tools", "Settings", "Add host", "More sidebar actions"];
+  const names = ["Host tools", "Settings", "Add host"];
   const controls = names.map((name) => sidebar(page).getByRole("button", { name, exact: true }));
   for (const box of await Promise.all(controls.map((control) => control.boundingBox()))) {
     expect(box!.x).toBeGreaterThanOrEqual(side.x);
@@ -513,25 +512,25 @@ test("names hosts as written, whatever their typeface", async ({ page }) => {
   expect(names).not.toContain("THIS COMPUTER");
 });
 
-/** A pane's frame and how far its terminal is dimmed. */
+/** A pane's frame and terminal opacity. */
 const look = (pane: Locator) =>
   pane.evaluate((element) => ({
     ring: getComputedStyle(element).boxShadow,
     opacity: getComputedStyle(element.querySelector(".terminal-host")!).opacity,
   }));
 
-test("dims the panes without focus once a tab is split, and frames none", async ({ page }) => {
+test("keeps active and inactive terminal text at full opacity in a split", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
   expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
   await page.locator("body").press("Control+Shift+D");
   await expect(frame(page).panes).toHaveCount(2);
   const other = frame(page).panes.and(page.locator('[data-focused="false"]'));
-  await expect.poll(() => look(other)).toEqual({ ring: "none", opacity: "0.62" });
+  await expect.poll(() => look(other)).toEqual({ ring: "none", opacity: "1" });
   expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
 });
 
-test("dims without a fade when motion is reduced", async ({ page }) => {
+test("avoids fades when motion is reduced", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
@@ -595,7 +594,6 @@ test.describe("on a touch screen", () => {
       "Add project on prompt",
       "More actions for prompt",
       "Add host",
-      "More sidebar actions",
       "Dismiss",
     ];
     const boxes = await Promise.all(

@@ -70,7 +70,16 @@ export const TERMINAL_READS = [
 export const SIZE_RANGE = { min: 10, max: 20 } as const;
 const SCROLLBACK_RANGE = { min: 1_000, max: 100_000 } as const;
 
-const FONTS = ["JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas"] as const;
+export function validFont(family: unknown): family is string {
+  return (
+    typeof family === "string" &&
+    family.trim() === family &&
+    /^[\p{L}\p{N} ._+()-]+$/u.test(family) &&
+    new TextEncoder().encode(family).length <= 128
+  );
+}
+
+export const FONTS = ["JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas"] as const;
 const LINE_HEIGHTS = ["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"] as const;
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -97,9 +106,10 @@ export function readTerminalConfig(views: readonly SettingView[]): TerminalConfi
     const view = views.find((v) => v.id === id);
     return view ? settingFromSpec(view.value) : undefined;
   };
+  const font = value("terminal.font");
   const d = DEFAULT_TERMINAL_CONFIG;
   return {
-    font: pick(value("terminal.font"), FONTS, d.font),
+    font: validFont(font) ? font : d.font,
     size: whole(value("terminal.size"), SIZE_RANGE.min, SIZE_RANGE.max, d.size),
     lineHeight: Number(pick(value("terminal.lineHeight"), LINE_HEIGHTS, "1.0")),
     ligatures: flag(value("terminal.ligatures"), d.ligatures),

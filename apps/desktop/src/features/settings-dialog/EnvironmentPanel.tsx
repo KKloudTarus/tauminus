@@ -26,7 +26,7 @@ import type {
 
 import { InstallDialog } from "./InstallDialog.tsx";
 import { Pill, type PillTone } from "@/design/Pill.tsx";
-import { Chip, Item, SectionHead } from "./parts.tsx";
+import { Chip, Item } from "./parts.tsx";
 
 const GROUP_LABEL: Record<string, string> = {
   os: "System",
@@ -180,7 +180,9 @@ export function EnvironmentPanel({
   host,
   label,
   notify,
+  secondary,
 }: {
+  secondary?: ReactNode;
   client: PreflightClient;
   /** Installs a runtime on the host, on the user's click. Absent, no install is offered. */
   installs?: InstallClient | undefined;
@@ -274,7 +276,9 @@ export function EnvironmentPanel({
     );
   };
 
+  const [expanded, setExpanded] = useState(false);
   const check = () => {
+    setExpanded(true);
     setChecking(true);
     // A check that stores an inventory may have ended an unknown state: ask again.
     void take(client.run(host), "Check failed.", readInterrupted).finally(() => setChecking(false));
@@ -401,27 +405,22 @@ export function EnvironmentPanel({
           checked.
         </p>
       ) : null}
-      {inventory && inventory.probes.length > 0 ? (
-        <>
-          <SectionHead
-            title={
-              <>
-                Environment{" "}
-                <EnvironmentHelp
-                  className="tm-set-info"
-                  label="About this environment"
-                  text={`What the last check found on ${label}.`}
-                />
-              </>
-            }
-          >
-            {checkedAt !== undefined ? (
-              <EnvironmentHelp text={at(checkedAt)}>
-                Checked{" "}
-                {new Date(checkedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
-              </EnvironmentHelp>
-            ) : null}
-          </SectionHead>
+      {secondary}
+      <details
+        className="tm-set-fold"
+        open={expanded}
+        onToggle={(event) => setExpanded(event.currentTarget.open)}
+      >
+        <summary>Environment</summary>
+        {inventory && inventory.probes.length > 0 && (
+          <EnvironmentHelp
+            className="tm-set-info"
+            label="About this environment"
+            text={`What the last check found on ${label}.`}
+          />
+        )}
+        {checkedAt !== undefined && <p className="tm-set-meta">Checked {at(checkedAt)}</p>}
+        {inventory && inventory.probes.length > 0 ? (
           <ul className="tm-set-items" aria-label={`Environment of ${label}`}>
             {listed.map((p) => (
               <Item
@@ -459,7 +458,7 @@ export function EnvironmentPanel({
                       {/* Herdr Core has no source to install from. Its entry stays, with the manual
                           way, whatever else the host has. */}
                       <Button size="sm" onClick={() => setInstalling("herdr-core")}>
-                        Install Herdr Core
+                        Show install steps
                       </Button>
                     </>
                   ) : undefined
@@ -478,8 +477,10 @@ export function EnvironmentPanel({
               </li>
             ) : null}
           </ul>
-        </>
-      ) : null}
+        ) : (
+          <p className="tm-set-desc">Check environment to see tools on {label}.</p>
+        )}
+      </details>
       {installs && installing ? (
         <InstallDialog
           key={`${host ?? "local"}:${installing}`}

@@ -263,6 +263,7 @@ describe("Terminal group environment", () => {
         onClose={() => undefined}
       />,
     );
+    await page.getByText("Environment", { exact: true }).click();
     // A fact kept from an earlier check names its own time in its tooltip; a fresh one does not.
     await expect.element(page.getByText("zsh", { exact: true })).toBeVisible();
     expect(tip("zsh")).toMatch(/last seen/);
@@ -300,13 +301,13 @@ function slowStatus() {
   return slow;
 }
 
-function withRuntimes(view: InventoryView, installs: InstallClient) {
+async function withRuntimes(view: InventoryView, installs: InstallClient) {
   const client: PreflightClient = {
     get: () => Promise.resolve(view),
     run: () => Promise.resolve(view),
     setDefaultShell: () => Promise.resolve(view),
   };
-  return render(
+  const screen = await render(
     <SettingsDialog
       client={fakeSettings()}
       hosts={HOSTS}
@@ -316,6 +317,8 @@ function withRuntimes(view: InventoryView, installs: InstallClient) {
       onClose={() => undefined}
     />,
   );
+  await screen.getByText("Environment", { exact: true }).click();
+  return screen;
 }
 
 /** An install client whose slot is `phase` and whose pending-check state is `unknownSinceMs`. */
@@ -353,7 +356,7 @@ describe("Terminal group install offer", () => {
     const installs = new FakeInstalls();
     await withRuntimes(runtimesView("notFound", []), installs);
     await expect.element(page.getByRole("button", { name: "Install tmux" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Install Herdr Core" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Show install steps" })).toBeVisible();
     expect(installs.calls).toHaveLength(0);
   });
 
@@ -371,12 +374,12 @@ describe("Terminal group install offer", () => {
     await expect.element(page.getByText("tmux and Herdr")).toBeVisible();
     expect(page.getByRole("button", { name: "Install tmux" }).elements()).toHaveLength(0);
     // Herdr Core keeps its entry, with the manual way, whatever tmux is.
-    await expect.element(page.getByRole("button", { name: "Install Herdr Core" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Show install steps" })).toBeVisible();
     await found.unmount();
     await withRuntimes(runtimesView("failed", []), new FakeInstalls());
     await expect.element(page.getByText("tmux and Herdr")).toBeVisible();
     expect(page.getByRole("button", { name: "Install tmux" }).elements()).toHaveLength(0);
-    expect(page.getByRole("button", { name: "Install Herdr Core" }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Show install steps" }).elements()).toHaveLength(0);
   });
 
   it("reads a click as the only start: the dialog plans, and nothing runs before Install", async () => {
@@ -406,7 +409,7 @@ describe("Terminal group install offer", () => {
       };
       const installs = new FakeInstalls();
       await withRuntimes(runtimesView(status, hasTmux ? [tmux] : []), installs);
-      await page.getByRole("button", { name: "Install Herdr Core" }).click();
+      await page.getByRole("button", { name: "Show install steps" }).click();
       await expect.element(page.getByText(/no package-manager source/)).toBeVisible();
       await expect
         .element(
@@ -431,7 +434,7 @@ describe("Terminal group install offer", () => {
     await page.getByRole("button", { name: "Install tmux", exact: true }).last().click();
     await expect.element(page.getByText(/Step 2 of 2/)).toBeVisible();
     await page.getByRole("button", { name: "Hide" }).click();
-    await page.getByRole("button", { name: "Install Herdr Core" }).click();
+    await page.getByRole("button", { name: "Show install steps" }).click();
     await expect.element(page.getByText("Install Herdr Core on This computer")).toBeVisible();
     await expect.element(page.getByText(/no package-manager source/)).toBeVisible();
     await expect.element(page.getByText(/releases\.herdr\.dev\/core\/install\.sh/)).toBeVisible();
