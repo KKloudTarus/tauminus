@@ -293,7 +293,7 @@ describe("Terminal settings in the dialog", () => {
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);
     const terminal = terminals(app)[0]?.controller;
     app.settings.open({ group: "terminal" });
-    await page.getByRole("textbox", { name: "Size", exact: true }).fill("18");
+    await page.getByRole("spinbutton", { name: "Size", exact: true }).fill("18");
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(terminal?.terminal.options.fontSize).toBe(18));
   });

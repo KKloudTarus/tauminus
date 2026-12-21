@@ -39,7 +39,7 @@ interface TerminalViewProps {
   project?: string | undefined;
   /** The tab's shown name, for paste target confirmation. */
   tab?: string | undefined;
-  /** Ctrl+wheel (Cmd+wheel on macOS) over the terminal: one font step up or down. */
+  /** Ctrl+wheel (Cmd+wheel on macOS) over the terminal: one zoom step up or down. */
   onZoom?: ((direction: -1 | 1) => void) | undefined;
 }
 
@@ -97,8 +97,8 @@ export function TerminalView({
     !(controller.spec.kind === "plain-agent" && controller.spec.hostId === null);
   const runtime = controller.spec.kind === "runtime" || controller.spec.kind === "runtime-new";
 
-  // Ctrl+wheel zooms this terminal's font. Not passive, on this terminal
-  // only, so the page never zooms and scrolling elsewhere never waits on it.
+  // Handle application zoom over the terminal before the webview can also
+  // zoom. Scrolling elsewhere never waits on this non-passive listener.
   const zoom = useEffectEvent((direction: -1 | 1) => onZoom?.(direction));
   useEffect(() => {
     const host = hostRef.current;

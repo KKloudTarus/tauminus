@@ -115,7 +115,7 @@ describe("the Terminal group", () => {
     await expect.poll(() => value(client, "terminal.font")).toBe("Iosevka Term");
     const sample = document.querySelector(".tm-terminal-sample [inert] .xterm");
     expect(sample).not.toBeNull();
-    const size = screen.getByRole("textbox", { name: "Size" });
+    const size = screen.getByRole("spinbutton", { name: "Size" });
     for (const n of [17, 13]) {
       await size.fill(String(n));
       await userEvent.keyboard("{Enter}");
@@ -147,7 +147,7 @@ describe("the Terminal group", () => {
       const control = document.getElementById(label?.htmlFor ?? "");
       expect(control).not.toBeNull();
     }
-    expect(catalog("terminal")).toHaveLength(14);
+    expect(catalog("terminal")).toHaveLength(18);
   });
 
   it("says when each setting applies", async () => {
@@ -164,10 +164,32 @@ describe("the Terminal group", () => {
     }
   });
 
+  it("uses bounded typography steps and keeps an invalid draft out of the preview", async () => {
+    const client = fakeSettings();
+    const screen = await open({ client });
+    const height = screen.getByRole("spinbutton", { name: "Line height" });
+    await expect.element(height).toBeVisible();
+    const sample = document.querySelector(".tm-terminal-sample .xterm");
+    await expect
+      .element(screen.getByRole("button", { name: "Decrease Line height" }))
+      .toHaveAttribute("aria-disabled", "true");
+    await screen.getByRole("button", { name: "Increase Line height" }).click();
+    await expect.poll(() => value(client, "terminal.lineHeight")).toBe(105);
+    await height.fill("107");
+    await expect.element(height).toHaveAttribute("aria-invalid", "true");
+    await userEvent.keyboard("{Enter}");
+    expect(await value(client, "terminal.lineHeight")).toBe(105);
+    await userEvent.keyboard("{End}");
+    await expect.poll(() => value(client, "terminal.lineHeight")).toBe(200);
+    await screen.getByRole("button", { name: "Reset Line height" }).click();
+    await expect.poll(() => value(client, "terminal.lineHeight")).toBe(100);
+    expect(document.querySelector(".tm-terminal-sample .xterm")).toBe(sample);
+  });
+
   it("writes a font size once the edit is done, and refuses a number outside 10 to 20", async () => {
     const client = fakeSettings();
     const screen = await open({ client });
-    const size = screen.getByRole("textbox", { name: "Size" });
+    const size = screen.getByRole("spinbutton", { name: "Size" });
     // Both edges of the range, and one past each.
     for (const [text, stored] of [
       ["9", 13],
@@ -550,7 +572,7 @@ describe("keyboard", () => {
   it("reaches the font size by Tab from the search and sets it from the keyboard", async () => {
     const client = fakeSettings();
     const screen = await open({ client });
-    const size = screen.getByRole("textbox", { name: "Size" });
+    const size = screen.getByRole("spinbutton", { name: "Size" });
     size.element().focus();
     await expect.element(size).toHaveFocus();
     await userEvent.fill(size, "16");

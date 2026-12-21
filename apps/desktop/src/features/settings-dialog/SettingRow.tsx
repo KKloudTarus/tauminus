@@ -5,15 +5,18 @@ import { useUiText } from "@/design/language.ts";
 import { type CSSProperties, useId, useState } from "react";
 
 import { composing, shown as onScreen } from "@/design/focus.ts";
-import { Button, Select, Switch, TextInput } from "@/design/index.ts";
+import { Button, IconButton, Select, Switch, TextInput } from "@/design/index.ts";
 import type { SelectOption } from "@/design/index.ts";
 import {
   type IdentityView,
   type SettingValue,
   type SettingView,
   settingFromSpec,
+  typographyStep,
 } from "@/ipc/index.ts";
 
+import { Minus, Plus, Undo } from "@/design/icons.tsx";
+import "./number-stepper.css";
 import { FONT_FALLBACK } from "./appearance.ts";
 import type { Entry } from "./catalog.ts";
 
@@ -127,6 +130,27 @@ export function SettingRow({
     entry.font && typeof shown === "string" && !fontAvailable(shown) ? shown : undefined;
   const control = (() => {
     const kind = view.kind;
+    const step = typographyStep(entry.id);
+    if (
+      step &&
+      kind.type === "int" &&
+      typeof shown === "number" &&
+      view.default.int !== undefined
+    ) {
+      return (
+        <NumberStepper
+          id={controlId}
+          describedBy={noteId}
+          entry={entry}
+          kind={kind}
+          value={shown}
+          initial={view.default.int}
+          step={step}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      );
+    }
     if (kind.type === "bool" && entry.id === "files.autoSave") {
       return (
         <Select
@@ -276,6 +300,111 @@ export function SettingRow({
         ) : null}
       </div>
     </div>
+  );
+}
+
+function NumberStepper({
+  id,
+  describedBy,
+  entry,
+  kind,
+  value,
+  initial,
+  step,
+  disabled,
+  onChange,
+}: {
+  id: string;
+  describedBy: string;
+  entry: Entry;
+  kind: Extract<SettingView["kind"], { type: "int" }>;
+  value: number;
+  initial: number;
+  step: number;
+  disabled: boolean;
+  onChange: (n: number) => void;
+}) {
+  const t = useUiText();
+  const [draft, setDraft] = useState<string>();
+  const { min, max } = kind;
+  const unit = entry.unit ?? "";
+  const error =
+    draft === undefined
+      ? undefined
+      : (problem(kind, draft) ??
+        (Number(draft) % step ? `${t("Step size")} ${step}${unit}` : undefined));
+  const current = draft === undefined || error ? value : Number(draft);
+  const commit = (n: number) => {
+    setDraft(undefined);
+    if (!disabled && n !== value && n >= min && n <= max) onChange(n);
+  };
+  const button = (action: "Increase" | "Decrease" | "Reset", target: number) => (
+    <IconButton
+      size="sm"
+      label={`${t(action)} ${entry.label}`}
+      icon={action === "Reset" ? <Undo /> : action === "Increase" ? <Plus /> : <Minus />}
+      disabled={disabled || target === current || target < min || target > max}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => commit(target)}
+    />
+  );
+  return (
+    <span className="tm-set-num">
+      <span className="tm-number-stepper">
+        {button("Reset", initial)}
+        <span className="tm-number-control">
+          {button("Decrease", current - step)}
+          <TextInput
+            id={id}
+            inputMode="numeric"
+            type="number"
+            min={min}
+            max={max}
+            step={step}
+            disabled={disabled}
+            aria-valuetext={current + unit}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? `${describedBy} ${id}-error` : describedBy}
+            value={draft ?? value}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setDraft(e.currentTarget.value)}
+            onBlur={(e) => {
+              if (onScreen(e.currentTarget)) commit(current);
+            }}
+            onKeyDown={(e) => {
+              if (composing(e.nativeEvent) || e.ctrlKey || e.metaKey || e.altKey) return;
+              switch (e.key) {
+                case "Enter":
+                  commit(current);
+                  break;
+                case "ArrowUp":
+                  commit(current + step);
+                  break;
+                case "ArrowDown":
+                  commit(current - step);
+                  break;
+                case "Home":
+                  commit(min);
+                  break;
+                case "End":
+                  commit(max);
+                  break;
+                default:
+                  return;
+              }
+              e.preventDefault();
+            }}
+          />
+          {unit && <span aria-hidden="true">{unit}</span>}
+          {button("Increase", current + step)}
+        </span>
+      </span>
+      {error && (
+        <span id={`${id}-error`} className="tm-set-error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
   );
 }
 

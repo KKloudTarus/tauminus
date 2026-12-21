@@ -67,7 +67,7 @@ function Preview({ config }: { config: TerminalConfig }) {
     resize();
     // xterm initializes the inactive cursor on alternate-buffer entry without focus.
     term.write(
-      "\x1b[?1049h\x1b[?25h\x1b[36mthanh@dev\x1b[0m \x1b[34m~/project\x1b[0m\r\n❯ git status\r\nOn branch main\r\n\x1b[32m✓\x1b[0m Build completed in 1.2s\r\n❯ ",
+      "\x1b[?1049h\x1b[?25h\x1b[36mthanh@dev\x1b[0m \x1b[34m~/project\x1b[0m\r\n❯ git status\r\nOn branch main\r\n\x1b[1;32m✓\x1b[0m Build completed in 1.2s\r\n❯ ",
     );
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -153,7 +153,8 @@ export function TerminalSettings({
   const secondary = !host && (
     <>
       {fold("Appearance and behavior", [
-        "lineHeight",
+        "boldWeight",
+        "scrollSpeed",
         "ligatures",
         "scrollback",
         "bell",
@@ -172,6 +173,9 @@ export function TerminalSettings({
           <div className="tm-terminal-primary">
             {primary("font", "Font")}
             {primary("size", "Size")}
+            {primary("weight", "Font weight")}
+            {primary("lineHeight", "Line height")}
+            {primary("spacing", "Character spacing")}
             <div className="tm-terminal-cursor">
               {primary("cursor", "Cursor")}
               {primary("cursorBlink", "Blink")}

@@ -207,7 +207,7 @@ for (const hasTouch of [false, true]) {
           await page.setViewportSize({ width: 1200, height: 460 });
           const dialog = settings(page).dialog;
           await dialog.getByRole("button", { name: "Check environment" }).click();
-          const count = dialog.getByRole("button", { name: "2 agents not installed" });
+          const help = dialog.getByRole("button", { name: "About this environment" });
           const pane = dialog.locator(".tm-set-main");
           const settleScroll = () =>
             page.evaluate(
@@ -216,28 +216,28 @@ for (const hasTouch of [false, true]) {
                   requestAnimationFrame(() => requestAnimationFrame(() => done())),
                 ),
             );
-          await count.focus();
+          await help.focus();
           await page.keyboard.press("Shift+Tab");
           const paneBox = (await pane.boundingBox())!;
           await page.mouse.move(paneBox.x + pointer.x, paneBox.y + paneBox.height * pointer.y);
-          const before = await count.evaluate((button) => {
+          const before = await help.evaluate((button) => {
             const scroller = button.closest<HTMLElement>(".tm-set-main")!;
             scroller.scrollTop +=
               button.getBoundingClientRect().top - scroller.getBoundingClientRect().bottom - 4;
             return scroller.scrollTop;
           });
           await settleScroll();
-          const countBox = await count.boundingBox();
-          expect(countBox!.y).toBeGreaterThan(paneBox.y + paneBox.height);
+          const helpBox = await help.boundingBox();
+          expect(helpBox!.y).toBeGreaterThan(paneBox.y + paneBox.height);
           await page.keyboard.press("Tab");
           await settleScroll();
-          await expect(count).toBeFocused();
+          await expect(help).toBeFocused();
           expect(await pane.evaluate((el) => el.scrollTop)).toBeGreaterThan(before);
           const tip = page.getByRole("tooltip");
           // Give both hover timers a chance to replace or dismiss the focused help.
           await page.waitForTimeout(550);
-          await expect(tip).toHaveText("Claude Code, Gemini CLI");
-          const anchor = (await count.boundingBox())!;
+          await expect(tip).toHaveText("What the last check found on This computer.");
+          const anchor = (await help.boundingBox())!;
           const box = (await tip.boundingBox())!;
           expect(
             Math.min(
@@ -248,7 +248,7 @@ for (const hasTouch of [false, true]) {
           await page.keyboard.press("Escape");
           await settleScroll();
           await expect(tip).toHaveCount(0);
-          await expect(count).toBeFocused();
+          await expect(help).toBeFocused();
           await expect(dialog).toBeVisible();
         });
       },
@@ -258,7 +258,7 @@ for (const hasTouch of [false, true]) {
 
 test.describe("Environment help", () => {
   test.use({ hasTouch: true });
-  test("reveals the missing agents with touch, mouse and keyboard", async ({ page }) => {
+  test("reveals environment help with touch, mouse and keyboard", async ({ page }) => {
     await page.goto("/");
     await expect(frame(page).tabs.first()).toBeVisible();
     await settings(page).open();
@@ -266,37 +266,37 @@ test.describe("Environment help", () => {
     const dialog = settings(page).dialog;
     const check = dialog.getByRole("button", { name: "Check environment" });
     await check.click();
-    const missing = dialog.getByText("2 agents not installed", { exact: true });
+    const help = dialog.getByRole("button", { name: "About this environment", exact: true });
     const tip = page.getByRole("tooltip");
     // The panel follows the settings rows: scroll to it first, as a person
     // would, since a scroll hides an open tooltip.
-    await missing.scrollIntoViewIfNeeded();
+    await help.scrollIntoViewIfNeeded();
     await page.evaluate(
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
     );
-    await missing.hover();
-    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await help.hover();
+    await expect(tip).toHaveText("What the last check found on This computer.");
     await page.keyboard.press("Escape");
-    await missing.tap();
-    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await help.tap();
+    await expect(tip).toHaveText("What the last check found on This computer.");
     await dialog.getByRole("heading", { name: "Terminal" }).click();
     await expect(tip).toHaveCount(0);
-    await missing.click();
-    await expect(tip).toHaveText("Claude Code, Gemini CLI");
+    await help.click();
+    await expect(tip).toHaveText("What the last check found on This computer.");
     await page.keyboard.press("Escape");
     await expect(tip).toHaveCount(0);
-    await expect(missing).toBeFocused();
+    await expect(help).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await page.keyboard.press("Tab");
-    await expect(missing).toBeFocused();
+    await expect(help).toBeFocused();
     expect(
-      await missing.evaluate(
+      await help.evaluate(
         (el) => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none",
       ),
     ).toBe(true);
     const openAndDismiss = async (key: "Enter" | "Space") => {
       await page.keyboard.press(key);
-      await expect(tip).toHaveText("Claude Code, Gemini CLI");
+      await expect(tip).toHaveText("What the last check found on This computer.");
       await page.keyboard.press("Escape");
       await expect(tip).toHaveCount(0);
       await page.evaluate(
@@ -305,7 +305,7 @@ test.describe("Environment help", () => {
             requestAnimationFrame(() => requestAnimationFrame(() => done())),
           ),
       );
-      await expect(missing).toBeFocused();
+      await expect(help).toBeFocused();
       await expect(dialog).toBeVisible();
     };
     await openAndDismiss("Enter");
@@ -339,7 +339,7 @@ test("a font size chosen in Terminal settings resizes the open terminal and surv
   expect(await size()).toBe("13px");
   await settings(page).open();
   await settings(page).group("Terminal");
-  const field = settings(page).dialog.getByRole("textbox", { name: "Size" });
+  const field = settings(page).dialog.getByRole("spinbutton", { name: "Size" });
   // A size outside 10 to 20 is refused and changes nothing.
   await field.fill("21");
   await expect(
@@ -454,7 +454,7 @@ test("About shows and copies the same local diagnostics without network requests
   const report = await dialog.getByLabel("Diagnostics", { exact: true }).innerText();
   expect(report).toContain("User names, addresses, paths and secrets removed.");
   await dialog.getByRole("button", { name: "Copy diagnostics" }).click();
-  await expect(dialog.getByText("Diagnostics copied.")).toBeVisible();
+  await expect(page.getByText("Diagnostics copied.")).toBeVisible();
   // Windows uses CRLF on the system clipboard. Compare the displayed lines verbatim.
   const clipboard = await page.evaluate(() => navigator.clipboard.readText());
   expect(clipboard.replaceAll("\r\n", "\n")).toBe(report);
