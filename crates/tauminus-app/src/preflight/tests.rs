@@ -3365,3 +3365,29 @@ fn no_hostile_line_ever_reaches_a_parsed_version() {
         }
     }
 }
+
+#[tokio::test]
+async fn local_agent_probe_rechecks_only_one_cli_without_replacing_saved_results() {
+    use tauminus_domain::agent_launch::AgentCli;
+    let (preflight, exec) = setup(vec![output(
+        "found\tcodex\t/usr/bin/codex\tcodex-cli 0.175.0\tyes\tno\n",
+    )]);
+    assert!(
+        preflight
+            .local_agent_probe(AgentCli::Custom)
+            .await
+            .is_none()
+    );
+    let facts = preflight.local_agent_probe(AgentCli::Codex).await.unwrap();
+    assert_eq!(facts.probes.len(), 1);
+    assert_eq!(facts.probes[0].data[0].version.as_deref(), Some("0.175.0"));
+    assert_eq!(exec.requests.lock().unwrap().len(), 1);
+    assert!(
+        preflight
+            .inventory_get(&HostRef::Local)
+            .await
+            .unwrap()
+            .probes
+            .is_empty()
+    );
+}

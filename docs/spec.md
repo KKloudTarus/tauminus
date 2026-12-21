@@ -1214,6 +1214,8 @@ runtime reports):
 
 ## 17 Activity and notifications
 
+Triggers cannot request YOLO or inherit local launch grants.
+
 - One place gathers running sessions, unread output, Needs input, errors and
   lost connections. From an event, go straight to its host, project and tab.
 - Notifications for agents (Needs input, Completed, Failed, Interrupted),
@@ -1338,6 +1340,8 @@ runtime reports):
   Terminal tools switches Snippets, Session logs and History the same way.
 
 ## 22 Settings and updates
+
+The device-local Agent CLIs selection is excluded from sync and import.
 
 ### 22.1 Access and structure
 
@@ -1534,7 +1538,7 @@ actions**; there is no "Update all".
 8. No agent gains rights by itself. Orchestration (worktrees, fan-out, workers
    an agent starts, automations) runs only on the user's action or an
    automation the user set up. A worker never gets more rights than the agent
-   that started it, and an automation always runs supervised (sections 26,
+   that started it, and an automation always enforces mandatory safeguards (sections 26,
    27, 29). Automations are deferred to #808. The clause that it never
    targets a host the prod guard protects is deferred to #814.
 9. Every action targets the right host and scope.
@@ -1557,7 +1561,7 @@ actions**; there is no "Update all".
   with a view that compares their results and diffs.
 - **The `tauminus` command:** an agent can create worktrees and start workers
   through it. A worker stays on its parent's host and project, never gets more
-  rights than its parent (never full access unless the parent has it). Each
+  rights than its parent (never YOLO). Each
   new worker receives its own session and inherits no orchestration grant.
   No limit caps how many workers run at once; #807 revisits that.
 - Starting a run with orchestration enabled authorizes it for that run and
@@ -1600,14 +1604,14 @@ actions**; there is no "Update all".
 
 ([ADR 0038](adr/0038-agents-on-guarded-hosts.md))
 
-- **Modes:** supervised (every action the agent's CLI holds for approval in its
-  supervised mode waits for the user) or full access. The mode is stored per
-  device and never synced. Full access applies to This computer only: an agent
-  on a saved host runs supervised, and the desktop refuses full access there
-  before any dialog opens
-  ([ADR 0038 amendment](adr/0038-agents-on-guarded-hosts.md#amendment-the-guard-rules-are-deferred-to-814)).
-  On This computer, full access needs the user's yes in a system dialog that
-  names the host; the web view cannot grant it.
+- **Launch policy (supersedes prior modes in sections 17, 22 and 26):** Normal
+  inherits the CLI policy for interactive starts. YOLO applies only to
+  explicitly started local processes for installed, version-checked CLIs.
+  Native consent names the computer, selected tools and consequences before
+  enabling or expanding a device-only selection. Legacy defaults grant nothing.
+  Session information reports the launch record or Unknown. Resume never
+  inherits elevated rights. Worker and unattended launches retain mandatory
+  safeguards, even for a parent with elevated rights. See ADR 0038.
 - **The prod guard covers agents** (deferred to #814; a host tagged `prod`
   starts agents like any other host). An agent runs its own tool calls on the
   host, outside the pane's input. On a guarded host:
@@ -1623,10 +1627,7 @@ actions**; there is no "Update all".
     the reason and the refused call is not replayed on reconnect;
   - an agent CLI that cannot enforce the required approvals or disable
     unsupported tools cannot run there.
-- Tauminus passes the approval settings on the command line at every start.
-  For each CLI, a test checks that an edit to the agent's own settings file
-  cannot turn approvals off; a CLI where it can is treated as having no
-  approval step.
+- For required safeguards, refuse a CLI that cannot enforce them.
 - Agent sessions get no agent forwarding, no password fill and no vault secret
   in their environment.
 - Agent CLI tokens stay in the vault. Copying a token to a host needs a
@@ -1664,8 +1665,8 @@ Deferred to #811.
   - Webhooks are checked by HMAC in constant time, with a replay window and an
     idempotency key per delivery.
   - Only listed actors can trigger a run (for example repository members).
-  - A triggered run is always supervised, never targets a guarded host, and
-    never runs in full access.
+  - A triggered run is always subject to mandatory safeguards, never targets a guarded host, and
+    never runs in YOLO.
 - Automations are separate from triggers (17): a trigger acts on terminal
   output, an automation on outside events. Deferred to #808.
 

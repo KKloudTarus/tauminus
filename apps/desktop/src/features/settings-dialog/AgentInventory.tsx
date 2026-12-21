@@ -1,6 +1,7 @@
 ﻿// SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useLocalModes } from "./LocalAgentDefault.tsx";
 import { useEffect, useState } from "react";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { AgentMark, Refresh } from "@/design/icons.tsx";
@@ -27,14 +28,17 @@ const agentNames: Record<string, string> = {
 };
 
 export function AgentInventory({
+  local,
   check,
   agents,
   online,
 }: {
+  local: boolean;
   check: AgentInventoryCheck;
   agents?: (() => Promise<AgentsClient>) | undefined;
   online: boolean;
 }) {
+  const modes = useLocalModes(local ? agents : undefined, check);
   const { inventory, error, busy, rescan } = check;
   const os = inventory?.probes.find((probe) => probe.group === "os" && probe.status === "found")
     ?.data[0]?.name;
@@ -88,6 +92,7 @@ export function AgentInventory({
           Rescan
         </Button>
       </div>
+      {modes?.header}
       {!busy && error && (
         <p role="alert" className="tm-set-error">
           {error}
@@ -131,6 +136,18 @@ export function AgentInventory({
                     {state.text}
                   </span>
                 </div>
+                {modes?.row(probe.group, name)}
+                {local && probe.group === "opencode" && item && (
+                  <details>
+                    <summary>Configure permissions</summary>
+                    <p className="tm-set-desc">
+                      Review the permission schema for OpenCode {item.version ?? "on this device"}{" "}
+                      before editing opencode.json or opencode.jsonc in your project. Choose ask,
+                      allow or deny per action where supported. Keep existing restrictions and
+                      restart OpenCode. Tauminus leaves the configuration unchanged.
+                    </p>
+                  </details>
+                )}
                 {item?.path ? (
                   <code className="tm-set-trunc" data-tip={item.path}>
                     {item.path}
@@ -153,6 +170,7 @@ export function AgentInventory({
           ))}
         </ul>
       )}
+      {modes?.footer}
     </section>
   );
 }

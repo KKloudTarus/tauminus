@@ -4093,6 +4093,14 @@ pub trait AgentInventory: Send + Sync + 'static {
         host: &'a HostRef,
         cli: tauminus_domain::agent_launch::AgentCli,
     ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>>;
+    /// Revalidate the exact installed CLI and device grant at launch time.
+    fn yolo_allowed<'a>(
+        &'a self,
+        _cli: tauminus_domain::agent_launch::AgentCli,
+        _found: &'a FoundAgent,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
     /// Checks this one agent on the host again and stores the result.
     fn refresh<'a>(
         &'a self,
