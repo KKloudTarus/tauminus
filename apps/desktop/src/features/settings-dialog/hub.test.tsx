@@ -279,6 +279,22 @@ describe("SettingsHub.zoomApplication", () => {
     expect((await settings.list()).find((v) => v.id === "terminal.size")?.value.int).toBe(19);
   });
 
+  it("reports a webview refusal and retries without CSS double scaling", async () => {
+    const settings = fakeSettings();
+    const root = document.createElement("div");
+    const failed = vi.fn();
+    const setZoom = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValue(undefined);
+    const hub = new SettingsHub({ ...settings, setZoom }, root, () => {}, undefined, failed);
+    await hub.load();
+    await expect.poll(() => failed.mock.calls.length).toBe(1);
+    hub.take(await settings.list());
+    await expect.poll(() => setZoom.mock.calls.length).toBe(2);
+    expect(root.style.zoom).toBe("");
+  });
+
   it("serializes repeated keys and stops at 50 percent", async () => {
     const settings = fakeSettings();
     await settings.set("appearance.zoom", 70);

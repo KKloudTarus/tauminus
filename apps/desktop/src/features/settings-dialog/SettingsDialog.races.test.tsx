@@ -6,6 +6,7 @@ import { render } from "vitest-browser-react";
 
 import "@/design/tokens.css";
 import "@/design/primitives.css";
+import { FakeInventory } from "@/ipc/fake-preflight.ts";
 import { BUILTIN_DEFINITIONS, fakeSettings } from "@/ipc/fake-settings.ts";
 import { SessionCommandError, type SettingsClient, settingFromSpec } from "@/ipc/index.ts";
 
@@ -398,6 +399,32 @@ describe("a host that is not saved", () => {
     await screen.getByRole("option", { name: "Dark" }).click();
     await expect.poll(() => value(real, "appearance.theme")).toBe("dark");
     expect(override).not.toHaveBeenCalled();
+  });
+
+  it("does not load local agents or launch permissions after losing the selected host", async () => {
+    const client = fakeSettings();
+    const preflight = new FakeInventory();
+    const read = vi.spyOn(preflight, "get");
+    const dialog = (hosts: typeof HOSTS) => (
+      <SettingsDialog
+        client={client}
+        hosts={hosts}
+        host="h1"
+        group="agents"
+        preflight={preflight}
+        onClose={() => undefined}
+      />
+    );
+    const screen = await render(dialog(HOSTS));
+    const inventory = screen.getByRole("region", { name: "Agent CLIs" });
+    await expect.element(inventory).toBeVisible();
+    await screen.rerender(dialog([]));
+    await expect
+      .element(screen.getByText("The host you asked for is no longer saved. Showing App settings."))
+      .toBeVisible();
+    await expect.element(screen.getByText("Session behavior")).toBeVisible();
+    await expect.element(inventory).not.toBeInTheDocument();
+    expect(read).not.toHaveBeenCalledWith(null);
   });
 
   it("falls back to App when the host is removed while the dialog is open", async () => {
