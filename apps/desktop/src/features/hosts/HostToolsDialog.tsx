@@ -51,6 +51,7 @@ import { InfoTip } from "@/features/settings-dialog/parts.tsx";
 import { hostPort } from "./add-host.ts";
 import { connectionState, hostAxes } from "./host-axes.ts";
 import { connectionOf, knownText, observedAt, runtimeFix } from "./host-status.ts";
+import { groupPaths } from "./host-edit.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
 
@@ -267,7 +268,7 @@ export function HostToolsDialog({
         : undefined,
   );
   // The group the group form edits; null makes a new one.
-  const [groupId] = useState(initialGroup ?? null);
+  const [groupId, setGroupId] = useState(initialGroup ?? null);
   const titleId = useId();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const snippets = useSyncExternalStore(shell.snippets?.subscribe ?? noSubscribe, () =>
@@ -378,7 +379,11 @@ export function HostToolsDialog({
   const page = useRef<HTMLElement>(null);
   const itemBack = useRef<(() => void) | null>(null);
   const editor = useEditorRun();
-  const startEditing = (kind: "add" | "edit") => {
+  const editGroup = (id: string | null) => {
+    setGroupId(id);
+    startEditing("group");
+  };
+  const startEditing = (kind: "add" | "edit" | "group") => {
     editor.next();
     setEditing(kind);
   };
@@ -808,6 +813,33 @@ export function HostToolsDialog({
                       </button>
                     )}
                   </div>
+                  <section className="tm-ht-groups" aria-label="Groups">
+                    <div className="tm-ht-head">
+                      <h3>Groups</h3>
+                      <button
+                        type="button"
+                        className="tm-btn"
+                        disabled={targetPending}
+                        onClick={() => editGroup(null)}
+                      >
+                        <Plus aria-hidden="true" /> New group
+                      </button>
+                    </div>
+                    {groupPaths(view.groups).map(({ id, path }) => (
+                      <div className="tm-ht-head" key={id}>
+                        <div>{path}</div>
+                        <button
+                          className="tm-btn"
+                          type="button"
+                          disabled={targetPending}
+                          aria-label={`Edit group ${path}`}
+                          onClick={() => editGroup(id)}
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    ))}
+                  </section>
                   {!missing && (!host || host.protocol === "ssh") && <h3>Access</h3>}
                   {!missing && host?.protocol === "ssh" ? (
                     <GuardHelperSection

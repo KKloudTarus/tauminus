@@ -156,6 +156,11 @@
 .tm-ht-page > .tm-btn {
   align-self: flex-start;
 }
+.tm-ht-groups {
+  display: grid;
+  gap: var(--tm-space-2);
+  margin-block: var(--tm-space-4);
+}
 .tm-ht-head {
   display: flex;
   flex-wrap: wrap;

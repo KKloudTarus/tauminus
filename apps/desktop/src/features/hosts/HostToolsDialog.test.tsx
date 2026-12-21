@@ -99,7 +99,7 @@ async function chooseTarget(scope: Locator, label: string) {
 }
 
 /** Where Host tools opens: a host's edit form, or a group's form by name (`null` for a new one). */
-type At = { host: string } | { group: string | null };
+type At = { host: string } | { group: string | null } | { section: "Hosts" };
 
 /**
  * Host tools over `client`, opened at `at`. `snippets` is a loaded library;
@@ -1391,7 +1391,9 @@ describe("Host tools group form", () => {
   it("edits a group that holds no host", async () => {
     const client = fakeHosts();
     await client.saveGroup({ name: "staging", settings: {} });
-    const { screen, groups, left } = await open(client, { group: "staging" });
+    const { screen, groups, left } = await open(client, { section: "Hosts" });
+    await expect.element(screen.getByRole("button", { name: "New group" })).toBeVisible();
+    await screen.getByRole("button", { name: "Edit group staging" }).click();
     await expect.element(screen.getByRole("heading", { name: "Edit group staging" })).toBeVisible();
     await expect.element(screen.getByRole("textbox", { name: "Name" })).toHaveValue("staging");
     await screen.getByRole("textbox", { name: "Name" }).fill("stage");
