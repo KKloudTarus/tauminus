@@ -108,7 +108,8 @@ export function SettingRow({
 }: RowProps) {
   const t = useUiText();
   const controlId = useId();
-  const noteId = useId();
+  const metaId = useId();
+  const storageId = useId();
   if (!view) {
     return (
       <div className="tm-set-row">
@@ -128,6 +129,12 @@ export function SettingRow({
   const disabled = Boolean(lockReason);
   const missing =
     entry.font && typeof shown === "string" && !fontAvailable(shown) ? shown : undefined;
+  const onHost = host && view.storedOnHost;
+  const showStorage = onHost || entry.id === "agents.defaultRuntime";
+  const storage = t(
+    onHost ? "Stored on the host" : view.device || view.localOnly ? "This device only" : "Syncs",
+  );
+  const noteId = showStorage ? metaId : `${storageId} ${metaId}`;
   const control = (() => {
     const kind = view.kind;
     const step = typographyStep(entry.id);
@@ -235,26 +242,27 @@ export function SettingRow({
   return (
     <div className="tm-set-row" data-setting={entry.id}>
       <div className="tm-set-text">
-        <label htmlFor={controlId} className="tm-set-label">
+        <label htmlFor={controlId} className="tm-set-label" data-tip={storage}>
           {entry.label}
         </label>
-        <p id={noteId} className="tm-set-meta">
-          {host && !inherited && <span className="tm-set-over">Custom</span>}
+        {!showStorage && (
+          <span hidden id={storageId}>
+            {storage}
+          </span>
+        )}
+        <p id={metaId} className="tm-set-meta">
+          {host && !inherited && (
+            <span className="tm-set-over" data-tip={`${t("App")}: ${valueLabel}`}>
+              Custom
+            </span>
+          )}
           {host && (
             <span className="tm-sr">
               {inherited ? "Inherited from App" : "Host override"}. App value {valueLabel}
             </span>
           )}
           {lockReason && <span aria-hidden="true">{lockReason}</span>}
-          <span>
-            {t(
-              host && view.storedOnHost
-                ? "Stored on the host"
-                : view.device || view.localOnly
-                  ? "This device only"
-                  : "Syncs",
-            )}
-          </span>
+          {showStorage && <span>{storage}</span>}
           {effect ? <span>{t(effect)}</span> : null}
           {pending !== undefined ? <span>Not applied yet</span> : null}
           {missing ? (
@@ -263,21 +271,10 @@ export function SettingRow({
             </span>
           ) : null}
         </p>
-        <p className="tm-set-desc" data-tip={entry.description}>
-          {entry.description}
-        </p>
-        {error ? (
-          <p className="tm-set-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </div>
-      <div className="tm-set-ctl">
-        {control}
         {host ? (
           inherited ? (
             <Button
-              className="tm-set-pin"
+              className="tm-set-link tm-set-pin"
               size="sm"
               variant="ghost"
               disabled={disabled || pending !== undefined}
@@ -288,6 +285,7 @@ export function SettingRow({
             </Button>
           ) : (
             <Button
+              className="tm-set-link"
               size="sm"
               variant="ghost"
               disabled={disabled}
@@ -298,7 +296,16 @@ export function SettingRow({
             </Button>
           )
         ) : null}
+        <p className="tm-set-desc" data-tip={entry.description}>
+          {entry.description}
+        </p>
+        {error ? (
+          <p className="tm-set-error" role="alert">
+            {error}
+          </p>
+        ) : null}
       </div>
+      <div className="tm-set-ctl">{control}</div>
     </div>
   );
 }

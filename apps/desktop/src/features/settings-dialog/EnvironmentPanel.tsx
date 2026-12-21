@@ -18,7 +18,7 @@ import type {
 
 import { InstallDialog } from "./InstallDialog.tsx";
 import { Pill, type PillTone } from "@/design/Pill.tsx";
-import { Chip, Item } from "./parts.tsx";
+import { Chip, Item, SectionHead } from "./parts.tsx";
 
 const GROUP_LABEL: Record<string, string> = {
   os: "System",
@@ -295,44 +295,37 @@ export function EnvironmentPanel({
     <div className="tm-set-env">
       <div className="tm-set-row">
         <div className="tm-set-text">
-          <div className="tm-shell-label">
-            <span className="tm-set-label" id="tm-env-shell">
-              Default shell
-            </span>
-            {!usable ? (
-              <EnvironmentHelp
-                className="tm-set-info"
-                label="About checking the environment"
-                text={
-                  choices.length > 0
-                    ? "The last check failed. Check again to change the default."
-                    : "No shell found yet. Check the environment first."
-                }
-              />
-            ) : null}
-          </div>
-          <p className="tm-set-desc">Shell for new terminals on {label}.</p>
-          <p className="tm-set-meta">
-            {inventory?.defaultShell ? (
-              <span>Chosen</span>
-            ) : (
-              login && !localWindows && <span>Login shell</span>
-            )}
-            <span>This device only</span>
-            {usable && current ? (
-              <EnvironmentHelp className="tm-env-path" text={current}>
-                <code>{current}</code>
-              </EnvironmentHelp>
-            ) : null}
-            {inventory && inventory.probes.length === 0 ? (
-              <span>{online ? "Not checked yet." : connect}</span>
-            ) : null}
-            {inventory && inventory.probes.length > 0 && !inventory.tmuxControl.enabled ? (
-              <EnvironmentHelp text={inventory.tmuxControl.reason}>
-                {inventory.tmuxControl.needsUpdate ? "tmux needs an update" : "tmux tabs are off"}
-              </EnvironmentHelp>
-            ) : null}
+          <span className="tm-set-label" id="tm-env-shell">
+            Default shell
+          </span>
+          <p className="tm-set-desc">
+            {usable
+              ? "Used for new terminals."
+              : !online
+                ? connect
+                : shells?.status === "failed"
+                  ? "The last check failed. Check again to change the default."
+                  : "Check which shells are available."}
           </p>
+          {usable && (
+            <p className="tm-set-meta">
+              {inventory?.defaultShell ? (
+                <span>Chosen</span>
+              ) : (
+                login && !localWindows && <span>Login shell</span>
+              )}
+              {current && (
+                <EnvironmentHelp className="tm-env-path" text={current}>
+                  <code>{current}</code>
+                </EnvironmentHelp>
+              )}
+              {inventory && !inventory.tmuxControl.enabled && (
+                <EnvironmentHelp text={inventory.tmuxControl.reason}>
+                  {inventory.tmuxControl.needsUpdate ? "tmux needs an update" : "tmux tabs are off"}
+                </EnvironmentHelp>
+              )}
+            </p>
+          )}
         </div>
         <div className="tm-set-ctl">
           {usable || (localWindows && inventory?.defaultShell) ? (
@@ -394,14 +387,30 @@ export function EnvironmentPanel({
         onToggle={(event) => setExpanded(event.currentTarget.open)}
       >
         <summary>Environment</summary>
-        {inventory && inventory.probes.length > 0 && (
-          <EnvironmentHelp
-            className="tm-set-info"
-            label="About this environment"
-            text={`What the last check found on ${label}.`}
-          />
+        {listed.length > 0 && (
+          <SectionHead
+            title={
+              <>
+                {label}{" "}
+                <EnvironmentHelp
+                  className="tm-set-info"
+                  label="About this environment"
+                  text={`What the last check found on ${label}.`}
+                />
+              </>
+            }
+          >
+            {checkedAt !== undefined && (
+              <time dateTime={new Date(checkedAt).toISOString()} title={at(checkedAt)}>
+                Checked{" "}
+                {new Date(checkedAt).toLocaleTimeString([], {
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}
+              </time>
+            )}
+          </SectionHead>
         )}
-        {checkedAt !== undefined && <p className="tm-set-meta">Checked {at(checkedAt)}</p>}
         {listed.length > 0 ? (
           <ul className="tm-set-items" aria-label={`Environment of ${label}`}>
             {listed.map((p) => (
@@ -453,11 +462,11 @@ export function EnvironmentPanel({
               />
             ))}
           </ul>
-        ) : (
+        ) : online ? (
           <p className="tm-set-desc">
-            {online ? "Check environment to see tools on " + label + "." : connect}
+            Choose Check environment above to see the shells and tools available on {label}.
           </p>
-        )}
+        ) : null}
       </details>
       {installs && installing ? (
         <InstallDialog

@@ -471,7 +471,7 @@ describe("Host scope of the Connections group", () => {
   it("explains in App scope how to reach the host actions", async () => {
     const screen = await open({ group: "connections" });
     await expect
-      .element(screen.getByText(/^Pick a host in Scope to override these for one host/u))
+      .element(screen.getByText(/^Select a host in Scope to change its connection settings/u))
       .toBeVisible();
     await expect
       .element(screen.getByRole("button", { name: "Run preflight again" }))

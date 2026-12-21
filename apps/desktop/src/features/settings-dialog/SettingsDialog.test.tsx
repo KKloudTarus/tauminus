@@ -240,10 +240,12 @@ describe("SettingsDialog structure", () => {
     const theme = screen.getByText("Theme").element().closest(".tm-set-row");
     // App scope names no source, and an instant setting says nothing about when it applies.
     expect(theme?.textContent).not.toContain("Default");
-    expect(theme?.textContent).toContain("Syncs");
+    expect(theme?.querySelector("label")?.dataset["tip"]).toBe("Syncs");
+    expect(theme?.querySelector(".tm-set-meta")?.textContent).toBe("");
     expect(theme?.textContent).not.toContain("Applies");
     const font = screen.getByText("Interface font").element().closest(".tm-set-row");
-    expect(font?.textContent).toContain("This device only");
+    expect(font?.querySelector("label")?.dataset["tip"]).toBe("This device only");
+    expect(font?.querySelector(".tm-set-meta")?.textContent).toBe("");
     await screen.getByRole("button", { name: "Workspace & navigation" }).click();
     const launch = screen.getByText("On launch").element().closest(".tm-set-row");
     expect(launch?.textContent).toContain("Applies after restarting Tauminus");
@@ -1071,13 +1073,14 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
   // A custom command has no check, so its status source shows before any.
   const clis = screen.getByRole("region", { name: "Agent CLIs" });
-  const custom = clis.getByText("Status from process presence");
-  await expect.element(custom).toBeVisible();
-  // The long reason sits in the source's tooltip.
-  expect(custom.element().getAttribute("data-tip")).toBe("fixture status note");
-  // So has a built-in agent the host has not been checked for.
-  await expect.element(clis.getByText("Status from hook events")).toBeVisible();
-  await expect.element(clis.getByText("Status from the terminal screen")).toBeVisible();
+  const tip = (name: string) =>
+    clis.getByText(name, { exact: true }).element().getAttribute("data-tip");
+  await expect
+    .poll(() => tip("Custom command"))
+    .toBe("Status from process presence. fixture status note");
+  expect(tip("Claude Code")).toBe("Status from hook events");
+  expect(tip("Codex")).toBe("Status from the terminal screen");
+  expect(clis.getByText(/^Status from/u).query()).toBeNull();
   await expect.element(screen.getByRole("switch", { name: "YOLO" })).not.toBeInTheDocument();
   // Nothing to say about restore or hooks: no empty sections.
   expect(screen.getByRole("region", { name: "Attach and restore" }).query()).toBeNull();
@@ -1088,7 +1091,7 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
   await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
   // A scan that finds nothing leaves the source the agent is known to have.
-  await expect.element(clis.getByText("Status from the terminal screen")).toBeVisible();
+  expect(tip("Codex")).toBe("Status from the terminal screen");
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {

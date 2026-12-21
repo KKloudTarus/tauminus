@@ -4,7 +4,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Button } from "@/design/index.ts";
-import { Cancelled, CheckCircle, NotInstalled, Offline, UpdateAvailable } from "@/design/icons.tsx";
+import {
+  Cancelled,
+  CheckCircle,
+  NotInstalled,
+  Offline,
+  Refresh,
+  UpdateAvailable,
+} from "@/design/icons.tsx";
 import { isBusy } from "@/features/settings-dialog/write.ts";
 import { InstallDialog } from "@/features/settings-dialog/InstallDialog.tsx";
 import type { HostChoice } from "@/features/settings-dialog/SettingsDialog.tsx";
@@ -120,9 +127,7 @@ export function HostDependenciesSection({ client, installs, hosts, scope }: Prop
   const host = scope === undefined ? local : hosts.find((h) => h.id === scope);
   return (
     <section className="tm-set-upd-section" aria-label="Host dependencies">
-      <div className="tm-set-subhead">
-        <h3 className="tm-set-gh">Tools on {host?.name ?? "unavailable host"}</h3>
-      </div>
+      {!host && <p className="tm-set-note">Host unavailable</p>}
       {host &&
         (host.ssh === false ? (
           <p className="tm-set-note">Dependency checks require an SSH host or This computer.</p>
@@ -276,8 +281,14 @@ function HostInventory({
   return (
     <>
       <div className="tm-set-subhead">
-        <span className="tm-set-inline-label">
+        <h3 className="tm-set-gh">{host === null ? "Dependencies · This computer" : "Runtime"}</h3>
+        <span className="tm-set-inline-label flex-wrap">
+          {checked !== null && !checking ? <span>Checked {checkedAt(checked)}</span> : null}
+          {online && checked === null && unchecked && !checking && !checkFailed ? (
+            <span>Not checked</span>
+          ) : null}
           <Button
+            icon={<Refresh />}
             size="sm"
             busy={checking}
             disabled={busy || !online}
@@ -286,7 +297,6 @@ function HostInventory({
           >
             {checking ? "Checking…" : "Check dependencies"}
           </Button>
-          {checked !== null && !checking ? <span>Checked {checkedAt(checked)}</span> : null}
         </span>
         {slot && installs ? (
           <Button size="sm" onClick={() => setDialog(slot)}>
@@ -300,8 +310,6 @@ function HostInventory({
             ? "Connect to " + name + " to check installed runtimes and agent CLIs."
             : "Host is offline"}
         </p>
-      ) : unchecked && !checking && !checkFailed ? (
-        <p className="tm-set-note">Not checked</p>
       ) : null}
       {error ? (
         <p role="alert">
@@ -312,12 +320,12 @@ function HostInventory({
       {(online || checked !== null) && (
         <>
           <DependencyList
-            title="Terminal tools"
+            title={null}
             rows={rows.filter((row) => row.id === "tmux" || row.id === "herdr")}
             render={renderRow}
           />
           <DependencyList
-            title={`Agent CLIs on ${name}`}
+            title="Agent CLIs"
             rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
             render={renderRow}
           />

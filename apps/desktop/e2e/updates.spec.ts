@@ -113,7 +113,7 @@ test("says nothing at start without a new version, and opens Settings when asked
 
   const dialog = page.getByRole("dialog", { name: "Settings" });
   const section = dialog.getByRole("region", { name: "Application update" });
-  await expect(section).toContainText("Up to date.");
+  await expect(section).toContainText("· Up to date");
   await expect(section).toContainText("Tauminus 1.4.0");
   await dialog.getByRole("button", { name: "Close" }).click();
 
@@ -152,7 +152,7 @@ test("shows Offline and Failed as distinct states with Retry", async ({ page }) 
 
   await page.evaluate(() => window.localStorage.removeItem("e2e.tauminus.update"));
   await section.getByRole("button", { name: "Retry" }).click();
-  await expect(section).toContainText("Up to date.");
+  await expect(section).toContainText("· Up to date");
 });
 
 test("updates the selected host through Settings and leaves the app update pending", async ({

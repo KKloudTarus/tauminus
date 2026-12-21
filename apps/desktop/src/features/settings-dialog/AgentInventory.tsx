@@ -132,7 +132,7 @@ export function AgentInventory({
                 <span className="tm-set-agent-summary">
                   <span className="tm-set-agent-name">
                     <AgentIcon agent={name} fallback={<AgentMark />} />
-                    <strong>{name}</strong>
+                    <strong data-tip={source && sourceTip(source)}>{name}</strong>
                     {item?.version ? (
                       <span className="tm-set-desc">
                         {item.version.replace(/^[A-Za-z-]+\s+/u, "")}
@@ -164,7 +164,6 @@ export function AgentInventory({
                               : "Sign-in unknown"}
                         </p>
                       )}
-                      {source && <SourceLine source={source} />}
                       {local && probe.group === "opencode" && item && (
                         <details>
                           <summary>Configure permissions</summary>
@@ -179,10 +178,7 @@ export function AgentInventory({
                       )}
                     </details>
                   ) : (
-                    <>
-                      {summary}
-                      {source && <SourceLine source={source} />}
-                    </>
+                    summary
                   )}
                 </li>
               );
@@ -192,10 +188,9 @@ export function AgentInventory({
                 <div>
                   <span className="tm-set-agent-name">
                     <AgentIcon agent={row.name} fallback={<AgentMark />} />
-                    <strong>{row.name}</strong>
+                    <strong data-tip={sourceTip(row)}>{row.name}</strong>
                   </span>
                 </div>
-                <SourceLine source={row} />
               </li>
             ))}
           </ul>
@@ -217,12 +212,7 @@ export function AgentInventory({
   );
 }
 
-/** Where an agent's status comes from, known with or without a check; the
- * reason stays in the tooltip. */
-function SourceLine({ source }: { source: Capability }) {
-  return (
-    <p className="tm-set-desc" data-tip={source.statusNote ?? undefined}>
-      Status from {SOURCE_LABEL[source.status]}
-    </p>
-  );
+function sourceTip(source: Capability) {
+  const label = "Status from " + SOURCE_LABEL[source.status];
+  return source.statusNote ? label + ". " + source.statusNote : label;
 }

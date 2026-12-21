@@ -322,7 +322,12 @@ test("the Terminal group checks This computer and chooses its default shell", as
   await settings(page).open();
   await settings(page).group("Terminal");
   const dialog = settings(page).dialog;
-  await expect(dialog.getByText("Not checked yet.")).toBeVisible();
+  await expect(dialog.getByText("Check which shells are available.")).toBeVisible();
+  await dialog.getByText("Appearance and behavior", { exact: true }).click();
+  const row = dialog.locator('[data-setting="terminal.scrollback"]');
+  await expect(row.locator("label")).toHaveAttribute("data-tip", "Syncs");
+  await expect(row.locator(".tm-set-meta")).toHaveText("Applies after Apply");
+  await expect(row.locator(".tm-set-meta")).not.toHaveCSS("margin-left", "0px");
   await dialog.getByRole("button", { name: "Check environment" }).click();
   await expect(dialog.getByText("Shells", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: /Default shell/ }).click();

@@ -9,18 +9,8 @@
   border-radius: var(--tm-field-radius);
 }
 
-.tm-shell-label {
-  display: flex;
-  align-items: center;
-  gap: var(--tm-space-2);
-}
-
-.tm-shell-label .tm-set-info {
-  display: inline-grid;
-  place-items: center;
-}
-
-.tm-set-env .tm-set-meta {
+.tm-set-env > .tm-set-row > .tm-set-text > .tm-set-meta,
+.tm-set-env > .tm-set-fold > .tm-set-meta {
   margin-inline-start: 0;
 }
 

@@ -113,7 +113,7 @@ describe("Host dependencies in Settings", () => {
         <HostDependenciesSection client={new FakeHostDependencies()} hosts={hosts} />
       </div>,
     );
-    await expect.element(page.getByText("Tools on This computer")).toBeVisible();
+    await expect.element(page.getByText("Dependencies · This computer")).toBeVisible();
     expect(button("Dependency host").query()).toBeNull();
   });
 

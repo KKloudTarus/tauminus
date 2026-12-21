@@ -844,7 +844,7 @@ export function SettingsDialog({
     ).find((el) => el.dataset["setting"] === focusSetting.current);
     const details = field?.closest("details");
     if (details) details.open = true;
-    field?.querySelector<HTMLElement>("button,input")?.focus();
+    field?.querySelector("label")?.control?.focus();
     focusSetting.current = undefined;
   }, [views, searching]);
   const goto = (g: GroupId, setting?: string) => {
@@ -1160,7 +1160,7 @@ export function SettingsDialog({
             ) : (
               <div className="tm-set-rows">{primary.map(row)}</div>
             )}
-            {fold}
+            {group !== "agents" && fold}
           </>
         )}
         {/* As the reference: the settings first, then the vault, keys and sync. */}
@@ -1203,6 +1203,7 @@ export function SettingsDialog({
             )}
           </>
         )}
+        {group === "agents" && listed.length > 0 && fold}
         {group === "notifications" && historyShell?.triggers && (
           <details className="tm-set-fold" key={askKey} open={highlightDirty || undefined}>
             <summary>Highlights</summary>
@@ -1272,8 +1273,7 @@ export function SettingsDialog({
             </>
           ) : (
             <p className="tm-set-desc tm-set-block">
-              Pick a host in Scope to override these for one host, re-run its preflight or open it
-              in Host tools.
+              Select a host in Scope to change its connection settings.
             </p>
           )
         ) : null}

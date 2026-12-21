@@ -41,9 +41,8 @@ describe("AppUpdateSection", () => {
     await expect.element(screen.getByText("Not checked this session")).toBeVisible();
 
     await screen.getByRole("button", { name: "Check for updates" }).click();
-    await expect.element(screen.getByText("Up to date.")).toBeVisible();
-    const matches = screen.getByText("Tauminus 1.2.3").elements();
-    expect(matches.length).toBe(1);
+    await expect.element(screen.getByText("Tauminus 1.2.3 · Up to date")).toBeVisible();
+    expect(screen.getByText("Installed").query()).toBeNull();
   });
 
   it("stops at Ready to restart after download and never restarts on its own", async () => {
@@ -253,7 +252,7 @@ describe("AppUpdateSection", () => {
 
     mode = "ok";
     await screen.getByRole("button", { name: "Retry" }).click();
-    await expect.element(screen.getByText("Up to date.")).toBeVisible();
+    await expect.element(screen.getByText("Tauminus 0.14.0 · Up to date")).toBeVisible();
   });
 
   it("shows Offline on download connection failure and retries Download without re-checking", async () => {

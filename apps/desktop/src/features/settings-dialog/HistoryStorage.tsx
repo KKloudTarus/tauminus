@@ -12,7 +12,7 @@ import type { CommandOutputsClient, OutputUsageSpec } from "@/ipc/index.ts";
 
 type Scope = "tab" | "host" | "all";
 const labels = {
-  tab: "This tab",
+  tab: "Current tab",
   host: "Local shell",
   all: "Everything on this computer",
 } as const;
@@ -151,6 +151,7 @@ export function HistoryStorage({
           />
         </Dialog>
       )}
+      <h3 className="tm-set-gh">{host ? "Session logs · " + label : "Storage and export"}</h3>
       <section aria-label="History storage" className="tm-set-rows">
         {location && (
           <div className="tm-set-row">
@@ -178,8 +179,7 @@ export function HistoryStorage({
             <div className="tm-set-text">
               <span className="tm-set-label">Export</span>
               <p className="tm-set-desc">
-                One session log at a time from {label}. Secrets typed at sign-in prompts are never
-                recorded.
+                {host ? "Session logs for " + label : "Local session logs"}
               </p>
             </div>
             <Button
@@ -201,24 +201,22 @@ export function HistoryStorage({
           <div className="tm-set-inline">
             <span className="tm-set-label">Delete history</span>
             {origin.host !== null ? (
-              <span>{label}</span>
+              <span className="tm-set-desc">{label} only</span>
             ) : (
-              <>
-                <span className="tm-set-desc">Scope</span>
-                <Select
-                  aria-label="Delete scope"
-                  className="tm-set-delete-scope"
-                  value={scope}
-                  disabled={busy || !!confirmation}
-                  options={(["tab", "host", "all"] as const).map((item) => ({
-                    value: item,
-                    label: labels[item],
-                  }))}
-                  onChange={(next) => {
-                    if (next === "tab" || next === "host" || next === "all") setScope(next);
-                  }}
-                />
-              </>
+              <Select
+                aria-label="Delete scope"
+                className="tm-set-delete-scope"
+                value={scope}
+                disabled={busy || !!confirmation}
+                options={(["tab", "host", "all"] as const).map((item) => ({
+                  value: item,
+                  label:
+                    item === "tab" && origin.tab ? labels.tab + " · " + origin.tab : labels[item],
+                }))}
+                onChange={(next) => {
+                  if (next === "tab" || next === "host" || next === "all") setScope(next);
+                }}
+              />
             )}
           </div>
           {!confirmation && (

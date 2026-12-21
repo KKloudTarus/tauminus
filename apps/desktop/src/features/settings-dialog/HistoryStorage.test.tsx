@@ -37,6 +37,8 @@ it("explains retained incomplete recordings and requires confirmation to include
   });
   try {
     await render(<HistoryStorage shell={shell} />);
+    await expect.element(page.getByRole("heading", { name: "Storage and export" })).toBeVisible();
+    await expect.element(page.getByText("Local session logs")).toBeVisible();
     const clear = page.getByRole("button", { name: "Delete all full output..." });
     await expect.element(clear).toBeDisabled();
     const output = page.getByRole("region", { name: "Full output storage" });
@@ -44,6 +46,7 @@ it("explains retained incomplete recordings and requires confirmation to include
     await expect.element(output.getByText(/^This computer/)).toBeVisible();
     await expect.element(clear).toHaveAccessibleDescription("No full output is stored");
     const scope = page.getByRole("button", { name: "Delete scope" });
+    await expect.element(scope).toHaveTextContent("Current tab");
     const choose = async (label: string) => {
       await scope.click();
       await page.getByRole("option", { name: label }).click();
@@ -93,6 +96,9 @@ it("keeps deletion on Lab with no tab, local, or all-device choice", async () =>
       .spyOn(shell.hostActions, "focusedHost")
       .mockReturnValue(shell.hosts.getSnapshot().view.hosts.find((h) => h.label === "Build"));
     await render(<HistoryStorage shell={shell} hostId={lab.id} />);
+    await expect.element(page.getByRole("heading", { name: "Session logs · Lab" })).toBeVisible();
+    await expect.element(page.getByText("Session logs for Lab")).toBeVisible();
+    await expect.element(page.getByText("Lab only")).toBeVisible();
     expect(page.getByRole("button", { name: "Delete scope" }).query()).toBeNull();
     const prepare = page.getByRole("button", { name: "Delete history and recordings..." });
     await prepare.click();

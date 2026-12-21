@@ -86,22 +86,20 @@ describe("Terminal group environment", () => {
       </>,
     );
     const tooltip = page.getByRole("tooltip");
-    const checkHelp = page.getByRole("button", { name: "About checking the environment" });
-    await checkHelp.click();
-    await expect
-      .element(tooltip)
-      .toHaveTextContent("No shell found yet. Check the environment first.");
-    await userEvent.keyboard("{Escape}");
-    await expect.element(tooltip).not.toBeInTheDocument();
-    await expect.element(checkHelp).toHaveFocus();
+    await expect.element(page.getByText("Check which shells are available.")).toBeVisible();
+    const shell = page.getByText("Default shell", { exact: true }).element().closest(".tm-set-row");
+    expect(shell?.textContent).not.toContain("This device only");
     expect(client.now).toBe(1_700_000_000_000);
     await page.getByRole("button", { name: "Check environment" }).click();
+    await expect.element(page.getByText("Used for new terminals.")).toBeVisible();
+    expect(shell?.textContent).not.toContain("This device only");
     const before = await client.get(null);
     const section = page.getByRole("button", { name: "About this environment" });
     await section.click();
     await expect.element(tooltip).toHaveTextContent("What the last check found on This computer.");
-    await section.click();
+    await userEvent.keyboard("{Escape}");
     await expect.element(tooltip).not.toBeInTheDocument();
+    await expect.element(section).toHaveFocus();
     await page.getByRole("button", { name: "/bin/bash", exact: true }).click();
     await expect.element(tooltip).toHaveTextContent("/bin/bash");
     expect(await client.get(null)).toEqual(before);
@@ -154,7 +152,7 @@ describe("Terminal group environment", () => {
 
   it("reads the stored inventory without checking, then shows what a check found", async () => {
     await open();
-    await expect.element(page.getByText("Not checked yet.")).toBeVisible();
+    await expect.element(page.getByText("Check which shells are available.")).toBeVisible();
     expect(fakeInventory.now).toBe(1_700_000_000_000);
     await page.getByRole("button", { name: "Check environment" }).click();
     const list = page.getByRole("list", { name: "Environment of This computer" });
@@ -177,7 +175,7 @@ describe("Terminal group environment", () => {
   it("keeps each host's inventory apart", async () => {
     await fakePreflight().run(null);
     await open("h1");
-    await expect.element(page.getByText("Not checked yet.")).toBeVisible();
+    await expect.element(page.getByText("Check which shells are available.")).toBeVisible();
   });
 
   it("offers no check for a non-SSH host", async () => {

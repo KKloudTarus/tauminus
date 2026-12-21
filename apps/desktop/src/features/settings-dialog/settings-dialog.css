@@ -221,8 +221,21 @@
 .tm-set-gh {
   margin: var(--tm-space-4) 0 var(--tm-space-1);
   color: var(--tm-text2);
-  font-size: var(--tm-fs-xs);
-  font-weight: 600;
+  font-size: var(--tm-fs-sm);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.tm-set-page > .tm-set-gh {
+  margin: 18px 0 7px;
+}
+
+.tm-set-page > .tm-set-head + .tm-set-gh {
+  margin-top: 0;
+}
+
+.tm-set-page > .tm-set-gh + .tm-set-rows .tm-set-row {
+  padding-block: var(--tm-space-2);
 }
 
 .tm-set-link {
@@ -255,7 +268,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px var(--tm-space-4);
-  padding: var(--tm-space-3) 0;
+  padding: 10px 0;
 }
 
 /* History storage rows, as the reference lays them out. */
@@ -264,6 +277,7 @@
 }
 .tm-set-inline {
   display: flex;
+  flex-wrap: wrap;
   min-width: 0;
   flex: 1;
   align-items: center;
@@ -273,7 +287,7 @@
   margin: 0;
 }
 .tm-set-delete-scope {
-  width: 200px;
+  width: min(330px, 100%);
 }
 .tm-set-path {
   width: 330px;
@@ -323,15 +337,9 @@ details.tm-set-fold {
   line-height: 1.4;
 }
 
-/* A setting's explanation is one dim line; the whole text is its tooltip. */
 .tm-set-text > .tm-set-desc {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tm-set-text > .tm-set-agent-mode-desc {
-  white-space: normal;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .tm-set-connection-actions .tm-set-desc {
@@ -339,6 +347,19 @@ details.tm-set-fold {
 }
 
 .tm-set-over {
+  color: var(--tm-muted);
+}
+
+.tm-set-text > .tm-set-meta:empty {
+  display: none;
+}
+
+.tm-set-text > .tm-set-link {
+  margin-inline-start: var(--tm-space-2);
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  font-size: var(--tm-fs-xs);
   color: var(--tm-accent);
 }
 
@@ -575,11 +596,6 @@ details.tm-set-fold {
   .tm-set-row {
     align-items: stretch;
     flex-direction: column;
-  }
-
-  .tm-set-text > .tm-set-desc {
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
 
   .tm-set-ctl {

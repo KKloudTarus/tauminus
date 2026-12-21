@@ -165,19 +165,19 @@ test("deletion names every scope and removes only the confirmed tab", async ({ p
   await form.open();
   await form.group("History & recordings");
   const section = form.dialog.getByRole("region", { name: "History storage" });
-  const confirmScope = async (label: string) => {
+  const confirmScope = async (label: string, target = label) => {
     await section.getByRole("button", { name: "Delete scope" }).click();
     await page.getByRole("option", { name: label }).click();
     await section.getByRole("button", { name: "Delete history and recordings" }).click();
-    const button = section.getByRole("button", { name: `Delete for ${label}`, exact: false });
+    const button = section.getByRole("button", { name: `Delete for ${target}`, exact: false });
     await expect(button).toBeVisible();
     return button;
   };
   await confirmScope("Everything on this computer");
   await section.getByRole("button", { name: "Cancel" }).click();
-  await confirmScope("This host");
+  await confirmScope("Local shell");
   await section.getByRole("button", { name: "Cancel" }).click();
-  await (await confirmScope("This tab")).click();
+  await (await confirmScope("Current tab", "This tab")).click();
   await expect(section.getByRole("status")).toContainText("Deleted 1 command");
   await page.keyboard.press("Escape");
   const dialog = await openHistoryWith(page, "keep-other-tab");
@@ -234,15 +234,16 @@ test("switching command history off preserves earlier entries", async ({ page })
   await createVault(page);
   await run(page, "echo before-disabled");
   await run(page, "echo pending-when-disabled");
+  // Opening from the terminal lets Escape restore focus there instead of the sidebar button.
   const form = settings(page);
-  await form.open();
+  await form.openFromPalette();
   await form.group("History & recordings");
   const toggle = form.dialog.getByRole("switch", { name: "Record session history" });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   await page.keyboard.press("Escape");
   await run(page, "echo while-disabled");
-  await form.open();
+  await form.openFromPalette();
   await form.group("History & recordings");
   await toggle.click();
   await expect(toggle).toBeChecked();
