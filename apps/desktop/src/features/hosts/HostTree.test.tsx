@@ -299,7 +299,7 @@ describe("HostTree", () => {
     expect(getComputedStyle(projectName).fontSize).toBe("13px");
   });
 
-  it("tags a production host prod in mono, neutral, and shows a host's own tag instead", async () => {
+  it("tags a production host prod in mono, neutral, and shows a host's own label independently", async () => {
     const { screen } = await show();
     const tag = () => item("web").element().querySelector<HTMLElement>(".tm-host-tag");
     expect(tag()?.textContent).toBe("prod");
@@ -329,12 +329,12 @@ describe("HostTree", () => {
         />
       </div>,
     );
-    await expect.poll(() => tag()).toBeNull();
+    expect(tag()?.textContent).toBe("prod");
     const own = item("db").element().querySelector<HTMLElement>(".tm-host-tag");
     expect([own?.textContent, own?.dataset["color"], own?.dataset["tip"]]).toEqual([
       "edge",
       "blue",
-      "Host tag",
+      "Display label",
     ]);
   });
 

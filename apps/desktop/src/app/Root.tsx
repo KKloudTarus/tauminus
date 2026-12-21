@@ -771,7 +771,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
-                      onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
+                      onFixRuntime={(host) =>
+                        shell.settings.open({ group: "terminal", ...(host && { host }) })
+                      }
                       {...(shell.sync
                         ? {
                             onReview: (retry: () => void, host: string | undefined) =>
@@ -1090,8 +1092,6 @@ function HostSidebar({
       }}
       onDone={dismiss}
       onHostOpened={onShowWorkspace}
-      onOpenVault={() => shell.hostActions.openVault()}
-      {...(shell.sync ? { onOpenSync: () => shell.settings.open({ group: "security" }) } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.hostActions.openFiles(host) } : {})}
       identities={vault.identities}
       footer={

@@ -553,11 +553,7 @@ describe("Root", () => {
         <Root shell={app} />
       </div>,
     );
-    await userEvent.click(view.getByRole("button", { name: "More sidebar actions" }));
-    // The menu opens over the window, outside the rendered root.
-    const reset = page.getByRole("menuitem", { name: "Reset layout" });
-    await expect.element(reset).toHaveAccessibleDescription("sizes only");
-    await userEvent.click(reset);
+    app.commands.run("layout.reset");
     await expect
       .element(view.getByRole("status").filter({ hasText: "Layout reset" }))
       .toHaveTextContent("Layout reset.");

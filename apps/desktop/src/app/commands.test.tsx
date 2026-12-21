@@ -13,6 +13,8 @@ import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ProjectsClient } from "@/ipc/index.ts";
 
+import { groupCommands } from "./command-match.ts";
+import { paletteCommands } from "./palette-commands.ts";
 import { CommandRegistry } from "./commands.ts";
 import { Palette } from "./Palette.tsx";
 import { Workbench } from "@/app/workbench.ts";
@@ -142,7 +144,13 @@ describe("the shell's commands", () => {
       await render(<Palette shell={app} />);
       const options = Array.from(document.querySelectorAll('[role="option"]'));
       for (const action of ACTIONS) {
-        if (action === "palette.open") continue;
+        if (
+          ["palette.open", "hosts.importMobaXterm", "hosts.importPutty", "updates.auto"].includes(
+            action,
+          )
+        ) {
+          continue;
+        }
         const row = options.find((option) => option.id.endsWith(`-${action}`));
         const chord = app.keymap.chords(action)[0];
         expect(row).toBeDefined();
@@ -323,6 +331,54 @@ describe("the shell's commands", () => {
     app.commands.run(id);
     expect(app.commands.get(id)?.label).toBe("Maximise pane");
   });
+
+  it("lists distinct import destinations and keeps the startup preference searchable", () => {
+    const app = bare();
+    const commands = paletteCommands(app, "all", [], [], [], new Map(), []);
+    const ids = (query: string) =>
+      groupCommands(commands, query, []).flatMap((group) =>
+        group.rows.map((row) => row.command.id),
+      );
+    expect(ids("import").filter((id) => id.startsWith("hosts.import"))).toHaveLength(4);
+    expect(
+      ids("PuTTY")
+        .filter((id) => id.startsWith("hosts.import"))
+        .toSorted(),
+    ).toEqual(["hosts.importCsv", "hosts.importPuttyExport"]);
+    for (const alias of ["CSV", "MobaXterm", "PuTTY"])
+      expect(ids(alias)).toContain("hosts.importCsv");
+    expect(ids("")).not.toContain("updates.auto");
+    expect(ids("update")).toContain("updates.auto");
+    expect(app.commands.get("recording.toggle")?.label).toBe("Start recording");
+  });
+
+  it.each(["Linux", "Windows", "Macintosh"])(
+    "leaves pane focus keys alone at edges and during composition on %s",
+    (platform) => {
+      const app = bare(false, platform);
+      app.commands.run("tab.new");
+      const press = (key: string, isComposing = false) => {
+        const event = new KeyboardEvent("keydown", {
+          key,
+          code: key,
+          altKey: true,
+          metaKey: platform === "Macintosh",
+          isComposing,
+          cancelable: true,
+        });
+        const handled = app.handleKey(event);
+        expect(event.defaultPrevented).toBe(handled);
+        return handled;
+      };
+      for (const key of ["ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft"])
+        expect(press(key)).toBe(false);
+      app.commands.run("pane.splitRight");
+      expect(press("ArrowLeft", true)).toBe(false);
+      expect(press("ArrowLeft")).toBe(true);
+      expect(press("ArrowLeft")).toBe(false);
+      expect(press("ArrowRight")).toBe(true);
+    },
+  );
 
   it("says why a file view needs a saved host", () => {
     const app = bare();

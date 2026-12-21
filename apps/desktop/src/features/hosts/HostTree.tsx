@@ -64,7 +64,7 @@ import { linuxMark, osMark } from "@/design/brand.ts";
 import { BrandMark } from "@/design/BrandMark.tsx";
 import { type MenuProps, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
-import { type HostTag, hostTag } from "./host-tag.ts";
+import type { HostTag } from "./host-tag.ts";
 import "./host-tag.css";
 import { TabRenameField } from "@/features/workspace/TabActions.tsx";
 import type { TaskWorktreeView } from "@/ipc/projects.ts";
@@ -131,10 +131,6 @@ interface TitleSource {
 }
 
 export interface HostTreeProps {
-  /**
-   * The tag each host row shows after the name (spec 7.4); without it a
-   * production host shows `prod` in the neutral colour.
-   */
   tagOf?: (host: HostNode) => HostTag | null;
   worktrees?: ProjectWorktrees;
   onOpenWorktree?: (project: ProjectView, worktree: TaskWorktreeView) => void;
@@ -284,7 +280,7 @@ export function HostTree({
   onMoveProject,
   onStepProject,
   avatars,
-  tagOf = defaultTag,
+  tagOf,
 }: HostTreeProps) {
   const open = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   // Hosts other than the one in use step back; the pointer on one brings it back.
@@ -670,7 +666,7 @@ export function HostTree({
             onAddProject={() => onAddProject(row.host)}
             menu={renderHostMenu}
             status={status}
-            tag={row.host.gone === undefined ? tagOf(row.host) : null}
+            tag={row.host.gone === undefined ? (tagOf?.(row.host) ?? null) : null}
             onToggle={() => tree.toggle(row.key)}
           />,
         );
@@ -982,11 +978,6 @@ const PADDING = { 1: 2, 2: 6, 3: 8 } as const;
 const GUIDES: Record<1 | 2 | 3, readonly number[]> = { 1: [], 2: [13], 3: [13, 30] };
 /** Space between a row's end and the tree's right edge, in px. */
 const ROW_INSET = 6;
-
-/** A production host's tag when it set none of its own: `prod`, neutral. */
-function defaultTag(host: HostNode): HostTag | null {
-  return hostTag(host.prod, undefined);
-}
 
 /** One treeitem: its indent and its content. */
 function Item({
@@ -1308,11 +1299,22 @@ function HostRow({
         >
           {label}
         </span>
+        {host.prod && (
+          <span
+            className="tm-host-tag"
+            data-color="neutral"
+            data-tip="Production host"
+            aria-label="Production host"
+          >
+            prod
+          </span>
+        )}
         {tag && (
           <span
             className="tm-host-tag max-w-full truncate"
             data-color={tag.color}
-            data-tip={host.prod ? "Production host" : "Host tag"}
+            data-tip="Display label"
+            aria-label={"Display label: " + tag.label}
           >
             {tag.label}
           </span>

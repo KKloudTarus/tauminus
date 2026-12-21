@@ -574,12 +574,12 @@ describe("Host tools edit form", () => {
       message: "Enter the user in User name, and only the host here",
     },
     {
-      field: /^Tags/u,
+      field: /^Host tags/u,
       value: "prod, web server",
       message: "web server: a tag is 1 to 32 letters, digits, dot, dash or underscore",
     },
     {
-      field: /^Tags/u,
+      field: /^Host tags/u,
       value: Array.from({ length: 33 }, (_, i) => `t${i}`).join(","),
       message: "At most 32 tags",
     },

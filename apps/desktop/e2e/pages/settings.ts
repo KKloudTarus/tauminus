@@ -62,13 +62,15 @@ export class SettingsPage {
 
   /** A host's Tag section in Connections & hosts, Host scope. */
   get tag(): Locator {
-    return this.dialog.getByRole("region", { name: "Tag", exact: true });
+    return this.dialog.getByRole("region", { name: "Display label", exact: true });
   }
   get tagText(): Locator {
-    return this.tag.getByRole("textbox", { name: "Tag text" });
+    return this.tag.getByRole("textbox", { name: "Display label" });
   }
   tagColour(name: string): Locator {
-    return this.tag.getByRole("radiogroup", { name: "Tag colour" }).getByRole("radio", { name });
+    return this.tag
+      .getByRole("radiogroup", { name: "Display label colour" })
+      .getByRole("radio", { name });
   }
 
   /** Picks `option` in the select that `field` labels (Theme, Density, Interface font). */
