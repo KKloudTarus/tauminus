@@ -959,6 +959,16 @@ export function SettingsDialog({
     const section = secondaryRows[group];
     const more = listed.filter((e) => section?.[1].includes(e.id));
     const primary = listed.filter((e) => !more.includes(e));
+    const block = (heading: string, ids: string[]) => {
+      const rows = ids.flatMap((id) => primary.filter((entry) => entry.id === id));
+      if (!rows.length) return null;
+      return (
+        <>
+          <h3 className="tm-set-gh">{t(heading)}</h3>
+          <div className="tm-set-rows">{rows.map(row)}</div>
+        </>
+      );
+    };
     const fold = section && more.length > 0 && (
       <details
         key={askKey}
@@ -972,7 +982,7 @@ export function SettingsDialog({
             el.open = true;
         }}
       >
-        <summary>{section[0]}</summary>
+        <summary>{t(section[0])}</summary>
         <div className="tm-set-rows">{more.map(row)}</div>
       </details>
     );
@@ -1074,6 +1084,7 @@ export function SettingsDialog({
                   </p>
                 ) : (
                   <EnvironmentPanel
+                    online={host?.online !== false}
                     secondary={secondary}
                     key={hostId ?? ""}
                     client={agentInventory.preflight}
@@ -1100,8 +1111,56 @@ export function SettingsDialog({
           </div>
         ) : (
           <>
-            <div className="tm-set-rows">{primary.map(row)}</div>
-            {group !== "agents" && fold}
+            {group === "appearance" ? (
+              <>
+                {block("General", ["appearance.theme", "appearance.language"])}
+                {block("Size and fonts", [
+                  "appearance.zoom",
+                  "appearance.uiFont",
+                  "appearance.uiSize",
+                ])}
+                <AppearancePreview />
+                {block("Layout and motion", [
+                  "appearance.density",
+                  "appearance.avatars",
+                  "appearance.motion",
+                ])}
+              </>
+            ) : group === "workspace" ? (
+              <>
+                {block("Startup", ["workspace.onLaunch"])}
+                {block("Sidebar", ["workspace.railLabels", "workspace.agentsRegion"])}
+                {block("Window", ["workspace.closeButton", "workspace.minimizeButton"])}
+              </>
+            ) : group === "files" ? (
+              <>
+                {block("File behavior", ["files.open", "files.preview", "files.hidden"])}
+                {block("Editor", ["files.autoSave", "files.wrap", "files.tabSize"])}
+                {block("Transfers", ["files.destination", "files.concurrent", "files.historyKeep"])}
+              </>
+            ) : group === "notifications" ? (
+              <>
+                {block(hostScope ? "Delivery on this host" : "Delivery", [
+                  "notify.os",
+                  "notify.quiet",
+                  "notify.mute",
+                ])}
+                {block("Agent activity", [
+                  "notify.input",
+                  "notify.failed",
+                  "notify.interrupted",
+                  "notify.completed",
+                ])}
+              </>
+            ) : group === "agents" ? (
+              block(
+                "Session behavior",
+                primary.map((e) => e.id),
+              )
+            ) : (
+              <div className="tm-set-rows">{primary.map(row)}</div>
+            )}
+            {fold}
           </>
         )}
         {/* As the reference: the settings first, then the vault, keys and sync. */}
@@ -1122,7 +1181,6 @@ export function SettingsDialog({
             onReviewed={(ids) => historyShell.hostActions.syncReviewed(ids)}
           />
         )}
-        {group === "appearance" && !hostScope && <AppearancePreview />}
         {group === "agents" && (
           <>
             {host?.ssh !== false && (
@@ -1135,6 +1193,7 @@ export function SettingsDialog({
             )}
             {preflight && host?.ssh !== false && (
               <AgentInventory
+                label={hostScope?.name ?? "This computer"}
                 local={hostId === undefined}
                 key={`inventory-${hostId ?? ""}`}
                 check={agentInventory}
@@ -1142,7 +1201,6 @@ export function SettingsDialog({
                 online={host?.online !== false}
               />
             )}
-            {fold}
           </>
         )}
         {group === "notifications" && historyShell?.triggers && (
@@ -1183,6 +1241,7 @@ export function SettingsDialog({
                   host={hostScope.id}
                 />
               )}
+              <h3 className="tm-set-gh">{t("Host identity")}</h3>
               <TagEditor
                 key={hostScope.id}
                 hostName={hostScope.name}
@@ -1196,6 +1255,7 @@ export function SettingsDialog({
                   {errors[pendKey(hostScope.id, TAG_SETTING)]}
                 </p>
               )}
+              <h3 className="tm-set-gh">{t("Host actions")}</h3>
               <ConnectionActions
                 host={hostScope.id}
                 label={hostScope.name}
@@ -1249,7 +1309,7 @@ export function SettingsDialog({
             <output className="tm-set-foot">
               {status ? <span className="tm-set-status">{status}</span> : null}
               {dirty ? (
-                <span>
+                <span className="tm-set-pending">
                   {`${pendingList.length} ${pendingList.length === 1 ? "change" : "changes"} not applied${draftScopes.length > 1 || pendingList.some((p) => p.host !== hostId) ? " (" + draftScopes.join(", ") + ")" : ""}${needs.length > 0 ? `. ${needs.join(", ")}` : ""}`}
                 </span>
               ) : null}

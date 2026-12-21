@@ -534,7 +534,6 @@ describe("when a change takes effect", () => {
     for (const how of ["Escape", "a press outside"] as const) {
       it(`drops a half-typed ${edit.label} when ${how} closes the dialog`, async () => {
         const { client, writes, screen } = await closable(edit.group);
-        if (edit.group === "files") await screen.getByText("Editor and transfers").click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await expect.element(field).toHaveValue(String(edit.stored));
         await userEvent.click(field);
@@ -552,7 +551,6 @@ describe("when a change takes effect", () => {
         const { client, writes, screen } = await closable();
         await stagePending(screen);
         await screen.getByRole("button", { name: edit.groupLabel }).click();
-        if (edit.group === "files") await screen.getByText("Editor and transfers").click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await userEvent.click(field);
         await userEvent.keyboard(`{End}${edit.keys}`);
@@ -580,7 +578,6 @@ describe("when a change takes effect", () => {
       try {
         await page.viewport(390, 844);
         const { client, writes, screen } = await closable(edit.group);
-        if (edit.group === "files") await screen.getByText("Editor and transfers").click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await userEvent.click(field);
         await userEvent.keyboard(`{End}${edit.keys}`);
@@ -602,7 +599,6 @@ describe("when a change takes effect", () => {
 
     it(`writes no half-typed ${edit.label} when Close is clicked`, async () => {
       const { client, writes, screen } = await closable(edit.group);
-      if (edit.group === "files") await screen.getByText("Editor and transfers").click();
       const field = screen.getByRole("textbox", { name: edit.label });
       await userEvent.click(field);
       await userEvent.keyboard(`{End}${edit.keys}`);
@@ -620,7 +616,6 @@ describe("when a change takes effect", () => {
       const { client, writes, screen } = await closable();
       await stagePending(screen);
       await screen.getByRole("button", { name: edit.groupLabel }).click();
-      if (edit.group === "files") await screen.getByText("Editor and transfers").click();
       const field = screen.getByRole("textbox", { name: edit.label });
       await userEvent.click(field);
       await userEvent.keyboard(`{End}${edit.keys}`);
@@ -640,7 +635,6 @@ describe("when a change takes effect", () => {
       try {
         await page.viewport(390, 844);
         const { client, writes, screen } = await closable(edit.group);
-        if (edit.group === "files") await screen.getByText("Editor and transfers").click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await userEvent.click(field);
         await userEvent.keyboard(`{End}${edit.keys}`);
@@ -665,7 +659,6 @@ describe("when a change takes effect", () => {
         const { client, writes, screen } = await closable();
         await stagePending(screen);
         await screen.getByRole("button", { name: edit.groupLabel }).click();
-        if (edit.group === "files") await screen.getByText("Editor and transfers").click();
         const field = screen.getByRole("textbox", { name: edit.label });
         await userEvent.click(field);
         await userEvent.keyboard(`{End}${edit.keys}`);

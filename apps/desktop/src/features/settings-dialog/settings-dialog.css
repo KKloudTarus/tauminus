@@ -1355,45 +1355,28 @@ button.tm-set-info {
   margin: 0;
 }
 
-/* Appearance: a sample of the interface and a terminal under the settings. */
-.tm-set-preview {
-  margin: var(--tm-space-4) 0 0;
-  overflow: hidden;
-  border-radius: var(--tm-field-radius);
+.tm-set-pending {
+  font-size: var(--tm-fs-sm);
+  font-weight: 500;
 }
-.tm-set-preview-ui {
+.tm-set-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tm-space-3);
+  margin: var(--tm-space-3) 0;
+  padding: var(--tm-space-3);
+  border-radius: var(--tm-field-radius);
+  background: var(--tm-field-bg);
+  font-size: var(--tm-fs-md);
+}
+.tm-set-preview > div {
   display: flex;
   align-items: center;
-  gap: var(--tm-space-3);
-  padding: var(--tm-space-2) var(--tm-space-3);
-  background: var(--tm-field-bg);
-  font-size: var(--tm-fs-sm);
+  gap: var(--tm-space-2);
+  flex-wrap: wrap;
+  flex: 1 1 auto;
 }
-.tm-set-preview-ui > span:not(.tm-btn) {
-  margin-right: auto;
+.tm-set-preview span {
   color: var(--tm-muted);
-  font-size: var(--tm-fs-xs);
-}
-.tm-set-preview-term {
-  margin: 0;
-  padding: var(--tm-space-3);
-  background: var(--tm-pane);
-  color: var(--tm-text);
-  font-family: var(--tm-font-mono);
   font-size: var(--tm-fs-sm);
-  line-height: 1.6;
-  white-space: pre-wrap;
-}
-.tm-set-cursor {
-  display: inline-block;
-  width: 0.6em;
-  height: 1.1em;
-  vertical-align: text-bottom;
-  background: var(--tm-text);
-  opacity: 0.8;
-}
-.tm-set-preview > .tm-set-desc {
-  margin: 0;
-  padding: var(--tm-space-2) var(--tm-space-3);
-  border-top: 1px solid var(--tm-line);
 }
