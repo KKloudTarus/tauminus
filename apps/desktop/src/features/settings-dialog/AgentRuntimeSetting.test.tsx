@@ -200,12 +200,14 @@ describe("agent session runtime", () => {
       }
       const selectedHost = scope === "another scope" ? other : host;
       await expect
-        .element(view.getByText(`Host scope for ${selectedHost.name}.`, { exact: false }))
+        .element(view.getByText(`Edits apply only to ${selectedHost.name}.`, { exact: false }))
         .toBeVisible();
       finishScan();
       await view.getByRole("button", { name: "Apply", exact: true }).click();
       await expect
-        .element(view.getByText("Applied 0 of 1 settings. 1 could not be saved."))
+        .element(
+          view.getByText("Applied 0 of 1 settings. 1 could not be saved. Build · Default runtime"),
+        )
         .toBeVisible();
       expect(override).not.toHaveBeenCalled();
       expect((await client.list(host.id)).find((row) => row.id === key)?.value).toEqual({
@@ -243,7 +245,9 @@ describe("agent session runtime", () => {
     await expect.element(scan).toHaveAttribute("aria-busy", "true");
     await view.getByRole("button", { name: "Settings scope" }).click();
     await view.getByRole("option", { name: "Host: Other" }).click();
-    await expect.element(view.getByText("Host scope for Other.", { exact: false })).toBeVisible();
+    await expect
+      .element(view.getByText("Edits apply only to Other.", { exact: false }))
+      .toBeVisible();
     await expect.element(view.getByRole("button", { name: "Rescan" })).toBeEnabled();
     finish(found);
     await slow;

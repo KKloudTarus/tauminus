@@ -345,10 +345,6 @@ async function staged(opened: (host: string) => void) {
   const client = fakeSettings();
   const screen = await open({ client, group: "connections", host: "h1", opened });
   await vi.waitFor(() => expect(row("Connect timeout")).toBeTruthy());
-  const override = [...row("Connect timeout").querySelectorAll("button")].find((b) =>
-    b.textContent?.startsWith("Override for dev-box"),
-  );
-  override?.click();
   await expect.poll(() => value(client, "connections.timeout", "h1")).toBe(15);
   await screen.getByRole("textbox", { name: "Connect timeout" }).fill("90");
   await expect.element(screen.getByText("Not applied yet")).toBeVisible();
