@@ -201,6 +201,14 @@ export const CATALOG: readonly Entry[] = [
     optionLabels: { en: "English", vi: "Tiếng Việt" },
   },
   {
+    id: "appearance.zoom",
+    group: "appearance",
+    label: "Application zoom",
+    description: "Scales the entire app on this device, including terminals.",
+    keywords: "scale bigger smaller",
+    unit: "%",
+  },
+  {
     id: "appearance.uiFont",
     group: "appearance",
     label: "Interface font",
@@ -211,10 +219,10 @@ export const CATALOG: readonly Entry[] = [
   {
     id: "appearance.uiSize",
     group: "appearance",
-    label: "Interface text size",
-    description: "Scales interface text; terminal size is set under Terminal.",
-    keywords: "font size zoom",
-    optionLabels: { small: "Small", default: "Default", large: "Large" },
+    label: "Interface font size",
+    description: "Text in menus, panels and dialogs.",
+    keywords: "interface text size",
+    unit: "px",
   },
   {
     id: "appearance.avatars",

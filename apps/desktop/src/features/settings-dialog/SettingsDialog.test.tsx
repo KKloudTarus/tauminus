@@ -26,7 +26,8 @@ const HOSTS = [
 afterEach(() => {
   const root = document.documentElement;
   root.classList.remove("light", "dark");
-  for (const a of ["data-ui-size", "data-density", "data-motion"]) root.removeAttribute(a);
+  root.style.removeProperty("--tm-fs-md");
+  for (const a of ["data-density", "data-motion"]) root.removeAttribute(a);
   root.style.removeProperty("--tm-font-ui");
   root.style.removeProperty("--font-sans");
 });
@@ -307,7 +308,7 @@ describe("search", () => {
       .element(screen.getByText("Row and control height", { exact: false }))
       .toBeVisible();
     await search.fill("scales interface text");
-    await expect.element(screen.getByText("Interface text size")).toBeVisible();
+    await expect.element(screen.getByText("Interface font size")).toBeVisible();
     await search.fill("typeface");
     await expect.element(screen.getByText("Interface font")).toBeVisible();
     await search.fill("workspace");

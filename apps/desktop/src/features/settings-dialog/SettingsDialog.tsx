@@ -55,6 +55,7 @@ import {
   fontInstalled,
   osPrefersReducedMotion,
   readAppearance,
+  valueOf,
 } from "./appearance.ts";
 import { changedCount } from "@/features/keymap/editing.ts";
 import type { HostDependenciesClient } from "@/ipc/index.ts";
@@ -349,8 +350,19 @@ export function SettingsDialog({
   const saving = useRef(new Map<string, SettingValue>());
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (hostId === undefined) return undefined;
-    return historyShell?.settings.subscribeApp(() => setAttempt((n) => n + 1));
+    const hub = historyShell?.settings;
+    if (!hub) return undefined;
+    return hub.subscribeApp(() => {
+      const current = live.current;
+      if (
+        hostId !== undefined ||
+        !current ||
+        current.host !== undefined ||
+        valueOf(current.list, "appearance.zoom") !== valueOf(hub.getViews(), "appearance.zoom")
+      ) {
+        setAttempt((n) => n + 1);
+      }
+    });
   }, [historyShell, hostId]);
 
   const setList = (next: { host: string | undefined; list: SettingView[] }) => {

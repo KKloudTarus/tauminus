@@ -20,7 +20,8 @@ const root = document.documentElement;
 
 afterEach(() => {
   root.classList.remove("light", "dark");
-  for (const a of ["data-ui-size", "data-density", "data-motion"]) root.removeAttribute(a);
+  root.style.removeProperty("--tm-fs-md");
+  for (const a of ["data-density", "data-motion"]) root.removeAttribute(a);
 });
 
 /** The button of a row, found by the row's label and the start of the button's text. */
@@ -124,11 +125,10 @@ describe("overlapping instant writes", () => {
     );
     await screen.getByRole("button", { name: "Theme" }).click();
     await screen.getByRole("option", { name: "Dark" }).click();
-    await screen.getByRole("button", { name: "Interface text size" }).click();
-    await screen.getByRole("option", { name: "Large" }).click();
+    await screen.getByRole("button", { name: "Increase Interface font size" }).click();
     held.resolve();
-    await expect.poll(() => value(real, "appearance.uiSize")).toBe("large");
-    expect(root.getAttribute("data-ui-size")).toBe("large");
+    await expect.poll(() => value(real, "appearance.uiSize")).toBe(14);
+    expect(root.style.getPropertyValue("--tm-fs-md")).toBe("14px");
     expect(root.classList.contains("dark")).toBe(true);
   });
 });

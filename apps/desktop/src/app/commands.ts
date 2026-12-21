@@ -520,22 +520,21 @@ export function registerCommands(shell: Workbench): void {
     },
   });
   for (const [id, label, step] of [
-    ["terminal.zoomIn", "Increase terminal font size", 1],
-    ["terminal.zoomOut", "Decrease terminal font size", -1],
-    ["terminal.zoomReset", "Reset terminal font size", 0],
+    ["terminal.zoomIn", "Zoom in", 1],
+    ["terminal.zoomOut", "Zoom out", -1],
+    ["terminal.zoomReset", "Reset application zoom", 0],
   ] as const) {
-    add(
+    registry.register({
       id,
       label,
-      "Terminal & agents",
-      ["zoom", "font", "text size", "bigger", "smaller"],
-      () =>
+      group: "Settings",
+      keywords: ["zoom", "scale", "bigger", "smaller"],
+      keyLeftToFields: true,
+      run: () =>
         void shell.settings
-          .zoomTerminal(step)
-          .catch((error: unknown) =>
-            shell.hosts.notify(`Font size not saved: ${messageOf(error)}`),
-          ),
-    );
+          .zoomApplication(step)
+          .catch((error: unknown) => shell.hosts.notify(`Zoom not saved: ${messageOf(error)}`)),
+    });
   }
   add(
     "terminal.fillPassword",

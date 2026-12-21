@@ -221,6 +221,7 @@ export class Workbench {
         this.windowLifecycle.syncWindowBehaviors();
       },
       (text) => this.#takeKeymap(text),
+      (error) => this.hosts.notify(`Could not apply application zoom: ${String(error)}`),
     );
     let hostsSeen: HostsView | undefined;
     const refreshHostSystems = () => {

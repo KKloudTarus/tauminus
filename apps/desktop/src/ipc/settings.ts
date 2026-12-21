@@ -22,6 +22,7 @@ export type SettingValue = boolean | number | string;
  * change returns the whole list for the scope it changed.
  */
 export interface SettingsClient {
+  setZoom?(factor: number): Promise<void>;
   fonts?(): Promise<string[]>;
   /** Every setting with its value for the App scope, or for one host. */
   list(host?: string): Promise<SettingView[]>;
@@ -103,6 +104,10 @@ async function unwrap<T>(result: Promise<Outcome<T>>): Promise<T> {
 }
 
 export const tauriSettings: SettingsClient = {
+  async setZoom(factor) {
+    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+    await getCurrentWebview().setZoom(factor);
+  },
   fonts: () => commands.settingsFonts(),
   list: (host) => unwrap(commands.settingsList(host ?? null)),
   set: (id, value) => unwrap(commands.settingsSet(id, toSpec(value))),
