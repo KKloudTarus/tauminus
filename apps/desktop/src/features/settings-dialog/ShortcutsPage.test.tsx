@@ -104,13 +104,16 @@ describe("the Keyboard shortcuts group", () => {
   it("lists every app action once and the terminal's keys as rows that cannot change", async () => {
     const screen = await open();
     await expect.element(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Application" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Sent to terminal" })).toBeVisible();
+    expect(screen.getByText("App", { exact: true }).elements()).toHaveLength(0);
     const edits = screen.getByRole("button", { name: /^Edit shortcut for / }).elements();
     expect(edits).toHaveLength(ACTIONS.length);
     const terminal = Object.values(terminalShortcuts("other")).map((name) => {
       const row = screen.getByText(name, { exact: true }).element().closest("li");
       return {
         name,
-        tag: row?.textContent?.includes("Terminal"),
+        tag: row?.textContent?.includes("Fixed"),
         button: row?.querySelector("button") ?? null,
       };
     });
@@ -398,11 +401,15 @@ describe("the Keyboard shortcuts group", () => {
         }}
       />,
     );
+    const row = keyOf(screen, "Open the vault").element();
+    row.scrollIntoView({ block: "center" });
+    const y = row.getBoundingClientRect().top;
     await record(screen, "Open the vault", "{Escape}");
+    expect(row.getBoundingClientRect().top).toBe(y);
     await expect.element(keyOf(screen, "Open the vault")).toHaveAccessibleName(/^Edit shortcut/);
     expect(closed).toBe(0);
     expect(await saved(client)).toBeUndefined();
-    await expect.element(screen.getByText("Recording cancelled.")).toBeInTheDocument();
+    await expect.element(screen.getByText("Recording cancelled.")).not.toBeInTheDocument();
   });
 
   it("focuses the key button when a click leaves focus elsewhere", async () => {
@@ -429,7 +436,7 @@ describe("the Keyboard shortcuts group", () => {
     await expect.element(key).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     await expect.element(key).toHaveAccessibleName(/^Edit shortcut/);
-    await expect.element(screen.getByText("Recording cancelled.")).toBeInTheDocument();
+    await expect.element(screen.getByText("Recording cancelled.")).not.toBeInTheDocument();
     expect(closed).toBe(0);
     // A chord goes to the recorder too.
     screen.getByRole("searchbox", { name: "Search shortcuts" }).element().focus();

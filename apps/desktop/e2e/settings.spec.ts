@@ -4,17 +4,18 @@
 import { expect, test } from "@playwright/test";
 import { dialogs, frame, settings } from "./pages/index.ts";
 
-test("opens from Ctrl+comma, the app menu and the palette, one dialog each time", async ({
+test("opens from the sidebar, the app menu and the palette, one dialog each time", async ({
   page,
 }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
   const dialog = settings(page).dialog;
 
-  await settings(page).openWithShortcut();
+  await page.keyboard.press("Control+,");
+  await expect(dialog).toHaveCount(0);
+  await settings(page).footerButton.click();
   await expect(dialog).toBeVisible();
-  // A second press while it is open does not stack another dialog.
-  await settings(page).openWithShortcut();
+  await page.keyboard.press("Control+,");
   await expect(dialogs(page).named()).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
@@ -34,7 +35,7 @@ test("a theme chosen in Settings applies, survives a reload and reaches the stor
 }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).choose("Theme", "Dark");
   await expect(page.locator("html")).toHaveClass(/dark/);
   await settings(page).choose("Density", "Compact");
@@ -45,7 +46,7 @@ test("a theme chosen in Settings applies, survives a reload and reaches the stor
   await expect(page.locator("html")).toHaveAttribute("data-density", "compact");
   // The page keeps no `tauminus.theme` key; the store holds the value.
   expect(await page.evaluate(() => window.localStorage.getItem("tauminus.theme"))).toBeNull();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).choose("Theme", "System");
   await expect(page.locator("html")).not.toHaveClass(/dark/);
 });
@@ -53,7 +54,7 @@ test("a theme chosen in Settings applies, survives a reload and reaches the stor
 test("the interface font chosen in Settings reaches the page and its buttons", async ({ page }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).choose("Interface font", /Segoe UI/);
   const families = await page.evaluate(() => [
     getComputedStyle(document.body).fontFamily,
@@ -80,7 +81,7 @@ test("host labels update on the collapsed rail and keep their setting after relo
   const label = host.getByText("Local", { exact: true });
   const toggle = prefs.dialog.getByRole("switch", { name: "Host names under rail icons" });
   const changeLabels = async (enabled: boolean) => {
-    await prefs.openWithShortcut();
+    await prefs.open();
     await prefs.group("Workspace & navigation");
     await expect(toggle).toBeChecked({ checked: !enabled });
     await toggle.press("Space");
@@ -158,7 +159,7 @@ test("a shortcut recorded in Settings runs the action, shows in the palette and 
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
   const before = await frame(page).tabs.count();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Keyboard shortcuts");
   await settings(page).record("New local terminal", "Control+Alt+N");
   await expect(settings(page).shortcutKey("New local terminal")).toHaveText("Ctrl+Alt+N");
@@ -201,7 +202,7 @@ for (const hasTouch of [false, true]) {
         }) => {
           await page.goto("/");
           await expect(frame(page).tabs.first()).toBeVisible();
-          await settings(page).openWithShortcut();
+          await settings(page).open();
           await settings(page).group("Terminal");
           await page.setViewportSize({ width: 1200, height: 460 });
           const dialog = settings(page).dialog;
@@ -260,7 +261,7 @@ test.describe("Environment help", () => {
   test("reveals the missing agents with touch, mouse and keyboard", async ({ page }) => {
     await page.goto("/");
     await expect(frame(page).tabs.first()).toBeVisible();
-    await settings(page).openWithShortcut();
+    await settings(page).open();
     await settings(page).group("Terminal");
     const dialog = settings(page).dialog;
     const check = dialog.getByRole("button", { name: "Check environment" });
@@ -316,7 +317,7 @@ test.describe("Environment help", () => {
 test("the Terminal group checks This computer and chooses its default shell", async ({ page }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Terminal");
   const dialog = settings(page).dialog;
   await expect(dialog.getByText("Not checked yet.")).toBeVisible();
@@ -336,7 +337,7 @@ test("a font size chosen in Terminal settings resizes the open terminal and surv
   await expect(rows).toBeVisible();
   const size = () => rows.evaluate((el) => getComputedStyle(el).fontSize);
   expect(await size()).toBe("13px");
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Terminal");
   const field = settings(page).dialog.getByRole("textbox", { name: "Size" });
   // A size outside 10 to 20 is refused and changes nothing.
@@ -358,7 +359,7 @@ test("the Connections group keeps a connect timeout across a reload and reads 'A
 }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Connections & hosts");
   const dialog = settings(page).dialog;
   await expect(dialog.getByText("Applies after reconnecting").first()).toBeVisible();
@@ -367,7 +368,7 @@ test("the Connections group keeps a connect timeout across a reload and reads 'A
   await expect(dialog.getByText("Applied 1 setting.")).toBeVisible();
   await page.reload();
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Connections & hosts");
   await expect(dialog.getByRole("textbox", { name: "Connect timeout" })).toHaveValue("60");
 });
@@ -399,7 +400,7 @@ for (const { scenario, width, name } of [
         .click();
     } else {
       await expect(frame(page).tabs.first()).toBeVisible();
-      await prefs.openWithShortcut();
+      await prefs.open();
     }
     await prefs.group("Connections & hosts");
     await prefs.choose("Settings scope", `Host: ${name}`);
@@ -443,7 +444,7 @@ test("About shows and copies the same local diagnostics without network requests
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await expect(settings(page).dialog).toBeVisible();
   const requests: string[] = [];
   page.on("request", (request) => requests.push(request.url()));
@@ -541,7 +542,7 @@ test.describe("Narrow Settings", () => {
 test("Files describes manual saves and Security opens the known-hosts tool", async ({ page }) => {
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Files & transfers");
   const dialog = settings(page).dialog;
   await expect(dialog.getByText(/Read-only files and failed saves save by hand/)).toBeVisible();
@@ -558,7 +559,7 @@ for (const width of [820, 680, 390, 320]) {
   test(`the full App scope stays readable at ${width}px`, async ({ page }) => {
     await page.goto("/");
     await expect(frame(page).tabs.first()).toBeVisible();
-    await settings(page).openWithShortcut();
+    await settings(page).open();
     const scope = settings(page).dialog.getByRole("button", { name: "Settings scope" });
     const label = scope.locator(".tm-select-value");
     await expect(label).toHaveText("App: This computer and synced devices");
@@ -583,7 +584,7 @@ for (const viewport of [
     await page.setViewportSize(viewport);
     await page.goto("/");
     await expect(frame(page).tabs.first()).toBeVisible();
-    await settings(page).openWithShortcut();
+    await settings(page).open();
     const dialog = settings(page).dialog;
     const groups = dialog.getByRole("navigation", { name: "Settings groups" }).getByRole("button");
     await expect(groups).toHaveCount(12);

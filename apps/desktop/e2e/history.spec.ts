@@ -162,7 +162,7 @@ test("deletion names every scope and removes only the confirmed tab", async ({ p
   const recorded = await openHistoryWith(page, "remove-this-tab");
   await recorded.getByRole("button", { name: "Close", exact: true }).click();
   const form = settings(page);
-  await form.openWithShortcut();
+  await form.open();
   await form.group("History & recordings");
   const section = form.dialog.getByRole("region", { name: "History storage" });
   const confirmScope = async (label: string) => {
@@ -213,7 +213,7 @@ test("confirmed tab deletion removes its recording and preserves a recording in 
   await expect(frame(page).tabs).toHaveCount(2);
   await recordFromTab("echo delete-tab-recording");
   const form = settings(page);
-  await form.openWithShortcut();
+  await form.open();
   await form.group("History & recordings");
   const panel = form.dialog.getByRole("region", { name: "History storage" });
   await panel.getByRole("button", { name: "Delete history and recordings" }).click();
@@ -235,14 +235,14 @@ test("switching command history off preserves earlier entries", async ({ page })
   await run(page, "echo before-disabled");
   await run(page, "echo pending-when-disabled");
   const form = settings(page);
-  await form.openWithShortcut();
+  await form.open();
   await form.group("History & recordings");
   const toggle = form.dialog.getByRole("switch", { name: "Record session history" });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   await page.keyboard.press("Escape");
   await run(page, "echo while-disabled");
-  await form.openWithShortcut();
+  await form.open();
   await form.group("History & recordings");
   await toggle.click();
   await expect(toggle).toBeChecked();
@@ -266,7 +266,7 @@ test("This tab deletes exited-session history and preserves a sibling tab", asyn
   await expect(frame(page).tabs).toHaveCount(2);
   await run(page, "exit 17");
   const form = settings(page);
-  await form.openWithShortcut();
+  await form.open();
   await form.group("History & recordings");
   const section = form.dialog.getByRole("region", { name: "History storage" });
   await section

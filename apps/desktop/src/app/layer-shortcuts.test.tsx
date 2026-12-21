@@ -65,5 +65,16 @@ describe("global shortcuts and the design layers", () => {
     document.activeElement?.dispatchEvent(event);
     expect(handled).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(false);
+    for (const key of ["+", "-", "0"]) {
+      const zoom = new KeyboardEvent("keydown", {
+        key,
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.activeElement?.dispatchEvent(zoom);
+      expect(zoom.defaultPrevented).toBe(true);
+    }
+    expect(handled).not.toHaveBeenCalled();
   });
 });

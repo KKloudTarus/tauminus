@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { dialogs, frame, palette as commandPalette } from "./pages/index.ts";
+import { dialogs, frame, settings, palette as commandPalette } from "./pages/index.ts";
 
 const panes = (page: Page) => frame(page).panes;
 const focusedPane = (page: Page) => frame(page).focusedPane;
@@ -261,7 +261,7 @@ test("runs commands from the palette", async ({ page }) => {
 
 test("switches theme in Settings and remembers it", async ({ page }) => {
   const html = page.locator("html");
-  await page.keyboard.press("Control+,");
+  await settings(page).open();
   await page.getByRole("button", { name: "Theme" }).click();
   await page.getByRole("option", { name: "Light" }).click();
   await expect(html).toHaveClass(/light/);

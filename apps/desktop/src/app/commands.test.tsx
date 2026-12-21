@@ -395,7 +395,31 @@ describe("the shell's commands", () => {
     expect(app.commands.get("app.quit")?.label).toBe("Quit Tauminus");
   });
 
-  it("Settings opens the dialog through the registry and Ctrl+comma, and says why it cannot without a store", () => {
+  it("routes shifted plus to application zoom once outside fields and IME", () => {
+    const app = bare(true);
+    const zoom = vi.spyOn(app.settings, "zoomApplication").mockResolvedValue(undefined);
+    const press = (target: HTMLElement, isComposing = false) => {
+      const event = new KeyboardEvent("keydown", {
+        key: "+",
+        code: "Equal",
+        ctrlKey: true,
+        shiftKey: true,
+        cancelable: true,
+        isComposing,
+      });
+      target.addEventListener("keydown", () => app.handleKey(event), { once: true });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const input = document.createElement("textarea");
+    expect(press(input)).toBe(false);
+    input.className = "xterm";
+    expect(press(input, true)).toBe(false);
+    expect(press(input)).toBe(true);
+    expect(zoom).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it("Settings opens through the registry, leaves Ctrl+comma free and reports a missing store", () => {
     const without = bare();
     expect(without.commands.run("app.settings")).toEqual({
       status: "unavailable",
@@ -413,9 +437,9 @@ describe("the shell's commands", () => {
       bubbles: true,
       cancelable: true,
     });
-    expect(app.handleKey(key)).toBe(true);
-    expect(key.defaultPrevented).toBe(true);
-    expect(app.settings.controller.request).toEqual({});
+    expect(app.handleKey(key)).toBe(false);
+    expect(key.defaultPrevented).toBe(false);
+    expect(app.settings.controller.request).toBeUndefined();
   });
 
   it("applies the stored appearance at start and keeps no theme command", async () => {

@@ -5,7 +5,7 @@
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
 import { bootScenario, TEN_HOSTS } from "./fixtures/index.ts";
-import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
+import { dialogs, frame, settings as settingsPage, palette as palettePage } from "./pages/index.ts";
 import { expectPhoneDialogBounds } from "./phone-controls.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
@@ -471,9 +471,7 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
 });
 
-test("keeps the sidebar's footer inside it, and shows the Settings shortcut in its tooltip", async ({
-  page,
-}) => {
+test("keeps the sidebar footer inside it without a default Settings shortcut", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
   const side = (await sidebar(page).boundingBox())!;
@@ -486,7 +484,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut in i
   }
   // Nothing lies over them: a click lands on each control itself.
   await Promise.all(controls.map((control) => control.click({ trial: true })));
-  // The row keeps its label whole; the shortcut shows in its tooltip, as on the rail.
+  // The unbound Settings command has no shortcut hint on the row or in the tooltip.
   await expect(settings.locator(".tm-btn-text")).toHaveText("Settings");
   expect(
     await settings.locator(".tm-btn-text").evaluate((text) => text.scrollWidth <= text.clientWidth),
@@ -494,7 +492,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut in i
   await expect(settings.locator("kbd")).toBeHidden();
   await settings.hover();
   await expect(page.getByRole("tooltip")).toContainText("Settings");
-  await expect(page.getByRole("tooltip").locator("kbd")).toBeVisible();
+  await expect(page.getByRole("tooltip").locator("kbd")).toHaveCount(0);
 });
 
 test("names hosts as written, whatever their typeface", async ({ page }) => {
@@ -553,7 +551,7 @@ test.describe("on a touch screen", () => {
   test("taps the bottom edge of Maximize above Add host at Small UI size", async ({ page }) => {
     await page.goto("/");
     await expect(focusedScreen(page)).toContainText("$");
-    await page.evaluate(() => document.documentElement.setAttribute("data-ui-size", "small"));
+    await page.evaluate(() => document.documentElement.style.setProperty("--tm-fs-md", "12px"));
     await frame(page).addHostButton.tap();
     const dialog = frame(page).addHostDialog;
     await expect(dialog).toBeVisible();
@@ -622,7 +620,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
   await expect.poll(terminalBackground).toBe("rgb(18, 18, 18)");
 
   const choose = async (theme: "Light" | "Dark") => {
-    await page.keyboard.press("Control+,");
+    await settingsPage(page).open();
     await page.getByRole("button", { name: "Theme" }).click();
     await page.getByRole("option", { name: theme }).click();
     await page.keyboard.press("Escape");

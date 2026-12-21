@@ -36,7 +36,7 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
+import { composing, focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -378,6 +378,19 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         !layerOpen()
       ) {
         shell.handleKey(event);
+      }
+      // Never let the webview apply a second, untracked zoom when a shortcut
+      // is unbound or suppressed by a text field or a modal.
+      if (
+        !event.defaultPrevented &&
+        !composing(event) &&
+        !event.altKey &&
+        (shell.platform === "mac"
+          ? event.metaKey && !event.ctrlKey
+          : event.ctrlKey && !event.metaKey) &&
+        ["+", "=", "-", "0"].includes(event.key)
+      ) {
+        event.preventDefault();
       }
     };
     window.addEventListener("keydown", onKeyDown);
