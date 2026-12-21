@@ -295,7 +295,11 @@ function HostInventory({
         ) : null}
       </div>
       {!online ? (
-        <p className="tm-set-note">Host is offline</p>
+        <p className="tm-set-note">
+          {checked === null
+            ? "Connect to " + name + " to check installed runtimes and agent CLIs."
+            : "Host is offline"}
+        </p>
       ) : unchecked && !checking && !checkFailed ? (
         <p className="tm-set-note">Not checked</p>
       ) : null}
@@ -305,16 +309,20 @@ function HostInventory({
           {error}
         </p>
       ) : null}
-      <DependencyList
-        title="Terminal tools"
-        rows={rows.filter((row) => row.id === "tmux" || row.id === "herdr")}
-        render={renderRow}
-      />
-      <DependencyList
-        title={`Agent CLIs on ${name}`}
-        rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
-        render={renderRow}
-      />
+      {(online || checked !== null) && (
+        <>
+          <DependencyList
+            title="Terminal tools"
+            rows={rows.filter((row) => row.id === "tmux" || row.id === "herdr")}
+            render={renderRow}
+          />
+          <DependencyList
+            title={`Agent CLIs on ${name}`}
+            rows={rows.filter((row) => row.id !== "tmux" && row.id !== "herdr")}
+            render={renderRow}
+          />
+        </>
+      )}
       {dialog && installs ? (
         <InstallDialog
           client={installs}

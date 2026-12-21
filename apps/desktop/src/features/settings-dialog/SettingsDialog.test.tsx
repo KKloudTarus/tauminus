@@ -307,7 +307,7 @@ describe("search", () => {
     await expect
       .element(screen.getByText("Row and control height", { exact: false }))
       .toBeVisible();
-    await search.fill("scales interface text");
+    await search.fill("menus panels");
     await expect.element(screen.getByText("Interface font size")).toBeVisible();
     await search.fill("typeface");
     await expect.element(screen.getByText("Interface font")).toBeVisible();
@@ -918,6 +918,24 @@ it("reviews local tools before granting YOLO, and keeps cancellation safe", asyn
   );
   const master = view.getByRole("switch", { name: "YOLO", exact: true });
   await expect.element(master).toBeEnabled();
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  await expect
+    .element(clis.getByRole("heading", { name: /Agent CLIs.*This computer/ }))
+    .toBeVisible();
+  const path = clis.getByText("/usr/bin/codex");
+  await expect.element(path).not.toBeVisible();
+  await clis.getByText("Codex", { exact: true }).click();
+  await expect.element(path).toBeVisible();
+  await expect.element(clis.getByText("Signed in", { exact: true })).toBeVisible();
+  await clis.getByText("OpenCode", { exact: true }).click();
+  await expect.element(clis.getByText("Sign-in unknown", { exact: true })).toBeVisible();
+  await expect
+    .element(
+      view
+        .getByRole("region", { name: "Launch permissions" })
+        .getByRole("switch", { name: "YOLO", exact: true }),
+    )
+    .toBeVisible();
   await master.click();
   const codex = view.getByRole("switch", { name: "YOLO for Codex" });
   await expect.element(codex).toBeChecked();
@@ -934,6 +952,28 @@ it("reviews local tools before granting YOLO, and keeps cancellation safe", asyn
   await expect.element(master).toBeChecked();
   await codex.click();
   await expect.element(master).not.toBeChecked();
+});
+
+it("keeps unchecked offline agents separate from local launch authority", async () => {
+  const agents = new FakeAgents();
+  const policy = vi.spyOn(agents, "hostMode");
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={[{ id: "h1", name: "Lab", ssh: true, online: false }]}
+      host="h1"
+      group="agents"
+      preflight={new FakeInventory()}
+      agents={async () => agents}
+      onClose={() => {}}
+    />,
+  );
+  await expect
+    .element(view.getByText("Connect to Lab to check installed agent CLIs."))
+    .toBeVisible();
+  await expect.element(view.getByRole("button", { name: "Rescan" })).toBeDisabled();
+  expect(view.getByRole("region", { name: "Launch permissions" }).query()).toBeNull();
+  expect(policy).not.toHaveBeenCalled();
 });
 
 it("reads the host agent inventory and rescans only when requested", async () => {

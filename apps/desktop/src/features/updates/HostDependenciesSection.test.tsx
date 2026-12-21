@@ -215,6 +215,21 @@ describe("Host dependencies in Settings", () => {
     await expect.element(tmux().getByText("Update available", { exact: true })).toBeVisible();
   });
 
+  it("offers a connection prerequisite for an offline host with no saved scan", async () => {
+    await render(
+      <HostDependenciesSection
+        client={new FakeHostDependencies()}
+        hosts={[{ id: "h1", name: "Lab", ssh: true, online: false }]}
+        scope="h1"
+      />,
+    );
+    await expect
+      .element(page.getByText("Connect to Lab to check installed runtimes and agent CLIs."))
+      .toBeVisible();
+    await expect.element(button("Check dependencies")).toBeDisabled();
+    expect(page.getByText("Check failed").query()).toBeNull();
+  });
+
   it("keeps supported actions unavailable while offline", async () => {
     const { deps, installs } = await fixture();
     await render(

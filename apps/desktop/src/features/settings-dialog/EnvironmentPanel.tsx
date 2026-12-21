@@ -4,17 +4,9 @@
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { familyOfText } from "@/features/hosts/project-dialog.ts";
 
-import { AgentIcon, BrandMark, ShellIcon } from "@/design/BrandMark.tsx";
+import { BrandMark, ShellIcon } from "@/design/BrandMark.tsx";
 import { osMark } from "@/design/brand.ts";
-import {
-  AgentMark,
-  Info,
-  Layers,
-  Refresh,
-  Server,
-  TerminalMark,
-  UserMark,
-} from "@/design/icons.tsx";
+import { Info, Layers, Refresh, Server, TerminalMark, UserMark } from "@/design/icons.tsx";
 import { Button, Select } from "@/design/index.ts";
 import type {
   InstallClient,
@@ -32,10 +24,6 @@ const GROUP_LABEL: Record<string, string> = {
   os: "System",
   shells: "Shells",
   access: "Account",
-  claude: "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  gemini: "Gemini CLI",
   runtimes: "tmux and Herdr",
 };
 
@@ -86,8 +74,7 @@ function probeIcon(probe: Probe) {
   }
   if (probe.group === "shells") return <TerminalMark />;
   if (probe.group === "access") return <UserMark />;
-  if (probe.group === "runtimes") return <Layers />;
-  return <AgentIcon agent={GROUP_LABEL[probe.group]} fallback={<AgentMark />} />;
+  return <Layers />;
 }
 
 function EnvironmentHelp({
@@ -135,20 +122,9 @@ function FoundChips({ probe, item }: { probe: Probe; item: Found }) {
       {probe.group === "shells" ? <ShellIcon name={item.path || item.name} size={12} /> : null}
       <span>{probe.group === "shells" ? shellLabel(item.name) : item.name}</span>
       {version ? <Chip>{version}</Chip> : null}
-      {AGENT_GROUPS.has(probe.group) ? (
-        <Pill tone={item.signedIn === "signedIn" ? "ok" : "neutral"}>
-          {SIGNED_IN[item.signedIn] ?? item.signedIn}
-        </Pill>
-      ) : null}
     </EnvironmentHelp>
   );
 }
-
-const SIGNED_IN: Record<string, string> = {
-  signedIn: "Signed in",
-  signedOut: "Signed out",
-  unknown: "Sign-in unknown",
-};
 
 /** A check that read the runtimes. A failed check says nothing either way. */
 const read = (probe: InventoryView["probes"][number]): boolean =>
@@ -180,9 +156,11 @@ export function EnvironmentPanel({
   host,
   label,
   notify,
+  online,
   secondary,
 }: {
   secondary?: ReactNode;
+  online: boolean;
   client: PreflightClient;
   /** Installs a runtime on the host, on the user's click. Absent, no install is offered. */
   installs?: InstallClient | undefined;
@@ -308,10 +286,9 @@ export function EnvironmentPanel({
   if (localWindows) shellOptions.unshift({ value: "", label: "System default", disabled: false });
 
   const probes = inventory?.probes ?? [];
-  // Agents a check read and did not find fold into one quiet line, as the launcher does.
-  const absent = probes.filter((p) => AGENT_GROUPS.has(p.group) && p.status === "notFound");
-  const listed = probes.filter((p) => !absent.includes(p));
-  const seen = probes.flatMap((p) => (p.observedMs === null ? [] : [p.observedMs]));
+  const listed = probes.filter((p) => !AGENT_GROUPS.has(p.group));
+  const connect = "Connect to " + label + " to check the environment.";
+  const seen = listed.flatMap((p) => (p.observedMs === null ? [] : [p.observedMs]));
   const checkedAt = seen.length ? Math.max(...seen) : undefined;
 
   return (
@@ -347,7 +324,9 @@ export function EnvironmentPanel({
                 <code>{current}</code>
               </EnvironmentHelp>
             ) : null}
-            {inventory && inventory.probes.length === 0 ? <span>Not checked yet.</span> : null}
+            {inventory && inventory.probes.length === 0 ? (
+              <span>{online ? "Not checked yet." : connect}</span>
+            ) : null}
             {inventory && inventory.probes.length > 0 && !inventory.tmuxControl.enabled ? (
               <EnvironmentHelp text={inventory.tmuxControl.reason}>
                 {inventory.tmuxControl.needsUpdate ? "tmux needs an update" : "tmux tabs are off"}
@@ -376,7 +355,8 @@ export function EnvironmentPanel({
             variant={inventory && inventory.probes.length > 0 ? "secondary" : "primary"}
             icon={<Refresh />}
             busy={checking}
-            disabled={checking}
+            disabled={checking || !online}
+            {...(!online ? { reason: connect } : {})}
             onClick={check}
           >
             Check environment
@@ -422,7 +402,7 @@ export function EnvironmentPanel({
           />
         )}
         {checkedAt !== undefined && <p className="tm-set-meta">Checked {at(checkedAt)}</p>}
-        {inventory && inventory.probes.length > 0 ? (
+        {listed.length > 0 ? (
           <ul className="tm-set-items" aria-label={`Environment of ${label}`}>
             {listed.map((p) => (
               <Item
@@ -453,7 +433,12 @@ export function EnvironmentPanel({
                   installs && p.group === "runtimes" && read(p) ? (
                     <>
                       {offersTmux(p) ? (
-                        <Button size="sm" onClick={() => setInstalling("tmux")}>
+                        <Button
+                          size="sm"
+                          disabled={!online}
+                          {...(!online ? { reason: "Host is offline" } : {})}
+                          onClick={() => setInstalling("tmux")}
+                        >
                           Install tmux
                         </Button>
                       ) : null}
@@ -467,20 +452,11 @@ export function EnvironmentPanel({
                 }
               />
             ))}
-            {absent.length > 0 ? (
-              <li className="tm-set-fold">
-                <EnvironmentHelp
-                  text={absent.map((p) => GROUP_LABEL[p.group] ?? p.group).join(", ")}
-                >
-                  {absent.length === 1
-                    ? `${GROUP_LABEL[absent[0]!.group] ?? absent[0]!.group} not installed`
-                    : `${absent.length} agents not installed`}
-                </EnvironmentHelp>
-              </li>
-            ) : null}
           </ul>
         ) : (
-          <p className="tm-set-desc">Check environment to see tools on {label}.</p>
+          <p className="tm-set-desc">
+            {online ? "Check environment to see tools on " + label + "." : connect}
+          </p>
         )}
       </details>
       {installs && installing ? (
@@ -490,6 +466,7 @@ export function EnvironmentPanel({
           host={host}
           label={label}
           runtime={installing}
+          blocked={!online ? "Host is offline" : undefined}
           onClose={() => setInstalling(undefined)}
           onEnded={() => {
             void take(client.get(host), "Could not read the saved check.");

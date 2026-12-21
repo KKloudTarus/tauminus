@@ -177,8 +177,11 @@ export function useLocalModes(
       const checked = selected.includes(tool.id);
       const flags = tool.flags.join(" ");
       return (
-        <div>
-          <code className="tm-set-desc wrap-anywhere">{checked ? flags : <s>{flags}</s>}</code>
+        <div key={tool.id} className="tm-set-row">
+          <div className="tm-set-text">
+            <span className="tm-set-label">{name}</span>
+            <code className="tm-set-desc wrap-anywhere">{checked ? flags : <s>{flags}</s>}</code>
+          </div>
           <Switch
             aria-label={"YOLO for " + name}
             checked={checked}

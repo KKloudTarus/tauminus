@@ -39,6 +39,9 @@ it("explains retained incomplete recordings and requires confirmation to include
     await render(<HistoryStorage shell={shell} />);
     const clear = page.getByRole("button", { name: "Delete all full output..." });
     await expect.element(clear).toBeDisabled();
+    const output = page.getByRole("region", { name: "Full output storage" });
+    await expect.element(output.getByText("Stored command output")).toBeVisible();
+    await expect.element(output.getByText(/^This computer/)).toBeVisible();
     await expect.element(clear).toHaveAccessibleDescription("No full output is stored");
     const scope = page.getByRole("button", { name: "Delete scope" });
     const choose = async (label: string) => {

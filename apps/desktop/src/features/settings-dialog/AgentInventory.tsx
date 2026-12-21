@@ -29,11 +29,13 @@ const agentNames: Record<string, string> = {
 
 export function AgentInventory({
   local,
+  label,
   check,
   agents,
   online,
 }: {
   local: boolean;
+  label: string;
   check: AgentInventoryCheck;
   agents?: (() => Promise<AgentsClient>) | undefined;
   online: boolean;
@@ -75,54 +77,59 @@ export function AgentInventory({
   // one, so it is listed on its own.
   const probed = new Set(probes.map((probe) => agentNames[probe.group]));
   const unprobed = capabilities.filter((row) => !probed.has(row.name));
-  // As the reference: every agent on its own line, found or not, with where it runs
-  // from and where its status comes from.
+  const needsConnection = !online && !probes.length;
   return (
-    <section aria-label="Agent CLIs" className="tm-set-block">
-      <div className="tm-set-subhead">
-        <h3 className="tm-set-gh">Agent CLIs</h3>
-        <Button
-          size="sm"
-          icon={<Refresh />}
-          busy={busy}
-          disabled={!online}
-          {...(!online ? { reason: "The host is offline" } : {})}
-          onClick={rescan}
-        >
-          Rescan
-        </Button>
-      </div>
-      {modes?.header}
-      {!busy && error && (
-        <p role="alert" className="tm-set-error">
-          {error}
-        </p>
-      )}
-      {!busy && !error && !probes.length && (
-        <p className="tm-set-desc">Not checked yet. Rescan only reads; nothing is installed.</p>
-      )}
-      {capabilityError && (
-        <p role="alert" className="tm-set-error">
-          Could not read agent status sources.
-        </p>
-      )}
-      {(probes.length > 0 || unprobed.length > 0) && (
-        <ul className="tm-set-agents">
-          {probes.map((probe) => {
-            const name = agentNames[probe.group] ?? probe.group;
-            const item = probe.data[0];
-            const source = sourceOf(name);
-            const state =
-              probe.status === "notFound"
-                ? { text: "Not installed", tone: "off" }
-                : probe.status === "failed"
-                  ? { text: "Check failed", tone: "bad" }
-                  : item
-                    ? { text: "Found", tone: "ok" }
-                    : { text: "Not checked", tone: "off" };
-            return (
-              <li key={probe.group}>
-                <div>
+    <>
+      <section aria-label="Agent CLIs" className="tm-set-block">
+        <div className="tm-set-subhead">
+          <h3 className="tm-set-gh">
+            Agent CLIs <span className="tm-set-desc">· {label}</span>
+          </h3>
+          <Button
+            size="sm"
+            icon={<Refresh />}
+            busy={busy}
+            disabled={!online}
+            {...(!online ? { reason: "The host is offline" } : {})}
+            onClick={rescan}
+          >
+            Rescan
+          </Button>
+        </div>
+        {!busy && error && (
+          <p role="alert" className="tm-set-error">
+            {error}
+          </p>
+        )}
+        {needsConnection && (
+          <p className="tm-set-desc">Connect to {label} to check installed agent CLIs.</p>
+        )}
+        {online && !busy && !error && !probes.length && (
+          <p className="tm-set-desc">Not checked yet. Rescan only reads; nothing is installed.</p>
+        )}
+        {capabilityError && (
+          <p role="alert" className="tm-set-error">
+            Could not read agent status sources.
+          </p>
+        )}
+        {!needsConnection && (probes.length > 0 || unprobed.length > 0) && (
+          <ul className="tm-set-agents">
+            {probes.map((probe) => {
+              const name = agentNames[probe.group] ?? probe.group;
+              const item = probe.data[0];
+              const source = sourceOf(name);
+              const state =
+                probe.status === "notFound"
+                  ? { text: "Not installed", tone: "off" }
+                  : probe.status === "failed"
+                    ? { text: "Check failed", tone: "bad" }
+                    : probe.status === "unsupported"
+                      ? { text: "Unavailable", tone: "off" }
+                      : item
+                        ? { text: "Found", tone: "ok" }
+                        : { text: "Not checked", tone: "off" };
+              const summary = (
+                <span className="tm-set-agent-summary">
                   <span className="tm-set-agent-name">
                     <AgentIcon agent={name} fallback={<AgentMark />} />
                     <strong>{name}</strong>
@@ -135,43 +142,78 @@ export function AgentInventory({
                   <span data-tone={state.tone} data-tip={probe.reason ?? undefined}>
                     {state.text}
                   </span>
-                </div>
-                {modes?.row(probe.group, name)}
-                {local && probe.group === "opencode" && item && (
-                  <details>
-                    <summary>Configure permissions</summary>
-                    <p className="tm-set-desc">
-                      Review the permission schema for OpenCode {item.version ?? "on this device"}{" "}
-                      before editing opencode.json or opencode.jsonc in your project. Choose ask,
-                      allow or deny per action where supported. Keep existing restrictions and
-                      restart OpenCode. Tauminus leaves the configuration unchanged.
-                    </p>
-                  </details>
-                )}
-                {item?.path ? (
-                  <code className="tm-set-trunc" data-tip={item.path}>
-                    {item.path}
-                  </code>
-                ) : null}
-                {source ? <SourceLine source={source} /> : null}
-              </li>
-            );
-          })}
-          {unprobed.map((row) => (
-            <li key={row.id}>
-              <div>
-                <span className="tm-set-agent-name">
-                  <AgentIcon agent={row.name} fallback={<AgentMark />} />
-                  <strong>{row.name}</strong>
                 </span>
-              </div>
-              <SourceLine source={row} />
-            </li>
-          ))}
-        </ul>
+              );
+              const paths = probe.data.filter((entry) => entry.path);
+              return (
+                <li key={probe.group}>
+                  {probe.status === "found" && paths.length ? (
+                    <details>
+                      <summary>{summary}</summary>
+                      {paths.map((entry) => (
+                        <code key={entry.path} className="wrap-anywhere">
+                          {entry.path}
+                        </code>
+                      ))}
+                      {item && (
+                        <p className="tm-set-desc">
+                          {item.signedIn === "signedIn"
+                            ? "Signed in"
+                            : item.signedIn === "signedOut"
+                              ? "Signed out"
+                              : "Sign-in unknown"}
+                        </p>
+                      )}
+                      {source && <SourceLine source={source} />}
+                      {local && probe.group === "opencode" && item && (
+                        <details>
+                          <summary>Configure permissions</summary>
+                          <p className="tm-set-desc">
+                            Review the permission schema for OpenCode{" "}
+                            {item.version ?? "on this device"} before editing opencode.json or
+                            opencode.jsonc in your project. Choose ask, allow or deny per action
+                            where supported. Keep existing restrictions and restart OpenCode.
+                            Tauminus leaves the configuration unchanged.
+                          </p>
+                        </details>
+                      )}
+                    </details>
+                  ) : (
+                    <>
+                      {summary}
+                      {source && <SourceLine source={source} />}
+                    </>
+                  )}
+                </li>
+              );
+            })}
+            {unprobed.map((row) => (
+              <li key={row.id}>
+                <div>
+                  <span className="tm-set-agent-name">
+                    <AgentIcon agent={row.name} fallback={<AgentMark />} />
+                    <strong>{row.name}</strong>
+                  </span>
+                </div>
+                <SourceLine source={row} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      {local && modes && (
+        <section aria-label="Launch permissions" className="tm-set-block">
+          <h3 className="tm-set-gh">
+            Launch permissions <span className="tm-set-desc">· This computer</span>
+          </h3>
+          <div className="tm-set-rows">
+            {modes.header}
+            {probes.map((probe) => modes.row(probe.group, agentNames[probe.group] ?? probe.group))}
+            {modes.footer}
+          </div>
+        </section>
       )}
-      {modes?.footer}
-    </section>
+    </>
   );
 }
 

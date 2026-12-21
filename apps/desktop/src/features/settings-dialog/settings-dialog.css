@@ -1307,8 +1307,24 @@ button.tm-set-info {
 .tm-set-agents > li:last-child {
   border-bottom: 0;
 }
-.tm-set-agents > li > div {
+.tm-set-agents summary {
   display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+  cursor: pointer;
+}
+.tm-set-agents summary::before {
+  content: "\203a";
+  color: var(--tm-muted);
+}
+.tm-set-agents details[open] > summary::before {
+  transform: rotate(90deg);
+}
+.tm-set-agents > li > div,
+.tm-set-agent-summary {
+  flex: 1;
+  display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: space-between;
   gap: var(--tm-space-3);

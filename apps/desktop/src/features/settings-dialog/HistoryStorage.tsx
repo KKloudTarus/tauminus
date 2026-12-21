@@ -178,8 +178,8 @@ export function HistoryStorage({
             <div className="tm-set-text">
               <span className="tm-set-label">Export</span>
               <p className="tm-set-desc">
-                One session log at a time{host ? " from " + host.label : ""}. Secrets typed at
-                sign-in prompts are never recorded.
+                One session log at a time from {label}. Secrets typed at sign-in prompts are never
+                recorded.
               </p>
             </div>
             <Button
@@ -303,8 +303,9 @@ function FullOutputStorage({ client }: { client: CommandOutputsClient }) {
     <section aria-label="Full output storage" className="tm-set-rows">
       <div className="tm-set-row tm-set-row-center">
         <div className="tm-set-text">
-          <span className="tm-set-label">Full output</span>
+          <span className="tm-set-label">Stored command output</span>
           <p className="tm-set-desc">
+            This computer ·{" "}
             {usage
               ? `${usage.files} command${usage.files === 1 ? "" : "s"} · ${sizeText(usage.bytes ?? 0)}`
               : "…"}
@@ -327,7 +328,9 @@ function FullOutputStorage({ client }: { client: CommandOutputsClient }) {
       </div>
       {asking && (
         <fieldset aria-label="Confirm full output deletion" className="tm-set-confirm">
-          <p className="tm-set-desc">Delete all kept full output? Command history stays.</p>
+          <p className="tm-set-desc">
+            Delete all kept command output on this computer? Command history stays.
+          </p>
           <div className="tm-set-actions">
             <Button disabled={busy} onClick={() => setAsking(false)}>
               Cancel

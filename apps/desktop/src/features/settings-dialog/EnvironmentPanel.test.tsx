@@ -36,65 +36,40 @@ function open(host?: string) {
 }
 
 describe("Terminal group environment", () => {
-  it.each(["click", "hover", "focus"] as const)(
-    "updates help opened by %s when a pending check finds different missing agents",
-    async (via) => {
-      const saved = await new FakeInventory().run(null);
-      let finishCheck!: (view: InventoryView) => void;
-      const client: PreflightClient = {
-        get: () => Promise.resolve(saved),
-        run: () =>
-          new Promise((resolve) => {
-            finishCheck = resolve;
-          }),
-        setDefaultShell: () => Promise.reject(new Error("Help changed the shell")),
-      };
-      await render(
-        <>
-          <TooltipLayer />
-          <SettingsDialog
-            client={fakeSettings()}
-            hosts={HOSTS}
-            group="terminal"
-            preflight={client}
-            onClose={() => undefined}
-          />
-        </>,
-      );
-      const check = page.getByRole("button", { name: "Check environment" });
-      const missing = page.getByRole("button", { name: "2 agents not installed" });
-      const tip = page.getByRole("tooltip");
-      const reveal = async () => {
-        if (via === "click") await missing.click();
-        else if (via === "hover") await userEvent.hover(missing);
-        else {
-          await userEvent.keyboard("{Tab}");
-          missing.element().focus();
-        }
-      };
-      await check.click();
-      await reveal();
-      await expect.element(tip).toHaveTextContent("Claude Code, Gemini CLI");
-      finishCheck({
-        ...saved,
-        probes: saved.probes.map((p) => ({
-          ...p,
-          group: p.group === "claude" ? "codex" : p.group === "codex" ? "claude" : p.group,
-        })),
-      });
-      await expect.element(tip).toHaveTextContent("Codex, Gemini CLI");
-      await expect.element(missing).toHaveAccessibleDescription("Codex, Gemini CLI");
-      await userEvent.keyboard("{Escape}");
-      await expect.element(tip).not.toBeInTheDocument();
-      await expect.element(via === "hover" ? check : missing).toHaveFocus();
-      await check.click();
-      await reveal();
-      await expect.element(tip).toHaveTextContent("Codex, Gemini CLI");
-      finishCheck({ ...saved, probes: saved.probes.filter((p) => p.status !== "notFound") });
-      await expect.element(missing).not.toBeInTheDocument();
-      await expect.element(tip).not.toBeInTheDocument();
-    },
-  );
+  it("keeps agent probes in Agents and sessions, away from shell details", async () => {
+    await render(
+      <SettingsDialog
+        client={fakeSettings()}
+        hosts={HOSTS}
+        group="terminal"
+        preflight={new FakeInventory()}
+        onClose={() => undefined}
+      />,
+    );
+    await page.getByRole("button", { name: "Check environment" }).click();
+    const list = page.getByRole("list", { name: "Environment of This computer" });
+    await expect.element(list.getByText("Shells", { exact: true })).toBeVisible();
+    expect(list.element().textContent).not.toMatch(/Codex|OpenCode|agents not installed/);
+  });
+
+  it("explains the connection prerequisite without probing an offline host", async () => {
+    const client = new FakeInventory();
+    await render(
+      <SettingsDialog
+        client={fakeSettings()}
+        hosts={[{ id: "h1", name: "Lab", online: false, ssh: true }]}
+        group="terminal"
+        host="h1"
+        preflight={client}
+        onClose={() => undefined}
+      />,
+    );
+    await expect.element(page.getByRole("button", { name: "Check environment" })).toBeDisabled();
+    await expect
+      .element(page.getByText("Connect to Lab to check the environment.").first())
+      .toBeVisible();
+    expect(client.now).toBe(1_700_000_000_000);
+  });
 
   it("reads help without checking the host or changing the shell", async () => {
     const client = new FakeInventory();
@@ -184,9 +159,6 @@ describe("Terminal group environment", () => {
     await page.getByRole("button", { name: "Check environment" }).click();
     const list = page.getByRole("list", { name: "Environment of This computer" });
     await expect.element(list.getByText("Shells")).toBeVisible();
-    // Each agent shows its version as a chip and its sign-in state as a pill.
-    await expect.element(list.getByText("Signed in", { exact: true })).toBeVisible();
-    await expect.element(list.getByText("Sign-in unknown", { exact: true })).toBeVisible();
     await expect.element(page.getByText(/^Checked /)).toBeVisible();
   });
 
