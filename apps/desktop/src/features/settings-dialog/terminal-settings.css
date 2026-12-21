@@ -14,6 +14,15 @@
   margin-inline-start: 0;
 }
 
+.tm-terminal-fold > summary {
+  padding-inline: var(--tm-space-1);
+  font-size: var(--tm-fs-md);
+}
+
+.tm-terminal-fold > .tm-set-rows {
+  margin-block: var(--tm-space-1) var(--tm-space-3);
+}
+
 .tm-terminal-cursor {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

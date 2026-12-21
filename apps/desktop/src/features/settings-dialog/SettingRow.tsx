@@ -137,13 +137,7 @@ export function SettingRow({
   const noteId = showStorage ? metaId : `${storageId} ${metaId}`;
   const control = (() => {
     const kind = view.kind;
-    const step = typographyStep(entry.id);
-    if (
-      step &&
-      kind.type === "int" &&
-      typeof shown === "number" &&
-      view.default.int !== undefined
-    ) {
+    if (kind.type === "int" && typeof shown === "number" && view.default.int !== undefined) {
       return (
         <NumberStepper
           id={controlId}
@@ -152,7 +146,7 @@ export function SettingRow({
           kind={kind}
           value={shown}
           initial={view.default.int}
-          step={step}
+          pendingEdit={view.apply !== "now"}
           disabled={disabled}
           onChange={onChange}
         />
@@ -317,7 +311,7 @@ function NumberStepper({
   kind,
   value,
   initial,
-  step,
+  pendingEdit,
   disabled,
   onChange,
 }: {
@@ -327,19 +321,22 @@ function NumberStepper({
   kind: Extract<SettingView["kind"], { type: "int" }>;
   value: number;
   initial: number;
-  step: number;
+  pendingEdit: boolean;
   disabled: boolean;
   onChange: (n: number) => void;
 }) {
   const t = useUiText();
   const [draft, setDraft] = useState<string>();
   const { min, max } = kind;
+  const precision = typographyStep(entry.id);
+  // Scrollback steps by 1000 but accepts any in-range integer typed by the user.
+  const step = precision ?? (entry.id === "terminal.scrollback" ? 1000 : 1);
   const unit = entry.unit ?? "";
   const error =
     draft === undefined
       ? undefined
       : (problem(kind, draft) ??
-        (Number(draft) % step ? `${t("Step size")} ${step}${unit}` : undefined));
+        (precision && Number(draft) % precision ? `${t("Step size")} ${step}${unit}` : undefined));
   const current = draft === undefined || error ? value : Number(draft);
   const commit = (n: number) => {
     setDraft(undefined);
@@ -360,21 +357,26 @@ function NumberStepper({
       <span className="tm-number-stepper">
         {button("Reset", initial)}
         <span className="tm-number-control">
-          {button("Decrease", current - step)}
+          {button("Decrease", Math.max(min, current - step))}
           <TextInput
+            style={{ width: Math.max(4, String(max).length) + "ch" }}
             id={id}
             inputMode="numeric"
-            type="number"
-            min={min}
-            max={max}
-            step={step}
+            {...(precision
+              ? { type: "number", min, max, step, "aria-valuetext": current + unit }
+              : { type: "text" })}
             disabled={disabled}
-            aria-valuetext={current + unit}
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? `${describedBy} ${id}-error` : describedBy}
             value={draft ?? value}
-            onFocus={(e) => e.currentTarget.select()}
-            onChange={(e) => setDraft(e.currentTarget.value)}
+            onFocus={(e) => {
+              if (draft === undefined) e.currentTarget.select();
+            }}
+            onChange={(e) => {
+              const text = e.currentTarget.value;
+              if (!precision && pendingEdit && !problem(kind, text)) commit(Number(text));
+              else setDraft(text);
+            }}
             onBlur={(e) => {
               if (onScreen(e.currentTarget)) commit(current);
             }}
@@ -385,15 +387,17 @@ function NumberStepper({
                   commit(current);
                   break;
                 case "ArrowUp":
-                  commit(current + step);
+                  commit(Math.min(max, current + step));
                   break;
                 case "ArrowDown":
-                  commit(current - step);
+                  commit(Math.max(min, current - step));
                   break;
                 case "Home":
+                  if (!precision) return;
                   commit(min);
                   break;
                 case "End":
+                  if (!precision) return;
                   commit(max);
                   break;
                 default:
@@ -403,7 +407,7 @@ function NumberStepper({
             }}
           />
           {unit && <span aria-hidden="true">{unit}</span>}
-          {button("Increase", current + step)}
+          {button("Increase", Math.min(max, current + step))}
         </span>
       </span>
       {error && (

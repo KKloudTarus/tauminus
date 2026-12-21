@@ -733,10 +733,14 @@ describe("scope", () => {
     expect(await value(client, "terminal.scrollback", "h1")).toBe(20000);
     const input = row()?.querySelector("input");
     expect(input).not.toBeNull();
-    await screen.getByRole("textbox", { name: "Scrollback lines" }).fill("30000");
+    await screen.getByRole("button", { name: "Increase Scrollback lines" }).click();
+    await expect
+      .element(screen.getByRole("textbox", { name: "Scrollback lines" }))
+      .toHaveValue("21000");
+    await screen.getByRole("textbox", { name: "Scrollback lines" }).fill("30001");
     await expect.element(screen.getByText("Not applied yet")).toBeVisible();
     await screen.getByRole("button", { name: "Apply" }).click();
-    await expect.poll(() => value(client, "terminal.scrollback", "h1")).toBe(30000);
+    await expect.poll(() => value(client, "terminal.scrollback", "h1")).toBe(30001);
     expect(await value(client, "terminal.scrollback")).toBe(20000);
     rowButton("Scrollback lines", "Use app value").click();
     await expect.poll(() => value(client, "terminal.scrollback", "h1")).toBe(20000);

@@ -14,6 +14,7 @@
 
 .tm-number-control {
   min-height: var(--tm-ctl-h);
+  min-width: 134px;
   justify-content: space-between;
   background: var(--tm-field-bg);
   border-radius: var(--tm-field-radius);
@@ -23,7 +24,6 @@
 
 .tm-number-control .tm-input {
   appearance: textfield;
-  width: 4ch;
   padding: 0;
   background: transparent;
   text-align: center;

@@ -140,13 +140,13 @@ export function TerminalSettings({
       .filter((e) => e !== undefined);
     return (
       <details
-        className="tm-set-fold"
+        className="tm-set-fold tm-terminal-fold"
         ref={(el) => {
           if (el && controls.some((e) => reveal(e.id))) el.open = true;
         }}
       >
         <summary>{t(name)}</summary>
-        {controls.map(row)}
+        <div className="tm-set-rows">{controls.map(row)}</div>
       </details>
     );
   };
