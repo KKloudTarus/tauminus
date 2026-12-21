@@ -41,7 +41,7 @@ struct YoloToolView {
     flags: Vec<String>,
 }
 
-fn failed(error: impl ToString) -> CommandError {
+fn failed(error: &(impl ToString + ?Sized)) -> CommandError {
     CommandError::new(ErrorCode::StoreFailed, error.to_string())
 }
 fn stale() -> CommandError {
@@ -52,12 +52,15 @@ fn stale() -> CommandError {
 }
 
 async fn read(store: &Arc<dyn StateStore>) -> Result<(Option<String>, Policy), CommandError> {
-    let raw = store.setting(KEY.into()).await.map_err(failed)?;
+    let raw = store
+        .setting(KEY.into())
+        .await
+        .map_err(|error| failed(&error))?;
     let value = raw
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(failed)?
+        .map_err(|error| failed(&error))?
         .unwrap_or_default();
     Ok((raw, value))
 }
@@ -128,7 +131,10 @@ fn store(agents: &AgentsState) -> Result<&Arc<dyn StateStore>, CommandError> {
 
 async fn view(preflight: &PreflightState, p: &Policy) -> Result<YoloPolicyView, CommandError> {
     let (book, _) = preflight.0.as_ref().ok_or_else(stale)?;
-    let inventory = book.inventory_get(&HostRef::Local).await.map_err(failed)?;
+    let inventory = book
+        .inventory_get(&HostRef::Local)
+        .await
+        .map_err(|error| failed(&error))?;
     let available: Vec<_> = AgentCli::ALL
         .into_iter()
         .filter_map(|cli| {
@@ -238,10 +244,10 @@ pub(crate) async fn agent_set_host_mode(
         .swap_setting(
             KEY.into(),
             before,
-            serde_json::to_string(&policy).map_err(failed)?,
+            serde_json::to_string(&policy).map_err(|error| failed(&error))?,
         )
         .await
-        .map_err(failed)?
+        .map_err(|error| failed(&error))?
     {
         return Err(stale());
     }

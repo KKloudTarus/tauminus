@@ -1102,17 +1102,16 @@ fn manage_agents<R: tauri::Runtime>(
     #[cfg(test)]
     let sources = test_sources(app, sources);
     let helper = Arc::clone(&sources.helper);
+    let state_store = app
+        .state::<settings::StateDb>()
+        .store
+        .as_ref()
+        .ok()
+        .cloned();
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
         (Some(saved), Some(preflight)) => {
             let inventory: Arc<dyn tauminus_app::ports::AgentInventory> =
-                Arc::new(agents::PreflightInventory(
-                    preflight,
-                    app.state::<settings::StateDb>()
-                        .store
-                        .as_ref()
-                        .ok()
-                        .cloned(),
-                ));
+                Arc::new(agents::PreflightInventory(preflight, state_store.clone()));
             app.manage(Arc::clone(&inventory));
             Arc::new(
                 tauminus_agents::TmuxAgentRuntime::new(
@@ -1156,12 +1155,6 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
-    let state_store = app
-        .state::<settings::StateDb>()
-        .store
-        .as_ref()
-        .ok()
-        .cloned();
     app.manage(
         agents::AgentsState::new(agent_sessions, screens, sources)
             .with_consent(consent)
