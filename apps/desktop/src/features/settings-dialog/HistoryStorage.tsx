@@ -10,7 +10,11 @@ import { sizeText } from "@/features/command-output/records.ts";
 import type { CommandOutputsClient, OutputUsageSpec } from "@/ipc/index.ts";
 
 type Scope = "tab" | "host" | "all";
-const labels = { tab: "This tab", host: "This host", all: "Everything on this computer" } as const;
+const labels = {
+  tab: "This tab",
+  host: "Local shell",
+  all: "Everything on this computer",
+} as const;
 
 export function HistoryStorage({
   shell,
@@ -22,11 +26,12 @@ export function HistoryStorage({
   const history = shell.terminalTools.history;
   const recordings = shell.recordings;
   const [origin] = useState(() => {
-    const tab = shell.workspace.activeTab;
-    const host = hostId ?? shell.hostActions.focusedHost()?.id ?? null;
+    const tab = hostId === undefined ? shell.workspace.activeTab : undefined;
+    const host = hostId ?? null;
     const label =
       shell.hosts.getSnapshot().view.hosts.find((item) => item.id === host)?.label ??
-      "This computer";
+      host ??
+      "Local shell";
     const sessions = tab ? shell.terminalTools.historySessionsForTab(tab) : Promise.resolve([]);
     return {
       host,
@@ -35,7 +40,7 @@ export function HistoryStorage({
       sessions,
     };
   });
-  const [scope, setScope] = useState<Scope>("tab");
+  const [scope, setScope] = useState<Scope>(hostId === undefined ? "tab" : "host");
   const [location, setLocation] = useState("");
   const [sessionIds, setSessionIds] = useState<readonly string[]>([]);
   const [confirmation, setConfirmation] = useState<Scope>();
@@ -44,6 +49,7 @@ export function HistoryStorage({
   const locationId = useId();
   useEffect(() => {
     let current = true;
+    if (origin.host !== null) return;
     void history?.storage().then(
       (path) => {
         if (current) setLocation(path);
@@ -69,15 +75,22 @@ export function HistoryStorage({
     scope === "tab"
       ? `This tab (${origin.tab ?? "terminal"})`
       : scope === "host"
-        ? `This host (${origin.label})`
+        ? origin.label
         : labels.all;
+  const missing = () =>
+    origin.host !== null && !shell.hosts.getSnapshot().view.hosts.some((h) => h.id === origin.host);
   const prepare = () => {
     if (!history || (scope === "tab" && !sessionIds.length)) return;
     setMessage("");
     setConfirmation(scope);
   };
   const remove = async () => {
-    if (!confirmation || !history) return;
+    if (!confirmation || !history || busy) return;
+    if (missing()) {
+      setMessage("This host is no longer saved.");
+      setConfirmation(undefined);
+      return;
+    }
     setBusy(true);
     let commands = 0;
     let logs = 0;
@@ -108,7 +121,7 @@ export function HistoryStorage({
         `Deleted ${commands} command${commands === 1 ? "" : "s"} and ${logs} recording${logs === 1 ? "" : "s"}.` +
           (active ? ` Kept ${active} active recording${active === 1 ? "" : "s"}.` : "") +
           (unclassified
-            ? ` Kept ${unclassified} incomplete recording${unclassified === 1 ? "" : "s"} with missing metadata. Choose “Everything on this computer” to include ${unclassified === 1 ? "it" : "them"}.`
+            ? ` Kept ${unclassified} incomplete recording${unclassified === 1 ? "" : "s"} with missing metadata.${origin.host === null ? ` Choose “Everything on this computer” to include ${unclassified === 1 ? "it" : "them"}.` : ""}`
             : ""),
       );
     } catch (error) {
@@ -156,7 +169,11 @@ export function HistoryStorage({
             <Button
               icon={<Download />}
               aria-label="Export one log..."
-              onClick={() => shell.hostActions.openTerminalTools("Session logs", origin.host)}
+              onClick={() =>
+                missing()
+                  ? setMessage("This host is no longer saved.")
+                  : shell.hostActions.openTerminalTools("Session logs", origin.host)
+              }
             >
               Export…
             </Button>
@@ -165,20 +182,26 @@ export function HistoryStorage({
         <div className="tm-set-row tm-set-row-center">
           <div className="tm-set-inline">
             <span className="tm-set-label">Delete history</span>
-            <span className="tm-set-desc">Scope</span>
-            <Select
-              aria-label="Delete scope"
-              className="tm-set-delete-scope"
-              value={scope}
-              disabled={busy || !!confirmation}
-              options={(["tab", "host", "all"] as const).map((item) => ({
-                value: item,
-                label: labels[item],
-              }))}
-              onChange={(next) => {
-                if (next === "tab" || next === "host" || next === "all") setScope(next);
-              }}
-            />
+            {origin.host !== null ? (
+              <span>{origin.label}</span>
+            ) : (
+              <>
+                <span className="tm-set-desc">Scope</span>
+                <Select
+                  aria-label="Delete scope"
+                  className="tm-set-delete-scope"
+                  value={scope}
+                  disabled={busy || !!confirmation}
+                  options={(["tab", "host", "all"] as const).map((item) => ({
+                    value: item,
+                    label: labels[item],
+                  }))}
+                  onChange={(next) => {
+                    if (next === "tab" || next === "host" || next === "all") setScope(next);
+                  }}
+                />
+              </>
+            )}
           </div>
           {!confirmation && (
             <Button
@@ -211,7 +234,7 @@ export function HistoryStorage({
           {message}
         </output>
       </section>
-      {shell.terminalTools.outputsClient && (
+      {origin.host === null && shell.terminalTools.outputsClient && (
         <FullOutputStorage client={shell.terminalTools.outputsClient} />
       )}
     </>

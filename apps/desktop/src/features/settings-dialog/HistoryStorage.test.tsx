@@ -41,9 +41,9 @@ it("explains retained incomplete recordings and requires confirmation to include
       await page.getByRole("option", { name: label }).click();
     };
     const prepare = page.getByRole("button", { name: "Delete history and recordings..." });
-    await choose("This host");
+    await choose("Local shell");
     await prepare.click();
-    await page.getByRole("button", { name: /Delete for This host/ }).click();
+    await page.getByRole("button", { name: /Delete for Local shell/ }).click();
     await expect.poll(message).toContain("Kept 1 incomplete recording with missing metadata");
     expect(message()).toContain("Everything on this computer");
     expect(remove).toHaveBeenLastCalledWith({ kind: "host", host: null });
@@ -53,6 +53,49 @@ it("explains retained incomplete recordings and requires confirmation to include
     await page.getByRole("button", { name: "Delete for Everything on this computer" }).click();
     await expect.poll(message).toBe("Deleted 0 commands and 1 recording. Kept 1 active recording.");
     expect(remove).toHaveBeenLastCalledWith({ kind: "all" });
+  } finally {
+    shell.dispose();
+  }
+});
+
+it("keeps deletion on Lab with no tab, local, or all-device choice", async () => {
+  const hosts = fakeHosts();
+  const lab = (await hosts.saveHost({ label: "Lab", address: "lab.test" })).hosts[0]!;
+  await hosts.saveHost({ label: "Build", address: "build.test" });
+  const history = fakeHistory();
+  const clear = vi.spyOn(history, "clear").mockResolvedValue(2);
+  const recordings = fakeRecordings(() => false);
+  const remove = vi
+    .spyOn(recordings, "removeScope")
+    .mockResolvedValue({ deleted: 1, active: 1, unclassified: 0 });
+  const shell = new Workbench({
+    sessions: fakeSessions,
+    hosts,
+    history,
+    recordings,
+    vault: sharedFakeVault(),
+    userAgent: "test",
+    storage: localStorage,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  try {
+    await shell.hosts.load();
+    const focus = vi
+      .spyOn(shell.hostActions, "focusedHost")
+      .mockReturnValue(shell.hosts.getSnapshot().view.hosts.find((h) => h.label === "Build"));
+    await render(<HistoryStorage shell={shell} hostId={lab.id} />);
+    expect(page.getByRole("button", { name: "Delete scope" }).query()).toBeNull();
+    const prepare = page.getByRole("button", { name: "Delete history and recordings..." });
+    await prepare.click();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    expect(clear).not.toHaveBeenCalled();
+    await prepare.click();
+    await page.getByRole("button", { name: "Delete for Lab" }).click();
+    await expect.poll(message).toContain("Kept 1 active recording");
+    expect(clear).toHaveBeenCalledWith(lab.id);
+    expect(remove).toHaveBeenCalledWith({ kind: "host", host: lab.id });
+    expect(focus).not.toHaveBeenCalled();
   } finally {
     shell.dispose();
   }

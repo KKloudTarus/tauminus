@@ -19,7 +19,7 @@ const RELEASE: UpdateView = {
 };
 
 describe("AppUpdateSection", () => {
-  it("loads the running app version and shows it for Installed and Latest when up to date", async () => {
+  it("loads the running app version and shows it once when up to date", async () => {
     const store = new UpdatesStore(
       {
         version: async () => ({
@@ -42,9 +42,8 @@ describe("AppUpdateSection", () => {
 
     await screen.getByRole("button", { name: "Check for updates" }).click();
     await expect.element(screen.getByText("Up to date.")).toBeVisible();
-    // Both Installed and Latest show the running version, never 0.0.0.
     const matches = screen.getByText("Tauminus 1.2.3").elements();
-    expect(matches.length).toBe(2);
+    expect(matches.length).toBe(1);
   });
 
   it("stops at Ready to restart after download and never restarts on its own", async () => {

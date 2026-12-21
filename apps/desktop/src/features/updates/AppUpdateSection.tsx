@@ -107,8 +107,12 @@ export function AppUpdateSection({
       <dl className="tm-set-kv">
         <dt>Installed</dt>
         <dd>{installedText}</dd>
-        <dt>Latest</dt>
-        <dd>{latestText}</dd>
+        {latestText !== installedText && (
+          <>
+            <dt>Latest</dt>
+            <dd>{latestText}</dd>
+          </>
+        )}
       </dl>
 
       <output className="tm-set-upd">
