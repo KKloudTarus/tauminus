@@ -278,7 +278,7 @@ test.describe("Environment help", () => {
     await page.keyboard.press("Escape");
     await missing.tap();
     await expect(tip).toHaveText("Claude Code, Gemini CLI");
-    await dialog.getByRole("heading", { name: "Environment" }).click();
+    await dialog.getByRole("heading", { name: "Terminal" }).click();
     await expect(tip).toHaveCount(0);
     await missing.click();
     await expect(tip).toHaveText("Claude Code, Gemini CLI");
