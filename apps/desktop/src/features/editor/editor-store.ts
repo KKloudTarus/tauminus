@@ -703,14 +703,11 @@ export class EditorStore {
     }
     if (current?.dirty) {
       this.#next.set(request.projectId, request);
-      this.#set({
-        asking: {
-          projectId: request.projectId,
-          next: request.path,
-          fromPreviewClick: request.keepTab === false,
-        },
+      this.#ask({
+        projectId: request.projectId,
+        next: request.path,
+        fromPreviewClick: request.keepTab === false,
       });
-      this.#cancel(request.projectId);
       return;
     }
     this.#replace(request);
@@ -994,6 +991,18 @@ export class EditorStore {
    * Whether the unsaved question is open for the project. No automatic save
    * runs meanwhile, so Discard drops what the question was about.
    */
+  /**
+   * Asks the unsaved question for one project, holding its automatic save.
+   * A question it replaces from another project lets that one's wait start
+   * again, so its text still saves by itself.
+   */
+  #ask(asking: NonNullable<EditorSnapshot["asking"]>): void {
+    const replaced = this.#snapshot.asking?.projectId;
+    this.#set({ asking });
+    this.#cancel(asking.projectId);
+    if (replaced !== undefined && replaced !== asking.projectId) this.#waitIfDue(replaced);
+  }
+
   #asks(projectId: string): boolean {
     return this.#snapshot.asking?.projectId === projectId;
   }
@@ -1673,8 +1682,7 @@ export class EditorStore {
     if (!doc) return true;
     if (doc.dirty) {
       this.#next.delete(projectId);
-      this.#set({ asking: { projectId } });
-      this.#cancel(projectId);
+      this.#ask({ projectId });
       return false;
     }
     this.#remove(projectId);
