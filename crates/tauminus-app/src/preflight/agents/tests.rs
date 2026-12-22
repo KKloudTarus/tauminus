@@ -126,6 +126,11 @@ fn a_record_out_of_shape_fails_the_whole_read() {
         parse(late.as_bytes(), OsFamily::Posix),
         Err(Reason::AgentScanLate)
     );
+    let long = format!("{}toomany\n", record(good));
+    assert_eq!(
+        parse(long.as_bytes(), OsFamily::Posix),
+        Err(Reason::TooManyAgentPaths)
+    );
     let many = record(good).repeat(MAX_MATCHES + 1);
     assert_eq!(
         parse(many.as_bytes(), OsFamily::Posix),
@@ -304,8 +309,9 @@ async fn the_windows_script_resolves_npm_shims_without_running_them() {
         r"node_modules\@openai\codex\bin\codex.js",
         true,
     );
-    // A second, independent install with its own version.
-    let other = root.join("other");
+    // A second, independent install with its own version, in a directory whose name holds
+    // the `PATH` separator: its entry is quoted.
+    let other = root.join("semi;colon");
     fixture.package(&other, "@anthropic-ai/claude-code", "cli.js", "1.0.30");
     fixture.cmd_shim(
         &other,
@@ -348,7 +354,14 @@ async fn the_windows_script_resolves_npm_shims_without_running_them() {
     std::fs::create_dir_all(&tools).unwrap();
     std::fs::write(tools.join("goose.exe"), b"MZ not a real program").unwrap();
     let path = [&npm, &npm, &other, &alias, &broken, &native, &tools]
-        .map(|d| d.display().to_string())
+        .map(|d| {
+            let dir = d.display().to_string();
+            if dir.contains(';') {
+                format!("\"{dir}\"")
+            } else {
+                dir
+            }
+        })
         .join(";");
     let output = fixture.run(&path).await;
     let found = parse(&output, OsFamily::Windows).unwrap();
@@ -425,6 +438,32 @@ async fn the_windows_script_resolves_npm_shims_without_running_them() {
         }
     );
     fixture.assert_nothing_ran();
+}
+
+/// Windows only: a `PATH` with more directories than the scan reads fails the scan rather
+/// than listing part of it as if it were all.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_refuses_a_path_longer_than_it_reads() {
+    let fixture = WindowsFixture::new("long");
+    let path = (0..=256)
+        .map(|n| format!(r"{}\d{n}", fixture.root.display()))
+        .collect::<Vec<_>>()
+        .join(";");
+    let output = fixture.run(&path).await;
+    assert_eq!(
+        parse(&output, OsFamily::Windows),
+        Err(Reason::TooManyAgentPaths)
+    );
+    // 253 and the three system directories the fixture adds: exactly what the scan reads.
+    let path = (0..253)
+        .map(|n| format!(r"{}\d{n}", fixture.root.display()))
+        .collect::<Vec<_>>()
+        .join(";");
+    assert_eq!(
+        parse(&fixture.run(&path).await, OsFamily::Windows),
+        Ok(Vec::new())
+    );
 }
 
 /// Windows only: a target the account may not read is reported as denied, not as missing, and
@@ -574,7 +613,9 @@ impl Drop for WindowsFixture {
 }
 
 /// Unix only: the exact POSIX script over symbolic links the way npm installs them, a broken
-/// link, a native program that only shares a name, and an unreadable target.
+/// link, a link to a device, a native program that only shares a name, a `PATH` directory
+/// that links to another one, an entry with trailing slashes, a `package.json` that is not
+/// UTF-8, and the native installer's release link.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_posix_script_follows_npm_links_without_running_them() {
@@ -619,6 +660,14 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
     )
     .unwrap();
     symlink(root.join("gone/cli.js"), bins[2].join("codex")).unwrap();
+    // A command disabled by a link to a device is no program: never read, never listed.
+    symlink("/dev/null", bins[2].join("gemini")).unwrap();
+    // A byte that is not UTF-8 in a field the inventory does not read leaves the rest.
+    std::fs::write(
+        older.parent().unwrap().join("package.json"),
+        b"{\"name\": \"@anthropic-ai/claude-code\", \"description\": \"caf\xe9\", \"version\": \"1.0.30\"}\n",
+    )
+    .unwrap();
     let goose = bins[3].join("goose");
     std::fs::write(&goose, b"\x7fELF not a real program").unwrap();
     std::fs::set_permissions(&goose, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -628,8 +677,12 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
     std::fs::write(&release, b"\x7fELF not a real program").unwrap();
     std::fs::set_permissions(&release, std::fs::Permissions::from_mode(0o755)).unwrap();
     symlink(&release, bins[3].join("claude")).unwrap();
+    // A directory that links to another, as /bin to /usr/bin on a merged /usr.
+    let linked = root.join("linked");
+    symlink(&bins[3], &linked).unwrap();
     let path = bins
         .iter()
+        .chain([&linked])
         .map(|d| d.display().to_string())
         .chain(["/usr/bin".into(), "/bin".into()])
         .collect::<Vec<_>>()
@@ -638,7 +691,7 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
     let output = tokio::process::Command::new("/bin/sh")
         .args(&argv[1..])
         .env_clear()
-        .env("PATH", format!("{path}:{}", bins[0].display()))
+        .env("PATH", format!("{path}:{}//", bins[0].display()))
         .output()
         .await
         .unwrap();
@@ -685,10 +738,10 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
             (
                 Some(AgentProduct::ClaudeCode),
                 TargetState::Resolved,
-                1,
+                2,
                 Some("2.1.355")
             ),
-            (None, TargetState::Itself, 1, None),
+            (None, TargetState::Itself, 2, None),
         ],
         "{installs:#?}"
     );
@@ -696,7 +749,22 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
         installs[0].source,
         Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
     );
+    assert!(found.iter().all(|m| m.command != "gemini"), "{found:#?}");
     assert_eq!(installs[4].source, Fact::Known(InstallSource::Vendor));
     assert!(!mark.exists(), "an entry point was started");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Only a banner that names the product is evidence of identity: a bare version, which the
+/// gemini and opencode checks accept, is not.
+#[test]
+fn only_a_named_banner_is_identity_evidence() {
+    for (group, named) in [
+        ("claude", true),
+        ("codex", true),
+        ("gemini", false),
+        ("opencode", false),
+    ] {
+        assert_eq!(outcome::banner_names_tool(group), named, "{group}");
+    }
 }

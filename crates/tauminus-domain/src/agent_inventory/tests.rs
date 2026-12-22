@@ -207,6 +207,7 @@ fn a_native_claude_install_is_confirmed_by_its_version_check_or_version_resource
         product: AgentProduct::ClaudeCode,
         path: r"c:\users\pc\.local\bin\CLAUDE.exe",
         version: Some("2.1.355"),
+        names_product: true,
     };
     let checked = resolve(std::slice::from_ref(&exe), &[check], OsFamily::Windows);
     assert_eq!(
@@ -514,6 +515,7 @@ fn the_npm_source_needs_the_packages_own_metadata_and_a_top_level_package() {
         product: AgentProduct::ClaudeCode,
         path: "/usr/bin/claude",
         version: Some("2.1.100"),
+        names_product: true,
     };
     let checked = resolve(std::slice::from_ref(&found), &[check], OsFamily::Posix);
     assert_eq!(
@@ -716,5 +718,203 @@ fn install_keys_follow_the_package_keg_or_winget_directory() {
     assert_eq!(
         key(r"C:\packages\bin\a.exe", OsFamily::Windows),
         "c:/packages/bin/a.exe"
+    );
+}
+
+/// A multi-call launcher (Volta, mise, snap) that commands of different
+/// products lead to is one install per product, and one product's check
+/// never names the other's path.
+#[test]
+fn one_launcher_for_unrelated_commands_is_one_install_per_product() {
+    let launcher = "/home/dev/.volta/bin/volta-shim";
+    let found = [
+        link(
+            "claude",
+            "/home/dev/.volta/bin/claude",
+            launcher,
+            EntryKind::Native,
+        ),
+        link(
+            "codex",
+            "/home/dev/.volta/bin/codex",
+            launcher,
+            EntryKind::Native,
+        ),
+        // An alias of the same product still joins its install.
+        link(
+            "kilo",
+            "/home/dev/.volta/bin/kilo",
+            launcher,
+            EntryKind::Native,
+        ),
+        link(
+            "kilocode",
+            "/home/dev/.volta/bin/kilocode",
+            launcher,
+            EntryKind::Native,
+        ),
+    ];
+    let check = ExplicitCheck {
+        product: AgentProduct::ClaudeCode,
+        path: "/home/dev/.volta/bin/claude",
+        version: Some("2.1.0"),
+        names_product: true,
+    };
+    let installs = resolve(&found, &[check], OsFamily::Posix);
+    let summary: Vec<_> = installs
+        .iter()
+        .map(|i| (i.identity.product(), i.paths.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                Some(AgentProduct::ClaudeCode),
+                vec!["/home/dev/.volta/bin/claude".to_owned()]
+            ),
+            (None, vec!["/home/dev/.volta/bin/codex".to_owned()]),
+            (
+                None,
+                vec![
+                    "/home/dev/.volta/bin/kilo".to_owned(),
+                    "/home/dev/.volta/bin/kilocode".to_owned()
+                ]
+            ),
+        ]
+    );
+}
+
+/// A Homebrew formula built from an npm package keeps the package in its
+/// keg: the formula is the source, never npm.
+#[test]
+fn an_npm_package_inside_a_homebrew_keg_is_the_formulas() {
+    let target = "/opt/homebrew/Cellar/gemini-cli/0.9.0/libexec/lib/node_modules/@google/gemini-cli/dist/index.js";
+    let found = link(
+        "gemini",
+        "/opt/homebrew/bin/gemini",
+        target,
+        EntryKind::Script,
+    );
+    let found = PathMatch {
+        package: package("@google/gemini-cli", "0.9.0"),
+        ..found
+    };
+    let installs = resolve(std::slice::from_ref(&found), &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::GeminiCli, Evidence::EntryPoint)
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::HomebrewFormula("gemini-cli"))
+    );
+    assert_eq!(
+        installs[0].version,
+        versioned("0.9.0", VersionFrom::InstallPath)
+    );
+    // A keg the catalog does not list for the product proves no source at all.
+    let other = PathMatch {
+        target: Some(target.replace("Cellar/gemini-cli", "Cellar/other")),
+        ..found
+    };
+    let installs = resolve(&[other], &[], OsFamily::Posix);
+    assert_eq!(installs[0].source, Fact::Unknown);
+    assert_eq!(installs[0].version, None);
+}
+
+/// One file reached through two `PATH` directories, one a link to the
+/// other (`/bin` to `/usr/bin` on a merged `/usr`), is one install: the
+/// check gives both the file's canonical path as target.
+#[test]
+fn one_file_through_a_linked_directory_is_one_install() {
+    let found = [
+        program("aider", "/usr/bin/aider", Some(EntryKind::Native)),
+        PathMatch {
+            target: Some("/usr/bin/aider".to_owned()),
+            ..program("aider", "/bin/aider", Some(EntryKind::Native))
+        },
+    ];
+    let installs = resolve(&found, &[], OsFamily::Posix);
+    assert_eq!(installs.len(), 1);
+    assert_eq!(installs[0].paths, ["/usr/bin/aider", "/bin/aider"]);
+}
+
+/// A bare version banner proves only that something printed a version: it
+/// names no product, but gives a confirmed install its version.
+#[test]
+fn a_bare_version_banner_gives_a_version_but_no_identity() {
+    let path = "/usr/local/bin/gemini";
+    let bare = ExplicitCheck {
+        product: AgentProduct::GeminiCli,
+        path,
+        version: Some("1.0.0"),
+        names_product: false,
+    };
+    let unknown = program("gemini", path, Some(EntryKind::Native));
+    let installs = resolve(std::slice::from_ref(&unknown), &[bare], OsFamily::Posix);
+    assert_eq!(installs[0].identity.product(), None);
+    assert_eq!(installs[0].version, None);
+    let npm = link(
+        "gemini",
+        path,
+        "/usr/local/lib/node_modules/@google/gemini-cli/dist/index.js",
+        EntryKind::Script,
+    );
+    let installs = resolve(&[npm], &[bare], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::GeminiCli, Evidence::EntryPoint)
+    );
+    assert_eq!(
+        installs[0].version,
+        versioned("1.0.0", VersionFrom::VersionCommand)
+    );
+}
+
+/// A shell joins a `PATH` entry that ends in `/` with a name as `dir//name`;
+/// the check's path and the inventory's are still the same file.
+#[test]
+fn a_doubled_separator_names_the_same_path() {
+    let check = ExplicitCheck {
+        product: AgentProduct::ClaudeCode,
+        path: "/home/dev/.local/bin//claude",
+        version: Some("2.1.0"),
+        names_product: true,
+    };
+    let found = program(
+        "claude",
+        "/home/dev/.local/bin/claude",
+        Some(EntryKind::Native),
+    );
+    let installs = resolve(&[found], &[check], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::VersionCommand)
+    );
+    assert!(same_path(r"C:\a\\b", "c:/A/b", OsFamily::Windows));
+}
+
+/// A version resource gives a version only when it names the product: a
+/// runtime's resource on a product's program is the runtime's version.
+#[test]
+fn a_foreign_version_resource_gives_no_version() {
+    let path = r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe";
+    let found = |product: &str| PathMatch {
+        file: Some(FileMeta {
+            product: product.to_owned(),
+            version: Some("1.3.0".to_owned()),
+        }),
+        ..program("claude", path, Some(EntryKind::Native))
+    };
+    let installs = resolve(&[found("Bun")], &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::InstallPath)
+    );
+    assert_eq!(installs[0].version, None);
+    let installs = resolve(&[found("Claude Code")], &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].version,
+        versioned("1.3.0", VersionFrom::FileMetadata)
     );
 }

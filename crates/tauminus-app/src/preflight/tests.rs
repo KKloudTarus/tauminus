@@ -3679,6 +3679,15 @@ fn the_inventory_scripts_only_read() {
             ".bashrc",
             "eval",
             "exec ",
+            // The prelude's launchers, and every other way PowerShell starts a program.
+            "Emit ",
+            "Discover ",
+            "Diagnostics.Process]",
+            "& $",
+            "& '",
+            "& \"",
+            ".Invoke(",
+            "iex ",
         ] {
             let body = match family {
                 // The Windows prelude defines the launcher of the explicit groups; the

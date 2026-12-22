@@ -14,8 +14,11 @@
 //!
 //! - Matches that lead to the same installation (the same npm package, the
 //!   same Homebrew keg or `WinGet` package, else the same file) are one
-//!   install, with every path to it kept in `PATH` order. Different targets
-//!   are different installs, even of the same product and version.
+//!   install, with every path to it kept in `PATH` order, as long as their
+//!   command names share a candidate product. A multi-call launcher that
+//!   several products' commands lead to (Volta, mise, snap) is one install
+//!   per product. Different targets are different installs, even of the
+//!   same product and version.
 //! - A command name is only a candidate. An install names a product only
 //!   with evidence beyond the name ([`Evidence`]); otherwise it stays
 //!   [`Identity::Inconclusive`] with the candidates. A shim whose target was
@@ -32,9 +35,13 @@
 //!
 //! Contract for the update advice (#1058), IPC (#1059) and Settings (#1060):
 //! an install's `source` and `version` are what this host's metadata proved,
-//! and either may be unknown; a stale install (its `observed_ms` older than
-//! the inventory's `checked_ms`) is the last known state of a check that did
-//! not conclude; an inconclusive install names no product and grants nothing.
+//! and either may be unknown. A source names where the vendor publishes
+//! what is installed, not the tool that placed it: an npm package installed
+//! globally by npm, pnpm or Bun is `Npm` alike, and a Homebrew keg is its
+//! formula or cask even when an npm package lies inside it. A stale install
+//! (its `observed_ms` older than the inventory's `checked_ms`) is the last
+//! known state of a check that did not conclude. An inconclusive install
+//! names no product and grants nothing.
 
 use crate::OsFamily;
 use crate::agent_product::{AgentProduct, EntryKind, Fact, InstallSource, candidates};
@@ -58,7 +65,8 @@ pub enum Entry {
 /// What the check could tell about where a `PATH` entry leads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetState {
-    /// The entry is the program: no link or shim to follow.
+    /// The entry is the program: no link or shim to follow. Its target is
+    /// the same file by its canonical path, when the check could tell.
     Itself,
     /// A link or shim followed to an existing file.
     Resolved,
@@ -123,6 +131,11 @@ pub struct ExplicitCheck<'a> {
     pub path: &'a str,
     /// The version its banner gave, when it gave one.
     pub version: Option<&'a str>,
+    /// Whether that banner names the product (`2.1.0 (Claude Code)`). A
+    /// bare version, which some products print, proves only that some
+    /// program printed a version: it can give a confirmed install its
+    /// version, never its identity.
+    pub names_product: bool,
 }
 
 /// What, beyond the command name, ties an install to a product.
@@ -258,11 +271,21 @@ pub fn resolve(
     explicit: &[ExplicitCheck<'_>],
     family: OsFamily,
 ) -> Vec<AgentInstall> {
-    let mut groups: Vec<(String, Vec<&PathMatch>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<AgentProduct>, Vec<&PathMatch>)> = Vec::new();
     for found in matches {
         let key = install_key(found, family);
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => {
+        let products: Vec<_> = candidates(&found.command).map(|c| c.product).collect();
+        // One launcher that commands of unrelated products lead to is not one install.
+        let group = groups
+            .iter_mut()
+            .find(|(k, names, _)| *k == key && products.iter().any(|p| names.contains(p)));
+        match group {
+            Some((_, names, members)) => {
+                for product in products {
+                    if !names.contains(&product) {
+                        names.push(product);
+                    }
+                }
                 if !members
                     .iter()
                     .any(|m| same_path(&m.path, &found.path, family))
@@ -270,12 +293,12 @@ pub fn resolve(
                     members.push(found);
                 }
             }
-            None => groups.push((key, vec![found])),
+            None => groups.push((key, products, vec![found])),
         }
     }
     groups
         .into_iter()
-        .map(|(_, members)| install(&members, explicit, family))
+        .map(|(_, _, members)| install(&members, explicit, family))
         .collect()
 }
 
@@ -317,7 +340,11 @@ fn install(
             })
         })
         .or_else(|| {
-            let file = best.file.as_ref().filter(|_| product.is_some())?;
+            // Only a resource that names the product gives its version.
+            let file = best
+                .file
+                .as_ref()
+                .filter(|file| product.is_some_and(|p| p.name() == file.product))?;
             Some(Versioned {
                 version: file.version.clone()?,
                 from: VersionFrom::FileMetadata,
@@ -356,6 +383,12 @@ fn identify<'a>(
                 .find_map(|entry| entry.version(target));
             let (source, version) = match released {
                 Some(release) => vendor_source(product, release),
+                // A Homebrew formula may install an npm package in its keg: the keg is the
+                // source, whatever package lies inside it.
+                None if in_brew_room(target) => install_path(target, &[product])
+                    .map_or((Fact::Unknown, None), |(_, source, version)| {
+                        (source, version)
+                    }),
                 None => npm_source(product, target, best.package.as_ref()),
             };
             return (confirmed(product, Evidence::EntryPoint), source, version);
@@ -385,7 +418,7 @@ fn identify<'a>(
     let checked: Vec<_> = names
         .iter()
         .copied()
-        .filter(|&p| ran(p).is_some_and(|check| check.version.is_some()))
+        .filter(|&p| ran(p).is_some_and(|check| check.names_product && check.version.is_some()))
         .collect();
     if let [product] = checked[..] {
         return (
@@ -500,6 +533,15 @@ const BREW_PREFIXES: [&str; 3] = [
     "/usr/local/",
     "/home/linuxbrew/.linuxbrew/",
 ];
+
+/// Whether `target` lies in a trusted Homebrew Cellar or Caskroom.
+fn in_brew_room(target: &str) -> bool {
+    BREW_PREFIXES.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("Cellar/") || rest.starts_with("Caskroom/"))
+    })
+}
 
 /// The product whose catalog Homebrew formula or cask, or `WinGet` package,
 /// holds `target`, among `names`. A Homebrew version comes from the keg or
@@ -625,11 +667,21 @@ fn install_key(found: &PathMatch, family: OsFamily) -> String {
 
 /// A path with `/` separators; on Windows also in lower case, as its file
 /// systems compare names.
+/// A path as the check compares it: on Windows with `/` and in lower case,
+/// and on both with repeated separators collapsed, as a shell that joins a
+/// `PATH` entry ending in `/` with a name spells it (`/bin//claude`).
 fn normal(path: &str, family: OsFamily) -> String {
-    match family {
+    let path = match family {
         OsFamily::Windows => path.replace('\\', "/").to_lowercase(),
         OsFamily::Posix => path.to_owned(),
+    };
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
     }
+    out
 }
 
 fn same_path(a: &str, b: &str, family: OsFamily) -> bool {

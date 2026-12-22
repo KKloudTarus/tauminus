@@ -77,6 +77,7 @@ fn explicit_checks(inventory: &HostInventory, checked_ms: i64) -> Vec<ExplicitCh
                 product,
                 path: &fact.path,
                 version: fact.version.as_deref(),
+                names_product: outcome::banner_names_tool(group),
             });
         }
     }
@@ -138,7 +139,9 @@ fn kept(
 
 /// Reads the inventory's records. A record that is not exactly the script's shape fails the
 /// whole read, as a group's does; metadata that cannot be read (a `package.json` that is not
-/// JSON, a version resource without a product name) only leaves that fact unknown.
+/// JSON, a version resource without a product name) only leaves that fact unknown. The POSIX
+/// script sends a `package.json` as ASCII, so only a path that is not UTF-8 fails the read
+/// with `NotUtf8`, which keeps the last inventory, stale.
 pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Reason> {
     let text = std::str::from_utf8(bytes).map_err(|_| Reason::NotUtf8)?;
     let commands = agent_inventory::commands();
@@ -146,6 +149,9 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
     for line in text.lines() {
         if line == "late" {
             return Err(Reason::AgentScanLate);
+        }
+        if line == "toomany" {
+            return Err(Reason::TooManyAgentPaths);
         }
         let fields: Vec<&str> = line.split('\t').collect();
         let [

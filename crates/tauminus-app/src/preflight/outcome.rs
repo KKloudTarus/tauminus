@@ -105,7 +105,9 @@ impl Reason {
             Self::Unsupported => "not supported on this host",
             Self::WindowsSsh => "SSH execution on a Windows login shell is not supported",
             Self::AgentScanLate => "the agent CLI scan did not finish within the 10 s deadline",
-            Self::TooManyAgentPaths => "more agent CLI paths than the inventory holds",
+            Self::TooManyAgentPaths => {
+                "more PATH directories or agent CLI paths than the inventory reads"
+            }
         }
     }
 }
@@ -402,6 +404,12 @@ const KSH93: [&str; 3] = [
 const MKSH: [&str; 2] = ["@(#)MIRBSD KSH {rv} {date}", "@(#)LEGACY KSH {rv} {date}"];
 
 /// Tools that print the bare version and nothing else.
+/// Whether every banner `tool`'s version check accepts names it: not a bare version, which
+/// any program could print.
+pub(super) fn banner_names_tool(tool: &str) -> bool {
+    !prints_bare_version(tool) && !banner_patterns(tool).is_empty()
+}
+
 fn prints_bare_version(tool: &str) -> bool {
     matches!(
         tool.strip_suffix(".exe").unwrap_or(tool),

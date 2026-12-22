@@ -431,14 +431,18 @@ pub(super) const PACKAGE_CAP: usize = 16384;
 /// here: only Windows has version resources. Nothing found is started: `dd` reads 128 bytes.
 const POSIX_AGENTS: &str = r#"export LC_ALL=C
 set -f
+# The package.json of the npm package root $1, in $pkg, as one line of ASCII: a byte outside
+# it is dropped, as a package's name and version are ASCII. Every file at most 16 KiB and all
+# of them at most 512 KiB together ($left); past either, big.
 meta() {
   f=$1/package.json
-  if [ ! -e "$f" ]; then printf %s -
-  elif [ ! -r "$f" ]; then printf denied
+  if [ ! -e "$f" ]; then pkg=-
+  elif [ ! -f "$f" ] || [ ! -r "$f" ]; then pkg=denied
   else
     size=$(wc -c < "$f" 2>/dev/null | tr -d ' ') || size=
-    case "$size" in ''|*[!0-9]*) printf denied;; *)
-      if [ "$size" -gt 16384 ]; then printf big; else tr '\t\r\n' '   ' < "$f"; fi;;
+    case "$size" in ''|*[!0-9]*) pkg=denied;; *)
+      if [ "$size" -gt 16384 ] || [ "$size" -gt "$left" ]; then pkg=big
+      else left=$((left - size)); pkg=$(tr '\t\r\n' '   ' < "$f" | tr -d '\200-\377'); fi;;
     esac
   fi
 }
@@ -454,18 +458,25 @@ root_of() {
     esac;;
   esac
 }
+# The canonical path of $1, in $c, or nothing.
+canon() {
+  c=$(readlink -f -- "$1" 2>/dev/null) || c=$(realpath -- "$1" 2>/dev/null) || c=
+  case "$c" in /*) ;; *) c=;; esac
+}
 item() {
   entry=file state=self t=$2
   if [ -L "$2" ]; then
     entry=link
-    t=$(readlink -f -- "$2" 2>/dev/null) || t=$(realpath -- "$2" 2>/dev/null) || t=
-    case "$t" in /*) ;; *) t=;; esac
+    canon "$2"; t=$c
     if [ -z "$t" ]; then state=unknown
     elif [ ! -e "$t" ]; then state=missing
-    elif [ -d "$t" ]; then return 0
+    elif [ ! -f "$t" ]; then return 0
     elif [ ! -r "$t" ]; then state=denied
     else state=ok; fi
-  elif [ ! -r "$2" ]; then state=denied
+  else
+    # The same file through a linked directory (/bin to /usr/bin) is one install.
+    canon "$2"; [ -z "$c" ] || t=$c
+    [ -r "$2" ] || state=denied
   fi
   case "$t" in *[[:cntrl:]]*) t=; state=unknown;; esac
   runner=- pkg=-
@@ -478,20 +489,21 @@ item() {
       *) runner=native;;
     esac
     root_of "$t"
-    [ -z "$r" ] || pkg=$(meta "$r")
+    [ -z "$r" ] || meta "$r"
   fi
   printf 'agent\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t\n' "$1" "$2" "$entry" "$state" "$t" "$runner" "$pkg"
 }
-seen=: dirs=0
+seen=: dirs=0 left=524288
 oldifs=$IFS; IFS=:; set -- $PATH; IFS=$oldifs
 for dir do
   case "$dir" in /*) ;; *) continue;; esac
-  case "$dir" in ?*/) dir=${dir%/};; esac
+  while case "$dir" in ?*/) true;; *) false;; esac; do dir=${dir%/}; done
   case "$dir" in *[[:cntrl:]]*) continue;; esac
   case "$seen" in *":$dir:"*) continue;; esac
   seen=$seen$dir:
   dirs=$((dirs + 1))
-  [ "$dirs" -le 256 ] || break
+  # More directories than the scan reads: fail rather than list part as if it were all.
+  [ "$dirs" -le 256 ] || { echo toomany; exit 0; }
   for name in @COMMANDS@; do
     p=$dir/$name
     [ ! -d "$p" ] || continue
@@ -505,12 +517,14 @@ done
 /// npm-style shim of at most 16 KiB naming one file under its own directory. A native target's
 /// version resource gives the last two fields. A run past the shared deadline prints `late`
 /// instead of a partial list.
-const WINDOWS_AGENTS: &str = r#"function Meta($root) {
+const WINDOWS_AGENTS: &str = r#"$script:left = 524288
+function Meta($root) {
   $file = [IO.Path]::Combine($root, 'package.json')
   try {
     $info = New-Object IO.FileInfo($file)
     if (!$info.Exists) { return '-' }
-    if ($info.Length -gt 16384) { return 'big' }
+    if ($info.Length -gt 16384 -or $info.Length -gt $script:left) { return 'big' }
+    $script:left -= $info.Length
     return ([IO.File]::ReadAllText($file) -replace '[\t\r\n]', ' ')
   } catch { return 'denied' }
 }
@@ -594,7 +608,8 @@ function Item($name, $path) {
 }
 $seen = @{}
 $dirs = 0
-foreach ($dir in ("$env:PATH" -split ';')) {
+# A quoted entry may hold a ';'. A UNC entry is skipped: reading it could reach the network.
+foreach ($dir in [regex]::Split("$env:PATH", ';(?=(?:[^"]*"[^"]*")*[^"]*$)')) {
   if ([DateTime]::UtcNow -gt $deadline) { [Console]::WriteLine('late'); break }
   $dir = $dir.Trim().Trim([char]34)
   if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
@@ -603,7 +618,7 @@ foreach ($dir in ("$env:PATH" -split ';')) {
   if ($seen.ContainsKey($key)) { continue }
   $seen[$key] = 1
   $dirs++
-  if ($dirs -gt 256) { break }
+  if ($dirs -gt 256) { [Console]::WriteLine('toomany'); break }
   foreach ($name in @(@COMMANDS@)) {
     foreach ($wanted in @('.exe','.com','.cmd','.bat','.ps1')) {
       $path = [IO.Path]::Combine($full, $name + $wanted)
