@@ -13,7 +13,6 @@ import {
   AddSquareIcon,
   Alert02Icon,
   AlertCircleIcon,
-  AppWindowIcon,
   ArrowDown01Icon,
   ArrowDown02Icon,
   ArrowExpandIcon,
@@ -144,7 +143,6 @@ export const ArrowDown = adapt(ArrowDown02Icon);
 export const Refresh = adapt(RefreshCwIcon);
 export const Undo = adapt(UndoIcon);
 export const Monitor = adapt(ComputerIcon);
-export const AppMark = adapt(AppWindowIcon);
 export const Funnel = adapt(FilterIcon);
 export const Star = adapt(StarIcon);
 export const Equalize = adapt(EqualSignIcon);
