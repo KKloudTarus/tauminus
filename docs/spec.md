@@ -1015,7 +1015,10 @@ runtime reports):
   leads.
 - Long lines do not soft wrap by default (`files.wrap`, default off). Alt+Z
   or the Word wrap button toggles wrapping for every open document until the
-  setting changes.
+  setting changes. That choice is held in memory only, so a restart also
+  ends it.
+- Split view soft wraps the source even with `files.wrap` off, unless Alt+Z
+  or the Word wrap button turned wrap off since the setting last changed.
 - The header shows the save state as quiet text ("Saved HH:MM", "Unsaved"
   with a dot, "Not saved", "Read-only"). Save is a filled button only while
   there are unsaved changes.
@@ -1431,15 +1434,22 @@ actions**; there is no "Update all".
 - **Agent CLIs:** listed with their status and how they are managed. A direct
   Update only when a safe update method is known; otherwise **Open
   instructions** for their install source.
-  - Check dependencies also reads the newest release of each CLI's npm
-    package (`registry.npmjs.org`, dist-tags `latest`), from this device and
-    never from the host, for all four CLIs at once so the requests do not
-    tell which ones the host has. Nothing is read without that click.
-  - A found CLI is Up to date or Update available against that release.
-    A copy newer than it, whose version cannot be read, found since that
-    check, or from the Nix store or a Homebrew formula (their own channels,
-    still asked for and the answer dropped), stays Installed. A failed read
-    keeps it Installed and says why.
+  - Check dependencies also reads the newest release of each catalog
+    product's release package (`registry.npmjs.org`, dist-tags `latest`),
+    from this device and never from the host, one request per package on
+    every check, whatever the host has, so the requests do not tell which
+    CLIs it has. A product without a release package adds no request.
+    Nothing is read without that click.
+  - A found CLI is Up to date or Update available against that release only
+    when the check matched its copy to that very package: the file its link
+    leads to is one of the package's entry points. Any other copy stays
+    Installed and is not compared: a native installer's (Claude Code's
+    updates itself), one from the Nix store or a Homebrew formula, another
+    package of the same product (OpenCode's `@opencode/cli` is not
+    `opencode-ai`), one whose source is unknown (every copy on a Windows
+    host until host inventory resolves sources), and one newer than the
+    release, whose version cannot be read, or found since that check. A
+    failed read keeps a matched copy Installed and says why.
 - Cases to handle: success, no update, host offline, missing permission,
   sessions running, update failed.
 

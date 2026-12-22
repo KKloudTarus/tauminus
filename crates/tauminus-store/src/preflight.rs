@@ -9,9 +9,7 @@ use tauminus_app::preflight::InventoryStore;
 use tauminus_app::state::{InventoryCacheRecord, StateError, StateStore};
 use tauminus_domain::{
     HostRef,
-    preflight::{
-        CheckStatus, Discovery, HostInventory, LatestRelease, ProbeResult, SignIn, TmuxPackage,
-    },
+    preflight::{CheckStatus, Discovery, HostInventory, LatestRelease, ProbeResult, SignIn},
 };
 
 pub struct StateInventory {
@@ -35,8 +33,6 @@ struct Document {
     #[serde(default)]
     host_binding: Option<String>,
     #[serde(default)]
-    tmux_package: Option<StoredPackage>,
-    #[serde(default)]
     agent_sources: std::collections::BTreeMap<String, (String, String)>,
     #[serde(default)]
     agent_latest: std::collections::BTreeMap<String, StoredLatest>,
@@ -50,31 +46,12 @@ struct Latest {
     checked_ms: i64,
     #[serde(default)]
     path: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredLatest(#[serde(with = "Latest")] LatestRelease);
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "TmuxPackage")]
-struct Package {
-    #[serde(default)]
-    server_version: Option<String>,
-    #[serde(default)]
-    last_version: Option<String>,
-    source: Option<String>,
-    permission: Option<String>,
-    candidate: Option<String>,
-    installed: Option<String>,
-    newer: Option<bool>,
-    reason: Option<String>,
-    instructions: Option<String>,
-    failed: bool,
-    checked_ms: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredPackage(#[serde(with = "Package")] TmuxPackage);
-
 #[derive(Serialize, Deserialize)]
 struct Probe {
     group: String,
@@ -105,7 +82,6 @@ fn invalid() -> StateError {
 fn encode(inventory: &HostInventory) -> Result<String, StateError> {
     let document = Document {
         version: 1,
-        tmux_package: inventory.tmux_package.clone().map(StoredPackage),
         agent_sources: inventory.agent_sources.clone(),
         agent_latest: inventory
             .agent_latest
@@ -160,6 +136,10 @@ fn decode(payload: &str) -> Result<HostInventory, StateError> {
     }
     let mut probes = Vec::new();
     for p in document.probes {
+        // An older build checked tmux and Herdr. No check replaces that group now.
+        if p.group == "runtimes" {
+            continue;
+        }
         if p.data.len() > tauminus_app::preflight::MAX_RECORDS
             || probes.iter().any(|old: &ProbeResult| old.group == p.group)
         {
@@ -211,7 +191,6 @@ fn decode(payload: &str) -> Result<HostInventory, StateError> {
         probes,
         default_shell: document.default_shell,
         host_binding: document.host_binding,
-        tmux_package: document.tmux_package.map(|p| p.0),
         agent_sources: document.agent_sources,
         agent_latest: document
             .agent_latest
@@ -266,16 +245,6 @@ mod tests {
         let state = Arc::new(tauminus_app::state::MemoryStateStore::default());
         let store = StateInventory::new(state.clone());
         let inventory = HostInventory {
-            tmux_package: Some(TmuxPackage {
-                server_version: Some("3.1".into()),
-                last_version: Some("3.4".into()),
-                source: Some("apt-get".into()),
-                installed: Some("3.4-1".into()),
-                candidate: Some("3.4-2".into()),
-                newer: Some(true),
-                checked_ms: 42,
-                ..TmuxPackage::default()
-            }),
             agent_sources: [(
                 "codex".into(),
                 ("/usr/bin/codex".into(), "Node package".into()),
@@ -288,6 +257,7 @@ mod tests {
                     failed: None,
                     checked_ms: 42,
                     path: Some("/usr/bin/codex".into()),
+                    package: Some("@openai/codex".into()),
                 },
             )]
             .into(),
@@ -338,6 +308,32 @@ mod tests {
         assert_eq!(os.distro_id, None);
         os.distro_id = Some("ubuntu".into());
         assert_eq!(decode(&encode(&inventory).unwrap()).unwrap(), inventory);
+    }
+
+    #[test]
+    fn a_row_with_the_runtimes_of_an_older_build_loads_without_them() {
+        let old = r#"{"version":1,"default_shell":"/bin/bash","host_binding":"b1",
+            "tmux_package":{"server_version":"3.4","last_version":null,"source":"apt-get",
+            "permission":"root","candidate":"3.4-2","installed":"3.4-1","newer":true,
+            "reason":null,"instructions":null,"failed":false,"checked_ms":1},"probes":[
+            {"group":"runtimes","status":"found","reason":"the running tmux server requires version 3.2 or later",
+            "checked_ms":1,"data":[{"name":"tmux","path":"/usr/bin/tmux","version":"3.4",
+            "signed_in":"unknown","login":false,"args":[]}]},
+            {"group":"claude","status":"notFound","reason":null,"checked_ms":1,"data":[]}]}"#;
+        let inventory = decode(old).unwrap();
+        let groups: Vec<_> = inventory.probes.iter().map(|p| p.group.as_str()).collect();
+        assert_eq!(groups, ["claude"]);
+        assert_eq!(inventory.default_shell.as_deref(), Some("/bin/bash"));
+        assert_eq!(decode(&encode(&inventory).unwrap()).unwrap(), inventory);
+    }
+
+    #[test]
+    fn a_release_read_saved_before_its_package_was_kept_reads_without_one() {
+        let old = r#"{"version":1,"probes":[],"agent_latest":{"claude":{"version":"2.1.5",
+            "failed":null,"checked_ms":7,"path":null}}}"#;
+        let read = &decode(old).unwrap().agent_latest["claude"];
+        assert_eq!(read.version.as_deref(), Some("2.1.5"));
+        assert_eq!(read.package, None);
     }
 
     #[test]
@@ -399,7 +395,7 @@ mod tests {
     #[tokio::test]
     async fn every_limit_round_trips_or_is_refused_at_write_time() {
         let groups = [
-            "os", "shells", "access", "claude", "codex", "opencode", "gemini", "runtimes",
+            "os", "shells", "access", "claude", "codex", "opencode", "gemini", "mosh",
         ];
         let mut cases: Vec<(String, HostInventory)> = Vec::new();
         for n in [0, 1, 63, 64, 65] {
