@@ -212,9 +212,20 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   const project = picked ?? projects.projects.find((p) => p.id === place?.project);
   // The folder the focused shell's prompt reported (OSC 7). The Files tree
   // follows it while that shell belongs to the project the Inspector shows.
-  const terminalFolder = useSyncExternalStore(subscribeFocused, () => focusedController?.folder);
-  const followFolder =
-    project && place && place.project === project.id ? terminalFolder : undefined;
+  const terminalFolder = useSyncExternalStore(
+    subscribeFocused,
+    () => focusedController?.trustedFolder,
+  );
+  const focusedShell = useSyncExternalStore(
+    subscribeFocused,
+    () => focusedController?.hasShell === true,
+  );
+  const followFolder = useFollowedFolder(
+    project?.id,
+    focusedShell,
+    project !== undefined && place?.project === project.id,
+    terminalFolder,
+  );
   const editing = useSyncExternalStore(
     editor?.subscribe ?? noSubscribe,
     () => project !== undefined && editor?.getSnapshot().docs.has(project.id) === true,
@@ -1444,4 +1455,24 @@ function MissingSpaceBanner({ shell, project }: { shell: Workbench; project: Pro
       </Button>
     </section>
   );
+}
+
+/**
+ * The folder the Files tree follows for the project shown: the focused
+ * shell's, while that shell belongs to the project. A pane without a shell
+ * (a diff, a preview, an agent) keeps the project's last followed folder, so
+ * the tree and its Project root choice stay put.
+ */
+function useFollowedFolder(
+  projectId: string | undefined,
+  focusedShell: boolean,
+  ownShell: boolean,
+  shellFolder: string | undefined,
+): string | undefined {
+  const [follows, setFollows] = useState<ReadonlyMap<string, string | undefined>>(() => new Map());
+  const own = focusedShell && ownShell && projectId !== undefined;
+  if (own && (!follows.has(projectId) || follows.get(projectId) !== shellFolder))
+    setFollows(new Map(follows).set(projectId, shellFolder));
+  if (focusedShell) return own ? shellFolder : undefined;
+  return projectId === undefined ? undefined : follows.get(projectId);
 }

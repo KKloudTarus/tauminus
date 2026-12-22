@@ -3658,11 +3658,23 @@ export class TerminalController {
     }
   }
 
-  /**
-   * The folder the shell's last prompt reported (OSC 7), for a shell pane.
-   * It holds while a command runs and changes only at the next prompt.
-   */
+  /** The folder the shell's prompt reported (OSC 7), for a shell pane. */
   get folder(): string | undefined {
+    if (!SHELL_KINDS.has(this.#spec.kind)) return undefined;
+    return placeOf(this.#promptDirectory?.path) || undefined;
+  }
+
+  /** Whether the pane runs a shell, so it can report a folder. */
+  get hasShell(): boolean {
+    return SHELL_KINDS.has(this.#spec.kind);
+  }
+
+  /**
+   * The folder the shell's last prompt reported, checked for what the app
+   * opens without a click (the Files tree follows it). It holds while a
+   * command runs and changes only at the next prompt.
+   */
+  get trustedFolder(): string | undefined {
     if (!SHELL_KINDS.has(this.#spec.kind)) return undefined;
     const dir = this.#shellFolder;
     // Only the shell's own machine: a nested SSH session reports another one.

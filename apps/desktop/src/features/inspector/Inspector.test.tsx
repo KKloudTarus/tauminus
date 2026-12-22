@@ -4,7 +4,7 @@
 import "@/app/styles.css";
 import { Root } from "@/app/Root.tsx";
 import { Frame, FrameContext } from "@/app/Frame.tsx";
-import { SessionCommandError } from "@/ipc/sessions.ts";
+import { SessionCommandError, type SessionClient, type SessionEvents } from "@/ipc/sessions.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
@@ -49,7 +49,7 @@ const shells: Workbench[] = [];
 afterEach(() => {
   for (const shell of shells.splice(0)) shell.dispose();
 });
-async function fixture() {
+async function fixture({ sessions = fakeSessions }: { sessions?: SessionClient } = {}) {
   const files = new FakeProjectFilesClient();
   await files.create("p", "src", "dir");
   await files.create("p", "src/a.txt", "file");
@@ -82,7 +82,7 @@ async function fixture() {
   };
   const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
   const shell = new Workbench({
-    sessions: fakeSessions,
+    sessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
     forwards: fakeForwards((_host, rule) => rule),
@@ -419,6 +419,62 @@ it.each(["/work/./src", "/work//src", "/work/src/."])(
     expect(rootName()).toBe("Work");
   },
 );
+
+it("keeps the followed folder and the Project root choice while a pane without a shell is focused", async () => {
+  let events: SessionEvents | undefined;
+  const sessions: SessionClient = {
+    ...fakeSessions,
+    open: (spec, size, opened) => {
+      events = opened;
+      return fakeSessions.open(spec, size, opened);
+    },
+  };
+  const f = await fixture({ sessions });
+  const editor = new EditorStore();
+  vi.spyOn(f.shell.projects, "getSnapshot").mockReturnValue({
+    status: "ready",
+    projects: [project],
+  });
+  f.shell.workspace.newTab({ host: null, project: project.id, kind: "terminal" });
+  const terminal = f.shell.workspace.activeTab!.id;
+  const view = await render(
+    <div style={{ width: 1500, height: 800 }}>
+      <Root shell={f.shell} inspector={f.store} editor={editor} />
+    </div>,
+  );
+  await vi.waitFor(() => {
+    expect(f.shell.activeController()?.getStatus().kind).toBe("running");
+    expect(events).toBeDefined();
+  }, FIRST_REPLY);
+  const cd = (folder: string) =>
+    events!.onOutput(
+      new TextEncoder().encode(
+        `\r\n\u001b]133;A\u0007\u001b]7;file://localhost${folder}\u0007$ \u001b]133;B\u0007`,
+      ),
+    );
+  cd("/work/src");
+  await expect.poll(rootName).toBe("src");
+  // A diff tab has no shell: the tree stays on the folder it follows.
+  const diff = f.shell.workspace.openDiff(project, "src/a.txt", "head", "src/a.txt");
+  expect(diff).toBeDefined();
+  await expect.poll(() => f.shell.workspace.activeTab?.id).toBe(diff);
+  await new Promise((done) => setTimeout(done, 50));
+  expect(rootName()).toBe("src");
+  // Project root holds across the diff tab and back, until the next cd.
+  await view.getByRole("button", { name: "Project root" }).click();
+  await expect.poll(rootName).toBe("Work");
+  f.shell.workspace.activateTab(terminal);
+  await expect.poll(() => f.shell.workspace.activeTab?.id).toBe(terminal);
+  f.shell.workspace.activateTab(diff!);
+  await expect.poll(() => f.shell.workspace.activeTab?.id).toBe(diff);
+  f.shell.workspace.activateTab(terminal);
+  await new Promise((done) => setTimeout(done, 50));
+  expect(rootName()).toBe("Work");
+  // The next cd follows again.
+  await f.files.create("p", "src/deep", "dir");
+  cd("/work/src/deep");
+  await expect.poll(rootName).toBe("deep");
+});
 
 it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
   const f = await fixture();
