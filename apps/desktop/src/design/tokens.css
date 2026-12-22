@@ -211,13 +211,14 @@
     --tm-status-completed: var(--tm-green);
     --tm-status-idle: oklch(0.685 0 0);
     --tm-status-unknown: oklch(0.78 0.08 300);
-    /* Vendor marks: a brand hex too dark to read here takes the text color. */
+    /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
+       the same hue, so the mark keeps its color on a dark surface. */
     --tm-mark-ubuntu: #e95420;
-    --tm-mark-debian: currentColor;
-    --tm-mark-alpine: currentColor;
-    --tm-mark-raspberrypi: currentColor;
+    --tm-mark-debian: #e8506a;
+    --tm-mark-alpine: #4aa3d8;
+    --tm-mark-raspberrypi: #e4577b;
     --tm-mark-gitlab: #fc6d26;
-    --tm-mark-bitbucket: currentColor;
+    --tm-mark-bitbucket: #4c9aff;
     --tm-hover: oklch(1 0 0 / 0.055);
     --tm-pressed: oklch(1 0 0 / 0.09);
     --tm-off: oklch(0.34 0 0);
@@ -338,13 +339,14 @@
   --tm-status-completed: var(--tm-green);
   --tm-status-idle: oklch(0.685 0 0);
   --tm-status-unknown: oklch(0.78 0.08 300);
-  /* Vendor marks: a brand hex too dark to read here takes the text color. */
+  /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
+     the same hue, so the mark keeps its color on a dark surface. */
   --tm-mark-ubuntu: #e95420;
-  --tm-mark-debian: currentColor;
-  --tm-mark-alpine: currentColor;
-  --tm-mark-raspberrypi: currentColor;
+  --tm-mark-debian: #e8506a;
+  --tm-mark-alpine: #4aa3d8;
+  --tm-mark-raspberrypi: #e4577b;
   --tm-mark-gitlab: #fc6d26;
-  --tm-mark-bitbucket: currentColor;
+  --tm-mark-bitbucket: #4c9aff;
   --tm-hover: oklch(1 0 0 / 0.055);
   --tm-pressed: oklch(1 0 0 / 0.09);
   --tm-off: oklch(0.34 0 0);
