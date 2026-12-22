@@ -914,6 +914,9 @@ pub fn is_git_missing(code: Option<i32>, stderr: &[u8]) -> bool {
     code == Some(127)
         && [
             b"'git': no such file or directory".as_slice(),
+            // GNU env quotes with the locale's marks: `env: ‘git’: No such ...`.
+            "\u{2018}git\u{2019}: no such file or directory".as_bytes(),
+            b"can't execute 'git': no such file or directory",
             b": git: no such file or directory",
             b": git: not found",
             b" git: command not found",

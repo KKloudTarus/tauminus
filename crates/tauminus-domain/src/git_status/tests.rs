@@ -243,6 +243,8 @@ fn a_host_without_git_reads_as_missing_and_a_failing_git_does_not() {
         b"sh: 1: git: not found\n",
         b"bash: git: command not found\n",
         b"zsh:1: command not found: git\n",
+        "env: \u{2018}git\u{2019}: No such file or directory\n".as_bytes(),
+        b"env: can't execute 'git': No such file or directory\n",
     ] {
         assert!(is_git_missing(Some(127), missing));
         assert!(!is_git_missing(Some(1), missing));
