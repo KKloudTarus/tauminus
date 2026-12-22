@@ -37,7 +37,8 @@ for (const { name, native, update } of [
       const dismiss = hint.getByRole("button", { name: "Dismiss hint" });
       const screen = frame(page).focusedScreen;
       const prompt = screen.getByText("$", { exact: true }).last();
-      const output = screen.getByText("LAYOUT", { exact: true });
+      // The echoed command can show the word in a span of its own; the output is the last.
+      const output = screen.getByText("LAYOUT", { exact: true }).last();
       await expect(prompt).toBeInViewport({ ratio: 1 });
       await expect(dismiss).toBeInViewport({ ratio: 1 });
       await page.getByRole("textbox", { name: "Command" }).fill("echo LAYOUT");
