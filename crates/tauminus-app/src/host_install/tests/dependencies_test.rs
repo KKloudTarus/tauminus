@@ -684,7 +684,6 @@ async fn opencode_from_its_cli_package_is_not_judged_by_opencode_ai() {
 async fn a_store_copy_of_an_npm_package_is_not_compared_with_npm() {
     let node = "lib/node_modules/@google/gemini-cli/dist/index.js";
     for (target, layout) in [
-        // The read names the store for the usual prefixes.
         (
             format!("/nix/store/abc-gemini-cli-0.70.0/{node}"),
             "Nix store",
@@ -693,18 +692,14 @@ async fn a_store_copy_of_an_npm_package_is_not_compared_with_npm() {
             format!("/opt/homebrew/Cellar/gemini-cli/0.70.0/libexec/{node}"),
             "Homebrew Cellar",
         ),
-        // Linuxbrew's older prefix, which the read takes for a plain Node package.
+        // Linuxbrew's older prefix: still a keg, so its row never points at npm.
         (
             format!("/home/me/.linuxbrew/Cellar/gemini-cli/0.70.0/libexec/{node}"),
-            "Node package",
+            "Homebrew Cellar",
         ),
     ] {
         let (_, wired) = registry();
-        let text = format!(
-            "{}gemini\t/usr/local/bin/gemini\t{layout}\n",
-            facts_resolving("gemini", &target)
-        );
-        let r = rig_with(&text, wired);
+        let r = rig_with(&facts_resolving("gemini", &target), wired);
         r.host.set_runtimes(Ok(TMUX_34));
         r.host.has_cli("gemini", "/usr/local/bin/gemini", "0.70.0");
         let checked = r.installs.check_dependencies(&r.web).await.unwrap();
@@ -713,7 +708,41 @@ async fn a_store_copy_of_an_npm_package_is_not_compared_with_npm() {
         let gemini = rows.iter().find(|row| row.id == "gemini").unwrap();
         assert_eq!(gemini.status, DependencyStatus::Installed, "{target}");
         assert_eq!(gemini.source.as_deref(), Some(layout), "{target}");
+        let instructions = gemini.instructions.as_deref().unwrap();
+        assert!(
+            !instructions.contains("Node package"),
+            "{target}: {instructions}"
+        );
     }
+}
+
+#[tokio::test]
+async fn a_current_npm_entry_point_shows_its_node_package_beside_its_npm_advice() {
+    let (_, wired) = registry();
+    let target = "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+    let r = rig_with(&facts_resolving("claude", target), wired);
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(
+        checked
+            .agent_latest
+            .get("claude")
+            .and_then(|read| read.package.as_deref()),
+        Some("@anthropic-ai/claude-code")
+    );
+    let rows = dependencies(&checked);
+    let claude = rows.iter().find(|row| row.id == "claude").unwrap();
+    assert_eq!(claude.source.as_deref(), Some("Node package"));
+    assert!(
+        claude
+            .instructions
+            .as_deref()
+            .unwrap()
+            .starts_with("Use the Node package that provides claude on this host.")
+    );
+    assert!(claude.available_version.is_some() || claude.status == DependencyStatus::UpToDate);
 }
 
 /// npm whose request for `@openai/codex` stops before it answers; the rest answer as
@@ -818,10 +847,7 @@ async fn without_a_registry_a_found_cli_stays_installed() {
 #[tokio::test]
 async fn a_copy_on_its_own_channel_is_still_asked_for_and_its_answer_dropped() {
     let releases = Arc::new(Releases::default());
-    let facts_text = format!(
-        "{}codex\t/usr/local/bin/codex\tHomebrew Cellar\n",
-        facts("3.4-1", "3.4-1", "equal")
-    );
+    let facts_text = facts_resolving("codex", "/opt/homebrew/Cellar/codex/0.9.0/bin/codex");
     let r = rig_with(
         &facts_text,
         Some(Arc::clone(&releases) as Arc<dyn crate::ports::ReleaseRegistry>),
@@ -870,12 +896,8 @@ fn registry() -> (
     (releases, wired)
 }
 
-fn codex_from(layout: &str) -> String {
-    format!(
-        "{}inspected\tcodex\t/usr/local/bin/codex\ntarget\tcodex\t{}\ncodex\t/usr/local/bin/codex\t{layout}\n",
-        facts("3.4-1", "3.4-1", "equal"),
-        npm_target("codex")
-    )
+fn codex_from(target: &str) -> String {
+    facts_resolving("codex", target)
 }
 
 /// The entry point of the npm package each CLI's release is read from, under a global
@@ -947,13 +969,14 @@ async fn a_copy_found_since_by_a_connect_check_is_not_judged_by_an_older_read() 
 #[tokio::test]
 async fn a_copy_that_moves_to_its_own_channel_loses_its_earlier_read() {
     let (_, wired) = registry();
-    let r = rig_with(&codex_from("Node package"), wired);
+    let r = rig_with(&codex_from(npm_target("codex")), wired);
     r.host.set_runtimes(Ok(TMUX_34));
     r.host
         .has_cli("codex", "/usr/local/bin/codex", "codex-cli 0.9.0");
     let first = r.installs.check_dependencies(&r.web).await.unwrap();
     assert!(first.agent_latest.contains_key("codex"));
-    r.host.set_facts(&codex_from("Homebrew Cellar"));
+    r.host
+        .set_facts(&codex_from("/opt/homebrew/Cellar/codex/0.9.0/bin/codex"));
     let second = r.installs.check_dependencies(&r.web).await.unwrap();
     assert!(!second.agent_latest.contains_key("codex"));
 }
@@ -1188,10 +1211,11 @@ async fn an_answer_kept_for_one_copy_never_applies_to_another_found_in_the_same_
 async fn an_inspected_path_the_read_cannot_keep_leaves_only_that_cli_uncompared() {
     // A no-break space passes the script's C-locale check but not the path check.
     let (_, wired) = registry();
-    // Both records the script writes for that copy: inspected, and its layout's source.
+    // Both records the script writes for that copy: inspected, and its target.
     let text = format!(
-        "{}inspected\tclaude\t/home/me/Agent\u{a0}Tools/claude\nclaude\t/home/me/Agent\u{a0}Tools/claude\tHomebrew Cellar\n",
-        facts("3.4-1", "3.4-1", "equal")
+        "{}inspected\tclaude\t/home/me/Agent\u{a0}Tools/claude\ntarget\tclaude\t{}\n",
+        facts("3.4-1", "3.4-1", "equal"),
+        npm_target("claude")
     );
     let r = rig_with(&text, wired);
     r.host.set_runtimes(Ok(TMUX_34));
