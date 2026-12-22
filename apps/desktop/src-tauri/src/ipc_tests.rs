@@ -2698,7 +2698,10 @@ fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
         )
     };
     assert_eq!(notify(0), Ok(json!(false)));
+    // Nor while system notifications are off, as they are until the user turns them on.
     notices.set_focused(false);
+    assert_eq!(notify(0), Ok(json!(false)));
+    crate::notices::agents::tests::enable_os_notices(&app);
     assert_eq!(notify(0), Ok(json!(true)));
     assert_eq!(notify(0), Ok(json!(false)));
     assert_eq!(
