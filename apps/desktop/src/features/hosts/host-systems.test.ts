@@ -3,7 +3,9 @@
 
 import { describe, expect, test, vi } from "vitest";
 
+import type { ConnectionDefaults } from "@/features/settings-dialog/hub.ts";
 import type { HostLinkClient } from "@/ipc/host-links.ts";
+import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import type { InventoryView, LinkView, PreflightClient } from "@/ipc/index.ts";
 
 import { HostSystems, RETRY_MS, SYSTEM_REQUESTS, systemOf } from "./host-systems.ts";
@@ -97,6 +99,8 @@ describe("systemOf", () => {
   });
 });
 
+const noDefaults = (): ConnectionDefaults => ({ identity: "", jump: "" });
+
 /** A link client whose statuses the test sends. */
 function links() {
   const listeners = new Map<string, (view: LinkView) => void>();
@@ -151,6 +155,50 @@ describe("HostSystems", () => {
     link.send("oci", "connected");
     expect(oses).toHaveLength(1);
     expect(runs).toHaveLength(0);
+  });
+
+  test("waits for the link again when a never-checked host's row comes back", async () => {
+    const { fake, reads, oses } = client();
+    const link = links();
+    const systems = new HostSystems(fake, link.fake);
+    const unwatch = systems.watch("oci", () => {});
+    reads[0]?.resolve({ ...inventory(undefined), probes: [] });
+    await settle();
+    expect(link.listening("oci")).toBe(true);
+    // The narrow sidebar closes on Connect: the last row goes away first.
+    unwatch();
+    expect(link.listening("oci")).toBe(false);
+    systems.watch("oci", () => {});
+    await settle();
+    expect(link.listening("oci")).toBe(true);
+    link.send("oci", "connected");
+    expect(oses.map((r) => r.host)).toEqual(["oci"]);
+  });
+
+  test("asks a host pointed somewhere new again, once it connects", async () => {
+    const { fake, reads, oses } = client();
+    const link = links();
+    const systems = new HostSystems(fake, link.fake);
+    const hosts = fakeHosts();
+    const pointAt = async (address: string) => {
+      await hosts.saveHost({ id: "oci", label: "OCI", address });
+      systems.retain(await hosts.list(), noDefaults, new Map());
+    };
+    await pointAt("10.0.0.1");
+    systems.watch("oci", () => {});
+    reads[0]?.resolve({ ...inventory(undefined), probes: [] });
+    await settle();
+    link.send("oci", "connected");
+    expect(oses).toHaveLength(1);
+    oses[0]?.reject(new Error("timed out"));
+    await settle();
+
+    await pointAt("10.0.0.2");
+    await settle();
+    reads.at(-1)?.resolve({ ...inventory(undefined), probes: [] });
+    await settle();
+    link.send("oci", "connected");
+    expect(oses).toHaveLength(2);
   });
 
   test("a full check of a never-checked host ends the wait: no second check", async () => {

@@ -170,6 +170,9 @@ export class HostSystems {
     const entry = this.#entry(host);
     entry.listeners.add(listener);
     this.#schedule(host, entry);
+    // The last row going away stopped the wait for its link: a row shown
+    // again for a host still never checked starts it again.
+    if (entry.unchecked) this.#learnWhenConnected(host, entry);
     return () => {
       entry.listeners.delete(listener);
       if (!entry.listeners.size) {
@@ -199,6 +202,11 @@ export class HostSystems {
     for (const [id, entry] of this.#entries) {
       if (id === null || (previous && previous.get(id) === this.#targets.get(id))) continue;
       this.#cancel(entry, true);
+      // A new destination is a host not yet asked this run.
+      this.#learned.delete(id);
+      entry.stopLink?.();
+      delete entry.stopLink;
+      delete entry.unchecked;
       entry.generation++;
       entry.version++;
       entry.nextRead = 0;
