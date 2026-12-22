@@ -3604,3 +3604,27 @@ async fn an_os_check_over_a_stale_lease_probes_nothing() {
     assert!(stale.is_err(), "a lease for an edited endpoint never reads");
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+/// The agent probe groups are the catalog's, so the saved inventory keys
+/// (`claude`, `gemini`) keep naming the same products.
+#[test]
+fn agent_probe_groups_are_the_catalogs() {
+    use tauminus_domain::agent_product::{AgentProduct, Key};
+    let agents: Vec<_> = scripts::GROUPS
+        .into_iter()
+        .filter(|group| AgentProduct::from_key(Key::ProbeGroup, group).is_some())
+        .collect();
+    let probed: Vec<_> = tauminus_domain::agent_release::probed_clis()
+        .map(|(_, cli)| cli)
+        .collect();
+    assert_eq!(agents, probed);
+    for group in agents {
+        let product = AgentProduct::from_key(Key::ProbeGroup, group).unwrap();
+        assert_eq!(product.key(Key::ProbeGroup), Some(group));
+        // The command it looks for is the product's primary alias.
+        assert!(
+            tauminus_domain::agent_product::candidates(group).any(|c| c.product == product),
+            "{group}"
+        );
+    }
+}

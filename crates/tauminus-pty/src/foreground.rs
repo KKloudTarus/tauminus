@@ -2,20 +2,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Foreground activity in a local terminal, sampled only when asked.
-//! Windows inspects descendants' executable names. Linux inspects the
+//! Windows inspects descendants' executable names. Linux and macOS inspect the
 //! foreground group leader's executable and, for known interpreters only,
 //! its script entry point. Only the closed set of badge identifiers leaves here.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
 #[cfg(any(windows, test))]
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::io::{BufRead, BufReader, Read};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 use tauminus_app::ports::{Foreground, ForegroundAgent};
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn agent(name: &str) -> Option<ForegroundAgent> {
     use ForegroundAgent::{ClaudeCode, Codex, Cursor, GeminiCli, Hermes, Omp, OpenCode, Pi};
     Some(match name {
@@ -45,13 +48,75 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Foreground {
     let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
         return Foreground::Running;
     };
+    classify_executable(&exe, || std::fs::File::open(dir.join("cmdline")).ok())
+}
+
+/// Classifies a process by its resolved executable path. Claude Code's own
+/// installer runs a binary named after its version, reached through a
+/// `claude` symlink, so the name alone would miss it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn classify_executable<R: Read>(exe: &Path, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
+    if native_claude(exe) {
+        return Foreground::Agent(ForegroundAgent::ClaudeCode);
+    }
     let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    classify(name, || std::fs::File::open(dir.join("cmdline")).ok())
+    classify(name, cmdline)
+}
+
+/// `~/.local/share/claude/versions/<version>`, where the native installer
+/// keeps each release.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn native_claude(exe: &Path) -> bool {
+    let version = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut parts = version.split('.');
+    let numeric = parts
+        .by_ref()
+        .take(3)
+        .filter(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()));
+    numeric.count() == 3
+        && parts.next().is_none()
+        && exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with(".local/share/claude/versions"))
+}
+
+/// The Node package entry points host installation inventory uses, matched
+/// on whole trailing components of the script a Node runtime runs.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const NODE_ENTRY_POINTS: [(&str, ForegroundAgent); 4] = [
+    (
+        "node_modules/@anthropic-ai/claude-code/cli.js",
+        ForegroundAgent::ClaudeCode,
+    ),
+    (
+        "node_modules/@openai/codex/bin/codex.js",
+        ForegroundAgent::Codex,
+    ),
+    (
+        "node_modules/opencode-ai/bin/opencode",
+        ForegroundAgent::OpenCode,
+    ),
+    (
+        "node_modules/@google/gemini-cli/dist/index.js",
+        ForegroundAgent::GeminiCli,
+    ),
+];
+
+/// The console scripts a Python interpreter may run, matched the same way.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const PYTHON_ENTRY_POINTS: [(&str, ForegroundAgent); 1] = [("bin/hermes", ForegroundAgent::Hermes)];
+
+/// The agent whose entry point ends `path`, if any.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn entry_point(table: &[(&str, ForegroundAgent)], path: &Path) -> Option<ForegroundAgent> {
+    table
+        .iter()
+        .find_map(|&(suffix, id)| path.ends_with(suffix).then_some(id))
 }
 
 /// Only a supported interpreter may use its first script argument to identify an agent.
 /// An ordinary executable's operands are never read, even if one happens to name an agent.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
     if let Some(found) = agent(name) {
         return Foreground::Agent(found);
@@ -67,7 +132,7 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
     let Some(input) = cmdline() else {
         return Foreground::Running;
     };
-    // Two Linux paths plus their delimiters. A missing or truncated script isn't a match.
+    // Two paths at Linux's PATH_MAX, which exceeds macOS's, plus their delimiters. A missing or truncated script isn't a match.
     let mut input = BufReader::new(input.take(2 * 4096 + 2));
     let mut script = Vec::new();
     if input.skip_until(0).is_err()
@@ -84,31 +149,9 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
         return Foreground::Running;
     };
     let found = if python {
-        path.ends_with("bin/hermes")
-            .then_some(ForegroundAgent::Hermes)
+        entry_point(&PYTHON_ENTRY_POINTS, path)
     } else {
-        // The same Node package entry points used by host installation inventory.
-        [
-            (
-                "node_modules/@anthropic-ai/claude-code/cli.js",
-                ForegroundAgent::ClaudeCode,
-            ),
-            (
-                "node_modules/@openai/codex/bin/codex.js",
-                ForegroundAgent::Codex,
-            ),
-            (
-                "node_modules/opencode-ai/bin/opencode",
-                ForegroundAgent::OpenCode,
-            ),
-            (
-                "node_modules/@google/gemini-cli/dist/index.js",
-                ForegroundAgent::GeminiCli,
-            ),
-        ]
-        .into_iter()
-        .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
-        .or_else(|| {
+        entry_point(&NODE_ENTRY_POINTS, path).or_else(|| {
             let parent = path.parent()?;
             if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
                 return None;
@@ -210,6 +253,59 @@ mod tests {
             .collect()
     }
 
+    /// Every name and script entry point recognized here is catalog evidence
+    /// for the same product (`tauminus_domain::agent_product`): the test walks
+    /// the tables `classify` reads, so a new entry needs a catalog entry.
+    #[test]
+    fn recognized_names_and_entry_points_are_catalog_evidence() {
+        use tauminus_domain::agent_product::{EntryKind, by_entry_point, candidates};
+        let commands = [
+            "claude",
+            "codex",
+            "opencode",
+            "gemini",
+            "hermes",
+            "omp",
+            "pi",
+            "cursor-agent",
+        ];
+        let agents: Vec<_> = commands.map(|c| agent(c).unwrap()).into();
+        assert_eq!(agents, ForegroundAgent::ALL);
+        for (command, found) in commands.into_iter().zip(agents) {
+            assert!(
+                candidates(command).any(|c| c.product == found.candidate()),
+                "{command}"
+            );
+        }
+        let tables = [
+            ("node", "/lib/", &NODE_ENTRY_POINTS[..], EntryKind::Script),
+            (
+                "python3",
+                "/test/venv/",
+                &PYTHON_ENTRY_POINTS[..],
+                EntryKind::Python,
+            ),
+        ];
+        for (interpreter, prefix, table, kind) in tables {
+            for &(suffix, id) in table {
+                let path = format!("{prefix}{suffix}");
+                let argv = format!("{interpreter}\0{path}\0");
+                assert_eq!(
+                    classify(interpreter, || Some(argv.as_bytes())),
+                    Foreground::Agent(id),
+                    "{path}"
+                );
+                assert_eq!(
+                    by_entry_point(&path, kind).collect::<Vec<_>>(),
+                    [id.candidate()],
+                    "{path} is not a {kind:?} entry point of the same product"
+                );
+            }
+        }
+        // The catalog's generic `agent` alias stays unmatched here.
+        assert_eq!(agent("agent"), None);
+    }
+
     #[test]
     fn windows_distinguishes_idle_ordinary_and_nearest_agent() {
         let list = tree(&[
@@ -257,6 +353,33 @@ mod tests {
                     panic!("unexpected cmdline read")
                 }),
                 Foreground::Running
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_installers_versioned_binary_is_claude_code() {
+        let claude = Foreground::Agent(ForegroundAgent::ClaudeCode);
+        let none = || -> Option<&[u8]> { panic!("unexpected cmdline read") };
+        for exe in [
+            "/Users/test/.local/share/claude/versions/2.1.354",
+            "/home/test/.local/share/claude/versions/10.0.1",
+            "/usr/local/bin/claude",
+        ] {
+            assert_eq!(classify_executable(Path::new(exe), none), claude, "{exe}");
+        }
+        for exe in [
+            "/Users/test/.local/share/claude/versions/2.1",
+            "/Users/test/.local/share/claude/versions/2.1.354.bak",
+            "/Users/test/.local/share/claude/versions/2.1.x",
+            "/Users/test/.local/share/other/versions/2.1.354",
+            "/Users/test/claude/versions/2.1.354",
+            "/opt/bin/2.1.354",
+        ] {
+            assert_eq!(
+                classify_executable(Path::new(exe), none),
+                Foreground::Running,
+                "{exe}"
             );
         }
     }

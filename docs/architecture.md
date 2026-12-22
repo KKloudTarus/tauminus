@@ -934,6 +934,71 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
   set that fails to parse is refused with its line number and the previous
   set stays active.
 
+### Agent products
+
+`tauminus_domain::agent_product` is the catalog of the agent CLIs Tauminus
+can recognize (epic #1042). Each product has a stable id, a display name,
+candidate command names, the package entry points and install sources that
+can confirm it, the platforms its vendor supports, the status sources
+Tauminus reads from it and the release channel of each install source. A
+fact not confirmed by the vendor's documentation or registry is `Unknown`.
+
+- A command name is only a candidate. `agent`, `goose` and `amp` also name
+  other programs, and `pi` named Oh My Pi in its early releases. Identity
+  needs more evidence, such as a registered entry point.
+- Recognition is kept apart from `AgentCli`, the launch adapters. A product
+  reaches one only through its explicit `launch` mapping. Launch, install,
+  update, hooks and supervised mode are separate permits, and every product
+  records all five: a launchable product states each one, and a product
+  with no launch adapter has all five off. Permits are declarations checked
+  by tests, not a runtime gate: nothing reads them at runtime. Tests hold
+  the capability matrix and the launch adapter inside them, so turning one
+  off fails those tests but stops nothing by itself, and #1040 must enforce
+  its gates where it acts rather than rely on flipping a permit. A permit
+  never grants anything. Today Claude Code, Codex, OpenCode and Gemini CLI
+  map to the four built-in adapters. Grants and launch eligibility stay
+  with the launch policy.
+- Saved data keeps its keys. `Key` maps each older key space to a product
+  and back: preflight probe groups, which also key host inventory rows and
+  the saved launch arguments `agents.{group}Args` (`claude`, `gemini`), the
+  foreground badge (`claude-code`, `cursor`), screen rule sets and the
+  `AgentCli` ids in workspace files, launch records and the launch policy
+  (`claude-code`, `gemini-cli`). A custom command has no product. Tests in the domain, app,
+  PTY, agents and desktop crates hold each key space to the catalog.
+- Update advice (`agent_release`) keeps the installed copy apart from the
+  release read. An `Installation` names the product, the install source
+  inventory found for that copy, the channel it follows (the catalog's for
+  that source unless inventory knows another), and its version with where
+  it was read. `release_lookup` gives a copy a registry read only when it comes
+  from the product's release package on that package's npm `latest`
+  channel, and `checked_packages` is the fixed set a dependency check asks
+  for. Any other source, package or channel, or an unknown one, gets no
+  comparison. Until host inventory (#1057) resolves sources, the dependency
+  check takes a copy's source from the facts read on POSIX hosts, and on
+  Windows hosts it is unknown.
+
+### Passive agent observation
+
+Agent CLIs started by hand in an ordinary shell are observed, not managed
+([ADR 0051](adr/0051-passive-agent-observation.md)). A `ForegroundProbe`
+adapter reads batches of PTY roots in one pass and registers exit waits; it
+answers each root with one of five states (no foreground, other process,
+candidate, unavailable, failed), and its capability is separate from any
+read. `ObservationHub` in `tauminus-app` keeps at most one run per claimed
+pane, fences every report by the pane's run generation, gives managed
+agents exact precedence, and publishes coalesced, numbered upserts and
+removals that a consumer follows from a snapshot. The desktop serializes
+them as `ObservedAgentView`, whose fields are an allowlist with no process
+detail. `ObserverMode` is the one switch between this path and the legacy
+`ForegroundWatch`, and each pane is claimed by one detector for its life.
+
+Only this contract exists so far: the port, the hub with its fakes, the
+wire views and their fixtures. Nothing drives the hub or reads it yet, and
+every pane still uses `ForegroundWatch`. The observer that schedules reads,
+follows session lifecycles and claims panes arrives with #1046; the
+commands and the store that carry the views to the webview, and retire
+`ForegroundWatch` for claimed panes, arrive with #1047.
+
 ### Concurrency
 
 | Shared state | Protected by |
@@ -945,6 +1010,7 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
 | PTY reader, writer, and waiter | One OS thread each, communicating by channel |
 | Shell reaped or alive (`ProcessGuard`) | `Mutex<bool>`, held while signalling and while reaping |
 | PTY master | `Mutex`, shared by the writer (resize) and the terminator (foreground group) |
+| Observed runs (`ObservationHub`) | `std::sync::Mutex`, never held across `.await`; changes go out on a bounded `broadcast` under it |
 
 ### Workspace
 
