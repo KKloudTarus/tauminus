@@ -295,12 +295,10 @@ mod tests {
                     Foreground::Agent(id),
                     "{path}"
                 );
-                let product = id.candidate();
-                assert_eq!(by_entry_point(&path).collect::<Vec<_>>(), [product]);
-                let entries = product.profile().entry_points.known().unwrap_or_default();
-                assert!(
-                    entries.iter().any(|e| e.kind == kind && e.matches(&path)),
-                    "{path} is not a {kind:?} entry point of {product:?}"
+                assert_eq!(
+                    by_entry_point(&path, kind).collect::<Vec<_>>(),
+                    [id.candidate()],
+                    "{path} is not a {kind:?} entry point of the same product"
                 );
             }
         }

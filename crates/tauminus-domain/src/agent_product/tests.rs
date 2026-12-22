@@ -167,7 +167,7 @@ fn every_alias_outside_pi_names_one_product() {
 
 #[test]
 fn entry_points_tell_apart_products_that_share_a_name() {
-    let found = |path| by_entry_point(path).collect::<Vec<_>>();
+    let found = |path| by_entry_point(path, EntryKind::Script).collect::<Vec<_>>();
     assert_eq!(
         found("/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
         [AgentProduct::Pi]
@@ -206,7 +206,16 @@ fn entry_points_are_relative_paths_that_identify_one_product() {
                 "a file name alone is a command name: {entry:?}"
             );
             assert!(seen.insert(entry.path), "{entry:?}");
-            assert_eq!(by_entry_point(entry.path).collect::<Vec<_>>(), [product]);
+            assert_eq!(
+                by_entry_point(entry.path, entry.kind).collect::<Vec<_>>(),
+                [product]
+            );
+            // Run by anything else, the same file is not evidence.
+            for runner in [EntryKind::Native, EntryKind::Script, EntryKind::Python] {
+                if runner != entry.kind {
+                    assert_eq!(by_entry_point(entry.path, runner).count(), 0, "{entry:?}");
+                }
+            }
         }
     }
 }
@@ -235,15 +244,14 @@ fn unverified_entry_points_are_unknown_and_known_ones_are_never_empty() {
 
 #[test]
 fn hermes_is_found_by_its_python_console_script() {
-    for path in [
-        "/test/venv/bin/hermes",
-        r"C:\Users\me\hermes\venv\bin\hermes",
-    ] {
-        assert_eq!(
-            by_entry_point(path).collect::<Vec<_>>(),
-            [AgentProduct::HermesAgent],
-            "{path}"
-        );
+    assert_eq!(
+        by_entry_point("/test/venv/bin/hermes", EntryKind::Python).collect::<Vec<_>>(),
+        [AgentProduct::HermesAgent]
+    );
+    // A native program at the same path is someone else's `hermes`.
+    for path in ["/usr/local/bin/hermes", "/opt/homebrew/bin/hermes"] {
+        assert_eq!(by_entry_point(path, EntryKind::Native).count(), 0, "{path}");
+        assert_eq!(by_entry_point(path, EntryKind::Script).count(), 0, "{path}");
     }
     assert_eq!(
         AgentProduct::HermesAgent.profile().entry_points,
@@ -255,8 +263,14 @@ fn hermes_is_found_by_its_python_console_script() {
         )
     );
     // Another program's script, or a longer name, is not Hermes.
-    assert_eq!(by_entry_point("/test/venv/bin/hermes-x").count(), 0);
-    assert_eq!(by_entry_point("/test/venv/sbin/hermes").count(), 0);
+    assert_eq!(
+        by_entry_point("/test/venv/bin/hermes-x", EntryKind::Python).count(),
+        0
+    );
+    assert_eq!(
+        by_entry_point("/test/venv/sbin/hermes", EntryKind::Python).count(),
+        0
+    );
 }
 
 #[test]

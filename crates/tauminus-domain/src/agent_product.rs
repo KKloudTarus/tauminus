@@ -102,8 +102,9 @@ pub enum EntryKind {
     /// A script a JavaScript runtime (Node, Bun) runs.
     Script,
     /// A Python console entry point. Its path names no package, so it is
-    /// evidence only when a Python interpreter runs it: a native program of
-    /// the same name in another `bin` would match it too.
+    /// evidence only when a Python interpreter runs it: a native program at
+    /// the same path is not the product, which is why [`by_entry_point`]
+    /// takes what runs the file.
     Python,
 }
 
@@ -432,11 +433,13 @@ pub fn candidates_on(command: &str, platform: Platform) -> impl Iterator<Item = 
     candidates(command).filter(move |c| c.product.on(platform) != Os::Unsupported)
 }
 
-/// The products with a known entry point at the end of `path`, in catalog
-/// order. A product whose entry points are unknown never matches. The caller
-/// checks the entry's [`EntryKind`] against what runs it. O(n) in the
-/// catalog's entry points times the path length.
-pub fn by_entry_point(path: &str) -> impl Iterator<Item = AgentProduct> + '_ {
+/// The products with a known entry point of kind `runner` at the end of
+/// `path`, in catalog order. `runner` is what runs the file: `Native` when it
+/// is executed itself, `Script` under a JavaScript runtime, `Python` under a
+/// Python interpreter. An entry of another kind never matches, so a native
+/// `bin/hermes` is not Hermes, and neither is a product whose entry points
+/// are unknown. O(n) in the catalog's entry points times the path length.
+pub fn by_entry_point(path: &str, runner: EntryKind) -> impl Iterator<Item = AgentProduct> + '_ {
     CATALOG
         .iter()
         .filter(move |profile| {
@@ -445,7 +448,7 @@ pub fn by_entry_point(path: &str) -> impl Iterator<Item = AgentProduct> + '_ {
                 .known()
                 .unwrap_or_default()
                 .iter()
-                .any(|e| e.matches(path))
+                .any(|e| e.kind == runner && e.matches(path))
         })
         .map(|profile| profile.product)
 }
@@ -656,7 +659,9 @@ static CATALOG: [Profile; 18] = [
     // scripts only, `hermes update`; Linux, macOS, WSL2 and native Windows.
     // The install scripts put it in a Python virtual environment, and its
     // `pyproject.toml` declares the console script `hermes`, which the
-    // foreground badge already reads from a Python command line.
+    // foreground badge already reads from a Python command line. That is
+    // the POSIX layout; a Windows environment's `Scripts\hermes.exe` launcher
+    // is not confirmed, so it is not listed.
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
     detected(
         AgentProduct::HermesAgent,
