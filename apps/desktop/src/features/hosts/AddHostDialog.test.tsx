@@ -1131,6 +1131,34 @@ describe("Add host, Verify identity", () => {
     expect(made.toasts).toEqual(["Saved prompt. Connect to run preflight."]);
   });
 
+  it("names a host on another port as [host]:port, so an IPv6 address stays readable", async () => {
+    const made = await setup();
+    await open(made);
+    await quick("vinh@prompt.test:2222");
+    await connectButton().click();
+    await expect
+      .element(page.getByText("First connection to [prompt.test]:2222.", { exact: true }))
+      .toBeVisible();
+  });
+
+  it("moves the step dots at the app's own motion setting", async () => {
+    document.documentElement.setAttribute("data-motion", "reduced");
+    try {
+      const made = await setup();
+      await open(made);
+      await quick("vinh@prompt.test");
+      await connectButton().click();
+      const dot = page
+        .getByRole("list", { name: "Add host steps" })
+        .getByRole("listitem")
+        .first()
+        .element();
+      expect(getComputedStyle(dot).transitionDuration).toBe("0.001s");
+    } finally {
+      document.documentElement.removeAttribute("data-motion");
+    }
+  });
+
   it("goes back to Connection, with nothing saved, when the user does not trust the key", async () => {
     const made = await setup();
     await open(made);

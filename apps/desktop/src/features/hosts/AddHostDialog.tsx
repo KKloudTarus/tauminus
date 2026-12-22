@@ -719,7 +719,7 @@ export function AddHostDialog({
               stepNow === "ready"
                 ? "Your SSH host is configured."
                 : stepNow === "verify" && verify?.kind === "new"
-                  ? `First connection to ${verify.prompt.port === 22 ? verify.prompt.host : `${verify.prompt.host}:${verify.prompt.port}`}.`
+                  ? `First connection to ${verify.prompt.port === 22 ? verify.prompt.host : `[${verify.prompt.host}]:${verify.prompt.port}`}.`
                   : stepNow === "verify" && verify?.kind === "changed"
                     ? "The host presented a different key."
                     : (added?.target ?? target)

@@ -433,7 +433,7 @@
   height: 6px;
   border-radius: 999px;
   background: var(--tm-line-strong);
-  transition: width 160ms ease;
+  transition: width var(--tm-dur) var(--tm-ease);
 }
 .add-host-dots > li[data-state="done"] {
   background: color-mix(in oklch, var(--tm-accent) 55%, transparent);
@@ -441,11 +441,6 @@
 .add-host-dots > li[data-state="now"] {
   width: 18px;
   background: var(--tm-accent);
-}
-@media (prefers-reduced-motion: reduce) {
-  .add-host-dots > li {
-    transition: none;
-  }
 }
 
 /* Facts as quiet rows: a mark, the name, the value; no rules between. */
