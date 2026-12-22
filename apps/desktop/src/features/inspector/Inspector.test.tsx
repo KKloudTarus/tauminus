@@ -7,7 +7,7 @@ import { Frame, FrameContext } from "@/app/Frame.tsx";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
-import { userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { act } from "react";
 import { Workbench } from "@/app/workbench.ts";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
@@ -205,6 +205,96 @@ it("starts the tree at the folder the focused shell moved to, keeping focus wher
   expect(rootName()).toBe("Work");
   expect(view.getByRole("button", { name: "Project root" }).elements()).toHaveLength(0);
   outside.remove();
+});
+
+it("shows the files of a shell folder however the shell reached it", async () => {
+  const f = await fixture();
+  const editor = new EditorStore();
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} editor={editor} />
+    </div>
+  );
+  const view = await render(shown());
+  await expect.poll(() => row("README")).toBeTruthy();
+
+  // `mkdir -p a/b && cd a/b`: no listing names `a` yet.
+  await f.files.create("p", "a", "dir");
+  await f.files.create("p", "a/b", "dir");
+  await f.files.create("p", "a/b/made.txt", "file");
+  await view.rerender(shown("/work/a/b"));
+  await expect.poll(rootName).toBe("b");
+  await expect.poll(() => row("a/b/made.txt")).toBeTruthy();
+
+  // A folder reached through a link inside the project.
+  await f.files.create("p", "alias", "dir");
+  await f.files.create("p", "alias/linked.txt", "file");
+  const list = vi.mocked(f.client.list).getMockImplementation()!;
+  vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+    const listing = await list(id, path);
+    return path
+      ? listing
+      : {
+          ...listing,
+          entries: listing.entries.map((entry) =>
+            entry.rawName === "alias" ? { ...entry, kind: "link" as const } : entry,
+          ),
+        };
+  });
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await view.rerender(shown("/work/alias"));
+  await expect.poll(rootName).toBe("alias");
+  await expect.poll(() => row("alias/linked.txt")).toBeTruthy();
+
+  // Collapse all, then Refresh, still lists the folder shown.
+  await view.rerender(shown("/work/src"));
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  await f.files.create("p", "src/later.txt", "file");
+  await view.getByRole("button", { name: "Collapse all folders" }).click();
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.poll(() => row("src/later.txt")).toBeTruthy();
+
+  // The folder menu acts on the folder shown: New file lands in it, and
+  // Copy absolute path copies it.
+  const copied = vi.spyOn(f.shell.terminalTools, "writeClipboardText").mockResolvedValue();
+  await view.getByRole("button", { name: "Project folder actions" }).click();
+  await page.getByRole("menuitem", { name: "Copy absolute path" }).click();
+  expect(copied).toHaveBeenCalledWith("/work/src");
+  await view.getByRole("button", { name: "Project folder actions" }).click();
+  await page.getByRole("menuitem", { name: "New file" }).click();
+  await userEvent.keyboard("fresh.txt{Enter}");
+  await expect.poll(() => row("src/fresh.txt")).toBeTruthy();
+  expect(row("fresh.txt")).toBeNull();
+
+  // Reveal in tree for a file outside the folder shows it from the project root.
+  editor.getSnapshot().navigators.get("p")?.reveal("a/b/made.txt");
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => row("a/b/made.txt")).toBeTruthy();
+
+  // Filtering inside a dot folder finds its files with hidden files off.
+  await f.files.create("p", ".github", "dir");
+  await f.files.create("p", ".github/ci.yml", "file");
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await view.rerender(shown("/work/.github"));
+  await expect.poll(rootName).toBe(".github");
+  await expect.poll(() => row(".github/ci.yml")).toBeTruthy();
+  await view.getByRole("button", { name: "Filter files" }).click();
+  await userEvent.keyboard("ci");
+  await expect.poll(() => row(".github/ci.yml")).toBeTruthy();
+});
+
+it("moves focus to the root row when Project root is pressed", async () => {
+  const f = await fixture();
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  const view = await render(shown("/work/src"));
+  await expect.poll(rootName).toBe("src");
+  await view.getByRole("button", { name: "Project root" }).click();
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => document.activeElement?.classList.contains("inspector-root")).toBe(true);
 });
 
 it("starts the tree at a shell folder that is large, unreadable or listed late", async () => {

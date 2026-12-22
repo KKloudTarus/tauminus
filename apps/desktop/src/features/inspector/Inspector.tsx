@@ -558,7 +558,7 @@ function TreePane({
   useEffect(() => () => tree.deactivate(), [tree]);
   const fileActions = useFileActions(tree, host, (text) => shell.toast(text));
   // A new file or folder at the top level is named inside the tree, so it shows.
-  if (fileActions.editAnchor === "" && !rootOpen) setRootOpen(true);
+  if (fileActions.editAnchor === base && !rootOpen) setRootOpen(true);
   // A file opens over the work area in the editor; a narrow window's sheet
   // goes away so it shows. Without an editor it opens in the preview.
   const openFile = (file: string, action?: "preview" | "keep" | "edit") => {
@@ -760,8 +760,12 @@ function TreePane({
     }
   };
   const showRevealed = (value: string) => {
-    // Dotfiles are only switched on when the target itself lives under a dot-prefixed segment.
-    const needsHidden = value.split("/").some((part) => part.startsWith("."));
+    // Dotfiles are only switched on when the target itself lives under a
+    // dot-prefixed segment below the folder the tree starts at.
+    const from = value.startsWith(`${base}/`) ? base : "";
+    const needsHidden = (from ? value.slice(from.length + 1) : value)
+      .split("/")
+      .some((part) => part.startsWith("."));
     const showHidden = hidden || needsHidden;
     setTab("files");
     phone?.showFiles();
@@ -776,6 +780,7 @@ function TreePane({
         showHidden,
         "",
         tree.getSnapshot().changes,
+        from,
       );
       const i = revealedRows.findIndex((r) => r.path === value);
       if (list.current && i >= 0) {
@@ -790,6 +795,8 @@ function TreePane({
     });
   };
   const revealTree = async (value: string) => {
+    // A file outside the shell's folder shows from the project root.
+    if (base && !value.startsWith(`${base}/`)) setRootFor(shellFolder);
     try {
       if (await tree.reveal(value)) showRevealed(value);
     } catch (error) {
@@ -804,22 +811,14 @@ function TreePane({
   }
   if (!target && openedFor) setOpenedFor("");
   // The folder the tree starts at is listed like any opened folder; the
-  // terminal keeps focus.
+  // terminal keeps focus. Its parents need not list it: the index takes it
+  // as a root, so a link or a folder newer than its parent's listing shows.
   useEffect(() => {
     if (!target || !visible) return;
-    const intent = tree.captureIntent();
-    // A folder the shell just made (`mkdir x && cd x`) is not in its parent's
-    // listing yet: list the parent again before opening it.
-    const slash = target.lastIndexOf("/");
-    const parent = slash < 0 ? "" : target.slice(0, slash);
-    const known = tree
-      .getSnapshot()
-      .folders.get(parent)
-      ?.entries.some((entry) => entry.rawName === target.slice(slash + 1));
-    void (known ? Promise.resolve(true) : tree.list(parent, true))
-      .then(() => tree.openDirectory(target, intent))
-      .catch(() => {});
+    void tree.openDirectory(target, tree.captureIntent()).catch(() => {});
   }, [target, visible, tree]);
+  // Before paint, so the rows never start at a folder the index lacks.
+  useLayoutEffect(() => tree.setStart(base), [tree, base]);
   const statuses = folderStatuses(state.changes);
   // While this tree shows, the editor's Reveal in tree and View diff come here.
   const changed = useMemo(
@@ -1097,7 +1096,7 @@ function TreePane({
             <div
               className="inspector-tools"
               onDragOver={fileActions.dragOver}
-              onDrop={(e) => fileActions.drop(e, "")}
+              onDrop={(e) => fileActions.drop(e, base)}
             >
               {(mobile || filterOpen) && (
                 <TextInput
@@ -1153,7 +1152,11 @@ function TreePane({
                     label="Project root"
                     data-tip={`Show ${tree.project.name} from its root`}
                     icon={<ArrowUp />}
-                    onClick={() => setRootFor(shellFolder)}
+                    onClick={() => {
+                      setRootFor(shellFolder);
+                      // The button goes away with the shell's folder: focus the root row.
+                      requestAnimationFrame(() => rootRow.current?.focus());
+                    }}
                   />
                 )}
                 <IconButton
@@ -1259,6 +1262,7 @@ function TreePane({
               </output>
             )}
             {fileActions.editAnchor &&
+              fileActions.editAnchor !== base &&
               !rows.slice(start, end).some((row) => row.path === fileActions.editAnchor) &&
               fileActions.editor}
             {fileActions.confirmation}
@@ -1295,7 +1299,9 @@ function TreePane({
                       <Button
                         size="sm"
                         onClick={() =>
-                          void (failedPath ? tree.toggle(failedPath) : tree.relist(""))
+                          void (failedPath && failedPath !== base
+                            ? tree.toggle(failedPath)
+                            : tree.relist(base))
                         }
                       >
                         Retry
@@ -1357,7 +1363,7 @@ function TreePane({
                 </span>
                 <span className="inspector-root-path">{displayPath(shownPath)}</span>
               </button>
-              {rootOpen && fileActions.editAnchor === "" && fileActions.editor}
+              {rootOpen && fileActions.editAnchor === base && fileActions.editor}
               {rootOpen && !rows.length && root?.state === "ready" && (
                 <p className="inspector-note">
                   {query ? "No listed file matches." : "Empty folder."}
@@ -1532,13 +1538,14 @@ function TreePane({
                         "sep" as const,
                       ]
                     : []),
-                  ...fileActions.actions(""),
+                  // The folder shown: the shell's, or the project's root.
+                  ...fileActions.actions(base),
                   "sep",
                   {
                     label: "Copy absolute path",
                     icon: <Copy />,
                     run: () => {
-                      void shell.terminalTools.writeClipboardText(tree.project.path).catch(notify);
+                      void shell.terminalTools.writeClipboardText(shownPath).catch(notify);
                     },
                   },
                   ...(!mobile

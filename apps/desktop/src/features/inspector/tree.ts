@@ -66,6 +66,8 @@ export interface TreeIndex {
   readonly visible: FolderSets;
   /** gram -> folders with a hidden entry, or hidden folders with any entry, containing it. */
   readonly rest: FolderSets;
+  /** The folder the tree starts at: it is indexed like the root, links and all. */
+  readonly start: string;
 }
 interface Composed {
   readonly folders: Map<string, IndexedFolder>;
@@ -76,7 +78,7 @@ const GRAM_MAX = 4;
 /** Work done by the most recent queries; tests reset and read it. */
 export const queryWork = { folders: 0 };
 const gitIndices = new WeakMap<readonly Change[], Pick<TreeIndex, "marks" | "counts">>();
-const composedFolders = new WeakMap<ReadonlyMap<string, Folder>, Composed>();
+const composedFolders = new WeakMap<ReadonlyMap<string, Folder>, Map<string, Composed>>();
 const folderIndices = new WeakMap<readonly FsEntryView[], FolderIndex>();
 const queryIndices = new WeakMap<TreeIndex["folders"], Map<string, Matched>>();
 
@@ -161,6 +163,12 @@ export function createTreeIndex(
   folders: ReadonlyMap<string, Folder>,
   changes: readonly Change[],
   previous?: TreeIndex,
+  /**
+   * The folder the tree starts at. It counts as a root: its parents need not
+   * list it as a directory (it may be a link, or newer than their listing),
+   * and dot names are hidden below it, not above.
+   */
+  start = "",
 ): TreeIndex {
   let git = gitIndices.get(changes);
   if (!git) {
@@ -177,15 +185,21 @@ export function createTreeIndex(
     git = { marks, counts };
     gitIndices.set(changes, git);
   }
-  let composed = composedFolders.get(folders);
+  let byStart = composedFolders.get(folders);
+  if (!byStart) {
+    byStart = new Map();
+    composedFolders.set(folders, byStart);
+  }
+  let composed = byStart.get(start);
   if (!composed) {
-    const reuse = previous
-      ? {
-          folders: new Map(previous.folders),
-          visible: previous.visible,
-          rest: previous.rest,
-        }
-      : { folders: new Map<string, IndexedFolder>(), visible: new Map(), rest: new Map() };
+    const reuse =
+      previous?.start === start
+        ? {
+            folders: new Map(previous.folders),
+            visible: previous.visible,
+            rest: previous.rest,
+          }
+        : { folders: new Map<string, IndexedFolder>(), visible: new Map(), rest: new Map() };
     const eligible = new Map<string, boolean>();
     const canTraverse = (path: string): boolean => {
       const known = eligible.get(path);
@@ -195,6 +209,7 @@ export function createTreeIndex(
       const valid =
         traversable(folder) &&
         (!path ||
+          path === start ||
           (canTraverse(parent) &&
             !!folders.get(parent) &&
             indexFolder(folders.get(parent)!.entries).dirs.has(
@@ -214,17 +229,18 @@ export function createTreeIndex(
       const old = reuse.folders.get(path);
       if (old?.index === index) continue;
       if (old) updateSets(reuse, path, old, false);
+      const below = start && path.startsWith(`${start}/`) ? path.slice(start.length + 1) : path;
       const next = {
-        hidden: path.split("/").some((part) => part.startsWith(".")),
+        hidden: path !== start && below.split("/").some((part) => part.startsWith(".")),
         index,
       };
       reuse.folders.set(path, next);
       updateSets(reuse, path, next, true);
     }
     composed = reuse;
-    composedFolders.set(folders, composed);
+    byStart.set(start, composed);
   }
-  return { ...git, ...composed };
+  return { ...git, ...composed, start };
 }
 
 /** Most names one query may examine across all folders; beyond it the filter is "limited". */
@@ -355,7 +371,7 @@ export function flatten(
   /** The folder the rows start below, relative to the project; "" for its root. */
   start = "",
 ): Row[] {
-  const index = "marks" in source ? source : createTreeIndex(folders, source);
+  const index = "marks" in source ? source : createTreeIndex(folders, source, undefined, start);
   const q = query.toLowerCase();
   const matches = q ? match(index, q, hidden) : undefined;
   const matchedChildren = matches?.children;

@@ -86,12 +86,35 @@ export class ProjectTree {
     return () => this.#listeners.delete(fn);
   };
   getSnapshot = (): TreeSnapshot => this.#state;
+  /** The folder the rows start at (the shell's), relative to the project. */
+  #start = "";
+  /**
+   * Starts the tree at `path`: it is indexed, refreshed and expanded like the
+   * root, so a folder the shell entered through a link, or made after its
+   * parent was listed, shows its files.
+   */
+  setStart(path: string): void {
+    if (path === this.#start) return;
+    if (path) this.#checkRelative(path);
+    this.#start = path;
+    this.#set({
+      index: createTreeIndex(this.#state.folders, this.#state.changes, undefined, path),
+    });
+  }
+  get start(): string {
+    return this.#start;
+  }
   #set(next: Partial<TreeSnapshot>, publish = true) {
     this.#state = { ...this.#state, ...next };
     if (next.folders || next.changes)
       this.#state = {
         ...this.#state,
-        index: createTreeIndex(this.#state.folders, this.#state.changes, this.#state.index),
+        index: createTreeIndex(
+          this.#state.folders,
+          this.#state.changes,
+          this.#state.index,
+          this.#start,
+        ),
       };
     if (publish) for (const fn of this.#listeners) fn();
   }
@@ -449,7 +472,8 @@ export class ProjectTree {
   /** Breadth first. Rebuild the queue from verified listings on continuation:
    * already open folders cost no requests and no stale paths survive a refresh. */
   async expandAll(hidden: boolean, matches?: ReadonlySet<string>): Promise<void> {
-    if (this.#state.expansion === "running" || this.#state.folders.get("")?.state !== "ready")
+    const start = this.#start;
+    if (this.#state.expansion === "running" || this.#state.folders.get(start)?.state !== "ready")
       return;
     const pass = this.#pass();
     if (!pass.current()) return;
@@ -457,7 +481,7 @@ export class ProjectTree {
     const before = this.#state.open;
     const current = () => run === this.#expandRun && pass.current() && this.#state.open === before;
     const open = new Set(before);
-    const parents = [""];
+    const parents = [start];
     let remaining = EXPAND_LIMIT;
     let partial = false;
     this.#set({ expansion: "running" });
@@ -627,7 +651,7 @@ export class ProjectTree {
     if (eligible.has(path)) return eligible.get(path);
     const listing = fallback.get(path);
     if (!listing || this.#verified.get(path) !== listing) return undefined;
-    if (path) {
+    if (path && path !== this.#start) {
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       if (
         !this.#cached(fallback, parent, eligible)?.dirs.has(
@@ -670,9 +694,21 @@ export class ProjectTree {
     let complete = true;
     const reachable = new Set([""]);
     const unavailable = new Set<string>();
+    // The folder the tree starts at is listed again whether or not it is open
+    // (Collapse all closes it), and below it the open folders as usual.
+    const start = this.#start;
+    if (start) {
+      const listed = await this.list(start, true);
+      if (!pass.current()) return;
+      if (listed) reachable.add(start);
+      else {
+        unavailable.add(start);
+        complete = false;
+      }
+    }
     for (const path of open) {
       if (!pass.current()) return;
-      if (!current(path) || !this.#state.open.has(path)) continue;
+      if (path === start || !current(path) || !this.#state.open.has(path)) continue;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       // A failed ancestor proves nothing about its descendants; retain their saved intent.
       if (unavailable.has(parent)) {
