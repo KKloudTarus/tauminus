@@ -13,7 +13,46 @@
 )]
 
 use objc2_app_kit::{NSWindow, NSWindowButton};
-use tauri::{App, Manager, Runtime, WebviewWindow};
+use tauri::menu::{Menu, MenuBuilder, SubmenuBuilder};
+use tauri::{App, AppHandle, Manager, Runtime, WebviewWindow};
+
+/// The app menu: macOS's usual one without Close Window. With the system
+/// frame its Cmd+W would hide the window to the tray (the close request),
+/// where the frameless window never answered it. Edit stays, so copy, paste
+/// and undo keep their shortcuts in the page.
+///
+/// # Errors
+/// A menu item could not be built.
+pub(crate) fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let name = SubmenuBuilder::new(app, &app.package_info().name)
+        .about(None)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .build()?;
+    MenuBuilder::new(app)
+        .items(&[&name, &edit, &view, &window])
+        .build()
+}
 
 /// Hides the main window's traffic lights once setup has built it. Only
 /// setup creates the main window (the tray and a second launch show it), and

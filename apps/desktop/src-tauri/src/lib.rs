@@ -1539,6 +1539,14 @@ fn init_logging() {
         .init();
 }
 
+/// The app's builder, with the macOS menu that has no Close Window.
+fn builder() -> tauri::Builder<tauri::Wry> {
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(mac_window::app_menu);
+    builder
+}
+
 /// Builds the main window, then on macOS hides its native buttons. The
 /// hiding stays out of `lifecycle::open_main_window`, which tests call on the
 /// mock runtime, so `AppKit` never gets a fake window handle.
@@ -1554,7 +1562,7 @@ pub fn run() -> anyhow::Result<()> {
 
     // First, as the plugin asks: a second launch hands over to this process and
     // exits before it opens state.db, which only one process may hold.
-    let app = ipc_bounds::configure(lifecycle::single_instance(tauri::Builder::default()));
+    let app = ipc_bounds::configure(lifecycle::single_instance(builder()));
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
     #[cfg(all(target_os = "linux", feature = "bench-session-load"))]
