@@ -20,6 +20,7 @@ import { TextInput } from "@/design/Field.tsx";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Menu, type MenuEntry } from "@/design/Menu.tsx";
 import {
+  ArrowUp,
   ChevronRight,
   Copy,
   CollapseAll,
@@ -132,6 +133,13 @@ function sentence(text: string): string {
 function offlineCause(text: string): string {
   const cause = text.trim().replace(/^(?:the )?host is not connected[.:]?\s*/iu, "");
   return cause.split(";").map(sentence).filter(Boolean).join(" ");
+}
+
+/** A project-relative folder as a path on its host, in the root's own separators. */
+function underRoot(root: string, relative: string): string {
+  const windows = root.includes("\\");
+  const tail = windows ? relative.replaceAll("/", "\\") : relative;
+  return `${root.replace(/[\\/]$/u, "")}${windows ? "\\" : "/"}${tail}`;
 }
 
 export function Inspector({
@@ -515,9 +523,17 @@ function TreePane({
     observer.observe(element);
     return () => observer.disconnect();
   }, [tab, visible]);
+  // Following the focused shell: the tree starts at the folder it is in,
+  // until Project root takes it back for that folder.
+  const shellFolder =
+    (followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path))) || "";
+  const [rootFor, setRootFor] = useState<string>();
+  // Project root holds only for the folder it was pressed in: the next cd follows again.
+  if (rootFor !== undefined && shellFolder !== rootFor) setRootFor(undefined);
+  const base = shellFolder && shellFolder !== rootFor ? shellFolder : "";
   const rows = useMemo(
-    () => flatten(state.folders, state.open, hidden, query, state.index),
-    [state.folders, state.open, hidden, query, state.index],
+    () => flatten(state.folders, state.open, hidden, query, state.index, base),
+    [state.folders, state.open, hidden, query, state.index, base],
   );
   const limited = useMemo(
     () => filterLimited(state.index, query, hidden),
@@ -526,7 +542,8 @@ function TreePane({
   const tabsShown = repository
     ? (["files", "changes", "ports"] as const)
     : (["files", "ports"] as const);
-  const root = state.folders.get("");
+  const root = state.folders.get(base);
+  const shownPath = base ? underRoot(tree.project.path, base) : tree.project.path;
   const { host, download, viewInTerminal, editorRequest } = projectFileActions(shell, tree);
   useEffect(() => {
     if (visible && tab === "files") void tree.load();
@@ -767,23 +784,6 @@ function TreePane({
       }
     });
   };
-  /** Marks and scrolls to a folder the shell moved to; the terminal keeps focus. */
-  function showFollowed(value: string) {
-    setRootOpen(true);
-    setSelected(value);
-    requestAnimationFrame(() => {
-      const snapshot = tree.getSnapshot();
-      const rows = flatten(snapshot.folders, snapshot.open, hidden, "", snapshot.changes);
-      const i = rows.findIndex((r) => r.path === value);
-      const box = list.current;
-      if (!box || i < 0) return;
-      const top = (entries.current?.offsetTop ?? 0) + i * rowHeight;
-      if (top < box.scrollTop || top + rowHeight > box.scrollTop + box.clientHeight) {
-        box.scrollTop = Math.max(0, top - box.clientHeight / 3);
-        syncScroll();
-      }
-    });
-  }
   const revealTree = async (value: string) => {
     try {
       if (await tree.reveal(value)) showRevealed(value);
@@ -791,24 +791,13 @@ function TreePane({
       notify(error);
     }
   };
-  // Follow the focused shell: a cd inside the project opens that folder and
-  // marks it, without taking focus from the terminal. The project root needs
-  // nothing; a folder outside the project is left alone.
-  const shellFolder = followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path));
-  const follow = useRef(showFollowed);
+  // The folder the tree starts at is listed like any opened folder; the
+  // terminal keeps focus.
   useEffect(() => {
-    follow.current = showFollowed;
-  });
-  useEffect(() => {
-    if (!shellFolder || !visible) return;
-    const current = tree.captureIntent();
-    void tree
-      .openDirectory(shellFolder, current)
-      .then((opened) => {
-        if (opened) follow.current(shellFolder);
-      })
-      .catch(() => {});
-  }, [shellFolder, visible, tree]);
+    if (!base || !visible) return;
+    setRootOpen(true);
+    void tree.openDirectory(base, tree.captureIntent()).catch(() => {});
+  }, [base, visible, tree]);
   const statuses = folderStatuses(state.changes);
   // While this tree shows, the editor's Reveal in tree and View diff come here.
   const changed = useMemo(
@@ -1131,6 +1120,15 @@ function TreePane({
                     onClick={toggleFilter}
                   />
                 )}
+                {base && (
+                  <IconButton
+                    size="sm"
+                    label="Project root"
+                    data-tip={`Show ${tree.project.name} from its root`}
+                    icon={<ArrowUp />}
+                    onClick={() => setRootFor(shellFolder)}
+                  />
+                )}
                 <IconButton
                   size="sm"
                   label="Refresh"
@@ -1298,7 +1296,7 @@ function TreePane({
                 style={{ height: rowHeight, minHeight: rowHeight }}
                 aria-expanded={rootOpen}
                 aria-controls={`${panelId}-entries`}
-                title={`${host}: ${displayPath(tree.project.path)}`}
+                title={`${host}: ${displayPath(shownPath)}`}
                 onFocus={() => setSelected("")}
                 onClick={() => setRootOpen(!rootOpen)}
                 onKeyDown={(e) => {
@@ -1327,8 +1325,10 @@ function TreePane({
               >
                 <ChevronRight aria-hidden className={rootOpen ? "open" : undefined} />
                 <Folder aria-hidden />
-                <span className="inspector-root-name">{tree.project.name}</span>
-                <span className="inspector-root-path">{displayPath(tree.project.path)}</span>
+                <span className="inspector-root-name">
+                  {base ? base.slice(base.lastIndexOf("/") + 1) : tree.project.name}
+                </span>
+                <span className="inspector-root-path">{displayPath(shownPath)}</span>
               </button>
               {rootOpen && fileActions.editAnchor === "" && fileActions.editor}
               {rootOpen && !rows.length && root?.state === "ready" && (

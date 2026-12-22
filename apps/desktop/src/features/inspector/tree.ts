@@ -352,6 +352,8 @@ export function flatten(
   hidden: boolean,
   query: string,
   source: readonly Change[] | TreeIndex,
+  /** The folder the rows start below, relative to the project; "" for its root. */
+  start = "",
 ): Row[] {
   const index = "marks" in source ? source : createTreeIndex(folders, source);
   const q = query.toLowerCase();
@@ -391,6 +393,6 @@ export function flatten(
       if (expanded) visit(path, depth + 1);
     }
   };
-  visit("", 0);
+  visit(start, 0);
   return rows;
 }

@@ -144,38 +144,45 @@ it("does not list after a delayed branch response arrives while hidden", async (
   expect(f.client.list).not.toHaveBeenCalled();
 });
 
-it("opens and marks the folder the focused shell moved to, keeping focus where it was", async () => {
+it("starts the tree at the folder the focused shell moved to, keeping focus where it was", async () => {
   const f = await fixture();
   await f.files.create("p", "src/deep", "dir");
+  await f.files.create("p", "src/deep/inner.txt", "file");
   const outside = document.createElement("button");
   document.body.append(outside);
   outside.focus();
-  const view = await render(
+  const shown = (followFolder?: string) => (
     <div style={{ height: 500, width: 340 }}>
-      <Inspector {...f} project={project} visible />
-    </div>,
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
   );
+  const view = await render(shown());
   await expect.poll(() => row("src")).toBeTruthy();
-  await view.rerender(
-    <div style={{ height: 500, width: 340 }}>
-      <Inspector {...f} project={project} visible followFolder="/work/src/deep" />
-    </div>,
-  );
-  await expect.poll(() => row("src/deep")?.getAttribute("aria-selected")).toBe("true");
-  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+  const rootName = () => document.querySelector(".inspector-root-name")?.textContent;
+  const rootPath = () => document.querySelector(".inspector-root-path")?.textContent;
+
+  await view.rerender(shown("/work/src/deep"));
+  await expect.poll(rootName).toBe("deep");
+  expect(rootPath()).toBe("/work/src/deep");
+  // Rows keep their project paths, so opening and Git work as before.
+  await expect.poll(() => row("src/deep/inner.txt")?.getAttribute("aria-level")).toBe("2");
+  expect(row("src")).toBeNull();
+  expect(row("README")).toBeNull();
   expect(document.activeElement).toBe(outside);
-  // A folder outside the project, or the project itself, changes nothing.
-  await view.rerender(
-    <div style={{ height: 500, width: 340 }}>
-      <Inspector {...f} project={project} visible followFolder="/elsewhere/src" />
-    </div>,
-  );
-  await view.rerender(
-    <div style={{ height: 500, width: 340 }}>
-      <Inspector {...f} project={project} visible followFolder="/workshop" />
-    </div>,
-  );
-  expect(row("src/deep").getAttribute("aria-selected")).toBe("true");
+
+  // Project root shows the whole project until the shell moves again.
+  await view.getByRole("button", { name: "Project root" }).click();
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => row("README")).toBeTruthy();
+  await view.rerender(shown("/work/src"));
+  await expect.poll(rootName).toBe("src");
+
+  // A folder outside the project, or the project itself, shows the project.
+  await view.rerender(shown("/workshop"));
+  await expect.poll(rootName).toBe("Work");
+  await view.rerender(shown("/work"));
+  expect(rootName()).toBe("Work");
+  expect(view.getByRole("button", { name: "Project root" }).elements()).toHaveLength(0);
   outside.remove();
 });
 
