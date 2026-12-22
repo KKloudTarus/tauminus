@@ -105,36 +105,76 @@ pub enum EntryKind {
     /// A Python console entry point. Its path names no package, so it is
     /// evidence only when a Python interpreter runs it: a native program at
     /// the same path is not the product, which is why [`by_entry_point`]
-    /// takes what runs the file.
+    /// takes what runs the file. Even then any console script of that name
+    /// matches, so a match is a candidate, not a verified run.
     Python,
 }
 
 /// A file a product's install places, as a trailing path with `/`
-/// separators, matched on whole components. A program running from it
-/// is that product's, as far as its path can tell.
+/// separators, matched on whole components. A [`VERSION`] component
+/// stands for one release version, as the vendor's own installer names a
+/// file after it; such an entry point implies the product's
+/// [`InstallSource::Vendor`] install.
+///
+/// A match says the file lies where the product's install puts it, no
+/// more: how strong that is depends on the entry (a `bin/hermes` match
+/// alone does not verify a run). A known list may be incomplete, so a
+/// miss is never evidence that a program is not the product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryPoint {
     pub kind: EntryKind,
     pub path: &'static str,
 }
 
+/// The [`EntryPoint`] component that matches one release version: three
+/// dot-separated numbers, as the native installer of Claude Code names
+/// each release.
+pub const VERSION: &str = "{version}";
+
 impl EntryPoint {
     /// Whether `path` ends with this entry point on a component boundary.
     /// Separators may be `/` or `\`; case matters. O(n).
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
-        let want = self.path.as_bytes();
-        let have = path.as_bytes();
-        if have.len() < want.len() {
-            return false;
-        }
-        let start = have.len() - want.len();
-        let same = have[start..]
-            .iter()
-            .zip(want)
-            .all(|(&h, &w)| h == w || (w == b'/' && h == b'\\'));
-        same && (start == 0 || matches!(have[start - 1], b'/' | b'\\'))
+        self.captures(path).is_some()
     }
+
+    /// The release version a [`VERSION`] component of this entry point
+    /// matched in `path`, when it has one and `path` matches. O(n).
+    #[must_use]
+    pub fn version<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.captures(path)?.version
+    }
+
+    /// `Some` when `path` matches, with what a [`VERSION`] component held.
+    fn captures<'a>(&self, path: &'a str) -> Option<Captured<'a>> {
+        let mut have = path.rsplit(['/', '\\']);
+        let mut version = None;
+        for want in self.path.rsplit('/') {
+            let part = have.next()?;
+            if want == VERSION {
+                release(part).then_some(())?;
+                version = Some(part);
+            } else if part != want {
+                return None;
+            }
+        }
+        Some(Captured { version })
+    }
+}
+
+/// What a matching path held for an entry point's placeholders.
+struct Captured<'a> {
+    version: Option<&'a str>,
+}
+
+/// Three dot-separated numbers and nothing else.
+fn release(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Where a vendor publishes a product.
@@ -308,7 +348,8 @@ pub struct Profile {
     pub name: &'static str,
     pub aliases: &'static [Alias],
     /// The files an install places. Unknown where nobody has confirmed them;
-    /// a known list is never empty.
+    /// a known list is never empty, and may still miss a layout, so a path
+    /// outside it proves nothing.
     pub entry_points: Fact<&'static [EntryPoint]>,
     pub installs: &'static [Install],
     pub platforms: Platforms,
@@ -597,6 +638,12 @@ static CATALOG: [Profile; 18] = [
     // itself, npm, Homebrew cask `claude-code`, WinGet `Anthropic.ClaudeCode`;
     // macOS 13+, Windows 10 1809+, Ubuntu 20.04+, Debian 10+, Alpine 3.19+.
     // npm `bin`: `cli.js` in 0.2.33 to 2.1.112, `bin/claude.exe` from 2.1.113.
+    // The native installer keeps each release at
+    // `~/.local/share/claude/versions/<version>` behind a `~/.local/bin/claude`
+    // link on macOS and Linux, as the foreground badge already reads it. On
+    // Windows it places a plain `~\.local\bin\claude.exe`, a name any program
+    // could have, so that path is not listed: its version resource or version
+    // check has to say what it is.
     Profile {
         product: AgentProduct::ClaudeCode,
         id: "claude-code",
@@ -605,6 +652,7 @@ static CATALOG: [Profile; 18] = [
         entry_points: Fact::Known(&[
             node("node_modules/@anthropic-ai/claude-code/cli.js"),
             native("node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            native(".local/share/claude/versions/{version}"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
