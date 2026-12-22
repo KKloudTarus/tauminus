@@ -1842,3 +1842,136 @@ it("settles overlapping sibling requests on disconnect and permits reconnect bef
   expect(tree.getSnapshot().open.has("b")).toBe(true);
   expect([...tree.getSnapshot().folders.values()].some((f) => f.state === "loading")).toBe(false);
 });
+
+/** `a/current` (or `current`) is a link to a folder: its parent lists it as a link. */
+function linked(start: string, host: string | null = "saved") {
+  const { client, rows, saved } = fixture();
+  rows.set("", [entry("a", "dir"), entry("current", "link")]);
+  rows.set("a", [entry("current", "link"), entry("x.txt")]);
+  rows.set(start, [entry("f.txt")]);
+  const tree = new ProjectTree({ ...project, host }, client);
+  tree.setStart(start);
+  const shown = () => {
+    const s = tree.getSnapshot();
+    return flatten(s.folders, s.open, false, "", s.index, start).map((r) => r.path);
+  };
+  return { client, rows, saved, tree, shown };
+}
+
+describe("a start folder behind a link", () => {
+  it("keeps its files through a Refresh that lists an open parent after it", async () => {
+    const { tree, saved, shown } = linked("a/current", null);
+    saved.set("p", ["a"]);
+    await tree.load();
+    await tree.list("a/current");
+    expect(shown()).toEqual(["a/current/f.txt"]);
+    await tree.refresh();
+    expect(shown()).toEqual(["a/current/f.txt"]);
+  });
+
+  it("keeps its files when Files shows again and the host's root is listed", async () => {
+    const { tree, shown } = linked("current");
+    await tree.load();
+    await tree.list("current");
+    tree.suspend();
+    await tree.load();
+    expect(shown()).toEqual(["current/f.txt"]);
+  });
+
+  it("lists it on Reconnect after its listing lost the connection", async () => {
+    const { tree, client, rows, shown } = linked("current");
+    await tree.load();
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+    await tree.list("current", true);
+    expect(tree.getSnapshot().folders.get("current")?.offline).toBe(true);
+    rows.set("current", [entry("g.txt")]);
+    expect(await tree.relist("current")).toBe(true);
+    expect(shown()).toEqual(["current/g.txt"]);
+  });
+
+  it("lists it on Retry after its listing failed", async () => {
+    const { tree, client, shown } = linked("current", null);
+    await tree.load();
+    vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+    await tree.list("current", true);
+    expect(tree.getSnapshot().folders.get("current")?.state).toBe("failed");
+    expect(await tree.relist("current")).toBe(true);
+    expect(shown()).toEqual(["current/f.txt"]);
+  });
+
+  it("is listed by Refresh even when the project root cannot be listed", async () => {
+    const { tree, client, rows, shown } = linked("current", null);
+    await tree.load();
+    await tree.list("current");
+    rows.set("current", [entry("h.txt")]);
+    vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+    await tree.refresh();
+    expect(tree.getSnapshot().folders.get("")?.state).toBe("failed");
+    expect(shown()).toEqual(["current/h.txt"]);
+  });
+});
+
+describe("the next start folder behind a link", () => {
+  it("keeps it while its parent's listing lands before the tree moves there", async () => {
+    const { client, rows } = fixture();
+    rows.set("", [entry("a", "dir")]);
+    rows.set("a", [entry("current", "link")]);
+    rows.set("a/current", [entry("f.txt")]);
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const held = deferred<FsListingView>();
+    vi.mocked(client.list).mockImplementationOnce(() => held.promise);
+    const following = tree.follow("a/current");
+    // The parent answers first: it lists the folder as a link.
+    await tree.list("a", true);
+    expect(tree.getSnapshot().folders.get("a/current")?.state).toBe("loading");
+    held.resolve({ path: "a/current", entries: [entry("f.txt")] });
+    expect(await following).toBe(true);
+    await tree.list("a", true);
+    tree.setStart("a/current");
+    const s = tree.getSnapshot();
+    expect(flatten(s.folders, s.open, false, "", s.index, "a/current").map((r) => r.path)).toEqual([
+      "a/current/f.txt",
+    ]);
+  });
+});
+
+it("lists a linked start on Reconnect through its parent", async () => {
+  const { tree, client, saved } = linked("a/current");
+  saved.set("p", ["a"]);
+  await tree.load();
+  await tree.list("a/current");
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.list("a", true);
+  expect(tree.getSnapshot().folders.get("a/current")?.offline).toBe(true);
+  expect(await tree.relist("a")).toBe(true);
+  expect(tree.getSnapshot().folders.get("a/current")?.state).toBe("ready");
+  expect(tree.getSnapshot().folders.get("a/current")?.offline).toBeFalsy();
+});
+
+it("keeps open folders below the start through a Refresh whose project root fails", async () => {
+  const { tree, client, rows, shown } = linked("current", null);
+  rows.set("current", [entry("sub", "dir"), entry("f.txt")]);
+  rows.set("current/sub", [entry("deep.txt")]);
+  await tree.load();
+  await tree.list("current");
+  await tree.toggle("current/sub");
+  expect(shown()).toEqual(["current/sub", "current/sub/deep.txt", "current/f.txt"]);
+  vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+  await tree.refresh();
+  expect(shown()).toEqual(["current/sub", "current/sub/deep.txt", "current/f.txt"]);
+});
+
+it("starts at the project root for a start that is not a plain relative path", () => {
+  const tree = new ProjectTree(project, fixture().client);
+  for (const bad of ["./x", "x/./y", "x//y", "../x", "/x", "x\\y"]) {
+    expect(() => tree.setStart(bad)).not.toThrow();
+    expect(tree.start).toBe("");
+  }
+  tree.setStart("src");
+  expect(tree.start).toBe("src");
+});

@@ -44,7 +44,7 @@ import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
-import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
+import { type InspectorStore, type ProjectTree, projectRelative } from "./inspector-store.ts";
 import {
   CANDIDATE_LIMIT,
   filterLimited,
@@ -525,8 +525,10 @@ function TreePane({
   }, [tab, visible]);
   // Following the focused shell: the tree starts at the folder it is in,
   // until Project root takes it back for that folder.
-  const shellFolder =
-    (followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path))) || "";
+  // A reported folder with an empty or `.` part is not one the tree can
+  // start at: the project root shows instead.
+  const below = followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path));
+  const shellFolder = below && projectRelative(below) ? below : "";
   const [rootFor, setRootFor] = useState<string>();
   // Project root holds only for the folder it was pressed in: the next cd follows again.
   if (rootFor !== undefined && shellFolder !== rootFor) setRootFor(undefined);
@@ -671,6 +673,9 @@ function TreePane({
         .then(async (resolved) => {
           if (!current(resolved.path)) return;
           if (resolved.directory) {
+            // A target outside the shell's folder shows from the project root.
+            if (base && resolved.path !== base && !resolved.path.startsWith(`${base}/`))
+              setRootFor(shellFolder);
             if (!resolved.path) {
               setQuery("");
               tree.collapse();
@@ -750,7 +755,13 @@ function TreePane({
       if (!current(failedPath)) return;
       if (context !== tree.context) refreshContext();
       else if (await tree.relist(failedPath)) {
-        if (failedPath && current(failedPath) && !tree.getSnapshot().open.has(failedPath))
+        // The folder the tree starts at shows without being opened.
+        if (
+          failedPath &&
+          failedPath !== tree.start &&
+          current(failedPath) &&
+          !tree.getSnapshot().open.has(failedPath)
+        )
           await tree.openDirectory(failedPath, current);
       }
     } catch (error) {
@@ -810,12 +821,13 @@ function TreePane({
     setRootOpen(true);
   }
   if (!target && openedFor) setOpenedFor("");
-  // The folder the tree starts at is listed like any opened folder; the
-  // terminal keeps focus. Its parents need not list it: the index takes it
-  // as a root, so a link or a folder newer than its parent's listing shows.
+  // The folder the tree starts at is listed, but not opened or saved as a
+  // folder the person opened; the terminal keeps focus. Its parents need not
+  // list it: the index takes it as a root, so a link or a folder newer than
+  // its parent's listing shows.
   useEffect(() => {
     if (!target || !visible) return;
-    void tree.openDirectory(target, tree.captureIntent()).catch(() => {});
+    void tree.follow(target);
   }, [target, visible, tree]);
   // Before paint, so the rows never start at a folder the index lacks.
   useLayoutEffect(() => tree.setStart(base), [tree, base]);

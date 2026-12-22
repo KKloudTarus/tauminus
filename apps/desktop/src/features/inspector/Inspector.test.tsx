@@ -336,6 +336,90 @@ it("starts the tree at a shell folder that is large, unreadable or listed late",
   await expect.poll(note).toContain("Permission denied");
 });
 
+it("follows a cd without saving the folder as opened, at the saved limit and below an unlistable parent", async () => {
+  const f = await fixture();
+  // Saved open folders at the limit: following must not need another one.
+  const full = Array.from({ length: 512 }, (_, i) => `saved${i}`);
+  vi.mocked(f.client.branches).mockResolvedValue(branches(full));
+  await f.files.create("p", "locked", "dir");
+  await f.files.create("p", "locked/inner", "dir");
+  await f.files.create("p", "locked/inner/in.txt", "file");
+  vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+    if (path === "locked") throw new Error("Permission denied");
+    return f.files.list(p, path);
+  });
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  const view = await render(shown());
+  await expect.poll(() => row("README")).toBeTruthy();
+  await view.rerender(shown("/work/src"));
+  await expect.poll(rootName).toBe("src");
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  // A folder that can be entered below one that cannot be listed.
+  await view.rerender(shown("/work/locked/inner"));
+  await expect.poll(rootName).toBe("inner");
+  await expect.poll(() => row("locked/inner/in.txt")).toBeTruthy();
+  expect(f.client.saveBranches).not.toHaveBeenCalled();
+});
+
+it("shows the target of a folder link that leads outside the followed folder", async () => {
+  const f = await fixture();
+  await f.files.create("p", "lib", "dir");
+  await f.files.create("p", "lib/l.txt", "file");
+  await f.files.create("p", "src/tolib", "file");
+  await f.files.create("p", "src/toroot", "file");
+  const list = vi.mocked(f.client.list).getMockImplementation()!;
+  vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+    const listing = await list(id, path);
+    const entries = structuredClone(listing.entries);
+    for (const item of entries)
+      if (item.rawName === "tolib" || item.rawName === "toroot")
+        Object.assign(item, { kind: "link" });
+    return { ...listing, entries };
+  });
+  vi.spyOn(f.client, "linkTarget").mockImplementation(async (_project, path) => ({
+    path: path === "src/tolib" ? "lib" : "",
+    directory: true,
+  }));
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  const view = await render(shown("/work/src"));
+  await expect.poll(rootName).toBe("src");
+  await expect.poll(() => row("src/tolib")).toBeTruthy();
+  // `../lib`: the tree shows it from the project root.
+  await userEvent.click(row("src/tolib"));
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => row("lib/l.txt")).toBeTruthy();
+  // The next cd follows again; a link to the project root shows it.
+  await view.rerender(shown("/work"));
+  await view.rerender(shown("/work/src"));
+  await expect.poll(rootName).toBe("src");
+  await expect.poll(() => row("src/toroot")).toBeTruthy();
+  await userEvent.click(row("src/toroot"));
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => row("README")).toBeTruthy();
+});
+
+it.each(["/work/./src", "/work//src", "/work/src/."])(
+  "shows the project root for a reported folder %s",
+  async (folder) => {
+    const f = await fixture();
+    await render(
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} project={project} visible followFolder={folder} />
+      </div>,
+    );
+    await expect.poll(() => row("README")).toBeTruthy();
+    expect(rootName()).toBe("Work");
+  },
+);
+
 it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
   const f = await fixture();
   await f.shell.hosts.load();
