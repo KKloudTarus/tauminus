@@ -17,10 +17,11 @@
 //!
 //! Detection reads this catalog and grants nothing. Launching stays with
 //! [`AgentCli`]: a product reaches it only through its explicit `launch`
-//! mapping. Every privilege is a separate [`Permit`] that each product
-//! states; there is no default. Permits are declarations that tests check,
-//! not a runtime gate. Grants and launch eligibility belong to the launch
-//! policy.
+//! mapping. Every privilege is a separate [`Permit`] that every product
+//! records: a launchable product states all five, and a product with no
+//! launch adapter has all five off. Permits are declarations that tests
+//! check, not a runtime gate. Grants and launch eligibility belong to the
+//! launch policy.
 //!
 //! Saved data keeps its keys. [`Key`] names each older key space (preflight
 //! probe groups, which also key host inventory and the saved launch
@@ -216,8 +217,9 @@ impl Platforms {
     }
 }
 
-/// Whether Tauminus may do something with a product. There is no default:
-/// each product states each permit.
+/// Whether Tauminus may do something with a product. Every product records
+/// every permit: a launchable product states each one, and a product with no
+/// launch adapter gets every one off from the catalog's `detected` entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permit {
     Supported,

@@ -948,8 +948,9 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   needs more evidence, such as a registered entry point.
 - Recognition is kept apart from `AgentCli`, the launch adapters. A product
   reaches one only through its explicit `launch` mapping. Launch, install,
-  update, hooks and supervised mode are separate permits, and each product
-  states every one; there is no default. Permits are declarations checked
+  update, hooks and supervised mode are separate permits, and every product
+  records all five: a launchable product states each one, and a product
+  with no launch adapter has all five off. Permits are declarations checked
   by tests, not a runtime gate: nothing reads them at runtime. Tests hold
   the capability matrix and the launch adapter inside them, so turning one
   off fails those tests but stops nothing by itself, and #1040 must enforce

@@ -136,8 +136,9 @@ mod tests {
 
     const FAMILIES: [Option<OsFamily>; 3] = [None, Some(OsFamily::Posix), Some(OsFamily::Windows)];
 
-    /// The catalog's permits cap this matrix and the launch adapter: what
-    /// they use must be permitted, so a permit turned off forbids it.
+    /// The catalog's permits are declarations this test holds the matrix and
+    /// the launch adapter to: what they use must be permitted, so turning a
+    /// permit off fails this test until the code stops using it.
     #[test]
     fn the_matrix_and_launch_adapter_stay_inside_the_catalog_permits() {
         for cli in AgentCli::ALL {
