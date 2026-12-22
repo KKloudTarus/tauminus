@@ -365,3 +365,39 @@ test("the rail draws no edge line; a panel edge shows only while pointed at, foc
   expect(line).toContain("opacity: 0;");
   expect(styles).toMatch(/\.tm-sidebar-edge:hover::after,[^{]*\{\s*opacity: 1;/u);
 });
+
+/** The UI text in `source` that holds an em dash: string literals, template text and JSX text. */
+function emDashes(source: string): string[] {
+  const found: string[] = [];
+  const { program } = parseSync("view.tsx", source);
+  const check = (text: string) => {
+    if (text.includes("\u2014")) found.push(text.trim());
+  };
+  new Visitor({
+    Literal(node) {
+      if (typeof node.value === "string") check(node.value);
+    },
+    TemplateElement(node) {
+      check(node.value.cooked ?? node.value.raw);
+    },
+    JSXText(node) {
+      check(node.value);
+    },
+  }).visit(program);
+  return found;
+}
+
+test("the em dash check reads strings, templates and JSX text, not comments", () => {
+  expect(emDashes('const a = "Saved \u2014 done";')).toEqual(["Saved \u2014 done"]);
+  expect(emDashes("const a = `${x} \u2014 ${y}`;")).not.toEqual([]);
+  expect(emDashes("<p>Saved \u2014 done</p>")).not.toEqual([]);
+  expect(emDashes("// a comment \u2014 aside\nconst a = 1;")).toEqual([]);
+});
+
+test("no UI text writes an em dash", () => {
+  const offenders = files(src, /(?<!\.test)\.tsx?$/u)
+    .filter((path) => !path.endsWith("bindings.ts"))
+    .map((path) => [path, emDashes(readFileSync(path, "utf8"))] as const)
+    .filter(([, found]) => found.length > 0);
+  expect(offenders).toEqual([]);
+});
