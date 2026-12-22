@@ -71,14 +71,6 @@ const host = (runtimes: Fact[]) =>
     probe("runtimes", runtimes.length > 0 ? "found" : "notFound", runtimes),
   ]);
 const WITH_TMUX = host([TMUX]);
-const OLD_TMUX = {
-  ...host([fact("tmux", "3.1c")]),
-  tmuxControl: {
-    enabled: false,
-    needsUpdate: true,
-    reason: "tmux control mode requires tmux 3.2 or later",
-  },
-};
 const BARE = host([]);
 const FAILED = view([
   probe("shells", "found", [BASH]),
@@ -208,28 +200,6 @@ const current = (label: string) => steps().getByRole("listitem").filter({ hasTex
 async function connect(address = "vinh@lab.test") {
   await page.getByRole("textbox", { name: "Quick connect", exact: true }).fill(address);
   await button("Connect & check environment").click();
-}
-
-/** Opens the install dialog of tmux from Choose environment. */
-async function startInstall(
-  installs: FakeInstalls,
-  preflight: ScriptedPreflight = new ScriptedPreflight(BARE),
-) {
-  const made = await setup(preflight, { installs });
-  await open(made);
-  await connect();
-  await button("Install tmux").click();
-  return page.getByRole("dialog", { name: /Install tmux on lab/ });
-}
-
-/** Closes the install dialog and checks the steps stayed on Choose environment. */
-async function staysBeforeReady(dialog: ReturnType<typeof page.getByRole>) {
-  await dialog
-    .getByRole("button", { name: /^(Close|Done)$/ })
-    .last()
-    .click();
-  await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
-  expect(page.getByText("lab is ready").elements()).toHaveLength(0);
 }
 
 describe("Add host steps 3 to 5", () => {

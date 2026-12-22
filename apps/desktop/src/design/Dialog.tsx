@@ -16,7 +16,7 @@ import { createPortal } from "react-dom";
 import { IconButton, Button } from "./Button.tsx";
 import { cx } from "./cx.ts";
 import { initialFocusTarget, LAYER_ATTR, useModalFocus } from "./focus.ts";
-import { ArrowLeft, Close } from "./icons.tsx";
+import { ArrowLeft, Close, Warning } from "./icons.tsx";
 import { useDialogViewport } from "./dialog-viewport.ts";
 
 /** Widths in px: sm 440, confirmation 464, md 540, lg 900, palette 600. The sizes live in primitives.css. */
@@ -240,19 +240,21 @@ export function Dialog({
                   icon={<ArrowLeft />}
                   onClick={keepEditing}
                 />
+                <span className="tm-dialog-icon" data-tone="danger" aria-hidden="true">
+                  <Warning />
+                </span>
                 <div className="tm-dialog-titles">
                   <h2>Discard unsaved input?</h2>
+                  <p>What you typed in “{name}” will be lost.</p>
                 </div>
               </div>
-              <div className="tm-dialog-body">
-                <p>What you typed in “{name}” will be lost.</p>
-              </div>
               <div className="tm-dialog-foot">
-                <Button data-autofocus onClick={keepEditing}>
+                <Button variant="primary" data-autofocus onClick={keepEditing}>
                   Keep editing
                 </Button>
                 <Button
-                  variant="danger"
+                  variant="ghost"
+                  className="tm-dialog-discard"
                   disabled={Boolean(dismissBlocked)}
                   {...(dismissBlocked && { reason: dismissBlocked })}
                   onClick={discard}

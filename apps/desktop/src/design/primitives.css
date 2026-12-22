@@ -267,18 +267,16 @@
     filter: brightness(0.93);
   }
   /* Danger, as the reference: red text on a red line; the hover fills it faintly. */
+  /* Destructive: a solid red, as clear at rest as the primary action. */
   .tm-btn-danger {
-    border-color: var(--tm-danger-line);
-    background: transparent;
-    color: var(--tm-red);
+    border-color: transparent;
+    background: var(--tm-danger-fill);
+    color: var(--tm-on-danger);
   }
-  .tm-btn-danger:hover:not(:disabled, [aria-disabled="true"]) {
-    border-color: var(--tm-red);
-    background: var(--tm-danger-bg);
-  }
+  .tm-btn-danger:hover:not(:disabled, [aria-disabled="true"]),
   .tm-btn-danger:active:not(:disabled, [aria-disabled="true"]) {
-    border-color: var(--tm-red);
-    background: var(--tm-danger-bg);
+    border-color: transparent;
+    background: var(--tm-danger-fill-hover);
   }
   .tm-btn-ghost {
     border-color: transparent;
@@ -318,9 +316,6 @@
     gap: var(--tm-space-1-5);
     font-size: var(--tm-fs-md);
     font-weight: 550;
-  }
-  :where(.tm-dialog) .tm-btn-danger:not(:hover, :active) {
-    border-color: transparent;
   }
   :is(.tm-dialog, .tm-form-actions)
     .tm-btn:where(:not(.tm-btn-primary, .tm-btn-danger, .tm-btn-ghost, :hover, :active)) {
@@ -1101,6 +1096,36 @@
   .tm-dialog-icon > svg {
     width: 22px;
     height: 22px;
+  }
+  .tm-dialog-icon[data-tone="danger"] {
+    background: var(--tm-danger-bg);
+    color: var(--tm-red);
+  }
+  /* Asking to discard: the shell shrinks to the question, whatever the size
+     of the form it covers. */
+  .tm-dialog:has(> .tm-dialog-confirm:not([hidden])) {
+    --tm-dlg-w: 440px;
+    height: auto;
+  }
+  .tm-dialog-confirm > .tm-dialog-head {
+    align-items: flex-start;
+    padding: 20px 20px var(--tm-space-2) 20px;
+  }
+  .tm-dialog-confirm .tm-dialog-titles {
+    display: block;
+  }
+  .tm-dialog-confirm > .tm-dialog-foot {
+    padding: var(--tm-space-3) 20px 20px;
+    border: 0;
+    background: transparent;
+  }
+  .tm-dialog-confirm > .tm-dialog-foot > .tm-dialog-discard {
+    order: -1;
+    margin-inline-end: auto;
+    color: var(--tm-red);
+  }
+  .tm-dialog-confirm > .tm-dialog-foot > .tm-dialog-discard:hover {
+    background: var(--tm-danger-bg);
   }
   .tm-dialog-head h2 {
     margin: 0;

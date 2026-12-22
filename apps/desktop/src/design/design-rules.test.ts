@@ -345,16 +345,16 @@ test("the desktop uses feature controllers and current component classes", () =>
   }
 });
 
-test("a tooltip never changes the pointer and a danger button is outlined, as the reference", () => {
+test("a tooltip never changes the pointer and a danger button is a solid red", () => {
   const helped = files(src, /\.css$/u).filter((file) =>
     /cursor:\s*help/u.test(readFileSync(file, "utf8")),
   );
   expect(helped).toEqual([]);
   const primitives = readFileSync(join(src, "design", "primitives.css"), "utf8");
   const danger = /\.tm-btn-danger \{([^}]*)\}/u.exec(primitives)?.[1] ?? "";
-  expect(danger).toContain("border-color: var(--tm-danger-line);");
-  expect(danger).toContain("background: transparent;");
-  expect(danger).toContain("color: var(--tm-red);");
+  // A faint red outline read as disabled until pointed at; the fill reads at rest.
+  expect(danger).toContain("background: var(--tm-danger-fill);");
+  expect(danger).toContain("color: var(--tm-on-danger);");
 });
 
 test("the rail draws no edge line; a panel edge shows only while pointed at, focused or dragged", () => {
