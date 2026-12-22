@@ -67,7 +67,7 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Ssh,
-    /// A plain SSH shell, even when the host is configured to join tmux.
+    /// The same shell as `Ssh`. Earlier versions saved it apart, to skip joining tmux.
     PlainSsh,
     Telnet,
     Mosh,

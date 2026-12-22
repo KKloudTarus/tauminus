@@ -1108,14 +1108,6 @@ export type ActiveRecording = {
 /**  What the agent does now (spec 2.1). The same words everywhere (2.3-R9). */
 export type ActivityView = "starting" | "working" | "needsInput" | "idle" | "unknown";
 
-/**  How a project the user adds came to be. */
-export type AddOrigin = "manual" | "assignSession" | 
-/**
- *  A Herdr space the tree showed, kept as a project when the user acts on
- *  it (spec 5-R5). Needs `space`.
- */
-"herdr";
-
 /**  A project just added. */
 export type AddedProjectView = {
 	projects: ProjectView[],
@@ -3424,10 +3416,6 @@ export type ProjectAddInput = {
 	path: string,
 	/**  Absent: the folder's last name. */
 	name?: string | null,
-	/**  Absent: added manually. */
-	origin?: AddOrigin | null,
-	/**  The Herdr space of an `herdr` origin; ignored for the others. */
-	space?: string | null,
 };
 
 /**  The state of one project: whether its folder works, and its Git root. */

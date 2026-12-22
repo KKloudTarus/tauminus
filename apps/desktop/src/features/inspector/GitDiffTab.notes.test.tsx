@@ -256,7 +256,7 @@ async function agentBesideShell(files?: FilesClient) {
   const add = async (name: string) => {
     const folder = { host: host.id, path: "/srv/" + name };
     projects.setFolder(folder);
-    return (await projects.add({ ...folder, name, origin: "manual" })).added;
+    return (await projects.add({ ...folder, name })).added;
   };
   const source = await add("source");
   const destination = await add("destination");
@@ -428,7 +428,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "Notes",
-      origin: "manual",
     });
     await shell.projects.load();
     const task = { branch: "task/review", path: "/home/me/app-task-review", identity: "fixture" };
@@ -498,7 +497,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "Notes",
-      origin: "manual",
     });
     await shell.projects.load();
     const task = { branch: "task/review", path: "/home/me/app-task-review", identity: "fixture" };
@@ -570,7 +568,6 @@ describe("GitDiffTab diff line notes", () => {
       host: remote.id,
       path: "/srv/app",
       name: "Remote",
-      origin: "manual",
     });
     await shell.projects.load();
     const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
@@ -654,7 +651,6 @@ describe("GitDiffTab diff line notes", () => {
       host: remote.id,
       path: "/srv/app",
       name: "Remote",
-      origin: "manual",
     });
     await shell.projects.load();
     const tasks = ["first", "second"].map((name) => ({
@@ -717,7 +713,6 @@ describe("GitDiffTab diff line notes", () => {
       host: remote.id,
       path: "/srv/app",
       name: "Remote",
-      origin: "manual",
     });
     await shell.projects.load();
     const task = { branch: "task/review", path: "/srv/app-task-review", identity: "7:fixture" };
@@ -810,7 +805,6 @@ describe("GitDiffTab diff line notes", () => {
         host,
         path: "/home/me/app",
         name: "Review",
-        origin: "manual",
       });
       await shell.projects.load();
       const tasks = ["first", "second"].map((name) => ({
@@ -1094,7 +1088,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "Drafts",
-      origin: "manual",
     });
     await shell.projects.load();
     const task = { branch: "task/" + name, path: added.path + "-task-" + name, identity: name };
@@ -1146,7 +1139,6 @@ describe("GitDiffTab diff line notes", () => {
         host: null,
         path: "/home/me/app",
         name: "app",
-        origin: "manual",
       });
       await shell.projects.load();
       const agent = harness.openAgent({
@@ -1236,7 +1228,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await shell.projects.load();
     const agent = harness.openAgent({
@@ -1303,7 +1294,6 @@ describe("GitDiffTab diff line notes", () => {
         host: null,
         path: "/home/me/app",
         name: "app",
-        origin: "manual",
       });
       await shell.projects.load();
       const place = { hostId: null, hostLabel: "This computer", projectId: added.id };
@@ -1508,7 +1498,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await shell.projects.load();
     const agent = harness.openAgent({
@@ -1585,7 +1574,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -1660,7 +1648,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -1801,7 +1788,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -1884,7 +1870,6 @@ describe("GitDiffTab diff line notes", () => {
         host: null,
         path: "/home/me/app",
         name: "app",
-        origin: "manual",
       })
     ).added;
     const projectB = (
@@ -1892,7 +1877,6 @@ describe("GitDiffTab diff line notes", () => {
         host: null,
         path: "/home/me/other",
         name: "other",
-        origin: "manual",
       })
     ).added;
     await harness.shell.projects.load();
@@ -1985,7 +1969,6 @@ describe("GitDiffTab diff line notes", () => {
         host: savedHost.id,
         path: "/srv/app",
         name: "remote-app",
-        origin: "manual",
       })
     ).added;
     await harness.shell.projects.load();
@@ -2185,7 +2168,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -2272,7 +2254,6 @@ describe("GitDiffTab diff line notes", () => {
         host: savedHost.id,
         path: "/srv/app",
         name: "remote-app",
-        origin: "manual",
       })
     ).added;
     await harness.shell.projects.load();
@@ -2371,7 +2352,6 @@ describe("GitDiffTab diff line notes", () => {
         host: null,
         path: "/home/me/app",
         name: "app",
-        origin: "manual",
       })
     ).added;
     await harness.shell.projects.load();
@@ -2551,7 +2531,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -2622,7 +2601,6 @@ describe("GitDiffTab diff line notes", () => {
         host: savedHost.id,
         path: "/srv/app",
         name: "remote-app",
-        origin: "manual",
       })
     ).added;
     await harness.shell.projects.load();
@@ -2711,7 +2689,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;
@@ -2837,7 +2814,6 @@ describe("GitDiffTab diff line notes", () => {
       host: null,
       path: "/home/me/app",
       name: "app",
-      origin: "manual",
     });
     await harness.shell.projects.load();
     const projectId = added.added.id;

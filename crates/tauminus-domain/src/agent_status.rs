@@ -277,10 +277,8 @@ pub enum ExitCause {
     Exited { code: i32 },
     /// A signal the user did not send through Tauminus killed the process.
     Signal { signal: i32 },
-    /// The process is gone and the host did not say how: the pane or its
-    /// session ended and the host keeps no status for it (tmux keeps a dead
-    /// pane's status only for a user who sets `remain-on-exit`). No status is
-    /// made up: a turn in progress ends with no evidence of its result.
+    /// The process is gone and the host did not say how. No status is made
+    /// up: a turn in progress ends with no evidence of its result.
     Unknown,
 }
 

@@ -24,26 +24,24 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const shell of shells.splice(0)) shell.dispose();
+  sessionStorage.clear();
 });
 
-async function setupShell(origin: "manual" | "assignSession" = "manual") {
+async function setupShell(kind: "manual" | "assignSession" = "manual") {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
   const saved = (await hosts.list()).hosts.find((h) => h.label === "web");
   if (!saved) throw new Error("missing saved host");
+  const row = { id: "project-1", host: saved.id, path: "/srv/api", name: "api", origin: { kind } };
+  sessionStorage.setItem("e2e.tauminus.projects", JSON.stringify({ projects: [row], next: 2 }));
   const projects = fakeProjects({
+    storage: sessionStorage,
     home: "/home/me",
     folders: [
       { host: null, path: "/home/me" },
       { host: saved.id, path: "/srv/api" },
     ],
     hosts: () => [saved.id],
-  });
-  await projects.add({
-    host: saved.id,
-    path: "/srv/api",
-    name: "api",
-    origin,
   });
   const shell = new Workbench({
     sessions: fakeSessionsOver(projects),
