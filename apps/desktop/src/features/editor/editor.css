@@ -195,7 +195,10 @@
   color: var(--tm-red);
 }
 
-.tm-editor-banner span {
+/* Only the banner's own text grows: a span inside it, such as the cause
+   under a failed save's title, sits in a column, where a 240 px basis
+   would make it 240 px tall. */
+.tm-editor-banner > span {
   flex: 1 1 240px;
 }
 
