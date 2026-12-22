@@ -51,17 +51,6 @@ use crate::preflight::CheckStatus;
 /// rather than listing part of them as if it were all.
 pub const MAX_MATCHES: usize = 128;
 
-/// What the `PATH` entry itself is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Entry {
-    /// A program file, neither a link nor a shim.
-    File,
-    /// A symbolic link.
-    Link,
-    /// A package manager's launcher script (`.cmd`, `.bat`, `.ps1`).
-    Shim,
-}
-
 /// What the check could tell about where a `PATH` entry leads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetState {
@@ -110,8 +99,7 @@ pub struct PathMatch {
     pub command: String,
     /// The file on `PATH`.
     pub path: String,
-    pub entry: Entry,
-    /// Where the entry leads: the path itself for [`Entry::File`], the link or
+    /// Where the entry leads: the path itself for a program file, the link or
     /// shim target otherwise, `None` when it could not be read.
     pub target: Option<String>,
     pub state: TargetState,

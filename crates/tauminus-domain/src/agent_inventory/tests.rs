@@ -24,7 +24,6 @@ fn shim(command: &str, path: &str, target: &str, meta: Option<PackageMeta>) -> P
     PathMatch {
         command: command.to_owned(),
         path: path.to_owned(),
-        entry: Entry::Shim,
         target: Some(target.to_owned()),
         state: TargetState::Resolved,
         runner: Some(EntryKind::Script),
@@ -38,7 +37,6 @@ fn program(command: &str, path: &str, runner: Option<EntryKind>) -> PathMatch {
     PathMatch {
         command: command.to_owned(),
         path: path.to_owned(),
-        entry: Entry::File,
         target: Some(path.to_owned()),
         state: TargetState::Itself,
         runner,
@@ -49,7 +47,6 @@ fn program(command: &str, path: &str, runner: Option<EntryKind>) -> PathMatch {
 
 fn link(command: &str, path: &str, target: &str, runner: EntryKind) -> PathMatch {
     PathMatch {
-        entry: Entry::Link,
         target: Some(target.to_owned()),
         state: TargetState::Resolved,
         runner: Some(runner),
@@ -634,7 +631,6 @@ fn homebrew_and_winget_installs_name_their_catalog_source() {
         Fact::Unknown
     );
     let winget = PathMatch {
-        entry: Entry::Link,
         target: Some(
             r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe"
                 .to_owned(),

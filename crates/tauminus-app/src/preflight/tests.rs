@@ -3453,7 +3453,7 @@ fn windows_round(path: &str) -> Vec<Result<ExecOutput, ExecError>> {
     responses
 }
 
-fn agent_record(fields: [&str; 9]) -> String {
+fn agent_record(fields: [&str; 8]) -> String {
     format!("agent\t{}\n", fields.join("\t"))
 }
 
@@ -3468,13 +3468,10 @@ async fn a_full_check_inventories_agent_clis_beside_the_explicit_checks() {
     let (preflight, fake) = setup(windows_round(native));
     let codex = r"C:\Users\PC\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js";
     let listing = [
-        agent_record([
-            "claude", native, "file", "self", native, "native", "-", "", "",
-        ]),
+        agent_record(["claude", native, "self", native, "native", "-", "", ""]),
         agent_record([
             "codex",
             r"C:\Users\PC\AppData\Roaming\npm\codex.cmd",
-            "shim",
             "ok",
             codex,
             "script",
@@ -3547,7 +3544,6 @@ async fn a_changed_path_replaces_installs_and_a_failure_keeps_them_stale() {
         agent_record([
             "claude",
             &format!("{dir}/claude"),
-            "link",
             "ok",
             &format!("{dir}/../lib/node_modules/@anthropic-ai/claude-code/cli.js"),
             "script",
@@ -3604,7 +3600,6 @@ async fn an_offline_host_keeps_its_last_inventory_and_a_repointed_one_drops_it()
     fake.agents.lock().unwrap().push_back(output(&agent_record([
         "goose",
         "/usr/local/bin/goose",
-        "file",
         "self",
         "/usr/local/bin/goose",
         "native",

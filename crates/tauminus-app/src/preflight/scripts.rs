@@ -424,9 +424,9 @@ pub(super) fn agents_argv(family: OsFamily) -> Vec<String> {
 pub(super) const PACKAGE_CAP: usize = 16384;
 
 /// One record per file on `PATH` named like a catalog command:
-/// `agent  command  path  entry  state  target  runner  package  product  version`, where
-/// `entry` is file, link or shim; `state` is self, ok, missing, denied or unknown; `runner` is
-/// native, script, python or `-`, from the first line of the target; `package` is the target's
+/// `agent  command  path  state  target  runner  package  product  version`, where `state` is
+/// self, ok, missing, denied or unknown; `runner` is native, script, python or `-`, from the
+/// program the first line of the target names; `package` is the target's
 /// npm `package.json` as one line, or `-`, `big` or `denied`. The last two fields are empty
 /// here: only Windows has version resources. Nothing found is started: `dd` reads 128 bytes.
 const POSIX_AGENTS: &str = r#"export LC_ALL=C
@@ -463,13 +463,49 @@ canon() {
   c=$(readlink -f -- "$1" 2>/dev/null) || c=$(realpath -- "$1" 2>/dev/null) || c=
   case "$c" in /*) ;; *) c=;; esac
 }
+# $1 with . and .. resolved as text, in $c.
+norm() {
+  out= rest=${1#/}
+  while [ -n "$rest" ]; do
+    case "$rest" in */*) part=${rest%%/*}; rest=${rest#*/};; *) part=$rest; rest=;; esac
+    case "$part" in ''|.) ;; ..) out=${out%/*};; *) out=$out/$part;; esac
+  done
+  c=${out:-/}
+}
+# Where the link $1 leads when canon cannot tell, in $c: canon gives nothing once a parent of
+# the target is gone or cannot be searched. The link is followed one hop at a time with plain
+# readlink, at most 40 hops. A loop, or a hop readlink cannot read, gives nothing.
+follow() {
+  c=$1 hops=0
+  while [ -L "$c" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || { c=; return 0; }
+    next=$(readlink -- "$c" 2>/dev/null) || next=
+    case "$next" in '') c=; return 0;; /*) c=$next;; *) c=${c%/*}/$next;; esac
+  done
+  norm "$c"
+}
+# The state of a target $1 that does not exist for this account, in $state: missing, unless
+# the nearest directory above it that exists is one the account cannot search.
+gone() {
+  d=${1%/*}
+  while [ -n "$d" ] && [ ! -e "$d" ]; do d=${d%/*}; done
+  if [ -z "$d" ] || { [ -d "$d" ] && [ -x "$d" ]; }; then state=missing; else state=denied; fi
+}
+# The next blank-separated word of $line, in $w, taken off $line. No file is written.
+word() {
+  line=${line#"${line%%[![:blank:]]*}"}
+  w=${line%%[[:blank:]]*}
+  line=${line#"$w"}
+}
 item() {
-  entry=file state=self t=$2
+  state=self t=$2
   if [ -L "$2" ]; then
-    entry=link
-    canon "$2"; t=$c
+    canon "$2"
+    [ -n "$c" ] || follow "$2"
+    t=$c
     if [ -z "$t" ]; then state=unknown
-    elif [ ! -e "$t" ]; then state=missing
+    elif [ ! -e "$t" ]; then gone "$t"
     elif [ ! -f "$t" ]; then return 0
     elif [ ! -r "$t" ]; then state=denied
     else state=ok; fi
@@ -483,15 +519,26 @@ item() {
   if [ "$state" = ok ] || [ "$state" = self ]; then
     first=$(dd if="$t" bs=128 count=1 2>/dev/null | tr -d '\000' | head -n 1) || first=
     case "$first" in
-      '#!'*node*|'#!'*bun*) runner=script;;
-      '#!'*python*) runner=python;;
-      '#!'*) ;;
+      '#!'*)
+        # The program the line names, by its own file name, after `env` and its options:
+        # an interpreter whose path merely contains `bun` (/home/ubuntu/...) is not Bun.
+        line=${first#??}
+        word; prog=$w
+        if [ "${prog##*/}" = env ]; then
+          word
+          while case "$w" in -*|*=*) true;; *) false;; esac; do word; done
+          prog=$w
+        fi
+        case "${prog##*/}" in
+          node|nodejs|node[0-9]*|bun) runner=script;;
+          python|python[0-9]*) runner=python;;
+        esac;;
       *) runner=native;;
     esac
     root_of "$t"
     [ -z "$r" ] || meta "$r"
   fi
-  printf 'agent\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t\n' "$1" "$2" "$entry" "$state" "$t" "$runner" "$pkg"
+  printf 'agent\t%s\t%s\t%s\t%s\t%s\t%s\t\t\n' "$1" "$2" "$state" "$t" "$runner" "$pkg"
 }
 seen=: dirs=0 left=524288
 oldifs=$IFS; IFS=:; set -- $PATH; IFS=$oldifs
@@ -514,7 +561,9 @@ done
 
 /// The Windows inventory, with the same records as [`POSIX_AGENTS`]. A `.exe` or `.com` is the
 /// program, or a symbolic link to it; a `.cmd`, `.bat` or `.ps1` is followed only when it is an
-/// npm-style shim of at most 16 KiB naming one file under its own directory. A native target's
+/// npm-style shim of at most 16 KiB naming one file under its own directory. A followed target
+/// must be on a drive (`C:\...`), as `PATH` entries must: any other (a UNC share, a device
+/// path) is left unread with state unknown, so no network path is opened. A native target's
 /// version resource gives the last two fields. A run past the shared deadline prints `late`
 /// instead of a partial list.
 const WINDOWS_AGENTS: &str = r#"$script:left = 524288
@@ -555,8 +604,10 @@ function RootOf($target) {
   if ($parts.Count -lt 2) { return $null }
   return $base + $parts[0]
 }
+# Whether a followed target is on a drive. A UNC share or a device path is never opened.
+function OnDrive($target) { return $target -match '^[A-Za-z]:\\' }
 function Item($name, $path) {
-  $entry = 'file'; $state = 'self'; $target = $path; $runner = '-'
+  $state = 'self'; $target = $path; $runner = '-'
   $pkg = '-'; $product = ''; $version = ''
   $dir = [IO.Path]::GetDirectoryName($path)
   $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
@@ -565,15 +616,14 @@ function Item($name, $path) {
       $runner = 'native'
       $item = Get-Item -LiteralPath $path -Force
       if ($item.LinkType -eq 'SymbolicLink') {
-        $entry = 'link'
         $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, [string]@($item.Target)[0]))
-        $state = State $target
+        if (OnDrive $target) { $state = State $target } else { $target = ''; $state = 'unknown' }
       } else {
         $state = State $path
         if ($state -eq 'ok') { $state = 'self' }
       }
     } else {
-      $entry = 'shim'; $state = 'unknown'; $target = ''
+      $state = 'unknown'; $target = ''
       $info = New-Object IO.FileInfo($path)
       if ($info.Length -le 16384) {
         $text = [IO.File]::ReadAllText($path)
@@ -587,8 +637,10 @@ function Item($name, $path) {
         $files = @($found | ForEach-Object { $_.Groups[1].Value.Replace('/', '\') } | Where-Object { $_ -notmatch '^node(\.exe)?$' } | Select-Object -Unique)
         if ($files.Count -eq 1) {
           $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $files[0]))
-          $state = State $target
-          if ($node) { $runner = 'script' } else { $runner = 'native' }
+          if (OnDrive $target) {
+            $state = State $target
+            if ($node) { $runner = 'script' } else { $runner = 'native' }
+          } else { $target = '' }
         }
       }
     }
@@ -604,7 +656,7 @@ function Item($name, $path) {
       } catch { }
     }
   }
-  [Console]::WriteLine("agent`t$name`t$(Clean $path)`t$entry`t$state`t$(Clean $target)`t$runner`t$(Clean $pkg)`t$product`t$version")
+  [Console]::WriteLine("agent`t$name`t$(Clean $path)`t$state`t$(Clean $target)`t$runner`t$(Clean $pkg)`t$product`t$version")
 }
 $seen = @{}
 $dirs = 0

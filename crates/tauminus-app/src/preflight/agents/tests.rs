@@ -5,7 +5,7 @@ use super::*;
 use tauminus_domain::agent_inventory::{Evidence, Identity, VersionFrom};
 use tauminus_domain::agent_product::{Fact, InstallSource};
 
-fn record(fields: [&str; 9]) -> String {
+fn record(fields: [&str; 8]) -> String {
     format!("agent\t{}\n", fields.join("\t"))
 }
 
@@ -17,7 +17,6 @@ fn records_read_into_path_matches_with_their_metadata() {
         record([
             "claude",
             r"C:\npm\claude.cmd",
-            "shim",
             "ok",
             r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js",
             "script",
@@ -28,7 +27,6 @@ fn records_read_into_path_matches_with_their_metadata() {
         record([
             "claude",
             r"C:\Users\PC\.local\bin\claude.exe",
-            "file",
             "self",
             r"C:\Users\PC\.local\bin\claude.exe",
             "native",
@@ -36,22 +34,11 @@ fn records_read_into_path_matches_with_their_metadata() {
             "Claude Code",
             "2.1.355.0",
         ]),
-        record([
-            "codex",
-            r"C:\b\codex.cmd",
-            "shim",
-            "unknown",
-            "",
-            "-",
-            "-",
-            "",
-            "",
-        ]),
+        record(["codex", r"C:\b\codex.cmd", "unknown", "", "-", "-", "", ""]),
     ]
     .concat();
     let found = parse(text.as_bytes(), OsFamily::Windows).unwrap();
     assert_eq!(found.len(), 3);
-    assert_eq!(found[0].entry, Entry::Shim);
     assert_eq!(found[0].state, TargetState::Resolved);
     assert_eq!(found[0].runner, Some(EntryKind::Script));
     assert_eq!(
@@ -80,7 +67,6 @@ fn a_record_out_of_shape_fails_the_whole_read() {
     let good = [
         "claude",
         "/usr/bin/claude",
-        "link",
         "ok",
         "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
         "script",
@@ -89,19 +75,18 @@ fn a_record_out_of_shape_fails_the_whole_read() {
         "",
     ];
     assert!(parse(record(good).as_bytes(), OsFamily::Posix).is_ok());
-    let cases: [(usize, &str); 9] = [
+    let cases: [(usize, &str); 8] = [
         // A command the catalog does not have.
         (0, "bash"),
         // A relative path, or one that names another file.
         (1, "claude"),
         (1, "/usr/bin/codex"),
         (1, "/usr/bin/claude.exe"),
-        (2, "junction"),
-        (3, "fine"),
+        (2, "fine"),
         // A target with a control character.
-        (4, "/usr/lib/a\u{7}b"),
-        (5, "perl"),
-        (4, "relative/cli.js"),
+        (3, "/usr/lib/a\u{7}b"),
+        (4, "perl"),
+        (3, "relative/cli.js"),
     ];
     for (at, value) in cases {
         let mut fields = good;
@@ -152,7 +137,6 @@ fn unreadable_or_hostile_metadata_is_dropped_not_kept() {
         let text = record([
             "claude",
             "/usr/bin/claude",
-            "link",
             "ok",
             "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
             "script",
@@ -641,6 +625,10 @@ impl Drop for WindowsFixture {
 /// UTF-8, and the native installer's release link.
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture host, one listing and the table of what it must show"
+)]
 async fn the_posix_script_follows_npm_links_without_running_them() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = std::env::temp_dir().join(format!("tauminus-agents-posix-{}", std::process::id()));
@@ -776,6 +764,123 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
     assert_eq!(installs[4].source, Fact::Known(InstallSource::Vendor));
     assert!(!mark.exists(), "an entry point was started");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Unix only: a link whose target's directory is gone is missing, one behind a directory the
+/// account cannot search is denied, a loop is unknown, and what runs a file is told by the
+/// program its first line names, not by text anywhere in that line.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_posix_script_tells_missing_denied_and_runners_apart() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("tauminus-agents-states-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = |path: &std::path::Path, first: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{first}\nexit 0\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // A package directory removed with its launcher link left behind.
+    symlink(root.join("gone/pkg/bin/codex.js"), bin.join("codex")).unwrap();
+    // Only the file itself is gone.
+    std::fs::create_dir_all(root.join("left")).unwrap();
+    symlink(root.join("left/cli.js"), bin.join("opencode")).unwrap();
+    // A target behind a directory the account cannot search.
+    let locked = root.join("locked");
+    script(&locked.join("pkg/cli.js"), "#!/usr/bin/env node");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(locked.join("pkg/cli.js"), bin.join("claude")).unwrap();
+    // A link to itself.
+    symlink(bin.join("gemini"), bin.join("gemini")).unwrap();
+    // An interpreter under /home/ubuntu holds `bun` in its path: it is still Python.
+    script(
+        &root.join("venv/bin/hermes"),
+        "#!/home/ubuntu/.hermes/hermes-agent/venv/bin/python3",
+    );
+    symlink(root.join("venv/bin/hermes"), bin.join("hermes")).unwrap();
+    // `env` with an option before the program.
+    script(
+        &root.join("amp/cli.js"),
+        "#!/usr/bin/env -S node --no-warnings",
+    );
+    symlink(root.join("amp/cli.js"), bin.join("amp")).unwrap();
+    let argv = scripts::agents_argv(OsFamily::Posix);
+    let output = tokio::process::Command::new("/bin/sh")
+        .args(&argv[1..])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .await
+        .unwrap();
+    // The superuser searches any directory: the locked target is then simply read.
+    let privileged = std::fs::metadata(locked.join("pkg/cli.js")).is_ok();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = parse(&output.stdout, OsFamily::Posix).unwrap();
+    let of = |command: &str| {
+        found
+            .iter()
+            .find(|m| m.command == command)
+            .unwrap_or_else(|| panic!("{command}: {found:#?}"))
+    };
+    assert_eq!(of("codex").state, TargetState::Missing);
+    assert_eq!(
+        of("codex").target.as_deref(),
+        Some(root.join("gone/pkg/bin/codex.js").to_str().unwrap())
+    );
+    assert_eq!(of("opencode").state, TargetState::Missing);
+    let denied = if privileged {
+        TargetState::Resolved
+    } else {
+        TargetState::Denied
+    };
+    assert_eq!(of("claude").state, denied);
+    assert_eq!(of("gemini").state, TargetState::Unknown);
+    assert_eq!(of("gemini").target, None);
+    assert_eq!(of("hermes").runner, Some(EntryKind::Python));
+    assert_eq!(of("amp").runner, Some(EntryKind::Script));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Windows only: a shim that names a file on a network share is never followed there. Its
+/// record keeps no target, the rest of the inventory is still read, and nothing is opened.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_never_follows_a_shim_to_a_network_share() {
+    let fixture = WindowsFixture::new("unc");
+    let npm = fixture.root.join("npm");
+    fixture.package(&npm, "@openai/codex", r"bin\codex.js", "0.179.0");
+    fixture.cmd_shim(
+        &npm,
+        "codex",
+        r"node_modules\@openai\codex\bin\codex.js",
+        true,
+    );
+    // `"%dp0%\\\share.invalid\s\cli.js"` and `"$basedir///share.invalid/s/cli.js"`: each
+    // pattern reads a rooted UNC path, which `Combine` keeps whole.
+    fixture.cmd_shim(&npm, "claude", r"\\share.invalid\s\cli.js", true);
+    fixture.ps1_shim(&npm, "claude", "//share.invalid/s/cli.js", true);
+    let found = parse(
+        &fixture.run(&npm.display().to_string()).await,
+        OsFamily::Windows,
+    )
+    .unwrap();
+    let claude: Vec<_> = found.iter().filter(|m| m.command == "claude").collect();
+    assert_eq!(claude.len(), 2, "{found:#?}");
+    for shim in claude {
+        assert_eq!(shim.state, TargetState::Unknown, "{shim:#?}");
+        assert_eq!(shim.target, None, "{shim:#?}");
+        assert_eq!(shim.runner, None, "{shim:#?}");
+    }
+    let codex = found.iter().find(|m| m.command == "codex").unwrap();
+    assert_eq!(codex.state, TargetState::Resolved);
+    fixture.assert_nothing_ran();
 }
 
 /// Only a banner that names the product is evidence of identity: a bare version, which the

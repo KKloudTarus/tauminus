@@ -12,7 +12,7 @@ use super::outcome::{self, Reason};
 use super::scripts;
 use crate::ports::{EXEC_TIMEOUT, ExecRequest, HostExec};
 use tauminus_domain::agent_inventory::{
-    self, AgentInstall, AgentInventory, Entry, ExplicitCheck, FileMeta, MAX_MATCHES, PackageMeta,
+    self, AgentInstall, AgentInventory, ExplicitCheck, FileMeta, MAX_MATCHES, PackageMeta,
     PathMatch, TargetState,
 };
 use tauminus_domain::agent_product::{AgentProduct, EntryKind, Key};
@@ -158,7 +158,6 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
             "agent",
             command,
             path,
-            entry,
             state,
             target,
             runner,
@@ -179,12 +178,6 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
         let path = outcome::tool_path(path)
             .filter(|path| names(path, command, family))
             .ok_or(Reason::BadRecord)?;
-        let entry = match entry {
-            "file" => Entry::File,
-            "link" => Entry::Link,
-            "shim" => Entry::Shim,
-            _ => return Err(Reason::BadRecord),
-        };
         let state = match state {
             "self" => TargetState::Itself,
             "ok" => TargetState::Resolved,
@@ -207,7 +200,6 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
         matches.push(PathMatch {
             command: (*command).to_owned(),
             path,
-            entry,
             target: target.filter(|_| state != TargetState::Unknown),
             state,
             runner,
