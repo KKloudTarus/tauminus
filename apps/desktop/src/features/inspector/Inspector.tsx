@@ -116,6 +116,17 @@ function sentence(text: string): string {
   return /[.!?]$/u.test(body) ? body : `${body}.`;
 }
 
+/**
+ * Why a host is offline, without repeating that it is: the card already
+ * says "Not connected". `the host is not connected: host requires
+ * interactive sign-in; connect to the host first` reads "Host requires
+ * interactive sign-in. Connect to the host first."
+ */
+function offlineCause(text: string): string {
+  const cause = text.trim().replace(/^(?:the )?host is not connected[.:]?\s*/iu, "");
+  return cause.split(";").map(sentence).filter(Boolean).join(" ");
+}
+
 export function Inspector({
   store,
   project,
@@ -1174,7 +1185,11 @@ function TreePane({
                     {folder.offline ? (
                       <>
                         <p>Not connected. The files shown are from the last listing.</p>
-                        <p className="inspector-error-detail">{sentence(folder.error ?? "")}</p>
+                        {offlineCause(folder.error ?? "") && (
+                          <p className="inspector-error-detail">
+                            {offlineCause(folder.error ?? "")}
+                          </p>
+                        )}
                       </>
                     ) : (
                       <p>{folder.error}</p>

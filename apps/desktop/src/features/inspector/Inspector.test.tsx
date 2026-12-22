@@ -495,6 +495,29 @@ it("reads Git again once Reconnect brings the host back", async () => {
   expect(view.getByRole("button", { name: "Retry Git status" }).query()).toBeNull();
 });
 
+it("says why a host is offline once, as sentences", async () => {
+  const f = await fixture();
+  const remote = { ...project, host: "saved" };
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({
+      code: "connect_failed",
+      message:
+        "the host is not connected: host requires interactive sign-in; connect to the host first",
+    }),
+  );
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await expect.element(view.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  await expect
+    .element(view.getByText("Host requires interactive sign-in. Connect to the host first."))
+    .toBeVisible();
+  // The card's own line already says the host is not connected.
+  expect(view.getByText(/is not connected/iu).query()).toBeNull();
+});
+
 it("shows denied Retry closed and reconnects an offline listing only on explicit action", async () => {
   const f = await fixture();
   const remote = { ...project, host: "saved" };
