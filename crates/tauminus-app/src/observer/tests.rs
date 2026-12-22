@@ -126,10 +126,13 @@ fn the_switch_off_gives_every_pane_to_the_legacy_path() {
     let result =
         hub.batch(|b| b.report(sid(1), RunGeneration::new(1), identity(7), status("codex")));
     assert_eq!(result, Err(Rejected::UnknownSession));
-    assert_eq!(
-        hub.detector(sid(1)),
-        Some(DetectorClaim::Legacy(UnsupportedReason::Disabled))
-    );
+    for session in [1, 99] {
+        assert_eq!(
+            hub.detector(sid(session)),
+            Some(DetectorClaim::Legacy(UnsupportedReason::Disabled)),
+            "attached or not, every session is the legacy path's"
+        );
+    }
     assert_eq!(hub.snapshot().rows, []);
     assert_eq!(hub.snapshot().watermark, 0);
     assert_eq!(hub.sizes(), [0; 5], "nothing is kept with the switch off");
@@ -439,6 +442,73 @@ fn a_transient_failure_keeps_the_run_stale_and_a_good_read_freshens_it() {
     let mut stream = p.hub.subscribe();
     p.stale(2, g2).unwrap();
     assert_eq!(drain(&mut stream), []);
+}
+
+/// What a producer does with a read that binds nothing new, as the port
+/// says: a prompt ends the run and starts a new generation; anything
+/// transient keeps the run, stale, under the same generation.
+fn apply_read(
+    p: &FakeProducer,
+    session: u64,
+    generation: RunGeneration,
+    read: &ForegroundRead,
+) -> RunGeneration {
+    match read {
+        ForegroundRead::NoForeground => p
+            .hub
+            .batch(|b| b.advance(sid(session), generation))
+            .unwrap(),
+        ForegroundRead::Unavailable(_) | ForegroundRead::Failed(_) => {
+            p.stale(session, generation).unwrap();
+            generation
+        }
+        ForegroundRead::OtherProcess | ForegroundRead::Candidate(_) => {
+            unreachable!("these tests bind through FakeProducer::found")
+        }
+    }
+}
+
+#[test]
+fn a_stopped_job_keeps_its_run_through_fg_and_a_real_exit_still_ends_it() {
+    let p = FakeProducer::new();
+    let g = p.attach(1);
+    let id = p.found(1, g, "claude-code", 10).unwrap();
+    // Ctrl+Z: the shell is back at its prompt and the agent is stopped.
+    let g = apply_read(
+        &p,
+        1,
+        g,
+        &ForegroundRead::Unavailable(Unavailable::Suspended),
+    );
+    let rows = p.hub.snapshot().rows;
+    assert_eq!(
+        (rows.len(), rows[0].id, rows[0].status.stale),
+        (1, id, true)
+    );
+    // fg: the same process is in front again, under the same id.
+    assert_eq!(p.found(1, g, "claude-code", 10), Ok(id));
+    let rows = p.hub.snapshot().rows;
+    assert_eq!((rows[0].id, rows[0].status.stale), (id, false));
+    // Stopped again, then a real exit: the exit wait still ends the run.
+    let g = apply_read(
+        &p,
+        1,
+        g,
+        &ForegroundRead::Unavailable(Unavailable::Suspended),
+    );
+    p.exited(1, g, 10).unwrap();
+    assert_eq!(p.hub.snapshot().rows, []);
+}
+
+#[test]
+fn a_prompt_without_a_stopped_job_ends_the_run() {
+    let p = FakeProducer::new();
+    let g = p.attach(1);
+    let id = p.found(1, g, "codex", 11).unwrap();
+    let next = apply_read(&p, 1, g, &ForegroundRead::NoForeground);
+    assert_eq!(p.hub.snapshot().rows, []);
+    // Starting the agent again is a new run, never the old one.
+    assert_ne!(p.found(1, next, "codex", 11), Ok(id));
 }
 
 #[test]
@@ -863,6 +933,36 @@ fn an_exit_wait_fires_once_and_never_after_it_is_dropped() {
         probe.watch_exit(identity(99), count(&fired)),
         Err(ExitWatchError::Gone)
     ));
+}
+
+#[test]
+fn an_exit_between_the_read_and_the_registration_gives_gone() {
+    let probe = FakeProbe::new(ObserverCapability::Supported);
+    let p = FakeProducer::new();
+    let root = ProbeRoot::new(1);
+    let candidate = |pid| {
+        ForegroundRead::Candidate(Candidate {
+            cli: CliId::new("codex").unwrap(),
+            process: identity(pid),
+        })
+    };
+    let g = p.attach(1);
+    probe.set(root, candidate(11));
+    // The read verified the process and bound the run; it exits before its
+    // wait is armed, while the probe's reads still hold it as a candidate.
+    p.found(1, g, "codex", 11).unwrap();
+    probe.exit(identity(11));
+    assert!(matches!(
+        probe.watch_exit(identity(11), Box::new(|| {})),
+        Err(ExitWatchError::Gone)
+    ));
+    assert_eq!(probe.waits(), 0);
+    // `Gone` is a verified end: the producer applies the exit.
+    assert!(p.exited(1, g, 11).unwrap() > g);
+    assert_eq!(p.hub.snapshot().rows, []);
+    // Another process of the same pane still gets a wait.
+    probe.set(root, candidate(12));
+    assert!(probe.watch_exit(identity(12), Box::new(|| {})).is_ok());
 }
 
 #[test]
