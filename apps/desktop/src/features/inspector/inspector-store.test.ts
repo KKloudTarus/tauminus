@@ -14,6 +14,8 @@ import {
   filterLimited,
   sorted,
   createTreeIndex,
+  folderCards,
+  type Folder,
   type TreeIndex,
 } from "./tree.ts";
 
@@ -2052,6 +2054,44 @@ it("keeps Expand all in a followed folder across a restart and a Reconnect", asy
   expect(next.getSnapshot().folders.get("src/lib/deep")?.offline).toBeFalsy();
 });
 
+it("keeps a linked parent of the followed folder saved through a Refresh", async () => {
+  const { client, rows, saved } = fixture();
+  rows.set("", [entry("link", "link")]);
+  rows.set("link/sub", [entry("lib", "dir"), entry("a")]);
+  rows.set("link/sub/lib", [entry("l.txt")]);
+  const tree = new ProjectTree(project, client);
+  tree.setStart("link/sub");
+  await tree.load();
+  await tree.expandAll(false);
+  await vi.waitFor(() =>
+    expect(saved.get("p")).toEqual(expect.arrayContaining(["link", "link/sub", "link/sub/lib"])),
+  );
+  await tree.refresh();
+  expect(tree.getSnapshot().open).toEqual(new Set(["link", "link/sub", "link/sub/lib"]));
+  // Closing a folder saves the rest, the link included, so a restart keeps them.
+  await tree.toggle("link/sub/lib");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["link", "link/sub"]));
+});
+
+it("lists a real parent of the followed folder and its open folders on Refresh", async () => {
+  const { client, rows, saved } = fixture();
+  rows.set("", [entry("a", "dir")]);
+  rows.set("a", [entry("b", "dir"), entry("c", "dir")]);
+  rows.set("a/b", [entry("f.txt")]);
+  rows.set("a/c", [entry("g.txt")]);
+  saved.set("p", ["a", "a/c"]);
+  const tree = new ProjectTree(project, client);
+  tree.setStart("a/b");
+  await tree.load();
+  expect(tree.getSnapshot().folders.get("a/c")?.state).toBe("ready");
+  vi.mocked(client.list).mockClear();
+  await tree.refresh();
+  const listed = vi.mocked(client.list).mock.calls.map(([, path]) => path);
+  expect(listed).toEqual(expect.arrayContaining(["", "a/b", "a", "a/c"]));
+  expect(tree.getSnapshot().open).toEqual(new Set(["a", "a/c"]));
+  expect(tree.getSnapshot().folders.get("a")?.state).toBe("ready");
+});
+
 it("reveals below a followed folder whose parent cannot be listed", async () => {
   const { client, rows } = fixture();
   rows.set("", [entry("a", "dir")]);
@@ -2103,4 +2143,82 @@ it("does not open a followed folder's parents past the saved limits on Expand al
   await tree.expandAll(false);
   expect(tree.getSnapshot().open.size).toBe(0);
   expect(saved.get("p")).toBeUndefined();
+});
+
+const readyFolder: Folder = { entries: [entry("f.txt")], state: "ready" };
+const offlineFolder = (error = "Connection reset."): Folder => ({
+  entries: [],
+  state: "failed",
+  offline: true,
+  error,
+});
+const deniedFolder: Folder = { entries: [], state: "failed", error: "Permission denied" };
+const cardsFor = (folders: Record<string, Folder>, base: string, shown: string[] = []) =>
+  folderCards(new Map(Object.entries(folders)), base, shown).map(([path, folder]) => [
+    path,
+    folder.offline ? "Reconnect" : "Retry",
+    folder.error,
+  ]);
+
+describe("the error cards above the tree", () => {
+  it("gives the folder shown Reconnect when a folder off screen failed offline", () => {
+    expect(
+      cardsFor(
+        { "": readyFolder, src: { ...readyFolder, state: "stale" }, docs: offlineFolder() },
+        "src",
+      ),
+    ).toEqual([["src", "Reconnect", "Connection reset."]]);
+  });
+
+  it("takes the project root's cause before another folder's", () => {
+    expect(
+      cardsFor(
+        // `docs` comes first, as a folder that failed earlier would.
+        { docs: offlineFolder("Docs reset."), "": offlineFolder("Root reset."), src: deniedFolder },
+        "src",
+      ),
+    ).toEqual([["src", "Reconnect", "Root reset."]]);
+  });
+
+  it("offers no Reconnect while the folder shown is listed or listing", () => {
+    expect(cardsFor({ docs: offlineFolder(), src: readyFolder }, "src")).toEqual([]);
+    expect(
+      cardsFor({ docs: offlineFolder(), src: { ...readyFolder, state: "loading" } }, "src"),
+    ).toEqual([]);
+  });
+
+  it("adds nothing when a card on screen already offers Reconnect", () => {
+    expect(
+      cardsFor(
+        {
+          "": offlineFolder(),
+          src: { ...readyFolder, state: "stale" },
+          "src/deep": offlineFolder(),
+        },
+        "src",
+        ["src/deep"],
+      ),
+    ).toEqual([["src/deep", "Reconnect", "Connection reset."]]);
+  });
+
+  it("keeps Retry when nothing failed offline", () => {
+    expect(cardsFor({ "": readyFolder, src: deniedFolder }, "src")).toEqual([
+      ["src", "Retry", "Permission denied"],
+    ]);
+  });
+});
+
+it("turns an old connection failure into Retry once another listing answers", async () => {
+  const { client, rows } = fixture();
+  rows.set("", [entry("lib", "dir"), entry("src", "dir")]);
+  rows.set("src", [entry("a")]);
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.list("lib", true);
+  expect(tree.getSnapshot().folders.get("lib")?.offline).toBe(true);
+  expect(await tree.list("src", true)).toBe(true);
+  expect(tree.getSnapshot().folders.get("lib")).toMatchObject({ state: "failed", offline: false });
 });

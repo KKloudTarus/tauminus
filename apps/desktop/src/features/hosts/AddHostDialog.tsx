@@ -1366,7 +1366,11 @@ function ConnectionStep({
                     autoComplete="off"
                     value={form.keyFile}
                     onBlur={touch("keyFile")}
-                    onChange={(e) => set({ keyFile: e.target.value })}
+                    onChange={(e) => {
+                      // A failed Browse says nothing about a path typed after it.
+                      setPickError(undefined);
+                      set({ keyFile: e.target.value });
+                    }}
                   />
                 </FieldControl>
                 {!locked && (

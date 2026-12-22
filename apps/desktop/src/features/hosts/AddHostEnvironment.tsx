@@ -244,7 +244,7 @@ export function useEnvironmentSteps({
         {busy ? (
           <p className="m-0 text-sm text-muted">{busy}</p>
         ) : facts ? (
-          <PreflightList host={host} facts={facts} />
+          <PreflightList facts={facts} />
         ) : preflight ? null : (
           <p className="text-sm text-muted">Preflight is not available in this build.</p>
         )}
@@ -289,7 +289,6 @@ export function useEnvironmentSteps({
     body = (
       <>
         <PreflightList
-          host={host}
           facts={facts}
           extra={[
             {
@@ -450,7 +449,6 @@ function PreflightList({
   facts,
   extra = NO_ROWS,
 }: {
-  host: AddedHost;
   facts: PreflightFacts;
   /** Rows to add after the facts, such as the default shell's picker. */
   extra?: readonly FactRow[];

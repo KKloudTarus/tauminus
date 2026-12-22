@@ -107,8 +107,23 @@ export class ProjectTree {
     // root: a forged prompt report must never break the tree.
     const start = path && projectRelative(path) ? path : "";
     if (start === this.#start) return;
+    const left = this.#start;
     this.#start = start;
     if (this.#next === start) this.#next = "";
+    // The folder the tree no longer starts at was listed for the shell, not
+    // opened: a failure to list it (say, Permission denied) says nothing
+    // about the folder shown now, so its card goes. Opening it lists it
+    // again. A connection failure stays: it tells the host is down.
+    const leftFolder = left ? this.#state.folders.get(left) : undefined;
+    if (leftFolder?.state === "failed" && !leftFolder.offline && !this.#state.open.has(left)) {
+      const folders = new Map(this.#state.folders);
+      folders.set(left, {
+        entries: leftFolder.entries,
+        state: "stale",
+        more: leftFolder.more ?? 0,
+      });
+      this.#state = { ...this.#state, folders };
+    }
     this.#set({
       index: createTreeIndex(this.#state.folders, this.#state.changes, undefined, start),
     });
@@ -451,6 +466,11 @@ export class ProjectTree {
               state: folder.state === "failed" ? "failed" : "stale",
               offline: false,
             });
+        // A listing that answers proves the host is up: a connection failure
+        // elsewhere is past, so that folder offers Retry, not Reconnect.
+        for (const [child, folder] of folders)
+          if (child !== path && folder.state === "failed" && folder.offline)
+            folders.set(child, { ...folder, offline: false });
         folders.set(path, {
           entries,
           state: "ready",
@@ -819,7 +839,9 @@ export class ProjectTree {
           unavailable.add(path);
           complete = false;
         }
-      } else {
+      } else if (!start.startsWith(`${path}/`)) {
+        // A parent of the start stays saved even when its own parent names
+        // it as a link: the start is reached without it, as Expand all saved it.
         const folders = new Map(this.#state.folders);
         folders.delete(path);
         const next = new Set(this.#state.open);

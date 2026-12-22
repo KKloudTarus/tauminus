@@ -930,8 +930,9 @@ runtime reports):
 - Browse local and remote folders, open by path, refresh.
 - While a shell of the project has focus, the tree starts at the folder that
   shell is in and moves with each `cd` inside the project. **Project root**
-  shows the whole project again and holds for that project until its shell
-  changes folder.
+  shows the whole project again and holds for that project until the focused
+  shell's folder changes, by a `cd` or by focusing a shell of the project in
+  another folder.
 - **Collapse all** closes every folder down to the project root row.
   **Expand all folders** in the desktop project menu or the folded phone
   toolbar opens real directories breadth first. Respect hidden-file settings

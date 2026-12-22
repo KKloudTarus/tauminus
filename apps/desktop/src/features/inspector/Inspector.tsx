@@ -50,6 +50,7 @@ import {
   filterLimited,
   flatten,
   parentOf,
+  folderCards,
   traversable,
   type Row,
 } from "./tree.ts";
@@ -971,29 +972,15 @@ function TreePane({
       : rows.slice(start, end).some((row) => row.path === focusPath)
         ? focusPath
         : rows[start]?.path;
-  const errors = useMemo(() => {
-    if (![...state.folders.values()].some((folder) => folder.state === "failed")) return [];
-    // The folder the tree starts at fails like any opened folder.
-    const paths = [base, ...rows.map((row) => row.path)];
-    return paths.flatMap((failedPath) => {
-      const folder = state.folders.get(failedPath);
-      if (folder?.state === "failed") return [[failedPath, folder] as const];
-      // The hidden project root failing takes the host down for the folder
-      // the tree starts at too: its card tells why and offers Reconnect.
-      const projectRoot = state.folders.get("");
-      if (
-        failedPath &&
-        failedPath === base &&
-        folder?.offline &&
-        projectRoot?.state === "failed" &&
-        projectRoot.offline
-      ) {
-        const cause = projectRoot.error ?? folder.error;
-        return [[failedPath, cause === undefined ? folder : { ...folder, error: cause }] as const];
-      }
-      return [];
-    });
-  }, [base, rows, state.folders]);
+  const errors = useMemo(
+    () =>
+      folderCards(
+        state.folders,
+        base,
+        rows.map((row) => row.path),
+      ),
+    [base, rows, state.folders],
+  );
   // Only the folders on screen: one left behind by a cd says nothing here.
   const truncated = [base, ...rows.filter((row) => row.open).map((row) => row.path)].some(
     (path) => (state.folders.get(path)?.more ?? 0) > 0,

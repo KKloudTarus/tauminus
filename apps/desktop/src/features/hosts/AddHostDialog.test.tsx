@@ -1037,6 +1037,9 @@ describe("Add host, Connection", () => {
     await button("Browse…").click();
     await expect.element(page.getByText("a file dialog is open already")).toBeVisible();
     await expect.element(field("Key file")).toHaveValue("~/.ssh/lab_key");
+    // Typing a path clears what the failed Browse said.
+    await field("Key file").fill("~/.ssh/typed_key");
+    await expect.element(page.getByText("a file dialog is open already")).not.toBeInTheDocument();
   });
 
   it("offers another identity or the agent after a refused key, and never switches by itself", async () => {

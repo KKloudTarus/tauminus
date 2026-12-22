@@ -14,6 +14,52 @@ export interface Folder {
 export const traversable = (folder: Folder | undefined): boolean =>
   folder?.state === "ready" || !!folder?.offline;
 
+/**
+ * The error cards above the tree: one for each failed folder on screen, the
+ * folder the tree starts at (`base`) first, then the `shown` rows.
+ *
+ * Any folder that failed offline means the host is down, whichever one it
+ * was and whether or not it is on screen. Unless `base` shows a current
+ * listing (or is listing), or a card on screen already offers Reconnect,
+ * `base` gets the card: offline, so it offers Reconnect, with the project
+ * root's cause if that failed offline, else another offline folder's. It
+ * replaces a Retry card for `base`.
+ */
+export function folderCards(
+  folders: ReadonlyMap<string, Folder>,
+  base: string,
+  shown: readonly string[],
+): (readonly [string, Folder])[] {
+  const failed = [...folders].filter(([, folder]) => folder.state === "failed");
+  if (failed.length === 0) return [];
+  const cards = [base, ...shown].flatMap((path) => {
+    const folder = folders.get(path);
+    return folder?.state === "failed" ? [[path, folder] as const] : [];
+  });
+  const down = failed.filter(([, folder]) => folder.offline);
+  const start = folders.get(base);
+  if (
+    down.length === 0 ||
+    start?.state === "ready" ||
+    start?.state === "loading" ||
+    cards.some(([, folder]) => folder.offline)
+  )
+    return cards;
+  const projectRoot = folders.get("");
+  const cause =
+    projectRoot?.state === "failed" && projectRoot.offline
+      ? projectRoot.error
+      : down.find(([, folder]) => folder.error !== undefined)?.[1].error;
+  const card: Folder = {
+    entries: start?.entries ?? [],
+    more: start?.more ?? 0,
+    state: "failed",
+    offline: true,
+    ...(cause === undefined ? {} : { error: cause }),
+  };
+  return [[base, card] as const, ...cards.filter(([path]) => path !== base)];
+}
+
 export interface Row {
   readonly path: string;
   readonly entry: FsEntryView;

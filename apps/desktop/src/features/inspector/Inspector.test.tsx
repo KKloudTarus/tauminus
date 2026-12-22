@@ -622,6 +622,235 @@ it("offers Reconnect for a followed folder when the host drops, even if the proj
   expect(note()).not.toContain("Offline; showing the last listing.");
 });
 
+/** The host dropped: listing `path` fails as `connect_failed`. */
+const dropped = (message = "Connection reset.") =>
+  new SessionCommandError({ code: "connect_failed", message });
+const savedHost = { ...project, host: "saved" };
+const remoteView = (
+  f: Awaited<ReturnType<typeof fixture>>,
+  followFolder?: string,
+  p: ProjectView = savedHost,
+) => (
+  <div style={{ height: 600, width: 340 }}>
+    <Inspector {...f} project={p} visible followFolder={followFolder} />
+  </div>
+);
+const cards = (name: "Reconnect" | "Retry") =>
+  page.getByRole("button", { name, exact: true }).elements().length;
+/** Waits for the tree to settle, then counts each kind of card. */
+async function settledCards() {
+  await new Promise((done) => setTimeout(done, 100));
+  return { reconnect: cards("Reconnect"), retry: cards("Retry") };
+}
+async function switchTabs(view: Awaited<ReturnType<typeof render>>) {
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await view.getByRole("tab", { name: "Files", exact: true }).click();
+}
+
+it("keeps Reconnect through Refreshes for a followed folder never listed before the host dropped", async () => {
+  const f = await fixture();
+  vi.mocked(f.client.list).mockImplementation(async () => {
+    throw dropped();
+  });
+  const view = await render(remoteView(f, "/work/src"));
+  await expect.poll(rootName).toBe("src");
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  await expect.element(view.getByText("Connection reset.")).toBeVisible();
+});
+
+it.each(["refresh", "tabs"] as const)(
+  "swaps a followed folder's Retry for Reconnect once the host drops (%s)",
+  async (after) => {
+    const f = await fixture();
+    const list = vi.mocked(f.client.list);
+    list.mockImplementation(async (p, path) => {
+      if (path === "src") throw new Error("Permission denied");
+      return f.files.list(p, path);
+    });
+    const view = await render(remoteView(f, "/work/src"));
+    await expect.element(view.getByText("Permission denied")).toBeVisible();
+    expect(await settledCards()).toEqual({ reconnect: 0, retry: 1 });
+    list.mockImplementation(async () => {
+      throw dropped();
+    });
+    await (after === "refresh"
+      ? view.getByRole("button", { name: "Refresh", exact: true }).click()
+      : switchTabs(view));
+    await expect
+      .element(view.getByRole("button", { name: "Reconnect", exact: true }))
+      .toBeVisible();
+    expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  },
+);
+
+/** `src` followed and `docs`, outside it, saved open. */
+async function docsSaved() {
+  const f = await fixture();
+  await f.files.create("p", "docs", "dir");
+  await f.files.create("p", "docs/d.txt", "file");
+  vi.mocked(f.client.branches).mockResolvedValue(branches(["docs"]));
+  const failDocs = () =>
+    vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+      if (path === "docs") throw dropped("Docs connection reset.");
+      return f.files.list(p, path);
+    });
+  return { f, failDocs };
+}
+async function expectDocsCause() {
+  await expect.element(page.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  await expect.element(page.getByText("Docs connection reset.")).toBeVisible();
+  expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  // The card is the one visible notice.
+  const notes = [...document.querySelectorAll(".inspector-note")].map((el) => el.textContent);
+  expect(notes).not.toContain("Offline; showing the last listing.");
+}
+
+it("offers Reconnect with the cause when only a saved folder outside the followed one drops on Refresh", async () => {
+  const { f, failDocs } = await docsSaved();
+  const view = await render(remoteView(f, "/work/src"));
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  expect(await settledCards()).toEqual({ reconnect: 0, retry: 0 });
+  failDocs();
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expectDocsCause();
+});
+
+it("offers Reconnect with the cause when only a saved folder outside the followed one drops on restore", async () => {
+  const { f, failDocs } = await docsSaved();
+  failDocs();
+  await render(remoteView(f, "/work/src"));
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  await expectDocsCause();
+});
+
+/** The tree starts at the project root, with `name` saved open. */
+async function rootWithSaved(name: string) {
+  const f = await fixture();
+  await f.files.create("p", name, "dir");
+  await f.files.create("p", `${name}/d.txt`, "file");
+  vi.mocked(f.client.branches).mockResolvedValue(branches([name]));
+  const view = await render(remoteView(f));
+  await expect.poll(() => row("README")).toBeTruthy();
+  const drop = async () => {
+    vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+      if (path === name) throw dropped();
+      return f.files.list(p, path);
+    });
+    await view.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect
+      .element(view.getByRole("button", { name: "Reconnect", exact: true }))
+      .toBeVisible();
+    expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  };
+  return { view, drop };
+}
+
+it("offers Reconnect when the folder that dropped is a hidden file's folder", async () => {
+  const { drop } = await rootWithSaved(".cache");
+  expect(row(".cache")).toBeNull();
+  await drop();
+});
+
+it("offers Reconnect when the folder that dropped is filtered out of the tree", async () => {
+  const { view, drop } = await rootWithSaved("docs");
+  await expect.poll(() => row("docs/d.txt")).toBeTruthy();
+  await view.getByRole("button", { name: "Filter files", exact: true }).click();
+  await view.getByRole("textbox", { name: /^Filter files in / }).fill("README");
+  await expect.poll(() => row("docs")).toBeNull();
+  await drop();
+});
+
+it("shows one Reconnect card when an open folder below the followed one drops on Refresh", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/deep", "dir");
+  await f.files.create("p", "src/deep/d.txt", "file");
+  vi.mocked(f.client.branches).mockResolvedValue(branches(["src", "src/deep"]));
+  const view = await render(remoteView(f, "/work/src"));
+  await expect.poll(() => row("src/deep/d.txt")).toBeTruthy();
+  vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+    if (path === "src/deep") throw dropped();
+    return f.files.list(p, path);
+  });
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  expect(await settledCards()).toEqual({ reconnect: 1, retry: 0 });
+  expect(document.querySelectorAll(".inspector-error")).toHaveLength(1);
+});
+
+it("lists a never-listed followed folder on Reconnect while the project root stays unlistable", async () => {
+  const f = await fixture();
+  vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
+  const list = vi.mocked(f.client.list);
+  list.mockImplementation(async () => {
+    throw dropped();
+  });
+  const view = await render(remoteView(f, "/work/src"));
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  list.mockImplementation(async (p, path) => {
+    if (path === "") throw new Error("Permission denied");
+    return f.files.list(p, path);
+  });
+  await view.getByRole("button", { name: "Reconnect", exact: true }).click();
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  expect(await settledCards()).toEqual({ reconnect: 0, retry: 0 });
+});
+
+it("offers no Reconnect while the folder shown is listed, or for Permission denied", async () => {
+  const f = await fixture();
+  await f.files.create("p", "lib", "dir");
+  await f.files.create("p", "b", "dir");
+  const list = vi.mocked(f.client.list);
+  list.mockImplementation(async (p, path) => {
+    if (path === "lib") throw dropped();
+    if (path === "b") throw new Error("Permission denied");
+    return f.files.list(p, path);
+  });
+  const view = await render(remoteView(f, "/work/lib"));
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  // The host is back: the shell moves to a folder that lists.
+  await view.rerender(remoteView(f, "/work/src"));
+  await expect.poll(() => row("src/a.txt")).toBeTruthy();
+  expect(await settledCards()).toEqual({ reconnect: 0, retry: 0 });
+  // A folder that cannot be read is not a host that is down, even after an
+  // older connection failure: Retry, with its own cause.
+  await view.rerender(remoteView(f, "/work/b"));
+  await expect.poll(rootName).toBe("b");
+  await expect.element(view.getByText("Permission denied")).toBeVisible();
+  expect(await settledCards()).toEqual({ reconnect: 0, retry: 1 });
+});
+
+it("drops the card of a followed folder that failed once the tree starts elsewhere", async () => {
+  const f = await fixture();
+  await f.files.create("p", "lib", "dir");
+  await f.files.create("p", "lib/l.txt", "file");
+  const list = vi.mocked(f.client.list);
+  list.mockImplementation(async (p, path) => {
+    if (path === "src") throw new Error("Permission denied");
+    return f.files.list(p, path);
+  });
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  const view = await render(shown("/work/src"));
+  await expect.element(view.getByText("Permission denied")).toBeVisible();
+  await view.rerender(shown("/work/lib"));
+  await expect.poll(rootName).toBe("lib");
+  await view.getByRole("button", { name: "Project root" }).click();
+  await expect.poll(rootName).toBe("Work");
+  await expect.poll(() => row("src")).toBeTruthy();
+  expect(await settledCards()).toEqual({ reconnect: 0, retry: 0 });
+  expect(note()).not.toContain("Permission denied");
+  // Opening it lists it again, and its card comes back.
+  await userEvent.click(row("src"));
+  await expect.element(view.getByText("Permission denied")).toBeVisible();
+});
+
 it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
   const f = await fixture();
   await f.shell.hosts.load();

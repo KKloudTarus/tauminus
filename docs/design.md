@@ -252,6 +252,10 @@ tools, Add host, the editor):
 - Each page has one filled primary action; secondary actions carry an icon;
   row actions are 28–30 px ghost icon buttons with tooltips. A danger action
   is a red filled button with light text, at least 4.5:1 at rest and on hover.
+  The exception is Discard in the two "keep editing?" questions (unsaved
+  input in a dialog, unsaved changes in the editor): it is red text on a
+  ghost button, set apart on the left from **Keep editing**, the focused
+  safe answer.
 - Forms are short labels over fields, grouped into titled sections with a
   `--tm-line` rule above and a dim icon, related fields side by side (port
   88 px). Number fields hold their unit inside. Every dropdown is the
