@@ -926,12 +926,17 @@ function TreePane({
         : rows[start]?.path;
   const errors = useMemo(() => {
     if (![...state.folders.values()].some((folder) => folder.state === "failed")) return [];
-    const paths = ["", ...rows.map((row) => row.path)];
+    // The folder the tree starts at fails like any opened folder.
+    const paths = [base, ...rows.map((row) => row.path)];
     return paths.flatMap((failedPath) => {
       const folder = state.folders.get(failedPath);
       return folder?.state === "failed" ? [[failedPath, folder] as const] : [];
     });
-  }, [rows, state.folders]);
+  }, [base, rows, state.folders]);
+  // Only the folders on screen: one left behind by a cd says nothing here.
+  const truncated = [base, ...rows.filter((row) => row.open).map((row) => row.path)].some(
+    (path) => (state.folders.get(path)?.more ?? 0) > 0,
+  );
   const folderMenuOpen = menu !== undefined && !menu.row;
   /** A folder failed because the host is down: its card is the one notice. */
   const hostDown = errors.some(([, folder]) => folder.offline);
@@ -1478,7 +1483,7 @@ function TreePane({
                 ))}
               </div>
             </div>
-            {[...state.folders].some(([, f]) => (f.more ?? 0) > 0) && (
+            {truncated && (
               <p className="inspector-note">
                 Only the first 5,000 entries per folder are listed. Filter searches listed files.
               </p>

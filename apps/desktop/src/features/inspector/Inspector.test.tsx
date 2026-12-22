@@ -205,6 +205,47 @@ it("starts the tree at the folder the focused shell moved to, keeping focus wher
   outside.remove();
 });
 
+it("starts the tree at a shell folder that is large, unreadable or listed late", async () => {
+  const f = await fixture();
+  await f.files.create("p", "big", "dir");
+  for (let i = 0; i < 5_100; i++) await f.files.create("p", `big/f${i}.txt`, "file");
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  const view = await render(shown());
+  await expect.poll(() => row("README")).toBeTruthy();
+  const rootName = () => document.querySelector(".inspector-root-name")?.textContent;
+  const note = () => document.body.textContent ?? "";
+
+  // A folder past the listing limit still shows its first entries.
+  await view.rerender(shown("/work/big"));
+  await expect.poll(rootName).toBe("big");
+  await expect.poll(() => row("big/f0.txt")).toBeTruthy();
+  expect(note()).toContain("Only the first 5,000 entries");
+
+  // A folder made after its parent was listed (mkdir && cd) shows too, and the
+  // limit notice belongs to the big folder only.
+  await f.files.create("p", "src/late", "dir");
+  await f.files.create("p", "src/late/new.txt", "file");
+  await view.rerender(shown("/work/src/late"));
+  await expect.poll(rootName).toBe("late");
+  await expect.poll(() => row("src/late/new.txt")).toBeTruthy();
+  expect(note()).not.toContain("Only the first 5,000 entries");
+
+  // A folder that cannot be listed says so instead of showing nothing.
+  const list = f.client.list;
+  vi.mocked(list).mockImplementation(async (p, path) => {
+    if (path === "locked") throw new Error("Permission denied");
+    return f.files.list(p, path);
+  });
+  await f.files.create("p", "locked", "dir");
+  await view.rerender(shown("/work/locked"));
+  await expect.poll(rootName).toBe("locked");
+  await expect.poll(note).toContain("Permission denied");
+});
+
 it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
   const f = await fixture();
   await f.shell.hosts.load();
