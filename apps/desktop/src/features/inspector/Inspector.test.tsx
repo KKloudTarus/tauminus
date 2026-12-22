@@ -144,6 +144,41 @@ it("does not list after a delayed branch response arrives while hidden", async (
   expect(f.client.list).not.toHaveBeenCalled();
 });
 
+it("opens and marks the folder the focused shell moved to, keeping focus where it was", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/deep", "dir");
+  const outside = document.createElement("button");
+  document.body.append(outside);
+  outside.focus();
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await expect.poll(() => row("src")).toBeTruthy();
+  await view.rerender(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder="/work/src/deep" />
+    </div>,
+  );
+  await expect.poll(() => row("src/deep")?.getAttribute("aria-selected")).toBe("true");
+  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(outside);
+  // A folder outside the project, or the project itself, changes nothing.
+  await view.rerender(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder="/elsewhere/src" />
+    </div>,
+  );
+  await view.rerender(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder="/workshop" />
+    </div>,
+  );
+  expect(row("src/deep").getAttribute("aria-selected")).toBe("true");
+  outside.remove();
+});
+
 it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
   const f = await fixture();
   await f.shell.hosts.load();

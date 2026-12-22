@@ -210,6 +210,15 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   const place = active && shell.tabs.tabPlace(active);
   // The project the Inspector shows, and whose open file covers the work area.
   const project = picked ?? projects.projects.find((p) => p.id === place?.project);
+  // The folder the focused shell's prompt reported (OSC 7). The Files tree
+  // follows it while that shell belongs to the project the Inspector shows.
+  const subscribeFolder = useCallback(
+    (listener: () => void) => focusedController?.subscribe(listener) ?? (() => {}),
+    [focusedController],
+  );
+  const terminalFolder = useSyncExternalStore(subscribeFolder, () => focusedController?.folder);
+  const followFolder =
+    project && place && place.project === project.id ? terminalFolder : undefined;
   const editing = useSyncExternalStore(
     editor?.subscribe ?? noSubscribe,
     () => project !== undefined && editor?.getSnapshot().docs.has(project.id) === true,
@@ -610,6 +619,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             <Inspector
               store={inspector}
               project={project}
+              followFolder={followFolder}
               shell={shell}
               visible={!startOpen}
               onOpenFile={showFile}

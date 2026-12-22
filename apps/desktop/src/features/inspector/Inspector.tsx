@@ -143,7 +143,10 @@ export function Inspector({
   onOpenFile,
   phone,
   screenTab,
+  followFolder,
 }: {
+  /** The folder the focused shell is in, for the tree to open and mark. */
+  followFolder?: string | undefined;
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
@@ -231,6 +234,7 @@ export function Inspector({
           shell={shell}
           visible={active}
           refreshContext={() => setContextTick((t) => t + 1)}
+          followFolder={followFolder}
           {...(onOpenFile ? { onOpenFile } : {})}
           {...(editor ? { editor } : {})}
         />
@@ -259,7 +263,9 @@ function TreePane({
   onOpenFile,
   phone,
   screenTab,
+  followFolder,
 }: {
+  followFolder?: string | undefined;
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
@@ -761,6 +767,23 @@ function TreePane({
       }
     });
   };
+  /** Marks and scrolls to a folder the shell moved to; the terminal keeps focus. */
+  function showFollowed(value: string) {
+    setRootOpen(true);
+    setSelected(value);
+    requestAnimationFrame(() => {
+      const snapshot = tree.getSnapshot();
+      const rows = flatten(snapshot.folders, snapshot.open, hidden, "", snapshot.changes);
+      const i = rows.findIndex((r) => r.path === value);
+      const box = list.current;
+      if (!box || i < 0) return;
+      const top = (entries.current?.offsetTop ?? 0) + i * rowHeight;
+      if (top < box.scrollTop || top + rowHeight > box.scrollTop + box.clientHeight) {
+        box.scrollTop = Math.max(0, top - box.clientHeight / 3);
+        syncScroll();
+      }
+    });
+  }
   const revealTree = async (value: string) => {
     try {
       if (await tree.reveal(value)) showRevealed(value);
@@ -768,6 +791,24 @@ function TreePane({
       notify(error);
     }
   };
+  // Follow the focused shell: a cd inside the project opens that folder and
+  // marks it, without taking focus from the terminal. The project root needs
+  // nothing; a folder outside the project is left alone.
+  const shellFolder = followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path));
+  const follow = useRef(showFollowed);
+  useEffect(() => {
+    follow.current = showFollowed;
+  });
+  useEffect(() => {
+    if (!shellFolder || !visible) return;
+    const current = tree.captureIntent();
+    void tree
+      .openDirectory(shellFolder, current)
+      .then((opened) => {
+        if (opened) follow.current(shellFolder);
+      })
+      .catch(() => {});
+  }, [shellFolder, visible, tree]);
   const statuses = folderStatuses(state.changes);
   // While this tree shows, the editor's Reveal in tree and View diff come here.
   const changed = useMemo(
