@@ -3664,7 +3664,20 @@ export class TerminalController {
    */
   get folder(): string | undefined {
     if (!SHELL_KINDS.has(this.#spec.kind)) return undefined;
-    return placeOf(this.#shellFolder?.path) || undefined;
+    const dir = this.#shellFolder;
+    // Only the shell's own machine: a nested SSH session reports another one.
+    if (
+      !dir ||
+      (dir.authority !== "" &&
+        dir.authority !== "localhost" &&
+        dir.authority !== this.#initialDirectoryHost)
+    )
+      return undefined;
+    // A backslash outside the `/C:/` drive form could name a network share
+    // (`/\server\share`), which output in the terminal must never make
+    // the app open.
+    if (dir.path.includes("\\")) return undefined;
+    return placeOf(dir.path) || undefined;
   }
 
   /** The finished command at a point of the screen, for its hover actions. */

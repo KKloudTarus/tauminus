@@ -910,6 +910,22 @@ describe("a command's block", () => {
     expect(controller.folder).toBe("/srv");
   });
 
+  it("reports no folder from another machine or one that could name a network share", async () => {
+    const { show, controller } = await pane();
+    await show(prompt("/srv/app"));
+    expect(controller.folder).toBe("/srv/app");
+    // A nested SSH session reports its own machine: not this shell's folder.
+    await show(
+      `ssh other\r\n\u001b]133;A\u0007\u001b]7;file://other.example/home/me\u0007$ \u001b]133;B\u0007`,
+    );
+    expect(controller.folder).toBeUndefined();
+    // A forged report of a share, `/\\attacker\\share`, is never followed.
+    await show(`\r\n${prompt("/%5Cattacker.example%5Cshare")}`);
+    expect(controller.folder).toBeUndefined();
+    await show(`\r\n${prompt("/tmp")}`);
+    expect(controller.folder).toBe("/tmp");
+  });
+
   it("forgets a block that began in the scrollback when the screen is erased", async () => {
     const { show, controller } = await pane();
     const lines = Array.from({ length: controller.terminal.rows + 5 }, (_, i) => `line ${i}`);
