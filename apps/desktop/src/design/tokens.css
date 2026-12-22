@@ -45,7 +45,6 @@
   /* A destructive action's solid fill, with white text on it. */
   --tm-danger-fill: oklch(0.55 0.19 25);
   --tm-danger-fill-hover: oklch(0.5 0.19 25);
-  --tm-on-danger: oklch(0.99 0 0);
   --tm-danger: oklch(0.55 0.19 25);
   --tm-on-danger: oklch(0.99 0 0);
   --tm-warn-bg: oklch(0.97 0.03 85);
@@ -175,9 +174,8 @@
     --tm-check-mark: var(--tm-bg);
     --tm-danger-bg: oklch(0.3 0.04 15);
     /* A destructive action's solid fill, with white text on it. */
-    --tm-danger-fill: oklch(0.6 0.17 25);
-    --tm-danger-fill-hover: oklch(0.65 0.17 25);
-    --tm-on-danger: oklch(0.99 0 0);
+    --tm-danger-fill: var(--tm-danger);
+    --tm-danger-fill-hover: oklch(0.51 0.17 25);
     --tm-danger: oklch(0.56 0.17 25);
     --tm-on-danger: oklch(0.99 0 0);
     --tm-warn-bg: oklch(0.29 0.03 80);
@@ -307,9 +305,8 @@
   --tm-check-mark: var(--tm-bg);
   --tm-danger-bg: oklch(0.3 0.04 15);
   /* A destructive action's solid fill, with white text on it. */
-  --tm-danger-fill: oklch(0.6 0.17 25);
-  --tm-danger-fill-hover: oklch(0.65 0.17 25);
-  --tm-on-danger: oklch(0.99 0 0);
+  --tm-danger-fill: var(--tm-danger);
+  --tm-danger-fill-hover: oklch(0.51 0.17 25);
   --tm-danger: oklch(0.56 0.17 25);
   --tm-on-danger: oklch(0.99 0 0);
   --tm-warn-bg: oklch(0.29 0.03 80);
@@ -440,7 +437,6 @@
   /* A destructive action's solid fill, with white text on it. */
   --tm-danger-fill: oklch(0.55 0.19 25);
   --tm-danger-fill-hover: oklch(0.5 0.19 25);
-  --tm-on-danger: oklch(0.99 0 0);
   --tm-danger: oklch(0.55 0.19 25);
   --tm-on-danger: oklch(0.99 0 0);
   --tm-warn-bg: oklch(0.97 0.03 85);
