@@ -239,7 +239,7 @@ third, the runtime on the host, is withdrawn ([ADR 0051](adr/0051-remove-tmux-an
 | Process | Live; Exited, with its cause (closed by the user, exited by itself, killed by a signal); Unverifiable |
 | Transfer | Queued, Transferring, Paused, Completed, Failed, Cancelled |
 | Tunnel | Saved (not running), Active, Error, Destination not responding |
-| Host dependency | Not checked, Not installed, Installed (no newer version known), Up to date, Update available, Unsupported, Unconfirmed (an interrupted install needs a new check), Check failed |
+| Host dependency | Not checked, Not installed, Installed (no newer version known), Up to date, Update available, Unsupported, Check failed |
 | Sync | Syncing, Up to date, Offline, Error, Conflict |
 | Git file | Modified, Added, Deleted, Renamed, Untracked, Conflicted; staged or unstaged |
 

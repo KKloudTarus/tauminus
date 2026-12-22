@@ -630,8 +630,9 @@ Bounds, with F = 64 KiB the flush size and C = 64 KiB the largest PTY read:
 
 ### Native session load
 
-The results below predate [ADR 0051](adr/0051-remove-tmux-and-herdr.md).
-Their detached records stood for tmux sessions, which Tauminus no longer lists.
+This benchmark was removed with the tmux and Herdr runtimes
+([ADR 0051](adr/0051-remove-tmux-and-herdr.md)): its detached records stood for
+sessions Tauminus no longer lists. The method and results stay as history.
 
 The Linux Bench job opens 64 local PTY tabs in the release desktop. Each has
 an agent screen tap and an xterm.js instance. A private loopback OpenSSH
