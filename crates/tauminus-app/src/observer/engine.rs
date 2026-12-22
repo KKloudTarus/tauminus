@@ -17,9 +17,12 @@
 //! # Reads
 //!
 //! Evidence opens a window of probes at [`PROBES_MS`] after it. A window
-//! already open is kept: an Enter in a TUI, or a burst of them, never
-//! restarts it. A pane with a fresh run never opens a window for a submit:
-//! it makes one check read [`CHECK_MS`] later, at most once per
+//! still planning probes is kept: an Enter in a TUI, or a burst of them,
+//! never restarts it. With no fresh run, the latest submit made during the
+//! window is remembered, and once the window's last planned probe has
+//! left, the next window starts from that submit's time, skipping probes
+//! already past. A pane with a fresh run never opens a window for a
+//! submit: it makes one check read [`CHECK_MS`] later, at most once per
 //! [`CHECK_SPACING_MS`], so a read failure, a stopped job or a missed exit
 //! shows at the next Enter without polling the TUI. A fresh mode edge asks
 //! for a read within [`MODE_EDGE_MS`]. Reads due within [`COALESCE_MS`] of
@@ -27,6 +30,14 @@
 //! idle read is inconclusive; the window stops at a bound run, a verified
 //! prompt return, or its last probe. Nothing reads an idle shell outside a
 //! window.
+//!
+//! Each pane has a read budget, so no stream of evidence reads without a
+//! limit. A boundary on a fresh run, and any evidence for a run whose exit
+//! wait is missing, open at most one window per [`CHECK_SPACING_MS`]; an
+//! early one keeps its own time but its reads wait for the spacing. At most
+//! [`EDGE_READS`] mode edges per [`CHECK_SPACING_MS`] get their own read;
+//! later ones share one read when the spacing passes. After a window's last
+//! planned probe, one more confirmation is allowed until new evidence.
 //!
 //! # Binding
 //!
@@ -36,7 +47,11 @@
 //! has none), and the run has interactive evidence of its own: a fresh
 //! mode edge after the evidence that opened the window, or, on attach, the
 //! PTY's trusted mode state. That evidence lasts only as long as the window
-//! it came in. Modes the shell inherited count for nothing.
+//! it came in, and goes when the command it came with ends: at a prompt
+//! return, or, in a shell without marks, at an idle read that follows a
+//! read of a process in the same window. A new identity read after another
+//! process in the window keeps only evidence from after that read. A read
+//! only clears evidence that came before it was issued. Modes the shell inherited count for nothing.
 //!
 //! # Generations and failures
 //!
@@ -45,8 +60,10 @@
 //! unavailable read marks the run stale and retries at [`RETRIES_MS`], then
 //! waits for fresh evidence. An exit wait that could not be registered does
 //! the same on a counter of its own, and the read that verifies the run
-//! again asks for the wait again. Disconnect and suspension, a stopped job
-//! included (#1086), are never an exit.
+//! again asks for the wait again. A read of another process in front of a
+//! stale run goes on with the same retries. Disconnect and suspension, a
+//! stopped job included (#1086), are never an exit: a dropped link marks
+//! the run stale and stops reading until [`rebind`](RunTracker::rebind).
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
 
@@ -73,8 +90,11 @@ pub const RETRIES_MS: [u64; 3] = [250, 1000, 3000];
 pub const COALESCE_MS: u64 = 50;
 /// The check read after a submit to a pane with a fresh run.
 pub const CHECK_MS: u64 = 150;
-/// The least time between two submits that each make a check read.
+/// The least time between two submits that each make a check read, and
+/// the period of a pane's read budget.
 pub const CHECK_SPACING_MS: u64 = 2000;
+/// Mode edges per [`CHECK_SPACING_MS`] that each get their own read.
+pub const EDGE_READS: usize = 3;
 
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,8 +106,11 @@ pub enum Evidence {
     Reconnect,
     /// The shell accepted a line: CR or LF, typed bytes or a paste.
     Submit,
-    /// An OSC 133 boundary the shell already emits.
-    Boundary,
+    /// The shell returned to its prompt: OSC 133 `D`, or a primary `A`.
+    /// The command that ran has ended.
+    PromptReturn,
+    /// A command started: OSC 133 `C`.
+    CommandStart,
     /// An interactive mode changed: the alternate screen, bracketed paste
     /// or a keyboard protocol. `fresh` is false for a mode the shell
     /// inherited, which proves nothing about this run.
@@ -128,10 +151,11 @@ struct Pane {
     due: Vec<u64>,
     /// The ticket of the read in flight, if any.
     in_flight: Option<u64>,
-    /// When the window opened; `None` when closed.
-    window: Option<u64>,
-    /// Interactive evidence for the run being looked for.
-    interactive: bool,
+    /// The open window; `None` when closed.
+    window: Option<Window>,
+    /// When the latest interactive evidence for the run being looked for
+    /// came.
+    interactive: Option<u64>,
     /// A verified identity read once, and when that read was applied.
     pending: Option<(Candidate, u64)>,
     /// The bound run's process and the status last reported for it.
@@ -147,6 +171,32 @@ struct Pane {
     /// When the last fresh mode edge came, even while a run was in front:
     /// a run that replaces it may have caused it.
     last_edge: Option<u64>,
+    /// The latest submit made, with no fresh run, while a window was still
+    /// planning probes: the next window starts from it.
+    restart: Option<u64>,
+    /// When the latest submit or command start came.
+    last_command: Option<u64>,
+    /// When the latest spaced window's reads began.
+    spaced: Option<u64>,
+    /// The current period of edge reads: its start and reads made in it.
+    edges: Option<(u64, usize)>,
+    /// The link dropped: nothing is read until a rebind.
+    dropped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    /// When the evidence that opened it came.
+    opened: u64,
+    /// When its last planned probe falls due.
+    last: u64,
+    /// The last planned probe has been issued.
+    done: bool,
+    /// When the latest read in it that found a process in front was
+    /// issued.
+    seen: Option<u64>,
+    /// The one confirmation allowed after the last planned probe was asked.
+    late_confirm: bool,
 }
 
 impl Pane {
@@ -157,7 +207,7 @@ impl Pane {
             due: Vec::new(),
             in_flight: None,
             window: None,
-            interactive: false,
+            interactive: None,
             pending: None,
             bound: None,
             failures: 0,
@@ -165,12 +215,20 @@ impl Pane {
             watch_failures: 0,
             last_check: None,
             last_edge: None,
+            restart: None,
+            last_command: None,
+            spaced: None,
+            edges: None,
+            dropped: false,
         }
     }
 
     /// Asks for a read at `time`. One due within [`COALESCE_MS`] of it
     /// already serves both, at the earlier of the two times.
     fn at(&mut self, time: u64) {
+        if self.dropped {
+            return;
+        }
         if let Some(t) = self
             .due
             .iter_mut()
@@ -185,13 +243,160 @@ impl Pane {
         self.due.insert(i, time);
     }
 
+    /// Whether the open window still has planned probes to issue.
+    fn planning(&self) -> bool {
+        self.window.is_some_and(|w| !w.done)
+    }
+
+    /// Starts a window for evidence that came at `from`. Its probes fall no
+    /// earlier than `floor`. One already past `now` is dropped when
+    /// `covered`, because a read issued at `now` serves it, and otherwise
+    /// read at `now`.
+    fn start(&mut self, from: u64, now: u64, floor: u64, covered: bool) {
+        let mut last = from;
+        for offset in PROBES_MS {
+            let time = (from + offset).max(floor);
+            last = time;
+            if time > now {
+                self.at(time);
+            } else if !covered {
+                self.at(now);
+            }
+        }
+        self.window = Some(Window {
+            opened: from,
+            last,
+            done: false,
+            seen: None,
+            late_confirm: false,
+        });
+    }
+
+    /// Opens a window for evidence at `now`, unless one is still planning
+    /// probes. A run with no exit wait asks for it again at each read that
+    /// verifies it, so its windows are spaced whatever the evidence.
     fn open(&mut self, now: u64) {
-        if self.window.is_some() {
+        if self.watch_missing {
+            self.open_spaced(now);
+        } else if !self.planning() {
+            self.start(now, now, now, true);
+        }
+    }
+
+    /// As [`open`](Self::open), at most once per [`CHECK_SPACING_MS`]: an
+    /// early window keeps its time, and its reads wait for the spacing.
+    fn open_spaced(&mut self, now: u64) {
+        if !self.planning() {
+            let floor = self.spacing(now);
+            self.start(now, now, floor, true);
+        }
+    }
+
+    /// When a spaced window opened at `now` may begin reading.
+    fn spacing(&mut self, now: u64) -> u64 {
+        let floor = self.spaced.map_or(now, |at| now.max(at + CHECK_SPACING_MS));
+        self.spaced = Some(floor);
+        floor
+    }
+
+    /// A submit at `now` with no fresh run in front. A window still
+    /// planning probes is never restarted: the submit waits for it to end.
+    fn submit(&mut self, now: u64) {
+        if self.planning() {
+            self.restart = Some(now);
+        } else {
+            self.open(now);
+        }
+    }
+
+    /// A fresh mode edge at `now` asks for a read, within the budget. A
+    /// run with no exit wait gets none: its spaced window reads for it.
+    fn edge_read(&mut self, now: u64) {
+        if self.watch_missing {
             return;
         }
-        self.window = Some(now);
-        for offset in PROBES_MS {
-            self.at(now + offset);
+        let time = match &mut self.edges {
+            Some((start, count)) if now < *start + CHECK_SPACING_MS => {
+                if *count < EDGE_READS {
+                    *count += 1;
+                    now + MODE_EDGE_MS
+                } else {
+                    *start + CHECK_SPACING_MS
+                }
+            }
+            _ => {
+                self.edges = Some((now, 1));
+                now + MODE_EDGE_MS
+            }
+        };
+        self.at(time);
+    }
+
+    /// A read left at `now`. Once it carries the window's last planned
+    /// probe, a submit remembered during the window starts the next one
+    /// from its own time; evidence older than that submit goes.
+    fn issued(&mut self, now: u64) {
+        let Some(window) = &mut self.window else {
+            return;
+        };
+        if window.done || window.last > now + COALESCE_MS {
+            return;
+        }
+        window.done = true;
+        if let Some(from) = self.restart.take() {
+            self.interactive = self.interactive.filter(|&at| at >= from);
+            self.pending = self.pending.take().filter(|(_, at)| *at >= from);
+            let floor = if self.watch_missing {
+                self.spacing(now)
+            } else {
+                now
+            };
+            self.start(from, now, floor, true);
+        }
+    }
+
+    /// Schedules the next retry of a stale run on the active counter: the
+    /// exit wait's when it is missing, the reads' otherwise.
+    fn retry(&mut self, watch: bool, now: u64) {
+        let counter = if watch {
+            &mut self.watch_failures
+        } else {
+            &mut self.failures
+        };
+        let delay = RETRIES_MS.get(*counter).copied();
+        *counter += 1;
+        if let Some(delay) = delay {
+            self.at(now + delay);
+        }
+    }
+
+    /// A read issued at `issued` saw the command end: the evidence that
+    /// came before it goes, and later evidence stays for the next command.
+    fn forget_before(&mut self, issued: u64) {
+        self.interactive = self.interactive.filter(|&at| at >= issued);
+        self.last_edge = self.last_edge.filter(|&at| at >= issued);
+        self.pending = None;
+        if let Some(window) = &mut self.window {
+            window.seen = None;
+        }
+    }
+
+    /// A read issued at `issued` verified a prompt return, and the pane
+    /// moved to `generation`. Evidence that came after the read left
+    /// belongs to the next command and opens its window.
+    fn prompt_returned(&mut self, generation: RunGeneration, issued: u64, now: u64) {
+        let after = |at: &u64| *at >= issued;
+        let edge = self.last_edge.filter(after);
+        let interactive = self.interactive.filter(after).max(edge);
+        let command = self.last_command.filter(after);
+        self.advance(generation);
+        self.last_edge = edge;
+        self.interactive = interactive;
+        if let Some(from) = [interactive, command].into_iter().flatten().min() {
+            self.start(from, now, now, false);
+            if let Some(edge) = edge {
+                self.at((edge + MODE_EDGE_MS).max(now));
+            }
         }
     }
 
@@ -201,12 +406,13 @@ impl Pane {
         self.due.clear();
         self.in_flight = None;
         self.window = None;
-        self.interactive = false;
+        self.interactive = None;
         self.pending = None;
         self.bound = None;
         self.failures = 0;
         self.watch_missing = false;
         self.watch_failures = 0;
+        self.restart = None;
     }
 
     fn fresh_run(&self) -> bool {
@@ -220,7 +426,8 @@ impl Pane {
         if self.due.is_empty() && self.in_flight.is_none() {
             self.window = None;
             self.pending = None;
-            self.interactive = false;
+            self.interactive = None;
+            self.restart = None;
         }
     }
 }
@@ -286,7 +493,33 @@ impl RunTracker {
         }
     }
 
+    /// The session's link dropped. Its run turns stale here and in the hub
+    /// and keeps its identity for [`rebind`](Self::rebind); nothing is read,
+    /// and a read in flight changes nothing. Disconnect is not an exit, so
+    /// the wait stays.
+    pub fn disconnected(&mut self, batch: &mut Batch<'_>, session: SessionId) -> Vec<Action> {
+        let Some(pane) = self.panes.get_mut(&session) else {
+            return Vec::new();
+        };
+        if let Err(rejected) = batch.mark_stale(session, pane.generation) {
+            return self.lost(session, rejected);
+        }
+        if let Some((_, status)) = &mut pane.bound {
+            status.stale = true;
+        }
+        pane.dropped = true;
+        pane.due.clear();
+        pane.in_flight = None;
+        pane.window = None;
+        pane.interactive = None;
+        pane.pending = None;
+        pane.restart = None;
+        Vec::new()
+    }
+
     /// The session ended, or the managed path took it over. Drop its wait.
+    /// For a dropped link this comes after its reconnect window, never at
+    /// the drop: a later [`rebind`](Self::rebind) needs the run kept here.
     pub fn forget(&mut self, session: SessionId) -> Vec<Action> {
         if self.panes.remove(&session).is_some() {
             vec![Action::DropWatch { session }]
@@ -308,17 +541,48 @@ impl RunTracker {
         let Some(pane) = self.panes.get_mut(&session) else {
             return;
         };
+        if pane.dropped {
+            return;
+        }
         match evidence {
             Evidence::Attach { interactive } => {
-                pane.interactive |= interactive;
+                if interactive {
+                    pane.interactive = pane.interactive.max(Some(now));
+                }
                 pane.open(now);
             }
-            Evidence::Reconnect | Evidence::Boundary => pane.open(now),
+            Evidence::Reconnect => pane.open(now),
+            Evidence::CommandStart => {
+                pane.last_command = Some(now);
+                if pane.fresh_run() {
+                    pane.open_spaced(now);
+                } else {
+                    pane.open(now);
+                }
+            }
+            Evidence::PromptReturn => {
+                // The command ended: its evidence binds nothing after it.
+                pane.last_edge = None;
+                pane.restart = None;
+                if pane.bound.is_none() {
+                    pane.interactive = None;
+                    pane.pending = None;
+                }
+                if pane.fresh_run() {
+                    pane.open_spaced(now);
+                } else {
+                    pane.open(now);
+                }
+            }
             // A fresh run in front owns its Enter and its modes: a TUI's
             // input opens no window. A stale one is checked again, so `fg`
             // after Ctrl+Z verifies the stopped run.
-            Evidence::Submit if !pane.fresh_run() => pane.open(now),
+            Evidence::Submit if !pane.fresh_run() => {
+                pane.last_command = Some(now);
+                pane.submit(now);
+            }
             Evidence::Submit => {
+                pane.last_command = Some(now);
                 if pane
                     .last_check
                     .is_none_or(|at| now >= at + CHECK_SPACING_MS)
@@ -329,9 +593,9 @@ impl RunTracker {
             }
             Evidence::ModeEdge { fresh: true } if !pane.fresh_run() => {
                 pane.last_edge = Some(now);
-                pane.interactive = true;
+                pane.interactive = Some(now);
                 pane.open(now);
-                pane.at(now + MODE_EDGE_MS);
+                pane.edge_read(now);
             }
             Evidence::ModeEdge { fresh: true } => pane.last_edge = Some(now),
             Evidence::ModeEdge { fresh: false } => {}
@@ -361,6 +625,7 @@ impl RunTracker {
                 continue;
             }
             pane.due.drain(..ready);
+            pane.issued(now);
             self.last_ticket += 1;
             pane.in_flight = Some(self.last_ticket);
             probes.insert(
@@ -402,19 +667,37 @@ impl RunTracker {
                 if pane.bound.is_some() {
                     // A verified prompt return ends the run.
                     match batch.advance(session, pane.generation) {
-                        Ok(next) => pane.advance(next),
+                        Ok(next) => pane.prompt_returned(next, probe.issued, now),
                         Err(rejected) => return self.lost(session, rejected),
                     }
                     actions.push(Action::DropWatch { session });
+                } else if pane.window.is_some_and(|w| w.seen.is_some()) {
+                    // A shell without marks: idle after a process in front
+                    // means that command ended.
+                    pane.forget_before(probe.issued);
                 }
                 // Otherwise the first idle is inconclusive: the window goes on.
             }
-            ForegroundRead::OtherProcess => pane.failures = 0,
+            ForegroundRead::OtherProcess => {
+                if let Some(window) = &mut pane.window {
+                    window.seen = Some(probe.issued);
+                }
+                if pane.bound.as_ref().is_some_and(|(_, status)| status.stale) {
+                    // Perhaps the run's own tool in front: keep retrying.
+                    let watch = pane.watch_missing;
+                    pane.retry(watch, now);
+                } else {
+                    pane.failures = 0;
+                }
+            }
             ForegroundRead::Candidate(candidate) => {
                 pane.failures = 0;
                 match self.candidate(batch, session, candidate, probe.issued, now) {
                     Ok(more) => actions.extend(more),
                     Err(rejected) => return self.lost(session, rejected),
+                }
+                if let Some(window) = self.panes.get_mut(&session).and_then(|p| p.window.as_mut()) {
+                    window.seen = Some(probe.issued);
                 }
             }
             ForegroundRead::Unavailable(_) | ForegroundRead::Failed(_) => {
@@ -449,6 +732,7 @@ impl RunTracker {
                     batch.report(session, pane.generation, *process, status.clone())?;
                 }
                 pane.due.clear();
+                pane.restart = None;
                 if pane.watch_missing {
                     pane.watch_missing = false;
                     actions.push(Action::WatchExit {
@@ -459,15 +743,15 @@ impl RunTracker {
                 }
                 return Ok(actions);
             }
-            // Another identity ends the run; look for the new one, within
-            // the same window. A fresh mode edge since it opened is the new
-            // run's interactive evidence.
-            let opened = pane.window;
+            // Another identity ends the run; look for the new one with the
+            // window's remaining probes. A fresh mode edge since it opened
+            // is the new run's interactive evidence.
+            let (window, restart) = (pane.window, pane.restart);
+            let due = std::mem::take(&mut pane.due);
             let next = batch.advance(session, pane.generation)?;
             pane.advance(next);
-            pane.window = opened;
-            pane.interactive =
-                opened.is_some_and(|at| pane.last_edge.is_some_and(|edge| edge >= at));
+            (pane.window, pane.restart, pane.due) = (window, restart, due);
+            pane.interactive = window.and_then(|w| pane.last_edge.filter(|&edge| edge >= w.opened));
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
@@ -476,12 +760,13 @@ impl RunTracker {
             .pending
             .as_ref()
             .is_some_and(|(first, at)| *first == candidate && issued >= *at + MIN_APART_MS);
-        if confirmed && pane.interactive {
+        if confirmed && pane.interactive.is_some() {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status.clone())?;
             pane.bound = Some((candidate.process, status));
             pane.pending = None;
             pane.due.clear();
+            pane.restart = None;
             actions.push(Action::WatchExit {
                 session,
                 generation: pane.generation,
@@ -494,19 +779,34 @@ impl RunTracker {
             .as_ref()
             .is_some_and(|(first, _)| *first == candidate);
         if !same {
+            // A new identity: evidence from before the last read that found
+            // another process in this window may be that process's.
+            if let Some(seen) = pane.window.and_then(|w| w.seen) {
+                pane.interactive = pane.interactive.filter(|&at| at >= seen);
+                pane.last_edge = pane.last_edge.filter(|&at| at >= seen);
+            }
             pane.pending = Some((candidate, now));
         }
         // Confirm unless the window reads again in time anyway. Without
         // interactive evidence, the window's own probes give it a chance
-        // to arrive; a confirmation alone cannot supply it.
+        // to arrive; a confirmation alone cannot supply it. After the last
+        // planned probe only one confirmation is allowed, so an identity
+        // that keeps changing cannot keep the window reading.
         let first = pane.pending.as_ref().map_or(now, |(_, at)| *at);
         let confirm = first + CONFIRM_MS;
         let soon = pane
             .due
             .iter()
             .any(|&t| t >= first + MIN_APART_MS && t <= confirm);
-        if !confirmed && !soon && pane.interactive {
-            pane.at(confirm.max(now + 1));
+        if !confirmed && !soon && pane.interactive.is_some() {
+            let allowed = match &mut pane.window {
+                Some(window) if window.done => !std::mem::replace(&mut window.late_confirm, true),
+                Some(_) => true,
+                None => false,
+            };
+            if allowed {
+                pane.at(confirm.max(now + 1));
+            }
         }
         Ok(actions)
     }
@@ -526,10 +826,7 @@ impl RunTracker {
             status.stale = true;
             batch.mark_stale(session, pane.generation)?;
         }
-        if let Some(&delay) = RETRIES_MS.get(pane.failures) {
-            pane.at(now + delay);
-        }
-        pane.failures += 1;
+        pane.retry(false, now);
         Ok(())
     }
 
@@ -609,10 +906,7 @@ impl RunTracker {
             status.stale = true;
             batch.mark_stale(session, generation)?;
         }
-        if let Some(&delay) = RETRIES_MS.get(pane.watch_failures) {
-            pane.at(now + delay);
-        }
-        pane.watch_failures += 1;
+        pane.retry(true, now);
         Ok(())
     }
 
