@@ -418,6 +418,18 @@ export class EditorStore {
   readonly #sources = new Map<string, OpenRequest>();
   readonly #next = new Map<string, OpenRequest>();
   readonly #focus = new Set<string>();
+  /**
+   * A view's focus and scroll as it was detached, for an attach in the same
+   * task: React attaching the document again, as when Save as gives it a
+   * preview. Dropped once the task ends, so a later attach starts as before.
+   */
+  #handoff:
+    | {
+        readonly projectId: string;
+        readonly focused: boolean;
+        readonly scroll: StateEffect<unknown>;
+      }
+    | undefined;
   /** The write in flight for a project, until it settles. */
   readonly #writing = new Map<string, Promise<boolean>>();
   /** Only the most recent navigation may resume after a project write. */
@@ -880,6 +892,8 @@ export class EditorStore {
   ): () => void {
     const generation = this.#snapshot.docs.get(projectId)?.generation;
     const editor = this.#editor;
+    const handoff = this.#handoff?.projectId === projectId ? this.#handoff : undefined;
+    this.#handoff = undefined;
     if (generation === undefined || !editor) return () => {};
     let view: EditorView | undefined;
     let detached = false;
@@ -915,7 +929,8 @@ export class EditorStore {
       caret(cm.caretOf(state));
       updatePreview();
       if (preview) unlink = linkScroll(sourceScroll(view), preview);
-      if (this.#focus.delete(projectId) || focusOnAttach) view.focus();
+      if (this.#focus.delete(projectId) || focusOnAttach || handoff?.focused) view.focus();
+      if (handoff) view.dispatch({ effects: handoff.scroll });
     });
     return () => {
       detached = true;
@@ -925,6 +940,11 @@ export class EditorStore {
       if (this.#views.get(projectId) === view) {
         this.#states.set(projectId, view.state);
         this.#views.delete(projectId);
+        const kept = { projectId, focused: view.hasFocus, scroll: view.scrollSnapshot() };
+        this.#handoff = kept;
+        queueMicrotask(() => {
+          if (this.#handoff === kept) this.#handoff = undefined;
+        });
       }
       view.destroy();
     };

@@ -157,6 +157,10 @@ function DocumentView({
   const caret = useRef<HTMLSpanElement>(null);
   const ready = doc.body.kind === "text";
   const { projectId, path, comparing, compareRound } = doc;
+  // Markdown shows as source, split or preview; a file shown in ranges has no preview.
+  // Save as can change it without a new document, so the attach below reads it.
+  const kind =
+    doc.body.kind === "text" && doc.body.rangeSize === undefined ? previewKind(path) : undefined;
   useEffect(() => {
     const parent = body.current;
     const position = caret.current;
@@ -170,10 +174,10 @@ function DocumentView({
         const label = `Ln ${line}, Col ${column}`;
         if (caretText.nodeValue !== label) caretText.nodeValue = label;
       },
-      preview.current ?? undefined,
+      kind === "markdown" ? (preview.current ?? undefined) : undefined,
       phoneFiles,
     );
-  }, [store, projectId, ready, phoneFiles]);
+  }, [store, projectId, ready, phoneFiles, kind]);
   // Alt+Z from the preview too; the text has it in its own keymap.
   const previewRef = useCallback(
     (element: HTMLElement | null) => {
@@ -254,8 +258,6 @@ function DocumentView({
     }
   };
   const host = plain(doc.host);
-  // Markdown shows as source, split or preview; a file shown in ranges has no preview.
-  const kind = text && text.rangeSize === undefined ? previewKind(path) : undefined;
   const view: ViewMode = kind ? views[kind] : "source";
   const wrap = softWraps({ wrap: wrapSetting, wrapChosen }, view);
   const wrapChord = displayChord("alt+z", shell.platform);
