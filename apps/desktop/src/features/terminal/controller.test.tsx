@@ -14,7 +14,6 @@ import {
   type FreshnessView,
   type HostLinkClient,
   type LinkView,
-  type HostRuntimeView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -3185,18 +3184,10 @@ describe("TerminalController completing the command being typed", () => {
 /** A host link status as the backend streams it. */
 function linkStatus(
   connection: ConnectionView,
-  runtime: HostRuntimeView = { kind: "unchecked" },
   freshness: FreshnessView = { kind: "cached", atMs: Date.now() },
+  unconfirmed: string | null = null,
 ): LinkView {
-  return {
-    kind: "status",
-    connection,
-    runtime,
-    freshness,
-    runtimes: [],
-    survivesLogout: "unknown",
-    survivesReboot: "unknown",
-  };
+  return { kind: "status", connection, freshness, unconfirmed };
 }
 
 describe("saved panes with a host link", () => {
@@ -3264,17 +3255,21 @@ describe("saved panes with a host link", () => {
       expect(cancel).toHaveBeenCalledWith("db");
       controller.reconnectNow();
       expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
-      // Connected, but the host's state is unreadable: the connection stays
-      // and the runtime axis says why.
+      // Connected, but the sign-in is not confirmed: the connection stays and
+      // the bar says why.
       publish?.(
         linkStatus(
           { kind: "connected" },
-          { kind: "checkFailed", reason: "Remote sessions could not be verified." },
+          { kind: "neverRead" },
+          "Remote sessions could not be verified.",
         ),
       );
       await expect
         .element(
-          view.getByText("Check failed: Remote sessions could not be verified.", { exact: false }),
+          view.getByText(
+            "Sign-in: Could not be confirmed: Remote sessions could not be verified.",
+            { exact: false },
+          ),
         )
         .toBeVisible();
       publish?.(linkStatus({ kind: "connected" }));
@@ -3378,11 +3373,7 @@ describe("a cached runtime pane on a host link", () => {
     key: { instance: "tmux:1:2", runtimeId: "$0" },
     witness: 3,
   };
-  const FRESH = linkStatus(
-    { kind: "connected" },
-    { kind: "running", version: null },
-    { kind: "live", atMs: 1 },
-  );
+  const FRESH = linkStatus({ kind: "connected" }, { kind: "live", atMs: 1 });
 
   async function cachedPane(
     screen?: string,
@@ -3498,7 +3489,7 @@ describe("a cached runtime pane on a host link", () => {
 
     // The link is back, its host state not read yet: the same verified
     // session attaches again by its key; the bar and the lock stay.
-    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
+    links.publish(linkStatus({ kind: "connected" }, { kind: "neverRead" }));
     expect(sessions.opened).toHaveLength(2);
     expect(sessions.opened[1]?.spec).toEqual(VERIFIED);
     sessions.resolveOpen();
@@ -3525,7 +3516,7 @@ describe("a cached runtime pane on a host link", () => {
     const { links, sessions, controller } = await cachedPane();
     // Connected, and the host's state not read: the pane's own session is
     // what its screen waits for.
-    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
+    links.publish(linkStatus({ kind: "connected" }, { kind: "neverRead" }));
     sessions.resolveOpen();
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ top"));
     await parsed();
@@ -4328,12 +4319,11 @@ describe("a Herdr session whose link comes back", () => {
           reason: "The SSH link stopped answering",
           class: "timeout",
         },
-        { kind: "unchecked" },
         { kind: "neverRead" },
       ),
     );
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
-    publish?.(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "live", atMs: 1 }));
+    publish?.(linkStatus({ kind: "connected" }, { kind: "live", atMs: 1 }));
     await vi.waitFor(() =>
       expect(controller.status).toMatchObject({
         kind: "failed",

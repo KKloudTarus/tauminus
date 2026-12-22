@@ -18,7 +18,6 @@ import type {
   FullOutputSpec,
   HostLinkClient,
   HostView,
-  LinkView,
   PromptKind,
 } from "@/ipc/index.ts";
 import { IconButton } from "@/design/Button.tsx";
@@ -51,11 +50,10 @@ import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
 import { useHostSessions } from "./use-host-sessions.ts";
-import { InfoTip } from "@/features/settings-dialog/parts.tsx";
 
 import { hostPort } from "./add-host.ts";
 import { connectionState, hostAxes } from "./host-axes.ts";
-import { connectionOf, knownText, observedAt, runtimeFix } from "./host-status.ts";
+import { connectionOf, observedAt } from "./host-status.ts";
 import { groupPaths } from "./host-edit.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
@@ -63,10 +61,6 @@ import { rescanReason } from "./inventory-store.ts";
 import "./host-tools.css";
 
 const noSubscribe = () => () => {};
-
-/** The runtime axis's fix of a saved SSH host's link, if its runtime has one. */
-const runtimeFixOf = (link: LinkView | undefined) =>
-  link?.kind === "status" ? runtimeFix(link.runtime) : undefined;
 
 function HostEnvironment({
   client,
@@ -255,7 +249,7 @@ export function HostToolsDialog({
     shell.hosts.getSnapshot,
   );
   const { projects } = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
-  const { hostLinks, lastLive } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const { hostLinks } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [target, setTarget] = useState(initialHost ?? "");
   const [allRecords, setAllRecords] = useState(false);
   const [paletteSnippet, setPaletteSnippet] = useState(initialSnippet);
@@ -380,8 +374,6 @@ export function HostToolsDialog({
     : hostAxes({
         protocol: host?.protocol ?? null,
         link,
-        lastLive: host ? lastLive.get(host.id) : undefined,
-        inventory: hostInventory,
         sessions,
         nowMs: openedMs,
       });
@@ -750,20 +742,6 @@ export function HostToolsDialog({
                           Reconnect
                         </button>
                       ))}
-                    {host && runtimeFixOf(link) && (
-                      // The runtime axis's fix (spec 2.4-R3): Updates and
-                      // dependencies installs and updates tmux and Herdr Core.
-                      <button
-                        type="button"
-                        className="tm-btn"
-                        onClick={() => {
-                          onClose();
-                          shell.settings.open({ group: "updates", host: host.id });
-                        }}
-                      >
-                        {runtimeFixOf(link)?.label}
-                      </button>
-                    )}
                   </div>
                   {!missing && <h4>{host ? "Connection" : "This device"}</h4>}
                   {host && (
@@ -791,24 +769,13 @@ export function HostToolsDialog({
                   {axes && (
                     <dl aria-label="Status">
                       <dt>Status</dt>
-                      <dd>
-                        {axes.connection}
-                        {link?.kind === "status" && (
-                          // What a session survives, as a tip that the
-                          // keyboard reaches too.
-                          <InfoTip
-                            text={`Survives logout: ${knownText(link.survivesLogout)}. Survives reboot: ${knownText(link.survivesReboot)}.`}
-                          />
-                        )}
-                      </dd>
-                      <dt>Runtime</dt>
-                      <dd>{axes.runtime}</dd>
+                      <dd>{axes.connection}</dd>
                       <dt>Freshness</dt>
                       <dd>{axes.freshness}</dd>
-                      {axes.state !== undefined && (
+                      {axes.signIn !== undefined && (
                         <>
-                          <dt>Host state</dt>
-                          <dd>{axes.state}</dd>
+                          <dt>Sign-in</dt>
+                          <dd>{axes.signIn}</dd>
                         </>
                       )}
                       {host && host.protocol !== "telnet" && (

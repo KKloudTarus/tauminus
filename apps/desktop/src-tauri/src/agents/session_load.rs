@@ -13,10 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauminus_app::agents::{AgentError, StreamHandle};
-use tauminus_app::host_links::{
-    CheckedSnapshot, HerdrScan, HostLinks, HostSnapshot, LinkFailure, LinkSource, LinkStatus,
-    TmuxSessionScan, TmuxVersionRead,
-};
+use tauminus_app::host_links::{CheckedSignIn, HostLinks, LinkFailure, LinkSource, LinkStatus};
 use tauminus_app::ports::{
     AgentEventSource, BoxFuture, EventSourceError, JournalStream, SshConnection, TerminalEvent,
     TerminalInput, TerminalStream,
@@ -96,22 +93,8 @@ impl LinkSource for Source {
         Box::pin(async move { Ok(self.login_for(host)) })
     }
 
-    fn refresh<'a>(
-        &'a self,
-        _: &'a HostId,
-        _: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
-        Box::pin(async {
-            Ok(CheckedSnapshot::new(
-                Ok(HostSnapshot {
-                    tmux: TmuxSessionScan::NotRunning,
-                    tmux_version: TmuxVersionRead::NotAsked,
-                    herdr: HerdrScan::Absent,
-                    journal: None,
-                }),
-                [self.revision.subscribe()],
-            ))
-        })
+    fn refresh<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<CheckedSignIn, String>> {
+        Box::pin(async { Ok(CheckedSignIn::new([])) })
     }
 }
 
@@ -170,7 +153,7 @@ async fn connect(
     drop(
         timeout(
             Duration::from_secs(30),
-            status.wait_for(|s| matches!(s, LinkStatus::Connected(_))),
+            status.wait_for(|s| matches!(s, LinkStatus::Connected)),
         )
         .await
         .with_context(|| format!("link {id} did not connect: {:?}", *diagnostic.borrow()))??,
@@ -387,7 +370,7 @@ async fn run(app: &AppHandle, view: &Webview, dir: &Path) -> Result<Value> {
         ensure!(
             hosts
                 .iter()
-                .all(|h| matches!(*h.status.borrow(), LinkStatus::Connected(_))
+                .all(|h| matches!(*h.status.borrow(), LinkStatus::Connected)
                     && !h.journal.is_closed()),
             "a host link or journal ended"
         );

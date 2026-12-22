@@ -993,7 +993,7 @@ async fn settle(by: std::time::Duration) {
     reason = "one run: the host's parts, the events, and the checks"
 )]
 async fn feeds_run(sequence: &[Fe]) -> Result<(), String> {
-    use tauminus_app::host_links::{IncompleteState, LinkStatus};
+    use tauminus_app::host_links::LinkStatus;
     let sessions = Arc::new(AgentSessions::new(
         Arc::new(Fixed),
         Arc::new(SessionManager::new(SessionConfig::default())),
@@ -1040,10 +1040,7 @@ async fn feeds_run(sequence: &[Fe]) -> Result<(), String> {
                     reason: "the link stopped answering".into(),
                     class: tauminus_domain::ConnectionErrorClass::Timeout,
                 });
-                link.send_replace(LinkStatus::StateUnavailable(IncompleteState {
-                    reason: "state is being read".into(),
-                    tmux: None,
-                }));
+                link.send_replace(LinkStatus::StateUnavailable("state is being read".into()));
             }
             Fe::LinkUp | Fe::LinkDown => {
                 let up = *event == Fe::LinkUp;
@@ -1053,10 +1050,7 @@ async fn feeds_run(sequence: &[Fe]) -> Result<(), String> {
                 streams.link_up.store(up, Ordering::SeqCst);
                 locator.link_up.store(up, Ordering::SeqCst);
                 link.send_replace(if up {
-                    LinkStatus::StateUnavailable(IncompleteState {
-                        reason: "state is being read".into(),
-                        tmux: None,
-                    })
+                    LinkStatus::StateUnavailable("state is being read".into())
                 } else {
                     LinkStatus::Reconnecting {
                         attempt: 1,

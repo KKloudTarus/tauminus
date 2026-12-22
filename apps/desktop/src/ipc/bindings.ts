@@ -2845,14 +2845,6 @@ export type HostOverridesView = {
 	values: OverrideView[],
 };
 
-export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | 
-/**  tmux is not on the host and Herdr does not run: why, for the row. */
-{ kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; 
-/**  The runtime to update, as `runtimes` names it: `tmux` or `herdr`. */
-name: string; version: string | null; 
-/**  Which runtime, and the range Tauminus supports, when known. */
-reason: string | null } | { kind: "checkFailed"; reason: string };
-
 /**  How a try of a host went, when it reached the host. */
 export type HostTestView = 
 /**  Signed in, and closed again. */
@@ -3173,8 +3165,6 @@ export type KnownHostView = {
 	lineDigest: string | null,
 };
 
-export type KnownView = "yes" | "no" | "unknown";
-
 /**  Mode requested by the native launch planner. */
 export type LaunchModeView = "normal" | "yolo";
 
@@ -3271,13 +3261,10 @@ export type LinkTargetView = {
 	directory: boolean,
 };
 
-/**  A saved host's status on its three axes (spec 2.4), as the view reads it. */
-export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; freshness: FreshnessView; 
-/**
- *  Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
- *  confirmed running; empty unless freshness is live.
- */
-runtimes: string[]; survivesLogout: KnownView; survivesReboot: KnownView } | 
+/**  A saved host's status on its two axes (spec 2.4), as the view reads it. */
+export type LinkView = { kind: "status"; connection: ConnectionView; freshness: FreshnessView; 
+/**  Connected, and why the saved sign-in could not be confirmed. */
+unconfirmed: string | null } | 
 /**  The saved host was deleted; the stream ends. */
 { kind: "removed" };
 

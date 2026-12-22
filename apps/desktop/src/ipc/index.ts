@@ -274,9 +274,7 @@ export type {
   ErrorClassView,
   FreshnessView,
   HostLinkClient,
-  KnownView,
   LinkView,
-  HostRuntimeView,
 } from "./host-links.ts";
 
 export async function hostLinksClient(): Promise<HostLinkClient> {

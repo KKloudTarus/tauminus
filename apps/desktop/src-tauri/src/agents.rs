@@ -1100,7 +1100,7 @@ pub(crate) async fn start_feeds(
 fn link_usable(status: &tauminus_app::host_links::LinkStatus) -> bool {
     matches!(
         status,
-        tauminus_app::host_links::LinkStatus::Connected(_)
+        tauminus_app::host_links::LinkStatus::Connected
             | tauminus_app::host_links::LinkStatus::StateUnavailable(_)
     )
 }

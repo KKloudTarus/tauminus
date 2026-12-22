@@ -81,8 +81,7 @@ pub use history::{
 };
 pub use host_status::{
     Connection as HostConnection, ErrorClass as ConnectionErrorClass, ExitCause, FixAction,
-    Freshness, HostStatus, Known, PaneInput, Process as ProcessState, Runtime as HostRuntime,
-    Survival, offline_and_reconnecting,
+    Freshness, HostStatus, PaneInput, Process as ProcessState, offline_and_reconnecting,
 };
 pub use hosts::{
     Exposed, ForwardId, Group, GroupId, Hop, Host, HostId, HostMoveTarget, HostsError, IdentityId,

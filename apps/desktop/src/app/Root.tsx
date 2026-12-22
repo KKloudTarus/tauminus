@@ -187,7 +187,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     quitDialogOpen,
     quitTransfers,
     hostLinks,
-    lastConfirmedRuntimes,
     windowMaximized,
     deviceViewOpen,
     outputViewer,
@@ -197,9 +196,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   } = useSyncExternalStore(shell.subscribe, shell.getState);
   const forwardsSnapshot = useSyncExternalStore(shell.forwards?.subscribe ?? noSubscribe, () =>
     shell.windowLifecycle.watchingImpact ? shell.forwards?.getSnapshot() : undefined,
-  );
-  const inventorySnapshot = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
-    shell.windowLifecycle.watchingImpact ? shell.inventory?.getSnapshot() : undefined,
   );
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const startOpen = useSyncExternalStore(
@@ -464,9 +460,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     retained,
     specOf: (paneId) => workspace.terminal(paneId)?.spec,
     hosts: hostSnapshot.view.hosts,
-    links: hostLinks,
-    inventory: inventorySnapshot ?? new Map(),
-    lastConfirmed: lastConfirmedRuntimes,
     activeForwards: forwardsSnapshot
       ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
       : 0,

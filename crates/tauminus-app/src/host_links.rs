@@ -107,29 +107,16 @@ pub enum TmuxVersionRead {
     Failed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostSnapshot {
-    pub tmux: TmuxSessionScan,
-    /// What `tmux -V`, the check a create runs, said at this read.
-    pub tmux_version: TmuxVersionRead,
-    pub herdr: HerdrScan,
-    pub journal: Option<JournalCursor>,
-}
-
-/// The snapshot result and authorization revisions captured for its read.
+/// A finished check of the host's sign-in, with the authorization revisions it
+/// was made under.
 #[derive(Debug)]
-pub struct CheckedSnapshot {
-    result: Result<HostSnapshot, IncompleteState>,
+pub struct CheckedSignIn {
     authorizations: Vec<SignInSource>,
 }
 
-impl CheckedSnapshot {
-    pub fn new(
-        result: Result<HostSnapshot, IncompleteState>,
-        authorizations: impl IntoIterator<Item = watch::Receiver<u64>>,
-    ) -> Self {
+impl CheckedSignIn {
+    pub fn new(authorizations: impl IntoIterator<Item = watch::Receiver<u64>>) -> Self {
         Self {
-            result,
             authorizations: authorizations
                 .into_iter()
                 .map(SignInSource::approval)
@@ -139,24 +126,13 @@ impl CheckedSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncompleteState {
-    pub reason: String,
-    pub tmux: Option<Arc<TmuxSessionScan>>,
-}
-
-impl From<String> for IncompleteState {
-    fn from(reason: String) -> Self {
-        Self { reason, tmux: None }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkStatus {
     Idle,
     Connecting,
     Syncing,
-    Connected(Arc<HostSnapshot>),
-    StateUnavailable(IncompleteState),
+    Connected,
+    /// The transport is up and its sign-in could not be confirmed: why.
+    StateUnavailable(String),
     Reconnecting {
         attempt: u32,
         retry_at_ms: u64,
@@ -285,14 +261,9 @@ pub trait LinkSource: Send + Sync + 'static {
         true
     }
 
-    /// Reads fresh remote state over `connection`. An
-    /// unavailable source returns its reason. This operation is read-only
-    /// on the host and never replays earlier calls.
-    fn refresh<'a>(
-        &'a self,
-        host: &'a HostId,
-        connection: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>>;
+    /// Confirms that the saved sign-in still stands for `connection`. An
+    /// unavailable source returns its reason. It runs no command on the host.
+    fn refresh<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<CheckedSignIn, String>>;
 }
 
 pub(crate) struct AuthorizationEdit(watch::Sender<u64>);
@@ -347,15 +318,12 @@ impl Link {
     }
 }
 
-/// The last full state of a host and when it was fresh.
-#[derive(Debug, Clone, Default)]
+/// When a host was last confirmed connected.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Fresh {
-    /// Unix milliseconds the last full state was read. Losing the link does
-    /// not move it: a state read hours before a loss is cached from then.
-    /// `None` before any full state was read.
+    /// Unix milliseconds the link was last confirmed. Losing the link does
+    /// not move it. `None` before the first time.
     pub at_ms: Option<u64>,
-    /// The last full state read, kept while the link is down.
-    pub snapshot: Option<Arc<HostSnapshot>>,
 }
 
 /// A view's subscription to a link: its status together with the last fresh
@@ -377,7 +345,7 @@ impl LinkWatch {
     pub fn current(&mut self) -> (LinkStatus, Fresh) {
         let fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         let status = self.status.borrow_and_update().clone();
-        (status, fresh.clone())
+        (status, *fresh)
     }
 
     /// Waits for a status not yet seen.
@@ -405,8 +373,7 @@ impl StatusOut {
         // The record and the status change under one lock: a
         // [`LinkWatch::current`] sees both before or both after.
         let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
-        if let LinkStatus::Connected(snapshot) = &next {
-            fresh.snapshot = Some(Arc::clone(snapshot));
+        if next == LinkStatus::Connected {
             fresh.at_ms = Some(SystemClock.unix_ms());
         }
         let previous = self.status.send_replace(next);
@@ -582,7 +549,7 @@ impl HostLinks {
 
 enum Progress {
     Dialed(Result<Arc<dyn SshConnection>, LinkFailure>),
-    Refreshed(Result<CheckedSnapshot, String>),
+    Refreshed(Result<CheckedSignIn, String>),
     Retry,
 }
 
@@ -668,18 +635,15 @@ impl Worker {
                                         if let Ok(_approval) = sign_in_guards(&checked.authorizations)
                                             && self.lease.as_ref().is_some_and(|lease| lease.is_open())
                                         {
-                                            self.status.send_replace(match checked.result {
-                                                Ok(snapshot) => LinkStatus::Connected(Arc::new(snapshot)),
-                                                Err(state) => LinkStatus::StateUnavailable(state),
-                                            });
+                                            self.status.send_replace(LinkStatus::Connected);
                                         } else {
                                             self.status.send_replace(LinkStatus::StateUnavailable(
-                                                "The host link or its authorization changed during refresh".to_owned().into(),
+                                                "The host link or its authorization changed during refresh".to_owned(),
                                             ));
                                         }
                                     }
                                     Err(reason) => {
-                                        self.status.send_replace(LinkStatus::StateUnavailable(reason.into()));
+                                        self.status.send_replace(LinkStatus::StateUnavailable(reason));
                                     }
                                 }
                             }
@@ -766,17 +730,17 @@ impl Worker {
         self.last_error = None;
         self.lease = Some(Arc::clone(&lease));
         let probe = Arc::clone(&self.probe);
-        self.heartbeat = Box::pin(monitor(Arc::clone(&lease), probe));
-        self.refresh_state(lease);
+        self.heartbeat = Box::pin(monitor(lease, probe));
+        self.refresh_state();
     }
 
-    fn refresh_state(&mut self, lease: Arc<dyn SshConnection>) {
+    fn refresh_state(&mut self) {
         self.status.send_replace(LinkStatus::Syncing);
         let source = Arc::clone(&self.source);
         let host = self.host.clone();
         self.work = Box::pin(async move {
             Progress::Refreshed(
-                timeout(FIRST_DATA, source.refresh(&host, &lease))
+                timeout(FIRST_DATA, source.refresh(&host))
                     .await
                     .unwrap_or_else(|_| {
                         Err("Current host state did not arrive within 60 seconds".into())

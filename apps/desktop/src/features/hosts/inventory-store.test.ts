@@ -7,7 +7,6 @@ import { FAKE_SESSIONS, FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import type {
   ConnectionView,
   HostLinkClient,
-  HostRuntimeView,
   LinkView,
   SessionInventoryClient,
   SessionInventoryView,
@@ -24,23 +23,12 @@ import {
   sessionKey,
 } from "./inventory-store.ts";
 
-/** A link status with `connection` and the runtime the check gave. */
-function linkStatus(
-  connection: ConnectionView,
-  runtime: HostRuntimeView = { kind: "unchecked" },
-): LinkView {
-  return {
-    kind: "status",
-    connection,
-    runtime,
-    freshness: { kind: "live", atMs: 1 },
-    runtimes: [],
-    survivesLogout: "unknown",
-    survivesReboot: "unknown",
-  };
+/** A link status with `connection`, unconfirmed for the reason given. */
+function linkStatus(connection: ConnectionView, unconfirmed: string | null = null): LinkView {
+  return { kind: "status", connection, freshness: { kind: "live", atMs: 1 }, unconfirmed };
 }
 const CONNECTED = linkStatus({ kind: "connected" });
-const STATE_UNAVAILABLE = linkStatus({ kind: "connected" }, { kind: "checkFailed", reason: "x" });
+const STATE_UNAVAILABLE = linkStatus({ kind: "connected" }, "x");
 
 /** A link client the test drives: `emit` sends a status to every watcher of a host. */
 class Links implements HostLinkClient {

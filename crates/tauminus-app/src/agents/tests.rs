@@ -4840,7 +4840,7 @@ mod restore_and_link {
 
     #[tokio::test]
     async fn a_loss_the_restore_marks_is_ended_when_the_link_is_back_before_the_watcher_runs() {
-        use crate::host_links::{IncompleteState, LinkStatus};
+        use crate::host_links::LinkStatus;
         let world = world();
         let web = host("web");
         let id = HostId::parse("web").unwrap();
@@ -4861,10 +4861,7 @@ mod restore_and_link {
         world.agents.link_lost(&web);
         assert!(row(&world.agents, &key).state.is_stale());
         // The link is back before the watcher ever ran.
-        tx.send_replace(LinkStatus::StateUnavailable(IncompleteState {
-            reason: "state is being read".into(),
-            tmux: None,
-        }));
+        tx.send_replace(LinkStatus::StateUnavailable("state is being read".into()));
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }

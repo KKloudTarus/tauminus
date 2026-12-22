@@ -14,11 +14,7 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
     (fixture) => {
       window.tauminusLink = fixture;
     },
-    {
-      retryAfterMs: 30_000,
-      runtime: { kind: "running", version: "3.4" },
-      runtimes: ["tmux"],
-    },
+    { retryAfterMs: 30_000 },
   );
   await page.clock.install();
   await page.goto("/");
@@ -113,7 +109,6 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   const value = (label: string) => status.getByText(label, { exact: true }).locator("+ dd");
   await openStatus();
   await expect(value("Status")).toContainText("Reconnecting, attempt 1, next try");
-  await expect(value("Runtime")).toHaveText("Unverifiable, last seen running tmux");
   // Host tools includes the date when the last observation was on the previous day.
   await expect(value("Freshness")).toHaveText(/^Cached at (?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$/u);
   await page.keyboard.press("Escape");
@@ -148,7 +143,6 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
 
   await openStatus();
   await expect(value("Status")).toHaveText("Connected");
-  await expect(value("Runtime")).toHaveText("Running tmux");
   await expect(value("Freshness")).toHaveText(
     /^Live, read at (?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$/u,
   );

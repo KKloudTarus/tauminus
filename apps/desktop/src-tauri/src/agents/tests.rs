@@ -3075,7 +3075,7 @@ pub(super) mod runtime {
     /// coalesces the two changes into one.
     #[tokio::test]
     async fn a_link_that_drops_and_returns_during_the_probe_is_probed_again() {
-        use tauminus_app::host_links::{IncompleteState, LinkStatus};
+        use tauminus_app::host_links::LinkStatus;
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Offline("hosts are not readable".into())),
             Arc::new(SessionManager::new(SessionConfig::default())),
@@ -3099,12 +3099,7 @@ pub(super) mod runtime {
         });
         let feeds = Arc::default();
         let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
-        let usable = || {
-            LinkStatus::StateUnavailable(IncompleteState {
-                reason: "state is being read".into(),
-                tmux: None,
-            })
-        };
+        let usable = || LinkStatus::StateUnavailable("state is being read".into());
         let relink = spawn_relink(
             Arc::clone(&sessions),
             Arc::clone(&sources),
@@ -3559,12 +3554,7 @@ pub(super) mod runtime {
     }
 
     fn usable_link() -> tauminus_app::host_links::LinkStatus {
-        tauminus_app::host_links::LinkStatus::StateUnavailable(
-            tauminus_app::host_links::IncompleteState {
-                reason: "state is being read".into(),
-                tmux: None,
-            },
-        )
+        tauminus_app::host_links::LinkStatus::StateUnavailable("state is being read".into())
     }
 
     fn lost_link() -> tauminus_app::host_links::LinkStatus {
@@ -3918,7 +3908,7 @@ pub(super) mod runtime {
     /// restored row. A link that never comes up starts nothing.
     #[tokio::test]
     async fn a_host_whose_link_comes_up_after_the_restore_gets_its_journal_then() {
-        use tauminus_app::host_links::{IncompleteState, LinkStatus};
+        use tauminus_app::host_links::LinkStatus;
         use tauminus_domain::agent_status::Activity;
         let sessions = Arc::new(AgentSessions::new(
             Arc::new(Offline("hosts are not readable".into())),
@@ -3985,11 +3975,8 @@ pub(super) mod runtime {
 
         // The shared link connects: the helper is found and the journal read.
         helper.up.store(true, Ordering::SeqCst);
-        link.send(LinkStatus::StateUnavailable(IncompleteState {
-            reason: "state is being read".into(),
-            tmux: None,
-        }))
-        .unwrap();
+        link.send(LinkStatus::StateUnavailable("state is being read".into()))
+            .unwrap();
         for _ in 0..200 {
             if sessions.rows()[0].state.activity() == Activity::NeedsInput {
                 break;

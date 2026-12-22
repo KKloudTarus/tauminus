@@ -653,7 +653,7 @@ struct Rig {
     web: HostRef,
 }
 
-use crate::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
+use crate::host_links::{CheckedSignIn, HostLinks, LinkFailure, LinkSource};
 
 struct IdleSource(watch::Sender<u64>);
 impl LinkSource for IdleSource {
@@ -665,11 +665,7 @@ impl LinkSource for IdleSource {
         Box::pin(std::future::pending())
     }
 
-    fn refresh<'a>(
-        &'a self,
-        _: &'a HostId,
-        _: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
+    fn refresh<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<CheckedSignIn, String>> {
         Box::pin(std::future::pending())
     }
 }

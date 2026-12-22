@@ -208,8 +208,6 @@ export class Workbench {
       closeBehavior: "tray",
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
-      lastConfirmedRuntimes: new Map(),
-      lastLive: new Map(),
       quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(

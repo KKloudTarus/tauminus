@@ -6,11 +6,7 @@ import { page as browserPage, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
-import {
-  connectedLink,
-  reconnectingLink,
-  stateUnavailableLink,
-} from "@/features/hosts/test-support.ts";
+import { connectedLink, reconnectingLink, unconfirmedLink } from "@/features/hosts/test-support.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL, MAX_PANES } from "@/features/workspace/workspace.ts";
@@ -1143,7 +1139,7 @@ describe("a session whose SSH link was lost", () => {
     // window 3 in place of the one that opened the client is locked, as the
     // cached pane was, until its own session marks its first screen.
     fakeRuntimeControls.holdMarks();
-    link.publish(stateUnavailableLink("state is not read yet"));
+    link.publish(unconfirmedLink("state is not read yet"));
     await waitFor(() => expect(attaches()).toHaveLength(before + 1));
     await waitFor(() => expect(screen(focused())).toContain("window 3"));
     await settle();
@@ -1180,7 +1176,7 @@ describe("a session whose SSH link was lost", () => {
       "the link up while output is paused, then the loss",
       (l, lose) => {
         l.publish(down);
-        l.publish(stateUnavailableLink("state is not read yet"));
+        l.publish(unconfirmedLink("state is not read yet"));
         lose();
         // The host's state read again: the pane's lock was its own screen's.
         l.publish(up);

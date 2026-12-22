@@ -113,7 +113,7 @@ impl Links {
             let mut previous = None;
             loop {
                 let state = match &*link.borrow_and_update() {
-                    LinkStatus::Connected(_)
+                    LinkStatus::Connected
                     | LinkStatus::Syncing
                     | LinkStatus::StateUnavailable(_) => Some(true),
                     lost if lost.is_lost() => Some(false),

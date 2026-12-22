@@ -38,7 +38,6 @@ import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type {
   ConnectionView,
   HostLinkClient,
-  HostRuntimeView,
   HostView,
   HostsClient,
   HostsView,
@@ -376,20 +375,9 @@ const names = () =>
     .elements()
     .map((el) => el.getAttribute("aria-label"));
 
-/** A link status with `connection` and the runtime the check gave. */
-function linkStatus(
-  connection: ConnectionView,
-  runtime: HostRuntimeView = { kind: "unchecked" },
-): LinkView {
-  return {
-    kind: "status",
-    connection,
-    runtime,
-    freshness: { kind: "live", atMs: 1 },
-    runtimes: [],
-    survivesLogout: "unknown",
-    survivesReboot: "unknown",
-  };
+/** A link status with `connection`, unconfirmed for the reason given. */
+function linkStatus(connection: ConnectionView, unconfirmed: string | null = null): LinkView {
+  return { kind: "status", connection, freshness: { kind: "live", atMs: 1 }, unconfirmed };
 }
 
 /** Links the test drives. */
@@ -2996,7 +2984,7 @@ describe("HostsPanel", () => {
     const dialog = page.getByRole("dialog", { name: "Reconnect: web" });
     await expect.element(dialog.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
     await expect.element(dialog.getByText("Runtime not checked yet")).toBeVisible();
-    links.emit(linkStatus({ kind: "connected" }, { kind: "running", version: null }));
+    links.emit(linkStatus({ kind: "connected" }));
     const live = page.getByRole("dialog", { name: "Connection: web" });
     await expect.element(live).toBeVisible();
     await expect.element(live.getByText("Live")).toBeVisible();
@@ -3039,34 +3027,6 @@ describe("HostsPanel", () => {
       await expect.element(page.getByText("Connected", { exact: true })).toBeInTheDocument();
     },
   );
-
-  it("opens Updates and dependencies for the host from a runtime that needs an update", async () => {
-    const links = new DrivenLinks();
-    const { app } = await setup({ links, settings: true });
-    await show(app);
-    // The shape the native link gives a Herdr core outside the supported
-    // range: Connected, the issue on the runtime axis only.
-    links.emit(
-      linkStatus(
-        { kind: "connected" },
-        {
-          kind: "needsUpdate",
-          name: "herdr",
-          version: "0.1.20",
-          reason:
-            "Herdr 0.1.20 needs an update. Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later",
-        },
-      ),
-    );
-    await page.getByRole("button", { name: "More actions for web" }).click();
-    await page.getByRole("menuitem", { name: "Connection details…" }).click();
-    const dialog = page.getByRole("dialog", { name: "Update the runtime: web" });
-    await dialog.getByRole("button", { name: "Open updates" }).click();
-    const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
-    expect(app.settings.controller.request).toEqual({ group: "updates", host: web?.id });
-    await expect.element(dialog).not.toBeInTheDocument();
-    expect(links.reconnected).toEqual([]);
-  });
 
   it("edits the host from the platform requirements of an unsupported platform", async () => {
     const links = new DrivenLinks();
@@ -3158,41 +3118,18 @@ describe("HostsPanel", () => {
       await expect.element(rescan()).not.toHaveAttribute("aria-disabled");
     });
 
-    it("tells a connected host whose Herdr core needs an update from a plain connected one", async () => {
+    it("explains on a connected host's row why its sign-in is not confirmed", async () => {
       const links = new DrivenLinks();
       const held = new HeldInventory();
       const { app } = await setup({ inventory: held, links });
       await show(app);
-      links.emit(linkStatus({ kind: "connected" }, { kind: "running", version: "0.1.22" }));
+      links.emit(linkStatus({ kind: "connected" }));
       await expect.poll(() => webStatus()?.textContent).toBe("Connected");
-      const reason = "Herdr 0.1.20 needs an update. Tauminus supports version 0.1.22 or later";
-      links.emit(
-        linkStatus(
-          { kind: "connected" },
-          { kind: "needsUpdate", name: "herdr", version: "0.1.20", reason },
-        ),
-      );
-      // The connection stays Connected; the runtime axis says what to update.
-      await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
-      expect(webStatus()?.querySelector(".bg-warn")).not.toBeNull();
-      held.end(inventoryAnswer([]));
-    });
-
-    it("explains on a connected host's row that its tmux is too old to create a session", async () => {
-      const links = new DrivenLinks();
-      const held = new HeldInventory();
-      const { app } = await setup({ inventory: held, links });
-      await show(app);
-      const reason =
-        "tmux 3.1c needs an update: new tmux sessions need tmux 3.2 or later. Its running sessions still open.";
-      links.emit(
-        linkStatus(
-          { kind: "connected" },
-          { kind: "needsUpdate", name: "tmux", version: "3.1c", reason },
-        ),
-      );
-      // The connection stays Connected beside the runtime issue.
-      await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
+      links.emit(linkStatus({ kind: "connected" }, "the check timed out"));
+      // The connection stays Connected beside the warning.
+      await expect
+        .poll(() => webStatus()?.textContent)
+        .toBe("Sign-in: Could not be confirmed: the check timed outConnected");
       const dot = webStatus()?.querySelector(".bg-warn");
       expect(dot).not.toBeNull();
       expect(dot?.getBoundingClientRect()).toMatchObject({ width: 6, height: 6 });
@@ -3232,7 +3169,7 @@ describe("HostsPanel", () => {
       await show(app);
       const before = names();
       const projectsBefore = app.projects.getSnapshot().projects;
-      links.emit(linkStatus({ kind: "connected" }, { kind: "checkFailed", reason: "x" }));
+      links.emit(linkStatus({ kind: "connected" }, "x"));
       held.end(inventoryAnswer(["build", "logs", "notes"]));
       await expect.element(scanning()).not.toBeInTheDocument();
       // The sessions wait in the host's Unassigned list, which is no project:

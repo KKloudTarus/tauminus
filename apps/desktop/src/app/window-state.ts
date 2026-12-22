@@ -55,7 +55,6 @@ import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import type { CloseImpact } from "@/features/workspace/close-tab.ts";
 import type { PaneId } from "@/features/workspace/layout.ts";
-import type { LiveSnapshot } from "@/features/hosts/host-axes.ts";
 import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import type { SidebarLayout } from "@/features/sidebar/sidebar-layout.ts";
 import type { FrameMode } from "@/app/frame.ts";
@@ -63,7 +62,7 @@ import type {
   EffectiveCloseBehavior,
   MinimizeBehavior,
 } from "@/features/settings-dialog/readers.ts";
-import type { LastConfirmedRuntime, QuitTransfersState } from "@/features/lifecycle/quit-impact.ts";
+import type { QuitTransfersState } from "@/features/lifecycle/quit-impact.ts";
 
 export type PaletteScope = "all" | "projects";
 
@@ -206,15 +205,8 @@ export interface WindowState {
   closeBehavior: EffectiveCloseBehavior;
   /** Effective Minimize button behaviour in effect right now. */
   minimizeBehavior: MinimizeBehavior;
-  /** Latest host link statuses by host id, for the Quit impact list. */
+  /** Latest host link statuses by host id. */
   hostLinks: ReadonlyMap<string, LinkView>;
-  /** Last confirmed persistent runtime per host, kept so offline Herdr/tmux hosts show last seen. */
-  lastConfirmedRuntimes: ReadonlyMap<string, LastConfirmedRuntime>;
-  /**
-   * Each host's last live connection snapshot, kept after a disconnect so
-   * Host tools can say what was last seen and how old it is.
-   */
-  lastLive: ReadonlyMap<string, LiveSnapshot>;
   /** Current transfer lookup state while the Quit dialog is open. */
   quitTransfers: QuitTransfersState;
 }

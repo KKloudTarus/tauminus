@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use tauminus_app::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
+use tauminus_app::host_links::{CheckedSignIn, HostLinks, LinkFailure, LinkSource};
 use tauminus_app::ports::{
     ConnectError, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnector,
     TerminalStream, TunnelError,
@@ -103,11 +103,7 @@ impl LinkSource for UnusedLinkSource {
         panic!("retirement must not look up a login")
     }
 
-    fn refresh<'a>(
-        &'a self,
-        _: &'a HostId,
-        _: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
+    fn refresh<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<CheckedSignIn, String>> {
         panic!("retirement must not refresh a snapshot")
     }
 }

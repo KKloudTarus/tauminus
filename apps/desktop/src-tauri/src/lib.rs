@@ -1294,7 +1294,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         home.as_deref(),
         Arc::clone(&connections),
     );
-    host_links::manage(app, connections, Arc::clone(&vault), saved_access.clone());
+    host_links::manage(app, connections, Arc::clone(&vault));
     manage_agents(app, &sessions, saved_access.as_ref());
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();

@@ -15,11 +15,8 @@ function status(connection: ConnectionView): HostStatusView {
   return {
     kind: "status",
     connection,
-    runtime: { kind: "unchecked" },
     freshness: { kind: "cached", atMs: 1_000 },
-    runtimes: [],
-    survivesLogout: "unknown",
-    survivesReboot: "unknown",
+    unconfirmed: null,
   };
 }
 
@@ -163,7 +160,7 @@ describe("a refused jump host", () => {
 });
 
 describe("HostFixDialog", () => {
-  it("shows attempt, next try and reason with runtime and freshness", async () => {
+  it("shows attempt, next try and reason with freshness", async () => {
     const reconnecting: HostStatusView = {
       kind: "status",
       connection: {
@@ -173,11 +170,8 @@ describe("HostFixDialog", () => {
         reason: "The SSH link stopped answering",
         class: "timeout",
       },
-      runtime: { kind: "running", version: "3.6a" },
       freshness: { kind: "cached", atMs: Date.UTC(2026, 0, 1, 11) },
-      runtimes: [],
-      survivesLogout: "yes",
-      survivesReboot: "unknown",
+      unconfirmed: null,
     };
     const view = await render(
       <HostFixDialog
@@ -197,7 +191,6 @@ describe("HostFixDialog", () => {
       )
       .toBeVisible();
     await expect.element(dialog.getByText("The SSH link stopped answering")).toBeVisible();
-    await expect.element(dialog.getByText("Running 3.6a")).toBeVisible();
     await expect.element(dialog.getByText(/^Cached at /)).toBeVisible();
     await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
   });
@@ -282,118 +275,11 @@ describe("HostFixDialog", () => {
     });
   });
 
-  /**
-   * The link's status for a Herdr core outside the supported range, as the
-   * backend gives it (`host_links.rs` `runtime_of` and `runtime_view`, and
-   * its test
-   * `a_connected_host_whose_herdr_core_needs_an_update_says_so_on_the_runtime_axis`):
-   * connected and live, the issue on the runtime axis only.
-   */
-  const HERDR_TOO_OLD: HostStatusView = {
-    kind: "status",
-    connection: { kind: "connected" },
-    runtime: {
-      kind: "needsUpdate",
-      name: "herdr",
-      version: "0.1.20",
-      reason:
-        "Herdr 0.1.20 needs an update. Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later",
-    },
-    freshness: { kind: "live", atMs: 1_000 },
-    runtimes: [],
-    survivesLogout: "unknown",
-    survivesReboot: "unknown",
-  };
-
-  it("offers Open updates for a connected host whose runtime needs an update", async () => {
-    const onOpenUpdates = vi.fn<() => void>();
-    const onReconnect = vi.fn<() => Promise<void>>(async () => {});
-    const onClose = vi.fn<() => void>();
+  it("says why a connected host's sign-in is not confirmed, with nothing to reconnect", async () => {
     const view = await render(
       <HostFixDialog
         name="db"
-        status={HERDR_TOO_OLD}
-        onReconnect={onReconnect}
-        onVerifyIdentity={ignore}
-        onEditHost={ignore}
-        onOpenUpdates={onOpenUpdates}
-        onClose={onClose}
-      />,
-    );
-    const dialog = view.getByRole("dialog", { name: "Update the runtime: db" });
-    await expect
-      .element(dialog.getByText("The runtime on the host needs an update."))
-      .toBeVisible();
-    await expect.element(dialog.getByText(/^Herdr 0\.1\.20 needs an update\./u)).toBeVisible();
-    // Connected: nothing to reconnect.
-    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
-    await dialog.getByRole("button", { name: "Open updates" }).click();
-    expect(onOpenUpdates).toHaveBeenCalledOnce();
-    expect(onClose).toHaveBeenCalledOnce();
-    expect(onReconnect).not.toHaveBeenCalled();
-  });
-
-  it("offers each axis's fix once: a runtime to update on a host that is down", async () => {
-    const onOpenUpdates = vi.fn<() => void>();
-    const view = await render(
-      <HostFixDialog
-        name="db"
-        status={{
-          ...HERDR_TOO_OLD,
-          connection: {
-            kind: "unreachable",
-            sinceMs: 1_000,
-            reason: "no route",
-            class: "networkOrDns",
-          },
-          freshness: { kind: "cached", atMs: 1_000 },
-        }}
-        onReconnect={async () => {}}
-        onVerifyIdentity={ignore}
-        onEditHost={ignore}
-        onOpenUpdates={onOpenUpdates}
-        onClose={ignore}
-      />,
-    );
-    // The connection's fix names the dialog; the runtime's stays beside it.
-    const dialog = view.getByRole("dialog", { name: "Reconnect: db" });
-    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
-    await expect
-      .element(dialog.getByText("The runtime on the host needs an update."))
-      .toBeVisible();
-    await expect.element(dialog.getByRole("button", { name: "Open updates" })).toBeVisible();
-    // A connection class whose fix is Open updates and a runtime that needs
-    // one give one button.
-    await view.rerender(
-      <HostFixDialog
-        name="db"
-        status={{
-          ...HERDR_TOO_OLD,
-          connection: {
-            kind: "needsAttention",
-            reason: "x",
-            retryAtMs: null,
-            class: "runtimeNeedsUpdate",
-          },
-        }}
-        onReconnect={async () => {}}
-        onVerifyIdentity={ignore}
-        onEditHost={ignore}
-        onOpenUpdates={onOpenUpdates}
-        onClose={ignore}
-      />,
-    );
-    const both = view.getByRole("dialog", { name: "Update the runtime: db" });
-    await expect.element(both.getByRole("button", { name: "Open updates" })).toBeVisible();
-    expect(both.getByRole("button", { name: "Open updates" }).elements()).toHaveLength(1);
-    expect(both.getByText("The runtime on the host needs an update.").elements()).toHaveLength(1);
-  });
-
-  it("offers no update for a runtime with nothing to fix", async () => {
-    const view = await render(
-      <HostFixDialog
-        name="db"
-        status={{ ...HERDR_TOO_OLD, runtime: { kind: "running", version: "0.1.22" } }}
+        status={{ ...status({ kind: "connected" }), unconfirmed: "the check timed out" }}
         onReconnect={async () => {}}
         onVerifyIdentity={ignore}
         onEditHost={ignore}
@@ -402,10 +288,10 @@ describe("HostFixDialog", () => {
       />,
     );
     const dialog = view.getByRole("dialog", { name: "Connection: db" });
-    await expect.element(dialog.getByText("Running 0.1.22")).toBeVisible();
     await expect
-      .element(dialog.getByRole("button", { name: "Open updates" }))
-      .not.toBeInTheDocument();
+      .element(dialog.getByText("Could not be confirmed: the check timed out"))
+      .toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
   });
 
   it("shows the platform requirements in place, and edits the host from them", async () => {

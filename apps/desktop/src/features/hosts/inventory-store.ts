@@ -151,17 +151,13 @@ export function linkIsUp(link: LinkView | undefined): boolean {
 
 /**
  * The link state a scan is confirmed on: the connection kind, with Connected
- * split by whether the host state read. A scan made before the state became
- * unreadable is not confirmed after it, and the reverse.
+ * split by whether the sign-in is confirmed. A scan made before it became
+ * unconfirmed is not confirmed after it, and the reverse.
  */
 function linkStateOf(link: LinkView): string {
   if (link.kind === "removed") return "removed";
-  const { connection, freshness, runtime } = link;
-  return connection.kind === "connected" &&
-    freshness.kind !== "live" &&
-    runtime.kind === "checkFailed"
-    ? "stateUnavailable"
-    : connection.kind;
+  const { connection, unconfirmed } = link;
+  return unconfirmed === null ? connection.kind : "unconfirmed";
 }
 
 /** Why Rescan sessions is off, or `undefined` when it can run. */

@@ -12,7 +12,7 @@ import {
   connectionDetail,
   connectionOf,
   observedAt,
-  runtimeIssue,
+  unconfirmedText,
 } from "@/features/hosts/host-status.ts";
 import { sizeText } from "@/features/files/transfer-text.ts";
 import type {
@@ -793,8 +793,10 @@ function cachedConnectionText(link: Extract<TerminalStatus, { kind: "cached" }>[
   if (link?.kind === "removed") return "The saved host was removed.";
   if (link?.kind !== "status") return "The previous connection was lost.";
   if (link.connection.kind === "connected") {
-    const issue = runtimeIssue(link.runtime);
-    return issue ? sentence(issue) : "The previous session has not been verified.";
+    const unconfirmed = unconfirmedText(link);
+    return unconfirmed
+      ? sentence(`Sign-in: ${unconfirmed}`)
+      : "The previous session has not been verified.";
   }
   if (link.connection.kind === "disabled") return "This host is disabled.";
   return sentence(connectionDetail(link.connection));
