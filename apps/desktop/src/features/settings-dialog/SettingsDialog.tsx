@@ -255,6 +255,7 @@ export function SettingsDialog({
   const [query, setQuery] = useState("");
   const [highlightDraft, setHighlightDraft] = useState<HighlightDraft>();
   const highlightDirty = hasHighlightEdits(highlightDraft);
+  const [highlightsOpen, setHighlightsOpen] = useState(false);
   const [loaded, setLoaded] = useState<{ host: string | undefined; list: SettingView[] }>();
   const [failed, setFailed] = useState<{ host: string | undefined; why: string }>();
   const [pending, setPending] = useState<Record<string, Pend>>({});
@@ -1168,7 +1169,12 @@ export function SettingsDialog({
         )}
         {group === "agents" && listed.length > 0 && fold}
         {group === "notifications" && historyShell?.triggers && (
-          <details className="tm-set-fold" key={askKey} open={highlightDirty || undefined}>
+          <details
+            className="tm-set-fold"
+            key={askKey}
+            open={highlightsOpen || highlightDirty}
+            onToggle={(e) => setHighlightsOpen(e.currentTarget.open)}
+          >
             <summary>Highlights</summary>
             <HighlightSettings
               key={hostId ?? ""}

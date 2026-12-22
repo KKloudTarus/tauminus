@@ -1124,11 +1124,9 @@ function HostSidebar({
             className={SIDEBAR_ROW}
             icon={<Preferences />}
             {...(reason ? { disabled: true, reason } : {})}
-            {...(settingsChord && {
-              kbd: displayChord(settingsChord, shell.platform),
-              // The row hides its key; the tooltip shows it, as the rail's does.
-              "data-tip": "Settings",
-            })}
+            // The row hides its key; the tooltip shows it, as the rail's does.
+            data-tip="Settings"
+            {...(settingsChord && { kbd: displayChord(settingsChord, shell.platform) })}
             onClick={() => {
               shell.commands.run("app.settings");
               // A sheet covers the dialog's opener, so opening Settings puts it away.

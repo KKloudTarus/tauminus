@@ -1133,7 +1133,8 @@ function HostRow({
             data-tip="Production host"
             aria-label="Production host"
           >
-            <Warning size={12} aria-hidden="true" />
+            {/* On the narrowest touch row the icon would push the tag under the row's buttons. */}
+            <Warning size={12} aria-hidden="true" className="pointer-coarse:hidden" />
             prod
           </span>
         )}
