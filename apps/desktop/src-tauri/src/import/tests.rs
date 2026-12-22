@@ -249,3 +249,25 @@ async fn a_read_within_the_deadline_imports_its_hosts() {
     assert_eq!(book_in(&dir).await.snapshot().await.hosts().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_picked_key_under_home_reads_as_the_form_writes_it() {
+    let home = Path::new("/Users/ana");
+    assert_eq!(
+        home_relative(Path::new("/Users/ana/.ssh/id_ed25519"), Some(home)),
+        "~/.ssh/id_ed25519"
+    );
+    // Outside home, or with no home known, the path stays as picked.
+    assert_eq!(
+        home_relative(Path::new("/Volumes/keys/ops"), Some(home)),
+        "/Volumes/keys/ops"
+    );
+    assert_eq!(
+        home_relative(Path::new("/Users/ana2/k"), Some(home)),
+        "/Users/ana2/k"
+    );
+    assert_eq!(
+        home_relative(Path::new("/Users/ana/k"), None),
+        "/Users/ana/k"
+    );
+}

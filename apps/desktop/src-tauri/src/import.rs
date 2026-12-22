@@ -87,6 +87,49 @@ pub(crate) async fn hosts_import_from<R: tauri::Runtime>(
         .map(Some)
 }
 
+/// A private key file the user picks for a host, opened in `~/.ssh` when it
+/// exists. A path under the home folder comes back as `~/…`, as the host
+/// form writes it; `None` when the dialog is cancelled.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn key_file_pick<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    choosing: State<'_, Choosing>,
+    home: State<'_, Home>,
+) -> Result<Option<String>, CommandError> {
+    if choosing.0.swap(true, Ordering::AcqRel) {
+        return Err(CommandError::new(
+            ErrorCode::NotAllowed,
+            "a file dialog is open already",
+        ));
+    }
+    let home = home.0.clone();
+    let start = home.as_ref().map(|h| h.join(".ssh")).filter(|d| d.is_dir());
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let dialog = app.dialog().file().set_title("Choose a private key file");
+        match start {
+            Some(dir) => dialog.set_directory(dir),
+            None => dialog,
+        }
+        .blocking_pick_file()
+    })
+    .await;
+    choosing.0.store(false, Ordering::Release);
+    let picked = picked
+        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
+        .and_then(|path| path.into_path().ok());
+    Ok(picked.map(|path| home_relative(&path, home.as_deref())))
+}
+
+/// `path` as `~/…` when it is under `home`, else as it is.
+fn home_relative(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
 /// Reads the hosts with `reading`, then imports them, both by `deadline`.
 /// A read still running then fails the import with nothing saved; its
 /// blocking thread, which cannot be stopped, finishes on its own and its

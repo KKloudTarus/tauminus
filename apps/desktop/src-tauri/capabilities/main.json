@@ -179,6 +179,7 @@
     "allow-ssh-config-preview",
     "allow-hosts-import-ssh-config-chosen",
     "allow-hosts-import-from",
+    "allow-key-file-pick",
     "allow-csv-preview",
     "allow-moba-preview",
     "allow-putty-preview",

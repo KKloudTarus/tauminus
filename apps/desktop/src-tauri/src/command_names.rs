@@ -191,6 +191,7 @@ const COMMANDS: &[&str] = &[
     "ssh_config_preview",
     "hosts_import_ssh_config_chosen",
     "hosts_import_from",
+    "key_file_pick",
     "csv_preview",
     "moba_preview",
     "putty_preview",

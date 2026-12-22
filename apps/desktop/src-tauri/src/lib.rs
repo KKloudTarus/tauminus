@@ -271,6 +271,7 @@ macro_rules! registered_commands {
             config_import::ssh_config_preview,
             config_import::hosts_import_ssh_config_chosen::<tauri::Wry>,
             import::hosts_import_from::<tauri::Wry>,
+            import::key_file_pick::<tauri::Wry>,
             import::csv_preview::csv_preview::<tauri::Wry>,
             import::csv_preview::moba_preview::<tauri::Wry>,
             import::csv_preview::putty_preview,

@@ -706,6 +706,12 @@ export const commands = {
 	 */
 	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_from", { kind })),
+	/**
+	 *  A private key file the user picks for a host, opened in `~/.ssh` when it
+	 *  exists. A path under the home folder comes back as `~/…`, as the host
+	 *  form writes it; `None` when the dialog is cancelled.
+	 */
+	keyFilePick: () => typedError<string | null, CommandError>(__TAURI_INVOKE("key_file_pick")),
 	csvPreview: () => typedError<{
 	previewId: number,
 	columns: CsvColumn[],
