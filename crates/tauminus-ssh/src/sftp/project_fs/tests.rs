@@ -195,6 +195,11 @@ async fn linux_shell_fallback_reads_the_same_verdicts_without_python() {
         .await
         .is_err()
     {
+        // CI installs acl, so a green run there shows these assertions ran.
+        assert!(
+            std::env::var_os("TAUMINUS_REQUIRE_ACL").is_none(),
+            "getfacl is required"
+        );
         eprintln!("skipped: getfacl is not installed");
         return;
     }
@@ -260,7 +265,12 @@ async fn linux_shell_fallback_reads_the_same_verdicts_without_python() {
         .arg(&parent)
         .output()
         .await;
-    if set.is_ok_and(|output| output.status.success()) {
+    let set = set.is_ok_and(|output| output.status.success());
+    assert!(
+        set || std::env::var_os("TAUMINUS_REQUIRE_ACL").is_none(),
+        "setfacl failed"
+    );
+    if set {
         assert_eq!(
             verdict(&probe(&["linux", "parent", &parent_hex])).await,
             "ERR_HAS_ACL"
@@ -297,7 +307,7 @@ fn the_shell_fallback_reaches_sh_unchanged_from_any_login_shell() {
 
 #[tokio::test]
 async fn a_host_without_python3_or_getfacl_says_how_to_save() {
-    use super::stage_privacy::NO_ACL_TOOL;
+    use super::stage_privacy::{RemoteOs, no_acl_tool};
     let exec = ScriptedExec::new([
         (Probe::Os, Ok(os_capture("Darwin"))),
         (Probe::Parent, Ok(acl_capture("ERR_NO_TOOL"))),
@@ -308,10 +318,21 @@ async fn a_host_without_python3_or_getfacl_says_how_to_save() {
         .await;
     assert!(
         matches!(&write, Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
-        if reason == NO_ACL_TOOL),
+        if reason == no_acl_tool(RemoteOs::Darwin)),
         "{write:?}"
     );
     assert_eq!(exec.remaining(), 0);
+    // macOS has no getfacl answer and Save as runs the same check.
+    let mac = no_acl_tool(RemoteOs::Darwin);
+    assert!(
+        !mac.contains("getfacl") && !mac.contains("Save as"),
+        "{mac}"
+    );
+    let linux = no_acl_tool(RemoteOs::Linux);
+    assert!(
+        linux.contains("getfacl") && linux.contains("/usr/bin or /bin"),
+        "{linux}"
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -15,8 +15,19 @@ use crate::connection::{Connection, ExecCapture};
 pub(super) const REMOTE_OS_COMMAND: &str = r#"sh -c 'printf "%s\n" "__TAUMINUS_OS_BEGIN__"; PATH=/usr/bin:/bin uname -s; rc=$?; printf "%s\n" "__TAUMINUS_OS_END__"; exit "$rc"'"#;
 pub(super) const ACL_SCRIPT: &str = include_str!("stage_acl.py");
 /// Why a save stops on a host that cannot check a folder's access control
-/// lists, and what the user can do about it.
-pub(super) const NO_ACL_TOOL: &str = "the host has neither python3 nor getfacl to confirm that new files in this folder stay private. Install either one, or use Save as";
+/// lists, and what the user can do about it. The probe looks only in
+/// `/usr/bin` and `/bin`. On macOS only `python3` can answer, and Save as
+/// runs the same check, so it is not offered there.
+pub(super) const fn no_acl_tool(os: RemoteOs) -> &'static str {
+    match os {
+        RemoteOs::Linux => {
+            "the host has neither python3 nor getfacl in /usr/bin or /bin to confirm that new files in this folder stay private. Install either one there, or use Save as"
+        }
+        RemoteOs::Darwin => {
+            "the host has no python3 in /usr/bin or /bin to confirm that new files in this folder stay private. Install it there"
+        }
+    }
+}
 
 pub(crate) trait StageExec: Send + Sync {
     fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>>;
@@ -190,7 +201,7 @@ impl StagePrivacy {
                         "remote parent directory has an inheritable access control list that can expose staged files",
                     ));
                 }
-                Ok("ERR_NO_TOOL") => return Err(cannot_replace(path, NO_ACL_TOOL)),
+                Ok("ERR_NO_TOOL") => return Err(cannot_replace(path, no_acl_tool(os))),
                 _ => {
                     return Err(cannot_replace(
                         path,
@@ -222,7 +233,7 @@ impl StagePrivacy {
                 path,
                 "remote staged file changed during privacy verification",
             )),
-            Ok("ERR_NO_TOOL") => Err(cannot_replace(path, NO_ACL_TOOL)),
+            Ok("ERR_NO_TOOL") => Err(cannot_replace(path, no_acl_tool(os))),
             _ => Err(cannot_replace(
                 path,
                 "cannot verify remote staged file access control list",
@@ -272,20 +283,28 @@ pub(super) const SHELL_ACL_FALLBACK: &str = concat!(
     r#"o=; while [ -n "$h" ]; do b=${h%"${h#??}"}; h=${h#??}; o="$o$(printf "\134%03o" "$((0x$b))")"; done; "#,
     // The trailing x keeps a path's final newlines from `$(...)`.
     r#"p=$(printf "$o"; printf x); p=${p%x}; "#,
+    // The path is opened once, as `O_NOFOLLOW` opens it in Python, and every
+    // later read goes through that descriptor: the mode, the nonce and the
+    // ACL all come from one file, however the path changes meanwhile (ADR
+    // 0041). The path must still name the opened file and not be a link.
+    r#"f=/proc/self/fd/3; "#,
+    r#"if [ -L "$p" ]; then if [ "$action" = parent ]; then v=ERR_MISMATCH; fi; "#,
+    // Only a file or a folder is opened, so a FIFO swapped in cannot block
+    // the read, and `command` keeps a failed open from ending the shell.
+    r#"elif { [ -f "$p" ] || [ -d "$p" ]; } && command exec 3<"$p" 2>/dev/null; then "#,
+    r#"if [ -e "$f" ] && [ "$(stat -c %d:%i "$p" 2>/dev/null)" = "$(stat -L -c %d:%i "$f" 2>/dev/null)" ]; then "#,
     r#"if [ "$action" = parent ]; then "#,
-    r#"if [ -L "$p" ]; then v=ERR_MISMATCH; "#,
-    r#"elif [ -d "$p" ]; then "#,
-    r#"if a=$(getfacl -P -c -d "$p" 2>/dev/null); then "#,
-    r#"if [ -z "$(printf %s "$a" | tr -d "[:space:]")" ]; then v=OK_ABSENT; else v=ERR_HAS_ACL; fi; fi; "#,
-    "else v=ERR_MISMATCH; fi; ",
-    // A link or a missing stage is a failed lookup, as `O_NOFOLLOW` makes it in Python.
-    r#"elif [ -L "$p" ]; then v=ERR_LOOKUP; "#,
-    r#"elif [ -f "$p" ]; then "#,
-    r#"if [ "$(stat -c %a:%s "$p" 2>/dev/null)" = "600:$((${#nonce} / 2))" ] && [ "$(od -An -v -tx1 "$p" | tr -d " \n")" = "$nonce" ]; then "#,
-    r#"if a=$(getfacl -P -c "$p" 2>/dev/null); then "#,
-    r#"if printf "%s\n" "$a" | grep -v "^[[:space:]]*$" | grep -Eqv "^(user|group|other)::"; then v=ERR_HAS_ACL; else v=OK_ABSENT; fi; fi; "#,
-    "else v=ERR_MISMATCH; fi; ",
-    "fi; ",
+    r#"if [ -d "$f" ]; then a=$(getfacl -c "$f" 2>/dev/null) && v=ACL; else v=ERR_MISMATCH; fi; "#,
+    r#"elif [ -f "$f" ] && [ "$(stat -L -c %a:%s "$f" 2>/dev/null)" = "600:$((${#nonce} / 2))" ] && [ "$(od -An -v -tx1 <&3 | tr -d " \n")" = "$nonce" ]; then "#,
+    r#"a=$(getfacl -c "$f" 2>/dev/null) && v=ACL; "#,
+    r#"else v=ERR_MISMATCH; fi; "#,
+    "fi; exec 3<&-; fi; ",
+    // Only positive evidence is "no ACL": the listing must hold the owner's
+    // `user::` entry. A folder refuses any default entry, which new files
+    // inherit; the stage refuses any entry beyond its three mode bits.
+    r#"if [ "$v" = ACL ]; then v=ERR_LOOKUP; u=; x=; n=$(printf "\nx"); n=${n%x}; set -f; IFS=$n; "#,
+    r#"for l in $a; do case $l in user::*) u=1 ;; group::*|other::*) ;; default:*) x=1 ;; *) [ "$action" = parent ] || x=1 ;; esac; done; "#,
+    r#"unset IFS; if [ -n "$x" ]; then v=ERR_HAS_ACL; elif [ -n "$u" ]; then v=OK_ABSENT; fi; fi; "#,
     "else v=ERR_NO_TOOL; fi; ",
     r#"printf "%s\n" __TAUMINUS_PROBE_BEGIN__ "$v" __TAUMINUS_PROBE_END__"#,
 );
