@@ -127,6 +127,7 @@ use crate::ports::{
     UnsupportedReason,
 };
 
+pub mod engine;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
 #[cfg(test)]

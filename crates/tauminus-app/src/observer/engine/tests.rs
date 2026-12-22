@@ -1,0 +1,588 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashMap;
+
+use tauminus_domain::{HostRef, SessionId};
+
+use super::*;
+use crate::observer::fake::{identity, in_pane, local};
+use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode, PaneAttach};
+use crate::ports::{CliId, ObserverCapability, ReadFailure, Unavailable};
+
+const CLAUDE: u32 = 10;
+const CODEX: u32 = 20;
+
+fn sid(n: u64) -> SessionId {
+    SessionId::new(n)
+}
+
+fn agent(cli: &str, pid: u32) -> ForegroundRead {
+    ForegroundRead::Candidate(Candidate {
+        cli: CliId::new(cli).unwrap(),
+        process: identity(pid),
+    })
+}
+
+/// What a read of a session's root finds at a time.
+type World = Box<dyn Fn(SessionId, u64) -> ForegroundRead>;
+
+/// A deterministic observer loop: evidence, reads with delays, exit waits.
+struct Sim {
+    hub: ObservationHub,
+    tracker: RunTracker,
+    world: World,
+    /// How long a read that starts at a time takes.
+    delay: Box<dyn Fn(u64) -> u64>,
+    in_flight: Vec<(u64, Probe, ForegroundRead)>,
+    watches: HashMap<SessionId, (RunGeneration, ProcessIdentity)>,
+    /// Reads made, by session and time.
+    reads: Vec<(SessionId, u64)>,
+    now: u64,
+}
+
+impl Sim {
+    fn new(world: World) -> Self {
+        let hub = ObservationHub::new(ObserverMode::Passive);
+        assert!(hub.register_backend(HostRef::Local, ObserverCapability::Supported));
+        Self {
+            hub,
+            tracker: RunTracker::new(),
+            world,
+            delay: Box::new(|_| 10),
+            in_flight: Vec::new(),
+            watches: HashMap::new(),
+            reads: Vec::new(),
+            now: 0,
+        }
+    }
+
+    fn attach(&mut self, attach: PaneAttach, interactive: bool) {
+        let session = attach.binding.session;
+        let root = attach.root.unwrap();
+        let DetectorClaim::Observer { generation } = self.hub.claim(attach) else {
+            panic!("not the observer's");
+        };
+        self.tracker.track(session, root, generation);
+        self.tracker
+            .evidence(session, Evidence::Attach { interactive }, self.now);
+    }
+
+    fn evidence(&mut self, session: u64, evidence: Evidence) {
+        self.tracker.evidence(sid(session), evidence, self.now);
+    }
+
+    fn act(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::WatchExit {
+                    session,
+                    generation,
+                    process,
+                } => {
+                    self.watches.insert(session, (generation, process));
+                }
+                Action::DropWatch { session } => {
+                    self.watches.remove(&session);
+                }
+            }
+        }
+    }
+
+    /// Advances the clock to `until`, a millisecond at a time.
+    fn run(&mut self, until: u64) {
+        while self.now < until {
+            self.now += 1;
+            let now = self.now;
+            let (done, rest): (Vec<_>, Vec<_>) =
+                self.in_flight.drain(..).partition(|(at, _, _)| *at <= now);
+            self.in_flight = rest;
+            for (_, probe, read) in done {
+                let tracker = &mut self.tracker;
+                let actions = self.hub.batch(|b| tracker.apply(b, probe, read, now));
+                self.act(actions);
+            }
+            for probe in self.tracker.due(now) {
+                let read = (self.world)(probe.session, now);
+                self.reads.push((probe.session, now));
+                self.in_flight.push((now + (self.delay)(now), probe, read));
+            }
+        }
+    }
+
+    /// The process exits; its wait fires if one is registered.
+    fn exit(&mut self, session: u64, pid: u32) {
+        let Some(&(generation, process)) = self.watches.get(&sid(session)) else {
+            return;
+        };
+        if process != identity(pid) {
+            return;
+        }
+        let tracker = &mut self.tracker;
+        let actions = self
+            .hub
+            .batch(|b| tracker.exited(b, sid(session), generation, process));
+        self.act(actions);
+    }
+
+    /// The agent the pane shows, and whether it is stale.
+    fn shown(&self, session: u64) -> Option<(String, bool)> {
+        self.hub
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session == sid(session))
+            .map(|row| (row.status.cli.as_str().to_owned(), row.status.stale))
+    }
+
+    fn agent(&self, session: u64) -> Option<String> {
+        self.shown(session).map(|(cli, _)| cli)
+    }
+}
+
+/// A shell that runs `cli` as `pid` from `from` on, idle before.
+fn starts(cli: &'static str, pid: u32, from: u64) -> World {
+    Box::new(move |_, at| {
+        if at >= from {
+            agent(cli, pid)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    })
+}
+
+#[test]
+fn a_slow_start_binds_after_an_idle_first_read() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 1200));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(1000);
+    assert_eq!(sim.agent(1), None);
+    sim.run(4000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    // Bound: reading stops, and the exit wait is registered.
+    let reads = sim.reads.len();
+    sim.run(9000);
+    assert_eq!(sim.reads.len(), reads);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+}
+
+#[test]
+fn the_window_reads_at_the_planned_probes_and_then_stops() {
+    let mut sim = Sim::new(Box::new(|_, _| ForegroundRead::NoForeground));
+    sim.attach(local(1), false);
+    sim.run(5000);
+    let reads: Vec<u64> = sim.reads.iter().map(|(_, at)| *at).collect();
+    // Coalescing takes each read up to COALESCE_MS early.
+    assert_eq!(reads, [100, 500, 1250, 1950]);
+    assert!(!sim.tracker.reading(sid(1)));
+    // An idle prompt is never polled.
+    sim.run(20_000);
+    assert_eq!(sim.reads.len(), 4);
+}
+
+#[test]
+fn an_identity_read_once_or_without_interactive_evidence_never_binds() {
+    // Seen once: the confirmation finds the shell idle again.
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if (200..400).contains(&at) {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(5000);
+    assert_eq!(sim.agent(1), None);
+
+    // Seen throughout, with only inherited modes: no interactive evidence.
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: false });
+    sim.run(5000);
+    assert_eq!(sim.agent(1), None);
+    // A fresh mode edge later supplies it.
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(6000);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+}
+
+#[test]
+fn the_two_samples_are_at_least_300_ms_apart() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    // The mode edge read at ~150 ms and the confirmation 350 ms later.
+    sim.run(400);
+    assert_eq!(sim.agent(1), None);
+    sim.run(700);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+}
+
+#[test]
+fn attach_binds_on_trusted_mode_state_and_a_verified_identity() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), false);
+    sim.run(9000);
+    assert_eq!(sim.agent(1), None);
+}
+
+#[test]
+fn a_failed_read_keeps_the_run_stale_retries_and_comes_back_fresh() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if (3500..4500).contains(&at) {
+            ForegroundRead::Failed(ReadFailure::Snapshot)
+        } else {
+            agent("claude-code", CLAUDE)
+        }
+    }));
+    sim.attach(local(1), true);
+    sim.run(3400);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    // A Boundary asks for a read while the run is in front.
+    sim.evidence(1, Evidence::Boundary);
+    sim.run(4300);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
+    sim.run(9000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+}
+
+#[test]
+fn failures_retry_at_250_1000_and_3000_ms_then_wait_for_evidence() {
+    let mut sim = Sim::new(Box::new(|_, _| {
+        ForegroundRead::Unavailable(Unavailable::AccessDenied)
+    }));
+    sim.attach(local(1), false);
+    sim.run(20_000);
+    let reads: Vec<u64> = sim.reads.iter().map(|(_, at)| *at).collect();
+    // The window's four probes, and a retry 250, 1000 and 3000 ms after the
+    // first three failures. The 1000 ms retry (at 1310) rides with the
+    // probe at 1300; after three, only fresh evidence reads again.
+    assert_eq!(reads, [100, 310, 500, 1250, 1950, 3460]);
+    sim.run(40_000);
+    assert_eq!(sim.reads.len(), 6);
+}
+
+#[test]
+fn a_read_that_resolves_after_a_reset_changes_nothing() {
+    let mut sim = Sim::new(starts("codex", CODEX, 300));
+    sim.delay = Box::new(|at| if (850..1050).contains(&at) { 1000 } else { 10 });
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(1500);
+    // The session ends: the attach path ends it in the hub, and the
+    // tracker forgets it.
+    sim.hub.batch(|b| b.end(sid(1)));
+    let actions = sim.tracker.forget(sid(1));
+    sim.act(actions);
+    sim.run(6000);
+    assert_eq!(sim.hub.snapshot().rows, []);
+}
+
+#[test]
+fn a_slow_read_of_a_replaced_session_never_shows_its_agent() {
+    // The old shell runs Claude; the new one starts Codex at 2800 ms.
+    let mut sim = Sim::new(Box::new(|session, at| {
+        if session == sid(1) {
+            if at >= 200 {
+                agent("claude-code", CLAUDE)
+            } else {
+                ForegroundRead::NoForeground
+            }
+        } else if at >= 2800 {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.delay = Box::new(|at| if (550..950).contains(&at) { 1600 } else { 10 });
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(1000);
+    // Replacement: a new session and shell take the pane.
+    sim.hub.batch(|b| b.end(sid(1)));
+    let actions = sim.tracker.forget(sid(1));
+    sim.act(actions);
+    sim.attach(local(2), false);
+    sim.run(1200);
+    sim.evidence(2, Evidence::Submit);
+    sim.run(2300);
+    assert_eq!(sim.hub.snapshot().rows, []);
+    sim.run(2600);
+    assert_eq!(sim.hub.snapshot().rows, []);
+    sim.evidence(2, Evidence::ModeEdge { fresh: true });
+    sim.run(6000);
+    assert_eq!(sim.agent(2).as_deref(), Some("codex"));
+    assert_eq!(sim.agent(1), None);
+}
+
+#[test]
+fn a_reconnect_keeps_the_run_stale_until_a_read_verifies_it() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(in_pane(1, 7), true);
+    sim.run(1900);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    // The link drops: the end path marks the run stale and holds the claim.
+    let generation = sim.tracker.generation(sid(1)).unwrap();
+    sim.hub.batch(|b| b.mark_stale(sid(1), generation)).unwrap();
+    sim.run(4000);
+    let rebound = sim.hub.batch(|b| b.rebind(sid(1), in_pane(2, 7))).unwrap();
+    let now = sim.now;
+    let actions = sim
+        .tracker
+        .rebind(sid(1), sid(2), ProbeRoot::new(2), rebound, true, now);
+    sim.act(actions);
+    assert_eq!(sim.shown(2), Some(("claude-code".into(), true)));
+    sim.run(7100);
+    assert_eq!(sim.shown(2), Some(("claude-code".into(), false)));
+    assert_eq!(sim.watches[&sid(2)], (rebound, identity(CLAUDE)));
+}
+
+#[test]
+fn a_to_b_in_one_shell_replaces_the_run_through_its_exit() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        200..5000 => agent("claude-code", CLAUDE),
+        10_300.. => agent("codex", CODEX),
+        _ => ForegroundRead::NoForeground,
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(4000);
+    let first = sim.hub.snapshot().rows[0].id;
+    sim.run(5000);
+    sim.exit(1, CLAUDE);
+    sim.run(8100);
+    assert_eq!(sim.agent(1), None);
+    sim.run(9000);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(12_100);
+    let rows = sim.hub.snapshot().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status.cli.as_str(), "codex");
+    assert_ne!(rows[0].id, first);
+}
+
+#[test]
+fn another_identity_in_front_ends_the_run_and_binds_the_new_one() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 3000 {
+            agent("claude-code", CLAUDE)
+        } else {
+            agent("codex", CODEX)
+        }
+    }));
+    sim.attach(local(1), true);
+    sim.run(2500);
+    assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+    // The exit wait was lost; a read on new evidence finds another process.
+    sim.watches.clear();
+    sim.run(3100);
+    sim.evidence(1, Evidence::Boundary);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(6000);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+}
+
+#[test]
+fn a_stopped_job_stays_stale_and_fg_verifies_the_same_run() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        3000..6000 => ForegroundRead::Unavailable(Unavailable::Suspended),
+        _ => agent("claude-code", CLAUDE),
+    }));
+    sim.attach(local(1), true);
+    sim.run(2900);
+    let id = sim.hub.snapshot().rows[0].id;
+    // Ctrl+Z, then the shell prompt prints its boundary.
+    sim.evidence(1, Evidence::Boundary);
+    sim.run(5900);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
+    // fg and Enter: the stale run is checked again.
+    sim.run(6000);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(9000);
+    let rows = sim.hub.snapshot().rows;
+    assert_eq!((rows[0].id, rows[0].status.stale), (id, false));
+}
+
+#[test]
+fn a_verified_prompt_return_ends_the_run() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 3000 {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.attach(local(1), true);
+    sim.run(2500);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+    sim.run(3100);
+    sim.evidence(1, Evidence::Boundary);
+    sim.run(4000);
+    assert_eq!(sim.agent(1), None);
+    assert!(sim.watches.is_empty());
+}
+
+#[test]
+fn enter_in_a_tui_neither_reads_nor_restarts_the_window() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    let reads = sim.reads.len();
+    for _ in 0..50 {
+        sim.evidence(1, Evidence::Submit);
+        sim.evidence(1, Evidence::ModeEdge { fresh: true });
+        let next = sim.now + 7;
+        sim.run(next);
+    }
+    sim.run(9000);
+    assert_eq!(sim.reads.len(), reads);
+}
+
+#[test]
+fn a_burst_of_submits_before_binding_keeps_one_window() {
+    let mut sim = Sim::new(Box::new(|_, _| ForegroundRead::NoForeground));
+    sim.attach(local(1), false);
+    sim.run(3000);
+    for _ in 0..40 {
+        sim.evidence(1, Evidence::Submit);
+        let next = sim.now + 20;
+        sim.run(next);
+    }
+    sim.run(10_000);
+    // One window from the first submit at 3000 ms: four reads.
+    assert_eq!(sim.reads.len(), 8);
+}
+
+#[test]
+fn the_same_cli_in_two_panes_makes_two_runs_read_in_one_batch() {
+    let mut sim = Sim::new(Box::new(|session, _| {
+        if session == sid(1) {
+            agent("codex", CODEX)
+        } else {
+            agent("codex", CODEX + 1)
+        }
+    }));
+    sim.attach(local(1), true);
+    sim.attach(local(2), true);
+    sim.run(3000);
+    let rows = sim.hub.snapshot().rows;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    // Both panes' reads left together each time.
+    let at = |s: u64| -> Vec<u64> {
+        sim.reads
+            .iter()
+            .filter(|(x, _)| *x == sid(s))
+            .map(|(_, t)| *t)
+            .collect()
+    };
+    assert_eq!(at(1), at(2));
+}
+
+#[test]
+fn a_stale_exit_callback_or_watch_failure_changes_nothing() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    let old = sim.tracker.generation(sid(1)).unwrap();
+    // A reset moves the pane on; the run is gone.
+    let next = sim.hub.batch(|b| b.advance(sid(1), old)).unwrap();
+    sim.tracker.panes.get_mut(&sid(1)).unwrap().advance(next);
+    let tracker = &mut sim.tracker;
+    let late = sim
+        .hub
+        .batch(|b| tracker.exited(b, sid(1), old, identity(CODEX)));
+    assert_eq!(late, []);
+    let tracker = &mut sim.tracker;
+    let failed = sim.hub.batch(|b| {
+        tracker.watch_failed(
+            b,
+            sid(1),
+            old,
+            identity(CODEX),
+            ExitWatchError::Failed(ReadFailure::Identity),
+            3000,
+        )
+    });
+    assert_eq!(failed, []);
+    assert_eq!(sim.tracker.generation(sid(1)), Some(next));
+}
+
+#[test]
+fn a_gone_process_at_registration_is_a_verified_exit() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    let generation = sim.tracker.generation(sid(1)).unwrap();
+    let tracker = &mut sim.tracker;
+    let actions = sim.hub.batch(|b| {
+        tracker.watch_failed(
+            b,
+            sid(1),
+            generation,
+            identity(CODEX),
+            ExitWatchError::Gone,
+            3000,
+        )
+    });
+    assert_eq!(actions, [Action::DropWatch { session: sid(1) }]);
+    assert_eq!(sim.hub.snapshot().rows, []);
+}
+
+#[test]
+fn a_managed_takeover_stops_all_work_for_the_pane() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    sim.hub.batch(|b| b.mark_managed(sid(1)));
+    let actions = sim.tracker.forget(sid(1));
+    assert_eq!(actions, [Action::DropWatch { session: sid(1) }]);
+    sim.act(actions);
+    let reads = sim.reads.len();
+    sim.tracker.evidence(sid(1), Evidence::Submit, 3001);
+    sim.run(9000);
+    assert_eq!((sim.reads.len(), sim.hub.snapshot().rows.len()), (reads, 0));
+}
+
+#[test]
+fn switching_off_drops_every_wait_and_leaves_no_work() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), true);
+    sim.attach(local(2), true);
+    sim.run(3000);
+    let mut dropped = sim.tracker.shutdown();
+    dropped.sort_by_key(|a| match a {
+        Action::DropWatch { session } | Action::WatchExit { session, .. } => session.get(),
+    });
+    assert_eq!(
+        dropped,
+        [
+            Action::DropWatch { session: sid(1) },
+            Action::DropWatch { session: sid(2) }
+        ]
+    );
+    assert_eq!(sim.tracker.next_due(), None);
+}
