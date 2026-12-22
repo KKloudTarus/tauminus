@@ -12,14 +12,15 @@
     reason = "AppKit through objc2, whose window handle is a raw pointer"
 )]
 
-use objc2_app_kit::{NSWindow, NSWindowButton};
+use objc2_app_kit::{NSWindow, NSWindowButton, NSWindowCollectionBehavior};
 use tauri::menu::{Menu, MenuBuilder, SubmenuBuilder};
 use tauri::{App, AppHandle, Manager, Runtime, WebviewWindow};
 
 /// The app menu: macOS's usual one without Close Window. With the system
 /// frame its Cmd+W would hide the window to the tray (the close request),
 /// where the frameless window never answered it. Edit stays, so copy, paste
-/// and undo keep their shortcuts in the page.
+/// and undo keep their shortcuts in the page. No Full Screen either: see
+/// [`hide_main_traffic_lights`].
 ///
 /// # Errors
 /// A menu item could not be built.
@@ -44,23 +45,40 @@ pub(crate) fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>>
         .paste()
         .select_all()
         .build()?;
-    let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
         .build()?;
     MenuBuilder::new(app)
-        .items(&[&name, &edit, &view, &window])
+        .items(&[&name, &edit, &window])
         .build()
 }
 
-/// Hides the main window's traffic lights once setup has built it. Only
-/// setup creates the main window (the tray and a second launch show it), and
-/// setup runs on the main thread `AppKit` needs.
+/// Hides the main window's traffic lights once setup has built it, and keeps
+/// it out of full screen. Hiding to the tray orders a full-screen window out
+/// without leaving its Space, which stays behind black. Only setup creates
+/// the main window (the tray and a second launch show it), and setup runs on
+/// the main thread `AppKit` needs.
 pub(crate) fn hide_main_traffic_lights<R: Runtime>(app: &App<R>) {
     if let Some(window) = app.get_webview_window("main") {
         hide_traffic_lights(&window);
+        no_full_screen(&window);
     }
+}
+
+/// Refuses native full screen, so a system shortcut such as Ctrl+Cmd+F
+/// leaves the window as it is.
+fn no_full_screen<R: Runtime>(window: &WebviewWindow<R>) {
+    let Ok(ns_window) = window.ns_window() else {
+        return;
+    };
+    // SAFETY: as in `hide_traffic_lights`: the live window, on the main thread.
+    let ns_window = unsafe { &*ns_window.cast::<NSWindow>() };
+    let behavior = ns_window.collectionBehavior();
+    ns_window.setCollectionBehavior(
+        (behavior - NSWindowCollectionBehavior::FullScreenPrimary)
+            | NSWindowCollectionBehavior::FullScreenNone,
+    );
 }
 
 /// Hides the traffic lights again on a resize, after which macOS can show them.
