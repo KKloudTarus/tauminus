@@ -1571,7 +1571,9 @@ async fn the_agent_reaches_the_server_only_when_forwarding_is_on() {
 }
 
 /// A real agent socket is forwarded to the terminal of a login, and an agent
-/// started on the same connection gets none.
+/// started for the same login gets none. sshd gives a socket to every channel
+/// of a connection once one channel asked for it, so agents run on the shared
+/// connection, where a request must have no effect.
 #[tokio::test]
 async fn a_plain_agent_gets_no_socket_from_a_login_that_forwards_one() {
     let Some(sshd_bin) = sshd_binary() else {
@@ -1596,23 +1598,32 @@ async fn a_plain_agent_gets_no_socket_from_a_login_that_forwards_one() {
     };
     let mut target = target(sshd.endpoint(), vec![], Route::Direct, options);
     target.session.forward_agent = true;
-    let connection = client
+    let mut terminal = client
         .connector
-        .connection(
-            &target,
-            prompter(&ScriptedPrompter::trust()),
-            Arc::default(),
-            false,
-        )
+        .connect(&target, SIZE(), prompter(&ScriptedPrompter::trust()))
         .await
         .unwrap();
-    let mut shell = connection
-        .open_shell(SIZE(), &target.session)
-        .await
-        .unwrap();
-    let (output, code) = run_shell(&mut shell, "ssh-add -l; exit $?\n").await;
+    let (output, code) = run_shell(&mut terminal, "ssh-add -l; exit $?\n").await;
     assert_eq!(code, Some(0), "{output}");
-    let fence = AdmissionFence::new(tokio::sync::watch::channel(0).1, Arc::default());
+    let login = Login::new(
+        HostId::parse("dev-box").unwrap(),
+        target,
+        None,
+        Arc::default(),
+    );
+    let connection = tauminus_app::Connections::new(Arc::new(client.connector.clone()))
+        .acquire(&login, prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    let mut asking = connection
+        .open_shell(SIZE(), &login.target.session)
+        .await
+        .unwrap();
+    let (output, code) = run_shell(&mut asking, "ssh-add -l; exit $?\n").await;
+    assert_eq!(code, Some(2), "{output}");
+    // The fence refuses once its sender is gone.
+    let (_decision, revision) = tokio::sync::watch::channel(0);
+    let fence = AdmissionFence::new(revision, Arc::default());
     let mut plain = connection
         .open_agent_pty(
             SIZE(),
