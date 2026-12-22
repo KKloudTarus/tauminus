@@ -260,6 +260,48 @@ fn a_native_claude_install_is_confirmed_by_its_version_check_or_version_resource
     }
 }
 
+/// The native installer's `~/.local/bin/claude` link leads to a release file
+/// named after its version: the vendor's own install, with that version.
+#[test]
+fn the_native_installers_release_link_is_a_vendor_install() {
+    let found = link(
+        "claude",
+        "/home/dev/.local/bin/claude",
+        "/home/dev/.local/share/claude/versions/2.1.355",
+        EntryKind::Native,
+    );
+    let installs = resolve(std::slice::from_ref(&found), &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::EntryPoint)
+    );
+    assert_eq!(installs[0].source, Fact::Known(InstallSource::Vendor));
+    assert_eq!(
+        installs[0].version,
+        versioned("2.1.355", VersionFrom::InstallPath)
+    );
+    // Run as a script, or named like no release, it is not that layout.
+    for (target, runner) in [
+        (
+            "/home/dev/.local/share/claude/versions/2.1.355",
+            EntryKind::Script,
+        ),
+        (
+            "/home/dev/.local/share/claude/versions/latest",
+            EntryKind::Native,
+        ),
+    ] {
+        let other = link("claude", "/home/dev/.local/bin/claude", target, runner);
+        assert_eq!(
+            resolve(&[other], &[], OsFamily::Posix)[0]
+                .identity
+                .product(),
+            None,
+            "{target}"
+        );
+    }
+}
+
 /// Two `PATH` entries that lead to the same file, and two that lead into
 /// the same package by different bins, are each one install.
 #[test]

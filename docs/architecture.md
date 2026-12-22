@@ -975,7 +975,8 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   they were. `agent_inventory::resolve` in the domain groups the paths by
   installation (npm package, Homebrew keg or cask, `WinGet` package, else
   file), keeps every path to one, and names a product only with evidence
-  beyond the name: a catalog entry point, a catalog install path, a version
+  beyond the name: a catalog entry point (the native Claude Code installer's
+  `versions/<version>` file among them), a catalog install path, a version
   resource, or this check's own explicit version banner for that path. The
   rest stay inconclusive with their candidates. Each install records its
   source when the metadata proves a catalog one, and its version with where

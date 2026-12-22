@@ -622,6 +622,12 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
     let goose = bins[3].join("goose");
     std::fs::write(&goose, b"\x7fELF not a real program").unwrap();
     std::fs::set_permissions(&goose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The native installer's link to its release file.
+    let release = root.join("home/.local/share/claude/versions/2.1.355");
+    std::fs::create_dir_all(release.parent().unwrap()).unwrap();
+    std::fs::write(&release, b"\x7fELF not a real program").unwrap();
+    std::fs::set_permissions(&release, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&release, bins[3].join("claude")).unwrap();
     let path = bins
         .iter()
         .map(|d| d.display().to_string())
@@ -676,6 +682,12 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
                 Some("1.0.30")
             ),
             (None, TargetState::Missing, 1, None),
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                1,
+                Some("2.1.355")
+            ),
             (None, TargetState::Itself, 1, None),
         ],
         "{installs:#?}"
@@ -684,6 +696,7 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
         installs[0].source,
         Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
     );
+    assert_eq!(installs[4].source, Fact::Known(InstallSource::Vendor));
     assert!(!mark.exists(), "an entry point was started");
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -170,7 +170,8 @@ impl Identity {
 pub enum VersionFrom {
     /// The `package.json` of the npm package that is the install source.
     PackageMetadata,
-    /// The Homebrew keg or cask directory that is the install source.
+    /// The Homebrew keg or cask directory, or the release directory of the
+    /// vendor's installer, that is the install source.
     InstallPath,
     /// The explicit version check of the product (its banner).
     VersionCommand,
@@ -345,7 +346,18 @@ fn identify<'a>(
     if let (Some(target), Some(runner)) = (target, best.runner) {
         let products: Vec<_> = crate::agent_product::by_entry_point(target, runner).collect();
         if let [product] = products[..] {
-            let (source, version) = npm_source(product, target, best.package.as_ref());
+            let released = product
+                .profile()
+                .entry_points
+                .known()
+                .unwrap_or_default()
+                .iter()
+                .filter(|entry| entry.kind == runner)
+                .find_map(|entry| entry.version(target));
+            let (source, version) = match released {
+                Some(release) => vendor_source(product, release),
+                None => npm_source(product, target, best.package.as_ref()),
+            };
             return (confirmed(product, Evidence::EntryPoint), source, version);
         }
     }
@@ -422,6 +434,28 @@ fn npm_source(
         ),
         _ => (Fact::Unknown, None),
     }
+}
+
+/// The source of a target in a versioned entry point: the product's own
+/// installer (where the catalog lists one), with the release the layout
+/// names as its version.
+fn vendor_source(product: AgentProduct, release: &str) -> (Fact<InstallSource>, Option<Versioned>) {
+    let vendor = product
+        .profile()
+        .installs
+        .iter()
+        .any(|install| install.source == InstallSource::Vendor);
+    (
+        if vendor {
+            Fact::Known(InstallSource::Vendor)
+        } else {
+            Fact::Unknown
+        },
+        Some(Versioned {
+            version: release.to_owned(),
+            from: VersionFrom::InstallPath,
+        }),
+    )
 }
 
 /// The npm package a path lies in: the components after its last
