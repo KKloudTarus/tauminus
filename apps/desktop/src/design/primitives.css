@@ -1206,13 +1206,10 @@
   .tm-sheet-left:not(.tm-sheet-navigation) {
     border-right: 1px solid var(--tm-line-strong);
   }
-  /* The sidebar sheet mirrors the Inspector's: clear of the window bar, its
-     inner corners rounded, and an inner edge so it reads apart from the work
-     area in a dark theme, where both share one fill. */
+  /* The sidebar sheet mirrors the Inspector's width and inner corners. It
+     stays borderless (#1034, #1036) and its content lines up with the dock. */
   .tm-sheet-left.tm-sheet-navigation {
     width: min(85%, clamp(272px, 36%, 340px));
-    padding-top: var(--tm-space-2);
-    border-right: 1px solid var(--tm-line);
     border-radius: 0 var(--tm-workspace-radius) var(--tm-workspace-radius) 0;
   }
   .tm-sheet-bottom {
@@ -1229,7 +1226,6 @@
   .tm-sheet-right.tm-sheet-navigation {
     width: min(85%, clamp(272px, 36%, 340px));
     padding-top: var(--tm-space-2);
-    border-left: 1px solid var(--tm-line);
     border-radius: var(--tm-workspace-radius) 0 0 var(--tm-workspace-radius);
   }
   .tm-sheet-right:not(.tm-sheet-navigation) {
