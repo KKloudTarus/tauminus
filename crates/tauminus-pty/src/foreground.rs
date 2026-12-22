@@ -15,49 +15,21 @@ use std::path::Path;
 #[cfg(any(windows, target_os = "linux", test))]
 use tauminus_app::ports::{Foreground, ForegroundAgent};
 
-/// The command names the badge recognizes. Each is a catalog alias of its
-/// product (`tauminus_domain::agent_product`); the catalog's other aliases,
-/// such as Cursor's generic `agent`, are not matched here.
-#[cfg(any(windows, target_os = "linux", test))]
-const COMMANDS: [(&str, ForegroundAgent); 8] = [
-    ("claude", ForegroundAgent::ClaudeCode),
-    ("codex", ForegroundAgent::Codex),
-    ("opencode", ForegroundAgent::OpenCode),
-    ("gemini", ForegroundAgent::GeminiCli),
-    ("hermes", ForegroundAgent::Hermes),
-    ("omp", ForegroundAgent::Omp),
-    ("pi", ForegroundAgent::Pi),
-    ("cursor-agent", ForegroundAgent::Cursor),
-];
-
 #[cfg(any(windows, target_os = "linux", test))]
 fn agent(name: &str) -> Option<ForegroundAgent> {
-    COMMANDS
-        .into_iter()
-        .find_map(|(command, agent)| (command == name).then_some(agent))
+    use ForegroundAgent::{ClaudeCode, Codex, Cursor, GeminiCli, Hermes, Omp, OpenCode, Pi};
+    Some(match name {
+        "claude" => ClaudeCode,
+        "codex" => Codex,
+        "opencode" => OpenCode,
+        "gemini" => GeminiCli,
+        "hermes" => Hermes,
+        "omp" => Omp,
+        "pi" => Pi,
+        "cursor-agent" => Cursor,
+        _ => return None,
+    })
 }
-
-/// The same Node package entry points used by host installation inventory.
-/// Each is a catalog entry point of its product.
-#[cfg(any(target_os = "linux", test))]
-const NODE_ENTRY_POINTS: [(&str, ForegroundAgent); 4] = [
-    (
-        "node_modules/@anthropic-ai/claude-code/cli.js",
-        ForegroundAgent::ClaudeCode,
-    ),
-    (
-        "node_modules/@openai/codex/bin/codex.js",
-        ForegroundAgent::Codex,
-    ),
-    (
-        "node_modules/opencode-ai/bin/opencode",
-        ForegroundAgent::OpenCode,
-    ),
-    (
-        "node_modules/@google/gemini-cli/dist/index.js",
-        ForegroundAgent::GeminiCli,
-    ),
-];
 
 #[cfg(windows)]
 pub(crate) fn below(shell: u32) -> Foreground {
@@ -115,17 +87,35 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
         path.ends_with("bin/hermes")
             .then_some(ForegroundAgent::Hermes)
     } else {
-        NODE_ENTRY_POINTS
-            .into_iter()
-            .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
-            .or_else(|| {
-                let parent = path.parent()?;
-                if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
-                    return None;
-                }
-                let id = agent(path.file_name()?.to_str()?)?;
-                (id != ForegroundAgent::Hermes).then_some(id)
-            })
+        // The same Node package entry points used by host installation inventory.
+        [
+            (
+                "node_modules/@anthropic-ai/claude-code/cli.js",
+                ForegroundAgent::ClaudeCode,
+            ),
+            (
+                "node_modules/@openai/codex/bin/codex.js",
+                ForegroundAgent::Codex,
+            ),
+            (
+                "node_modules/opencode-ai/bin/opencode",
+                ForegroundAgent::OpenCode,
+            ),
+            (
+                "node_modules/@google/gemini-cli/dist/index.js",
+                ForegroundAgent::GeminiCli,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
+        .or_else(|| {
+            let parent = path.parent()?;
+            if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
+                return None;
+            }
+            let id = agent(path.file_name()?.to_str()?)?;
+            (id != ForegroundAgent::Hermes).then_some(id)
+        })
     };
     found.map_or(Foreground::Running, Foreground::Agent)
 }
@@ -220,28 +210,45 @@ mod tests {
             .collect()
     }
 
-    /// Detection keys off the product catalog: every name and entry point
-    /// recognized here is one the catalog registers for the same product.
+    /// Every name and Node entry point recognized here is catalog evidence
+    /// for the same product (`tauminus_domain::agent_product`).
     #[test]
     fn recognized_names_and_entry_points_are_catalog_evidence() {
         use tauminus_domain::agent_product::{by_entry_point, candidates};
-        for (command, agent) in COMMANDS {
+        let commands = [
+            "claude",
+            "codex",
+            "opencode",
+            "gemini",
+            "hermes",
+            "omp",
+            "pi",
+            "cursor-agent",
+        ];
+        let agents: Vec<_> = commands.map(|c| agent(c).unwrap()).into();
+        assert_eq!(agents, ForegroundAgent::ALL);
+        for (command, found) in commands.into_iter().zip(agents) {
             assert!(
-                candidates(command).any(|c| c.product == agent.candidate()),
+                candidates(command).any(|c| c.product == found.candidate()),
                 "{command}"
             );
         }
-        let mut agents: Vec<_> = COMMANDS.iter().map(|&(_, agent)| agent).collect();
-        agents.dedup();
-        assert_eq!(agents, ForegroundAgent::ALL);
-        for (path, agent) in NODE_ENTRY_POINTS {
+        for path in [
+            "/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "/lib/node_modules/@openai/codex/bin/codex.js",
+            "/lib/node_modules/opencode-ai/bin/opencode",
+            "/lib/node_modules/@google/gemini-cli/dist/index.js",
+        ] {
+            let argv = format!("node\0{path}\0");
+            let Foreground::Agent(found) = classify("node", || Some(argv.as_bytes())) else {
+                panic!("{path} is not recognized");
+            };
             assert_eq!(
                 by_entry_point(path).collect::<Vec<_>>(),
-                [agent.candidate()],
-                "{path}"
+                [found.candidate()]
             );
         }
-        // Names the catalog marks as shared with other programs stay unmatched.
+        // The catalog's generic `agent` alias stays unmatched here.
         assert_eq!(agent("agent"), None);
     }
 
