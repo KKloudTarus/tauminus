@@ -42,7 +42,6 @@ import {
 } from "@/design/icons.tsx";
 import {
   type IdentityView,
-  type InstallClient,
   type PreflightClient,
   type SettingValue,
   type SettingView,
@@ -65,7 +64,7 @@ import { AppUpdateSection } from "@/features/updates/AppUpdateSection.tsx";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ConnectionActions } from "./ConnectionActions.tsx";
 import { AgentInventory } from "./AgentInventory.tsx";
-import { tmuxUnavailable, useAgentInventory } from "./use-agent-inventory.ts";
+import { useAgentInventory } from "./use-agent-inventory.ts";
 import { NextSshConnection } from "./NextSshConnection.tsx";
 import { TerminalSettings, useTerminalFonts } from "./TerminalSettings.tsx";
 import { EnvironmentPanel } from "./EnvironmentPanel.tsx";
@@ -83,7 +82,6 @@ import {
 import { readKeymap } from "./readers.ts";
 import { groupLabel, searchEntries, SUGGESTIONS } from "./search.ts";
 import { SettingRow } from "./SettingRow.tsx";
-import { AgentRuntimeSetting } from "./AgentRuntimeSetting.tsx";
 import { type ShortcutsSetup, ShortcutsPage } from "./ShortcutsPage.tsx";
 import { isStale, runSettled } from "./write.ts";
 import { TAG_COLOR_SETTING, TAG_SETTING } from "@/features/hosts/host-tag.ts";
@@ -151,7 +149,6 @@ interface SettingsDialogProps {
   agents?: (() => Promise<AgentsClient>) | undefined;
   /** Inventory and explicit checks for the selected host. */
   dependencies?: HostDependenciesClient | undefined;
-  installs?: InstallClient | undefined;
   /** Open in Host tools, for the host in Host scope; without it the button says why it waits. */
   onOpenHostTools?: ((host: string) => void) | undefined;
   /** Tells the person what a saved choice did, as a toast. */
@@ -239,7 +236,6 @@ export function SettingsDialog({
   historyShell,
   preflight,
   agents,
-  installs,
   dependencies,
   onOpenHostTools,
   notify,
@@ -641,12 +637,6 @@ export function SettingsDialog({
       batch.map(async ([key, p]) => {
         try {
           const list = await send(p.host, async () => {
-            if (p.host !== undefined && p.id === "agents.defaultRuntime" && p.value === "tmux") {
-              const reason = tmuxUnavailable(
-                await agentInventory.preflight?.readRuntimeInventory(p.host),
-              );
-              if (reason) throw new Error(reason);
-            }
             requireTarget(p.host);
             return write(p.id, p.value, p.host);
           });
@@ -780,11 +770,7 @@ export function SettingsDialog({
   const matches = useMemo(() => searchEntries(catalog, query), [catalog, query]);
   const shownMatches = matches.filter(scopable);
   const hiddenMatches = matches.length - shownMatches.length;
-  const showsAgentInventory = searching
-    ? hostScope !== undefined &&
-      host?.ssh !== false &&
-      shownMatches.some((entry) => entry.id === "agents.defaultRuntime")
-    : group === "agents" && host?.ssh !== false;
+  const showsAgentInventory = !searching && group === "agents" && host?.ssh !== false;
   const agentInventory = useAgentInventory(
     preflight,
     hostId ?? null,
@@ -796,7 +782,6 @@ export function SettingsDialog({
     const props = {
       entry,
       view: fontView(byId.get(entry.id)),
-      offline: host?.online === false,
       appValue: stored(defaults, entry.id),
       host: hostScope,
       pending: pending[key]?.value,
@@ -813,17 +798,6 @@ export function SettingsDialog({
       onOverride: () => override(entry),
       onUseApp: () => clearHostOverride(entry),
     };
-    if (entry.id === "agents.defaultRuntime") {
-      return (
-        <AgentRuntimeSetting
-          key={key}
-          {...props}
-          ssh={host?.ssh}
-          check={agentInventory}
-          overridePlain={() => override(entry, "plain")}
-        />
-      );
-    }
     return <SettingRow key={key} {...props} identities={identities} />;
   };
 
@@ -1039,7 +1013,6 @@ export function SettingsDialog({
           <HostDependenciesSection
             key={hostId ?? ""}
             client={dependencies}
-            installs={installs}
             hosts={hosts}
             scope={hostId}
           />
@@ -1079,7 +1052,6 @@ export function SettingsDialog({
                     secondary={secondary}
                     key={hostId ?? ""}
                     client={agentInventory.preflight}
-                    installs={installs}
                     host={hostScope ? hostScope.id : null}
                     label={hostScope ? hostScope.name : "This computer"}
                     notify={notify}

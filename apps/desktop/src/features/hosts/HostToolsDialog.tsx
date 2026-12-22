@@ -33,7 +33,6 @@ import {
   More,
   Pencil,
   Plus,
-  Refresh,
   ScrollMark,
   Server,
   Star,
@@ -56,7 +55,6 @@ import { connectionState, hostAxes } from "./host-axes.ts";
 import { connectionOf, observedAt } from "./host-status.ts";
 import { groupPaths } from "./host-edit.ts";
 import { isProd } from "./hosts-store.ts";
-import { rescanReason } from "./inventory-store.ts";
 
 import "./host-tools.css";
 
@@ -89,18 +87,16 @@ function HostEnvironment({
   const [nowMs] = useState(Date.now);
   return (
     <dl>
-      {(["runtimes", "shells"] as const).map((group) => (
-        <div key={group}>
-          <dt>{group === "shells" ? "Shells" : "Runtimes found"}</dt>
-          <dd>
-            {probeText(
-              inventory?.probes.find((item) => item.group === group),
-              failure,
-              nowMs,
-            )}
-          </dd>
-        </div>
-      ))}
+      <div>
+        <dt>Shells</dt>
+        <dd>
+          {probeText(
+            inventory?.probes.find((item) => item.group === "shells"),
+            failure,
+            nowMs,
+          )}
+        </dd>
+      </div>
     </dl>
   );
 }
@@ -360,15 +356,7 @@ export function HostToolsDialog({
   ];
   const link = host ? hostLinks.get(host.id) : undefined;
   const hostDisabled = connectionOf(link)?.kind === "disabled";
-  const hostInventory = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
-    host ? shell.inventory?.state(host.id) : undefined,
-  );
   const sessions = useHostSessions(shell, host);
-  const scanning = hostInventory?.scanning ?? false;
-  const scanReason =
-    shell.inventory && host?.protocol === "ssh"
-      ? rescanReason(link, scanning)
-      : "Available for saved SSH hosts";
   const axes = missing
     ? undefined
     : hostAxes({
@@ -444,20 +432,11 @@ export function HostToolsDialog({
 
   const hostOptions: MenuEntry[] = [];
   if (host) {
-    hostOptions.push(
-      {
-        label: "Edit host",
-        icon: <Pencil />,
-        ...(targetPending ? { reason: "Host is busy" } : { run: () => startEditing("edit") }),
-      },
-      {
-        label: "Rescan sessions",
-        icon: <Refresh />,
-        ...(scanReason !== undefined
-          ? { reason: scanReason }
-          : { run: () => void shell.inventory?.scan(host.id, { label: host.label }) }),
-      },
-    );
+    hostOptions.push({
+      label: "Edit host",
+      icon: <Pencil />,
+      ...(targetPending ? { reason: "Host is busy" } : { run: () => startEditing("edit") }),
+    });
   }
   hostOptions.push({
     label: "Add host",

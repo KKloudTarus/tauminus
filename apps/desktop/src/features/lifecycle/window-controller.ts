@@ -85,7 +85,6 @@ export class WindowLifecycle {
   #syncHostLinks(): void {
     const hosts = this.#app.hosts.getSnapshot().view.hosts;
     const activeIds = new Set(hosts.filter((h) => h.protocol === "ssh").map((h) => h.id));
-    this.#app.inventory?.sync([...activeIds]);
     if (!this.#app.hostLinks) return;
     for (const [id, unsub] of this.#linkUnsubs) {
       if (!activeIds.has(id)) {

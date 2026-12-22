@@ -245,7 +245,6 @@ const HEADINGS = {
   reviewSignIn: "Sign in",
   reviewHostKey: "Review host key",
   reviewPermission: "Review access",
-  openUpdates: "Update the runtime",
   showRequirements: "Unsupported platform",
 } as const;
 
@@ -274,7 +273,6 @@ export function HostFixDialog({
   onReconnect,
   onVerifyIdentity,
   onEditHost,
-  onOpenUpdates,
   onClose,
 }: {
   name: string;
@@ -283,8 +281,6 @@ export function HostFixDialog({
   /** Opens the host's Verify identity step, which connects as it opens. */
   onVerifyIdentity: () => void;
   onEditHost: () => void;
-  /** Opens Updates and dependencies for this host. */
-  onOpenUpdates: () => void;
   onClose: () => void;
 }) {
   const connection = status.connection;
@@ -340,7 +336,6 @@ export function HostFixDialog({
         <>
           <Button onClick={onClose}>Close</Button>
           {action === "editJumpHosts" && <Button onClick={leave(onEditHost)}>Edit host</Button>}
-          {action === "openUpdates" && <Button onClick={leave(onOpenUpdates)}>Open updates</Button>}
           {action === "showRequirements" && (
             <Button
               aria-expanded={requirements}

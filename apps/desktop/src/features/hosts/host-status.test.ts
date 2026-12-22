@@ -34,7 +34,6 @@ const CLASSES: ErrorClassView[] = [
   "hostKey",
   "proxyOrJump",
   "missingPermission",
-  "runtimeNeedsUpdate",
   "unsupportedPlatform",
 ];
 
@@ -51,13 +50,13 @@ describe("host status", () => {
     expect(freshnessText({ kind: "neverRead" })).toBe("Not read yet");
   });
 
-  it("gives each of the eight error classes its own message and action", () => {
+  it("gives each of the seven error classes its own message and action", () => {
     expect(Object.keys(ERROR_CLASSES).toSorted()).toEqual(CLASSES.toSorted());
     const messages = new Set(CLASSES.map((c) => ERROR_CLASSES[c].message));
-    expect(messages.size).toBe(8);
+    expect(messages.size).toBe(7);
     // Network and timeout both offer Reconnect; every other class has its own action.
     const actions = new Set(CLASSES.map((c) => ERROR_CLASSES[c].action));
-    expect(actions.size).toBe(7);
+    expect(actions.size).toBe(6);
     expect(ERROR_CLASSES.hostKey.action).toBe("reviewHostKey");
     for (const klass of CLASSES) {
       const row = rowStatus(

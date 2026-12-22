@@ -77,7 +77,6 @@ function Row({
           onReconnect={() => client.reconnect("db", async () => ({ kind: "cancel" }))}
           onVerifyIdentity={onVerifyIdentity}
           onEditHost={onEditHost}
-          onOpenUpdates={ignore}
           onClose={() => setFixing(undefined)}
         />
       )}
@@ -180,7 +179,6 @@ describe("HostFixDialog", () => {
         onReconnect={async () => {}}
         onVerifyIdentity={() => {}}
         onEditHost={() => {}}
-        onOpenUpdates={() => {}}
         onClose={() => {}}
       />,
     );
@@ -195,11 +193,11 @@ describe("HostFixDialog", () => {
     await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
   });
 
-  type Leads = "reconnect" | "verifyIdentity" | "editHost" | "openUpdates" | "requirements";
+  type Leads = "reconnect" | "verifyIdentity" | "editHost" | "requirements";
 
   /**
    * Each class's own action in the dialog and where it leads (spec 4.3-R1).
-   * A Record, so a ninth class fails to compile until it has a row.
+   * A Record, so an eighth class fails to compile until it has a row.
    */
   const CLASS_ACTIONS: Record<ErrorClassView, { title: string; button: string; leads: Leads }> = {
     networkOrDns: { title: "Reconnect", button: "Reconnect", leads: "reconnect" },
@@ -208,11 +206,6 @@ describe("HostFixDialog", () => {
     authentication: { title: "Sign in", button: "Sign in", leads: "reconnect" },
     hostKey: { title: "Review host key", button: "Verify identity", leads: "verifyIdentity" },
     missingPermission: { title: "Review access", button: "Review access", leads: "reconnect" },
-    runtimeNeedsUpdate: {
-      title: "Update the runtime",
-      button: "Open updates",
-      leads: "openUpdates",
-    },
     unsupportedPlatform: {
       title: "Unsupported platform",
       button: "Show requirements",
@@ -232,7 +225,6 @@ describe("HostFixDialog", () => {
         onReconnect={async () => spies.reconnect()}
         onVerifyIdentity={spies.verifyIdentity}
         onEditHost={spies.editHost}
-        onOpenUpdates={spies.openUpdates}
         onClose={() => setOpen(false)}
       />
     );
@@ -247,7 +239,6 @@ describe("HostFixDialog", () => {
       reconnect: vi.fn<() => void>(),
       verifyIdentity: vi.fn<() => void>(),
       editHost: vi.fn<() => void>(),
-      openUpdates: vi.fn<() => void>(),
     };
     const view = await render(<Fix klass={klass} spies={spies} />);
     const dialog = view.getByRole("dialog", { name: `${title}: db` });
@@ -271,7 +262,6 @@ describe("HostFixDialog", () => {
       reconnect: leads === "reconnect" ? 1 : 0,
       verifyIdentity: leads === "verifyIdentity" ? 1 : 0,
       editHost: leads === "editHost" ? 1 : 0,
-      openUpdates: leads === "openUpdates" ? 1 : 0,
     });
   });
 
@@ -283,7 +273,6 @@ describe("HostFixDialog", () => {
         onReconnect={async () => {}}
         onVerifyIdentity={ignore}
         onEditHost={ignore}
-        onOpenUpdates={ignore}
         onClose={ignore}
       />,
     );
@@ -309,7 +298,6 @@ describe("HostFixDialog", () => {
         onReconnect={onReconnect}
         onVerifyIdentity={ignore}
         onEditHost={onEditHost}
-        onOpenUpdates={ignore}
         onClose={ignore}
       />,
     );

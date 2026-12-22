@@ -30,12 +30,10 @@ import type { TerminalController } from "@/features/terminal/controller.ts";
 import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
-import { FakeAgents } from "@/ipc/fake-agents.ts";
+import { fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
-import { FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
-import { createFakeAgentSession } from "@/ipc/fake-runtime.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { HostLinkClient, LinkView, SessionClient, SettingsClient } from "@/ipc/index.ts";
@@ -67,7 +65,7 @@ async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
   clients: Pick<
     ConstructorParameters<typeof Workbench>[0],
-    "agents" | "files" | "forwards" | "hostLinks" | "inventory"
+    "agents" | "files" | "forwards" | "hostLinks"
   > & {
     sessions?: SessionClient;
   } = {},
@@ -929,20 +927,18 @@ describe("Terminal settings in the dialog", () => {
     // Slow ticks keep the transfer running for the whole test.
     const files = fakeFiles({ tickMs: 60_000 });
     const forwards = fakeForwards((_host, rule) => rule);
-    const agents = new FakeAgents(createFakeAgentSession);
+    fakeAgents.reset();
     const stopTunnel = vi.spyOn(forwards, "stop");
     const stopTransfer = vi.spyOn(files, "cancel");
     const stopTransfers = vi.spyOn(files, "cancelGroup");
-    const startAgent = vi.spyOn(agents, "start");
-    const cancelAgent = vi.spyOn(agents, "cancel");
+    const cancelAgent = vi.spyOn(fakeAgents, "cancel");
     const { app, web } = await start(async () => {}, {
       files,
       forwards,
-      agents: async () => agents,
-      inventory: new FakeSessionInventory(),
+      agents: async () => fakeAgents,
     });
 
-    // A transfer, a tunnel and a managed agent run before Host tools opens.
+    // A transfer, a tunnel and an agent run before Host tools opens.
     const sftp = await files.open(web, () => Promise.reject(new Error("no prompt")));
     const transfer = await files.download(sftp.id, "/home/ops/app.log", "/home/me", false);
     const running = async () =>
@@ -950,18 +946,17 @@ describe("Terminal settings in the dialog", () => {
     expect(await running()).toBe("transferring");
     await app.forwards!.start(web, "db-tunnel");
     expect(app.forwards!.isRunning(web, "db-tunnel")).toBe(true);
-    // The managed agent uses tmux on a host the fake session reaches.
+    // The agent runs on a host the fake session reaches.
     await app.hosts.saveHost({ label: "build", address: "reconnect.test", tags: [] });
     const build = hostOf(app, "build");
-    await app.settings.client!.override(build.id, "agents.defaultRuntime", "tmux");
     await fakePreflight().run(build.id);
     app.tabs.connectHost(build);
     await page.getByLabelText("New tab", { exact: true }).click();
     await page.getByRole("menuitem", { name: "Codex", exact: true }).click();
-    const agentPane = () => terminals(app).find((t) => t.controller.spec.kind === "runtime");
-    await vi.waitFor(() => expect(agentPane()).toBeDefined());
-    expect(startAgent).toHaveBeenCalledOnce();
-    const agent = await startAgent.mock.results[0]!.value;
+    const agentPane = () => terminals(app).find((t) => t.controller.spec.kind === "plain-agent");
+    await vi.waitFor(() => expect(agentPane()?.controller.getStatus().kind).toBe("running"));
+    expect(fakeAgents.starts).toHaveLength(1);
+    const agent = fakeAgents.rows()[0]!.key;
 
     expect((await app.tabs.newLocalTerminal()).ok).toBe(true);
     const active = app.workspace.activeTab;
@@ -1000,17 +995,17 @@ describe("Terminal settings in the dialog", () => {
     expect(stopTunnel).not.toHaveBeenCalled();
     expect(app.forwards!.isRunning(web, "db-tunnel")).toBe(true);
     expect(cancelAgent).not.toHaveBeenCalled();
-    expect(agents.cancels).toEqual([]);
-    expect(agentPane()).toBeDefined();
+    expect(fakeAgents.cancels).toEqual([]);
+    expect(agentPane()?.controller.getStatus().kind).toBe("running");
 
     // Control: each spy sees a stop when one happens.
     await files.cancel(transfer);
     expect(stopTransfer).toHaveBeenCalledExactlyOnceWith(transfer);
     await app.forwards!.stop(web, "db-tunnel");
     expect(stopTunnel).toHaveBeenCalledExactlyOnceWith(web, "db-tunnel");
-    await agents.cancel(agent);
+    await fakeAgents.cancel(agent);
     expect(cancelAgent).toHaveBeenCalledExactlyOnceWith(agent);
-    expect(agents.cancels).toEqual([agent]);
+    expect(fakeAgents.cancels).toEqual([agent]);
   });
 
   it("verifies a new host inside Host tools and selects it after an explicit save", async () => {

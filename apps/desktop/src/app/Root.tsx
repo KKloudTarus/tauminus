@@ -68,7 +68,6 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
-import { SplitBanner, WindowBar } from "@/features/workspace/WindowBar.tsx";
 import { NamedWorkspaceDialog } from "@/features/workspace/NamedWorkspaceDialog.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { ShareStatus } from "@/features/workspace/ShareDialog.tsx";
@@ -658,7 +657,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           )}
           <FirstLaunchHint shell={shell} phone={phone} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
-          {project && <MissingSpaceBanner shell={shell} project={project} />}
           {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does.
               The card reaches the status bar, as the Inspector's tree does; on a phone it
               keeps the gutter above the input row. */}
@@ -761,8 +759,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                 )
               ) : active ? (
                 <div className="flex h-full min-h-0 flex-col">
-                  <SplitBanner shell={shell} tabId={active.id} />
-                  <WindowBar shell={shell} tabId={active.id} />
                   <div className="min-h-0 flex-1">
                     <PaneTree
                       key={active.id}
@@ -790,9 +786,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
-                      onFixRuntime={(host) =>
-                        shell.settings.open({ group: "terminal", ...(host && { host }) })
-                      }
                       {...(shell.sync
                         ? {
                             onReview: (retry: () => void, host: string | undefined) =>
@@ -849,7 +842,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           historyShell={shell}
           preflight={shell.preflight}
           agents={shell.agents}
-          installs={shell.installs}
           dependencies={shell.dependencies}
           onOpenHostTools={(id) => shell.hostActions.openHostTools(id, true)}
           notify={(text) => shell.toast(text)}
@@ -1359,76 +1351,4 @@ function UnmountedPanePrompts({
     );
   }
   return null;
-}
-
-/** Restore choices stay in the affected project's work area. */
-function MissingSpaceBanner({ shell, project }: { shell: Workbench; project: ProjectView }) {
-  const subscribe = useCallback(
-    (notify: () => void) => {
-      const stops = [
-        shell.subscribe(notify),
-        shell.workspace.subscribe(notify),
-        shell.inventory?.subscribe(notify),
-      ];
-      return () => {
-        for (const stop of stops) stop?.();
-      };
-    },
-    [shell],
-  );
-  const eligible = useSyncExternalStore(subscribe, () =>
-    shell.savedWorkspaces.canCheckRestoredSpace(project),
-  );
-  const link = useSyncExternalStore(subscribe, () =>
-    project.host ? shell.getState().hostLinks.get(project.host) : undefined,
-  );
-  const inventory = useSyncExternalStore(subscribe, () =>
-    project.host ? shell.inventory?.state(project.host) : undefined,
-  );
-  useEffect(() => {
-    if (eligible && !inventory?.scanning) shell.savedWorkspaces.checkRestoredSpace(project);
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- a new connection or inventory invalidates the previous desktop observation.
-  }, [shell, project, eligible, link, inventory?.view, inventory?.scanning]);
-  const count = useSyncExternalStore(
-    subscribe,
-    () => shell.savedWorkspaces.missingSpaceSessions(project)?.length,
-  );
-  if (count === undefined || project.origin.kind !== "herdr") return null;
-  return (
-    <section
-      aria-label={`Restore ${project.name}`}
-      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-sm"
-    >
-      <p className="mr-auto">
-        <strong>
-          Herdr space {project.origin.space} for {project.name} no longer exists.
-        </strong>
-      </p>
-      <Button size="sm" onClick={() => shell.savedWorkspaces.freshTerminalForMissingSpace(project)}>
-        Open with fresh terminals
-      </Button>
-      {count > 0 && (
-        <Button size="sm" onClick={() => shell.savedWorkspaces.reopenMissingSpaceTmux(project)}>
-          Reopen tmux tabs ({count})
-        </Button>
-      )}
-      <Button
-        size="sm"
-        disabled={!shell.savedWorkspaces.canForgetRecent}
-        {...(!shell.savedWorkspaces.canForgetRecent
-          ? { reason: "Recent projects are unavailable in this window" }
-          : {})}
-        onClick={() => void shell.savedWorkspaces.forgetMissingSpace(project)}
-      >
-        Remove from recent
-      </Button>
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => shell.savedWorkspaces.dismissMissingSpace(project)}
-      >
-        Dismiss
-      </Button>
-    </section>
-  );
 }

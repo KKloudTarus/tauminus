@@ -9,14 +9,12 @@ import type {
   AgentsClient,
   DiffNotesClient,
   GuardClient,
-  AnswerSpec,
   FilesClient,
   ForwardsClient,
   CommandOutputsClient,
   FullOutputSpec,
   HistoryClient,
   HostLinkClient,
-  SessionInventoryClient,
   HostsClient,
   LayoutClient,
   LifecycleClient,
@@ -25,9 +23,7 @@ import type {
   LinkView,
   ProjectView,
   ProjectsClient,
-  PromptKind,
   RecentsClient,
-  InstallClient,
   HostDependenciesClient,
   PreflightClient,
   PreviewClient,
@@ -37,7 +33,6 @@ import type {
   SnippetsClient,
   SyncClient,
   MigrationNoticeClient,
-  RuntimeClient,
   TriggersClient,
   UpdatesClient,
   ClipboardGateClient,
@@ -48,7 +43,6 @@ import type {
 import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import type { Keymap } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
-import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { LocalDeviceViewClient } from "@/ipc/device-view.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
 import type { MakeRunner } from "@/features/terminal/find-session.ts";
@@ -67,12 +61,7 @@ import type { QuitTransfersState } from "@/features/lifecycle/quit-impact.ts";
 export type PaletteScope = "all" | "projects";
 
 /** Explicit user answer to the close-tab / close-pane dialog. */
-export type CloseChoice = "cancel" | "detach" | "end" | "close";
-
-interface ClosePrompt {
-  readonly prompt: PromptKind;
-  readonly answer: (answer: AnswerSpec) => void;
-}
+export type CloseChoice = "cancel" | "close";
 
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
@@ -109,8 +98,6 @@ export interface WindowState {
   guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
-  /** Offscreen session tabs whose agent window currently has no pane controller. */
-  unshownWindowActivity: ReadonlyMap<string, PaneAttention>;
   needsInputOpen: boolean;
   notificationTarget?: AgentKeyView;
   paletteOpen: boolean;
@@ -160,11 +147,6 @@ export interface WindowState {
         /** Other tabs the same answer closes, as Close other tabs asks once for all. */
         readonly also?: readonly string[];
         readonly impact: CloseImpact;
-        readonly endPanes: readonly PaneId[];
-        /** True while End process asks the host to stop the session. */
-        readonly ending?: boolean;
-        /** SSH host-key or authentication prompt raised while ending. */
-        readonly prompt?: ClosePrompt;
       }
     | undefined;
   /** The tab whose focused pane fills the work area; its layout is kept. */
@@ -251,12 +233,9 @@ export interface WorkbenchOptions {
   guard?: () => Promise<GuardClient>;
   preflight?: PreflightClient | undefined;
   dependencies?: HostDependenciesClient | undefined;
-  installs?: InstallClient | undefined;
   sessions: SessionClient;
   hosts: HostsClient;
   hostLinks?: HostLinkClient;
-  /** The session inventory; without it the host tree scans nothing. */
-  inventory?: SessionInventoryClient;
   /** The agent sessions store's client; without it the Agents region is hidden. */
   agentSessions?: AgentsClient;
   vault: VaultClient;
@@ -287,11 +266,8 @@ export interface WorkbenchOptions {
   deviceView?: LocalDeviceViewClient;
   serial?: SerialClient;
   recordings?: RecordingsClient;
-  runtime?: RuntimeClient;
   /** The notice for settings this build dropped, shown once at start. */
   migrationNotice?: MigrationNoticeClient;
-  /** What New terminal makes on a host; plain when absent. */
-  defaultRuntime?: (hostId: string) => "plain" | "tmux";
   zmodem?: ZmodemClient;
   renderer?: RendererPreference;
   /** Where each terminal's Find searches; a worker per pane without it. */

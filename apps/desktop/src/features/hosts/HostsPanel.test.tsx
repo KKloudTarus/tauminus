@@ -46,8 +46,6 @@ import type {
   ProjectsClient,
   SessionClient,
   SessionEvents,
-  SessionInventoryClient,
-  SessionInventoryView,
   SyncClient,
   SyncStatusView,
 } from "@/ipc/index.ts";
@@ -248,8 +246,6 @@ interface Options {
   repo?: Omit<FakeRepo, "host" | "root" | "branch">;
   /** What the forge sends for an owner, as the fake's `avatars`. */
   avatars?: Readonly<Record<string, string | null>>;
-  /** The session inventory and the links that decide when it scans. */
-  inventory?: SessionInventoryClient;
   links?: HostLinkClient;
   /** web's address, `web.test` by default. */
   address?: string;
@@ -312,7 +308,6 @@ async function setup(options: Options = {}): Promise<Setup> {
     cloudMachines: options.cloudMachines,
     layout,
     vault: fakeVault(),
-    ...(options.inventory && { inventory: options.inventory }),
     ...(options.links && { hostLinks: options.links }),
     ...(options.sync && { sync: options.sync }),
     userAgent: "test",
@@ -348,8 +343,6 @@ async function frames(count: number): Promise<void> {
   }
 }
 
-const isWaiting = (name: string | null) =>
-  name?.startsWith("Unassigned") === true || name?.startsWith("tmux session ") === true;
 const item = (name: string) => page.getByRole("treeitem", { name, exact: true });
 
 /** Chooses Copy address in web's row menu. */
@@ -401,54 +394,6 @@ class DrivenLinks implements HostLinkClient {
   cancel = () => Promise.resolve();
   disable = () => Promise.resolve();
 }
-
-/** What a scan answers: these sessions, and a failure when given. */
-function inventoryAnswer(sessionNames: string[], failure?: string): SessionInventoryView {
-  return {
-    scanning: false,
-    scannedMs: sessionNames.length > 0 ? 1 : null,
-    runtimes: [{ kind: "tmux", state: "running", version: "3.4", reason: null }],
-    sessions: sessionNames.map((name, i) => ({
-      runtime: "tmux",
-      instance: "tmux:1:2",
-      id: `$${i}`,
-      witness: 1_700_000_000 + i,
-      name,
-      attached: 0,
-      space: null,
-      metadataUnavailable: false,
-      windows: [],
-      paneDirectories: [],
-      placement: { kind: "unassigned", reason: "Window 0 has no working directory" },
-    })),
-    skipped: 0,
-    unassigned: sessionNames.length,
-    new: sessionNames.length,
-    spaces: [],
-    failure: failure === undefined ? null : { message: failure, atMs: 2 },
-  };
-}
-
-/** A host whose scans end when the test says. */
-class HeldInventory implements SessionInventoryClient {
-  readonly calls: string[] = [];
-  #open: ((answer: SessionInventoryView) => void) | undefined;
-  get(): Promise<SessionInventoryView> {
-    return Promise.resolve(inventoryAnswer([]));
-  }
-  scan(host: string): Promise<SessionInventoryView> {
-    this.calls.push(host);
-    return new Promise((resolve) => {
-      this.#open = resolve;
-    });
-  }
-  end(view: SessionInventoryView): void {
-    this.#open?.(view);
-  }
-}
-
-const rescan = () => page.getByRole("menuitem", { name: "Rescan sessions" });
-const scanning = () => page.getByRole("treeitem", { name: "Scanning sessions" });
 
 const deleteItem = () => page.getByRole("menuitem", { name: "Delete host…" });
 
@@ -734,7 +679,7 @@ describe("phone terminal with a saved host", () => {
     }
   });
 
-  it("keeps phone input locked after reconnect until the focused pane receives its fresh screen", async () => {
+  it("keeps phone input locked after a drop until the focused pane has a new session", async () => {
     const links = new DrivenLinks();
     const streams: SessionEvents[] = [];
     const writes: string[][] = [];
@@ -744,7 +689,7 @@ describe("phone terminal with a saved host", () => {
       sessions: (client) => ({
         ...client,
         async open(spec, size, events) {
-          if (spec.kind !== "runtime") return client.open(spec, size, events);
+          if (spec.kind !== "telnet") return client.open(spec, size, events);
           streams.push(events);
           const received: string[] = [];
           writes.push(received);
@@ -764,11 +709,9 @@ describe("phone terminal with a saved host", () => {
     app.workspace.newTab(
       { host: web.id, project: api.id, kind: "terminal" },
       {
-        kind: "runtime",
+        kind: "telnet",
         hostId: web.id,
         label: web.label,
-        key: { instance: "tmux:1:2", runtimeId: "$0" },
-        witness: 3,
       },
     );
     const pane = app.workspace.terminal(app.workspace.activeTab!.focused)!;
@@ -786,19 +729,18 @@ describe("phone terminal with a saved host", () => {
         .toBeDisabled();
 
       links.emit(linkStatus({ kind: "connected" }));
-      await expect.poll(() => pane.sessionId).toBe(2);
+      // The host is back, and the pane's session is not.
       const waiting = view.getByRole("textbox", {
-        name: "Input locked: waiting for a fresh screen from web",
+        name: "Input locked: the session on web is not ready",
       });
       await expect.element(waiting).toBeDisabled();
-      streams[1]!.onOutput(new TextEncoder().encode("Restored session"));
-      pane.terminal.input("before redraw", true);
-      expect(writes).toEqual([["before"], []]);
-      await expect.element(waiting).toBeDisabled();
-      streams[1]!.onOutput(new Uint8Array(0));
+      pane.terminal.input("while lost", true);
+      expect(writes).toEqual([["before"]]);
+      pane.retry();
+      await expect.poll(() => pane.sessionId).toBe(2);
       await expect.element(waiting).not.toBeInTheDocument();
-      pane.terminal.input("after redraw", true);
-      await expect.poll(() => writes[1]?.join("")).toBe("after redraw");
+      pane.terminal.input("after retry", true);
+      await expect.poll(() => writes[1]?.join("")).toBe("after retry");
       expect(writes[0]).toEqual(["before"]);
     } finally {
       await page.viewport(1200, 760);
@@ -2983,11 +2925,11 @@ describe("HostsPanel", () => {
     await page.getByRole("menuitem", { name: "Connection details…" }).click();
     const dialog = page.getByRole("dialog", { name: "Reconnect: web" });
     await expect.element(dialog.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
-    await expect.element(dialog.getByText("Runtime not checked yet")).toBeVisible();
+    await expect.element(dialog.getByText("The SSH link stopped answering")).toBeVisible();
     links.emit(linkStatus({ kind: "connected" }));
     const live = page.getByRole("dialog", { name: "Connection: web" });
     await expect.element(live).toBeVisible();
-    await expect.element(live.getByText("Live")).toBeVisible();
+    await expect.element(live.getByText(/^Live, read at /)).toBeVisible();
   });
 
   it.each(["Connection details…", "Review and connect"])(
@@ -3053,6 +2995,22 @@ describe("HostsPanel", () => {
     expect(links.reconnected).toEqual([]);
   });
 
+  it("explains on a connected host's row why its sign-in is not confirmed", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links });
+    await show(app);
+    links.emit(linkStatus({ kind: "connected" }));
+    await expect.poll(() => webStatus()?.textContent).toBe("Connected");
+    links.emit(linkStatus({ kind: "connected" }, "the check timed out"));
+    // The connection stays Connected beside the warning.
+    await expect
+      .poll(() => webStatus()?.textContent)
+      .toBe("Sign-in: Could not be confirmed: the check timed outConnected");
+    const dot = webStatus()?.querySelector(".bg-warn");
+    expect(dot).not.toBeNull();
+    expect(dot?.getBoundingClientRect()).toMatchObject({ width: 6, height: 6 });
+  });
+
   describe("deleting a host from its menu", () => {
     it("asks what is open on the host and deletes nothing yet", async () => {
       const { app, web } = await setup();
@@ -3085,98 +3043,6 @@ describe("HostsPanel", () => {
       await expect.element(deleteItem()).toHaveAccessibleDescription("Deletion in progress");
       release();
       await deleting;
-    });
-  });
-
-  describe("session scans", () => {
-    it("shows Scanning sessions while a scan runs and disables Rescan with its reason", async () => {
-      const links = new DrivenLinks();
-      const held = new HeldInventory();
-      const { app } = await setup({ inventory: held, links });
-      await show(app);
-      // Not connected: nothing runs and Rescan says why.
-      await page.getByRole("button", { name: "More actions for web" }).click();
-      await expect.element(rescan()).toHaveAttribute("aria-disabled", "true");
-      await expect.element(rescan()).toHaveAccessibleDescription("Connect to this host first");
-      await userEvent.keyboard("{Escape}");
-      expect(held.calls).toEqual([]);
-
-      // Connecting starts one scan, and the tree says so under the host.
-      links.emit(linkStatus({ kind: "connected" }));
-      await expect.element(scanning()).toBeVisible();
-      expect(held.calls).toHaveLength(1);
-      await page.getByRole("button", { name: "More actions for web" }).click();
-      await expect.element(rescan()).toHaveAttribute("aria-disabled", "true");
-      await expect
-        .element(rescan())
-        .toHaveAccessibleDescription("A scan of this host is already running");
-      await userEvent.keyboard("{Escape}");
-
-      held.end(inventoryAnswer(["build", "logs"]));
-      await expect.element(scanning()).not.toBeInTheDocument();
-      await page.getByRole("button", { name: "More actions for web" }).click();
-      await expect.element(rescan()).not.toHaveAttribute("aria-disabled");
-    });
-
-    it("explains on a connected host's row why its sign-in is not confirmed", async () => {
-      const links = new DrivenLinks();
-      const held = new HeldInventory();
-      const { app } = await setup({ inventory: held, links });
-      await show(app);
-      links.emit(linkStatus({ kind: "connected" }));
-      await expect.poll(() => webStatus()?.textContent).toBe("Connected");
-      links.emit(linkStatus({ kind: "connected" }, "the check timed out"));
-      // The connection stays Connected beside the warning.
-      await expect
-        .poll(() => webStatus()?.textContent)
-        .toBe("Sign-in: Could not be confirmed: the check timed outConnected");
-      const dot = webStatus()?.querySelector(".bg-warn");
-      expect(dot).not.toBeNull();
-      expect(dot?.getBoundingClientRect()).toMatchObject({ width: 6, height: 6 });
-      held.end(inventoryAnswer([]));
-    });
-
-    it("shows the cause of a failed scan with Retry and keeps the sessions it had", async () => {
-      const links = new DrivenLinks();
-      const held = new HeldInventory();
-      const { app, web } = await setup({ inventory: held, links });
-      await show(app);
-      links.emit(linkStatus({ kind: "connected" }));
-      held.end(inventoryAnswer(["build"]));
-      await expect.poll(() => app.inventory?.state(web.id).view?.sessions.length).toBe(1);
-
-      await page.getByRole("button", { name: "More actions for web" }).click();
-      await rescan().click();
-      held.end(inventoryAnswer(["build"], "The host did not answer within 15 s"));
-      const failed = page.getByRole("treeitem", {
-        name: "Session scan failed: The host did not answer within 15 s",
-      });
-      await expect.element(failed).toBeVisible();
-      // The sessions of the scan before are still held.
-      expect(app.inventory?.state(web.id).view?.sessions.map((s) => s.name)).toEqual(["build"]);
-
-      await failed.getByRole("button", { name: "Retry" }).click();
-      await expect.element(scanning()).toBeVisible();
-      held.end(inventoryAnswer(["build", "logs"]));
-      await expect.element(failed).not.toBeInTheDocument();
-      expect(app.inventory?.state(web.id).view?.sessions).toHaveLength(2);
-    });
-
-    it("finding sessions adds no project to the tree", async () => {
-      const links = new DrivenLinks();
-      const held = new HeldInventory();
-      const { app } = await setup({ inventory: held, links });
-      await show(app);
-      const before = names();
-      const projectsBefore = app.projects.getSnapshot().projects;
-      links.emit(linkStatus({ kind: "connected" }, "x"));
-      held.end(inventoryAnswer(["build", "logs", "notes"]));
-      await expect.element(scanning()).not.toBeInTheDocument();
-      // The sessions wait in the host's Unassigned list, which is no project:
-      // apart from it and its rows the tree is as it was.
-      await expect.element(item("Unassigned, 3 sessions")).toBeInTheDocument();
-      expect(names().filter((name) => !isWaiting(name))).toEqual(before);
-      expect(app.projects.getSnapshot().projects).toEqual(projectsBefore);
     });
   });
 });

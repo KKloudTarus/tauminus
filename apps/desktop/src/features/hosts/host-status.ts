@@ -30,7 +30,6 @@ type FixAction =
   | "reviewSignIn"
   | "reviewHostKey"
   | "reviewPermission"
-  | "openUpdates"
   | "showRequirements";
 
 interface ClassCopy {
@@ -39,7 +38,7 @@ interface ClassCopy {
   readonly label: string;
 }
 
-/** Each of the eight classes has its own message and action (spec 4.3-R1). */
+/** Each of the seven classes has its own message and action (spec 4.3-R1). */
 export const ERROR_CLASSES: Readonly<Record<ErrorClassView, ClassCopy>> = {
   networkOrDns: {
     message: "The host name did not resolve or the network did not reach the host.",
@@ -70,11 +69,6 @@ export const ERROR_CLASSES: Readonly<Record<ErrorClassView, ClassCopy>> = {
     message: "This device is not allowed to open the connection.",
     action: "reviewPermission",
     label: "Review access",
-  },
-  runtimeNeedsUpdate: {
-    message: "The runtime on the host needs an update.",
-    action: "openUpdates",
-    label: "Open updates",
   },
   unsupportedPlatform: {
     message: "The host's platform is not supported.",
@@ -303,8 +297,8 @@ export function errorClassOf(code: ErrorCode | undefined): ErrorClassView | unde
       return "authentication";
     case "not_allowed":
       return "missingPermission";
-    // Only a platform the host cannot run on; a missing or old runtime, or an
-    // action this host cannot take, is not one.
+    // Only a platform the host cannot run on; an action this host cannot
+    // take is not one.
     case "unsupported_platform":
       return "unsupportedPlatform";
     default:

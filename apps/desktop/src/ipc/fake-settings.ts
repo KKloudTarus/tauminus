@@ -66,20 +66,10 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
   notice("notify.interrupted", true, true),
   notice("notify.transfer", !/Windows/u.test(globalThis.navigator?.userAgent ?? ""), false),
   notice("notify.connection", true, true),
-  notice("notify.install", true, true),
   notice("notify.sound", false, false),
   notice("notify.os", false, false, true),
   notice("notify.quiet", false, false),
   notice("notify.mute", false, true),
-  {
-    id: "agents.defaultRuntime",
-    group: "agents",
-    kind: { type: "choice", options: ["plain", "tmux"] },
-    default: "plain",
-    apply: "newSessions",
-    host: true,
-    device: false,
-  },
   {
     id: "agents.customExecutable",
     check: "agentExecutable",
@@ -603,14 +593,6 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
 
 const STORAGE_KEY = "e2e.tauminus.settings";
 
-/** The backend's `STORED_ON_HOST`: a host's own value lives on that host. */
-const STORED_ON_HOST: ReadonlySet<string> = new Set(["agents.defaultRuntime"]);
-
-interface FakeSettingsOptions {
-  /** Whether no connection to `host` is open, so a setting stored on it cannot change. */
-  readonly offline?: (host: string) => boolean;
-}
-
 interface State {
   app: Record<string, SettingValue>;
   /** Overrides by host, then setting id. */
@@ -718,7 +700,6 @@ function run<T>(work: () => T): Promise<T> {
 export function fakeSettings(
   storage?: Storage,
   definitions: readonly FakeDefinition[] = BUILTIN_DEFINITIONS,
-  options: FakeSettingsOptions = {},
 ): SettingsClient {
   const state = load(storage);
   const appSetting = (id: string) => {
@@ -732,15 +713,6 @@ export function fakeSettings(
     if (id === "terminal.lineHeight" && ["1.0", "1.2", "1.4", "1.6", "1.75", "2.0"].includes(saved))
       return Number(saved) * 100;
     return saved;
-  };
-  /** Refuses a change of `ids` on `host` while it is offline, as the backend does. */
-  const reachable = (host: string, ids: readonly string[]) => {
-    if (ids.some((id) => STORED_ON_HOST.has(id)) && options.offline?.(host)) {
-      throw new SessionCommandError({
-        code: "host_offline",
-        message: "the host is not connected. Connect to it to change a setting stored on the host",
-      });
-    }
   };
   const byId = new Map(definitions.map((d) => [d.id, d]));
   const save = () => {
@@ -785,7 +757,6 @@ export function fakeSettings(
         host: def.host,
         device: def.device,
         localOnly: def.device || def.id.startsWith("agents."),
-        ...(STORED_ON_HOST.has(def.id) && { storedOnHost: true }),
         default: toSpec(def.default),
         value: toSpec(value),
         source,
@@ -838,7 +809,6 @@ export function fakeSettings(
         const def = definition(id);
         if (!def.host) throw new Error(`${id} is not overridable per host`);
         checked(def, value);
-        reachable(host, [id]);
         (state.hosts[host] ??= {})[id] = value;
         save();
         return view(host);
@@ -846,7 +816,6 @@ export function fakeSettings(
     clearOverride: (host, id) =>
       run(() => {
         if (!definition(id).host) throw new Error(`${id} is not overridable per host`);
-        reachable(host, [id]);
         const record = state.hosts[host];
         if (record) {
           delete record[id];
@@ -859,11 +828,6 @@ export function fakeSettings(
       run(() => {
         const members = definitions.filter((d) => d.group === group);
         if (members.length === 0) throw new Error(`no group ${group}`);
-        if (host !== undefined)
-          reachable(
-            host,
-            members.map((def) => def.id),
-          );
         for (const def of members) {
           if (host === undefined) delete state.app[def.id];
           else if (def.host) delete state.hosts[host]?.[def.id];
