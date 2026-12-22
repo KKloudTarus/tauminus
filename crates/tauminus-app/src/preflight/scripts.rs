@@ -466,14 +466,20 @@ canon() {
 # the target is gone or cannot be searched. The path is resolved as the kernel does, one
 # component at a time from the root: every link met on the way, a linked directory included,
 # is replaced by what it names (at most 40 links), and `..` then leaves the real directory, not
-# the spelled one. From the first component that does not exist, or that a directory the
-# account cannot search hides, the rest is kept as written. A loop, or a link readlink cannot
-# read, gives nothing.
+# the spelled one. Once the path reached is not a directory the account can search, or the next
+# component does not exist, the rest is kept as written, `..` included: the kernel would stop
+# there too. A loop, or a link readlink cannot read, gives nothing.
 follow() {
   c= rest=${1#/} hops=0
   while [ -n "$rest" ]; do
     case "$rest" in */*) part=${rest%%/*}; rest=${rest#*/};; *) part=$rest; rest=;; esac
-    case "$part" in ''|.) continue;; ..) c=${c%/*}; continue;; esac
+    case "$part" in ''|.) continue;; esac
+    if { [ -n "$c" ] && { [ ! -d "$c" ] || [ ! -x "$c" ]; }; } ||
+      { [ "$part" != .. ] && [ ! -e "$c/$part" ] && [ ! -L "$c/$part" ]; }; then
+      c=$c/$part${rest:+/$rest}
+      break
+    fi
+    if [ "$part" = .. ]; then c=${c%/*}; continue; fi
     if [ -L "$c/$part" ]; then
       hops=$((hops + 1))
       [ "$hops" -le 40 ] || { c=; return 0; }
@@ -486,13 +492,13 @@ follow() {
   done
   c=${c:-/}
 }
-# The state of a target $1 that does not exist for this account, in $state: missing, unless
-# the nearest directory above it that exists is one the account cannot search. $1 comes from
-# follow, so every directory above it that exists is a real one, never a link.
+# The state of a target $1 that does not exist for this account, in $state: denied when the
+# nearest path above it that exists is a directory the account cannot search, else missing (a
+# component gone, or a regular file where a directory should be).
 gone() {
   d=${1%/*}
   while [ -n "$d" ] && [ ! -e "$d" ]; do d=${d%/*}; done
-  if [ -z "$d" ] || { [ -d "$d" ] && [ -x "$d" ]; }; then state=missing; else state=denied; fi
+  if [ -n "$d" ] && [ -d "$d" ] && [ ! -x "$d" ]; then state=denied; else state=missing; fi
 }
 # The next blank-separated word of $line, in $w, taken off $line. No file is written.
 word() {
@@ -564,13 +570,16 @@ done
 /// The Windows inventory, with the same records as [`POSIX_AGENTS`]. A `.exe` or `.com` is the
 /// program, or a symbolic link to it; a `.cmd`, `.bat` or `.ps1` is followed only when it is an
 /// npm-style shim of at most 16 KiB naming one file under its own directory. Nothing off a drive
-/// is opened: every link met (the `.exe`, a shim's target, a package directory or its
-/// `package.json`, and each further hop) is read from its own entry, and the path it names
-/// must be on a drive (`C:\...`), as `PATH` entries must, before anything looks it up. A UNC
-/// share, a device path or another kind of reparse point leaves that file unread, with state
-/// unknown or no package. A shim that is itself a link is not read at all. A native target's
-/// version resource gives the last two fields. A run past the shared deadline prints `late`
-/// instead of a partial list.
+/// is opened: before any file is looked up, every directory above it is walked from the drive
+/// one component at a time, and every link met there or on the file itself (the `.exe`, a
+/// shim's target, a package directory or its `package.json`, and each further hop) is read
+/// from its own entry. The path it names must be on a drive (`C:\...`), as `PATH` entries must;
+/// a UNC share, in either spelling Windows `PowerShell` gives, a device path or another kind of
+/// reparse point leaves that file unread, with state unknown or no package. A `PATH` entry that
+/// leads off the drives is skipped. A target is spelled from the `PATH` directory with its links
+/// followed, so two spellings of one folder give one installation. A shim that is itself a link
+/// is not read at all. A native target's version resource gives the last two fields. A run past
+/// the shared deadline prints `late` instead of a partial list.
 const WINDOWS_AGENTS: &str = r#"$script:left = 524288
 # Whether a followed path is on a drive. A UNC share or a device path is never opened.
 function OnDrive($target) { return $target -match '^[A-Za-z]:\\' }
@@ -580,23 +589,65 @@ function IsLink($file) {
   try { return ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }
   catch { return $false }
 }
+# The text the symbolic link or junction $file names, or nothing for another kind of reparse
+# point (an app execution alias, a cloud placeholder) or a name off the drives. Windows
+# PowerShell 5.1 strips only `\??\` from the stored name, so a link to `\\server\share` reads
+# `UNC\server\share`, which is not rooted and would otherwise join the link's folder.
+function LinkText($file) {
+  $item = Get-Item -LiteralPath $file -Force
+  if ($item.LinkType -ne 'SymbolicLink' -and $item.LinkType -ne 'Junction') { return $null }
+  $text = [string]@($item.Target)[0]
+  if (!$text -or $text -match '^(\\\\|\\\?\?\\|\\\\\?\\|UNC\\|GLOBALROOT\\|Volume\{)') { return $null }
+  return $text
+}
 # The full path a link in $dir names by $text, or nothing when that is not on a drive. The
 # check comes first: GetFullPath itself can query the file system.
 function Hop($dir, $text) {
+  if (!$text -or $text -match '^(UNC\\|GLOBALROOT\\|Volume\{)') { return $null }
   if ([IO.Path]::IsPathRooted($text)) { $full = $text } else { $full = [IO.Path]::Combine($dir, $text) }
   if (!(OnDrive $full)) { return $null }
   return [IO.Path]::GetFullPath($full)
 }
-# Where $path leads once every link on it is followed, at most 8, each hop checked by Hop
-# before it is looked up; nothing when one leaves the drives or is not a symbolic link or
-# junction (an app execution alias, a cloud placeholder).
+# The directory $path really is, every link on it followed one component at a time from the
+# drive (at most 40), each hop checked before anything under it is looked up; nothing when one
+# leaves the drives or cannot be read. From the first component that does not exist, the rest
+# is kept as written.
+function Real($path) {
+  if (!$path -or !(OnDrive $path)) { return $null }
+  $full = [IO.Path]::GetFullPath($path)
+  $c = $full.Substring(0, 2)
+  $rest = New-Object Collections.Generic.List[string]
+  $rest.AddRange([string[]]@($full.Substring(3).Split('\') | Where-Object { $_ }))
+  $hops = 0
+  while ($rest.Count) {
+    $part = $rest[0]; $rest.RemoveAt(0)
+    if ($part -eq '.') { continue }
+    if ($part -eq '..') { $at = $c.LastIndexOf('\'); if ($at -ge 2) { $c = $c.Substring(0, $at) }; continue }
+    $next = $c + '\' + $part
+    if (IsLink $next) {
+      if (++$hops -gt 40) { return $null }
+      $text = LinkText $next
+      $to = Hop ($c + '\') $text
+      if (!$to) { return $null }
+      $parts = [string[]]@($to.Substring(3).Split('\') | Where-Object { $_ })
+      $c = $to.Substring(0, 2)
+      $rest.InsertRange(0, $parts)
+    } else { $c = $next }
+  }
+  if ($c.Length -eq 2) { return $c + '\' }
+  return $c
+}
+# Where $path leads once every link on it is followed, at most 8: before each file is looked
+# up, every directory above it is walked by Real, so a directory link off the drives is never
+# opened. The directories keep their spelling, which names an npm package that is a junction;
+# a link's own text is read against the real directory, as Windows reads it.
 function Resolve($path) {
   $p = $path
   for ($i = 0; $i -lt 8; $i++) {
+    $parent = Real ([IO.Path]::GetDirectoryName($p))
+    if (!$parent) { return $null }
     if (!(IsLink $p)) { return $p }
-    $item = Get-Item -LiteralPath $p -Force
-    if ($item.LinkType -ne 'SymbolicLink' -and $item.LinkType -ne 'Junction') { return $null }
-    $p = Hop ([IO.Path]::GetDirectoryName($p)) ([string]@($item.Target)[0])
+    $p = Hop $parent (LinkText $p)
     if (!$p) { return $null }
   }
   return $null
@@ -641,16 +692,20 @@ function RootOf($target) {
   if ($parts.Count -lt 2) { return $null }
   return $base + $parts[0]
 }
-function Item($name, $path) {
-  $state = 'self'; $target = $path; $runner = '-'
+# $path as spelled on PATH, and $real, the directory it is in with its links followed: one
+# installation reached through two spellings of a folder (a version manager's `current`
+# junction) gets one target.
+function Item($name, $path, $real) {
+  $state = 'self'; $runner = '-'
   $pkg = '-'; $product = ''; $version = ''
-  $dir = [IO.Path]::GetDirectoryName($path)
+  $dir = $real
+  $target = [IO.Path]::Combine($real, [IO.Path]::GetFileName($path))
   $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
   try {
     if ($extension -eq '.exe' -or $extension -eq '.com') {
       $runner = 'native'
       if (IsLink $path) {
-        $target = Resolve $path
+        $target = Resolve $target
         if ($target) { $state = State $target } else { $target = ''; $state = 'unknown' }
       } else {
         $state = State $path
@@ -707,6 +762,9 @@ foreach ($dir in $entries) {
   $dir = $dir.Trim().Trim([char]34)
   if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
   try { $full = [IO.Path]::GetFullPath($dir) } catch { continue }
+  # An entry that is, or passes through, a link off the drives is skipped like a UNC entry.
+  try { $real = Real $full } catch { $real = $null }
+  if (!$real) { continue }
   $key = $full.TrimEnd('\')
   if ($seen.ContainsKey($key)) { continue }
   $seen[$key] = 1
@@ -715,7 +773,7 @@ foreach ($dir in $entries) {
   foreach ($name in @(@COMMANDS@)) {
     foreach ($wanted in @('.exe','.com','.cmd','.bat','.ps1')) {
       $path = [IO.Path]::Combine($full, $name + $wanted)
-      if ([IO.File]::Exists($path)) { Item $name $path }
+      if ([IO.File]::Exists($path)) { Item $name $path $real }
     }
   }
 }"#;

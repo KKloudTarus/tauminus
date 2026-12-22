@@ -998,9 +998,10 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   from the product's release package on that package's npm `latest`
   channel, and `checked_packages` is the fixed set a dependency check asks
   for. Any other source, package or channel, or an unknown one, gets no
-  comparison. Until host inventory (#1057) resolves sources, the dependency
-  check takes a copy's source from the facts read on POSIX hosts, and on
-  Windows hosts it is unknown.
+  comparison. Until the
+  [follow-up on #1042](https://github.com/KKloudTarus/tauminus/issues/1042#issuecomment-7953123668)
+  wires host inventory into it, the dependency check takes a copy's source
+  from the facts read on POSIX hosts, and on Windows hosts it is unknown.
 
 ### Passive agent observation
 

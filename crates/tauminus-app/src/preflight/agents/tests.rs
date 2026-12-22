@@ -9,6 +9,28 @@ fn record(fields: [&str; 8]) -> String {
     format!("agent\t{}\n", fields.join("\t"))
 }
 
+/// A new, empty fixture folder for `label`, spelled as the scripts report it. A temporary folder
+/// can have another spelling: a POSIX `TMPDIR` alias (`/var` to `/private/var` on macOS) or a
+/// Windows `TEMP` with 8.3 short names (`C:\Users\RUNNER~1\...` on CI runners), which the
+/// scripts resolve.
+fn fixture_root(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("tauminus-agents-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let canonical = root.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let text = canonical.to_str().unwrap();
+        if let Some(local) = text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            return std::path::PathBuf::from(local);
+        }
+    }
+    canonical
+}
+
 const CLAUDE_PACKAGE: &str = r#"{ "name": "@anthropic-ai/claude-code", "version": "2.1.100", "bin": { "claude": "cli.js" } }"#;
 
 #[test]
@@ -532,11 +554,9 @@ struct WindowsFixture {
 #[cfg(windows)]
 impl WindowsFixture {
     fn new(label: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("tauminus-agents-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Self { root }
+        Self {
+            root: fixture_root(label),
+        }
     }
 
     /// An npm package under `prefix\node_modules` with its entry file and `package.json`. The
@@ -644,8 +664,7 @@ impl Drop for WindowsFixture {
 )]
 async fn the_posix_script_follows_npm_links_without_running_them() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = std::env::temp_dir().join(format!("tauminus-agents-posix-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fixture_root("posix");
     let mark = root.join("ran");
     let package = |prefix: &str, name: &str, entry: &str, version: &str| {
         let home = root.join(prefix).join("lib/node_modules").join(name);
@@ -786,8 +805,7 @@ async fn the_posix_script_follows_npm_links_without_running_them() {
 #[tokio::test]
 async fn the_posix_script_tells_missing_denied_and_runners_apart() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = std::env::temp_dir().join(format!("tauminus-agents-states-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fixture_root("states");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = |path: &std::path::Path, first: &str| {
@@ -870,8 +888,7 @@ async fn the_posix_script_tells_missing_denied_and_runners_apart() {
 #[tokio::test]
 async fn the_posix_script_resolves_broken_links_through_linked_directories() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = std::env::temp_dir().join(format!("tauminus-agents-dirs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fixture_root("dirs");
     let mkdir = |dir: &str| std::fs::create_dir_all(root.join(dir)).unwrap();
     // Merged /usr: `bin` links to `usr/bin`, and the codex package directory was removed.
     mkdir("usr/bin");
@@ -901,6 +918,8 @@ async fn the_posix_script_resolves_broken_links_through_linked_directories() {
         root.join("usr/bin/claude"),
     )
     .unwrap();
+    // `..` out of a directory the account cannot search reads denied below.
+    std::fs::write(locked.join("x.js"), b"#!/usr/bin/env node\n").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A linked `PATH` directory whose entry names `../lib/x.js`: spelled from the link, that
     // is a file that exists; from the real directory, it is gone.
@@ -909,6 +928,14 @@ async fn the_posix_script_resolves_broken_links_through_linked_directories() {
     std::fs::write(root.join("lib/x.js"), b"#!/usr/bin/env node\n").unwrap();
     symlink("deep/a/bin", root.join("bin2")).unwrap();
     symlink("../lib/x.js", root.join("deep/a/bin/opencode")).unwrap();
+    // `..` after a component that does not exist: the kernel stops at `gone`, so the file
+    // beside it is not the target.
+    symlink("../lib/gone/../x.js", root.join("usr/bin/gemini")).unwrap();
+    // A regular file where a directory should be: missing, not hidden.
+    std::fs::write(root.join("usr/lib/qwen"), b"").unwrap();
+    symlink("../lib/qwen/bin/qwen", root.join("usr/bin/qwen")).unwrap();
+    // `..` out of a directory the account cannot search: denied, as nothing past it is seen.
+    symlink(locked.join("src/../x.js"), root.join("usr/bin/crush")).unwrap();
     let path = ["usr/bin", "bin", "bin2"]
         .map(|d| root.join(d).display().to_string())
         .join(":");
@@ -949,6 +976,15 @@ async fn the_posix_script_resolves_broken_links_through_linked_directories() {
         TargetState::Denied
     };
     assert!(claude.iter().all(|m| m.state == denied), "{claude:#?}");
+    let state = |command: &str| {
+        let all: Vec<_> = found.iter().filter(|m| m.command == command).collect();
+        assert!(!all.is_empty(), "{command}: {found:#?}");
+        assert!(all.iter().all(|m| m.state == all[0].state), "{all:#?}");
+        all[0].state
+    };
+    assert_eq!(state("gemini"), TargetState::Missing);
+    assert_eq!(state("qwen"), TargetState::Missing);
+    assert_eq!(state("crush"), denied);
     let opencode = found.iter().find(|m| m.command == "opencode").unwrap();
     assert_eq!(opencode.state, TargetState::Missing, "{opencode:#?}");
     assert_eq!(
@@ -1009,6 +1045,11 @@ async fn a_windows_link_hop_never_leaves_the_drives() {
         (r"\\?\C:\cli.js", ""),
         (r"\\.\pipe\cli", ""),
         (r"\cli.js", ""),
+        // How Windows PowerShell 5.1 spells a link's target on a share or a volume: the
+        // stored name with only `\??\` stripped, which is not rooted.
+        (r"UNC\share.invalid\s\cli.js", ""),
+        (r"GLOBALROOT\Device\Mup\share.invalid\s\cli.js", ""),
+        (r"Volume{00000000-0000-0000-0000-000000000000}\cli.js", ""),
     ];
     let mut script = format!(
         "{}\n{}\n",
@@ -1084,6 +1125,23 @@ async fn the_windows_script_never_opens_a_link_to_a_network_share() {
             r"node_modules\@google\gemini-cli\dist\index.js",
             true,
         );
+        // A package directory that is a directory link to a share: the shim's target is
+        // under it, and so is an `.exe` link.
+        std::fs::create_dir_all(npm.join(r"node_modules\@qwen-code"))?;
+        std::os::windows::fs::symlink_dir(
+            share("qwen"),
+            npm.join(r"node_modules\@qwen-code\qwen-code"),
+        )?;
+        fixture.cmd_shim(
+            &npm,
+            "qwen",
+            r"node_modules\@qwen-code\qwen-code\cli.js",
+            true,
+        );
+        symlink_file(
+            npm.join(r"node_modules\@qwen-code\qwen-code\goose.exe"),
+            npm.join("goose.exe"),
+        )?;
         Ok(())
     })();
     let linked = match links {
@@ -1114,7 +1172,70 @@ async fn the_windows_script_never_opens_a_link_to_a_network_share() {
         let gemini = found.iter().find(|m| m.command == "gemini").unwrap();
         assert_eq!(gemini.state, TargetState::Resolved, "{gemini:#?}");
         assert_eq!(gemini.package, None, "{gemini:#?}");
+        for command in ["qwen", "goose"] {
+            let entry = found.iter().find(|m| m.command == command).unwrap();
+            assert_eq!(entry.state, TargetState::Unknown, "{entry:#?}");
+            assert_eq!(entry.target, None, "{entry:#?}");
+        }
     }
+    fixture.assert_nothing_ran();
+}
+
+/// Windows only: a version manager's `current` junction and the version folder it names, both
+/// on `PATH`, give one installation with both paths, for a `.cmd` shim and for an `.exe`. The
+/// paths keep their spelling.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_counts_a_folder_and_its_junction_as_one() {
+    let fixture = WindowsFixture::new("junction");
+    let version = fixture.root.join("v22");
+    fixture.package(&version, "@anthropic-ai/claude-code", "cli.js", "2.1.355");
+    fixture.cmd_shim(
+        &version,
+        "claude",
+        r"node_modules\@anthropic-ai\claude-code\cli.js",
+        true,
+    );
+    std::fs::write(version.join("codex.exe"), b"MZ").unwrap();
+    let current = fixture.root.join("current");
+    let junction = tokio::process::Command::new("cmd.exe")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&current)
+        .arg(&version)
+        .output()
+        .await
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let path = format!("{};{}", version.display(), current.display());
+    let found = parse(&fixture.run(&path).await, OsFamily::Windows).unwrap();
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Windows);
+    for (command, file) in [("claude", "claude.cmd"), ("codex", "codex.exe")] {
+        let mine: Vec<_> = installs
+            .iter()
+            .filter(|i| i.paths.iter().any(|p| p.ends_with(file)))
+            .collect();
+        assert_eq!(mine.len(), 1, "{command}: {installs:#?}");
+        assert_eq!(
+            mine[0].paths,
+            [version.join(file), current.join(file)]
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
+            "{command}"
+        );
+    }
+    let claude = installs
+        .iter()
+        .find(|i| i.paths.iter().any(|p| p.ends_with("claude.cmd")))
+        .unwrap();
+    assert_eq!(
+        claude.target.as_deref(),
+        version
+            .join(r"node_modules\@anthropic-ai\claude-code\cli.js")
+            .to_str()
+    );
     fixture.assert_nothing_ran();
 }
 

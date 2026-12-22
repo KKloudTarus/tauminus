@@ -3427,8 +3427,9 @@ async fn a_full_check_inventories_agent_clis_beside_the_explicit_checks() {
         .preflight_run(&HostRef::Local, OsFamily::Windows, 77)
         .await
         .unwrap();
-    // The explicit checks are as they were: eight groups, the claude row with its version.
-    assert_eq!(fake.requests.lock().unwrap().len(), 8);
+    // The explicit checks are as they were: one request per group, the claude row with its
+    // version.
+    assert_eq!(fake.requests.lock().unwrap().len(), probe_groups().len());
     let claude = &result.probe("claude").unwrap().data[0];
     assert_eq!(claude.version.as_deref(), Some("2.1.355"));
     assert_eq!(claude.signed_in, SignIn::SignedIn);
