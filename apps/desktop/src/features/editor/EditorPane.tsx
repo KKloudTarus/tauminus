@@ -50,6 +50,7 @@ import {
   overwriteReady,
   previewKind,
   saveFailed,
+  softWraps,
 } from "./editor-store.ts";
 import { PdfPreview } from "./PdfPreview.tsx";
 import { RangeControls } from "./RangeControls.tsx";
@@ -121,6 +122,7 @@ export function EditorPane({
         asking={snapshot.asking?.projectId === doc.projectId ? snapshot.asking : undefined}
         navigator={snapshot.navigators.get(doc.projectId)}
         wrap={snapshot.wrap}
+        wrapChosen={snapshot.wrapChosen}
         indentWidth={snapshot.indentWidth}
         views={snapshot.views}
       />
@@ -135,7 +137,8 @@ function DocumentView({
   shell,
   asking,
   navigator,
-  wrap,
+  wrap: wrapSetting,
+  wrapChosen,
   indentWidth,
   views,
 }: {
@@ -146,6 +149,7 @@ function DocumentView({
   asking: EditorSnapshot["asking"];
   navigator: Navigator | undefined;
   wrap: boolean;
+  wrapChosen: boolean;
   indentWidth: number | undefined;
   views: EditorSnapshot["views"];
 }) {
@@ -155,6 +159,10 @@ function DocumentView({
   const caret = useRef<HTMLSpanElement>(null);
   const ready = doc.body.kind === "text";
   const { projectId, path, comparing, compareRound } = doc;
+  // Markdown shows as source, split or preview; a file shown in ranges has no preview.
+  // Save as can change it without a new document, so the attach below reads it.
+  const kind =
+    doc.body.kind === "text" && doc.body.rangeSize === undefined ? previewKind(path) : undefined;
   useEffect(() => {
     const parent = body.current;
     const position = caret.current;
@@ -168,10 +176,10 @@ function DocumentView({
         const label = `Ln ${line}, Col ${column}`;
         if (caretText.nodeValue !== label) caretText.nodeValue = label;
       },
-      preview.current ?? undefined,
+      kind === "markdown" ? (preview.current ?? undefined) : undefined,
       phoneFiles,
     );
-  }, [store, projectId, ready, phoneFiles]);
+  }, [store, projectId, ready, phoneFiles, kind]);
   // Alt+Z from the preview too; the text has it in its own keymap.
   const previewRef = useCallback(
     (element: HTMLElement | null) => {
@@ -180,7 +188,7 @@ function DocumentView({
       const key = (event: KeyboardEvent) => {
         if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ") {
           event.preventDefault();
-          store.toggleWrap();
+          store.toggleWrap(projectId);
         }
       };
       element.addEventListener("keydown", key);
@@ -189,7 +197,7 @@ function DocumentView({
         preview.current = null;
       };
     },
-    [store],
+    [store, projectId],
   );
   useEffect(() => {
     const parent = comparison.current;
@@ -252,9 +260,8 @@ function DocumentView({
     }
   };
   const host = plain(doc.host);
-  // Markdown shows as source, split or preview; a file shown in ranges has no preview.
-  const kind = text && text.rangeSize === undefined ? previewKind(path) : undefined;
   const view: ViewMode = kind ? views[kind] : "source";
+  const wrap = softWraps({ wrap: wrapSetting, wrapChosen }, view);
   const wrapChord = displayChord("alt+z", shell.platform);
   const saveAs = (
     <Button size="sm" onClick={() => store.openSaveAs(projectId)}>
@@ -314,7 +321,7 @@ function DocumentView({
               kbd={wrapChord}
               pressed={wrap}
               icon={<WrapLines />}
-              onClick={store.toggleWrap}
+              onClick={() => store.toggleWrap(projectId)}
             />
           )}
           <span className="tm-editor-sep" aria-hidden="true" />

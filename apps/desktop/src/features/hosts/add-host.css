@@ -483,11 +483,11 @@
 .add-host-facts > div[data-tone="muted"] dd {
   color: var(--tm-muted);
 }
-/* A row of options starts at the top, its name level with the first option. */
-.add-host-facts > div[data-tone="choice"] {
+/* A value over several lines starts at the top, its name level with the first. */
+.add-host-facts > div[data-tone="stacked"] {
   align-items: start;
 }
-.add-host-facts > div[data-tone="choice"] dt {
+.add-host-facts > div[data-tone="stacked"] dt {
   min-height: 32px;
 }
 

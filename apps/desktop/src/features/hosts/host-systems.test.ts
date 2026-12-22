@@ -39,8 +39,7 @@ function inventory(system: string | undefined, distroId?: string, checkedMs = 1)
                   ],
           },
         ];
-  const off = { enabled: false, needsUpdate: false, reason: null };
-  return { probes, defaultShell: null, tmuxControl: off, herdrBackgroundSessions: off };
+  return { probes, defaultShell: null };
 }
 
 interface Pending {
@@ -122,11 +121,8 @@ function links() {
       kind: "status",
       // Only whether the link is up matters here.
       connection: kind === "connected" ? { kind } : { kind: "connecting", syncing: false },
-      runtime: { kind: "unchecked" },
       freshness: { kind: "neverRead" },
-      runtimes: [],
-      survivesLogout: "unknown",
-      survivesReboot: "unknown",
+      unconfirmed: null,
     });
   return { fake, send, listening: (id: string) => listeners.has(id), stops: () => stops };
 }
