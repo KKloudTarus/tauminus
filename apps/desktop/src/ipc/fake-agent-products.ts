@@ -10,7 +10,7 @@
 import type { AgentProductView, SupportView } from "./bindings.ts";
 
 /** A host's system as the catalog's platform support goes; `null` before a check found one. */
-export type FakeSystem = "windows" | "macos" | "linux" | null;
+type FakeSystem = "windows" | "macos" | "linux" | null;
 
 type Os = "yes" | "no" | "unknown";
 
