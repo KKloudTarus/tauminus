@@ -469,6 +469,32 @@ it("disables remote OS Reveal and starts a new project with Files, not previous 
     .toHaveAttribute("aria-selected", "true");
 });
 
+it("reads Git again once Reconnect brings the host back", async () => {
+  const f = await fixture();
+  const remote = { ...project, host: "saved" };
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({
+      code: "connect_failed",
+      message: "File listing needs a connection.",
+    }),
+  );
+  f.gitStatus.mockRejectedValueOnce(new Error("not connected"));
+  vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await expect.element(view.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledOnce());
+  await view.getByRole("button", { name: "Reconnect" }).click();
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  // Without a second read the note kept saying "not connected" beside a live listing.
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(2));
+  await expect.element(view.getByText("not connected")).not.toBeInTheDocument();
+  expect(view.getByRole("button", { name: "Retry Git status" }).query()).toBeNull();
+});
+
 it("shows denied Retry closed and reconnects an offline listing only on explicit action", async () => {
   const f = await fixture();
   const remote = { ...project, host: "saved" };

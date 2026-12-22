@@ -869,6 +869,13 @@ function TreePane({
   const folderMenuOpen = menu !== undefined && !menu.row;
   /** A folder failed because the host is down: its card is the one notice. */
   const hostDown = errors.some(([, folder]) => folder.offline);
+  // Git's answer from while the host was down is stale once it is back.
+  const offline = Boolean(root?.offline) || hostDown;
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (wasOffline.current && !offline && visible) void probeRepository();
+    wasOffline.current = offline;
+  }, [offline, visible, probeRepository]);
   const listingStatus =
     listing === "running" || root?.state === "loading"
       ? "Listing…"
