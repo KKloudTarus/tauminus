@@ -12,7 +12,6 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
-import { Field } from "@/design/Field.tsx";
 import {
   AgentMark,
   ArrowLeft,
@@ -405,26 +404,31 @@ export function useEnvironmentSteps({
     const wantsInstall = isInstall(runtime) && !installs(installed, runtime);
     body = (
       <>
-        <PreflightList host={host} facts={facts} />
-        <Field className="add-host-inline-field" label="Default shell">
-          {(control) => (
-            <Select
-              {...control}
-              value={chosenShell}
-              disabled={busy !== undefined}
-              placeholder="Choose a shell"
-              options={facts.shells.map((s) => ({
-                value: s.path,
-                label: `${described(s)} (${s.path})`,
-              }))}
-              onChange={(path) => {
-                installIntent.current = undefined;
-                setChosenShell(path);
-                setFailure(undefined);
-              }}
-            />
-          )}
-        </Field>
+        <PreflightList
+          host={host}
+          facts={facts}
+          extra={{
+            icon: <TerminalMark />,
+            term: "Default shell",
+            value: (
+              <Select
+                aria-label="Default shell"
+                value={chosenShell}
+                disabled={busy !== undefined}
+                placeholder="Choose a shell"
+                options={facts.shells.map((s) => ({
+                  value: s.path,
+                  label: `${described(s)} (${s.path})`,
+                }))}
+                onChange={(path) => {
+                  installIntent.current = undefined;
+                  setChosenShell(path);
+                  setFailure(undefined);
+                }}
+              />
+            ),
+          }}
+        />
         {busy && <p className="mt-3 mb-0 text-sm text-muted">{busy}</p>}
         {failure && (
           <div className="mt-3">
@@ -591,7 +595,15 @@ function Failure({ title }: { title: string }) {
 }
 
 /** What preflight found, one row per kind; a failed check names its reason. */
-function PreflightList({ facts }: { host: AddedHost; facts: PreflightFacts }) {
+function PreflightList({
+  facts,
+  extra,
+}: {
+  host: AddedHost;
+  facts: PreflightFacts;
+  /** A row to add after the facts, such as the default shell's picker. */
+  extra?: FactRow;
+}) {
   const shells = facts.shells
     .map((s) => (s.name === facts.login?.name ? `${s.name} (login)` : s.name))
     .join(", ");
@@ -613,6 +625,7 @@ function PreflightList({ facts }: { host: AddedHost; facts: PreflightFacts }) {
       value: `Check failed: ${f.reason}`,
       tone: "danger",
     });
+  if (extra) rows.push(extra);
   return <FactRows label="Preflight results" rows={rows} />;
 }
 

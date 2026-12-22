@@ -405,30 +405,64 @@
   font-size: var(--tm-fs-sm);
   overflow-wrap: anywhere;
 }
-.add-host-step-count {
+/* Where the wizard is: the count over one dot per step, done steps filled
+   and the current one drawn longer. */
+.add-host-progress {
+  display: grid;
   flex: none;
   align-self: flex-start;
+  justify-items: end;
+  gap: 6px;
   margin-inline-start: auto;
+}
+.add-host-step-count {
+  /* Level with the title's first line. */
+  line-height: calc(var(--tm-fs-lg) * 1.3);
   color: var(--tm-muted);
   font-size: var(--tm-fs-xs);
 }
+.add-host-dots {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.add-host-dots > li {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--tm-line-strong);
+  transition: width 160ms ease;
+}
+.add-host-dots > li[data-state="done"] {
+  background: color-mix(in oklch, var(--tm-accent) 55%, transparent);
+}
+.add-host-dots > li[data-state="now"] {
+  width: 18px;
+  background: var(--tm-accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .add-host-dots > li {
+    transition: none;
+  }
+}
 
 /* Facts as quiet rows: a mark, the name, the value; no rules between. */
+/* Flush with the hero's tile, so the marks, the tile and Back share one edge;
+   the values start where the hero's title does. */
 .add-host-facts {
   display: grid;
-  gap: 2px;
-  margin: 0 0 var(--tm-space-4);
-  padding: 6px var(--tm-space-3);
-  border-radius: var(--tm-field-radius);
-  background: var(--tm-elev);
+  gap: var(--tm-space-1);
+  margin: 0 0 var(--tm-space-2);
   font-size: var(--tm-fs-sm);
 }
 .add-host-facts > div {
   display: grid;
-  grid-template-columns: 140px 1fr;
+  grid-template-columns: 148px 1fr;
   gap: var(--tm-space-3);
-  align-items: baseline;
-  padding: 6px 0;
+  align-items: center;
+  min-height: 32px;
 }
 .add-host-facts dt {
   display: flex;
@@ -450,14 +484,6 @@
 }
 .add-host-facts > div[data-tone="danger"] dd {
   color: var(--tm-red);
-}
-
-/* The default shell sits on one row: its name, then the picker. */
-.add-host-inline-field {
-  display: grid;
-  grid-template-columns: 140px 1fr;
-  align-items: center;
-  gap: var(--tm-space-3);
 }
 
 /* A host key: its type and a copy button over the fingerprint, one soft card. */
@@ -482,6 +508,7 @@
 
 /* Back stands apart at the left of a step's footer. */
 .tm-dialog-foot > .tm-step-back {
+  margin-inline-start: -14px;
   margin-inline-end: auto;
 }
 

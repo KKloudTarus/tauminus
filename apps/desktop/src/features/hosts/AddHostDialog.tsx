@@ -874,13 +874,6 @@ function StepHero({
       className="add-host-hero"
       data-tone={failed ? "danger" : now === "ready" ? "ok" : undefined}
     >
-      <ol aria-label="Add host steps" className="sr-only">
-        {STEPS.map((step, i) => (
-          <li key={step} aria-current={i === at ? "step" : undefined}>
-            {STEP_LABEL[step]}
-          </li>
-        ))}
-      </ol>
       {hero && (
         <>
           <span className="add-host-hero-icon" aria-hidden="true">
@@ -892,9 +885,23 @@ function StepHero({
           </div>
         </>
       )}
-      <span className="add-host-step-count" aria-hidden="true">
-        Step {at + 1} of {STEPS.length}
-      </span>
+      <div className="add-host-progress">
+        <span className="add-host-step-count" aria-hidden="true">
+          Step {at + 1} of {STEPS.length}
+        </span>
+        <ol aria-label="Add host steps" className="add-host-dots">
+          {STEPS.map((step, i) => (
+            <li
+              key={step}
+              title={STEP_LABEL[step]}
+              data-state={i < at ? "done" : i === at ? "now" : undefined}
+              aria-current={i === at ? "step" : undefined}
+            >
+              <span className="sr-only">{STEP_LABEL[step]}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
     </div>
   );
 }
