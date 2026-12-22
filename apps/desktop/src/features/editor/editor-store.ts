@@ -155,6 +155,8 @@ export interface EditorSnapshot {
   readonly navigators: ReadonlyMap<string, Navigator>;
   /** Whether long lines soft wrap: the setting, or Alt+Z since it last changed. */
   readonly wrap: boolean;
+  /** Alt+Z chose `wrap` since the setting last changed, so no view changes it. */
+  readonly wrapChosen: boolean;
   /** Spaces per indent level. When unset, each file uses its detected indent. */
   readonly indentWidth: number | undefined;
   /** How each file kind with a preview shows: its source, both side by side, or the preview. */
@@ -169,6 +171,18 @@ const DOCUMENT_VIEWS: ReadonlySet<string> = new Set<DocumentView>(["source", "sp
 
 function isView(value: string | null | undefined): value is DocumentView {
   return value != null && DOCUMENT_VIEWS.has(value);
+}
+
+/**
+ * Whether a document shown as `view` soft wraps. Beside a preview the source
+ * column is half as wide, and Markdown is often hard wrapped near 80 columns,
+ * so split view wraps unless Alt+Z said otherwise.
+ */
+export function softWraps(
+  snapshot: Pick<EditorSnapshot, "wrap" | "wrapChosen">,
+  view: DocumentView,
+): boolean {
+  return snapshot.wrapChosen ? snapshot.wrap : snapshot.wrap || view === "split";
 }
 
 /** The kind of preview a path has, or none. */
@@ -444,6 +458,7 @@ export class EditorStore {
       docs: new Map(),
       navigators: new Map(),
       wrap: this.#lastWrap,
+      wrapChosen: false,
       indentWidth: indent,
       views: storedViews(this.#storage),
     };
@@ -512,24 +527,49 @@ export class EditorStore {
     return this.#wrapOverride ?? this.#lastSetting;
   }
 
+  /** How a document shows: its preview kind's view, or source when it has none. */
+  #viewOf(projectId: string): DocumentView {
+    const doc = this.#snapshot.docs.get(projectId);
+    const kind = doc && whole(doc.body) ? previewKind(doc.path) : undefined;
+    return kind ? this.#snapshot.views[kind] : "source";
+  }
+
+  /** The wrap a document should have now, for a view it shows or will show. */
+  #wrapIn(view: DocumentView): boolean {
+    return softWraps({ wrap: this.#wrapNow(), wrapChosen: this.#wrapOverride !== undefined }, view);
+  }
+
   /** Gives every document the wrap it should have, once it changed. */
   #applyWrap(): void {
     const wrap = this.#wrapNow();
-    if (wrap === this.#lastWrap) return;
-    this.#lastWrap = wrap;
-    this.#set({ wrap });
-    void this.#editor?.then((editor) => {
-      if (wrap !== this.#lastWrap) return;
-      for (const projectId of this.#states.keys()) this.#apply(projectId, editor.wrapEffect(wrap));
+    const wrapChosen = this.#wrapOverride !== undefined;
+    if (wrap !== this.#lastWrap || wrapChosen !== this.#snapshot.wrapChosen) {
+      this.#lastWrap = wrap;
+      this.#set({ wrap, wrapChosen });
+    }
+    this.#syncWrap();
+  }
+
+  /** Reconfigures each document whose wrap differs from what its view asks for. */
+  #syncWrap(): void {
+    if (this.#states.size === 0) return;
+    void this.#editor?.then((cm) => {
+      for (const projectId of this.#states.keys()) {
+        const state = this.#views.get(projectId)?.state ?? this.#states.get(projectId);
+        const wrap = this.#wrapIn(this.#viewOf(projectId));
+        if (state && cm.wrapsLines(state) !== wrap) this.#apply(projectId, cm.wrapEffect(wrap));
+      }
     });
   }
 
   /**
    * Soft wrap on or off for every open document (Alt+Z, as VS Code has it),
-   * until the setting changes. The setting itself stays as it is.
+   * until the setting changes. The setting itself stays as it is. From a
+   * document, it flips the wrap that document shows.
    */
-  toggleWrap = (): void => {
-    this.#wrapOverride = !this.#wrapNow();
+  toggleWrap = (projectId?: string): void => {
+    const shown = projectId === undefined ? this.#wrapNow() : this.#wrapIn(this.#viewOf(projectId));
+    this.#wrapOverride = !shown;
     this.#applyWrap();
   };
 
@@ -542,6 +582,7 @@ export class EditorStore {
       // A full or refused storage keeps the choice for this run only.
     }
     this.#set({ views: { ...this.#snapshot.views, [kind]: view } });
+    this.#syncWrap();
   }
 
   /** Starts the wait for unsaved text that may save by itself and has none running. */
@@ -760,13 +801,14 @@ export class EditorStore {
           mixed: file.mixedLineEndings,
         };
       }
+      const kind = whole(body) ? previewKind(path) : undefined;
       const state = editor.createDocument({
         text,
         label: `Edit ${path}`,
         readOnly: body.readOnly !== undefined,
         indent: effectiveIndent(body.detectedIndent, this.#snapshot.indentWidth),
-        wrap: this.#wrapNow(),
-        toggleWrap: this.toggleWrap,
+        wrap: this.#wrapIn(kind ? this.#snapshot.views[kind] : "source"),
+        toggleWrap: () => this.toggleWrap(projectId),
         save: () => {
           // A read-only file saves only to a new path (spec 11-R13).
           if (body.readOnly === undefined) void this.save(projectId);
@@ -1007,8 +1049,8 @@ export class EditorStore {
       label: "Edit " + doc.path,
       readOnly: true,
       indent: effectiveIndent(doc.body.detectedIndent, this.#snapshot.indentWidth),
-      wrap: this.#wrapNow(),
-      toggleWrap: this.toggleWrap,
+      wrap: this.#wrapIn("source"),
+      toggleWrap: () => this.toggleWrap(projectId),
       save: () => {},
     });
     const needle = match?.query.replace(/\r\n?/gu, "\n") ?? "";
@@ -1575,6 +1617,8 @@ export class EditorStore {
       },
       generation,
     );
+    // Another extension may have another view, and so another wrap.
+    this.#syncWrap();
     // A save asked for while the copy was written goes to the copy.
     this.#settle(projectId);
     return undefined;

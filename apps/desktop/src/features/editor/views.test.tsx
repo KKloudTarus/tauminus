@@ -118,6 +118,77 @@ it("Alt+Z holds until the setting changes, which then wins", () => {
   expect(store.getSnapshot().wrap).toBe(true);
 });
 
+it("soft wraps the source beside a preview until Alt+Z turns it off", async () => {
+  const f = await fixture();
+  await f.files.write("p", "note.md", "# Report\n\n" + "word ".repeat(60) + "\n");
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("note.md"));
+  const editor = page.getByRole("region", { name: "Editor: note.md" });
+  const view = await viewOf("note.md");
+  const wrap = editor.getByRole("button", { name: "Word wrap" });
+  const wrapping = () => view.contentDOM.classList.contains("cm-lineWrapping");
+  // The setting is off, yet split view wraps the half-width source.
+  expect(f.store.getSnapshot().wrap).toBe(false);
+  await expect.poll(wrapping).toBe(true);
+  await expect.element(wrap).toHaveAttribute("aria-pressed", "true");
+
+  // Source alone follows the setting again.
+  await editor.getByRole("button", { name: "Source" }).click();
+  await expect.poll(wrapping).toBe(false);
+  await expect.element(wrap).toHaveAttribute("aria-pressed", "false");
+  await editor.getByRole("button", { name: "Split" }).click();
+  await expect.poll(wrapping).toBe(true);
+
+  // Alt+Z flips what the document shows, and split view keeps that choice.
+  view.focus();
+  await userEvent.keyboard("{Alt>}z{/Alt}");
+  await expect.poll(wrapping).toBe(false);
+  await expect.element(wrap).toHaveAttribute("aria-pressed", "false");
+  await editor.getByRole("button", { name: "Source" }).click();
+  await editor.getByRole("button", { name: "Split" }).click();
+  await expect.poll(wrapping).toBe(false);
+  await wrap.click();
+  await expect.poll(wrapping).toBe(true);
+  expect(f.store.getSnapshot()).toMatchObject({ wrap: true, wrapChosen: true });
+});
+
+it("sets the preview in the source's mono face, size and line height, in a column of 88 characters", async () => {
+  const f = await fixture();
+  await f.files.write("p", "note.md", "# Report\n\nBody with `code` in it.\n\n```\nblock\n```\n");
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("note.md"));
+  const view = await viewOf("note.md");
+  const preview = page.getByLabelText("Markdown preview");
+  await expect.element(preview.getByRole("heading", { name: "Report" })).toBeVisible();
+  const article = preview.element();
+  const styleOf = (selector: string) => {
+    const element = article.querySelector(selector);
+    if (!element) throw new Error(`No ${selector} in the preview`);
+    return getComputedStyle(element);
+  };
+  const body = getComputedStyle(article);
+  const source = getComputedStyle(view.scrollDOM);
+  expect(body.fontFamily).toContain("JetBrains Mono");
+  expect(body.fontFamily).toBe(source.fontFamily);
+  expect(body.fontSize).toBe(getComputedStyle(view.dom).fontSize);
+  expect(body.lineHeight).toBe(source.lineHeight);
+  expect(body.fontVariantLigatures).toBe("none");
+
+  const paragraph = styleOf("p");
+  const heading = styleOf("h1");
+  const size = Number.parseFloat(body.fontSize);
+  expect(paragraph.maxWidth).toBe(`${size * 0.6 * 88}px`);
+  // A larger heading keeps the same column.
+  expect(heading.maxWidth).toBe(paragraph.maxWidth);
+  expect(Number.parseFloat(heading.fontSize)).toBeGreaterThan(size);
+
+  // Code is marked by a tint, not a face or size of its own.
+  const inline = styleOf("p code");
+  expect(inline.fontSize).toBe(body.fontSize);
+  expect(inline.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+  expect(styleOf("pre code").fontSize).toBe(body.fontSize);
+});
+
 it("marks each preview block with the source line it starts on, and draws no link target", () => {
   const element = document.createElement("article");
   renderMarkdown(

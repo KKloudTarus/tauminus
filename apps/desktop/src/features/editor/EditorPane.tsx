@@ -48,6 +48,7 @@ import {
   overwriteReady,
   previewKind,
   saveFailed,
+  softWraps,
 } from "./editor-store.ts";
 import { PdfPreview } from "./PdfPreview.tsx";
 import { RangeControls } from "./RangeControls.tsx";
@@ -119,6 +120,7 @@ export function EditorPane({
         asking={snapshot.asking?.projectId === doc.projectId ? snapshot.asking : undefined}
         navigator={snapshot.navigators.get(doc.projectId)}
         wrap={snapshot.wrap}
+        wrapChosen={snapshot.wrapChosen}
         indentWidth={snapshot.indentWidth}
         views={snapshot.views}
       />
@@ -133,7 +135,8 @@ function DocumentView({
   shell,
   asking,
   navigator,
-  wrap,
+  wrap: wrapSetting,
+  wrapChosen,
   indentWidth,
   views,
 }: {
@@ -144,6 +147,7 @@ function DocumentView({
   asking: EditorSnapshot["asking"];
   navigator: Navigator | undefined;
   wrap: boolean;
+  wrapChosen: boolean;
   indentWidth: number | undefined;
   views: EditorSnapshot["views"];
 }) {
@@ -178,7 +182,7 @@ function DocumentView({
       const key = (event: KeyboardEvent) => {
         if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ") {
           event.preventDefault();
-          store.toggleWrap();
+          store.toggleWrap(projectId);
         }
       };
       element.addEventListener("keydown", key);
@@ -187,7 +191,7 @@ function DocumentView({
         preview.current = null;
       };
     },
-    [store],
+    [store, projectId],
   );
   useEffect(() => {
     const parent = comparison.current;
@@ -253,6 +257,7 @@ function DocumentView({
   // Markdown shows as source, split or preview; a file shown in ranges has no preview.
   const kind = text && text.rangeSize === undefined ? previewKind(path) : undefined;
   const view: ViewMode = kind ? views[kind] : "source";
+  const wrap = softWraps({ wrap: wrapSetting, wrapChosen }, view);
   const wrapChord = displayChord("alt+z", shell.platform);
   const saveAs = (
     <Button size="sm" onClick={() => store.openSaveAs(projectId)}>
@@ -312,7 +317,7 @@ function DocumentView({
               kbd={wrapChord}
               pressed={wrap}
               icon={<WrapLines />}
-              onClick={store.toggleWrap}
+              onClick={() => store.toggleWrap(projectId)}
             />
           )}
           <span className="tm-editor-sep" aria-hidden="true" />
