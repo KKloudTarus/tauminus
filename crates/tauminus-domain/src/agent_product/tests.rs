@@ -442,7 +442,8 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
             "{product:?}"
         );
     }
-    // Recognized only, for now: every permit off until stated.
+    // Recognized only, for now: a product with no adapter states every
+    // permit off.
     for product in AgentProduct::ALL {
         if product.profile().launch.is_none() {
             assert_eq!(product.profile().permits, DETECT_ONLY, "{product:?}");

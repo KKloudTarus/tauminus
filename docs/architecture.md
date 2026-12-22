@@ -947,12 +947,16 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   other programs, and `pi` named Oh My Pi in its early releases. Identity
   needs more evidence, such as a registered entry point.
 - Recognition is kept apart from `AgentCli`, the launch adapters. A product
-  reaches one only through its explicit `launch` mapping, and launch,
-  install, update, hooks and supervised mode are separate permits that are
-  off unless the catalog states them. A permit caps the capability matrix
-  and the launch adapter; it never grants anything. Today Claude Code, Codex, OpenCode
-  and Gemini CLI map to the four built-in adapters. Grants and launch
-  eligibility stay with the launch policy.
+  reaches one only through its explicit `launch` mapping. Launch, install,
+  update, hooks and supervised mode are separate permits, and each product
+  states every one; there is no default. Permits are declarations checked
+  by tests, not a runtime gate: nothing reads them at runtime. Tests hold
+  the capability matrix and the launch adapter inside them, so turning one
+  off fails those tests but stops nothing by itself, and #1040 must enforce
+  its gates where it acts rather than rely on flipping a permit. A permit
+  never grants anything. Today Claude Code, Codex, OpenCode and Gemini CLI
+  map to the four built-in adapters. Grants and launch eligibility stay
+  with the launch policy.
 - Saved data keeps its keys. `Key` maps each older key space to a product
   and back: preflight probe groups, which also key host inventory rows and
   the saved launch arguments `agents.{group}Args` (`claude`, `gemini`), the

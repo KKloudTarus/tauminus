@@ -17,8 +17,10 @@
 //!
 //! Detection reads this catalog and grants nothing. Launching stays with
 //! [`AgentCli`]: a product reaches it only through its explicit `launch`
-//! mapping, and every privilege is a separate [`Permit`] that defaults to
-//! nothing. Grants and launch eligibility belong to the launch policy.
+//! mapping. Every privilege is a separate [`Permit`] that each product
+//! states; there is no default. Permits are declarations that tests check,
+//! not a runtime gate. Grants and launch eligibility belong to the launch
+//! policy.
 //!
 //! Saved data keeps its keys. [`Key`] names each older key space (preflight
 //! probe groups, which also key host inventory and the saved launch
@@ -221,11 +223,14 @@ pub enum Permit {
     NotSupported,
 }
 
-/// The most Tauminus may do with a product, beyond recognizing it. A permit
-/// caps the adapters: tests hold the capability matrix and the launch
-/// adapter inside it, so turning one off here is enough to forbid it. It is
-/// never a grant: the matrix, the adapter and the launch policy still decide
-/// per host, version and user, and may do less.
+/// The most Tauminus may do with a product, beyond recognizing it, as a
+/// declaration. Nothing reads a permit at runtime: tests hold the capability
+/// matrix and the launch adapter inside it, so turning one off fails those
+/// tests until the code stops doing it, and stops nothing by itself. Work
+/// that needs a runtime gate, such as #1040, enforces it where it acts and
+/// does not rely on flipping a permit here. A permit is never a grant: the
+/// matrix, the adapter and the launch policy still decide per host, version
+/// and user, and may do less.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permits {
     /// Starting it through its [`AgentCli`] launch adapter.
