@@ -108,6 +108,14 @@ interface PhonePanel {
   showDiff: () => void;
 }
 
+/** `text` as a sentence: a capital first letter and a closing full stop. */
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return trimmed;
+  const body = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/u.test(body) ? body : `${body}.`;
+}
+
 export function Inspector({
   store,
   project,
@@ -859,6 +867,8 @@ function TreePane({
     });
   }, [rows, state.folders]);
   const folderMenuOpen = menu !== undefined && !menu.row;
+  /** A folder failed because the host is down: its card is the one notice. */
+  const hostDown = errors.some(([, folder]) => folder.offline);
   const listingStatus =
     listing === "running" || root?.state === "loading"
       ? "Listing…"
@@ -934,8 +944,11 @@ function TreePane({
           !screenTab &&
           tab === "files" &&
           changesError &&
-          changesError !== CHECKING_GIT && (
-            <div className="inspector-note">
+          changesError !== CHECKING_GIT &&
+          // A host that is down says so once, with Reconnect, below.
+          !root?.offline &&
+          !hostDown && (
+            <div className="inspector-note inspector-git-note">
               <p role="alert">{changesError}</p>
               {gitClient && (
                 <Button size="sm" onClick={() => void probeRepository()}>
@@ -1130,7 +1143,7 @@ function TreePane({
                 </Button>
               </div>
             )}
-            {root?.offline && (
+            {root?.offline && !hostDown && (
               // The status above announces it; this line shows it.
               <p className="inspector-note" aria-hidden="true">
                 Offline; showing the last listing.
@@ -1151,7 +1164,14 @@ function TreePane({
                 {errors.map(([failedPath, folder]) => (
                   <div key={failedPath} className="inspector-error">
                     <strong>{failedPath ? display(failedPath) : host}</strong>
-                    <p>{folder.error}</p>
+                    {folder.offline ? (
+                      <>
+                        <p>Not connected. The files shown are from the last listing.</p>
+                        <p className="inspector-error-detail">{sentence(folder.error ?? "")}</p>
+                      </>
+                    ) : (
+                      <p>{folder.error}</p>
+                    )}
                     {folder.offline && tree.project.host ? (
                       <Button
                         size="sm"
