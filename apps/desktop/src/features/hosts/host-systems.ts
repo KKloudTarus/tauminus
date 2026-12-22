@@ -15,11 +15,14 @@
 //   3. A successful write makes subsequent callers read the new inventory.
 //      Overlapping live checks use request order, independent of the desktop clock.
 //   4. A check that did not find the system keeps the one found before: a
-//      host that was offline for one check keeps its mark.
+//      host that was offline for one check keeps its mark, and an earlier
+//      check that found it still counts when the failed one answers first.
 //   5. A host saved without a check (imported, or saved from the form) has
-//      no system. Once its row shows it connected, the store checks it once
-//      per run. The check reuses the live login and never prompts; one that
-//      fails is not retried until the app starts again.
+//      no system. Once its row shows it connected, the store reads its system
+//      once per run, with the OS-only check: it runs over the open connection,
+//      never logs in or prompts, and reads nothing else. One that fails is not
+//      retried until the app starts again. Any check that returns the `os`
+//      group (a full check, as Add host runs, or the OS-only one) ends the wait.
 //
 // Cost: a lookup is one map probe. At most SYSTEM_REQUESTS reads run at once;
 // the remaining stored reads wait in a queue.
@@ -132,6 +135,9 @@ export class HostSystems {
     this.client = inner && {
       get: (host) => this.#stored(host, true),
       run: (host) => this.#read(host, () => inner.run(host)),
+      ...(inner.os && {
+        os: (host: string | null) => this.#read(host, () => inner.os!(host)),
+      }),
       setDefaultShell: async (host, path) => {
         const entry = this.#entry(host);
         const generation = entry.generation;
@@ -262,12 +268,11 @@ export class HostSystems {
     }
   }
 
-  /** Rule 5: check a never-checked host once, when its link is up. */
+  /** Rule 5: read the system of a never-checked host once, when its link is up. */
   #learnWhenConnected(host: string, entry: HostSystem): void {
     const client = this.client;
-    if (!this.#links || !client?.run || entry.stopLink || this.#learned.has(host)) return;
+    if (!this.#links || !client?.os || entry.stopLink || this.#learned.has(host)) return;
     if (!entry.listeners.size) return;
-    const run = client.run.bind(client);
     let stop: (() => void) | undefined = undefined;
     const done = () => {
       stop?.();
@@ -280,7 +285,7 @@ export class HostSystems {
         if (this.#learned.has(host) || !entry.unchecked) return done();
         this.#learned.add(host);
         done();
-        void run(host).catch(() => {});
+        void client.os?.(host).catch(() => {});
       },
       () => done(),
     );
@@ -308,12 +313,21 @@ export class HostSystems {
       } else {
         // Existing callers get their original snapshot. A queued read has yet to take one.
         if (entry.read && !this.#queue.has(entry.read)) delete entry.read;
-        if (version < entry.lastCheck) return view;
-        entry.lastCheck = version;
+        // Rule 4 in request order: a check that found no system never hides an earlier
+        // one that did, even when it answers first.
+        if (systemOf(view) !== undefined) {
+          if (version < entry.lastCheck) return view;
+          entry.lastCheck = version;
+        }
       }
       if (host === null || (this.#targets && !this.#targets.has(host))) return view;
       const found = systemOf(view);
-      if (stored && !view.probes.some((p) => p.group === "os")) {
+      if (view.probes.some((p) => p.group === "os")) {
+        // Rule 5: a check returned the system's group, so the host needs no other.
+        delete entry.unchecked;
+        entry.stopLink?.();
+        delete entry.stopLink;
+      } else if (stored) {
         entry.unchecked = true;
         this.#learnWhenConnected(host, entry);
       }
