@@ -178,17 +178,13 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
         let path = outcome::tool_path(path)
             .filter(|path| names(path, command, family))
             .ok_or(Reason::BadRecord)?;
-        let state = match state {
+        let mut state = match state {
             "self" => TargetState::Itself,
             "ok" => TargetState::Resolved,
             "missing" => TargetState::Missing,
             "denied" => TargetState::Denied,
             "unknown" => TargetState::Unknown,
             _ => return Err(Reason::BadRecord),
-        };
-        let target = match target {
-            "" => None,
-            target => Some(outcome::tool_path(target).ok_or(Reason::BadRecord)?),
         };
         let runner = match runner {
             "native" => Some(EntryKind::Native),
@@ -197,14 +193,24 @@ pub(super) fn parse(bytes: &[u8], family: OsFamily) -> Result<Vec<PathMatch>, Re
             "-" => None,
             _ => return Err(Reason::BadRecord),
         };
+        // A target the check refuses (a hidden or bidirectional character, too long) costs only
+        // this match: it is kept as one whose target is unknown, with nothing read from it.
+        let target = match target {
+            "" => None,
+            target => outcome::tool_path(target).or_else(|| {
+                state = TargetState::Unknown;
+                None
+            }),
+        };
+        let unknown = state == TargetState::Unknown;
         matches.push(PathMatch {
             command: (*command).to_owned(),
             path,
-            target: target.filter(|_| state != TargetState::Unknown),
+            target: target.filter(|_| !unknown),
             state,
-            runner,
-            package: package_meta(package),
-            file: file_meta(product, version),
+            runner: runner.filter(|_| !unknown),
+            package: package_meta(package).filter(|_| !unknown),
+            file: file_meta(product, version).filter(|_| !unknown),
         });
     }
     Ok(matches)

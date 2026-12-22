@@ -75,7 +75,7 @@ fn a_record_out_of_shape_fails_the_whole_read() {
         "",
     ];
     assert!(parse(record(good).as_bytes(), OsFamily::Posix).is_ok());
-    let cases: [(usize, &str); 8] = [
+    let cases: [(usize, &str); 6] = [
         // A command the catalog does not have.
         (0, "bash"),
         // A relative path, or one that names another file.
@@ -83,10 +83,7 @@ fn a_record_out_of_shape_fails_the_whole_read() {
         (1, "/usr/bin/codex"),
         (1, "/usr/bin/claude.exe"),
         (2, "fine"),
-        // A target with a control character.
-        (3, "/usr/lib/a\u{7}b"),
         (4, "perl"),
-        (3, "relative/cli.js"),
     ];
     for (at, value) in cases {
         let mut fields = good;
@@ -96,6 +93,22 @@ fn a_record_out_of_shape_fails_the_whole_read() {
             Err(Reason::BadRecord),
             "{at}: {value}"
         );
+    }
+    // A target the check refuses costs only its own match, which keeps no target and nothing
+    // read from it; the other records are still read.
+    for target in ["/usr/lib/a\u{7}b", "relative/cli.js", "/usr/lib/a\u{200b}b"] {
+        let mut odd = good;
+        odd[3] = target;
+        let found = parse(
+            format!("{}{}", record(odd), record(good)).as_bytes(),
+            OsFamily::Posix,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2, "{target:?}");
+        assert_eq!(found[0].state, TargetState::Unknown, "{target:?}");
+        assert_eq!(found[0].target, None, "{target:?}");
+        assert_eq!(found[0].runner, None, "{target:?}");
+        assert_eq!(found[1].state, TargetState::Resolved, "{target:?}");
     }
     assert_eq!(
         parse(b"agent\tclaude\t/usr/bin/claude\n", OsFamily::Posix),
