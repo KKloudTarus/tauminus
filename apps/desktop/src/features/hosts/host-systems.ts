@@ -264,9 +264,10 @@ export class HostSystems {
 
   /** Rule 5: check a never-checked host once, when its link is up. */
   #learnWhenConnected(host: string, entry: HostSystem): void {
-    const run = this.client?.run;
-    if (!this.#links || !run || entry.stopLink || this.#learned.has(host)) return;
+    const client = this.client;
+    if (!this.#links || !client?.run || entry.stopLink || this.#learned.has(host)) return;
     if (!entry.listeners.size) return;
+    const run = client.run.bind(client);
     let stop: (() => void) | undefined = undefined;
     const done = () => {
       stop?.();

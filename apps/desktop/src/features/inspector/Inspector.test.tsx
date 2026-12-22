@@ -144,6 +144,10 @@ it("does not list after a delayed branch response arrives while hidden", async (
   expect(f.client.list).not.toHaveBeenCalled();
 });
 
+const rootName = () => document.querySelector(".inspector-root-name")?.textContent;
+const rootPath = () => document.querySelector(".inspector-root-path")?.textContent;
+const note = () => document.body.textContent ?? "";
+
 it("starts the tree at the folder the focused shell moved to, keeping focus where it was", async () => {
   const f = await fixture();
   await f.files.create("p", "src/deep", "dir");
@@ -158,8 +162,6 @@ it("starts the tree at the folder the focused shell moved to, keeping focus wher
   );
   const view = await render(shown());
   await expect.poll(() => row("src")).toBeTruthy();
-  const rootName = () => document.querySelector(".inspector-root-name")?.textContent;
-  const rootPath = () => document.querySelector(".inspector-root-path")?.textContent;
 
   await view.rerender(shown("/work/src/deep"));
   await expect.poll(rootName).toBe("deep");
@@ -181,17 +183,17 @@ it("starts the tree at the folder the focused shell moved to, keeping focus wher
   // cd never flashes an empty tree.
   await f.files.create("p", "src/slow", "dir");
   await f.files.create("p", "src/slow/late.txt", "file");
-  const listed = deferred<void>();
+  const slowList = deferred<void>();
   const list = f.client.list;
   vi.mocked(list).mockImplementation(async (p, path) => {
-    if (path === "src/slow") await listed.promise;
+    if (path === "src/slow") await slowList.promise;
     return f.files.list(p, path);
   });
   await view.rerender(shown("/work/src/slow"));
   await new Promise((done) => setTimeout(done, 50));
   expect(rootName()).toBe("src");
   expect(row("src/deep")).toBeTruthy();
-  listed.resolve();
+  slowList.resolve();
   await expect.poll(rootName).toBe("slow");
   await expect.poll(() => row("src/slow/late.txt")).toBeTruthy();
   vi.mocked(list).mockImplementation((p, path) => f.files.list(p, path));
@@ -216,8 +218,6 @@ it("starts the tree at a shell folder that is large, unreadable or listed late",
   );
   const view = await render(shown());
   await expect.poll(() => row("README")).toBeTruthy();
-  const rootName = () => document.querySelector(".inspector-root-name")?.textContent;
-  const note = () => document.body.textContent ?? "";
 
   // A folder past the listing limit still shows its first entries.
   await view.rerender(shown("/work/big"));

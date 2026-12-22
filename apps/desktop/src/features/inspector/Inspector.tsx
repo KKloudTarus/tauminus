@@ -668,16 +668,16 @@ function TreePane({
         pendingLink.current === link && link.valid(row.path) && link.valid(path);
       void tree.client
         .linkTarget(tree.project.id, row.path)
-        .then(async (target) => {
-          if (!current(target.path)) return;
-          if (target.directory) {
-            if (!target.path) {
+        .then(async (resolved) => {
+          if (!current(resolved.path)) return;
+          if (resolved.directory) {
+            if (!resolved.path) {
               setQuery("");
               tree.collapse();
               shell.toast("Link opens the project root.");
               return;
             }
-            if (await tree.openDirectory(target.path, current)) showRevealed(target.path);
+            if (await tree.openDirectory(resolved.path, current)) showRevealed(resolved.path);
           } else openFile(row.path, link.action);
         })
         .catch((error: unknown) => {
@@ -796,12 +796,17 @@ function TreePane({
       notify(error);
     }
   };
+  // A new start folder shows open, as the root does when the tree first shows.
+  const [openedFor, setOpenedFor] = useState("");
+  if (target && visible && openedFor !== target) {
+    setOpenedFor(target);
+    setRootOpen(true);
+  }
+  if (!target && openedFor) setOpenedFor("");
   // The folder the tree starts at is listed like any opened folder; the
   // terminal keeps focus.
-  // It opens like any folder; the terminal keeps focus.
   useEffect(() => {
     if (!target || !visible) return;
-    setRootOpen(true);
     const intent = tree.captureIntent();
     // A folder the shell just made (`mkdir x && cd x`) is not in its parent's
     // listing yet: list the parent again before opening it.

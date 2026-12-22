@@ -95,28 +95,37 @@ describe("systemOf", () => {
   });
 });
 
-describe("HostSystems", () => {
-  /** A link client whose statuses the test sends. */
-  function links() {
-    const listeners = new Map<string, (view: LinkView) => void>();
-    let stops = 0;
-    const fake: HostLinkClient = {
-      subscribe: (id, status) => {
-        listeners.set(id, status);
-        return () => {
-          stops++;
-          listeners.delete(id);
-        };
-      },
-      reconnect: async () => {},
-      cancel: async () => {},
-      disable: async () => {},
-    };
-    const send = (id: string, kind: "connected" | "disconnected") =>
-      listeners.get(id)?.({ kind: "status", connection: { kind } } as unknown as LinkView);
-    return { fake, send, listening: (id: string) => listeners.has(id), stops: () => stops };
-  }
+/** A link client whose statuses the test sends. */
+function links() {
+  const listeners = new Map<string, (view: LinkView) => void>();
+  let stops = 0;
+  const fake: HostLinkClient = {
+    subscribe: (id, status) => {
+      listeners.set(id, status);
+      return () => {
+        stops++;
+        listeners.delete(id);
+      };
+    },
+    reconnect: async () => {},
+    cancel: async () => {},
+    disable: async () => {},
+  };
+  const send = (id: string, kind: "connected" | "disconnected") =>
+    listeners.get(id)?.({
+      kind: "status",
+      // Only whether the link is up matters here.
+      connection: kind === "connected" ? { kind } : { kind: "connecting", syncing: false },
+      runtime: { kind: "unchecked" },
+      freshness: { kind: "neverRead" },
+      runtimes: [],
+      survivesLogout: "unknown",
+      survivesReboot: "unknown",
+    });
+  return { fake, send, listening: (id: string) => listeners.has(id), stops: () => stops };
+}
 
+describe("HostSystems", () => {
   test("checks a never-checked host once, when it connects", async () => {
     const { fake, reads, runs } = client();
     const link = links();

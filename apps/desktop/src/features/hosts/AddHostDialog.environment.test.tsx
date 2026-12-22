@@ -11,7 +11,7 @@ import { render } from "vitest-browser-react";
 
 import { Workbench } from "@/app/workbench.ts";
 import { FAKE_PASSWORD, fakeSessionsOver } from "@/ipc/fake.ts";
-import { FakeInstalls } from "@/ipc/fake-install.ts";
+import type { FakeInstalls } from "@/ipc/fake-install.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
