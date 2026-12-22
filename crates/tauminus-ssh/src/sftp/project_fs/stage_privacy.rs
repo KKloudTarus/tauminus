@@ -14,6 +14,9 @@ use crate::connection::{Connection, ExecCapture};
 
 pub(super) const REMOTE_OS_COMMAND: &str = r#"sh -c 'printf "%s\n" "__TAUMINUS_OS_BEGIN__"; PATH=/usr/bin:/bin uname -s; rc=$?; printf "%s\n" "__TAUMINUS_OS_END__"; exit "$rc"'"#;
 pub(super) const ACL_SCRIPT: &str = include_str!("stage_acl.py");
+/// Why a save stops on a host that cannot check a folder's access control
+/// lists, and what the user can do about it.
+pub(super) const NO_ACL_TOOL: &str = "the host has neither python3 nor getfacl to confirm that new files in this folder stay private. Install either one, or use Save as";
 
 pub(crate) trait StageExec: Send + Sync {
     fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>>;
@@ -187,6 +190,7 @@ impl StagePrivacy {
                         "remote parent directory has an inheritable access control list that can expose staged files",
                     ));
                 }
+                Ok("ERR_NO_TOOL") => return Err(cannot_replace(path, NO_ACL_TOOL)),
                 _ => {
                     return Err(cannot_replace(
                         path,
@@ -218,6 +222,7 @@ impl StagePrivacy {
                 path,
                 "remote staged file changed during privacy verification",
             )),
+            Ok("ERR_NO_TOOL") => Err(cannot_replace(path, NO_ACL_TOOL)),
             _ => Err(cannot_replace(
                 path,
                 "cannot verify remote staged file access control list",
@@ -248,10 +253,58 @@ pub(super) fn acl_command(os: RemoteOs, path: &str, nonce: Option<&[u8]>) -> Str
 /// and the nonce as hex for a check of the stage itself.
 fn acl_words(script: &str, os: &str, path: &str, nonce: Option<&str>) -> String {
     if let Some(nonce) = nonce {
-        python_command(script, &[os, "stage", path, nonce])
+        acl_probe_command(script, &[os, "stage", path, nonce], true)
     } else {
-        python_command(script, &[os, "parent", path])
+        acl_probe_command(script, &[os, "parent", path], true)
     }
+}
+
+/// What a Linux host without `python3` runs in its place: the same verdicts
+/// from `getfacl`, and `ERR_NO_TOOL` when the host has neither. The path
+/// arrives as hex and is decoded through octal `printf` escapes, so any byte
+/// survives. One line, with no single quote, `!` or doubled backslash, so
+/// bash, zsh, fish and tcsh all hand it to `sh` unchanged.
+pub(super) const SHELL_ACL_FALLBACK: &str = concat!(
+    "shift; os=$1; action=$2; h=$3; nonce=${4-}; v=ERR_LOOKUP; tool=; ",
+    "command -v getfacl >/dev/null 2>&1 && tool=1; ",
+    r#"if [ "$os" = linux ] && [ -n "$tool" ]; then "#,
+    // Each hex pair becomes an octal escape; `\134` is printf's backslash.
+    r#"o=; while [ -n "$h" ]; do b=${h%"${h#??}"}; h=${h#??}; o="$o$(printf "\134%03o" "$((0x$b))")"; done; "#,
+    // The trailing x keeps a path's final newlines from `$(...)`.
+    r#"p=$(printf "$o"; printf x); p=${p%x}; "#,
+    r#"if [ "$action" = parent ]; then "#,
+    r#"if [ -L "$p" ]; then v=ERR_MISMATCH; "#,
+    r#"elif [ -d "$p" ]; then "#,
+    r#"if a=$(getfacl -P -c -d "$p" 2>/dev/null); then "#,
+    r#"if [ -z "$(printf %s "$a" | tr -d "[:space:]")" ]; then v=OK_ABSENT; else v=ERR_HAS_ACL; fi; fi; "#,
+    "else v=ERR_MISMATCH; fi; ",
+    // A link or a missing stage is a failed lookup, as `O_NOFOLLOW` makes it in Python.
+    r#"elif [ -L "$p" ]; then v=ERR_LOOKUP; "#,
+    r#"elif [ -f "$p" ]; then "#,
+    r#"if [ "$(stat -c %a:%s "$p" 2>/dev/null)" = "600:$((${#nonce} / 2))" ] && [ "$(od -An -v -tx1 "$p" | tr -d " \n")" = "$nonce" ]; then "#,
+    r#"if a=$(getfacl -P -c "$p" 2>/dev/null); then "#,
+    r#"if printf "%s\n" "$a" | grep -v "^[[:space:]]*$" | grep -Eqv "^(user|group|other)::"; then v=ERR_HAS_ACL; else v=OK_ABSENT; fi; fi; "#,
+    "else v=ERR_MISMATCH; fi; ",
+    "fi; ",
+    "else v=ERR_NO_TOOL; fi; ",
+    r#"printf "%s\n" __TAUMINUS_PROBE_BEGIN__ "$v" __TAUMINUS_PROBE_END__"#,
+);
+
+/// The ACL probe: `python3` runs [`ACL_SCRIPT`] when the host has it and
+/// `python` is true, else [`SHELL_ACL_FALLBACK`] answers. Tests pass false
+/// to reach the fallback on a host that has `python3`.
+pub(super) fn acl_probe_command(script_hex: &str, args: &[&str], python: bool) -> String {
+    let python = if python {
+        r#"command -v python3 >/dev/null 2>&1 && exec python3 -I -c "import sys;exec(bytes.fromhex(sys.argv.pop(1)))" "$@"; "#
+    } else {
+        ""
+    };
+    // The outer shell sees a fixed POSIX script and arguments restricted to plain ASCII.
+    format!(
+        "sh -c 'PATH=/usr/bin:/bin; export PATH; {python}{SHELL_ACL_FALLBACK}' sh {} {}",
+        script_hex,
+        args.join(" ")
+    )
 }
 
 pub(crate) fn python_command(script_hex: &str, args: &[&str]) -> String {
