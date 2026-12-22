@@ -5,7 +5,8 @@
 // rules: a default shell must be one a successful check found, a failed check keeps
 // the last known facts, and a terminal launch reads the default at the moment it opens.
 
-import type { DiscoveryView, InventoryView, ProbeView } from "./bindings.ts";
+import type { AgentsView, DiscoveryView, InventoryView, ProbeView } from "./bindings.ts";
+import { fakeAgentProducts } from "./fake-agent-products.ts";
 import type { PreflightClient } from "./preflight.ts";
 import { type LocalShellView, SessionCommandError } from "./sessions.ts";
 
@@ -67,9 +68,66 @@ function foundProbes(host: string | null, now: number): ProbeView[] {
   ];
 }
 
+type FakeInstall = AgentsView["installs"][number];
+
+/** One installation, with the fields a test leaves out at their unknown values. */
+const install = (fields: Partial<FakeInstall> & { paths: string[] }): FakeInstall => ({
+  product: null,
+  evidence: null,
+  candidates: [],
+  target: fields.paths[0] ?? null,
+  state: "itself",
+  source: null,
+  version: null,
+  versionFrom: null,
+  stale: false,
+  ...fields,
+});
+
+/** The agent CLI installations the fake's inventory read finds on every host. */
+function foundAgents(now: number): AgentsView {
+  return {
+    status: "found",
+    reason: null,
+    checkedMs: now,
+    observedMs: now,
+    installs: [
+      install({
+        product: "codex",
+        evidence: "entryPoint",
+        paths: ["/usr/bin/codex"],
+        target: "/usr/lib/node_modules/@openai/codex/bin/codex.js",
+        state: "resolved",
+        source: { kind: "npm", name: "@openai/codex" },
+        version: "1.0.0",
+        versionFrom: "packageMetadata",
+      }),
+      install({
+        product: "opencode",
+        evidence: "versionCommand",
+        paths: ["/usr/bin/opencode"],
+        version: "1.0",
+        versionFrom: "versionCommand",
+      }),
+      install({
+        product: "qwen-code",
+        evidence: "entryPoint",
+        paths: ["/usr/bin/qwen", "/usr/local/bin/qwen"],
+        target: "/usr/lib/node_modules/@qwen-code/qwen-code/cli-entry.js",
+        state: "resolved",
+        source: { kind: "npm", name: "@qwen-code/qwen-code" },
+        version: "0.31.0",
+        versionFrom: "packageMetadata",
+      }),
+      install({ candidates: ["goose"], paths: ["/usr/local/bin/goose"] }),
+    ],
+  };
+}
+
 interface Stored {
   probes: ProbeView[];
   defaultShell: string | null;
+  agents?: AgentsView | null;
 }
 
 export class FakeInventory implements PreflightClient {
@@ -89,9 +147,13 @@ export class FakeInventory implements PreflightClient {
 
   #view(host: string | null): InventoryView {
     const stored = this.#hosts.get(host) ?? { probes: [], defaultShell: null };
+    const found = stored.probes.some((p) => p.group === "os" && p.status === "found");
     return {
       probes: stored.probes.map((p) => ({ ...p, data: p.data.map((d) => ({ ...d })) })),
       defaultShell: stored.defaultShell,
+      agents: stored.agents ? structuredClone(stored.agents) : null,
+      // The fake's hosts are all Linux.
+      products: fakeAgentProducts(found ? "linux" : null),
     };
   }
 
@@ -116,13 +178,27 @@ export class FakeInventory implements PreflightClient {
           data: old?.data ?? [],
         };
       });
-      this.#hosts.set(host, { probes, defaultShell: before?.defaultShell ?? null });
+      // A failed read keeps the installs of the last one that concluded, stale.
+      const agents = before?.agents
+        ? {
+            ...before.agents,
+            status: "failed",
+            reason,
+            checkedMs: this.now,
+            installs: before.agents.installs.map((i) => ({ ...i, stale: true })),
+          }
+        : null;
+      this.#hosts.set(host, { probes, defaultShell: before?.defaultShell ?? null, agents });
       return Promise.resolve(this.#view(host));
     }
     const probes = foundProbes(host, this.now);
     const kept = before?.defaultShell;
     const stillThere = probes.find((p) => p.group === "shells")?.data.some((d) => d.path === kept);
-    this.#hosts.set(host, { probes, defaultShell: stillThere ? (kept ?? null) : null });
+    this.#hosts.set(host, {
+      probes,
+      defaultShell: stillThere ? (kept ?? null) : null,
+      agents: foundAgents(this.now),
+    });
     return Promise.resolve(this.#view(host));
   }
 

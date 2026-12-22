@@ -11,6 +11,7 @@ import "@/design/primitives.css";
 import { settingFromSpec } from "@/ipc/index.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
+import { fakeAgentProducts } from "@/ipc/fake-agent-products.ts";
 import type { PreflightClient } from "@/ipc/index.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 
@@ -997,6 +998,69 @@ it("reviews local tools before granting YOLO, and keeps cancellation safe", asyn
   await expect.element(master).not.toBeChecked();
 });
 
+it("lists one row per installed catalog product and folds the products not found", async () => {
+  const agents = new FakeAgents();
+  const preflight = new FakeInventory();
+  await preflight.run("h1");
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={preflight}
+      agents={async () => agents}
+      onClose={() => {}}
+    />,
+  );
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  // A detection-only product with an install gets its own row, by its catalog name.
+  const qwen = clis.getByText("Qwen Code", { exact: true });
+  await expect.element(qwen).toBeVisible();
+  expect(qwen.element().getAttribute("data-tip")).toBe(
+    "Status from process presence: not measured for this agent yet",
+  );
+  await qwen.click();
+  // One installation reached by two PATH entries stays one row, with both.
+  await expect.element(clis.getByText("/usr/bin/qwen", { exact: true })).toBeVisible();
+  await expect.element(clis.getByText("/usr/local/bin/qwen", { exact: true })).toBeVisible();
+  await expect
+    .element(clis.getByText("Version 0.31.0 · npm @qwen-code/qwen-code", { exact: true }))
+    .toBeVisible();
+  await expect
+    .element(clis.getByText("Detected only. Tauminus does not start or control it."))
+    .toBeVisible();
+  // Only a command name matched: no product is claimed.
+  const goose = clis.getByText("goose", { exact: true });
+  await expect.element(goose).toBeVisible();
+  expect(goose.element().getAttribute("data-tip")).toBe(
+    "Only its name matched. It could be Goose, or another program.",
+  );
+  await expect.element(clis.getByText("Unconfirmed", { exact: true })).toBeVisible();
+  // The launchable products keep their rows; the other 13 products are folded.
+  await expect.element(clis.getByText("Gemini CLI", { exact: true })).toBeVisible();
+  expect(clis.getByText("Hermes Agent", { exact: true }).query()).toBeNull();
+  await clis.getByText("13 more not found").click();
+  await expect.element(clis.getByText(/Hermes Agent, Pi, Oh My Pi/u)).toBeVisible();
+  // Nothing in the list runs past its column at the narrow widths.
+  const fits = async (width: number) => {
+    await page.viewport(width, 800);
+    const list = clis.element().querySelector(".tm-set-agents");
+    if (!(list instanceof HTMLElement)) throw new Error("no agent list");
+    expect(list.scrollWidth, `width ${width}`).toBeLessThanOrEqual(list.clientWidth + 1);
+  };
+  await fits(320);
+  await fits(390);
+  await fits(680);
+  await fits(820);
+  // A failed rescan keeps the last installs, marked stale with the reason.
+  preflight.failChecksWith = "timed out";
+  await view.getByRole("button", { name: "Rescan" }).click();
+  const stale = clis.getByText("Stale", { exact: true }).first();
+  await expect.element(stale).toBeVisible();
+  expect(stale.element().getAttribute("data-tip")).toBe("timed out");
+});
+
 it("keeps unchecked offline agents separate from local launch authority", async () => {
   const agents = new FakeAgents();
   const policy = vi.spyOn(agents, "hostMode");
@@ -1048,6 +1112,8 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   const inventory = {
     probes: [],
     defaultShell: null,
+    agents: null,
+    products: fakeAgentProducts(null),
   };
   const preflight = {
     get: vi.fn<PreflightClient["get"]>(async () => inventory),

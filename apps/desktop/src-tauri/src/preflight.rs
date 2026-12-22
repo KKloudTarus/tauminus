@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! One inventory for all host consumers; no raw execution command is exposed to IPC.
+use crate::agents::{StatusSourceView, SupportView};
 use crate::ipc::{CommandError, ErrorCode};
 use serde::Serialize;
 use specta::Type;
 use std::sync::Arc;
 use std::time::Duration;
+use tauminus_agents::ProductSupport;
 use tauminus_app::{
     ports::HostFolders,
     preflight::{InventoryStore, Preflight, Reason},
@@ -319,6 +321,223 @@ impl PreflightState {
 pub(crate) struct InventoryView {
     probes: Vec<ProbeView>,
     default_shell: Option<String>,
+    /// The agent CLI installations the last inventory read found (#1057), each
+    /// keyed by the catalog's stable product id. `null` before any read.
+    agents: Option<AgentsView>,
+    /// Every catalog product and what Tauminus can tell and do about it on this
+    /// host's system (#1059), in catalog order. With no system known yet, a fact
+    /// that depends on it is `limited`.
+    products: Vec<AgentProductView>,
+}
+/// One catalog product and what Tauminus can tell and do about it on a host
+/// (#1059). Keyed by the catalog's stable id; `launchId` is the launch
+/// adapter's id, the key of every managed control, and only a product with an
+/// adapter has one. Installed copies are the inventory's, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct AgentProductView {
+    /// The catalog's stable id: `claude-code`, `codex`, `hermes`, `qwen-code`.
+    id: String,
+    name: String,
+    /// The command names it is known by, which other programs may share.
+    commands: Vec<String>,
+    /// Native support on the host's system, as the vendor states it.
+    platform: SupportView,
+    /// The status sources read beyond the process; `null` when not measured.
+    status_sources: Option<Vec<StatusSourceView>>,
+    status_note: Option<String>,
+    launch: SupportView,
+    launch_id: Option<String>,
+    /// The host check's probe group, which keys its explicit version check and
+    /// the saved launch arguments: `claude`, `gemini`.
+    probe_group: Option<String>,
+    /// Comparing an installed copy with its release channel.
+    update: SupportView,
+}
+
+impl AgentProductView {
+    fn from_support(support: ProductSupport) -> Self {
+        let profile = support.product.profile();
+        let (status_sources, status_note) = match support.status {
+            Ok(sources) => {
+                let mut views: Vec<StatusSourceView> = Vec::new();
+                for view in sources.iter().copied().map(StatusSourceView::from) {
+                    if !views.contains(&view) {
+                        views.push(view);
+                    }
+                }
+                (Some(views), None)
+            }
+            Err(reason) => (None, Some(reason.to_owned())),
+        };
+        Self {
+            id: profile.id.to_owned(),
+            name: profile.name.to_owned(),
+            commands: profile
+                .aliases
+                .iter()
+                .map(|a| a.command.to_owned())
+                .collect(),
+            platform: support.platform.into(),
+            status_sources,
+            status_note,
+            launch: support.launch.into(),
+            launch_id: profile.launch.map(|cli| cli.id().to_owned()),
+            probe_group: profile.keys.probe_group.map(str::to_owned),
+            update: support.update.into(),
+        }
+    }
+}
+
+/// The agent CLI installations of a host.
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct AgentsView {
+    /// `found`, `notFound`, `failed` or `unsupported`. A failed or unsupported
+    /// read keeps the installs of the last one that concluded, marked stale.
+    status: String,
+    reason: Option<String>,
+    checked_ms: f64,
+    observed_ms: Option<f64>,
+    installs: Vec<AgentInstallView>,
+}
+/// One installation: a product only where evidence confirms it.
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct AgentInstallView {
+    /// The catalog's stable id, when evidence beyond the command name ties the
+    /// install to a product.
+    product: Option<String>,
+    /// What confirmed it: `entryPoint`, `installPath`, `fileMetadata` or
+    /// `versionCommand`.
+    evidence: Option<String>,
+    /// For an unconfirmed install: every product its command names could be.
+    candidates: Vec<String>,
+    /// Every `PATH` entry that leads to it; the first is the one a shell runs.
+    paths: Vec<String>,
+    target: Option<String>,
+    /// `itself`, `resolved`, `missing`, `denied` or `unknown`.
+    state: String,
+    /// `npm`, `homebrewFormula`, `homebrewCask`, `pypi`, `winget` or `vendor`,
+    /// with its package name where it has one; `null` when unknown.
+    source: Option<InstallSourceView>,
+    version: Option<String>,
+    /// `packageMetadata`, `installPath`, `versionCommand` or `fileMetadata`.
+    version_from: Option<String>,
+    /// Kept from an earlier read: the last one did not see it.
+    stale: bool,
+}
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct InstallSourceView {
+    kind: String,
+    name: Option<String>,
+}
+impl From<&tauminus_domain::agent_inventory::AgentInventory> for AgentsView {
+    fn from(agents: &tauminus_domain::agent_inventory::AgentInventory) -> Self {
+        use tauminus_domain::agent_inventory::{Evidence, Identity, TargetState, VersionFrom};
+        use tauminus_domain::agent_product::InstallSource;
+        Self {
+            status: check_status(agents.status).into(),
+            reason: agents.reason.clone(),
+            checked_ms: timestamp(agents.checked_ms),
+            observed_ms: agents.observed_ms.map(timestamp),
+            installs: agents
+                .installs
+                .iter()
+                .map(|install| {
+                    let (product, evidence, candidates) = match &install.identity {
+                        Identity::Confirmed { product, by } => (
+                            Some(product.id().to_owned()),
+                            Some(
+                                match by {
+                                    Evidence::EntryPoint => "entryPoint",
+                                    Evidence::InstallPath => "installPath",
+                                    Evidence::FileMetadata => "fileMetadata",
+                                    Evidence::VersionCommand => "versionCommand",
+                                }
+                                .to_owned(),
+                            ),
+                            Vec::new(),
+                        ),
+                        Identity::Inconclusive { candidates } => (
+                            None,
+                            None,
+                            candidates.iter().map(|p| p.id().to_owned()).collect(),
+                        ),
+                    };
+                    AgentInstallView {
+                        product,
+                        evidence,
+                        candidates,
+                        paths: install.paths.clone(),
+                        target: install.target.clone(),
+                        state: match install.state {
+                            TargetState::Itself => "itself",
+                            TargetState::Resolved => "resolved",
+                            TargetState::Missing => "missing",
+                            TargetState::Denied => "denied",
+                            TargetState::Unknown => "unknown",
+                        }
+                        .into(),
+                        source: install.source.known().map(|source| {
+                            let (kind, name) = match source {
+                                InstallSource::Npm(n) => ("npm", Some(n)),
+                                InstallSource::HomebrewFormula(n) => ("homebrewFormula", Some(n)),
+                                InstallSource::HomebrewCask(n) => ("homebrewCask", Some(n)),
+                                InstallSource::PyPi(n) => ("pypi", Some(n)),
+                                InstallSource::WinGet(n) => ("winget", Some(n)),
+                                InstallSource::Vendor => ("vendor", None),
+                            };
+                            InstallSourceView {
+                                kind: kind.to_owned(),
+                                name: name.map(str::to_owned),
+                            }
+                        }),
+                        version: install.version.as_ref().map(|v| v.version.clone()),
+                        version_from: install.version.as_ref().map(|v| {
+                            match v.from {
+                                VersionFrom::PackageMetadata => "packageMetadata",
+                                VersionFrom::InstallPath => "installPath",
+                                VersionFrom::VersionCommand => "versionCommand",
+                                VersionFrom::FileMetadata => "fileMetadata",
+                            }
+                            .to_owned()
+                        }),
+                        stale: agents.is_stale(install),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+/// The system the host check found, as the catalog's platform support goes:
+/// none for another system or before a check found one.
+fn host_platform(inventory: &HostInventory) -> Option<tauminus_domain::agent_product::Platform> {
+    use tauminus_domain::agent_product::Platform;
+    let os = inventory
+        .probe("os")
+        .filter(|p| p.status == CheckStatus::Found)?
+        .data
+        .first()?;
+    let name = os.name.to_ascii_lowercase();
+    if name.starts_with("windows") {
+        Some(Platform::Windows)
+    } else if name == "darwin" {
+        Some(Platform::MacOs)
+    } else if name == "linux" {
+        Some(Platform::Linux)
+    } else {
+        None
+    }
+}
+fn check_status(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Found => "found",
+        CheckStatus::NotFound => "notFound",
+        CheckStatus::Unsupported => "unsupported",
+        CheckStatus::Failed => "failed",
+    }
 }
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -347,6 +566,11 @@ struct DiscoveryView {
 impl From<HostInventory> for InventoryView {
     fn from(inventory: HostInventory) -> Self {
         Self {
+            agents: inventory.agents.as_ref().map(AgentsView::from),
+            products: tauminus_agents::catalog_support(host_platform(&inventory))
+                .into_iter()
+                .map(AgentProductView::from_support)
+                .collect(),
             default_shell: inventory
                 .default_shell
                 .filter(|path| tauminus_domain::preflight::can_host_terminal(path)),
@@ -359,13 +583,7 @@ impl From<HostInventory> for InventoryView {
                 })
                 .map(|(p, p_group)| ProbeView {
                     group: p.group,
-                    status: match p.status {
-                        CheckStatus::Found => "found",
-                        CheckStatus::NotFound => "notFound",
-                        CheckStatus::Unsupported => "unsupported",
-                        CheckStatus::Failed => "failed",
-                    }
-                    .into(),
+                    status: check_status(p.status).into(),
                     reason: p.reason,
                     checked_ms: timestamp(p.checked_ms),
                     observed_ms: p.observed_ms.map(timestamp),
@@ -903,6 +1121,109 @@ mod tests {
             .unwrap()
             .data;
         assert_eq!(listed.len(), 1);
+    }
+
+    /// The view keys each install by the catalog's stable id, keeps an
+    /// unconfirmed one to its candidates, marks one the last read did not see,
+    /// and lists every catalog product with support for the host's system.
+    #[test]
+    fn the_view_keys_installs_and_products_by_catalog_id() {
+        use tauminus_domain::agent_inventory::{
+            AgentInstall, AgentInventory, Evidence, Identity, TargetState, VersionFrom, Versioned,
+        };
+        use tauminus_domain::agent_product::{AgentProduct, Fact, InstallSource};
+        let mut stored = inventory(CheckStatus::Found, vec![shell("/bin/bash", true)], None);
+        stored.probes.push(ProbeResult {
+            group: "os".into(),
+            status: CheckStatus::Found,
+            reason: None,
+            checked_ms: 1,
+            observed_ms: Some(1),
+            data: vec![Discovery {
+                name: "Windows".into(),
+                path: "AMD64".into(),
+                version: None,
+                distro_id: None,
+                signed_in: SignIn::Unknown,
+                login: false,
+                args: Vec::new(),
+                observed_ms: Some(1),
+            }],
+        });
+        stored.agents = Some(AgentInventory {
+            status: CheckStatus::Failed,
+            reason: Some("timed out".into()),
+            checked_ms: 20,
+            observed_ms: Some(10),
+            installs: vec![
+                AgentInstall {
+                    identity: Identity::Confirmed {
+                        product: AgentProduct::QwenCode,
+                        by: Evidence::EntryPoint,
+                    },
+                    target: Some(r"C:\npm\node_modules\@qwen-code\qwen-code\cli-entry.js".into()),
+                    state: TargetState::Resolved,
+                    paths: vec![r"C:\npm\qwen.cmd".into(), r"C:\npm\qwen.ps1".into()],
+                    source: Fact::Known(InstallSource::Npm("@qwen-code/qwen-code")),
+                    version: Some(Versioned {
+                        version: "0.31.0".into(),
+                        from: VersionFrom::PackageMetadata,
+                    }),
+                    observed_ms: Some(10),
+                },
+                AgentInstall {
+                    identity: Identity::Inconclusive {
+                        candidates: vec![AgentProduct::Goose],
+                    },
+                    target: None,
+                    state: TargetState::Unknown,
+                    paths: vec![r"C:\tools\goose.exe".into()],
+                    source: Fact::Unknown,
+                    version: None,
+                    observed_ms: Some(20),
+                },
+            ],
+        });
+        let view = InventoryView::from(stored);
+        let agents = view.agents.unwrap();
+        assert_eq!(agents.status, "failed");
+        let qwen = &agents.installs[0];
+        assert_eq!(qwen.product.as_deref(), Some("qwen-code"));
+        assert_eq!(qwen.evidence.as_deref(), Some("entryPoint"));
+        assert_eq!(qwen.paths.len(), 2);
+        assert_eq!(qwen.state, "resolved");
+        let source = qwen.source.as_ref().unwrap();
+        assert_eq!(
+            (source.kind.as_str(), source.name.as_deref()),
+            ("npm", Some("@qwen-code/qwen-code"))
+        );
+        assert_eq!(qwen.version_from.as_deref(), Some("packageMetadata"));
+        assert!(qwen.stale, "kept from the read at 10, not the one at 20");
+        let goose = &agents.installs[1];
+        assert_eq!(goose.product, None);
+        assert_eq!(goose.candidates, ["goose"]);
+        assert!(goose.source.is_none() && !goose.stale);
+        assert_eq!(view.products.len(), AgentProduct::ALL.len());
+        let product = |id: &str| view.products.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(
+            product("claude-code").launch_id.as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            product("claude-code").probe_group.as_deref(),
+            Some("claude")
+        );
+        assert_eq!(product("qwen-code").launch_id, None);
+        assert!(matches!(
+            product("qwen-code").launch,
+            SupportView::Unavailable { .. }
+        ));
+        assert_eq!(product("qwen-code").status_sources, None);
+        assert!(matches!(
+            &product("auggie").platform,
+            SupportView::Unavailable { reason } if reason.contains("WSL")
+        ));
+        assert_eq!(product("kilo").commands, ["kilo", "kilocode"]);
     }
 
     #[tokio::test]
