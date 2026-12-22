@@ -196,7 +196,7 @@ fn entry_points_tell_apart_products_that_share_a_name() {
 fn entry_points_are_relative_paths_that_identify_one_product() {
     let mut seen = HashSet::new();
     for product in AgentProduct::ALL {
-        for entry in product.profile().entry_points {
+        for entry in product.profile().entry_points.known().unwrap_or_default() {
             assert!(
                 !entry.path.starts_with('/') && !entry.path.contains('\\'),
                 "{entry:?}"
@@ -209,6 +209,54 @@ fn entry_points_are_relative_paths_that_identify_one_product() {
             assert_eq!(by_entry_point(entry.path).collect::<Vec<_>>(), [product]);
         }
     }
+}
+
+#[test]
+fn unverified_entry_points_are_unknown_and_known_ones_are_never_empty() {
+    for product in AgentProduct::ALL {
+        if let Fact::Known(entries) = product.profile().entry_points {
+            assert!(!entries.is_empty(), "{product:?}: an empty list is Unknown");
+        }
+    }
+    let unknown: Vec<_> = AgentProduct::ALL
+        .into_iter()
+        .filter(|p| p.profile().entry_points == Fact::Unknown)
+        .collect();
+    assert_eq!(
+        unknown,
+        [
+            AgentProduct::CursorCli,
+            AgentProduct::KiroCli,
+            AgentProduct::Goose,
+            AgentProduct::Aider,
+        ]
+    );
+}
+
+#[test]
+fn hermes_is_found_by_its_python_console_script() {
+    for path in [
+        "/test/venv/bin/hermes",
+        r"C:\Users\me\hermes\venv\bin\hermes",
+    ] {
+        assert_eq!(
+            by_entry_point(path).collect::<Vec<_>>(),
+            [AgentProduct::HermesAgent],
+            "{path}"
+        );
+    }
+    assert_eq!(
+        AgentProduct::HermesAgent.profile().entry_points,
+        Fact::Known(
+            &[EntryPoint {
+                kind: EntryKind::Python,
+                path: "bin/hermes",
+            }][..]
+        )
+    );
+    // Another program's script, or a longer name, is not Hermes.
+    assert_eq!(by_entry_point("/test/venv/bin/hermes-x").count(), 0);
+    assert_eq!(by_entry_point("/test/venv/sbin/hermes").count(), 0);
 }
 
 #[test]

@@ -241,7 +241,7 @@ mod tests {
             .collect()
     }
 
-    /// Every name and Node entry point recognized here is catalog evidence
+    /// Every name and script entry point recognized here is catalog evidence
     /// for the same product (`tauminus_domain::agent_product`).
     #[test]
     fn recognized_names_and_entry_points_are_catalog_evidence() {
@@ -264,14 +264,15 @@ mod tests {
                 "{command}"
             );
         }
-        for path in [
-            "/lib/node_modules/@anthropic-ai/claude-code/cli.js",
-            "/lib/node_modules/@openai/codex/bin/codex.js",
-            "/lib/node_modules/opencode-ai/bin/opencode",
-            "/lib/node_modules/@google/gemini-cli/dist/index.js",
+        for (interpreter, path) in [
+            ("node", "/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            ("node", "/lib/node_modules/@openai/codex/bin/codex.js"),
+            ("node", "/lib/node_modules/opencode-ai/bin/opencode"),
+            ("node", "/lib/node_modules/@google/gemini-cli/dist/index.js"),
+            ("python3", "/test/venv/bin/hermes"),
         ] {
-            let argv = format!("node\0{path}\0");
-            let Foreground::Agent(found) = classify("node", || Some(argv.as_bytes())) else {
+            let argv = format!("{interpreter}\0{path}\0");
+            let Foreground::Agent(found) = classify(interpreter, || Some(argv.as_bytes())) else {
                 panic!("{path} is not recognized");
             };
             assert_eq!(

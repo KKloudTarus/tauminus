@@ -98,7 +98,9 @@ pub enum EntryKind {
     Native,
     /// A script a JavaScript runtime (Node, Bun) runs.
     Script,
-    /// A Python console entry point.
+    /// A Python console entry point. Its path names no package, so it is
+    /// evidence only when a Python interpreter runs it: a native program of
+    /// the same name in another `bin` would match it too.
     Python,
 }
 
@@ -292,7 +294,9 @@ pub struct Profile {
     pub id: &'static str,
     pub name: &'static str,
     pub aliases: &'static [Alias],
-    pub entry_points: &'static [EntryPoint],
+    /// The files an install places. Unknown where nobody has confirmed them;
+    /// a known list is never empty.
+    pub entry_points: Fact<&'static [EntryPoint]>,
     pub installs: &'static [Install],
     pub platforms: Platforms,
     /// The status sources Tauminus reads from this product beyond its
@@ -418,12 +422,21 @@ pub fn candidates_on(command: &str, platform: Platform) -> impl Iterator<Item = 
     candidates(command).filter(move |c| c.product.on(platform) != Os::Unsupported)
 }
 
-/// The products with an entry point at the end of `path`, in catalog order.
-/// O(n) in the catalog's entry points times the path length.
+/// The products with a known entry point at the end of `path`, in catalog
+/// order. A product whose entry points are unknown never matches. The caller
+/// checks the entry's [`EntryKind`] against what runs it. O(n) in the
+/// catalog's entry points times the path length.
 pub fn by_entry_point(path: &str) -> impl Iterator<Item = AgentProduct> + '_ {
     CATALOG
         .iter()
-        .filter(move |profile| profile.entry_points.iter().any(|e| e.matches(path)))
+        .filter(move |profile| {
+            profile
+                .entry_points
+                .known()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.matches(path))
+        })
         .map(|profile| profile.product)
 }
 
@@ -461,6 +474,13 @@ const fn node(path: &'static str) -> EntryPoint {
 const fn native(path: &'static str) -> EntryPoint {
     EntryPoint {
         kind: EntryKind::Native,
+        path,
+    }
+}
+
+const fn python(path: &'static str) -> EntryPoint {
+    EntryPoint {
+        kind: EntryKind::Python,
         path,
     }
 }
@@ -529,7 +549,7 @@ const fn detected(
     id: &'static str,
     name: &'static str,
     aliases: &'static [Alias],
-    entry_points: &'static [EntryPoint],
+    entry_points: Fact<&'static [EntryPoint]>,
     installs: &'static [Install],
     platforms: Platforms,
     keys: LegacyKeys,
@@ -567,10 +587,10 @@ static CATALOG: [Profile; 18] = [
         id: "claude-code",
         name: "Claude Code",
         aliases: &[primary("claude")],
-        entry_points: &[
+        entry_points: Fact::Known(&[
             node("node_modules/@anthropic-ai/claude-code/cli.js"),
             native("node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
-        ],
+        ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@anthropic-ai/claude-code"),
@@ -602,7 +622,7 @@ static CATALOG: [Profile; 18] = [
         id: "codex",
         name: "Codex",
         aliases: &[primary("codex")],
-        entry_points: &[node("node_modules/@openai/codex/bin/codex.js")],
+        entry_points: Fact::Known(&[node("node_modules/@openai/codex/bin/codex.js")]),
         installs: &[vendor(Fact::Unknown), npm("@openai/codex"), cask("codex")],
         platforms: ALL_THREE,
         status: Fact::Known(&[Source::Screen, Source::Osc7501]),
@@ -624,13 +644,16 @@ static CATALOG: [Profile; 18] = [
     // https://github.com/NousResearch/hermes-agent and
     // https://hermesagent.com/docs/getting-started/installation: install
     // scripts only, `hermes update`; Linux, macOS, WSL2 and native Windows.
+    // The install scripts put it in a Python virtual environment, and its
+    // `pyproject.toml` declares the console script `hermes`, which the
+    // foreground badge already reads from a Python command line.
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
     detected(
         AgentProduct::HermesAgent,
         "hermes",
         "Hermes Agent",
         &[primary("hermes")],
-        &[],
+        Fact::Known(&[python("bin/hermes")]),
         &[vendor(Fact::Known(Channel::SelfUpdate))],
         ALL_THREE,
         badge("hermes"),
@@ -643,11 +666,11 @@ static CATALOG: [Profile; 18] = [
         "pi",
         "Pi",
         &[primary("pi")],
-        &[
+        Fact::Known(&[
             node("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
             node("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
             node("node_modules/@mariozechner/pi-coding-agent/dist/cli.js"),
-        ],
+        ]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@earendil-works/pi-coding-agent"),
@@ -670,10 +693,10 @@ static CATALOG: [Profile; 18] = [
             primary("omp"),
             shared("pi", AliasKind::Historical, "Pi, whose command it is now"),
         ],
-        &[
+        Fact::Known(&[
             node("node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js"),
             node("node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"),
-        ],
+        ]),
         &[
             vendor(Fact::Unknown),
             formula("can1357/tap/omp"),
@@ -693,11 +716,11 @@ static CATALOG: [Profile; 18] = [
         id: "opencode",
         name: "OpenCode",
         aliases: &[primary("opencode"), alternate("opencode2")],
-        entry_points: &[
+        entry_points: Fact::Known(&[
             native("node_modules/@opencode/cli/bin/opencode.exe"),
             node("node_modules/opencode-ai/bin/opencode"),
             native("node_modules/opencode-ai/bin/opencode.exe"),
-        ],
+        ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@opencode/cli"),
@@ -730,10 +753,10 @@ static CATALOG: [Profile; 18] = [
         id: "gemini-cli",
         name: "Gemini CLI",
         aliases: &[primary("gemini")],
-        entry_points: &[
+        entry_points: Fact::Known(&[
             node("node_modules/@google/gemini-cli/dist/index.js"),
             node("node_modules/@google/gemini-cli/bundle/gemini.js"),
-        ],
+        ]),
         installs: &[npm("@google/gemini-cli"), formula("gemini-cli")],
         platforms: ALL_THREE,
         status: Fact::Unknown,
@@ -768,7 +791,7 @@ static CATALOG: [Profile; 18] = [
                 "a generic name other programs use",
             ),
         ],
-        &[],
+        Fact::Unknown,
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
         badge("cursor"),
@@ -782,10 +805,10 @@ static CATALOG: [Profile; 18] = [
         "copilot-cli",
         "GitHub Copilot CLI",
         &[primary("copilot")],
-        &[
+        Fact::Known(&[
             node("node_modules/@github/copilot/npm-loader.js"),
             node("node_modules/@github/copilot/index.js"),
-        ],
+        ]),
         &[
             npm("@github/copilot"),
             winget("GitHub.Copilot"),
@@ -802,7 +825,7 @@ static CATALOG: [Profile; 18] = [
         "qwen-code",
         "Qwen Code",
         &[primary("qwen")],
-        &[node("node_modules/@qwen-code/qwen-code/cli-entry.js")],
+        Fact::Known(&[node("node_modules/@qwen-code/qwen-code/cli-entry.js")]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@qwen-code/qwen-code"),
@@ -820,7 +843,7 @@ static CATALOG: [Profile; 18] = [
         "kiro-cli",
         "Kiro CLI",
         &[primary("kiro-cli")],
-        &[],
+        Fact::Unknown,
         &[vendor(Fact::Unknown), cask("kiro-cli")],
         ALL_THREE,
         NO_KEYS,
@@ -837,7 +860,7 @@ static CATALOG: [Profile; 18] = [
             AliasKind::Primary,
             "pressly goose, a database migration tool (Homebrew formula goose)",
         )],
-        &[],
+        Fact::Unknown,
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             formula("block-goose-cli"),
@@ -853,7 +876,7 @@ static CATALOG: [Profile; 18] = [
         "aider",
         "Aider",
         &[primary("aider")],
-        &[],
+        Fact::Unknown,
         &[
             Install {
                 source: InstallSource::PyPi("aider-chat"),
@@ -878,7 +901,7 @@ static CATALOG: [Profile; 18] = [
             AliasKind::Primary,
             "amp.rs, a text editor (Homebrew formula amp)",
         )],
-        &[native("node_modules/@ampcode/cli/bin/amp.exe")],
+        Fact::Known(&[native("node_modules/@ampcode/cli/bin/amp.exe")]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@ampcode/cli"),
@@ -894,7 +917,7 @@ static CATALOG: [Profile; 18] = [
         "cline",
         "Cline",
         &[primary("cline")],
-        &[node("node_modules/cline/bin/cline")],
+        Fact::Known(&[node("node_modules/cline/bin/cline")]),
         &[npm("cline")],
         platforms(Os::Unknown, Os::Unknown, Os::Unknown),
         NO_KEYS,
@@ -906,7 +929,7 @@ static CATALOG: [Profile; 18] = [
         "kilo",
         "Kilo CLI",
         &[primary("kilo"), alternate("kilocode")],
-        &[node("node_modules/@kilocode/cli/bin/kilo")],
+        Fact::Known(&[node("node_modules/@kilocode/cli/bin/kilo")]),
         &[npm("@kilocode/cli")],
         ALL_THREE,
         NO_KEYS,
@@ -919,7 +942,7 @@ static CATALOG: [Profile; 18] = [
         "crush",
         "Crush",
         &[primary("crush")],
-        &[node("node_modules/@charmland/crush/run-crush.js")],
+        Fact::Known(&[node("node_modules/@charmland/crush/run-crush.js")]),
         &[
             formula("charmbracelet/tap/crush"),
             npm("@charmland/crush"),
@@ -935,7 +958,7 @@ static CATALOG: [Profile; 18] = [
         "auggie",
         "Auggie",
         &[primary("auggie")],
-        &[node("node_modules/@augmentcode/auggie/auggie-v2.mjs")],
+        Fact::Known(&[node("node_modules/@augmentcode/auggie/auggie-v2.mjs")]),
         &[npm("@augmentcode/auggie")],
         platforms(Os::Unsupported, Os::Supported, Os::Supported),
         NO_KEYS,
