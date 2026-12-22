@@ -9,9 +9,6 @@ import { frame } from "./pages/index.ts";
 test("M3 demo adds a host and keeps its selected terminal through a 30-second outage", async ({
   page,
 }) => {
-  // The demo keeps a tmux pane through an outage. Add host no longer offers
-  // tmux (#1078), so a new host opens plain SSH; #1079 retires this demo.
-  test.skip(true, "Add host no longer offers tmux (#1078); retired by #1079");
   test.slow();
   await page.addInitScript<FakeLinkFixture>(
     (fixture) => {
@@ -51,14 +48,17 @@ test("M3 demo adds a host and keeps its selected terminal through a 30-second ou
   await expect(step).toHaveText("Choose environment");
   await wizard.getByRole("button", { name: "Back" }).click();
   await expect(step).toHaveText("Preflight");
-  const facts = wizard.getByRole("list", { name: "Preflight results" });
-  await expect(facts).toContainText("Shells: bash, zsh (login: bash)");
+  const facts = wizard.getByLabel("Preflight results");
+  await expect(facts).toContainText("bash (login), zsh");
   await expect(facts).toContainText("tmux 3.4");
   await wizard.getByRole("button", { name: "Continue" }).click();
   await expect(step).toHaveText("Choose environment");
   await wizard.getByRole("button", { name: "Default shell" }).click();
   await page.getByRole("option", { name: /zsh.*\/usr\/bin\/zsh/u }).click();
   await expect(wizard.getByRole("radio", { name: /Reuse installed/u })).toBeChecked();
+  await expect(wizard.getByTestId("runtime-survives")).toHaveText(
+    "Sessions keep running on the host when the connection drops, and reattach once it is back.",
+  );
   await wizard.getByRole("button", { name: "Save and review" }).click();
   await expect(step).toHaveText("Ready");
   await expect(wizard.getByText("/usr/bin/zsh", { exact: true })).toBeVisible();

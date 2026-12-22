@@ -485,6 +485,16 @@
 .add-host-facts > div[data-tone="danger"] dd {
   color: var(--tm-red);
 }
+.add-host-facts > div[data-tone="muted"] dd {
+  color: var(--tm-muted);
+}
+/* A row of options starts at the top, its name level with the first option. */
+.add-host-facts > div[data-tone="choice"] {
+  align-items: start;
+}
+.add-host-facts > div[data-tone="choice"] dt {
+  min-height: 32px;
+}
 
 /* A host key: its type and a copy button over the fingerprint, one soft card. */
 .add-host-key {

@@ -11,7 +11,7 @@ import { render } from "vitest-browser-react";
 
 import { Workbench } from "@/app/workbench.ts";
 import { FAKE_PASSWORD, fakeSessionsOver } from "@/ipc/fake.ts";
-import type { FakeInstalls } from "@/ipc/fake-install.ts";
+import { FakeInstalls } from "@/ipc/fake-install.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -71,6 +71,14 @@ const host = (runtimes: Fact[]) =>
     probe("runtimes", runtimes.length > 0 ? "found" : "notFound", runtimes),
   ]);
 const WITH_TMUX = host([TMUX]);
+const OLD_TMUX = {
+  ...host([fact("tmux", "3.1c")]),
+  tmuxControl: {
+    enabled: false,
+    needsUpdate: true,
+    reason: "tmux control mode requires tmux 3.2 or later",
+  },
+};
 const BARE = host([]);
 const FAILED = view([
   probe("shells", "found", [BASH]),
@@ -191,15 +199,40 @@ function open(made: Setup, saved?: boolean) {
 
 const button = (name: string) => page.getByRole("button", { name, exact: true });
 const steps = () => page.getByRole("list", { name: "Add host steps" });
-/** The environment step's main action, which saves the shell first when it changed. */
-const review = () => page.getByRole("button", { name: /^(Save and review|Review)$/u });
-
+/** A fact's value in the preflight rows, matched as a whole. */
+const factValue = (text: string) =>
+  page
+    .getByRole("definition")
+    .filter({ hasText: new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}$`, "u") });
 const current = (label: string) => steps().getByRole("listitem").filter({ hasText: label }).first();
 
 /** Connects a new host named lab. */
 async function connect(address = "vinh@lab.test") {
   await page.getByRole("textbox", { name: "Quick connect", exact: true }).fill(address);
   await button("Connect & check environment").click();
+}
+
+/** Opens the install dialog of tmux from Choose environment. */
+async function startInstall(
+  installs: FakeInstalls,
+  preflight: ScriptedPreflight = new ScriptedPreflight(BARE),
+) {
+  const made = await setup(preflight, { installs });
+  await open(made);
+  await connect();
+  await page.getByRole("radio", { name: /Install tmux/ }).click();
+  await button("Install tmux").click();
+  return page.getByRole("dialog", { name: /Install tmux on lab/ });
+}
+
+/** Closes the install dialog and checks the steps stayed on Choose environment. */
+async function staysBeforeReady(dialog: ReturnType<typeof page.getByRole>) {
+  await dialog
+    .getByRole("button", { name: /^(Close|Done)$/ })
+    .last()
+    .click();
+  await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
+  expect(page.getByText("lab is ready").elements()).toHaveLength(0);
 }
 
 describe("Add host steps 3 to 5", () => {
@@ -210,17 +243,17 @@ describe("Add host steps 3 to 5", () => {
     await connect();
     await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
     expect(preflight.runs).toEqual([HOST_ID]);
-    await expect.element(page.getByText("bash (login), zsh", { exact: true })).toBeVisible();
-    // tmux and Herdr are being removed (#1078): there is no runtime to choose.
-    expect(page.getByRole("radio").elements()).toHaveLength(0);
-    await review().click();
+    await expect.element(factValue("bash (login), zsh")).toBeVisible();
+    await expect.element(factValue("tmux 3.4")).toBeVisible();
+    await expect.element(page.getByRole("radio", { name: /Reuse installed/ })).toBeChecked();
+    await button("Save and review").click();
 
     await expect.element(current("Ready")).toHaveAttribute("aria-current", "step");
     await expect.element(page.getByText("lab is ready")).toBeVisible();
     await expect.element(page.getByText("vinh@lab.test:22")).toBeVisible();
     await expect.element(page.getByText("Codex 1.0 (signed in)")).toBeVisible();
-    // The login shell is already the host's default, so nothing is saved.
-    expect(preflight.savedShells).toEqual([]);
+    // The tmux server has its own default, so it also needs the chosen login shell.
+    expect(preflight.savedShells).toEqual(["/bin/bash"]);
 
     await button("Open lab").click();
     await expect.poll(() => made.closed).toEqual(["closed"]);
@@ -230,8 +263,11 @@ describe("Add host steps 3 to 5", () => {
     ]);
     const tabs = made.app.workspace.getSnapshot().tabs;
     expect(tabs.some((t) => t.host === HOST_ID && t.project === projects[0]?.id)).toBe(true);
-    // Plain SSH: the terminal opens on the host itself, with no runtime session.
-    expect(made.app.workspace.focusedSpec()).toMatchObject({ kind: "host", hostId: HOST_ID });
+    expect(made.app.workspace.focusedSpec()).toMatchObject({
+      kind: "runtime-new",
+      hostId: HOST_ID,
+      folder: HOME,
+    });
     expect(made.toasts).toContain("Added lab. New terminals start bash.");
   });
 
@@ -255,9 +291,7 @@ describe("Add host steps 3 to 5", () => {
     await connect();
     await expect.element(current("Preflight")).toHaveAttribute("aria-current", "step");
     await expect.element(page.getByRole("alert")).toHaveTextContent("1 preflight check failed");
-    await expect
-      .element(page.getByText("Check failed: sudo -n timed out", { exact: true }))
-      .toBeVisible();
+    await expect.element(factValue("Check failed: sudo -n timed out")).toBeVisible();
     expect(page.getByText("lab is ready").elements()).toHaveLength(0);
     await button("Retry preflight").click();
     await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
@@ -287,6 +321,48 @@ describe("Add host steps 3 to 5", () => {
     expect(made.app.hosts.getSnapshot().view.hosts.map((h) => h.id)).toEqual([HOST_ID]);
   });
 
+  it("disables the Install of a runtime already installed, with the reason", async () => {
+    const made = await setup(new ScriptedPreflight(WITH_TMUX), { installs: new FakeInstalls() });
+    await open(made);
+    await connect();
+    const tmux = page.getByRole("radio", { name: /Install tmux/ });
+    await expect.element(tmux).toHaveAttribute("aria-disabled", "true");
+    await expect.element(page.getByText("tmux 3.4 is installed")).toBeInTheDocument();
+    await expect
+      .element(page.getByRole("radio", { name: /Show install steps/ }))
+      .not.toHaveAttribute("aria-disabled");
+  });
+
+  it("opens plain SSH when selected even with tmux as the host default", async () => {
+    const made = await setup(new ScriptedPreflight(WITH_TMUX), { defaultRuntime: "tmux" });
+    await open(made);
+    await connect();
+    const survives = page.getByTestId("runtime-survives");
+    await expect
+      .element(survives)
+      .toHaveTextContent(
+        "Sessions keep running on the host when the connection drops, and reattach once it is back.",
+      );
+    await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+    await expect.element(survives).toHaveTextContent("Sessions end when the connection drops.");
+    await button("Review").click();
+    await expect.element(page.getByText("Plain SSH, no persistence")).toBeVisible();
+    made.projects.removeFolder(HOST_ID, HOME);
+    await button("Open lab").click();
+    await expect
+      .element(page.getByRole("alert"))
+      .toHaveTextContent("Could not open lab: path: the folder does not exist");
+    expect(made.closed).toEqual([]);
+    made.projects.setFolder({ host: HOST_ID, path: HOME });
+    await button("Open lab").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.app.workspace.focusedSpec()).toMatchObject({
+      kind: "host",
+      hostId: HOST_ID,
+      project: made.app.workspace.activeTab?.project,
+    });
+  });
+
   it("connects before the first Home browse and retries a cancelled login from Ready (#837)", async () => {
     const preflight = new ScriptedPreflight(BARE);
     const made = await setup(preflight);
@@ -294,7 +370,8 @@ describe("Add host steps 3 to 5", () => {
     await connect();
     await page.getByRole("button", { name: "Default shell" }).click();
     await page.getByRole("option", { name: /zsh/ }).click();
-    await review().click();
+    await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+    await button("Save and review").click();
 
     // The preflight connection has ended. Browsing needs its own live login.
     made.projects.requirePassword(HOST_ID);
@@ -319,6 +396,169 @@ describe("Add host steps 3 to 5", () => {
     expect(preflight.savedShells).toEqual([ZSH.path]);
   });
 
+  it("installs only from its button, re-checks, and says the version was re-checked", async () => {
+    const installs = new FakeInstalls();
+    const preflight = new ScriptedPreflight(BARE, WITH_TMUX);
+    const made = await setup(preflight, { installs });
+    await open(made);
+    await connect();
+    await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
+    await page.getByRole("radio", { name: /Install tmux/ }).click();
+    expect(installs.calls).toEqual([]);
+    await button("Install tmux").click();
+    // The install dialog shows the plan; nothing runs before its own Install.
+    await expect.element(page.getByLabelText("Commands")).toBeVisible();
+    expect(installs.calls.filter((c) => c.startsWith("run"))).toEqual([]);
+    await page
+      .getByRole("dialog", { name: /Install tmux on lab/ })
+      .getByRole("button", {
+        name: "Install tmux",
+      })
+      .click();
+    await expect.poll(() => preflight.runs).toEqual([HOST_ID, HOST_ID]);
+    await button("Done").click();
+    await expect.element(current("Ready")).toHaveAttribute("aria-current", "step");
+    await expect
+      .element(page.getByText("tmux 3.4, installed now and its version re-checked"))
+      .toBeVisible();
+    await button("Open lab").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.app.workspace.focusedSpec()).toMatchObject({
+      kind: "runtime-new",
+      hostId: HOST_ID,
+    });
+  });
+
+  it.each(["before", "after"] as const)(
+    "keeps plain SSH when a hidden install ends %s Continue",
+    async (when) => {
+      const installs = new FakeInstalls();
+      let release!: () => void;
+      installs.script.hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const preflight = new ScriptedPreflight(BARE, WITH_TMUX);
+      const made = await setup(preflight, { installs });
+      await open(made);
+      await connect();
+      await page.getByRole("radio", { name: /Install tmux/ }).click();
+      await button("Install tmux").click();
+      const dialog = page.getByRole("dialog", { name: /Install tmux on lab/ });
+      await dialog.getByRole("button", { name: "Install tmux" }).click();
+      await dialog.getByRole("button", { name: "Hide" }).click();
+      await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+      if (when === "after") await button("Review").click();
+      release();
+      await expect.poll(async () => (await installs.status(HOST_ID)).phase).toBe("ended");
+      expect(preflight.runs).toEqual([HOST_ID]);
+      if (when === "before") await button("Review").click();
+      await expect.element(page.getByText("Plain SSH, no persistence")).toBeVisible();
+      await button("Open lab").click();
+      await expect.poll(() => made.closed).toEqual(["closed"]);
+      expect(made.app.workspace.focusedSpec()).toMatchObject({ kind: "host", hostId: HOST_ID });
+    },
+  );
+
+  it("offers an update for incompatible tmux and reuses it only after a compatible recheck", async () => {
+    const installs = new FakeInstalls();
+    const made = await setup(new ScriptedPreflight(OLD_TMUX, WITH_TMUX), { installs });
+    await open(made);
+    await connect();
+    await expect
+      .element(page.getByRole("radio", { name: /Reuse installed/ }))
+      .toHaveAttribute("aria-disabled", "true");
+    await expect.element(page.getByText(OLD_TMUX.tmuxControl.reason).first()).toBeInTheDocument();
+    await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+    await button("Review").click();
+    await expect.element(page.getByText("Plain SSH, no persistence")).toBeVisible();
+    await button("Back").click();
+    await page.getByRole("radio", { name: /Update tmux/ }).click();
+    await button("Update tmux").click();
+    await page
+      .getByRole("dialog", { name: /Update tmux on lab/ })
+      .getByRole("button", { name: "Update now" })
+      .click();
+    await button("Done").click();
+    expect(installs.calls).toContain("updatePlan id1 tmux");
+    await button("Open lab").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.app.workspace.focusedSpec()).toMatchObject({
+      kind: "runtime-new",
+      hostId: HOST_ID,
+    });
+  });
+
+  it.each(["retry", "plain"] as const)(
+    "recovers from an unreadable server after successful install via %s",
+    async (path) => {
+      const reason =
+        "Could not verify the running tmux server. Retry preflight or continue without persistence.";
+      const unverified = {
+        ...WITH_TMUX,
+        probes: WITH_TMUX.probes.map((p) => (p.group === "runtimes" ? { ...p, reason } : p)),
+        tmuxControl: { enabled: false, needsUpdate: false, reason },
+      };
+      const installs = new FakeInstalls();
+      const verified = host([fact("tmux", "3.5a")]);
+      const preflight = new ScriptedPreflight(BARE, unverified, verified);
+      const dialog = await startInstall(installs, preflight);
+      await dialog.getByRole("button", { name: "Install tmux" }).click();
+      await button("Done").click();
+      await expect.element(page.getByRole("alert")).toHaveTextContent(reason);
+      await expect
+        .element(page.getByRole("radio", { name: /Install tmux/ }))
+        .toHaveAttribute("aria-disabled", "true");
+      expect(button("Retry install").elements()).toHaveLength(0);
+      if (path === "retry") {
+        await button("Retry preflight").click();
+      } else {
+        await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+      }
+      const selected = path === "retry" ? /Reuse installed/ : /Continue without persistence/;
+      await expect.element(page.getByRole("radio", { name: selected })).toBeChecked();
+      await button(path === "retry" ? "Save and review" : "Review").click();
+      await expect
+        .element(
+          page.getByText(
+            path === "retry"
+              ? "tmux 3.5a, installed now and its version re-checked"
+              : "Plain SSH, no persistence",
+            {
+              exact: true,
+            },
+          ),
+        )
+        .toBeVisible();
+      expect(installs.calls.filter((c) => c.startsWith("run "))).toHaveLength(1);
+    },
+  );
+
+  it("never reaches Ready after a failed install", async () => {
+    const installs = new FakeInstalls();
+    installs.script = { end: { kind: "failed", message: "apt-get exited with 100", exit: 100 } };
+    // A check now would find tmux (a partial install): only a successful one counts.
+    const preflight = new ScriptedPreflight(BARE, WITH_TMUX);
+    const dialog = await startInstall(installs, preflight);
+    await dialog.getByRole("button", { name: "Install tmux" }).click();
+    await expect
+      .element(page.getByText("The install of tmux did not finish: apt-get exited with 100"))
+      .toBeVisible();
+    expect(preflight.runs).toEqual([HOST_ID]);
+    await staysBeforeReady(dialog);
+  });
+
+  it("never reaches Ready when the account may not install", async () => {
+    const installs = new FakeInstalls();
+    const message = "deploy may not run sudo without a password";
+    installs.script = { refusal: { id: "no-sudo", message, manual: null } };
+    const preflight = new ScriptedPreflight(BARE);
+    const dialog = await startInstall(installs, preflight);
+    await expect.element(dialog.getByText(message)).toBeVisible();
+    expect(installs.calls.filter((c) => c.startsWith("run"))).toEqual([]);
+    expect(preflight.runs).toEqual([HOST_ID]);
+    await staysBeforeReady(dialog);
+  });
+
   it("shows and announces each of the five steps", async () => {
     const made = await setup(new ScriptedPreflight(WITH_TMUX));
     await open(made);
@@ -326,7 +566,7 @@ describe("Add host steps 3 to 5", () => {
     await expect.element(steps().getByRole("listitem")).toHaveLength(5);
     const status = page.getByRole("status").filter({ hasText: /^Step \d of 5/ });
     await expect.element(status).toHaveTextContent("Step 4 of 5: Choose environment");
-    await review().click();
+    await button("Save and review").click();
     await expect.element(status).toHaveTextContent("Step 5 of 5: Ready");
   });
 
@@ -337,7 +577,7 @@ describe("Add host steps 3 to 5", () => {
     await connect();
     await page.getByRole("button", { name: "Default shell" }).click();
     await page.getByRole("option", { name: /zsh/ }).click();
-    await review().click();
+    await button("Save and review").click();
     await expect.element(current("Ready")).toHaveAttribute("aria-current", "step");
     expect(preflight.savedShells).toEqual(["/usr/bin/zsh"]);
   });
@@ -346,7 +586,7 @@ describe("Add host steps 3 to 5", () => {
     const made = await setup(new ScriptedPreflight(WITH_TMUX), { projectOnHost: true });
     await open(made, true);
     await button("Connect & check environment").click();
-    await review().click();
+    await button("Save and review").click();
     await button("Open lab").click();
     await expect.poll(() => made.closed).toEqual(["closed"]);
     const projects = made.app.projects.getSnapshot().projects.filter((p) => p.host === HOST_ID);
@@ -365,7 +605,31 @@ describe("Add host steps 3 to 5", () => {
     expect(made.toasts).toEqual(["Saved lab. Check its environment from its settings to finish."]);
   });
 
-  it("keeps the selected shell while saving, and opens the confirmed choice", async () => {
+  it("asks to install again once a new preflight no longer finds what was installed", async () => {
+    const installs = new FakeInstalls();
+    const preflight = new ScriptedPreflight(BARE, WITH_TMUX, BARE);
+    const made = await setup(preflight, { installs });
+    await open(made);
+    await connect();
+    await page.getByRole("radio", { name: /Install tmux/ }).click();
+    await button("Install tmux").click();
+    await page
+      .getByRole("dialog", { name: /Install tmux on lab/ })
+      .getByRole("button", { name: "Install tmux" })
+      .click();
+    await button("Done").click();
+    await expect.element(current("Ready")).toHaveAttribute("aria-current", "step");
+    await button("Back").click();
+    await button("Back").click();
+    await button("Retry preflight").click();
+    await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
+    await page.getByRole("radio", { name: /Install tmux/ }).click();
+    // Nothing is installed now: the old install no longer stands for it.
+    await expect.element(button("Install tmux")).toBeVisible();
+    expect(button("Review").elements()).toHaveLength(0);
+  });
+
+  it("keeps the selected shell and runtime while saving, and opens the confirmed choice", async () => {
     const preflight = new ScriptedPreflight(WITH_TMUX);
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -382,14 +646,20 @@ describe("Add host steps 3 to 5", () => {
     const shell = page.getByRole("button", { name: "Default shell" });
     await shell.click();
     await page.getByRole("option", { name: /zsh/ }).click();
-    await review().click();
+    await button("Save and review").click();
     await expect.element(shell).toHaveAttribute("aria-disabled", "true");
+    await expect
+      .element(page.getByRole("radio", { name: /Continue without persistence/ }))
+      .toHaveAttribute("aria-disabled", "true");
     release();
     await expect.element(page.getByText("/usr/bin/zsh", { exact: true })).toBeVisible();
     await button("Open lab").click();
     await expect.poll(() => made.closed).toEqual(["closed"]);
     expect(made.toasts).toContain("Added lab. New terminals start zsh.");
-    expect(made.app.workspace.focusedSpec()).toMatchObject({ kind: "host", hostId: HOST_ID });
+    expect(made.app.workspace.focusedSpec()).toMatchObject({
+      kind: "runtime-new",
+      hostId: HOST_ID,
+    });
   });
 
   it("reaches Ready once a default shell that failed to save is saved on retry", async () => {
@@ -400,11 +670,11 @@ describe("Add host steps 3 to 5", () => {
     await connect();
     await page.getByRole("button", { name: "Default shell" }).click();
     await page.getByRole("option", { name: /zsh/ }).click();
-    await review().click();
+    await button("Save and review").click();
     await expect
       .element(page.getByRole("alert"))
       .toHaveTextContent("The default shell was not saved: disk full");
-    await review().click();
+    await button("Save and review").click();
     await expect.element(page.getByText("lab is ready")).toBeVisible();
     await expect.element(button("Open lab")).not.toHaveAttribute("aria-disabled");
     expect(preflight.savedShells).toEqual(["/usr/bin/zsh"]);
@@ -428,8 +698,8 @@ describe("Add host steps 3 to 5", () => {
     const made = await setup(new ScriptedPreflight(WITH_TMUX));
     await open(made);
     await connect();
-    await expect.element(review()).toHaveFocus();
-    await review().click();
+    await expect.element(button("Save and review")).toHaveFocus();
+    await button("Save and review").click();
     await expect.element(button("Open lab")).toHaveFocus();
   });
 
@@ -437,10 +707,37 @@ describe("Add host steps 3 to 5", () => {
     const made = await setup(new ScriptedPreflight(WITH_TMUX));
     await open(made);
     await connect();
-    await review().click();
+    await button("Save and review").click();
     await expect.element(current("Ready")).toHaveAttribute("aria-current", "step");
     await userEvent.keyboard("{Escape}");
     await expect.poll(() => made.closed).toEqual(["closed"]);
     expect(made.toasts).toEqual(["Saved lab. Its environment is checked."]);
+  });
+
+  it("reuses a runtime a retry finds installed, instead of offering its install again", async () => {
+    const installs = new FakeInstalls();
+    // The install succeeds, but its re-check cannot reach the host; a retry then finds tmux.
+    const preflight = new ScriptedPreflight(BARE, new Error("connection lost"), WITH_TMUX);
+    const dialog = await startInstall(installs, preflight);
+    await dialog.getByRole("button", { name: "Install tmux" }).click();
+    await expect.element(page.getByText("Preflight could not run: connection lost")).toBeVisible();
+    await dialog.getByRole("button", { name: "Done" }).last().click();
+    await button("Retry preflight").click();
+    await expect.element(current("Choose environment")).toHaveAttribute("aria-current", "step");
+    await expect.element(page.getByRole("radio", { name: /Reuse installed/ })).toBeChecked();
+    await expect.element(button("Save and review")).toBeVisible();
+    expect(button("Install tmux").elements()).toHaveLength(0);
+    await button("Save and review").click();
+    await expect
+      .element(
+        page.getByText("tmux 3.4, installed now and its version re-checked", { exact: true }),
+      )
+      .toBeVisible();
+    await button("Back").click();
+    await button("Back").click();
+    await button("Back").click();
+    await button("Connect & check environment").click();
+    await button("Save and review").click();
+    await expect.element(page.getByText("tmux 3.4", { exact: true })).toBeVisible();
   });
 });

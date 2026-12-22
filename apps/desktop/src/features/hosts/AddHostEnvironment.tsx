@@ -12,10 +12,13 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
+import { Radio, RadioGroup } from "@/design/Controls.tsx";
 import {
   AgentMark,
   ArrowLeft,
   CheckCircle,
+  Layers,
+  Minus,
   Server,
   TerminalMark,
   Warning,
@@ -177,8 +180,13 @@ export function useEnvironmentSteps({
         completedInstall.current = undefined;
       }
     }
-    // tmux and Herdr are being removed (#1078): a new host is plain SSH.
-    setRuntime("none");
+    setRuntime((now) => {
+      if (now === "reuse") return firstRuntime(done.facts);
+      // Installed already, so there is nothing to install: it is reused.
+      if (isInstall(now) && installedNow(done.facts, now)) return "reuse";
+      if (now === "tmux" && done.facts.tmuxCheckReason) return firstRuntime(done.facts);
+      return now ?? firstRuntime(done.facts);
+    });
     setStep("environment");
   };
 
@@ -407,27 +415,68 @@ export function useEnvironmentSteps({
         <PreflightList
           host={host}
           facts={facts}
-          extra={{
-            icon: <TerminalMark />,
-            term: "Default shell",
-            value: (
-              <Select
-                aria-label="Default shell"
-                value={chosenShell}
-                disabled={busy !== undefined}
-                placeholder="Choose a shell"
-                options={facts.shells.map((s) => ({
-                  value: s.path,
-                  label: `${described(s)} (${s.path})`,
-                }))}
-                onChange={(path) => {
-                  installIntent.current = undefined;
-                  setChosenShell(path);
-                  setFailure(undefined);
-                }}
-              />
-            ),
-          }}
+          extra={[
+            {
+              icon: <TerminalMark />,
+              term: "Default shell",
+              value: (
+                <Select
+                  aria-label="Default shell"
+                  value={chosenShell}
+                  disabled={busy !== undefined}
+                  placeholder="Choose a shell"
+                  options={facts.shells.map((s) => ({
+                    value: s.path,
+                    label: `${described(s)} (${s.path})`,
+                  }))}
+                  onChange={(path) => {
+                    installIntent.current = undefined;
+                    setChosenShell(path);
+                    setFailure(undefined);
+                  }}
+                />
+              ),
+            },
+            {
+              icon: <Layers />,
+              term: "Session runtime",
+              tone: "choice",
+              value: (
+                <>
+                  <RadioGroup label="Session runtime" className="grid gap-2">
+                    {options.map((option) => (
+                      <Radio
+                        key={option.value}
+                        name="add-host-runtime"
+                        value={option.value}
+                        checked={runtime === option.value}
+                        disabled={busy !== undefined || option.unavailable !== undefined}
+                        {...(option.unavailable !== undefined && { reason: option.unavailable })}
+                        onChange={() => {
+                          installIntent.current = undefined;
+                          if (option.value !== "reuse") completedInstall.current = undefined;
+                          setInstalled(undefined);
+                          setRuntime(option.value);
+                          setFailure(undefined);
+                        }}
+                        label={
+                          <span className="grid gap-0.5">
+                            <span>{option.label}</span>
+                            <span className="text-xs text-muted">{option.detail}</span>
+                          </span>
+                        }
+                      />
+                    ))}
+                  </RadioGroup>
+                  {choice && (
+                    <p className="mt-2 mb-0" data-testid="runtime-survives">
+                      {choice.survives}
+                    </p>
+                  )}
+                </>
+              ),
+            },
+          ]}
         />
         {busy && <p className="mt-3 mb-0 text-sm text-muted">{busy}</p>}
         {failure && (
@@ -457,6 +506,17 @@ export function useEnvironmentSteps({
         >
           Back
         </Button>
+        {(facts.tmuxCheckReason || facts.tmuxUpdateReason) && (
+          <Button
+            disabled={busy !== undefined}
+            onClick={() => {
+              installIntent.current = undefined;
+              void runPreflight();
+            }}
+          >
+            Retry preflight
+          </Button>
+        )}
         {wantsInstall ? (
           <Button
             variant="primary"
@@ -517,6 +577,7 @@ export function useEnvironmentSteps({
                 term: "Default shell",
                 value: <span className="font-mono">{confirmed.shell}</span>,
               },
+              { icon: <Layers />, term: "Runtime", value: confirmed.summary },
               { icon: <AgentMark />, term: "Agents", value: agentsSummary(facts) },
             ]}
           />
@@ -594,15 +655,18 @@ function Failure({ title }: { title: string }) {
   );
 }
 
-/** What preflight found, one row per kind; a failed check names its reason. */
+/**
+ * What preflight found, one row per kind. A check that could not run on this
+ * host names why, and a failed check names its reason.
+ */
 function PreflightList({
   facts,
-  extra,
+  extra = NO_ROWS,
 }: {
   host: AddedHost;
   facts: PreflightFacts;
-  /** A row to add after the facts, such as the default shell's picker. */
-  extra?: FactRow;
+  /** Rows to add after the facts, such as the default shell's picker. */
+  extra?: readonly FactRow[];
 }) {
   const shells = facts.shells
     .map((s) => (s.name === facts.login?.name ? `${s.name} (login)` : s.name))
@@ -618,22 +682,42 @@ function PreflightList({
       term: "Agent CLIs",
       value: facts.agents.map((a) => `${a.name}${a.version ? ` ${a.version}` : ""}`).join(", "),
     });
+  if (facts.runtimes.length > 0)
+    rows.push({
+      icon: <CheckCircle className="text-ok" />,
+      term: "Runtimes",
+      value: facts.runtimes.map(described).join(", "),
+    });
+  // An unchecked runtime is listed below as unsupported or failed, never as absent.
+  else if (!facts.runtimesUnchecked)
+    rows.push({
+      icon: <Minus />,
+      term: "Runtimes",
+      value: "No tmux or Herdr Core installed",
+      tone: "muted",
+    });
   for (const f of facts.failed)
     rows.push({
+      id: `failed:${f.check}`,
       icon: <WarningCircle className="text-danger" />,
       term: f.check,
       value: `Check failed: ${f.reason}`,
       tone: "danger",
     });
-  if (extra) rows.push(extra);
+  rows.push(...extra);
   return <FactRows label="Preflight results" rows={rows} />;
 }
 
+const NO_ROWS: readonly FactRow[] = [];
+
 interface FactRow {
+  /** Unique among the rows; the term when omitted. */
+  id?: string;
   icon: ReactNode;
   term: string;
   value: ReactNode;
-  tone?: "danger";
+  /** `muted` for a check that could not run here, `choice` for a row of options. */
+  tone?: "danger" | "muted" | "choice";
 }
 
 /** Facts as quiet rows: a mark, a name and its value, without rules between them. */
@@ -641,7 +725,7 @@ function FactRows({ rows, label }: { rows: readonly FactRow[]; label?: string })
   return (
     <dl className="add-host-facts" {...(label && { "aria-label": label })}>
       {rows.map((row) => (
-        <div key={row.term} data-tone={row.tone}>
+        <div key={row.id ?? row.term} data-tone={row.tone}>
           <dt>
             <span aria-hidden="true">{row.icon}</span>
             {row.term}
