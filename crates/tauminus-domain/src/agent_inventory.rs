@@ -370,7 +370,11 @@ fn identify<'a>(
     ran: &dyn Fn(AgentProduct) -> Option<&'a ExplicitCheck<'a>>,
 ) -> (Identity, Fact<InstallSource>, Option<Versioned>) {
     let confirmed = |product, by| Identity::Confirmed { product, by };
-    if let (Some(target), Some(runner)) = (target, best.runner) {
+    // A Python console script names no package: any one of that name in a virtual
+    // environment matches it. Such a match stays a candidate, never proof.
+    if let (Some(target), Some(runner)) = (target, best.runner)
+        && runner != EntryKind::Python
+    {
         let products: Vec<_> = crate::agent_product::by_entry_point(target, runner).collect();
         if let [product] = products[..] {
             let released = product
@@ -392,6 +396,9 @@ fn identify<'a>(
                             (source, version)
                         })
                 }
+                // The Nix store, or a keg under a prefix the check does not trust: the
+                // store manages the copy, and its source is not known.
+                None if store_managed(target) => (Fact::Unknown, None),
                 None => npm_source(product, target, best.package.as_ref()),
             };
             return (confirmed(product, Evidence::EntryPoint), source, version);
@@ -544,6 +551,28 @@ fn in_brew_room(target: &str) -> bool {
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with("Cellar/") || rest.starts_with("Caskroom/"))
     })
+}
+
+/// Whether a store manages the copy at `target`, under any prefix: the Nix
+/// store, or a Homebrew keg (`.../Cellar/<keg>/...`) other than Node's own
+/// (`node`, `node@22`), whose global `node_modules` a keg-only Node's npm
+/// installs into. Such a copy is never npm's, even when an npm package lies
+/// inside it, so its release is the store's, not the registry's. One rule
+/// for the inventory's source and for the update advice (#1058).
+#[must_use]
+pub fn store_managed(target: &str) -> bool {
+    if target.starts_with("/nix/store/") {
+        return true;
+    }
+    let mut parts = target.split('/');
+    while let Some(part) = parts.next() {
+        if part == "Cellar"
+            && let Some(keg) = parts.next()
+        {
+            return !keg.is_empty() && keg != "node" && !keg.starts_with("node@");
+        }
+    }
+    false
 }
 
 /// Whether `target` lies in a Homebrew Node keg (`node`, `node@22`), whose

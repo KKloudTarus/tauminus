@@ -106,7 +106,8 @@ pub enum EntryKind {
     /// evidence only when a Python interpreter runs it: a native program at
     /// the same path is not the product, which is why [`by_entry_point`]
     /// takes what runs the file. Even then any console script of that name
-    /// matches, so a match is a candidate, not a verified run.
+    /// matches, so a match is a candidate, not a verified run, and the host
+    /// inventory never confirms a product by it alone.
     Python,
 }
 

@@ -935,3 +935,74 @@ fn a_foreign_version_resource_gives_no_version() {
         versioned("1.3.0", VersionFrom::FileMetadata)
     );
 }
+
+/// Any Python console script named `hermes` in a virtual environment on `PATH`
+/// matches Hermes Agent's entry point, so that match alone names no product.
+#[test]
+fn a_python_console_script_alone_stays_a_candidate() {
+    let found = program(
+        "hermes",
+        "/home/me/other-tool/venv/bin/hermes",
+        Some(EntryKind::Python),
+    );
+    let installs = resolve(&[found], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        Identity::Inconclusive {
+            candidates: vec![AgentProduct::HermesAgent]
+        }
+    );
+    assert_eq!(installs[0].source, Fact::Unknown);
+    assert_eq!(installs[0].version, None);
+}
+
+/// A copy in the Nix store, or in a keg under a Homebrew prefix the check does
+/// not trust, is the store's even with a matching `package.json`: never npm's.
+#[test]
+fn a_store_copy_of_an_npm_package_is_never_npm_s() {
+    let node = "lib/node_modules/@google/gemini-cli/dist/index.js";
+    for target in [
+        format!("/nix/store/abc-gemini-cli-0.9.0/{node}"),
+        format!("/home/u/.linuxbrew/Cellar/gemini-cli/0.9.0/libexec/{node}"),
+    ] {
+        let found = PathMatch {
+            package: package("@google/gemini-cli", "0.9.0"),
+            ..link("gemini", "/home/u/bin/gemini", &target, EntryKind::Script)
+        };
+        let installs = resolve(&[found], &[], OsFamily::Posix);
+        assert_eq!(
+            installs[0].identity,
+            confirmed(AgentProduct::GeminiCli, Evidence::EntryPoint),
+            "{target}"
+        );
+        assert_eq!(installs[0].source, Fact::Unknown, "{target}");
+        assert_eq!(installs[0].version, None, "{target}");
+    }
+}
+
+#[test]
+fn store_managed_copies_are_told_by_their_store_under_any_prefix() {
+    for (path, managed) in [
+        ("/nix/store/abc-codex/bin/codex", true),
+        ("/opt/homebrew/Cellar/codex/1.0/bin/codex", true),
+        ("/home/u/.linuxbrew/Cellar/gemini-cli/1/libexec/x.js", true),
+        ("/srv/brew/Cellar/goose/2/bin/goose", true),
+        // Node's own keg holds what a keg-only Node's npm installed.
+        (
+            "/opt/homebrew/Cellar/node/23.1.0/lib/node_modules/x/cli.js",
+            false,
+        ),
+        (
+            "/home/u/.linuxbrew/Cellar/node@22/22.1/lib/node_modules/x/cli.js",
+            false,
+        ),
+        (
+            "/usr/lib/node_modules/@google/gemini-cli/dist/index.js",
+            false,
+        ),
+        ("/opt/nix/store/x", false),
+        ("/opt/Cellar", false),
+    ] {
+        assert_eq!(store_managed(path), managed, "{path}");
+    }
+}
