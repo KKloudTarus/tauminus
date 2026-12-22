@@ -1,6 +1,6 @@
 # ADR 0052: Remove the tmux and Herdr runtimes
 
-- Status: Proposed, pending the product owner's acceptance of this text. The removal itself is decided in [#1078](https://github.com/KKloudTarus/tauminus/issues/1078).
+- Status: accepted by the product owner on 2026-12-22. The removal itself is decided in [#1078](https://github.com/KKloudTarus/tauminus/issues/1078).
 - Date: 2026-12-22
 
 ## Context
