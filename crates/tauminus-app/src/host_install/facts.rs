@@ -1002,6 +1002,12 @@ fn label(text: &str) -> Option<String> {
 
 use super::log::hides_text;
 use crate::host_access::{ENV_LAUNCHER, SH_LAUNCHER};
+use tauminus_domain::agent_product::{AgentProduct, Key};
+
+/// Whether `name` is an agent CLI the read looks for: one of the catalog's probe groups.
+fn agent_cli(name: &str) -> bool {
+    AgentProduct::from_key(Key::ProbeGroup, name).is_some()
+}
 
 /// The path of a package manager, which becomes a word of a command shown and run as it is:
 /// absolute, ASCII letters, digits and `/ . _ + -` only, 512 characters at most. Nothing that
@@ -1094,7 +1100,7 @@ impl Draft {
             .then(|| s.to_owned())
         };
         match kind {
-            "codex" | "claude" | "opencode" | "gemini" => {
+            kind if agent_cli(kind) => {
                 if !matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") {
                     return None;
                 }
@@ -1131,10 +1137,9 @@ impl Draft {
     #[expect(clippy::too_many_lines, reason = "one arm per kind of fact line")]
     fn take(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
         match kind {
-            "codex" | "claude" | "opencode" | "gemini" | "candidate" | "package" => {
-                return self.dependency_record(kind, a, b);
-            }
-            "inspected" if matches!(a, "claude" | "codex" | "opencode" | "gemini") => {
+            "candidate" | "package" => return self.dependency_record(kind, a, b),
+            kind if agent_cli(kind) => return self.dependency_record(kind, a, b),
+            "inspected" if agent_cli(a) => {
                 // A path the read cannot keep (one the shell let through, such as a no-break
                 // space, that the path check refuses) only leaves that CLI uncompared: it
                 // never costs the rest of the facts.
@@ -1145,7 +1150,7 @@ impl Draft {
                     return None;
                 }
             }
-            "target" if matches!(a, "claude" | "codex" | "opencode" | "gemini") => {
+            "target" if agent_cli(a) => {
                 // A target the check refuses cannot be compared later: none is kept, and the
                 // CLI's answer is then dropped as unverifiable.
                 let Some(target) = found_path(b) else {
@@ -3282,6 +3287,24 @@ mod tests {
         std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    }
+
+    /// A catalog product the host check probes is looked for by the facts read too.
+    #[test]
+    fn the_read_looks_for_every_probed_agent_cli() {
+        let line = PACKAGE_SH
+            .lines()
+            .find(|line| line.starts_with("for agent in "))
+            .unwrap();
+        let listed: Vec<_> = line
+            .trim_start_matches("for agent in ")
+            .trim_end_matches("; do")
+            .split(' ')
+            .collect();
+        let probed: Vec<_> = tauminus_domain::agent_release::probed_clis()
+            .map(|(_, cli)| cli)
+            .collect();
+        assert_eq!(listed, probed);
     }
 
     /// The layout the read names for an agent CLI at the resolved path `res`, by the script's
