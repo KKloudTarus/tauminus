@@ -183,7 +183,7 @@ async fn the_removed_runtime_settings_are_ignored_without_an_error() {
     std::fs::write(
         dir.path(),
         br#"{"version":1,
-             "app":{"agents.defaultRuntime":"tmux","notify.install":false,"vault.idleMinutes":20},
+             "app":{"agents.defaultRuntime":"tmux","notify.install":false,"appearance.theme":"dark"},
              "hosts":{"web-1":{"agents.defaultRuntime":"herdr"}}}"#,
     )
     .unwrap();
@@ -201,9 +201,9 @@ async fn the_removed_runtime_settings_are_ignored_without_an_error() {
         app.iter()
             .all(|row| !["agents.defaultRuntime", "notify.install"].contains(&row.def.id))
     );
-    let (idle, _) = book.get("vault.idleMinutes", None).unwrap();
-    assert_eq!(idle, Value::Int(20));
-    book.write(&Scope::App, "vault.idleMinutes", Value::Int(45))
+    let (theme, _) = book.get("appearance.theme", None).unwrap();
+    assert_eq!(theme, Value::Text("dark".into()));
+    book.write(&Scope::App, "appearance.theme", Value::Text("light".into()))
         .await
         .unwrap();
 }
