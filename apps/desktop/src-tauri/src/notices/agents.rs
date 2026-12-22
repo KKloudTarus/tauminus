@@ -592,7 +592,7 @@ pub(crate) mod tests {
         let serial = agents.sessions.row(&key).unwrap().state.result_serial();
         assert!(serial > 0);
         let notices = app.state::<AgentNotices>();
-        let other = open_agent(&app, &HostRef::Local, AgentCli::ClaudeCode, None, Quiet).key;
+        let other = open_agent(&app, &HostRef::Local, AgentCli::ClaudeCode, None, Quiet);
         let due = notices
             .lock()
             .gate
@@ -601,7 +601,7 @@ pub(crate) mod tests {
         crate::agents::agent_seen(
             app.state(),
             app.state(),
-            AgentKeyView::from(&other),
+            AgentKeyView::from(&other.key),
             Some(crate::layout::PaneLayoutClass::Desktop),
             Some("0".into()),
         )
