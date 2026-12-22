@@ -209,7 +209,7 @@
   flex: none;
   display: flex;
   gap: var(--tm-space-1);
-  margin-inline: 15px;
+  margin-inline: calc(var(--tm-ah-edge, 16px) - 1px);
   padding-bottom: 10px;
   background: var(--tm-dialog-surface);
 }
@@ -357,4 +357,146 @@
 .tm-path-field > :is(.tm-field-hint, .tm-field-error) {
   overflow-y: auto;
   overflow-wrap: anywhere;
+}
+
+/* Wizard progress: one slim segment per step, the current step's name below. */
+.add-host-progress {
+  margin: 0 0 var(--tm-space-4);
+}
+.add-host-steps {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.add-host-steps > li {
+  flex: 1;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--tm-line);
+  transition: background var(--tm-dur) var(--tm-ease);
+}
+.add-host-steps > li:is([data-state="done"], [data-state="current"]) {
+  background: var(--tm-accent);
+}
+.add-host-steps > li[data-state="failed"] {
+  background: var(--tm-red);
+}
+.add-host-step-name {
+  display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+  margin: var(--tm-space-2) 0 0;
+  font-size: var(--tm-fs-sm);
+  font-weight: 600;
+}
+
+/* Preflight: the host on one line, what it has as small chips. */
+.add-host-facts {
+  margin: 0 0 var(--tm-space-4);
+  padding: var(--tm-space-3);
+  border-radius: var(--tm-field-radius);
+  background: var(--tm-elev);
+}
+.add-host-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--tm-space-2);
+  margin: 0 0 var(--tm-space-2);
+  font-size: var(--tm-fs-sm);
+  overflow-wrap: anywhere;
+}
+.add-host-target > .font-mono {
+  font-weight: 600;
+}
+.add-host-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.add-host-chips > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 9px 2px 7px;
+  border-radius: 999px;
+  background: var(--tm-field-bg);
+  font-size: var(--tm-fs-xs);
+  overflow-wrap: anywhere;
+}
+.add-host-chips > li[data-kind="absent"] {
+  color: var(--tm-muted);
+}
+.add-host-chips > li[data-kind="failed"] {
+  background: var(--tm-danger-bg);
+  color: var(--tm-red);
+}
+
+/* Runtime choices as cards: the whole row is the target, the chosen one rings. */
+.add-host-options {
+  display: grid;
+  gap: 6px;
+  margin-top: var(--tm-space-4);
+}
+.add-host-options > .tm-choice {
+  align-items: flex-start;
+  padding: 9px var(--tm-space-3);
+  border: 1px solid var(--tm-line);
+  border-radius: var(--tm-field-radius);
+}
+.add-host-options > .tm-choice > .tm-radio {
+  margin-top: 2px;
+}
+.add-host-options > .tm-choice:has(:checked) {
+  border-color: var(--tm-accent);
+  background: var(--tm-accent-soft);
+}
+.add-host-options > .tm-choice:hover:not(:has(:disabled, [aria-disabled="true"], :checked)) {
+  background: var(--tm-hover);
+}
+
+/* Ready: a clear confirmation, then the summary as one soft block. */
+.add-host-ready {
+  display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+  margin: var(--tm-space-1) 0 var(--tm-space-4);
+  font-size: var(--tm-fs-lg);
+  font-weight: 600;
+}
+.add-host-summary {
+  display: grid;
+  gap: var(--tm-space-2);
+  margin: 0 0 var(--tm-space-3);
+  padding: var(--tm-space-3);
+  border-radius: var(--tm-field-radius);
+  background: var(--tm-elev);
+  font-size: var(--tm-fs-sm);
+}
+.add-host-summary > div {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: var(--tm-space-3);
+}
+.add-host-summary dt {
+  color: var(--tm-muted);
+}
+.add-host-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Key file: the path field takes the row, Browse sits at its end. */
+.add-host-key-file {
+  display: flex;
+  gap: var(--tm-space-2);
+}
+.add-host-key-file > .tm-field-control {
+  flex: 1;
 }

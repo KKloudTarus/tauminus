@@ -1010,6 +1010,35 @@ describe("Add host, Connection", () => {
       .toBeVisible();
   });
 
+  it("fills Key file from the system's file dialog, keeps it on cancel, and says why it could not open", async () => {
+    const picks: (string | null | Error)[] = [
+      "~/.ssh/lab_key",
+      null,
+      new Error("a file dialog is open already"),
+    ];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        pickKeyFile: async () => {
+          const next = picks.shift();
+          if (next instanceof Error) throw next;
+          return next ?? null;
+        },
+      }),
+    });
+    await open(made);
+    await page.getByRole("button", { name: "Identity" }).click();
+    await page.getByRole("option", { name: "Key file on this computer" }).click();
+    await button("Browse…").click();
+    await expect.element(field("Key file")).toHaveValue("~/.ssh/lab_key");
+    // Cancelling the dialog leaves the path as it was.
+    await button("Browse…").click();
+    await expect.element(field("Key file")).toHaveValue("~/.ssh/lab_key");
+    await button("Browse…").click();
+    await expect.element(page.getByText("a file dialog is open already")).toBeVisible();
+    await expect.element(field("Key file")).toHaveValue("~/.ssh/lab_key");
+  });
+
   it("offers another identity or the agent after a refused key, and never switches by itself", async () => {
     const made = await setup();
     await open(made, { identities: [WORK] });

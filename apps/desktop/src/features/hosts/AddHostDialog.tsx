@@ -25,11 +25,11 @@ import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, FieldControl, TextInput, Textarea } from "@/design/Field.tsx";
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   KeyMark,
   FileLock,
+  FolderOpen,
   FileText,
   Fingerprint,
   TerminalMark,
@@ -588,6 +588,7 @@ export function AddHostDialog({
         }}
         formId={formId}
         onSubmit={submit}
+        onPickKey={() => shell.hosts.pickKeyFile()}
       />
     );
     footer = (
@@ -660,11 +661,7 @@ export function AddHostDialog({
       size={inHostTools ? "lg" : "md"}
       {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
       title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}
-      description={
-        host
-          ? "Connect, verify its identity, and save what you changed."
-          : "Connect over SSH, check the environment, then open it as a host."
-      }
+      {...(host && { description: "Connect, verify its identity, and save what you changed." })}
       dirty={dirty && !replacing}
       dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
       leaveRef={leave}
@@ -821,42 +818,39 @@ const shellWord = (text: string) => {
 
 function Steps({ now, failed }: { now: Step; failed: boolean }) {
   const at = STEPS.indexOf(now);
+  // A slim bar of segments, one per step, and the current step's name under
+  // it: the list keeps every name for assistive tech, but only one shows.
   return (
-    <ol
-      aria-label="Add host steps"
-      className="m-0 mb-3 flex list-none flex-wrap gap-3 border-b border-line p-0 pb-2"
-    >
-      {STEPS.map((step, i) => {
-        const done = i < at;
-        const current = i === at;
-        return (
-          <li
-            key={step}
-            aria-current={current ? "step" : undefined}
-            className={cx(
-              "inline-flex items-center gap-1 text-xs",
-              done && "text-muted",
-              current && (failed ? "font-semibold text-danger" : "font-semibold text-foreground"),
-              !done && !current && "text-faint",
-            )}
-          >
-            {done ? (
-              <Check className="size-3 text-ok" aria-hidden />
-            ) : current && failed ? (
-              <WarningCircle className="size-3" aria-hidden />
-            ) : (
-              <span
-                aria-hidden
-                className="inline-grid size-[15px] place-items-center rounded-full border border-current text-[9px]"
-              >
-                {i + 1}
+    <div className="add-host-progress">
+      <ol aria-label="Add host steps" className="add-host-steps">
+        {STEPS.map((step, i) => {
+          const done = i < at;
+          const current = i === at;
+          return (
+            <li
+              key={step}
+              aria-current={current ? "step" : undefined}
+              data-state={current ? (failed ? "failed" : "current") : done ? "done" : "next"}
+            >
+              <span className="sr-only">
+                {done ? "Done: " : ""}
+                {STEP_LABEL[step]}
               </span>
-            )}
-            {STEP_LABEL[step]}
-          </li>
-        );
-      })}
-    </ol>
+            </li>
+          );
+        })}
+      </ol>
+      <p aria-hidden className={cx("add-host-step-name", failed && "text-danger")}>
+        {failed ? (
+          <WarningCircle className="size-3.5" />
+        ) : (
+          <span className="text-muted">
+            {at + 1} / {STEPS.length}
+          </span>
+        )}
+        {STEP_LABEL[now]}
+      </p>
+    </div>
   );
 }
 
@@ -1002,6 +996,8 @@ interface ConnectionStepProps {
   onRetry: (next: HostForm) => void;
   formId: string;
   onSubmit: (event: FormEvent) => void;
+  /** Opens the system's file dialog for a private key; `null` when cancelled. */
+  onPickKey: () => Promise<string | null>;
 }
 
 function ConnectionStep({
@@ -1023,8 +1019,20 @@ function ConnectionStep({
   onRetry,
   formId,
   onSubmit,
+  onPickKey,
 }: ConnectionStepProps) {
   const validationId = useId();
+  const [pickError, setPickError] = useState<string>();
+  const pickKey = () => {
+    setPickError(undefined);
+    onPickKey().then(
+      (path) => {
+        if (path !== null) set({ keyFile: path });
+      },
+      (cause: unknown) =>
+        setPickError(cause instanceof Error ? cause.message : "Could not open the file dialog."),
+    );
+  };
   const quickError = shown("quick");
   const portError = shown("port");
   const methodId = useId();
@@ -1278,22 +1286,29 @@ function ConnectionStep({
           <Field
             className="mt-2"
             label="Key file"
-            error={shown("keyFile")}
+            error={shown("keyFile") ?? pickError}
             {...(order && !shown("identity") && { hint: order })}
           >
             {(control) => (
-              <FieldControl icon={<FileLock />}>
-                <TextInput
-                  {...control}
-                  readOnly={locked}
-                  className="font-mono"
-                  spellCheck={false}
-                  autoComplete="off"
-                  value={form.keyFile}
-                  onBlur={touch("keyFile")}
-                  onChange={(e) => set({ keyFile: e.target.value })}
-                />
-              </FieldControl>
+              <div className="add-host-key-file">
+                <FieldControl icon={<FileLock />}>
+                  <TextInput
+                    {...control}
+                    readOnly={locked}
+                    className="font-mono"
+                    spellCheck={false}
+                    autoComplete="off"
+                    value={form.keyFile}
+                    onBlur={touch("keyFile")}
+                    onChange={(e) => set({ keyFile: e.target.value })}
+                  />
+                </FieldControl>
+                {!locked && (
+                  <Button icon={<FolderOpen />} onClick={pickKey}>
+                    Browse…
+                  </Button>
+                )}
+              </div>
             )}
           </Field>
         )}
@@ -1333,24 +1348,12 @@ function ConnectionStep({
       >
         Advanced
       </Button>
-      <div className="tm-validation">
-        {quickError && (
-          <p id={`${validationId}-quick`} role="alert">
-            Quick connect · {quickError}
-          </p>
-        )}
-        {portError && (
-          <p id={`${validationId}-port`} role="alert">
-            {portError}
-          </p>
-        )}
-      </div>
       {advanced && (
         <div id={advancedId} className="mt-2 flex flex-col gap-3">
           {imported === undefined ? (
             <Field
               label="Jump host / proxy"
-              hint="Hosts as ssh -J takes them, or a SOCKS5 or HTTP proxy with its port"
+              hint="ssh -J hosts, or a SOCKS5 or HTTP proxy"
               error={shown("jump")}
             >
               {(control) => (
@@ -1377,35 +1380,27 @@ function ConnectionStep({
               )}
             </Field>
           )}
-          <div className="flex gap-3">
-            <Field
-              className="min-w-0 flex-1"
-              label="Keepalive (s)"
-              hint="Empty uses the Connections setting"
-              error={shown("keepalive")}
-            >
+          <div className="grid grid-cols-2 gap-3">
+            <Field className="min-w-0" label="Keepalive (s)" error={shown("keepalive")}>
               {(control) => (
                 <TextInput
                   {...control}
                   readOnly={locked}
                   inputMode="numeric"
+                  placeholder="From settings"
                   value={form.keepalive}
                   onBlur={touch("keepalive")}
                   onChange={(e) => set({ keepalive: e.target.value })}
                 />
               )}
             </Field>
-            <Field
-              className="min-w-0 flex-1"
-              label="Connect timeout (s)"
-              hint="Empty uses the Connections setting"
-              error={shown("timeout")}
-            >
+            <Field className="min-w-0" label="Connect timeout (s)" error={shown("timeout")}>
               {(control) => (
                 <TextInput
                   {...control}
                   readOnly={locked}
                   inputMode="numeric"
+                  placeholder="From settings"
                   value={form.timeout}
                   onBlur={touch("timeout")}
                   onChange={(e) => set({ timeout: e.target.value })}
@@ -1415,7 +1410,7 @@ function ConnectionStep({
           </div>
           <Field
             label="Other options"
-            hint="One per line: ForwardAgent, SetEnv or IdentityAgent"
+            hint="One per line · ForwardAgent, SetEnv, IdentityAgent"
             error={shown("options")}
           >
             {(control) => (
@@ -1435,6 +1430,19 @@ function ConnectionStep({
           </Field>
         </div>
       )}
+      {/* After Advanced, so an open Advanced follows its button directly. */}
+      <div className="tm-validation">
+        {quickError && (
+          <p id={`${validationId}-quick`} role="alert">
+            Quick connect · {quickError}
+          </p>
+        )}
+        {portError && (
+          <p id={`${validationId}-port`} role="alert">
+            {portError}
+          </p>
+        )}
+      </div>
     </form>
   );
 }

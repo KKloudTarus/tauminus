@@ -29,6 +29,8 @@ interface DialogProps {
   backLabel?: string;
   title?: ReactNode;
   description?: ReactNode;
+  /** A mark before the title, such as the kind of thing the dialog is about. */
+  icon?: ReactNode;
   size?: DialogSize;
   onClose: () => void;
   returnFocusRef?: RefObject<(() => void) | null>;
@@ -86,6 +88,7 @@ export function Dialog({
   backLabel,
   title,
   description,
+  icon,
   size = "md",
   onClose,
   returnFocusRef,
@@ -272,6 +275,11 @@ export function Dialog({
                 onMouseDown={keepFocus}
                 onClick={onBack ?? tryClose}
               />
+              {icon ? (
+                <span className="tm-dialog-icon" aria-hidden="true">
+                  {icon}
+                </span>
+              ) : null}
               <div className="tm-dialog-titles">
                 <h2 id={titleId}>{title}</h2>
                 {description ? <p id={descId}>{description}</p> : null}

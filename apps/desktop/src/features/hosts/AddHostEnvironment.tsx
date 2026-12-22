@@ -40,6 +40,7 @@ import {
   terminalRuntime,
 } from "./add-host-environment.ts";
 import { messageOf } from "./hosts-store.ts";
+import "./add-host.css";
 
 type EnvironmentStep = "preflight" | "environment" | "ready";
 
@@ -405,8 +406,8 @@ export function useEnvironmentSteps({
           label="Default shell"
           hint={
             facts.login
-              ? `Login shell on ${host.label}: ${facts.login.path}. New terminals start the shell chosen here; open ones keep theirs.`
-              : "New terminals start the shell chosen here; open ones keep theirs."
+              ? `For new terminals. Login shell: ${facts.login.path}`
+              : "For new terminals."
           }
         >
           {(control) => (
@@ -427,7 +428,7 @@ export function useEnvironmentSteps({
             />
           )}
         </Field>
-        <RadioGroup label="Session runtime" className="mt-3 grid gap-2">
+        <RadioGroup label="Session runtime" className="add-host-options">
           {options.map((option) => (
             <Radio
               key={option.value}
@@ -542,11 +543,11 @@ export function useEnvironmentSteps({
     body =
       ready && facts && confirmed ? (
         <>
-          <p className="mt-0 mb-3 flex items-center gap-1.5 text-sm">
-            <CheckCircle className="size-4 shrink-0 text-ok" aria-hidden />
+          <p className="add-host-ready">
+            <CheckCircle className="size-6 shrink-0 text-ok" aria-hidden />
             {host.label} is ready.
           </p>
-          <dl className="m-0 mb-3 grid">
+          <dl className="add-host-summary">
             {(
               [
                 [
@@ -560,12 +561,9 @@ export function useEnvironmentSteps({
                 ["Agents", agentsSummary(facts)],
               ] as const
             ).map(([term, value]) => (
-              <div
-                key={term}
-                className="grid grid-cols-[150px_1fr] gap-3 border-b border-line py-1.5 text-sm"
-              >
-                <dt className="text-muted">{term}</dt>
-                <dd className="m-0 break-all">{value}</dd>
+              <div key={term}>
+                <dt>{term}</dt>
+                <dd>{value}</dd>
               </div>
             ))}
           </dl>
@@ -645,12 +643,12 @@ function Failure({ title }: { title: string }) {
 function PreflightList({ host, facts }: { host: AddedHost; facts: PreflightFacts }) {
   const shells = facts.shells.map((s) => s.name).join(", ");
   return (
-    <div className="mb-3">
-      <p className="mt-0 mb-2 text-sm text-muted">
-        {host.target}
-        {facts.os ? ` running ${facts.os}` : ""}
+    <div className="add-host-facts">
+      <p className="add-host-target">
+        <span className="font-mono">{host.target}</span>
+        {facts.os ? <span className="text-muted">{facts.os}</span> : null}
       </p>
-      <ul aria-label="Preflight results" className="m-0 grid list-none gap-1 p-0 text-sm">
+      <ul aria-label="Preflight results" className="add-host-chips">
         {facts.shells.length > 0 && (
           <Found>
             Shells: {shells}
@@ -675,8 +673,8 @@ function PreflightList({ host, facts }: { host: AddedHost; facts: PreflightFacts
           </Absent>
         ))}
         {facts.failed.map((f) => (
-          <li key={f.check} className="flex items-start gap-1.5 text-danger">
-            <WarningCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <li key={f.check} data-kind="failed">
+            <WarningCircle className="size-3.5 shrink-0" aria-hidden />
             <span>
               {f.check}: check failed, {f.reason}
             </span>
@@ -689,8 +687,8 @@ function PreflightList({ host, facts }: { host: AddedHost; facts: PreflightFacts
 
 function Found({ children }: { children: ReactNode }) {
   return (
-    <li className="flex items-start gap-1.5">
-      <CheckCircle className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden />
+    <li data-kind="found">
+      <CheckCircle className="size-3.5 shrink-0 text-ok" aria-hidden />
       <span>{children}</span>
     </li>
   );
@@ -698,8 +696,8 @@ function Found({ children }: { children: ReactNode }) {
 
 function Absent({ children }: { children: ReactNode }) {
   return (
-    <li className="flex items-start gap-1.5 text-muted">
-      <Minus className="mt-0.5 size-4 shrink-0" aria-hidden />
+    <li data-kind="absent">
+      <Minus className="size-3.5 shrink-0" aria-hidden />
       <span>{children}</span>
     </li>
   );

@@ -961,6 +961,9 @@
   }
   .tm-connection-dialog {
     --tm-form-header-gap: var(--tm-space-2);
+    /* The fields' edge, from the shell's outer edge: the title, the mode
+       tabs and the footer all line up on it. */
+    --tm-ah-edge: 34px;
     height: clamp(640px, calc(100cqh - 80px), 646px);
   }
   .tm-form-stacked {
@@ -973,7 +976,10 @@
   .tm-connection-dialog .tm-dialog-head {
     /* Measure from the shell edge, including its 1px border. */
     padding-block: calc(var(--tm-form-header-gap) - 1px) var(--tm-form-header-gap);
-    padding-inline: 19px calc(var(--tm-space-3) - 1px);
+    padding-inline: calc(var(--tm-ah-edge) - 1px) calc(var(--tm-ah-edge) - 8px);
+  }
+  .tm-form-dialog.tm-connection-dialog .tm-dialog-foot {
+    padding-inline: calc(var(--tm-ah-edge) - 1px);
   }
   .tm-connection-dialog .tm-dialog-head h2 {
     font-size: calc(var(--tm-fs-xl) - 1px);
@@ -1079,6 +1085,22 @@
   .tm-dialog-titles {
     flex: 1;
     min-width: 0;
+  }
+  /* A dialog's own mark: a soft accent tile beside the title. */
+  .tm-dialog-icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin-inline-end: var(--tm-space-2);
+    border-radius: var(--tm-radius-lg);
+    background: var(--tm-accent-soft);
+    color: var(--tm-accent);
+  }
+  .tm-dialog-icon > svg {
+    width: 22px;
+    height: 22px;
   }
   .tm-dialog-head h2 {
     margin: 0;
