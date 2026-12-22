@@ -214,6 +214,22 @@ export function Inspector({
   const context = resolved?.key === requestKey ? resolved.context : undefined;
   const tree = project && context !== undefined ? store.tree(project, context) : undefined;
   const portScan = usePortScan(projectScope, tree);
+  // Project root holds for the folder this project's shell was in when it
+  // was pressed. Another project's shell says nothing about it; the next cd
+  // of this project's shell follows again.
+  const rootChoices = useSyncExternalStore(
+    store.rootChoices.subscribe,
+    store.rootChoices.getSnapshot,
+  );
+  const heldFor = project ? rootChoices.get(project.id) : undefined;
+  const rootHeld = heldFor !== undefined && heldFor === followFolder;
+  useEffect(() => {
+    if (project && heldFor !== undefined && followFolder !== undefined && heldFor !== followFolder)
+      store.rootChoices.release(project.id, heldFor);
+  }, [store, project, heldFor, followFolder]);
+  const holdRoot = () => {
+    if (project && followFolder !== undefined) store.rootChoices.hold(project.id, followFolder);
+  };
   return (
     <section className="inspector" aria-label="Project Inspector">
       {!project?.path ? (
@@ -243,6 +259,8 @@ export function Inspector({
           visible={active}
           refreshContext={() => setContextTick((t) => t + 1)}
           followFolder={followFolder}
+          rootHeld={rootHeld}
+          holdRoot={holdRoot}
           {...(onOpenFile ? { onOpenFile } : {})}
           {...(editor ? { editor } : {})}
         />
@@ -272,8 +290,14 @@ function TreePane({
   phone,
   screenTab,
   followFolder,
+  rootHeld,
+  holdRoot,
 }: {
   followFolder?: string | undefined;
+  /** Project root was pressed for the shell's folder: the tree shows the project root. */
+  rootHeld: boolean;
+  /** Shows the project root until the shell's next cd. */
+  holdRoot: () => void;
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
@@ -529,15 +553,19 @@ function TreePane({
   // start at: the project root shows instead.
   const below = followFolder && belowRoot(gitRoot(followFolder), gitRoot(tree.project.path));
   const shellFolder = below && projectRelative(below) ? below : "";
-  const [rootFor, setRootFor] = useState<string>();
-  // Project root holds only for the folder it was pressed in: the next cd follows again.
-  if (rootFor !== undefined && shellFolder !== rootFor) setRootFor(undefined);
-  const target = shellFolder && shellFolder !== rootFor ? shellFolder : "";
+  const target = shellFolder && !rootHeld ? shellFolder : "";
   // The tree moves only once the new folder is listed (or failed), so a cd
-  // swaps one listing for the next instead of flashing an empty one.
+  // swaps one listing for the next instead of flashing an empty one. A
+  // folder that Refresh left stale is listed again first; offline, its last
+  // listing is what there is to show.
   const [base, setBase] = useState(target);
-  const targetState = target ? state.folders.get(target)?.state : "ready";
-  if (base !== target && targetState !== undefined && targetState !== "loading") setBase(target);
+  const targetFolder = target ? state.folders.get(target) : undefined;
+  const settled =
+    !target ||
+    (targetFolder !== undefined &&
+      targetFolder.state !== "loading" &&
+      (targetFolder.state !== "stale" || !!targetFolder.offline));
+  if (base !== target && settled) setBase(target);
   const rows = useMemo(
     () => flatten(state.folders, state.open, hidden, query, state.index, base),
     [state.folders, state.open, hidden, query, state.index, base],
@@ -674,8 +702,7 @@ function TreePane({
           if (!current(resolved.path)) return;
           if (resolved.directory) {
             // A target outside the shell's folder shows from the project root.
-            if (base && resolved.path !== base && !resolved.path.startsWith(`${base}/`))
-              setRootFor(shellFolder);
+            if (base && resolved.path !== base && !resolved.path.startsWith(`${base}/`)) holdRoot();
             if (!resolved.path) {
               setQuery("");
               tree.collapse();
@@ -807,7 +834,7 @@ function TreePane({
   };
   const revealTree = async (value: string) => {
     // A file outside the shell's folder shows from the project root.
-    if (base && !value.startsWith(`${base}/`)) setRootFor(shellFolder);
+    if (base && !value.startsWith(`${base}/`)) holdRoot();
     try {
       if (await tree.reveal(value)) showRevealed(value);
     } catch (error) {
@@ -825,10 +852,14 @@ function TreePane({
   // folder the person opened; the terminal keeps focus. Its parents need not
   // list it: the index takes it as a root, so a link or a folder newer than
   // its parent's listing shows.
+  // A Refresh while it was listed leaves it stale: it is listed again. Once
+  // the tree starts there, Refresh lists it itself.
+  const restale = base !== target && targetFolder?.state === "stale" && !targetFolder.offline;
   useEffect(() => {
     if (!target || !visible) return;
     void tree.follow(target);
-  }, [target, visible, tree]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- `restale` is the trigger: a Refresh left the folder stale
+  }, [target, visible, tree, restale]);
   // Before paint, so the rows never start at a folder the index lacks.
   useLayoutEffect(() => tree.setStart(base), [tree, base]);
   const statuses = folderStatuses(state.changes);
@@ -946,7 +977,21 @@ function TreePane({
     const paths = [base, ...rows.map((row) => row.path)];
     return paths.flatMap((failedPath) => {
       const folder = state.folders.get(failedPath);
-      return folder?.state === "failed" ? [[failedPath, folder] as const] : [];
+      if (folder?.state === "failed") return [[failedPath, folder] as const];
+      // The hidden project root failing takes the host down for the folder
+      // the tree starts at too: its card tells why and offers Reconnect.
+      const projectRoot = state.folders.get("");
+      if (
+        failedPath &&
+        failedPath === base &&
+        folder?.offline &&
+        projectRoot?.state === "failed" &&
+        projectRoot.offline
+      ) {
+        const cause = projectRoot.error ?? folder.error;
+        return [[failedPath, cause === undefined ? folder : { ...folder, error: cause }] as const];
+      }
+      return [];
     });
   }, [base, rows, state.folders]);
   // Only the folders on screen: one left behind by a cd says nothing here.
@@ -1165,7 +1210,7 @@ function TreePane({
                     data-tip={`Show ${tree.project.name} from its root`}
                     icon={<ArrowUp />}
                     onClick={() => {
-                      setRootFor(shellFolder);
+                      holdRoot();
                       // The button goes away with the shell's folder: focus the root row.
                       requestAnimationFrame(() => rootRow.current?.focus());
                     }}
