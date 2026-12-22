@@ -508,7 +508,7 @@
     inset: 0 auto 0 50%;
     width: 2px;
     margin-left: -1px;
-    background: var(--tm-line-strong);
+    background: var(--tm-line);
     opacity: 0;
     transition: opacity var(--tm-dur-fast) ease;
     content: "";
@@ -520,6 +520,13 @@
   .tm-inspector-edge:focus-visible::after,
   .tm-inspector-edge:active::after {
     opacity: 1;
+  }
+  /* Focused from the keyboard it reads as focus, in the accent, not as a
+     dark rule left between the sidebar and the work area. */
+  .tm-sidebar-edge:focus-visible:not(:hover, :active)::after,
+  .tm-inspector-edge:focus-visible:not(:hover, :active)::after {
+    background: var(--tm-accent);
+    opacity: 0.6;
   }
 
   .text-error {
