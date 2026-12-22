@@ -636,6 +636,32 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Marks the pane's run fresh again: a read verified `process` after a
+    /// read failure, a failed exit registration or a reconnect. Changes only
+    /// the stale flag, so what another producer reported since stays.
+    /// Without a run, nothing.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`].
+    pub fn mark_fresh(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        match &mut pane.run {
+            Some(run) if run.process == process => {
+                run.status.stale = false;
+                self.touched.insert(run.id);
+                Ok(())
+            }
+            Some(_) => Err(Rejected::IdentityChanged),
+            None => Ok(()),
+        }
+    }
+
     /// A signal issued under `generation` ends what the pane had: a reset,
     /// a run replacement, a verified prompt return. Removes its run and
     /// starts a new generation.
@@ -686,6 +712,11 @@ impl Batch<'_> {
     /// it again, only when `to` reaches the same stable pane on the same
     /// connection or server instance: nothing else proves the new session
     /// reaches the same process tree, so otherwise the run is removed.
+    ///
+    /// The producer's [`RunTracker::rebind`](engine::RunTracker::rebind)
+    /// belongs in the same batch, with no other call for `session` between
+    /// the two: an exit handled in between would make the tracker forget a
+    /// run this kept.
     ///
     /// # Errors
     /// [`Rejected::UnknownSession`], [`Rejected::Managed`],
