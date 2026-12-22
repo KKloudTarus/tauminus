@@ -91,6 +91,7 @@ macro_rules! registered_commands {
             device_view::device_view_list,
             device_view::device_view_capture,
             preflight::preflight_run,
+            preflight::preflight_os,
             preflight::inventory_get,
             inventory::inventory_scan::<tauri::Wry>,
             inventory::inventory_herdr_spaces,

@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "device_view_list",
     "device_view_capture",
     "preflight_run",
+    "preflight_os",
     "inventory_get",
     "inventory_scan",
     "inventory_herdr_spaces",
