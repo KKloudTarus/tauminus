@@ -17,19 +17,17 @@ pub enum ErrorClass {
     HostKey,
     ProxyOrJump,
     MissingPermission,
-    RuntimeNeedsUpdate,
     UnsupportedPlatform,
 }
 
 impl ErrorClass {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::NetworkOrDns,
         Self::Timeout,
         Self::Authentication,
         Self::HostKey,
         Self::ProxyOrJump,
         Self::MissingPermission,
-        Self::RuntimeNeedsUpdate,
         Self::UnsupportedPlatform,
     ];
 
@@ -37,12 +35,6 @@ impl ErrorClass {
     /// class waits for the user (spec 2.4-R2).
     pub fn is_passing(self) -> bool {
         matches!(self, Self::NetworkOrDns | Self::Timeout | Self::ProxyOrJump)
-    }
-
-    /// A runtime that needs an update is reported on the runtime axis of an
-    /// established connection, not as a connection failure (spec 4.3).
-    pub fn is_runtime(self) -> bool {
-        matches!(self, Self::RuntimeNeedsUpdate)
     }
 
     /// What the user is offered for this class.
@@ -53,7 +45,6 @@ impl ErrorClass {
             Self::Authentication => FixAction::ReviewSignIn,
             Self::HostKey => FixAction::ReviewHostKey,
             Self::MissingPermission => FixAction::ReviewPermission,
-            Self::RuntimeNeedsUpdate => FixAction::OpenUpdates,
             Self::UnsupportedPlatform => FixAction::ShowRequirements,
         }
     }
@@ -68,7 +59,6 @@ pub enum FixAction {
     ReviewSignIn,
     ReviewHostKey,
     ReviewPermission,
-    OpenUpdates,
     ShowRequirements,
 }
 

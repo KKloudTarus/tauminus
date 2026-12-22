@@ -370,13 +370,6 @@ impl SshConnection for Connection {
         panic!("project files must not open a forward")
     }
 
-    fn open_control<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
-        panic!("project files must not run a control command")
-    }
-
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         panic!("project files use a separate SFTP session")
     }

@@ -113,7 +113,7 @@ fn sync_removal_retires_the_old_worker_and_stream_before_recreation() {
 }
 
 #[test]
-fn a_disabled_host_refuses_new_shell_and_runtime_opens_before_sign_in() {
+fn a_disabled_host_refuses_new_shell_opens_before_sign_in() {
     let (app, _scratch) = app("disabled-opens");
     let inventory = call(
         &app,
@@ -125,71 +125,17 @@ fn a_disabled_host_refuses_new_shell_and_runtime_opens_before_sign_in() {
     .unwrap();
     let id = inventory["hosts"][0]["id"].as_str().unwrap();
     call(&app, "link_disable", json!({"id": id, "disabled": true})).unwrap();
-    for (kind, command) in [("shell", "host_connect"), ("runtime", "runtime_attach")] {
-        let attempt = call(&app, "host_open_begin", json!({"hostId": id, "kind": kind})).unwrap();
-        let error = call(
-            &app,
-            command,
-            json!({
-                "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
-                "key": {"instance": "tmux:4242:1700000000", "runtimeId": "$0"},
-                "witness": 1_700_000_001,
-                "onTopology": "__CHANNEL__:1", "onPrompt": "__CHANNEL__:2",
-                "onOutput": "__CHANNEL__:3", "onExit": "__CHANNEL__:4"
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(error["code"], "not_allowed", "{command}: {error}");
-    }
-}
-
-#[test]
-fn a_runtime_attach_with_a_key_that_is_not_one_is_refused_before_it_connects() {
-    let (app, _scratch) = app("runtime-bad-key");
-    let inventory = call(
+    let attempt = call(&app, "host_open_begin", json!({"hostId": id})).unwrap();
+    let error = call(
         &app,
-        "host_save",
-        json!({"host": {"label": "db", "address": "127.0.0.1", "settings": {"port": 1}}}),
+        "host_connect",
+        json!({
+            "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
+            "onPrompt": "__CHANNEL__:2", "onOutput": "__CHANNEL__:3", "onExit": "__CHANNEL__:4"
+        }),
     )
-    .unwrap();
-    let id = inventory["hosts"][0]["id"].as_str().unwrap();
-    let attempt = call(
-        &app,
-        "host_open_begin",
-        json!({"hostId": id, "kind": "runtime"}),
-    )
-    .unwrap();
-    for (instance, runtime_id, witness) in [
-        // A Herdr terminal is a valid key since Herdr attaches (#350): this one is not
-        // a terminal address.
-        ("herdr:core1", "work", json!(1)),
-        ("tmux:1", "$0", json!(1)),
-        ("tmux:4242:1700000000", "work", json!(1)),
-        ("tmux:4242:1700000000", "$0", json!(-1)),
-        ("tmux:4242:1700000000", "$0", json!(1.5)),
-        (
-            "tmux:4242:1700000000",
-            "$0",
-            json!(9_007_199_254_740_992_u64),
-        ),
-    ] {
-        let error = call(
-            &app,
-            "runtime_attach",
-            json!({
-                "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
-                "key": {"instance": instance, "runtimeId": runtime_id},
-                "witness": witness,
-                "onTopology": "__CHANNEL__:1", "onPrompt": "__CHANNEL__:2",
-                "onOutput": "__CHANNEL__:3", "onExit": "__CHANNEL__:4"
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error["code"], "invalid_argument",
-            "{instance} {runtime_id} {witness}: {error}"
-        );
-    }
+    .unwrap_err();
+    assert_eq!(error["code"], "not_allowed", "{error}");
 }
 
 #[test]
@@ -375,13 +321,6 @@ impl SshConnection for Silent {
         Box::pin(std::future::pending())
     }
 
-    fn open_control<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
-        self.refuse()
-    }
-
     fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
         self.refuse()
     }
@@ -465,7 +404,7 @@ fn a_saved_host_connects_without_running_anything_on_it() {
         let host = HostId::parse(inventory["hosts"][0]["id"].as_str().unwrap()).unwrap();
         let hosts = app.state::<Hosts>();
         let Hosts::Ready(book) = &*hosts else {
-            panic!("the hosts must be ready")
+            panic!("expected the saved host book");
         };
         let source = ChangesDuringRefresh {
             source: SavedSource {

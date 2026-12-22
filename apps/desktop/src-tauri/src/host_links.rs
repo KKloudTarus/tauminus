@@ -358,7 +358,7 @@ pub(crate) enum ConnectionView {
     Disabled,
 }
 
-/// The eight connection error classes of spec 4.3.
+/// The seven connection error classes of spec 4.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ErrorClassView {
@@ -368,7 +368,6 @@ pub(crate) enum ErrorClassView {
     HostKey,
     ProxyOrJump,
     MissingPermission,
-    RuntimeNeedsUpdate,
     UnsupportedPlatform,
 }
 
@@ -381,7 +380,6 @@ impl From<ConnectionErrorClass> for ErrorClassView {
             ConnectionErrorClass::HostKey => Self::HostKey,
             ConnectionErrorClass::ProxyOrJump => Self::ProxyOrJump,
             ConnectionErrorClass::MissingPermission => Self::MissingPermission,
-            ConnectionErrorClass::RuntimeNeedsUpdate => Self::RuntimeNeedsUpdate,
             ConnectionErrorClass::UnsupportedPlatform => Self::UnsupportedPlatform,
         }
     }

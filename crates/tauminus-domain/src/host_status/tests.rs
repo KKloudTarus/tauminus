@@ -58,7 +58,7 @@ fn connected_does_not_read_live_until_refreshed() {
 fn each_class_has_its_own_action_and_kind() {
     let actions: HashSet<_> = ErrorClass::ALL.iter().map(|c| c.action()).collect();
     // Network and timeout share Reconnect; every other class has its own.
-    assert_eq!(actions.len(), 7);
+    assert_eq!(actions.len(), 6);
     assert_eq!(ErrorClass::HostKey.action(), FixAction::ReviewHostKey);
 
     let passing: Vec<_> = ErrorClass::ALL
@@ -99,7 +99,6 @@ fn each_class_has_its_own_action_and_kind() {
             reason: ErrorClass::Timeout
         }
     );
-    assert!(ErrorClass::RuntimeNeedsUpdate.is_runtime());
 }
 
 #[test]

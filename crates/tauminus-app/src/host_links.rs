@@ -3,8 +3,8 @@
 
 //! Supervision of a saved SSH host's shared transport.
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, pending};
 use std::hash::BuildHasher as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::reconnect::{Failure, Ladder, Retry};
-use tauminus_domain::{ConnectionErrorClass, HostId, SessionKey};
+use tauminus_domain::{ConnectionErrorClass, HostId};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -27,85 +27,6 @@ const FIRST_DATA: Duration = Duration::from_secs(60);
 const PREPARE: Duration = Duration::from_secs(60);
 const SILENCE: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TmuxSessionIdentity {
-    pub key: SessionKey,
-    pub created_seconds: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TmuxSessionScan {
-    NotInstalled,
-    NotRunning,
-    Sessions(Vec<TmuxSessionIdentity>),
-}
-
-/// One live terminal of a Herdr core (ADR 0044).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HerdrSession {
-    pub key: SessionKey,
-    /// `None` when the terminal's metadata could not be read.
-    pub created_ms: Option<u64>,
-    pub name: Option<String>,
-    /// Directory the terminal started in.
-    pub cwd: Option<String>,
-    /// Current working directory reported by the foreground process.
-    pub current_dir: Option<String>,
-    pub labels: BTreeMap<String, String>,
-    /// The core listed the terminal's address and the rest of its entry could
-    /// not be read. The session is still listed, so it can be attached by
-    /// hand (spec 6.4-R5).
-    pub metadata_unavailable: bool,
-}
-
-/// The label a terminal started by the Herdr app carries (ADR 0044).
-pub const HERDR_SPACE_LABEL: &str = "herdr.space";
-
-impl HerdrSession {
-    /// The Herdr space the terminal belongs to, from its label. O(log L).
-    #[must_use]
-    pub fn space(&self) -> Option<&str> {
-        self.labels
-            .get(HERDR_SPACE_LABEL)
-            .map(String::as_str)
-            .filter(|space| !space.is_empty())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HerdrScan {
-    Absent,
-    Running {
-        version: String,
-        sessions: Vec<HerdrSession>,
-    },
-    /// A core answered with a protocol generation or a version outside the
-    /// supported range (ADR 0044). Its terminals are not read.
-    NeedsUpdate {
-        version: String,
-    },
-}
-
-/// Upper bound of complete journal records at the time of the refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalCursor {
-    pub generation: u64,
-    pub created_ms: u64,
-    pub offset: u64,
-}
-
-/// The host's tmux version as `tmux -V` gives it, the check a create runs
-/// before it makes a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TmuxVersionRead {
-    /// Not asked: tmux is not on the host.
-    NotAsked,
-    /// The version as `tmux -V` names it (`3.1c`).
-    Read(String),
-    /// The check failed, so a create fails with it: why.
-    Failed(String),
-}
 
 /// A finished check of the host's sign-in, with the authorization revisions it
 /// was made under.
@@ -172,7 +93,7 @@ impl LinkStatus {
 #[derive(Debug)]
 pub struct LinkFailure {
     pub kind: Failure,
-    /// Which of the eight classes of spec 4.3 the view shows.
+    /// Which class of spec 4.3 the view shows.
     pub class: ConnectionErrorClass,
     pub reason: String,
 }

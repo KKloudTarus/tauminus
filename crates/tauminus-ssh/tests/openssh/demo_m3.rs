@@ -4,7 +4,6 @@
 //! The M3 exit gate over the saved host's real SSH transport.
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 use tauminus_app::host_links::{CheckedSignIn, HostLinks, LinkFailure, LinkSource, LinkStatus};
 use tauminus_app::ports::{Clock as _, SystemClock};
 use tauminus_app::preflight::Preflight;
@@ -35,7 +34,7 @@ impl LinkSource for DemoHost {
     }
 }
 
-async fn check_preflight(access: &Arc<SshHosts>, host: &HostRef, scratch: &Scratch, tmux: &Path) {
+async fn check_preflight(access: &Arc<SshHosts>, host: &HostRef, scratch: &Scratch) {
     let db = SqliteStateStore::open(&scratch.path("state")).unwrap();
     let checker = Preflight::new(
         access.clone(),
@@ -74,20 +73,6 @@ async fn check_preflight(access: &Arc<SshHosts>, host: &HostRef, scratch: &Scrat
             );
         }
     }
-    let runtimes = facts.probe("runtimes").unwrap();
-    assert_eq!(runtimes.status, CheckStatus::Found, "{runtimes:?}");
-    let discovered = runtimes.data.iter().find(|r| r.name == "tmux").unwrap();
-    let version = tokio::process::Command::new(tmux)
-        .arg("-V")
-        .output()
-        .await
-        .unwrap();
-    assert!(version.status.success());
-    let output = std::str::from_utf8(&version.stdout).unwrap().trim();
-    assert_eq!(
-        discovered.version.as_deref(),
-        Some(output.strip_prefix("tmux ").unwrap())
-    );
 }
 
 async fn status(
@@ -118,17 +103,9 @@ async fn a_thirty_second_outage_is_followed_by_a_reconnect_and_a_new_terminal() 
     let Some(sshd_bin) = sshd_binary() else {
         return;
     };
-    let Some(tmux) = which("tmux") else {
-        assert!(
-            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
-            "CI needs tmux"
-        );
-        return;
-    };
     let client = Client::new("");
     let key = client.user_key("id", "");
     let home = &client.scratch.0;
-    let path = tmux.parent().unwrap().display();
     let sshd = Sshd::start(
         &sshd_bin,
         &[&client.scratch.path("id.pub")],
@@ -137,7 +114,7 @@ async fn a_thirty_second_outage_is_followed_by_a_reconnect_and_a_new_terminal() 
             extra: vec![
                 "Subsystem sftp internal-sftp".into(),
                 format!(
-                    "SetEnv PATH={path}:/usr/bin:/bin HOME={0} XDG_RUNTIME_DIR={0} XDG_STATE_HOME={0} XDG_CONFIG_HOME={0}",
+                    "SetEnv PATH=/usr/bin:/bin HOME={0} XDG_RUNTIME_DIR={0} XDG_STATE_HOME={0} XDG_CONFIG_HOME={0}",
                     home.display(),
                 ),
             ],
@@ -152,7 +129,10 @@ async fn a_thirty_second_outage_is_followed_by_a_reconnect_and_a_new_terminal() 
         key_auth(&[key]),
     );
     target.tuning.connect_timeout = Duration::from_secs(5);
-    target.session.command = Some("exec env PS1=demo-ready /bin/sh -i".to_owned());
+    target.session.shell = Some((
+        "/usr/bin/env".into(),
+        vec!["PS1=demo-ready".into(), "/bin/sh".into(), "-i".into()],
+    ));
     let host = HostId::parse("dev-box").unwrap();
     let login = Login::new(host.clone(), target, None, Arc::default());
     let connections = Arc::new(Connections::new(Arc::new(client.connector.clone())));
@@ -175,13 +155,7 @@ async fn a_thirty_second_outage_is_followed_by_a_reconnect_and_a_new_terminal() 
     );
     let connected = |s: &LinkStatus| *s == LinkStatus::Connected;
     status(&mut statuses, connected).await;
-    check_preflight(
-        &access,
-        &HostRef::Saved(host.clone()),
-        &client.scratch,
-        &tmux,
-    )
-    .await;
+    check_preflight(&access, &HostRef::Saved(host.clone()), &client.scratch).await;
 
     let connection = connections.live(&login).unwrap();
     let mut first = connection
@@ -222,7 +196,7 @@ async fn a_thirty_second_outage_is_followed_by_a_reconnect_and_a_new_terminal() 
         loop {
             match first.events.recv().await {
                 Some(TerminalEvent::Lost) => break,
-                Some(TerminalEvent::Output(_) | TerminalEvent::Drawn) => {}
+                Some(TerminalEvent::Output(_)) => {}
                 other => panic!("expected transport loss, got {other:?}"),
             }
         }
