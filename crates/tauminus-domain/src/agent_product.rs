@@ -711,15 +711,19 @@ static CATALOG: [Profile; 18] = [
     // The install scripts put it in a Python virtual environment, and its
     // `pyproject.toml` declares the console script `hermes`, which the
     // foreground badge already reads from a Python command line. That is
-    // the POSIX layout; a Windows environment's `Scripts\hermes.exe` launcher
-    // is not confirmed, so it is not listed.
+    // the POSIX layout. On Windows the install script puts a launcher at
+    // `%LOCALAPPDATA%\hermes\bin\hermes.exe`, in Hermes's own folder (seen
+    // installing 1.0.8 on Windows 11, 2026-12-23).
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
     detected(
         AgentProduct::HermesAgent,
         "hermes",
         "Hermes Agent",
         &[primary("hermes")],
-        Fact::Known(&[python("bin/hermes")]),
+        Fact::Known(&[
+            python("bin/hermes"),
+            native("AppData/Local/hermes/bin/hermes.exe"),
+        ]),
         &[vendor(Fact::Known(Channel::SelfUpdate))],
         ALL_THREE,
         badge("hermes"),
@@ -751,6 +755,8 @@ static CATALOG: [Profile; 18] = [
     // https://github.com/can1357/oh-my-pi and https://omp.sh: install
     // scripts, Homebrew `can1357/tap/omp`, bun with the npm package; macOS,
     // Linux and Windows. Its npm `bin` was `pi` in 1.337.0 to 2.3.1337.
+    // The Windows install script puts `omp.exe` in its own
+    // `%LOCALAPPDATA%\omp` (seen installing 19.8.9, 2026-12-23).
     detected(
         AgentProduct::OhMyPi,
         "omp",
@@ -762,6 +768,7 @@ static CATALOG: [Profile; 18] = [
         Fact::Known(&[
             node("node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js"),
             node("node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"),
+            native("AppData/Local/omp/omp.exe"),
         ]),
         &[
             vendor(Fact::Unknown),
@@ -922,7 +929,8 @@ static CATALOG: [Profile; 18] = [
     ),
     // https://goose-docs.ai/docs/getting-started/installation: install
     // scripts, `goose update`, Homebrew `block-goose-cli`; macOS, Linux and
-    // native Windows. Homebrew `goose` is pressly's migration tool.
+    // native Windows; WinGet `AgenticAIFoundation.gooseCLI` (installed with
+    // it, 2026-12-23). Homebrew `goose` is pressly's migration tool.
     detected(
         AgentProduct::Goose,
         "goose",
@@ -936,6 +944,7 @@ static CATALOG: [Profile; 18] = [
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             formula("block-goose-cli"),
+            winget("AgenticAIFoundation.gooseCLI"),
         ],
         ALL_THREE,
         NO_KEYS,
@@ -963,6 +972,8 @@ static CATALOG: [Profile; 18] = [
     // install script that updates itself, npm `@ampcode/cli` (formerly
     // `@sourcegraph/amp`); "macOS, Linux, and Windows through WSL", yet a
     // native Windows installer is published, so Windows stays unknown.
+    // That installer (`https://ampcode.com/install.ps1`) puts `amp.exe` in
+    // Amp's own `~\.amp\bin` (seen installing it, 2026-12-23).
     // Homebrew `amp` is a text editor.
     detected(
         AgentProduct::Amp,
@@ -973,7 +984,10 @@ static CATALOG: [Profile; 18] = [
             AliasKind::Primary,
             "amp.rs, a text editor (Homebrew formula amp)",
         )],
-        Fact::Known(&[native("node_modules/@ampcode/cli/bin/amp.exe")]),
+        Fact::Known(&[
+            native("node_modules/@ampcode/cli/bin/amp.exe"),
+            native(".amp/bin/amp.exe"),
+        ]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@ampcode/cli"),

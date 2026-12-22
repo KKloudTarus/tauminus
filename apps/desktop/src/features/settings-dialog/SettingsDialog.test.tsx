@@ -1037,11 +1037,18 @@ it("lists one row per installed catalog product and folds the products not found
     "Only its name matched. It could be Goose, or another program.",
   );
   await expect.element(clis.getByText("Unconfirmed", { exact: true })).toBeVisible();
-  // The launchable products keep their rows; the other 13 products are folded.
+  // Two installs of one unconfirmed name are one row with both.
+  expect(clis.getByText("goose", { exact: true }).all()).toHaveLength(1);
+  await goose.click();
+  await expect.element(clis.getByText("/home/dev/.local/bin/goose", { exact: true })).toBeVisible();
+  // The launchable products keep their rows; the others not found are folded.
   await expect.element(clis.getByText("Gemini CLI", { exact: true })).toBeVisible();
   expect(clis.getByText("Hermes Agent", { exact: true }).query()).toBeNull();
-  await clis.getByText("13 more not found").click();
-  await expect.element(clis.getByText(/Hermes Agent, Pi, Oh My Pi/u)).toBeVisible();
+  // Goose may be the unconfirmed `goose`, so it is not listed as not found.
+  await clis.getByText("12 more not found").click();
+  const absent = clis.getByText(/^Hermes Agent, Pi, Oh My Pi/u);
+  await expect.element(absent).toBeVisible();
+  expect(absent.element().textContent).not.toContain("Goose");
   // Nothing in the list runs past its column at the narrow widths.
   const fits = async (width: number) => {
     await page.viewport(width, 800);

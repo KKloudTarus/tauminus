@@ -34,7 +34,7 @@ const SOURCE_KIND: Record<string, string> = {
 };
 
 const EVIDENCE: Record<string, string> = {
-  entryPoint: "Identified by the file its package installs",
+  entryPoint: "Identified by the file its package or installer puts in place",
   installPath: "Identified by the folder its installer uses",
   fileMetadata: "Identified by the program's version information",
   versionCommand: "Identified by its own version check",
@@ -57,16 +57,24 @@ interface Row {
   candidates?: string[];
 }
 
+/** The command a path runs, without the extension Windows finds it by. */
+function commandOf(path: string): string {
+  const file = path.split(/[\\/]/u).at(-1) ?? path;
+  return file.replace(/\.(exe|com|cmd|bat|ps1)$/iu, "").toLowerCase() || path;
+}
+
 /**
  * The rows of a host's agent CLIs, in catalog order: every product Tauminus
- * can launch, every other product with an install, then each install that
- * only its command name ties to a product. The rest of the catalog is the
- * list of products not found.
+ * can launch, every other product with an install, then one row per command
+ * name that only its name ties to a product, with every install of that name
+ * (a `.cmd` and a `.ps1` beside it are two). A product is listed as not found
+ * only when no install, confirmed or not, could be it.
  */
 function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: string[] } {
   const products = inventory?.products ?? [];
-  const agents = inventory?.agents ?? null;
-  const installs = agents?.installs ?? [];
+  const installs = inventory?.agents?.installs ?? [];
+  const unconfirmed = installs.filter((install) => install.product === null);
+  const maybe = new Set(unconfirmed.flatMap((install) => install.candidates));
   const listed: Row[] = [];
   const absent: string[] = [];
   for (const product of products) {
@@ -82,20 +90,21 @@ function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: st
         ...(probe ? { probe } : {}),
         installs: mine,
       });
-    } else absent.push(product.name);
+    } else if (!maybe.has(product.id)) absent.push(product.name);
   }
   const nameOf = (id: string) => products.find((p) => p.id === id)?.name ?? id;
-  for (const install of installs.filter((i) => i.product === null)) {
-    const path = install.paths[0] ?? "";
-    const command = path
-      .split(/[\\/]/u)
-      .at(-1)
-      ?.replace(/\.(exe|com|cmd|bat|ps1)$/iu, "");
+  const byCommand = new Map<string, Install[]>();
+  for (const install of unconfirmed) {
+    const command = commandOf(install.paths[0] ?? "");
+    byCommand.set(command, [...(byCommand.get(command) ?? []), install]);
+  }
+  for (const [command, group] of byCommand) {
+    const candidates = [...new Set(group.flatMap((install) => install.candidates))];
     listed.push({
-      key: "unconfirmed:" + path,
-      name: command || path,
-      installs: [install],
-      candidates: install.candidates.map(nameOf),
+      key: "unconfirmed:" + command,
+      name: command,
+      installs: group,
+      candidates: candidates.map(nameOf),
     });
   }
   return { listed, absent };

@@ -652,6 +652,72 @@ fn homebrew_and_winget_installs_name_their_catalog_source() {
         Fact::Known(InstallSource::WinGet("Anthropic.ClaudeCode"))
     );
     assert_eq!(installs[0].version, None);
+    // WinGet may put a package's own folder on `PATH` instead of a link, as
+    // it does for Goose's CLI.
+    let goose = program(
+        "goose",
+        r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\AgenticAIFoundation.gooseCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\goose-package\goose.exe",
+        Some(EntryKind::Native),
+    );
+    let installs = resolve(&[goose], &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::Goose, Evidence::InstallPath)
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::WinGet("AgenticAIFoundation.gooseCLI"))
+    );
+}
+
+/// A Windows install script's own folder identifies its product; the same
+/// command in a shared folder stays a name.
+#[test]
+fn windows_vendor_folders_confirm_their_product() {
+    let installs = resolve(
+        &[
+            program(
+                "hermes",
+                r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
+                Some(EntryKind::Native),
+            ),
+            program(
+                "omp",
+                r"C:\Users\dev\AppData\Local\omp\omp.exe",
+                Some(EntryKind::Native),
+            ),
+            program(
+                "amp",
+                r"C:\Users\dev\.amp\bin\amp.exe",
+                Some(EntryKind::Native),
+            ),
+            program(
+                "aider",
+                r"C:\Users\dev\.local\bin\aider.exe",
+                Some(EntryKind::Native),
+            ),
+        ],
+        &[],
+        OsFamily::Windows,
+    );
+    let found: Vec<_> = installs.iter().map(|i| i.identity.clone()).collect();
+    assert_eq!(
+        found,
+        [
+            confirmed(AgentProduct::HermesAgent, Evidence::EntryPoint),
+            confirmed(AgentProduct::OhMyPi, Evidence::EntryPoint),
+            confirmed(AgentProduct::Amp, Evidence::EntryPoint),
+            Identity::Inconclusive {
+                candidates: vec![AgentProduct::Aider]
+            },
+        ]
+    );
+    // The folder says what it is, not where it came from or which release.
+    assert!(
+        installs
+            .iter()
+            .all(|i| i.source == Fact::Unknown && i.version.is_none())
+    );
 }
 
 #[test]

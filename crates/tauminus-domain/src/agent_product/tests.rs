@@ -313,10 +313,16 @@ fn hermes_is_found_by_its_python_console_script() {
     assert_eq!(
         AgentProduct::HermesAgent.profile().entry_points,
         Fact::Known(
-            &[EntryPoint {
-                kind: EntryKind::Python,
-                path: "bin/hermes",
-            }][..]
+            &[
+                EntryPoint {
+                    kind: EntryKind::Python,
+                    path: "bin/hermes",
+                },
+                EntryPoint {
+                    kind: EntryKind::Native,
+                    path: "AppData/Local/hermes/bin/hermes.exe",
+                },
+            ][..]
         )
     );
     // Another program's script, or a longer name, is not Hermes.
@@ -585,5 +591,35 @@ fn every_product_has_an_install_source_and_npm_names_are_valid() {
                 assert!(!bare.is_empty() && !bare.contains('/'), "{name}");
             }
         }
+    }
+}
+
+/// The Windows install scripts put each product in a folder of its own, as
+/// they were seen on 2026-12-23; the same file name in a shared folder, or a
+/// folder of another name, is only a command name.
+#[test]
+fn windows_vendor_layouts_identify_their_product() {
+    let native = |path| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
+    for (path, product) in [
+        (
+            r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
+            AgentProduct::HermesAgent,
+        ),
+        (
+            r"C:\Users\dev\AppData\Local\omp\omp.exe",
+            AgentProduct::OhMyPi,
+        ),
+        (r"C:\Users\dev\.amp\bin\amp.exe", AgentProduct::Amp),
+    ] {
+        assert_eq!(native(path), [product], "{path}");
+    }
+    for path in [
+        r"C:\Users\dev\.local\bin\hermes.exe",
+        r"C:\Users\dev\AppData\Local\other\omp.exe",
+        r"C:\Users\dev\AppData\Local\hermes\hermes.exe",
+        r"C:\Program Files\amp\bin\amp.exe",
+        r"C:\Users\dev\.local\bin\aider.exe",
+    ] {
+        assert_eq!(native(path).len(), 0, "{path}");
     }
 }

@@ -120,6 +120,7 @@ function foundAgents(now: number): AgentsView {
         versionFrom: "packageMetadata",
       }),
       install({ candidates: ["goose"], paths: ["/usr/local/bin/goose"] }),
+      install({ candidates: ["goose"], paths: ["/home/dev/.local/bin/goose"] }),
     ],
   };
 }
