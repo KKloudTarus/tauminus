@@ -226,7 +226,7 @@ describe("opening a saved host", () => {
     const ticket = deferred<Reply<number>>();
     commands.hostOpenBegin.mockReturnValueOnce(ticket.promise);
     const { abort, opened } = savedOpen(SAVED);
-    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "shell");
+    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db");
     abort.abort();
     ticket.resolve(ok(10));
 
@@ -274,7 +274,7 @@ describe("opening a saved host", () => {
     commands.hostConnect.mockResolvedValueOnce(ok(51));
     const { opened } = savedOpen({ ...SAVED, plain: true });
     await expect(opened).resolves.toMatchObject({ id: 51 });
-    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "shell");
+    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db");
     expect(commands.hostConnect.mock.calls[0]?.slice(0, 4)).toEqual(["db", 19, true, SIZE]);
   });
 
@@ -303,7 +303,7 @@ describe("opening a saved host", () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(19));
     commands.hostConnect.mockResolvedValueOnce(ok(51));
     await expect(savedOpen(spec).opened).resolves.toMatchObject({ id: 51 });
-    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "shell");
+    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db");
     expect(commands.hostConnect.mock.calls[0]?.slice(0, 2)).toEqual(["db", 19]);
     const invalid = { ...host, problem: "No username for the jump host" };
     expect(specFor(invalid)).toBe(invalid.problem);

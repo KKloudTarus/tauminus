@@ -92,7 +92,7 @@ export const commands = {
 	sessionForeground: (id: SessionHandle) => typedError<ForegroundView, CommandError>(__TAURI_INVOKE("session_foreground", { id })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
-	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
+	hostOpenBegin: (hostId: string) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId })),
 	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
 	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
@@ -415,8 +415,6 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
-	/**  Removes a project from the device's recent list. */
-	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -925,10 +923,7 @@ export const commands = {
 	settingsFonts: () => __TAURI_INVOKE<string[]>("settings_fonts"),
 	/**
 	 *  Every setting with its value for the App scope, or for the host `host`
-	 *  names (its override, else the App value, else the default). For a host
-	 *  that is connected, the settings stored on it are read from the host
-	 *  first, so this device shows what another device saved there; otherwise
-	 *  they are the values this device read last.
+	 *  names (its override, else the App value, else the default).
 	 */
 	settingsList: (host: string | null) => typedError<SettingView_Serialize[], CommandError>(__TAURI_INVOKE("settings_list", { host })),
 	/**
@@ -1633,7 +1628,7 @@ export type CommandError = {
 	code: ErrorCode,
 	message: string,
 	/**
-	 *  For a failed connect, which of the eight classes of spec 4.3 it is,
+	 *  For a failed connect, which class of spec 4.3 it is,
 	 *  so the pane names the real cause rather than one per code.
 	 */
 	class?: ErrorClassView | null,
@@ -1870,18 +1865,14 @@ export type EnvSpec = {
 	value: string,
 };
 
-/**  The eight connection error classes of spec 4.3. */
+/**  The seven connection error classes of spec 4.3. */
 export type ErrorClassView = "networkOrDns" | "timeout" | "authentication" | "hostKey" | "proxyOrJump" | "missingPermission" | "unsupportedPlatform";
 
 /**
  *  Stable error codes the view can branch on. Messages are for logs and may
  *  change.
  */
-export type ErrorCode = "invalid_argument" | "not_found" | 
-/**  A tmux window a list offered is closed on the host now. */
-"window_gone" | 
-/**  A tmux window holds another pane than the one the view asked for. */
-"window_changed" | "limit_reached" | "launch_failed" | 
+export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "launch_failed" | 
 /**  Could not reach the host: DNS, refused, timeout, proxy, or network. */
 "connect_failed" | 
 /**  The host key differs from the one on record. Never offered for trust. */
@@ -1899,23 +1890,8 @@ export type ErrorCode = "invalid_argument" | "not_found" |
 "vault_locked" | "wrong_password" | 
 /**  A system service, such as the OS keychain, is missing. */
 "unavailable" | 
-/**
- *  This host cannot do it: an old tmux, say. The view takes the
- *  plain way instead.
- */
+/**  This host cannot do it. */
 "unsupported" | 
-/**
- *  The host has no runtime to run the session: tmux is not installed,
- *  or not on the login shell's PATH. Installing it is the fix, not
- *  another platform.
- */
-"runtime_missing" | 
-/**
- *  tmux is on the host, and its client ended while the session was set
- *  up. Whether a session was made is known apart: a create that made one
- *  keeps its key.
- */
-"runtime_failed" | 
 /**
  *  The state of the session forbids it, such as a transfer that is
  *  still running.
@@ -1963,17 +1939,8 @@ export type ErrorCode = "invalid_argument" | "not_found" |
 "cannot_replace" | 
 /**  The host took longer than the limit to answer. Trying again may work. */
 "timed_out" | 
-/**
- *  The runtime instance or the witness a tab holds is not the one the
- *  host has now: the server restarted, or another session took the id.
- *  The tab keeps its place and offers a new session.
- */
+/**  The session the view asked for is not the one there is now. */
 "session_changed" | 
-/**
- *  The runtime instance is the same and the session ended, or no server
- *  runs. The tab keeps its place and offers a new session.
- */
-"session_gone" | 
 /**
  *  The host could not be asked, or its answer cannot be trusted. The tab
  *  keeps its state and offers Retry.
@@ -1983,12 +1950,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable" | "agent_policy_rejected" | 
-/**
- *  No connection to the host is open, so a setting stored on the host
- *  cannot change. Nothing was saved.
- */
-"host_offline";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable" | "agent_policy_rejected";
 
 /**
  *  The source of the latest report that changed or confirmed the status.
@@ -2625,8 +2587,6 @@ export type HostMoveResult = {
 
 export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
 
-export type HostOpenKind = "shell" | "runtime";
-
 /**  The overrides one host holds, for the readers that resolve a value per host. */
 export type HostOverridesView = {
 	host: string,
@@ -2944,8 +2904,6 @@ export type LifecycleEvent =
 { kind: "quitRequested" } | 
 /**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
-/**  An agent registered a worktree. Read the project's current list from Git. */
-{ kind: "taskWorktreesChanged"; projectId: string } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
@@ -3134,7 +3092,7 @@ export type NamedWorkspaceView = {
 
 /**  Why a pane keeps no full output. */
 export type NotKeptSpec = 
-/**  A serial line, Mosh, a tmux client, or an agent's pane. */
+/**  A serial line, Mosh, or an agent's pane. */
 "pane" | 
 /**  History, keeping full output, or shell integration is off. */
 "disabled" | "hostHistoryOff" | 
@@ -3715,6 +3673,7 @@ export type SavedTabSpec_Deserialize = {
 	kind: TabKindSpec,
 	folder?: string | null,
 	tree: PaneTreeSpec_Deserialize,
+	windowRatios?: { [key in string]: (number | null)[] },
 };
 
 export type SavedTabSpec_Serialize = {
@@ -3731,6 +3690,7 @@ export type SavedTabSpec_Serialize = {
 	kind: TabKindSpec,
 	folder: string | null,
 	tree: PaneTreeSpec_Serialize,
+	windowRatios?: { [key in string]: (number | null)[] },
 };
 
 export type SearchPageView = {
@@ -3820,7 +3780,7 @@ export type SessionExit = {
 	exitCode: number | null,
 	/**
 	 *  The connection went away before the remote side ended; connecting
-	 *  again may find the shell, or its tmux session, still there.
+	 *  again starts a new shell.
 	 */
 	lost: boolean,
 	/**  Total bytes sent on this session's output channel before exit. */
@@ -3865,11 +3825,6 @@ export type SettingView_Deserialize = {
 	device: boolean,
 	/**  A device-specific value may also live in the per-host settings file. */
 	localOnly: boolean,
-	/**
-	 *  A host's own value lives on that host, shared by every device that
-	 *  connects to it, and changes only while the host is connected.
-	 */
-	storedOnHost: boolean,
 	default: SettingValueSpec,
 	value: SettingValueSpec,
 	source: SettingSourceSpec,
@@ -3890,11 +3845,6 @@ export type SettingView_Serialize = {
 	device: boolean,
 	/**  A device-specific value may also live in the per-host settings file. */
 	localOnly?: boolean,
-	/**
-	 *  A host's own value lives on that host, shared by every device that
-	 *  connects to it, and changes only while the host is connected.
-	 */
-	storedOnHost?: boolean,
 	default: SettingValueSpec,
 	value: SettingValueSpec,
 	source: SettingSourceSpec,

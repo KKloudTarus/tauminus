@@ -281,7 +281,7 @@ async function withHostOpen<T>(
   open: (attempt: number) => CommandResult<T>,
 ): CommandResult<T> {
   if (signal?.aborted) throw openCancelled();
-  const attempt = await unwrap(commands.hostOpenBegin(hostId, "shell"));
+  const attempt = await unwrap(commands.hostOpenBegin(hostId));
   const cancel = () => commands.hostOpenCancel(attempt).catch(openCleanupFailed);
   if (signal?.aborted) {
     await cancel();
