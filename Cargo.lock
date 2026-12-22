@@ -5764,7 +5764,6 @@ dependencies = [
  "javascriptcore-rs",
  "minisign-verify",
  "nix 0.28.0",
- "objc2",
  "objc2-app-kit",
  "open",
  "prost",

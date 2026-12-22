@@ -1539,6 +1539,16 @@ fn init_logging() {
         .init();
 }
 
+/// Builds the main window, then on macOS hides its native buttons. The
+/// hiding stays out of `lifecycle::open_main_window`, which tests call on the
+/// mock runtime, so `AppKit` never gets a fake window handle.
+fn open_main_window(app: &tauri::App<tauri::Wry>) -> tauri::Result<()> {
+    lifecycle::open_main_window(app)?;
+    #[cfg(target_os = "macos")]
+    mac_window::hide_main_traffic_lights(app);
+    Ok(())
+}
+
 pub fn run() -> anyhow::Result<()> {
     init_logging();
 
@@ -1568,7 +1578,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             // Only now: a page is what reaches the app's state, so a launch
             // refused above has none.
-            lifecycle::open_main_window(app)?;
+            open_main_window(app)?;
             let update_staging = paths.local_data_dir.join("updates");
             let updates = app.state::<update::Updates>();
             updates.set_staging_dir(update_staging.clone());

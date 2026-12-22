@@ -1443,11 +1443,7 @@ fn claim_or_refuse<R: Runtime>(
 /// The window could not be built.
 pub(crate) fn open_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
-        let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
-        #[cfg(target_os = "macos")]
-        crate::mac_window::hide_traffic_lights(&window);
-        #[cfg(not(target_os = "macos"))]
-        drop(window);
+        tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
     }
     Ok(())
 }
@@ -1769,9 +1765,11 @@ mod tests {
     use super::*;
 
     /// The header draws the window buttons (spec 10-R11), so the main window
-    /// has no native frame on any desktop: one set of buttons, not two. It
-    /// stays resizable, and keeps its shadow, which on Windows also gives an
-    /// undecorated window its resize border.
+    /// shows one set of buttons, not two. On Windows and Linux it has no
+    /// native frame; it stays resizable and keeps its shadow, which on
+    /// Windows also gives an undecorated window its resize border. On macOS
+    /// it keeps the system frame for its rounded corners and shadow, with a
+    /// transparent title bar and the native buttons hidden at launch.
     #[test]
     fn the_main_window_has_no_native_title_bar_and_stays_resizable() {
         let conf: serde_json::Value =
@@ -1787,12 +1785,28 @@ mod tests {
         // A title bar style or a hidden title only means something with
         // decorations; none is set to bring the native buttons back.
         assert!(main.get("titleBarStyle").is_none());
-        // No platform file brings the frame back.
-        for file in [
-            "tauri.windows.conf.json",
-            "tauri.macos.conf.json",
-            "tauri.linux.conf.json",
-        ] {
+        // A platform file's `windows` replaces the base list, so the macOS
+        // window must be the base one with only its frame changed: a later
+        // change to the base file (such as `create: false`) must reach it.
+        let mac: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let mac_windows = mac["app"]["windows"].as_array().unwrap();
+        assert_eq!(mac_windows.len(), windows.len());
+        let mut expected = main.clone();
+        let frame = expected.as_object_mut().unwrap();
+        frame.insert("decorations".into(), serde_json::json!(true));
+        frame.insert("titleBarStyle".into(), serde_json::json!("Overlay"));
+        frame.insert("hiddenTitle".into(), serde_json::json!(true));
+        let mac_main = mac_windows
+            .iter()
+            .find(|w| w["label"] == "main")
+            .expect("the macOS main window is configured");
+        assert_eq!(
+            mac_main, &expected,
+            "the macOS window differs beyond its frame"
+        );
+        // No other platform file brings the frame back.
+        for file in ["tauri.windows.conf.json", "tauri.linux.conf.json"] {
             assert!(
                 !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join(file)

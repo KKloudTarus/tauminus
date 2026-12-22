@@ -13,7 +13,16 @@
 )]
 
 use objc2_app_kit::{NSWindow, NSWindowButton};
-use tauri::{Runtime, WebviewWindow};
+use tauri::{App, Manager, Runtime, WebviewWindow};
+
+/// Hides the main window's traffic lights once setup has built it. Only
+/// setup creates the main window (the tray and a second launch show it), and
+/// setup runs on the main thread `AppKit` needs.
+pub(crate) fn hide_main_traffic_lights<R: Runtime>(app: &App<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        hide_traffic_lights(&window);
+    }
+}
 
 /// Hides the traffic lights again on a resize, after which macOS can show them.
 pub(crate) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &tauri::WindowEvent) {
