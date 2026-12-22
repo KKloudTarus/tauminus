@@ -922,6 +922,10 @@ static CATALOG: [Profile; 18] = [
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@ampcode/cli"),
+            // The former name still releases in step: on 2026-12-22 both
+            // packages' `latest` dist-tag named 0.0.1797912038-g99059a, both
+            // were modified that day, and neither release is deprecated. If
+            // it stops, its channel becomes `Unknown`, as Pi's old package's.
             npm("@sourcegraph/amp"),
         ],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
