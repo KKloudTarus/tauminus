@@ -1,0 +1,678 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+
+const NPM: &str = r"C:\Users\dev\AppData\Roaming\npm";
+const CLAUDE_JS: &str =
+    r"C:\Users\dev\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js";
+const CODEX_JS: &str = r"C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js";
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "fills the optional package field of a fixture"
+)]
+fn package(name: &str, version: &str) -> Option<PackageMeta> {
+    Some(PackageMeta {
+        name: name.to_owned(),
+        version: Some(version.to_owned()),
+    })
+}
+
+/// A `.cmd` or `.ps1` npm shim followed to a Node script.
+fn shim(command: &str, path: &str, target: &str, meta: Option<PackageMeta>) -> PathMatch {
+    PathMatch {
+        command: command.to_owned(),
+        path: path.to_owned(),
+        entry: Entry::Shim,
+        target: Some(target.to_owned()),
+        state: TargetState::Resolved,
+        runner: Some(EntryKind::Script),
+        package: meta,
+        file: None,
+    }
+}
+
+/// A program file on `PATH`, not a link or shim.
+fn program(command: &str, path: &str, runner: Option<EntryKind>) -> PathMatch {
+    PathMatch {
+        command: command.to_owned(),
+        path: path.to_owned(),
+        entry: Entry::File,
+        target: Some(path.to_owned()),
+        state: TargetState::Itself,
+        runner,
+        package: None,
+        file: None,
+    }
+}
+
+fn link(command: &str, path: &str, target: &str, runner: EntryKind) -> PathMatch {
+    PathMatch {
+        entry: Entry::Link,
+        target: Some(target.to_owned()),
+        state: TargetState::Resolved,
+        runner: Some(runner),
+        ..program(command, path, None)
+    }
+}
+
+fn confirmed(product: AgentProduct, by: Evidence) -> Identity {
+    Identity::Confirmed { product, by }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "compared with the optional version of an install"
+)]
+fn versioned(version: &str, from: VersionFrom) -> Option<Versioned> {
+    Some(Versioned {
+        version: version.to_owned(),
+        from,
+    })
+}
+
+#[test]
+fn the_commands_are_every_catalog_alias_once_and_safe_to_embed_in_a_script() {
+    let commands = commands();
+    for product in AgentProduct::ALL {
+        for alias in product.profile().aliases {
+            assert_eq!(
+                commands.iter().filter(|c| **c == alias.command).count(),
+                1,
+                "{}",
+                alias.command
+            );
+        }
+    }
+    for command in &commands {
+        assert!(
+            !command.is_empty()
+                && command
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{command}"
+        );
+    }
+    // `pi` names two products and is listed once.
+    assert_eq!(commands.iter().filter(|c| **c == "pi").count(), 1);
+    assert_eq!(&commands[..2], ["claude", "codex"]);
+}
+
+/// npm writes `claude.cmd` and `claude.ps1` next to each other: one install,
+/// both paths kept, its source and version from the package's own metadata.
+#[test]
+fn claude_code_and_codex_npm_shims_resolve_to_their_packages() {
+    let found = [
+        shim(
+            "claude",
+            &format!(r"{NPM}\claude.cmd"),
+            CLAUDE_JS,
+            package("@anthropic-ai/claude-code", "2.1.100"),
+        ),
+        shim(
+            "claude",
+            &format!(r"{NPM}\claude.ps1"),
+            CLAUDE_JS,
+            package("@anthropic-ai/claude-code", "2.1.100"),
+        ),
+        shim(
+            "codex",
+            &format!(r"{NPM}\codex.cmd"),
+            CODEX_JS,
+            package("@openai/codex", "0.179.0"),
+        ),
+    ];
+    let installs = resolve(&found, &[], OsFamily::Windows);
+    assert_eq!(installs.len(), 2, "{installs:#?}");
+    let claude = &installs[0];
+    assert_eq!(
+        claude.identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::EntryPoint)
+    );
+    assert_eq!(
+        claude.paths,
+        [format!(r"{NPM}\claude.cmd"), format!(r"{NPM}\claude.ps1")]
+    );
+    assert_eq!(
+        claude.source,
+        Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
+    );
+    assert_eq!(
+        claude.version,
+        versioned("2.1.100", VersionFrom::PackageMetadata)
+    );
+    assert_eq!(claude.target.as_deref(), Some(CLAUDE_JS));
+    let codex = &installs[1];
+    assert_eq!(
+        codex.identity,
+        confirmed(AgentProduct::Codex, Evidence::EntryPoint)
+    );
+    assert_eq!(
+        codex.source,
+        Fact::Known(InstallSource::Npm("@openai/codex"))
+    );
+    assert_eq!(
+        codex.version,
+        versioned("0.179.0", VersionFrom::PackageMetadata)
+    );
+}
+
+/// Claude Code 2.1.113 and later ship a native `bin/claude.exe` in the npm
+/// package, which the shim starts directly.
+#[test]
+fn a_native_binary_inside_the_npm_package_is_its_entry_point_when_run_natively() {
+    let exe = r"C:\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe";
+    let mut native = shim(
+        "claude",
+        r"C:\npm\claude.cmd",
+        exe,
+        package("@anthropic-ai/claude-code", "2.1.355"),
+    );
+    native.runner = Some(EntryKind::Native);
+    let installs = resolve(std::slice::from_ref(&native), &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::EntryPoint)
+    );
+    // The same file run as a Node script is not that entry point.
+    native.runner = Some(EntryKind::Script);
+    let installs = resolve(&[native], &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].identity,
+        Identity::Inconclusive {
+            candidates: vec![AgentProduct::ClaudeCode]
+        }
+    );
+}
+
+/// The native installer's `~\.local\bin\claude.exe` is no catalog entry
+/// point. Its explicit version check and its version resource confirm it.
+#[test]
+fn a_native_claude_install_is_confirmed_by_its_version_check_or_version_resource() {
+    let path = r"C:\Users\PC\.local\bin\claude.exe";
+    let exe = program("claude", path, Some(EntryKind::Native));
+    // The name alone is a candidate, not a product.
+    let alone = resolve(std::slice::from_ref(&exe), &[], OsFamily::Windows);
+    assert_eq!(
+        alone[0].identity,
+        Identity::Inconclusive {
+            candidates: vec![AgentProduct::ClaudeCode]
+        }
+    );
+    assert_eq!(alone[0].version, None);
+    assert_eq!(alone[0].source, Fact::Unknown);
+    // The explicit check ran the same file, spelled with another case.
+    let check = ExplicitCheck {
+        product: AgentProduct::ClaudeCode,
+        path: r"c:\users\pc\.local\bin\CLAUDE.exe",
+        version: Some("2.1.355"),
+    };
+    let checked = resolve(std::slice::from_ref(&exe), &[check], OsFamily::Windows);
+    assert_eq!(
+        checked[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::VersionCommand)
+    );
+    assert_eq!(
+        checked[0].version,
+        versioned("2.1.355", VersionFrom::VersionCommand)
+    );
+    assert_eq!(checked[0].source, Fact::Unknown);
+    // The version resource names the product.
+    let mut resource = exe.clone();
+    resource.file = Some(FileMeta {
+        product: "Claude Code".to_owned(),
+        version: Some("2.1.355.0".to_owned()),
+    });
+    let read = resolve(std::slice::from_ref(&resource), &[], OsFamily::Windows);
+    assert_eq!(
+        read[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::FileMetadata)
+    );
+    assert_eq!(
+        read[0].version,
+        versioned("2.1.355.0", VersionFrom::FileMetadata)
+    );
+    // With both, the version check's answer is the version.
+    let both = resolve(&[resource], &[check], OsFamily::Windows);
+    assert_eq!(
+        both[0].version,
+        versioned("2.1.355", VersionFrom::VersionCommand)
+    );
+    // Another product's check, a check of another path, or one with no banner, proves
+    // nothing.
+    for other in [
+        ExplicitCheck {
+            product: AgentProduct::Codex,
+            ..check
+        },
+        ExplicitCheck {
+            version: None,
+            ..check
+        },
+        ExplicitCheck {
+            path: r"C:\other\claude.exe",
+            ..check
+        },
+    ] {
+        let installs = resolve(std::slice::from_ref(&exe), &[other], OsFamily::Windows);
+        assert_eq!(installs[0].identity.product(), None, "{other:?}");
+    }
+}
+
+/// Two `PATH` entries that lead to the same file, and two that lead into
+/// the same package by different bins, are each one install.
+#[test]
+fn alternate_paths_to_one_installation_are_one_install() {
+    let target = "/usr/lib/node_modules/@openai/codex/bin/codex.js";
+    let found = [
+        link("codex", "/usr/local/bin/codex", target, EntryKind::Script),
+        link("codex", "/home/dev/bin/codex", target, EntryKind::Script),
+        // The same path twice (a directory listed twice on PATH) is kept once.
+        link("codex", "/usr/local/bin/codex", target, EntryKind::Script),
+    ];
+    let installs = resolve(&found, &[], OsFamily::Posix);
+    assert_eq!(installs.len(), 1);
+    assert_eq!(
+        installs[0].paths,
+        ["/usr/local/bin/codex", "/home/dev/bin/codex"]
+    );
+    let kilo = "/usr/lib/node_modules/@kilocode/cli/bin/kilo";
+    let found = [
+        link("kilo", "/usr/bin/kilo", kilo, EntryKind::Script),
+        link("kilocode", "/usr/bin/kilocode", kilo, EntryKind::Script),
+    ];
+    let installs = resolve(&found, &[], OsFamily::Posix);
+    assert_eq!(installs.len(), 1);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::Kilo, Evidence::EntryPoint)
+    );
+    // Windows compares names without case.
+    let found = [
+        shim("claude", r"C:\npm\claude.cmd", CLAUDE_JS, None),
+        shim(
+            "claude",
+            r"C:\NPM\Claude.ps1",
+            &CLAUDE_JS
+                .to_uppercase()
+                .replace("NODE_MODULES", "node_modules"),
+            None,
+        ),
+    ];
+    assert_eq!(resolve(&found, &[], OsFamily::Windows).len(), 1);
+}
+
+/// Two independent installs of one product, with different versions, stay
+/// apart, in PATH order.
+#[test]
+fn two_independent_versions_are_two_installs() {
+    let found = [
+        link(
+            "claude",
+            "/home/dev/.npm-global/bin/claude",
+            "/home/dev/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            EntryKind::Script,
+        ),
+        link(
+            "claude",
+            "/usr/local/bin/claude",
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            EntryKind::Script,
+        ),
+    ];
+    let mut found = found.to_vec();
+    found[0].package = package("@anthropic-ai/claude-code", "2.1.100");
+    found[1].package = package("@anthropic-ai/claude-code", "1.0.30");
+    let installs = resolve(&found, &[], OsFamily::Posix);
+    assert_eq!(installs.len(), 2);
+    let versions: Vec<_> = installs
+        .iter()
+        .map(|i| i.version.as_ref().unwrap().version.as_str())
+        .collect();
+    assert_eq!(versions, ["2.1.100", "1.0.30"]);
+    assert!(
+        installs
+            .iter()
+            .all(|i| i.identity.product() == Some(AgentProduct::ClaudeCode))
+    );
+}
+
+/// A shim alone is inconclusive: a target that is gone, unreadable or never
+/// found names no product, keeps no version and no source.
+#[test]
+fn a_shim_whose_target_cannot_be_read_is_inconclusive() {
+    for state in [
+        TargetState::Missing,
+        TargetState::Denied,
+        TargetState::Unknown,
+    ] {
+        let mut found = shim(
+            "claude",
+            r"C:\npm\claude.cmd",
+            CLAUDE_JS,
+            package("@anthropic-ai/claude-code", "2.1.100"),
+        );
+        found.state = state;
+        if state == TargetState::Unknown {
+            found.target = None;
+        }
+        let installs = resolve(&[found], &[], OsFamily::Windows);
+        assert_eq!(installs.len(), 1);
+        let install = &installs[0];
+        assert_eq!(
+            install.identity,
+            Identity::Inconclusive {
+                candidates: vec![AgentProduct::ClaudeCode]
+            },
+            "{state:?}"
+        );
+        assert_eq!(install.state, state);
+        assert_eq!(install.source, Fact::Unknown);
+        assert_eq!(install.version, None);
+    }
+    // Two shims of one package whose target is gone are still one install.
+    let mut cmd = shim("codex", r"C:\npm\codex.cmd", CODEX_JS, None);
+    cmd.state = TargetState::Missing;
+    let mut ps1 = cmd.clone();
+    ps1.path = r"C:\npm\codex.ps1".to_owned();
+    assert_eq!(resolve(&[cmd, ps1], &[], OsFamily::Windows).len(), 1);
+}
+
+/// Names other programs use never become the product without evidence; a
+/// `pi` that is Oh My Pi's entry point is Oh My Pi.
+#[test]
+fn collisions_stay_candidates_until_evidence_picks_one() {
+    let goose = program("goose", "/usr/local/bin/goose", Some(EntryKind::Native));
+    let pi = program("pi", "/usr/local/bin/pi", Some(EntryKind::Native));
+    let agent = program("agent", "/usr/bin/agent", Some(EntryKind::Native));
+    let installs = resolve(&[goose, pi, agent], &[], OsFamily::Posix);
+    let candidates: Vec<_> = installs
+        .iter()
+        .map(|i| match &i.identity {
+            Identity::Inconclusive { candidates } => candidates.clone(),
+            other @ Identity::Confirmed { .. } => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            vec![AgentProduct::Goose],
+            vec![AgentProduct::Pi, AgentProduct::OhMyPi],
+            vec![AgentProduct::CursorCli],
+        ]
+    );
+    let omp = link(
+        "pi",
+        "/usr/local/bin/pi",
+        "/usr/local/lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js",
+        EntryKind::Script,
+    );
+    assert_eq!(
+        resolve(&[omp], &[], OsFamily::Posix)[0].identity,
+        confirmed(AgentProduct::OhMyPi, Evidence::EntryPoint)
+    );
+    // pressly's goose from Homebrew is not Block's Goose (`block-goose-cli`).
+    let pressly = link(
+        "goose",
+        "/opt/homebrew/bin/goose",
+        "/opt/homebrew/Cellar/goose/3.24.1/bin/goose",
+        EntryKind::Native,
+    );
+    assert_eq!(
+        resolve(&[pressly], &[], OsFamily::Posix)[0]
+            .identity
+            .product(),
+        None
+    );
+    // A version resource naming another product confirms nothing.
+    let mut other = program("claude", r"C:\bin\claude.exe", Some(EntryKind::Native));
+    other.file = Some(FileMeta {
+        product: "Something Else".to_owned(),
+        version: Some("1.0".to_owned()),
+    });
+    assert_eq!(
+        resolve(&[other], &[], OsFamily::Windows)[0]
+            .identity
+            .product(),
+        None
+    );
+}
+
+#[test]
+fn the_npm_source_needs_the_packages_own_metadata_and_a_top_level_package() {
+    let target = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js";
+    let mut found = link("claude", "/usr/bin/claude", target, EntryKind::Script);
+    // No package.json read: the product is known, its source and version are not.
+    let none = resolve(std::slice::from_ref(&found), &[], OsFamily::Posix);
+    assert_eq!(
+        none[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::EntryPoint)
+    );
+    assert_eq!(none[0].source, Fact::Unknown);
+    assert_eq!(none[0].version, None);
+    // A package.json of another name is not this package's.
+    found.package = package("claude-code-wrapper", "9.9.9");
+    let wrong = resolve(std::slice::from_ref(&found), &[], OsFamily::Posix);
+    assert_eq!(wrong[0].source, Fact::Unknown);
+    assert_eq!(wrong[0].version, None);
+    // A package.json without a plain version: the source is known, the version is not.
+    found.package = Some(PackageMeta {
+        name: "@anthropic-ai/claude-code".to_owned(),
+        version: None,
+    });
+    let unknown = resolve(std::slice::from_ref(&found), &[], OsFamily::Posix);
+    assert_eq!(
+        unknown[0].source,
+        Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
+    );
+    assert_eq!(unknown[0].version, None);
+    // The explicit check then gives the version, with its provenance.
+    let check = ExplicitCheck {
+        product: AgentProduct::ClaudeCode,
+        path: "/usr/bin/claude",
+        version: Some("2.1.100"),
+    };
+    let checked = resolve(std::slice::from_ref(&found), &[check], OsFamily::Posix);
+    assert_eq!(
+        checked[0].version,
+        versioned("2.1.100", VersionFrom::VersionCommand)
+    );
+    // A copy bundled inside another package follows that package.
+    let mut bundled = link(
+        "claude",
+        "/usr/bin/claude",
+        "/usr/lib/node_modules/some-tool/node_modules/@anthropic-ai/claude-code/cli.js",
+        EntryKind::Script,
+    );
+    bundled.package = package("@anthropic-ai/claude-code", "2.1.100");
+    let installs = resolve(&[bundled], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity.product(),
+        Some(AgentProduct::ClaudeCode)
+    );
+    assert_eq!(installs[0].source, Fact::Unknown);
+    // pnpm's store is not another package.
+    let mut pnpm = link(
+        "claude",
+        "/home/dev/.local/share/pnpm/claude",
+        "/home/dev/.local/share/pnpm/global/5/node_modules/.pnpm/@anthropic-ai+claude-code@2.1.100/node_modules/@anthropic-ai/claude-code/cli.js",
+        EntryKind::Script,
+    );
+    pnpm.package = package("@anthropic-ai/claude-code", "2.1.100");
+    assert_eq!(
+        resolve(&[pnpm], &[], OsFamily::Posix)[0].source,
+        Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
+    );
+    // A package the catalog does not list for the product is no source.
+    let mut gemini_old = link(
+        "opencode",
+        "/usr/bin/opencode",
+        "/usr/lib/node_modules/opencode-ai/bin/opencode",
+        EntryKind::Script,
+    );
+    gemini_old.package = package("opencode-ai", "1.19.6");
+    let installs = resolve(&[gemini_old], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::Npm("opencode-ai"))
+    );
+}
+
+/// `OpenCode`'s two npm packages are two sources; neither stands for the other.
+#[test]
+fn opencode_cli_and_opencode_ai_are_different_sources() {
+    let mut cli = shim(
+        "opencode",
+        r"C:\npm\opencode.cmd",
+        r"C:\npm\node_modules\@opencode\cli\bin\opencode.exe",
+        package("@opencode/cli", "2.6.6"),
+    );
+    cli.runner = Some(EntryKind::Native);
+    let mut ai = shim(
+        "opencode",
+        r"C:\other\opencode.cmd",
+        r"C:\other\node_modules\opencode-ai\bin\opencode.exe",
+        package("opencode-ai", "1.19.6"),
+    );
+    ai.runner = Some(EntryKind::Native);
+    let installs = resolve(&[cli, ai], &[], OsFamily::Windows);
+    let sources: Vec<_> = installs.iter().map(|i| i.source).collect();
+    assert_eq!(
+        sources,
+        [
+            Fact::Known(InstallSource::Npm("@opencode/cli")),
+            Fact::Known(InstallSource::Npm("opencode-ai")),
+        ]
+    );
+}
+
+#[test]
+fn homebrew_and_winget_installs_name_their_catalog_source() {
+    let cask = link(
+        "claude",
+        "/opt/homebrew/bin/claude",
+        "/opt/homebrew/Caskroom/claude-code/2.1.100/claude",
+        EntryKind::Native,
+    );
+    let tap = link(
+        "omp",
+        "/opt/homebrew/bin/omp",
+        "/opt/homebrew/Cellar/omp/3.1.0/bin/omp",
+        EntryKind::Native,
+    );
+    let installs = resolve(&[cask, tap], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::InstallPath)
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::HomebrewCask("claude-code"))
+    );
+    assert_eq!(
+        installs[0].version,
+        versioned("2.1.100", VersionFrom::InstallPath)
+    );
+    assert_eq!(
+        installs[1].source,
+        Fact::Known(InstallSource::HomebrewFormula("can1357/tap/omp"))
+    );
+    // A keg outside the trusted prefixes is not Homebrew's.
+    let elsewhere = link(
+        "claude",
+        "/tmp/Caskroom/claude-code/2.1.100/claude",
+        "/tmp/Caskroom/claude-code/2.1.100/claude",
+        EntryKind::Native,
+    );
+    assert_eq!(
+        resolve(&[elsewhere], &[], OsFamily::Posix)[0].source,
+        Fact::Unknown
+    );
+    let winget = PathMatch {
+        entry: Entry::Link,
+        target: Some(
+            r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe"
+                .to_owned(),
+        ),
+        state: TargetState::Resolved,
+        ..program(
+            "claude",
+            r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Links\claude.exe",
+            Some(EntryKind::Native),
+        )
+    };
+    let installs = resolve(&[winget], &[], OsFamily::Windows);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::ClaudeCode, Evidence::InstallPath)
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::WinGet("Anthropic.ClaudeCode"))
+    );
+    assert_eq!(installs[0].version, None);
+}
+
+#[test]
+fn an_inventory_reads_its_products_and_stale_installs() {
+    let installs = resolve(
+        &[
+            shim("claude", r"C:\npm\claude.cmd", CLAUDE_JS, None),
+            program("goose", r"C:\bin\goose.exe", Some(EntryKind::Native)),
+        ],
+        &[],
+        OsFamily::Windows,
+    );
+    let mut inventory = AgentInventory {
+        status: CheckStatus::Failed,
+        reason: None,
+        checked_ms: 20,
+        observed_ms: Some(10),
+        installs,
+    };
+    inventory.installs[0].observed_ms = Some(10);
+    inventory.installs[1].observed_ms = Some(20);
+    assert_eq!(inventory.installs_of(AgentProduct::ClaudeCode).count(), 1);
+    assert_eq!(inventory.installs_of(AgentProduct::Goose).count(), 0);
+    assert!(inventory.is_stale(&inventory.installs[0]));
+    assert!(!inventory.is_stale(&inventory.installs[1]));
+}
+
+#[test]
+fn install_keys_follow_the_package_keg_or_winget_directory() {
+    let key = |target: &str, family| {
+        install_key(
+            &PathMatch {
+                target: Some(target.to_owned()),
+                ..program("x", "/p", None)
+            },
+            family,
+        )
+    };
+    assert_eq!(
+        key("/a/node_modules/@s/n/bin/x.js", OsFamily::Posix),
+        "/a/node_modules/@s/n"
+    );
+    assert_eq!(
+        key("/a/node_modules/n/x.js", OsFamily::Posix),
+        "/a/node_modules/n"
+    );
+    assert_eq!(
+        key("/opt/homebrew/Cellar/omp/3.1.0/bin/omp", OsFamily::Posix),
+        "/opt/homebrew/Cellar/omp/3.1.0"
+    );
+    // A directory that only shares the name is not a keg.
+    assert_eq!(
+        key("/srv/Cellar/a/b/c", OsFamily::Posix),
+        "/srv/Cellar/a/b/c"
+    );
+    assert_eq!(
+        key(r"C:\x\WinGet\Packages\A.B_src\bin\a.exe", OsFamily::Windows),
+        "c:/x/winget/packages/a.b_src"
+    );
+    assert_eq!(
+        key(r"C:\packages\bin\a.exe", OsFamily::Windows),
+        "c:/packages/bin/a.exe"
+    );
+}
