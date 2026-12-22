@@ -126,10 +126,13 @@ fn the_switch_off_gives_every_pane_to_the_legacy_path() {
     let result =
         hub.batch(|b| b.report(sid(1), RunGeneration::new(1), identity(7), status("codex")));
     assert_eq!(result, Err(Rejected::UnknownSession));
-    assert_eq!(
-        hub.detector(sid(1)),
-        Some(DetectorClaim::Legacy(UnsupportedReason::Disabled))
-    );
+    for session in [1, 99] {
+        assert_eq!(
+            hub.detector(sid(session)),
+            Some(DetectorClaim::Legacy(UnsupportedReason::Disabled)),
+            "attached or not, every session is the legacy path's"
+        );
+    }
     assert_eq!(hub.snapshot().rows, []);
     assert_eq!(hub.snapshot().watermark, 0);
     assert_eq!(hub.sizes(), [0; 5], "nothing is kept with the switch off");
