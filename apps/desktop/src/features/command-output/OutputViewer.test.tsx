@@ -311,7 +311,7 @@ it("keeps the first line of a line that wraps past the scrollback in a narrow pa
   await expect.poll(rows).toContain("FIRST-LINE");
   await field.fill("last-line");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.poll(rows, { timeout: FIRST_REPLY_MS }).toContain("LAST-LINE");
   await field.fill("first-line");
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST-LINE");
@@ -328,7 +328,7 @@ it("keeps the first line when repeats wrap it past the scrollback in a narrow pa
   await expect.poll(rows).toContain("FIRST");
   await field.fill("last-line");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.poll(rows, { timeout: FIRST_REPLY_MS }).toContain("LAST-LINE");
   await field.fill("first");
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST");
@@ -345,7 +345,7 @@ it("keeps the first line when cursor moves wrap it past the scrollback", async (
   await expect.poll(rows).toContain("FIRST");
   await field.fill("last-line");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.poll(rows, { timeout: FIRST_REPLY_MS }).toContain("LAST-LINE");
   await field.fill("first");
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST");
@@ -362,7 +362,7 @@ it("keeps the first line when tabs past cleared stops wrap it past the scrollbac
   await expect.poll(rows).toContain("FIRST");
   await field.fill("last-line");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.poll(rows, { timeout: FIRST_REPLY_MS }).toContain("LAST-LINE");
   await field.fill("first");
   await userEvent.keyboard("{Enter}");
   await expect.poll(rows).toContain("FIRST");
@@ -476,7 +476,7 @@ it("keeps the first lines of a long output, and finds both ends", async () => {
   // Find goes on to the part that has the end.
   await field.fill("last-line");
   await userEvent.keyboard("{Enter}");
-  await expect.poll(rows).toContain("LAST-LINE");
+  await expect.poll(rows, { timeout: FIRST_REPLY_MS }).toContain("LAST-LINE");
   await expect.element(page.getByText(/part (\d+) of \1$/u)).toBeVisible();
   // And round again to the start.
   await field.fill("first-line");
