@@ -382,7 +382,7 @@
   height: 24px;
 }
 .add-host-hero[data-tone="ok"] .add-host-hero-icon {
-  background: color-mix(in srgb, var(--tm-green) 14%, transparent);
+  background: color-mix(in oklch, var(--tm-green) 26%, transparent);
   color: var(--tm-green);
 }
 .add-host-hero[data-tone="danger"] .add-host-hero-icon {
