@@ -298,6 +298,31 @@ describe("Add host steps 3 to 5", () => {
     expect(preflight.runs).toEqual([HOST_ID, HOST_ID]);
   });
 
+  it("says why each check could not run on the host, beside the failure", async () => {
+    const reason = "the host has no POSIX shell";
+    const preflight = new ScriptedPreflight(
+      view([
+        probe("os", "unsupported", [], reason),
+        probe("shells", "unsupported", [], reason),
+        probe("runtimes", "unsupported", [], reason),
+      ]),
+    );
+    const made = await setup(preflight);
+    await open(made);
+    await connect();
+    await expect.element(current("Preflight")).toHaveAttribute("aria-current", "step");
+    await expect.element(factValue("Check failed: no shell found")).toBeVisible();
+    const terms = page
+      .getByRole("term")
+      .elements()
+      .map((term) => term.textContent);
+    expect(terms).toEqual(["System", "Shells", "tmux and Herdr", "Shells"]);
+    await expect.element(factValue(`Not supported here: ${reason}`).nth(2)).toBeVisible();
+    expect(factValue(`Not supported here: ${reason}`).elements()).toHaveLength(3);
+    // An unchecked runtime is never reported as absent.
+    expect(factValue("No tmux or Herdr Core installed").elements()).toHaveLength(0);
+  });
+
   it("stays on Preflight when it cannot run, and Back keeps every entry on Connection", async () => {
     const preflight = new ScriptedPreflight(
       new SessionCommandError({ code: "unavailable", message: "lab.test is not connected" }),

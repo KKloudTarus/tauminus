@@ -696,6 +696,14 @@ function PreflightList({
       value: "No tmux or Herdr Core installed",
       tone: "muted",
     });
+  for (const u of facts.unsupported)
+    rows.push({
+      id: `unsupported:${u.check}`,
+      icon: <Minus />,
+      term: u.check,
+      value: `Not supported here: ${u.reason}`,
+      tone: "muted",
+    });
   for (const f of facts.failed)
     rows.push({
       id: `failed:${f.check}`,
