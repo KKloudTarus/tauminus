@@ -45,7 +45,7 @@ describe("the focus ring", () => {
     expect(ring(collapse)).toBe("solid");
   });
 
-  it("gives the sidebar sheet rounded inner corners and an inner edge, as the Inspector's", async () => {
+  it("gives the sidebar sheet the Inspector's width and rounded inner corners, both borderless", async () => {
     await render(
       <>
         <Sheet navigation label="Sidebar" onClose={() => {}}>
@@ -62,9 +62,10 @@ describe("the focus ring", () => {
     expect(left.borderBottomRightRadius).toBe(right.borderBottomLeftRadius);
     expect(parseFloat(left.borderTopRightRadius)).toBeGreaterThan(0);
     expect(left.borderTopLeftRadius).toBe("0px");
-    expect(left.paddingTop).toBe(right.paddingTop);
     expect(left.width).toBe(right.width);
-    expect(left.borderRightStyle).toBe("solid");
-    expect(right.borderLeftStyle).toBe("solid");
+    // Borderless as settled in #1034 and #1036; the sidebar's content lines up with the dock.
+    expect(left.borderRightWidth).toBe("0px");
+    expect(right.borderLeftWidth).toBe("0px");
+    expect(left.paddingTop).toBe("0px");
   });
 });

@@ -101,7 +101,7 @@
   display: none;
 }
 .sftp-crumbs[data-clipped] {
-  mask-image: linear-gradient(to right, transparent, #000 24px);
+  mask-image: linear-gradient(to right, transparent, var(--tm-text) 24px);
 }
 @media (pointer: coarse) {
   .sftp-crumbs {
