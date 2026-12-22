@@ -9,6 +9,9 @@ import { frame } from "./pages/index.ts";
 test("M3 demo adds a host and keeps its selected terminal through a 30-second outage", async ({
   page,
 }) => {
+  // The demo keeps a tmux pane through an outage. Add host no longer offers
+  // tmux (#1078), so a new host opens plain SSH; #1079 retires this demo.
+  test.skip(true, "Add host no longer offers tmux (#1078); retired by #1079");
   test.slow();
   await page.addInitScript<FakeLinkFixture>(
     (fixture) => {
