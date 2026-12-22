@@ -1263,6 +1263,40 @@ async fn a_newly_advertised_key_method_checks_the_selected_identity_in_either_or
 }
 
 #[tokio::test]
+async fn a_named_key_file_that_is_missing_is_named_in_the_failure() {
+    let scratch = Scratch::new("missing-named-key");
+    keygen(
+        &scratch.0,
+        &["-q", "-t", "ed25519", "-N", "", "-f", "other"],
+    );
+    let mut server = Server::new();
+    server.allowed_key = Some(
+        russh::keys::PublicKey::from_openssh(
+            &std::fs::read_to_string(scratch.path("other.pub")).unwrap(),
+        )
+        .unwrap(),
+    );
+    let port = start_with(&scratch, server).await;
+    let mut target = target(port, vec![AuthMethod::PublicKey]);
+    target.auth.identity_files = vec![scratch.path("no-such-key")];
+    let error = connector(&scratch)
+        .connect(
+            &target,
+            size(),
+            dyn_prompter(&ScriptedPrompter::new(vec![Answer::TrustHostKey {
+                remember: false,
+            }])),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ConnectError::AuthFailed { tried, .. }
+            if tried.iter().any(|reason| reason.contains("no-such-key") && reason.contains("could not be read"))),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn missing_selected_key_or_passphrase_reports_the_manager_despite_an_accepted_file() {
     use tauminus_domain::SecretSlot;
     let scratch = Scratch::new("unavailable-selected-key");
