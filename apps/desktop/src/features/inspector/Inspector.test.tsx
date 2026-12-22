@@ -516,6 +516,9 @@ it("says why a host is offline once, as sentences", async () => {
     .toBeVisible();
   // The card's own line already says the host is not connected.
   expect(view.getByText(/is not connected/iu).query()).toBeNull();
+  // Nothing was ever listed, so no files are shown from a last listing.
+  await expect.element(view.getByText("Not connected.", { exact: true })).toBeVisible();
+  expect(view.getByText(/from the last listing/u).query()).toBeNull();
 });
 
 it("shows denied Retry closed and reconnects an offline listing only on explicit action", async () => {

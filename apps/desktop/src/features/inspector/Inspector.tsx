@@ -1184,7 +1184,11 @@ function TreePane({
                     <strong>{failedPath ? display(failedPath) : host}</strong>
                     {folder.offline ? (
                       <>
-                        <p>Not connected. The files shown are from the last listing.</p>
+                        <p>
+                          {folder.entries.length > 0 || (folder.more ?? 0) > 0
+                            ? "Not connected. The files shown are from the last listing."
+                            : "Not connected."}
+                        </p>
                         {offlineCause(folder.error ?? "") && (
                           <p className="inspector-error-detail">
                             {offlineCause(folder.error ?? "")}
