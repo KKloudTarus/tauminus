@@ -1443,7 +1443,11 @@ fn claim_or_refuse<R: Runtime>(
 /// The window could not be built.
 pub(crate) fn open_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
-        tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+        let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+        #[cfg(target_os = "macos")]
+        crate::mac_window::hide_traffic_lights(&window);
+        #[cfg(not(target_os = "macos"))]
+        drop(window);
     }
     Ok(())
 }

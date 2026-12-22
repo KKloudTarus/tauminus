@@ -35,6 +35,8 @@ mod ipc_bounds;
 mod layout;
 mod lifecycle;
 mod links;
+#[cfg(target_os = "macos")]
+mod mac_window;
 mod migration_notice;
 mod mosh;
 mod notices;
@@ -1598,6 +1600,8 @@ pub fn run() -> anyhow::Result<()> {
                         api.prevent_close();
                         lifecycle::handle_close_request(&handle, &this);
                     }
+                    #[cfg(target_os = "macos")]
+                    mac_window::on_event(&this, event);
                     if let tauri::WindowEvent::Resized(_) = event
                         && let Ok(maximized) = this.is_maximized()
                     {

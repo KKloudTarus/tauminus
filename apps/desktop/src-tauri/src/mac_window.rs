@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The main window's frame on macOS. The window keeps the system frame, with
+//! a transparent title bar under the page (`titleBarStyle: Overlay` in
+//! `tauri.macos.conf.json`), so it has the rounded corners and shadow of
+//! every Mac window. Its traffic lights are hidden: the header draws its own,
+//! which follow the Close and Minimize settings (spec 10-R11).
+
+#![expect(
+    unsafe_code,
+    reason = "AppKit through objc2, whose window handle is a raw pointer"
+)]
+
+use objc2_app_kit::{NSWindow, NSWindowButton};
+use tauri::{Runtime, WebviewWindow};
+
+/// Hides the traffic lights again on a resize, after which macOS can show them.
+pub(crate) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &tauri::WindowEvent) {
+    if let tauri::WindowEvent::Resized(_) = event {
+        hide_traffic_lights(window);
+    }
+}
+
+/// Hides the window's close, minimize and zoom buttons. macOS shows them
+/// again after some changes, such as leaving full screen, so this runs on
+/// each resize as well as once the window is built.
+pub(crate) fn hide_traffic_lights<R: Runtime>(window: &WebviewWindow<R>) {
+    let Ok(ns_window) = window.ns_window() else {
+        return;
+    };
+    // SAFETY: Tauri returns the window's live `NSWindow`, and window events
+    // and setup run on the main thread, where AppKit may be used.
+    let ns_window = unsafe { &*ns_window.cast::<NSWindow>() };
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = ns_window.standardWindowButton(kind) {
+            button.setHidden(true);
+        }
+    }
+}

@@ -1237,6 +1237,10 @@ which switches between the desktop `Frame` and `PhoneFrame`.
 The main window has no native title bar (`decorations: false`): the header
 holds the window buttons and is the drag region (`data-tauri-drag-region`;
 `capabilities/window.json` grants the drag and double-click maximise commands).
+On macOS the window keeps its system frame for the rounded corners and
+shadow, with a transparent title bar under the page
+(`tauri.macos.conf.json`); `mac_window.rs` hides the native traffic lights
+so the header's own buttons are the only ones.
 `design/primitives.css` styles the shared controls with colours from
 `design/tokens.css`.
 
