@@ -45,7 +45,7 @@ async function newHost(
     await choose(dialog, "Group", fields.group, true);
     if (!user) await dialog.getByLabel(/^User/u).fill("");
   }
-  if (fields.tags) await dialog.getByLabel(/^Tags/u).fill(fields.tags);
+  if (fields.tags) await dialog.getByLabel(/^Host tags/u).fill(fields.tags);
   await dialog.getByRole("button", { name: "Save" }).click();
   await frame(page).closeHostTools();
 }
@@ -91,8 +91,8 @@ test.describe("saved hosts", () => {
     await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
     // Add host opens on the list of ~/.ssh/config, where the hosts are chosen.
     await expect(
-      frame(page).addHostDialog.getByRole("tab", { name: "Import from SSH config" }),
-    ).toHaveAttribute("aria-selected", "true");
+      frame(page).addHostDialog.getByRole("button", { name: "Import from SSH config" }),
+    ).toHaveAttribute("aria-pressed", "true");
     await frame(page).importListedSshConfig();
     await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
     await Promise.all(
@@ -316,6 +316,35 @@ test.describe("saved hosts", () => {
     await expect(sidebar(page)).toBeVisible();
   });
 
+  test("a production label stays visible and announced in the phone host card", async ({
+    page,
+  }) => {
+    await newHost(page, { name: "db", address: "prompt.test", user: "ops", tags: "prod" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole("navigation", { name: "Workspace views" })
+      .getByRole("button", { name: "Hosts" })
+      .click();
+    const card = page.getByRole("region", { name: "db", exact: true });
+    const toggle = card.getByRole("button", { name: /projects on db/ });
+    await expect(toggle).toHaveAccessibleDescription(/prod/);
+    const label = toggle.getByText("prod", { exact: true });
+    await expect(label).toBeVisible();
+    expect(
+      await label.evaluate((e) => {
+        const rect = e.getBoundingClientRect();
+        const button = e.closest("button")?.getBoundingClientRect();
+        return (
+          button &&
+          rect.left >= button.left &&
+          rect.right <= button.right &&
+          rect.top >= button.top &&
+          rect.bottom <= button.bottom
+        );
+      }),
+    ).toBe(true);
+  });
+
   test("marks a prod host's pane and tab, and runs its commands as on any host", async ({
     page,
   }) => {
@@ -323,9 +352,13 @@ test.describe("saved hosts", () => {
     await expect(frame(page).focusedPane).toHaveAttribute("data-prod-host", "true");
     const strip = frame(page).tab({ name: "db", exact: true });
     await expect(strip).toBeVisible();
-    // The strip's tab says prod too, by text and by name.
+    // The tab marks production visually and announces it to assistive technology.
     await expect(strip).toHaveAccessibleDescription("Production host");
-    await expect(strip.getByText("prod", { exact: true })).toBeVisible();
+    const tabWrap = strip.locator("xpath=..");
+    await expect(tabWrap).toHaveAttribute("data-prod-host", "true");
+    const tabLine = tabWrap.locator(".bg-prod");
+    await expect(tabLine).toBeVisible();
+    expect((await tabLine.boundingBox())?.height).toBe(2);
     // The work area's 2 px line marks production; no pane gets a frame.
     const line = page.getByTestId("prod-line");
     await expect(line).toBeVisible();
@@ -450,24 +483,25 @@ test.describe("host tree", () => {
     await frame(page).ready();
   });
 
-  test("sets a host's tag from Edit Tag… and resets it to prod", async ({ page }) => {
+  test("changes a display label without hiding production", async ({ page }) => {
     const tag = (text: string) =>
       frame(page).host("prod-web").locator(".tm-host-tag").getByText(text, { exact: true });
-    await frame(page).hostAction("prod-web", "Edit Tag\u2026");
+    await frame(page).hostAction("prod-web", "Host settings");
     const set = settings(page);
     await expect(set.tag).toBeVisible();
-    await expect(set.tagText).toHaveValue("prod");
+    await expect(set.tagText).toHaveValue("");
     await set.tagText.fill("live");
     await set.tagColour("Green").check();
     await expect(set.tagColour("Green")).toBeChecked();
     await page.keyboard.press("Escape");
     await expect(set.dialog).toHaveCount(0);
+    await expect(tag("prod")).toBeVisible();
     await expect(tag("live")).toBeVisible();
     await expect(tag("live")).toHaveAttribute("data-color", "green");
 
-    await frame(page).hostAction("prod-web", "Edit Tag\u2026");
+    await frame(page).hostAction("prod-web", "Host settings");
     await set.tag.getByRole("button", { name: "Reset" }).click();
-    await expect(set.tagText).toHaveValue("prod");
+    await expect(set.tagText).toHaveValue("");
     await page.keyboard.press("Escape");
     await expect(tag("prod")).toHaveAttribute("data-color", "neutral");
   });

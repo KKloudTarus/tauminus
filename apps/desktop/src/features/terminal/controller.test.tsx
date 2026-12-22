@@ -1060,10 +1060,18 @@ describe("TerminalController with TerminalView", () => {
           " status --short",
         ),
       );
+      const ime = new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        code: "ArrowRight",
+        isComposing: true,
+        cancelable: true,
+        bubbles: true,
+      });
+      controller.terminal.textarea!.dispatchEvent(ime);
+      expect(sessions.session.write.mock.calls.flat()).not.toContain(" status --short");
+      sessions.session.write.mockClear();
       await userEvent.keyboard(keys);
-      await vi.waitFor(() =>
-        expect(sessions.session.write.mock.calls.flat()).toEqual([shellKey, " status"]),
-      );
+      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toEqual([" status"]));
     },
   );
 
@@ -1932,6 +1940,7 @@ describe("TerminalController with TerminalView", () => {
         .getByRole("status")
         .filter({ hasText: "Type after the session opens." });
       await expect.element(connecting).toBeVisible();
+      expect(connecting.element().getBoundingClientRect().height).toBe(18);
       await view.getByTestId("terminal-host").click();
       await userEvent.keyboard("early{Enter}");
       expect(sessions.session.write).not.toHaveBeenCalled();

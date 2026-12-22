@@ -299,7 +299,7 @@ describe("HostTree", () => {
     expect(getComputedStyle(projectName).fontSize).toBe("13px");
   });
 
-  it("tags a production host prod in mono, neutral, and shows a host's own tag instead", async () => {
+  it("tags a production host prod in mono, neutral, and shows a host's own label independently", async () => {
     const { screen } = await show();
     const tag = () => item("web").element().querySelector<HTMLElement>(".tm-host-tag");
     expect(tag()?.textContent).toBe("prod");
@@ -320,7 +320,7 @@ describe("HostTree", () => {
           selectedProject={undefined}
           activeTab="t1"
           titleOf={(id) => ({ subscribe: () => () => {}, title: `title ${id}`, defaultTitle: "" })}
-          tagOf={(host) => (host.id === "db" ? { label: "edge", color: "blue" } : null)}
+          tagOf={() => ({ label: "prod", color: "neutral" })}
           onSelectProject={() => {}}
           onActivateTab={() => {}}
           onNewTerminal={() => {}}
@@ -329,12 +329,15 @@ describe("HostTree", () => {
         />
       </div>,
     );
-    await expect.poll(() => tag()).toBeNull();
+    expect(tag()?.textContent).toBe("prod");
     const own = item("db").element().querySelector<HTMLElement>(".tm-host-tag");
+    expect(tag()?.querySelector("svg")).not.toBeNull();
+    expect(item("web").element().querySelectorAll(".tm-host-tag")).toHaveLength(2);
+    expect(own?.querySelector("svg")).toBeNull();
     expect([own?.textContent, own?.dataset["color"], own?.dataset["tip"]]).toEqual([
-      "edge",
-      "blue",
-      "Host tag",
+      "prod",
+      "neutral",
+      "Display label",
     ]);
   });
 
@@ -519,6 +522,20 @@ describe("HostTree", () => {
   it("leaves out Add project while the projects are not in", async () => {
     await show({ addProject: false });
     expect(names()).not.toContain("Add project");
+  });
+
+  it("keeps the host name visible beside a long runtime warning", async () => {
+    await show({
+      renderHostStatus: (_, id) => (
+        <span id={id} className="truncate">
+          Check failed: Current remote runtime could not be verified
+        </span>
+      ),
+    });
+    const host = item("web");
+    const name = host.getByText("web", { exact: true }).element();
+    expect(name.clientWidth).toBe(name.scrollWidth);
+    expect(host.element().scrollWidth).toBeLessThanOrEqual(host.element().clientWidth);
   });
 
   it("shows a saved host's address in its tooltip, and no status on This computer", async () => {
@@ -1088,10 +1105,10 @@ describe("HostTree marks", () => {
     );
     await show({ systems });
     await expect.poll(() => markOf("web")).toBe("Windows");
-    // db was never checked; This computer runs Linux, which has no mark.
+    // Only the local Linux fallback uses the generic Linux mark.
     expect(markOf("db")).toBeUndefined();
     expect(rowOf("db").querySelector("[data-os]")?.getAttribute("data-os")).toBe("");
-    expect(markOf("This computer")).toBeUndefined();
+    expect(markOf("This computer")).toBe("Linux");
     expect(rowOf("This computer").querySelector("[data-os]")?.getAttribute("data-os")).toBe(
       "Linux",
     );

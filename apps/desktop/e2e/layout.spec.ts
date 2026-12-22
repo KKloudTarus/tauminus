@@ -4,7 +4,8 @@
 // Layout across window sizes, host navigation, adaptive dialogs, touch targets and theme changes.
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
+import { bootScenario, TEN_HOSTS } from "./fixtures/index.ts";
+import { dialogs, frame, settings as settingsPage, palette as palettePage } from "./pages/index.ts";
 import { expectPhoneDialogBounds } from "./phone-controls.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
@@ -16,6 +17,88 @@ const phoneTab = (page: Page, name: string) =>
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 const PHONE = { width: 390, height: 844 };
+
+for (const theme of ["dark", "light"] as const) {
+  for (const [width, height] of [
+    [1440, 900],
+    [1080, 720],
+  ] as const) {
+    test(`aligns desktop headers and theme surfaces at ${width} in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await page.addInitScript((mode) => localStorage.setItem("tauminus.theme", mode), theme);
+      await bootScenario(page, "ten-hosts");
+      await page.evaluate(() => document.fonts.ready);
+      const f = frame(page);
+      const terminal = f.tab({ selected: true });
+      const inspector = page.getByRole("region", { name: "Project Inspector" });
+      const files = inspector.getByRole("tab", { name: "Files", exact: true });
+      const hosts = f.sidebar.getByRole("button", { name: "Hosts", exact: true });
+      await expect(inspector.getByRole("tab", { name: "Changes" })).toHaveCount(0);
+      const controls = [
+        hosts,
+        terminal,
+        f.newTabButton,
+        page.getByRole("button", { name: "Pane layout" }),
+        files,
+        inspector.getByRole("tab", { name: "Ports", exact: true }),
+      ];
+      const centers = await Promise.all(
+        controls.map((control) =>
+          control.evaluate((el) => {
+            const box = el.getBoundingClientRect();
+            return box.y + box.height / 2;
+          }),
+        ),
+      );
+      expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
+      const toggle = await f.inspectorToggle.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return box.y + box.height / 2;
+      });
+      expect(toggle).toBe(20);
+      expect(centers[0]).toBe(56);
+      expect(await f.newTabButton.boundingBox()).toMatchObject({ y: 40, width: 36, height: 32 });
+      expect(await f.panes.first().boundingBox()).toMatchObject({ y: 76, height: height - 100 });
+      const tab = terminal.locator("..");
+      await Promise.all(
+        [tab, files].map(async (item) => {
+          await expect(item).toHaveCSS("height", "32px");
+          await expect(item).toHaveCSS("border-bottom-width", "0px");
+          await expect(item).toHaveCSS("text-decoration-line", "none");
+          await expect(item).toHaveCSS("border-radius", "7px");
+        }),
+      );
+      const root = inspector.locator(".inspector-root");
+      await expect(root).toHaveCSS("margin-top", "6px");
+      await expect(root).toHaveCSS("margin-bottom", "6px");
+      const samples = await Promise.all(
+        [page.getByRole("banner"), f.panes.first(), tab, files].map((surface) =>
+          surface.evaluate((el) => {
+            const ctx = document.createElement("canvas").getContext("2d")!;
+            ctx.fillStyle = getComputedStyle(el).backgroundColor;
+            ctx.fillRect(0, 0, 1, 1);
+            return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+          }),
+        ),
+      );
+      expect(samples).toEqual(
+        theme === "dark"
+          ? [
+              [14, 14, 14, 255],
+              [18, 18, 18, 255],
+              [24, 24, 24, 255],
+              [24, 24, 24, 255],
+            ]
+          : [
+              [241, 244, 246, 255],
+              [255, 255, 255, 255],
+              [255, 255, 255, 255],
+              [228, 236, 247, 255],
+            ],
+      );
+    });
+  }
+}
 
 test("the terminal grid fits inside its padded pane after maximizing and restoring", async ({
   page,
@@ -56,6 +139,36 @@ async function importConfig(page: Page) {
   await toast.getByRole("button", { name: "Dismiss" }).click();
   await expect(toast).toHaveCount(0);
 }
+
+async function expectPointer(control: Locator) {
+  await control.hover();
+  await expect(control).toHaveCSS("cursor", "pointer");
+}
+
+test("desktop cursors distinguish actions, disabled commands, typing and resize", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "More sidebar actions" })).toHaveCount(0);
+  await expectPointer(page.getByRole("treeitem").first());
+  await expectPointer(page.getByRole("tab").first());
+  await expect(page.getByRole("separator", { name: "Resize sidebar" })).toHaveCSS(
+    "cursor",
+    "col-resize",
+  );
+  await page.keyboard.press("Control+Shift+P");
+  await expect(palettePage(page).input).toHaveCSS("cursor", "text");
+  const options = page.getByRole("option");
+  await expect(options.and(page.locator('[aria-disabled="true"]')).first()).toHaveCSS(
+    "cursor",
+    "not-allowed",
+  );
+  await expect(options.and(page.locator(':not([aria-disabled="true"])')).first()).toHaveCSS(
+    "cursor",
+    "pointer",
+  );
+});
 
 for (const width of [1200, 683, 390]) {
   test(`keeps the window controls and drag region usable over Add host at ${width} px`, async ({
@@ -99,7 +212,12 @@ for (const width of [1200, 683, 390]) {
     const state = () => page.evaluate(() => globalThis.tauminusFakeLifecycle?.windowState);
     await controls.getByRole("button", { name: "Minimize", exact: true }).click();
     await expect.poll(state).toBe("minimized");
-    await controls.getByRole("button", { name: "Close to tray" }).click();
+    const close = controls.getByRole("button", { name: "Close to tray" });
+    await expect(close).toBeVisible();
+    // The last pixel belongs to Close even over a modal.
+    await page.mouse.move(width - 1, 1);
+    expect(await close.evaluate((button) => button.matches(":hover"))).toBe(true);
+    await page.mouse.click(width - 1, 1);
     await expect.poll(state).toBe("tray");
     await expect(address).toBeFocused();
     await expect(address).toHaveValue("draft.test");
@@ -250,6 +368,85 @@ test("keeps the saved host-list choice through a narrow window", async ({ page }
   await expect(sidebar(page)).toBeVisible();
 });
 
+for (const [width, height, left, right] of [
+  [1440, 900, 232, 248],
+  [1120, 720, 184, 200],
+] as const) {
+  test(`keeps independent sidebars and steady chrome at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.addInitScript((seed) => {
+      window.tauminusSeed = seed;
+    }, TEN_HOSTS);
+    await page.goto("/");
+    const shell = frame(page);
+    await shell.ready();
+    const inspector = page.getByRole("separator", { name: "Resize Inspector" });
+    if (width === 1120) {
+      await shell.sidebarEdge.press("Home");
+      await inspector.press("Home");
+    }
+    const geometry = async () => {
+      await expect(shell.sidebarEdge).toHaveAttribute("aria-valuenow", String(left));
+      await expect(inspector).toHaveAttribute("aria-valuenow", String(right));
+      await expect(shell.header).toHaveCSS("height", "40px");
+      await expect(shell.statusBar).toHaveCSS("height", "24px");
+      expect(await shell.searchButton.boundingBox()).toEqual({
+        x: (width - 280) / 2,
+        y: 6,
+        width: 280,
+        height: 28,
+      });
+      expect(
+        await shell.hostTree.evaluate((tree) => {
+          const list = tree.parentElement!;
+          return list.scrollWidth - list.clientWidth;
+        }),
+      ).toBe(0);
+    };
+    await geometry();
+    const checkToggle = async (toggle: Locator, other: Locator) => {
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const glyph = toggle.locator("svg");
+      const open = await glyph.innerHTML();
+      const color = await toggle.evaluate((el) => getComputedStyle(el).color);
+      await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await toggle.press("Enter");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(other).toHaveAttribute("aria-expanded", "true");
+      expect(await glyph.innerHTML()).not.toBe(open);
+      await expect(toggle).toHaveCSS("color", color);
+      await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await toggle.press("Enter");
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await geometry();
+    };
+    await checkToggle(shell.sidebarToggle, shell.inspectorToggle);
+    await checkToggle(shell.inspectorToggle, shell.sidebarToggle);
+    await page.reload();
+    await shell.ready();
+    await geometry();
+  });
+}
+
+test.describe("minimum touch sidebar", () => {
+  test.use({ hasTouch: true, viewport: { width: 1120, height: 720 } });
+  test("keeps the host name, production tag and touch actions within the row", async ({ page }) => {
+    await page.addInitScript((seed) => {
+      window.tauminusSeed = seed;
+    }, TEN_HOSTS);
+    await page.goto("/");
+    const shell = frame(page);
+    await shell.ready();
+    await shell.sidebarEdge.press("Home");
+    const host = shell.host("prod-web");
+    const title = (await host.getByText("prod-web", { exact: true }).boundingBox())!;
+    const badge = (await host.locator(".tm-host-tag").boundingBox())!;
+    expect(title.width).toBeGreaterThanOrEqual(badge.width);
+    expect(title.y + title.height).toBeLessThanOrEqual(badge.y);
+    expect(await host.evaluate((row) => row.scrollWidth - row.clientWidth)).toBe(0);
+  });
+});
+
 test("keeps the sidebar's width through a restart, and Reset layout puts it back and keeps the tabs", async ({
   page,
 }) => {
@@ -266,8 +463,7 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(focusedScreen(page)).toContainText("$");
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "264");
   const tabs = await frame(page).tabs.count();
-  await sidebar(page).getByRole("button", { name: "More sidebar actions" }).click();
-  await page.getByRole("menuitem", { name: "Reset layout" }).click();
+  await palettePage(page).runFromHeader("Reset layout");
   await expect(page.getByRole("status").filter({ hasText: "Layout reset" })).toBeVisible();
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
   await expect(frame(page).tabs).toHaveCount(tabs);
@@ -275,14 +471,12 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
 });
 
-test("keeps the sidebar's footer inside it, and shows the Settings shortcut in its tooltip", async ({
-  page,
-}) => {
+test("keeps the sidebar footer inside it without a default Settings shortcut", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
   const side = (await sidebar(page).boundingBox())!;
   const settings = sidebar(page).getByRole("button", { name: "Settings" });
-  const names = ["Host tools", "Settings", "Add host", "More sidebar actions"];
+  const names = ["Host tools", "Settings", "Add host"];
   const controls = names.map((name) => sidebar(page).getByRole("button", { name, exact: true }));
   for (const box of await Promise.all(controls.map((control) => control.boundingBox()))) {
     expect(box!.x).toBeGreaterThanOrEqual(side.x);
@@ -290,7 +484,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut in i
   }
   // Nothing lies over them: a click lands on each control itself.
   await Promise.all(controls.map((control) => control.click({ trial: true })));
-  // The row keeps its label whole; the shortcut shows in its tooltip, as on the rail.
+  // The unbound Settings command has no shortcut hint on the row or in the tooltip.
   await expect(settings.locator(".tm-btn-text")).toHaveText("Settings");
   expect(
     await settings.locator(".tm-btn-text").evaluate((text) => text.scrollWidth <= text.clientWidth),
@@ -298,7 +492,7 @@ test("keeps the sidebar's footer inside it, and shows the Settings shortcut in i
   await expect(settings.locator("kbd")).toBeHidden();
   await settings.hover();
   await expect(page.getByRole("tooltip")).toContainText("Settings");
-  await expect(page.getByRole("tooltip").locator("kbd")).toBeVisible();
+  await expect(page.getByRole("tooltip").locator("kbd")).toHaveCount(0);
 });
 
 test("names hosts as written, whatever their typeface", async ({ page }) => {
@@ -316,25 +510,25 @@ test("names hosts as written, whatever their typeface", async ({ page }) => {
   expect(names).not.toContain("THIS COMPUTER");
 });
 
-/** A pane's frame and how far its terminal is dimmed. */
+/** A pane's frame and terminal opacity. */
 const look = (pane: Locator) =>
   pane.evaluate((element) => ({
     ring: getComputedStyle(element).boxShadow,
     opacity: getComputedStyle(element.querySelector(".terminal-host")!).opacity,
   }));
 
-test("dims the panes without focus once a tab is split, and frames none", async ({ page }) => {
+test("keeps active and inactive terminal text at full opacity in a split", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
   expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
   await page.locator("body").press("Control+Shift+D");
   await expect(frame(page).panes).toHaveCount(2);
   const other = frame(page).panes.and(page.locator('[data-focused="false"]'));
-  await expect.poll(() => look(other)).toEqual({ ring: "none", opacity: "0.62" });
+  await expect.poll(() => look(other)).toEqual({ ring: "none", opacity: "1" });
   expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
 });
 
-test("dims without a fade when motion is reduced", async ({ page }) => {
+test("avoids fades when motion is reduced", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
@@ -357,7 +551,7 @@ test.describe("on a touch screen", () => {
   test("taps the bottom edge of Maximize above Add host at Small UI size", async ({ page }) => {
     await page.goto("/");
     await expect(focusedScreen(page)).toContainText("$");
-    await page.evaluate(() => document.documentElement.setAttribute("data-ui-size", "small"));
+    await page.evaluate(() => document.documentElement.style.setProperty("--tm-fs-md", "12px"));
     await frame(page).addHostButton.tap();
     const dialog = frame(page).addHostDialog;
     await expect(dialog).toBeVisible();
@@ -398,7 +592,6 @@ test.describe("on a touch screen", () => {
       "Add project on prompt",
       "More actions for prompt",
       "Add host",
-      "More sidebar actions",
       "Dismiss",
     ];
     const boxes = await Promise.all(
@@ -427,7 +620,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
   await expect.poll(terminalBackground).toBe("rgb(18, 18, 18)");
 
   const choose = async (theme: "Light" | "Dark") => {
-    await page.keyboard.press("Control+,");
+    await settingsPage(page).open();
     await page.getByRole("button", { name: "Theme" }).click();
     await page.getByRole("option", { name: theme }).click();
     await page.keyboard.press("Escape");
@@ -558,6 +751,85 @@ test.describe("frame modes", () => {
       await noSideScroll(page);
     });
   }
+
+  test("undocks Files during a split resize without a resize observer loop", async ({ page }) => {
+    await page.goto("/");
+    const app = frame(page);
+    await app.ready();
+    await page.locator("body").press("Control+Shift+D");
+    await expect(app.panes).toHaveCount(2);
+    const files = page.locator(".inspector-tree");
+    await expect(files).toBeVisible();
+    const errors = await page.evaluateHandle(() => {
+      const messages: string[] = [];
+      window.addEventListener("error", (event) => {
+        if (event.message.includes("ResizeObserver")) messages.push(event.message);
+      });
+      return messages;
+    });
+    await page.setViewportSize({ width: 900, height: 760 });
+    await expect(app.root).toHaveAttribute("data-frame-mode", "medium");
+    await expect(files).toBeHidden();
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await expect(files).toBeVisible();
+    await expect(app.panes).toHaveCount(2);
+    expect(await errors.jsonValue()).toEqual([]);
+    await errors.dispose();
+  });
+
+  test("insets Inspector tabs and closes the responsive sheet from the same toggle", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 828, height: 760 });
+    await page.goto("/");
+    const app = frame(page);
+    await app.ready();
+    await app.inspectorToggle.click();
+    const sheet = app.inspectorSheet;
+    await expect(sheet).toBeVisible();
+    await page.mouse.move(320, 320);
+    const selected = await app.inspectorToggle.evaluate((el) => {
+      // Compare computed colors even when the build rewrites OKLCH lightness as a percentage.
+      const sample = document.createElement("span");
+      sample.style.color = "var(--tm-select-text)";
+      sample.style.backgroundColor = "var(--tm-select)";
+      el.append(sample);
+      const { color, backgroundColor } = getComputedStyle(sample);
+      sample.remove();
+      return { color, background: backgroundColor };
+    });
+    await expect(app.inspectorToggle).toHaveCSS("color", selected.color);
+    await expect(app.inspectorToggle).toHaveCSS("background-color", selected.background);
+    await expect(sheet).toHaveCSS("border-left-width", "0px");
+    await expect(sheet.getByRole("button", { name: "Close", exact: true })).toHaveCount(0);
+    const inspector = sheet.getByRole("region", { name: "Project Inspector" });
+    await expect(inspector).toBeVisible();
+    const top = await sheet.evaluate((el) => el.getBoundingClientRect().top);
+    await expect
+      .poll(() => inspector.evaluate((el) => el.getBoundingClientRect().top))
+      .toBe(top + 8);
+    await expect(sheet).toHaveCSS("border-top-left-radius", "10px");
+    await expect(sheet).toHaveCSS("border-bottom-left-radius", "10px");
+    await expect(sheet).toHaveCSS("border-top-right-radius", "0px");
+    const width = () => sheet.evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    await expect.poll(width).toBe(298);
+    await page.setViewportSize({ width: 960, height: 760 });
+    await expect.poll(width).toBe(340);
+    await page.setViewportSize({ width: 828, height: 760 });
+    await expect.poll(width).toBe(298);
+    await app.inspectorToggle.click();
+    await expect(sheet).toHaveCount(0);
+    await expect(app.inspectorToggle).toBeFocused();
+    await app.inspectorToggle.click();
+    await expect(sheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(app.inspectorToggle).toBeFocused();
+    await app.inspectorToggle.click();
+    await expect(sheet).toBeVisible();
+    await page.mouse.click(320, 320);
+    await expect(sheet).toHaveCount(0);
+    await expect(app.inspectorToggle).toBeFocused();
+  });
 
   test("opens the Inspector dock or sheet in every window mode", async ({ page }) => {
     await page.goto("/");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type PaneAttention, ACTIVITY_RANK } from "./activity.ts";
+import { composing } from "@/design/focus.ts";
 import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import type { ConversationSpec } from "@/ipc/workspaces.ts";
 import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
@@ -48,7 +49,7 @@ import {
   startOptions,
   takeConfig,
 } from "./config.ts";
-import { atSecretPrompt, isPasswordPrompt } from "./screen-line.ts";
+import { atSecretPrompt, isPasswordPrompt, leftSecretPrompt } from "./screen-line.ts";
 import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
@@ -64,7 +65,7 @@ import {
   runTime,
 } from "./command-blocks.ts";
 import { escapeTerm } from "./find.ts";
-import { type FindColours, TerminalFind } from "./find-session.ts";
+import { type FindColours, type MakeRunner, TerminalFind } from "./find-session.ts";
 
 import { MarkCounter, ShellMarks } from "./shell-marks.ts";
 import type { FullOutputSpec } from "@/ipc/command-outputs.ts";
@@ -1000,6 +1001,8 @@ export class TerminalController {
       markWaitMs?: number;
       /** The first wait for a screen check's mark; `CHECK_RETRY_MS` by default. */
       checkRetryMs?: number;
+      /** Where Find searches; a worker of its own by default. */
+      findRunner?: MakeRunner;
       /** Called after a per-host clipboard allow persists updated host settings. */
       onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
@@ -1222,24 +1225,28 @@ export class TerminalController {
       commandText: (command, x, until) =>
         this.#bufferText(command.line, x, until ? until.line : command.line + 1),
     });
-    this.find = new TerminalFind(this.terminal, {
-      hasStickyHeader: () => this.stickyBlock() !== undefined,
-      pickBlock: () => this.#findBlock(),
-      // From the typed command to where the shell said it ended, as Copy takes them.
-      blockRange: (id) => {
-        if (this.terminal.buffer.active.type !== "normal") return undefined;
-        const block = this.#blocks.blocks.find((b) => b.id === id);
-        return (
-          block && {
-            from: block.command.line,
-            fromX: block.commandX,
-            to: lastLine(block),
-            toX: block.endX > 0 ? block.endX : undefined,
-          }
-        );
+    this.find = new TerminalFind(
+      this.terminal,
+      {
+        hasStickyHeader: () => this.stickyBlock() !== undefined,
+        pickBlock: () => this.#findBlock(),
+        // From the typed command to where the shell said it ended, as Copy takes them.
+        blockRange: (id) => {
+          if (this.terminal.buffer.active.type !== "normal") return undefined;
+          const block = this.#blocks.blocks.find((b) => b.id === id);
+          return (
+            block && {
+              from: block.command.line,
+              fromX: block.commandX,
+              to: lastLine(block),
+              toX: block.endX > 0 ? block.endX : undefined,
+            }
+          );
+        },
+        colours: () => findColours(this.terminal.element),
       },
-      colours: () => findColours(this.terminal.element),
-    });
+      options.findRunner ? { runner: options.findRunner } : {},
+    );
     // Clearing the screen takes the blocks it blanked. ED 2 blanks the shown
     // lines and xterm drops their markers after this handler, which would
     // leave a block begun in the scrollback ending nowhere: every block that
@@ -2156,6 +2163,11 @@ export class TerminalController {
   /** Whether the shell is asking for a password or another secret now. */
   get atSecretPrompt(): boolean {
     return atSecretPrompt(this.terminal.buffer.active);
+  }
+
+  /** Whether the line a line feed just left asked for a secret: read it from `terminal.onLineFeed`. */
+  get leftSecretPrompt(): boolean {
+    return leftSecretPrompt(this.terminal.buffer.active);
   }
 
   /**
@@ -4124,6 +4136,7 @@ export class TerminalController {
       (event) =>
         !(
           event.type === "keydown" &&
+          !composing(event) &&
           (this.#completionKey(event) || this.#ghostKey(event) || handle(event))
         ),
     );
@@ -5047,12 +5060,21 @@ export class TerminalController {
   }
 
   /** Resize events arrive in bursts while a window is dragged; apply one per frame. */
-  #fitGrid(): void {
+  #fitGrid(proposed = this.#fit.proposeDimensions()): void {
     // A shared PTY resizes its screen at the writer's ordered acknowledgement.
     if (this.#orderedGrid && (this.#session || this.#opening)) return;
     if (this.#desktopControl?.local === false) {
       if (this.#watchSize) this.terminal.resize(this.#watchSize.cols, this.#watchSize.rows);
-    } else this.#fit.fit();
+    } else if (
+      proposed &&
+      Number.isFinite(proposed.cols) &&
+      Number.isFinite(proposed.rows) &&
+      (proposed.cols !== this.terminal.cols || proposed.rows !== this.terminal.rows)
+    ) {
+      // FitAddon.fit clears every painted row before xterm schedules the next frame.
+      // Resize the measured grid directly so the old frame stays visible until repaint.
+      this.terminal.resize(proposed.cols, proposed.rows);
+    }
   }
 
   #scheduleFit(): void {
@@ -5061,19 +5083,19 @@ export class TerminalController {
       const proposed = this.#fit.proposeDimensions();
       if (!proposed) return;
       if (proposed.cols !== this.terminal.cols || proposed.rows !== this.terminal.rows) {
-        this.#fitGrid();
+        this.#fitGrid(proposed);
       }
-      this.#resizeSession();
+      this.#resizeSession(proposed);
     });
   }
 
   /** Tells the session the grid size, once per change. */
-  #resizeSession(): void {
+  #resizeSession(proposed?: GridSize): void {
     if (this.#screenGap) return;
     const session = this.#session;
     const { cols, rows } =
       this.#orderedGrid && this.#host
-        ? (this.#fit.proposeDimensions() ?? this.terminal)
+        ? (proposed ?? this.#fit.proposeDimensions() ?? this.terminal)
         : this.terminal;
     if (
       !session ||

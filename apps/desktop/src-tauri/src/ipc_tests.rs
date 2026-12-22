@@ -717,6 +717,22 @@ fn foreground_ipc_reports_only_activity_and_a_known_badge() {
     }
 }
 
+/// The badge ids the webview reads are the catalog's foreground keys, so
+/// the eight existing marks keep their ids.
+#[test]
+fn foreground_badge_ids_are_the_catalogs_foreground_keys() {
+    use tauminus_app::ports::{Foreground, ForegroundAgent};
+    use tauminus_domain::agent_product::Key;
+
+    for agent in ForegroundAgent::ALL {
+        let view = crate::commands::ForegroundView::from(Foreground::Agent(agent));
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            json!({"running": true, "agent": agent.candidate().key(Key::Foreground)})
+        );
+    }
+}
+
 fn save_password_identity(
     app: &App<tauri::test::MockRuntime>,
     master: &str,
@@ -2230,6 +2246,58 @@ fn the_webview_cannot_add_a_proxy_command() {
     );
 }
 
+fn check_connection_preview(app: &App<tauri::test::MockRuntime>, saved_id: &Value) {
+    let preview = |id: &Value| call(app, "host_connection_preview", json!({"id":id})).unwrap();
+    assert_eq!(preview(saved_id), json!(["Direct", "deploy"]));
+    call(
+        app,
+        "settings_set",
+        json!({"id":"connections.jump","value":{"text":"ops@bastion-b"}}),
+    )
+    .unwrap();
+    assert_eq!(preview(saved_id), json!(["bastion-b", "deploy"]));
+    let parent = call(
+        app,
+        "group_save",
+        json!({"group":{"name":"Operations","settings":{"jumps":["admin@bastion-a"]}}}),
+    )
+    .unwrap();
+    let operations = parent["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Operations")
+        .unwrap();
+    let child = call(
+        app,
+        "group_save",
+        json!({"group":{"name":"Nested","parent":operations["id"]}}),
+    )
+    .unwrap();
+    let nested = child["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Nested")
+        .unwrap();
+    let result = call(
+        app,
+        "host_save",
+        json!({"host":{"label":"Lab","address":"lab.test","group":nested["id"]}}),
+    )
+    .unwrap();
+    let lab = result["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "Lab")
+        .unwrap();
+    assert_eq!(preview(&lab["id"]), json!(["bastion-a", "deploy"]));
+    let result = call(app,"host_save",json!({"host":{"id":lab["id"],"label":"Lab","address":"lab.test","group":nested["id"],"settings":{"jumps":[]}}})).unwrap();
+    assert_eq!(result["hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(preview(&lab["id"]), json!(["Direct", "deploy"]));
+}
+
 #[test]
 fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
     const PASSWORD: &str = "fixture-228-login-preview-password";
@@ -2306,8 +2374,14 @@ fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
         "{target}"
     );
 
+    let saved_id = &saved["hosts"][0]["id"];
+    check_connection_preview(&app, saved_id);
     // Locked, the identity is named, and what it holds is not known.
     call(&app, "vault_lock", json!({})).unwrap();
+    assert_eq!(
+        call(&app, "host_connection_preview", json!({"id":saved_id})).unwrap(),
+        json!(["bastion-b", "Vault locked"])
+    );
     assert_eq!(
         login(agent)["identity"],
         json!({"id": id, "inherited": true, "name": null, "user": null, "locked": true})

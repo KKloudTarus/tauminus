@@ -16,10 +16,20 @@ import {
 } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
-import { Button } from "@/design/Button.tsx";
+import { Button, Spinner } from "@/design/Button.tsx";
 import { Radio, RadioGroup } from "@/design/Controls.tsx";
-import { Field, TextInput } from "@/design/Field.tsx";
-import { Download, File, Folder, Info, Search, Server, Warning } from "@/design/icons.tsx";
+import { Field, FieldControl, TextInput } from "@/design/Field.tsx";
+import {
+  UserMark,
+  WebPage,
+  Download,
+  File,
+  Folder,
+  Info,
+  Search,
+  Server,
+  Warning,
+} from "@/design/icons.tsx";
 import { Select } from "@/design/Select.tsx";
 import type { CloudAsk, CloudPreview, ImportKind, PreviewImportKind } from "@/ipc/index.ts";
 
@@ -78,7 +88,11 @@ const FILE_SOURCES: readonly {
   },
   { kind: "csv", label: "A CSV file…", name: "CSV", detail: ".csv", icon: "file" },
 ];
-const SOURCE_ICON = { local: <Server />, file: <File />, folder: <Folder /> } as const;
+const SOURCE_ICON = {
+  local: <Server className="tm-ah-source-detail" />,
+  file: <File className="tm-ah-source-detail" />,
+  folder: <Folder className="tm-ah-source-detail" />,
+} as const;
 
 /** What a section is for, kept out of the way: an info mark whose tooltip says it. */
 function About({ topic, text }: { topic: string; text: string }) {
@@ -113,6 +127,10 @@ export function useFileOrCloudImport({
   const [localBusy, setBusy] = useState<string>();
   const { backgroundImport } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const pending = backgroundImport?.kind === "pending";
+  const [applying, setApplying] = useState(false);
+  // A reopened import has no preview. Mark the original source until it settles.
+  const pendingControl = pending && !applying ? backgroundImport.control : undefined;
+  const progressId = useId();
   const busy = pending ? backgroundImport.text : localBusy;
   const [cloudError, setCloudError] = useState<string>();
   const [preview, setPreview] = useState<CloudPreview>();
@@ -168,14 +186,16 @@ export function useFileOrCloudImport({
     const ask = (asked.current += 1);
     setBusy("Listing…");
     setCloudError(undefined);
-    setPreview(undefined);
     store
       .cloudPreview({ provider, scope: scope.trim() || null, address })
       .then((shown) => {
         if (ask === asked.current) setPreview(shown);
       })
       .catch((failure: unknown) => {
-        if (ask === asked.current) setCloudError(messageOf(failure));
+        if (ask === asked.current) {
+          setPreview(undefined);
+          setCloudError(messageOf(failure));
+        }
       })
       .finally(() => setBusy(undefined));
   };
@@ -219,17 +239,18 @@ export function useFileOrCloudImport({
     [preview],
   );
   const cloudFormId = useId();
+  const sourcesId = useId();
 
   const body = (
-    <div>
-      <fieldset className="tm-ah-section">
-        <legend>
+    <div className="tm-ah-overview">
+      <section className="tm-ah-section" aria-labelledby={sourcesId}>
+        <div id={sourcesId} className="tm-ah-legend">
           From another client
           <About
             topic="importing from another client"
             text="Choose a file or folder, or review the PuTTY and KiTTY sessions saved on this computer. The report lists skipped sessions."
           />
-        </legend>
+        </div>
         <div className="tm-ah-sources">
           {FILE_SOURCES.map((source) => (
             <button
@@ -237,6 +258,7 @@ export function useFileOrCloudImport({
               type="button"
               className="tm-ah-source"
               aria-label={source.label}
+              aria-busy={pendingControl === source.kind || undefined}
               aria-disabled={busy !== undefined || undefined}
               onClick={() => {
                 if (busy !== undefined) return;
@@ -245,14 +267,19 @@ export function useFileOrCloudImport({
                 else void fromFile(source.kind);
               }}
             >
-              {SOURCE_ICON[source.icon]}
+              {pendingControl === source.kind ? (
+                <Spinner className="size-[15px]" />
+              ) : (
+                SOURCE_ICON[source.icon]
+              )}
               <span>{source.name}</span>
-              <small>{source.detail}</small>
+              <small className="tm-ah-source-detail">{source.detail}</small>
             </button>
           ))}
         </div>
         <FileImportForm
           ref={fileForm}
+          onApplying={setApplying}
           store={store}
           busy={busy !== undefined}
           vault={shell.vault}
@@ -274,7 +301,7 @@ export function useFileOrCloudImport({
             {file.text}
           </p>
         )}
-      </fieldset>
+      </section>
       <fieldset className="tm-ah-section">
         <legend>
           From a cloud account
@@ -287,34 +314,43 @@ export function useFileOrCloudImport({
           <div className="tm-ah-row">
             <div className="tm-ah-pick">
               <span id={providerId}>Provider</span>
-              <Select
-                aria-labelledby={providerId}
-                value={provider}
-                disabled={busy !== undefined}
-                options={PROVIDERS.map((p) => ({ value: p.value, label: `${p.label} (${p.cli})` }))}
-                onChange={(value) => {
-                  const picked = PROVIDERS.find((p) => p.value === value);
-                  if (picked) setProvider(picked.value);
-                  changed();
-                }}
-              />
-            </div>
-            <Field className="min-w-0 flex-1" label={chosen?.scope ?? "Scope"}>
-              {(control) => (
-                <TextInput
-                  {...control}
-                  placeholder="CLI default"
-                  value={scope}
-                  readOnly={busy !== undefined}
-                  spellCheck={false}
-                  autoComplete="off"
-                  onChange={(e) => {
-                    setScope(e.target.value);
+              <FieldControl icon={<WebPage />}>
+                <Select
+                  aria-labelledby={providerId}
+                  value={provider}
+                  disabled={busy !== undefined}
+                  options={PROVIDERS.map((p) => ({
+                    value: p.value,
+                    label: `${p.label} (${p.cli})`,
+                  }))}
+                  onChange={(value) => {
+                    const picked = PROVIDERS.find((p) => p.value === value);
+                    if (picked) setProvider(picked.value);
                     changed();
                   }}
                 />
+              </FieldControl>
+            </div>
+            <Field className="min-w-0 flex-1" label={chosen?.scope ?? "Scope"}>
+              {(control) => (
+                <FieldControl icon={<UserMark />}>
+                  <TextInput
+                    {...control}
+                    placeholder="CLI default"
+                    value={scope}
+                    readOnly={busy !== undefined}
+                    spellCheck={false}
+                    autoComplete="off"
+                    onChange={(e) => {
+                      setScope(e.target.value);
+                      changed();
+                    }}
+                  />
+                </FieldControl>
               )}
             </Field>
+          </div>
+          <div className="tm-ah-actions">
             <div className="tm-ah-pick" data-tip="Private reaches hosts through a VPN or jump host">
               <span aria-hidden="true">Address</span>
               <RadioGroup label="Address" className="tm-ah-address">
@@ -333,8 +369,6 @@ export function useFileOrCloudImport({
                 ))}
               </RadioGroup>
             </div>
-          </div>
-          <div className="tm-ah-actions">
             <Button
               type="submit"
               variant={preview ? "secondary" : "primary"}
@@ -344,12 +378,15 @@ export function useFileOrCloudImport({
             >
               List hosts
             </Button>
-            {preview && (
+            {(preview || pendingControl === "cloud") && (
               <Button
                 variant="primary"
                 icon={<Download aria-hidden />}
+                busy={pendingControl === "cloud"}
                 disabled={busy !== undefined || changes === 0}
-                reason="The account has nothing to add or change"
+                {...(!pending && changes === 0
+                  ? { reason: "The account has nothing to add or change" }
+                  : {})}
                 onClick={accept}
               >
                 Import
@@ -403,14 +440,23 @@ export function useFileOrCloudImport({
           </section>
         )}
       </fieldset>
-      {busy !== undefined && busy !== "Listing…" && (
-        <output className="mt-2 block text-sm text-muted">{busy}</output>
+      {busy && (
+        <output className="sr-only">
+          <span id={progressId}>{busy}</span>
+        </output>
       )}
     </div>
   );
 
   const footer = (
-    <Button disabled={busy !== undefined && !pending} onClick={onClose}>
+    <Button
+      disabled={busy !== undefined && !pending}
+      onClick={onClose}
+      aria-describedby={pending ? progressId : undefined}
+      data-tip={
+        pending ? "The import continues in the background. Results appear in Hosts." : undefined
+      }
+    >
       Done
     </Button>
   );

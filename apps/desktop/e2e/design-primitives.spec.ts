@@ -118,6 +118,7 @@ test("data-motion=reduced does the same without the media query", async ({ page 
 
 for (const [size, width] of [
   ["sm", 440],
+  ["confirmation", 464],
   ["md", 540],
   ["lg", 900],
   ["palette", 600],
@@ -152,7 +153,7 @@ test("Dialog keeps focus, asks before discarding and returns focus to the opener
   await expect(opener).toBeFocused();
 });
 
-test("a tooltip waits 350 ms on hover, shows a disabled control's reason, and shows at once on focus", async ({
+test("a tooltip waits 800 ms on hover, shows a disabled control's reason, and shows at once on focus", async ({
   page,
 }) => {
   await page.goto(GALLERY);
@@ -161,7 +162,7 @@ test("a tooltip waits 350 ms on hover, shows a disabled control's reason, and sh
   await upload.hover();
   const tip = page.getByRole("tooltip");
   await expect(tip).toBeVisible();
-  expect(Date.now() - started).toBeGreaterThanOrEqual(340);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(800);
   await expect(tip).toHaveText("Upload. Connect the host first");
   await page.mouse.move(600, 600);
   await expect(tip).toHaveCount(0);
@@ -270,7 +271,7 @@ test("a coarse pointer gives the primitives 40 px targets and 16 px field text",
   expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
   // UI size and density never shrink a touch target.
   await page.evaluate(() => {
-    document.documentElement.setAttribute("data-ui-size", "small");
+    document.documentElement.style.setProperty("--tm-fs-md", "12px");
     document.documentElement.setAttribute("data-density", "compact");
   });
   const size = (selector: string) =>
@@ -302,7 +303,7 @@ test("a coarse pointer gives the primitives 40 px targets and 16 px field text",
   });
   expect(hit.h).toBeGreaterThanOrEqual(40);
   expect(hit.w).toBeGreaterThanOrEqual(40);
-  expect(hit.look).toEqual([34, 20]);
+  expect(hit.look).toEqual([38, 22]);
   // A choice row is 40 px high.
   expect((await size(".tm-choice")).h).toBeGreaterThanOrEqual(40);
   // Rows of an open listbox and menu.
@@ -490,7 +491,7 @@ test.describe("phone dialogs", () => {
     await expect(page.getByRole("navigation", { name: "Workspace views" })).toBeVisible();
   });
 
-  const hostSections = ["Hosts", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"];
+  const hostSections = ["Hosts", "Groups", "SFTP", "Keys & vaults", "Tunnels", "Terminal tools"];
   test("Add host, Settings and Host tools fill the phone screen with a reachable Back action", async ({
     page,
   }) => {

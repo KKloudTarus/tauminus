@@ -1,11 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Screenshots of the screens listed in SCREENS: each at 1440 x 900 and
-// 390 x 844, in the dark and the light theme, so 4 images per screen. Each
-// screen starts from a fixture scenario, so the names match the reference's
-// prototype. Opt-in: TAUMINUS_SCREENS=<dir> pnpm e2e screens.spec.ts writes
-// PNG files there. They are for review, not pixel assertions.
+// Capture desktop, narrow and phone fixtures in both themes for visual review.
+// TAUMINUS_SCREENS=<dir> pnpm e2e screens.spec.ts writes the PNGs.
 
 import { type Page, expect, test } from "@playwright/test";
 
@@ -18,6 +15,7 @@ test.skip(!OUT, "set TAUMINUS_SCREENS=<dir> to capture screenshots");
 
 const SIZES = [
   { name: "desktop", width: 1440, height: 900 },
+  { name: "narrow", width: 1080, height: 720 },
   { name: "phone", width: 390, height: 844 },
 ] as const;
 const THEMES = ["dark", "light"] as const;
@@ -149,9 +147,9 @@ for (const screen of SCREENS) {
         await page.addInitScript((t) => localStorage.setItem("tauminus.theme", t), theme);
         await bootScenario(page, screen.scenario);
         await screen.open(page);
-        if (size.name === "phone") {
+        if (size.name !== "desktop") {
           await page.setViewportSize({ width: size.width, height: size.height });
-          if (screen.open === showSidebar) {
+          if (size.name === "phone" && screen.open === showSidebar) {
             await phoneNav(page).getByRole("button", { name: "Hosts" }).click();
             await expect(page.getByRole("main", { name: "Hosts" })).toBeVisible();
           }

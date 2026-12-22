@@ -9,6 +9,8 @@ import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
+import type { MakeRunner } from "@/features/terminal/find-session.ts";
+import { FinderCore } from "@/features/terminal/find-worker-core.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -55,7 +57,31 @@ function recording(base: SessionClient) {
   return { client, sizes, writes };
 }
 
-function setup(hosts = fakeHosts(), folders: string[] = []) {
+/** How many finds `findHere` has run for. */
+let findsHere = 0;
+/**
+ * Find's worker code, run in this thread after the current task as a worker
+ * answers. These tests check where Find draws and what it says; a real
+ * worker loads from the dev server, which a busy machine can hold up past
+ * the tests' waits.
+ */
+const findHere: MakeRunner = (reply) => {
+  findsHere += 1;
+  const core = new FinderCore();
+  let alive = true;
+  return {
+    post(message) {
+      setTimeout(() => {
+        if (alive) core.handle(message, (answer) => alive && reply(answer));
+      }, 0);
+    },
+    terminate() {
+      alive = false;
+    },
+  };
+};
+
+function setup(hosts = fakeHosts(), folders: string[] = [], renderer: "dom" | "auto" = "auto") {
   const projects = fakeProjects({
     home: "/home/me",
     folders: [{ host: null, path: "/home/me" }, ...folders.map((path) => ({ host: null, path }))],
@@ -63,6 +89,7 @@ function setup(hosts = fakeHosts(), folders: string[] = []) {
   const sessions = recording(fakeSessionsOver(projects));
   const app = new Workbench({
     sessions: sessions.client,
+    renderer,
     projects,
     hosts,
     vault: fakeVault(),
@@ -70,14 +97,15 @@ function setup(hosts = fakeHosts(), folders: string[] = []) {
     storage: localStorage,
     root: document.documentElement,
     clipboard: undefined,
+    findRunner: findHere,
   });
   shells.push(app);
   return { app, projects, sessions };
 }
 
 /** The app with one terminal tab in Home, shown in a 1400 by 700 px window. */
-async function opened() {
-  const made = setup();
+async function opened(renderer: "dom" | "auto" = "auto") {
+  const made = setup(undefined, [], renderer);
   await made.app.projects.load();
   const home = made.app.projects.getSnapshot().projects.find((p) => p.id === "home");
   if (!home) throw new Error("no Home");
@@ -232,6 +260,22 @@ function checkOverlays(pane: Element, overlays: Element[]) {
 }
 
 describe("the look of a split", () => {
+  it("reveals the actions for keyboard focus inside the controls only", async () => {
+    const { app } = await opened();
+    await split(app, "row");
+    const [left, right] = paneIds(tab(app).root);
+    await userEvent.hover(section(left!));
+    const controls = section(right!).querySelector<HTMLElement>("[data-pane-controls]")!;
+    const terminal = app.workspace.terminal(right!)!.terminal.textarea!;
+    terminal.focus();
+    expect(document.activeElement).toBe(terminal);
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("0");
+    controls.querySelector("button")!.focus();
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("1");
+    terminal.focus();
+    await expect.poll(() => getComputedStyle(controls).opacity).toBe("0");
+  });
+
   it.each([
     { name: "Maximize pane", atStart: false, both: false },
     { name: "Close pane", atStart: false, both: false },
@@ -267,6 +311,7 @@ describe("the look of a split", () => {
         expect(pane.querySelector(".tm-block-sticky")).toBeNull();
       };
       await document.fonts.ready;
+      await userEvent.hover(pane);
       await vi.waitFor(visible);
       const target = pane.querySelector(
         name === "Broadcast"
@@ -422,6 +467,7 @@ describe("the look of a split", () => {
           done,
         ),
       );
+      await userEvent.hover(pane);
       const cells = grid.getBoundingClientRect();
       grid.dispatchEvent(
         new PointerEvent("pointermove", {
@@ -516,6 +562,7 @@ describe("the look of a split", () => {
       await userEvent.hover(pane);
       const corner = pane.querySelector<HTMLElement>("[data-pane-controls]")!;
       await vi.waitFor(() => expect(getComputedStyle(corner).pointerEvents).toBe("auto"));
+      await userEvent.hover(pane);
       const cells = grid.getBoundingClientRect();
       grid.dispatchEvent(
         new PointerEvent("pointermove", {
@@ -543,43 +590,45 @@ describe("the look of a split", () => {
   it("draws no line and dims nothing while the tab holds one pane", async () => {
     const { app } = await opened();
     const [only] = paneIds(tab(app).root);
-    expect(section(only!).classList.contains("pane-dim")).toBe(false);
     expect(getComputedStyle(container()).borderTopWidth).toBe("0px");
     // The one pane is a card of its own.
     expect(getComputedStyle(section(only!)).borderTopLeftRadius).toBe("10px");
     expect(document.querySelector('[role="separator"]')).toBeNull();
   });
 
-  it("dims the panes without focus to 62% and frames none, the focused one included", async () => {
+  it("marks only the active split and keeps all terminal text at full opacity", async () => {
     const { app } = await opened();
     await split(app, "row");
     const [left, right] = paneIds(tab(app).root);
     expect(tab(app).focused).toBe(right);
-    await expect.poll(() => section(left!).classList.contains("pane-dim")).toBe(true);
-    expect(section(right!).classList.contains("pane-dim")).toBe(false);
+    await expect.poll(() => section(left!).getAttribute("data-focused")).toBe("false");
+    await expect.poll(() => section(right!).getAttribute("data-focused")).toBe("true");
     await expect
       .poll(() => getComputedStyle(section(left!).querySelector(".terminal-host")!).opacity)
-      .toBe("0.62");
+      .toBe("1");
     expect(getComputedStyle(section(right!).querySelector(".terminal-host")!).opacity).toBe("1");
     for (const id of [left!, right!]) {
       const style = getComputedStyle(section(id));
       expect(style.boxShadow).toBe("none");
       expect(style.borderTopWidth).toBe("0px");
+      expect(getComputedStyle(section(id), "::before").borderTopWidth).toBe("0px");
       expect(style.outlineStyle).toBe("none");
     }
-    // No frame round the tab: every pane is a 10 px rounded card, 4 px apart.
+    // The shared perimeter clips the outside, with smaller radii facing the gap.
     const outer = getComputedStyle(container());
     expect(outer.borderTopWidth).toBe("0px");
     expect(outer.backgroundColor).toBe("rgba(0, 0, 0, 0)");
-    expect(getComputedStyle(section(left!)).borderTopLeftRadius).toBe("10px");
+    expect(outer.borderTopLeftRadius).toBe("10px");
+    expect(outer.overflow).toBe("hidden");
+    expect(getComputedStyle(section(left!)).borderTopRightRadius).toBe("2px");
+    expect(getComputedStyle(section(right!)).borderTopLeftRadius).toBe("2px");
     const gap =
       section(right!).getBoundingClientRect().left - section(left!).getBoundingClientRect().right;
     expect(gap).toBeCloseTo(4, 0);
 
-    // Focus moves the dim.
     app.workspace.focusPane(left!);
-    await expect.poll(() => section(right!).classList.contains("pane-dim")).toBe(true);
-    expect(section(left!).classList.contains("pane-dim")).toBe(false);
+    await expect.poll(() => section(right!).getAttribute("data-focused")).toBe("false");
+    await expect.poll(() => section(left!).getAttribute("data-focused")).toBe("true");
   });
 
   it("puts no frame and no bar on a production pane", async () => {
@@ -622,6 +671,58 @@ describe("the look of a split", () => {
 });
 
 describe("separators", () => {
+  it("retains a bottom prompt while shrinking a stacked DOM terminal", async () => {
+    const { app, sessions } = await opened("dom");
+    const id = paneIds(tab(app).root)[0]!;
+    const term = app.workspace.terminal(id)!.terminal;
+    const full = term.rows;
+    await split(app, "column");
+    await expect.poll(() => term.rows).toBeLessThan(full);
+    const rows = section(id).querySelector(".xterm-rows")!;
+    const initial = term.rows;
+    const output = "\r\n".repeat(initial) + "W".repeat(term.cols + 1) + "bottom-prompt";
+    await new Promise<void>((done) => term.write(output, done));
+    await expect.poll(() => rows.lastElementChild?.textContent).toContain("bottom-prompt");
+    const frames: string[] = [];
+    const sub = term.onResize(() => frames.push(rows.lastElementChild?.textContent ?? ""));
+    onTestFinished(() => sub.dispose());
+    let writes = 0;
+    const stream = window.setInterval(() => {
+      term.write("\rWbottom-prompt " + ++writes);
+    }, 16);
+    onTestFinished(() => window.clearInterval(stream));
+    await expect.poll(() => writes).toBeGreaterThan(0);
+    focusOn(page.getByRole("separator", { name: SEPARATOR_LABEL.column }));
+    await userEvent.keyboard("{ArrowUp}");
+    await expect.poll(() => term.rows).toBeLessThan(initial);
+    window.clearInterval(stream);
+    await expect.poll(() => sessionSize(app, sessions.sizes, id)).toEqual(gridOf(app, id));
+    await expect
+      .poll(() => rows.lastElementChild?.textContent)
+      .toContain("bottom-prompt " + writes);
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames) expect(frame).toContain("bottom-prompt");
+  });
+
+  it("keeps the last rendered DOM prompt through a split grid resize until repaint", async () => {
+    const { app, sessions } = await opened("dom");
+    await split(app, "row");
+    const id = paneIds(tab(app).root)[0]!;
+    const term = app.workspace.terminal(id)!.terminal;
+    const rows = section(id).querySelector(".xterm-rows")!;
+    await new Promise<void>((done) => term.write("steady-prompt", done));
+    await expect.poll(() => rows.textContent).toContain("steady-prompt");
+    const frames: string[] = [];
+    const sub = term.onResize(() => frames.push(rows.textContent ?? ""));
+    onTestFinished(() => sub.dispose());
+    focusOn(page.getByRole("separator", { name: SEPARATOR_LABEL.row }));
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.poll(() => frames.length).toBeGreaterThan(0);
+    await expect.poll(() => sessionSize(app, sessions.sizes, id)).toEqual(gridOf(app, id));
+    for (const frame of frames) expect(frame).toContain("steady-prompt");
+    await expect.poll(() => rows.textContent).toContain("steady-prompt");
+  });
+
   it("are separators with a name and a value that arrow keys move", async () => {
     const { app } = await opened();
     await split(app, "row");
@@ -824,13 +925,20 @@ describe("separators", () => {
       ok: false,
       reason: "No room for another pane side by side",
     });
-    await expect.element(toast("No room for another pane side by side")).toBeVisible();
+    const errors = page.getByRole("alert");
+    const horizontal = errors.filter({ hasText: "No room for another pane side by side" });
+    await expect.element(horizontal).toBeVisible();
     expect(paneIds(tab(app).root)).toHaveLength(2);
     // Room for two stacked panes, not three.
     app.tabs.setWorkArea({ width: 542, height: 300 });
     await split(app, "column");
     expect(app.tabs.splitPane("column").ok).toBe(false);
-    await expect.element(toast("No room for another pane top and bottom")).toBeVisible();
+    const vertical = errors.filter({ hasText: "No room for another pane top and bottom" });
+    await expect.element(vertical).toBeVisible();
+    await expect.element(horizontal).toBeVisible();
+    await horizontal.getByRole("button", { name: "Dismiss" }).click();
+    await expect.element(horizontal).not.toBeInTheDocument();
+    await expect.element(vertical).toBeVisible();
     expect(paneIds(tab(app).root)).toHaveLength(3);
   });
 });
@@ -903,12 +1011,12 @@ describe("maximise and restore", () => {
     expect(app.getState().maximized).toBe(tabId);
     // The pane fills the tab; the other stays mounted, inert and hidden.
     await expect.poll(() => section(right).dataset["maximized"]).toBe("true");
+    expect(getComputedStyle(section(right)).borderTopRightRadius).toBe("10px");
     const box = container().getBoundingClientRect();
     await expect.poll(() => section(right).getBoundingClientRect().width).toBe(box.width);
     expect(section(left).hasAttribute("inert")).toBe(true);
     expect(getComputedStyle(section(left)).visibility).toBe("hidden");
     expect(section(right).hasAttribute("inert")).toBe(false);
-    expect(section(right).classList.contains("pane-dim")).toBe(false);
     // The shown pane's session takes the larger grid, the hidden one's nothing.
     await expect.poll(() => gridOf(app, right).cols).toBeGreaterThan(small.cols);
     await expect.poll(() => sessionSize(app, sessions.sizes, right)).toEqual(gridOf(app, right));
@@ -940,14 +1048,13 @@ describe("maximise and restore", () => {
   });
 
   it("restores the panes when focus moves to a pane it hides", async () => {
-    const { app, left, right } = await maximisedSplit();
+    const { app, left } = await maximisedSplit();
     app.tabs.toggleMaximize();
     expect(app.commands.run("pane.focusLeft")).not.toBe(false);
     expect(app.getState().maximized).toBeUndefined();
     expect(tab(app).focused).toBe(left);
     await expect.poll(() => section(left).hasAttribute("inert")).toBe(false);
     await expect.poll(() => section(left).contains(document.activeElement)).toBe(true);
-    expect(section(right).classList.contains("pane-dim")).toBe(true);
   });
 
   it("restores the panes for a split, which shows the new pane", async () => {
@@ -1033,6 +1140,7 @@ describe("maximise and restore", () => {
       await document.fonts.ready;
       pane.style.width = width + "px";
       pane.style.height = (height === 111 ? 112 : height) + "px";
+      await userEvent.hover(pane);
       const screen = pane.querySelector(".xterm-screen")!;
       await vi.waitFor(() => {
         expect(screen.getBoundingClientRect().width).toBeLessThan(width);
@@ -1356,13 +1464,26 @@ describe("maximise and restore", () => {
         }
       }
 
+      app.workspace.terminal(right!)!.setRecording(activeRecording);
+      const rec = page.getByTestId("recording-status");
+      await expect.element(rec).toBeVisible();
+      const checkBadges = () => {
+        const badge = pane.querySelector('[data-testid="broadcast-badge"]')!;
+        checkOverlays(pane, [badge, rec.element()]);
+        for (const item of [badge, rec.element()]) {
+          expect(item.getBoundingClientRect().height).toBe(18);
+        }
+      };
       await checkStatus("Broadcast", "Maximize pane");
+      checkBadges();
       app.tabs.toggleMaximize();
       await expect.poll(() => pane.dataset["maximized"]).toBe("true");
       app.workspace.terminal(left!)!.terminal.write("\u0007");
       const alert = page.getByRole("button", { name: hiddenLabel("waiting", 1) });
       await expect.element(alert).toBeVisible();
       await checkStatus("Broadcast paused", "Restore panes", [alert.element()]);
+      expect(alert.element().getBoundingClientRect().height).toBe(18);
+      checkBadges();
     },
   );
 
@@ -1755,6 +1876,7 @@ describe("a project with no tab", () => {
 describe("panes under a view", () => {
   it("stop their find while covered, and find again when shown", async () => {
     const { app } = setup();
+    const made = findsHere;
     await app.projects.load();
     const home = app.projects.getSnapshot().projects.find((p) => p.id === "home")!;
     expect(app.tabs.newTerminalIn(home).ok).toBe(true);
@@ -1771,6 +1893,8 @@ describe("panes under a view", () => {
     await write("hit\r\n");
     controller.find.open("hit");
     await expect.poll(() => controller.find.state.count).toBe(1);
+    // The workbench's runner searched, not a worker of the pane's own.
+    expect(findsHere).toBeGreaterThan(made);
     await expect.poll(() => controller.find.held).toBe(1);
     await view.rerender(shown(true));
     expect(controller.find.held).toBe(0);

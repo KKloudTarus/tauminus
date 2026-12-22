@@ -510,6 +510,14 @@ own message and action.
   one host and project.
 - One shared tab row; panes live inside a tab. Split horizontally or
   vertically, resize, move focus, maximise and restore, close one pane.
+- Keep one 10 px perimeter around the workspace, 2 px interior corners and
+  4 px resize gaps. Single and maximised panes retain the full outer radius.
+  Terminal focus alone leaves the output clear. Reveal the pane controls on
+  hover, when a control has keyboard focus and for coarse pointers.
+- Reserve space for tab actions. Keep Close available for unpinned tabs and
+  reveal More and secondary tmux marks on hover, keyboard focus, an open menu
+  or a coarse pointer. Keep the production cue and accessible description.
+  Host tags stay on the host row.
 - The **Pane layout** button at the right of the tab strip opens the layout menu.
   Press `Ctrl+Shift+\` (`⌘\` on macOS) to split a single pane or cycle layouts.
   The menu offers **Single** (the focused pane alone, the others keep
@@ -572,17 +580,19 @@ own message and action.
   panes. Escape closes it and gives the terminal the focus; the term stays
   for the next time. In the bar's field, copy, paste and Clear scrollback
   keys act on the field, as in every text field.
-- The tab's menu groups its actions: the pane (Maximize Pane, Close Pane,
-  Share Session…, Session Info, Cancel Agent Task, and the session's own
-  actions); closing (Close, Close Other Tabs, Close All Tabs, Close Tabs to
-  the Left or Right; bulk closes skip pinned tabs); **Copy Path/Reference…**
-  (working directory, host and path, session name, tab name); splitting
-  (Split Right, Split and Move Right, Split Down, Split and Move Down: the
-  tab's panes join the active tab and no session ends); **Pin Tab** or
-  **Unpin Tab** (pinned tabs come first and have no Close button); **Rename
-  Tab…** and **Rename Pane…**. Closing several tabs at once closes at once
-  the tabs with nothing running and asks one question for the rest, which
-  says what closing them ends or detaches.
+- The tab menu starts with Close, Close Other Tabs, Close All Tabs and
+  Close Tabs to the Left or Right. Bulk closes skip pinned tabs.
+  **Copy Path/Reference…** offers working directory, host and path,
+  session name and tab name. Split Right and Split Down create a pane
+  in the chosen tab. The menu does not merge tabs. Maximize Pane (or Restore Panes) and Close Pane
+  follow in the same group. Pin Tab or Unpin Tab, Rename Tab and Rename
+  Pane form one group. Pinned tabs come first and have no Close button.
+  **Session** offers Share Session Preview, Session Info, recording and
+  Captured Lines. **Agent** groups cancellation and upload when applicable.
+  Right or Enter opens a submenu. Back, Left or Escape returns focus to
+  its trigger. Escape at the top level returns to the opener.
+  A bulk close immediately closes tabs with nothing running. For the
+  remaining tabs, one confirmation explains what ends or detaches.
 - A project with no tab shows **Open terminal** and **New tab…** side by
   side, the same size.
   In a split, the panes without focus are slightly dimmed; no frame is drawn
@@ -594,7 +604,10 @@ own message and action.
 
 ### 7.2 New tab (the launcher)
 
-- A quick menu anchored to its button, not a second command palette.
+- The 36 by 32 px launcher opens a quick menu. Desktop project launches
+  identify the host and project through the menu and action hints. Keep the
+  explicit location for task checkouts, standalone hosts and phone launches.
+  Always show launch warnings when applicable.
 - Groups: **Terminal** (the shells preflight found, the default marked),
   **Coding agents**, **Preview & settings**.
 - An agent that is not installed is disabled, with the reason and a link to
@@ -620,7 +633,8 @@ registry that feeds labels, key matching and the Settings editor. A few that a
 user meets daily: split right **Ctrl+Shift+D** and split down **Ctrl+Shift+E**
 (⌘D and ⌘⇧D), maximise pane **Ctrl+Shift+Enter**, close pane **Ctrl+Shift+X**,
 close tab **Ctrl+Shift+W** (⌘W), save **Ctrl+S** or **⌘S** only while the editor
-has focus, and Settings **Ctrl+,** or **⌘,**. `Ctrl+Shift+\` (`⌘\` on macOS) splits
+has focus, and Settings **⌘,** on macOS. Windows and Linux leave Settings
+unassigned by default. Open it from the sidebar or command palette. `Ctrl+Shift+\` (`⌘\` on macOS) splits
 one pane or cycles through layouts. [ADR 0040](adr/0040-shortcuts-leave-shell-keys.md)
 Interrupt, clear screen and reverse search go to the terminal and cannot be
 rebound.
@@ -728,9 +742,10 @@ rebound.
   write to the system clipboard (OSC 52) or read from it; the user allows it
   per host or per session.
 - Font, size, colour scheme, cursor and shortcuts.
-- Ctrl+= and Ctrl+- (Cmd on macOS), or Ctrl+wheel over a terminal, step the
-  App font size (`terminal.size`, 10 to 20 px) by one pixel; Ctrl+0 resets
-  it. Open terminals resize at once, and the page itself never zooms.
+- Ctrl+plus (also Ctrl+=) and Ctrl+minus (Cmd on macOS), or Ctrl+wheel over
+  a terminal, change application zoom by ten percentage points. Ctrl+0
+  (Cmd+0 on macOS) resets it to 100%. Zoom scales the whole window on this
+  device from 50% to 200%. Interface and terminal font sizes stay independent.
 - The terminal scrollbar is the app's thin scrollbar, not xterm's grey track.
 - Shell integration where supported: working directory, command boundaries,
   completion time, exit code. A local bash, zsh, fish or PowerShell starts
@@ -798,7 +813,13 @@ rebound.
 
   Empty groups are hidden. Colour tells the groups apart on their headings:
   the attention colour, the accent, aqua for Completed, grey for Idle and
-  Unknown.
+  violet for Unknown. On desktop the Agents header can regroup by host.
+  This preserves session identities, unseen results and each status colour.
+  The first match also applies during a device-local cancel request. An
+  outstanding Needs input, Failed or Interrupted match stays under Need
+  attention with the Cancelling… label until fresh evidence or timeout.
+  This refines the placement described in ADR 0037. The device-local
+  request, timeout, evidence and result rules are unchanged.
 - Each row: the agent, the session or task name, the project on its host, and
   the time of the last update. Rows repeat no status word the heading already
   gives; a row's status icon names its exact status (Needs input, Failed or
@@ -807,8 +828,9 @@ rebound.
   result not seen yet carries an **unseen** mark, and Needs input names its
   kind, when the source gives one, the same way: in the icon's name and
   tooltip, and as a word on touch screens.
-- As in the UI reference, a desktop row has two lines: the name, then the
-  project on its host with the time at the line's end. Its menu button shows
+- A desktop row shows the title and time above the project and status.
+  Its accessible name and tooltip identify the agent and host. Stronger
+  title weight and accessible text identify unseen results. Its menu button shows
   over the row's end on hover or keyboard focus, and always on a touch screen.
   A group heading shows its row count at the heading's end.
 - No filter bar and no search field in the Agents region; the command palette
@@ -906,9 +928,12 @@ runtime reports):
 ## 11 Files and the light editor
 
 - Browse local and remote folders, open by path, refresh.
-- One toolbar button folds the tree: **Collapse all** closes every folder down
-  to the project's root row, and the same button then reads **Expand all**,
-  which opens the root and its top-level folders.
+- **Collapse all** closes every folder down to the project root row.
+  **Expand all folders** in the desktop project menu or the folded phone
+  toolbar opens real directories breadth first. Respect hidden-file settings
+  and active filter results. Skip symlinks and leave failed folders for Retry.
+  After 200 folder attempts, offer **Continue expanding** if more remain.
+  Saved expansion limits still apply.
 - Files, folders, symlinks and entries without permission are told apart.
 - Search and filter by name, show or hide hidden files, copy the relative or
   absolute path, **Reveal in tree**.
@@ -999,10 +1024,14 @@ runtime reports):
 
 - Finds the repository and branch. Git state is kept apart from session and
   agent state. Files heads its tree with the project folder as the first row
-  (its name, then its path dimmed), not a breadcrumb. When there is no
-  repository, or Git cannot be reached, the **Changes** tab still opens, as the
-  UI reference does, and its panel says why: a plain folder shows **Not a Git
-  repository** and that its files are in Files.
+  (its name, then its path dimmed), not a breadcrumb.
+  Desktop shows **Changes** only after Git verifies a repository, including
+  clean repositories. Tabs, keyboard navigation, project actions and restored
+  requests use the same check. A confirmed plain folder returns Changes to
+  Files. A failed check offers retry and retains the same project's last
+  verified context and drafts. Ignore replies for a previous project.
+  Phone navigation keeps its Changes screen and explains missing repositories.
+  Place the commit message above the changed files.
 - Lists changed files once each in **Merge Conflicts**, **Changes** and
   **Unversioned Files** (closed at first), optionally grouped by directory,
   with names coloured by state. A toolbar offers Refresh, Roll back, Show
@@ -1187,6 +1216,8 @@ runtime reports):
 
 ## 17 Activity and notifications
 
+Triggers cannot request YOLO or inherit local launch grants.
+
 - One place gathers running sessions, unread output, Needs input, errors and
   lost connections. From an event, go straight to its host, project and tab.
 - Notifications for agents (Needs input, Completed, Failed, Interrupted),
@@ -1312,6 +1343,8 @@ runtime reports):
 
 ## 22 Settings and updates
 
+The device-local Agent CLIs selection is excluded from sync and import.
+
 ### 22.1 Access and structure
 
 - Opens from the app menu, the command palette, a shortcut, the end of the
@@ -1322,9 +1355,9 @@ runtime reports):
 
 | Group | Contents |
 |---|---|
-| Appearance | Theme **System, Dark, Light** (System follows the OS), interface font, size, density, reduced motion, language (deferred to #810). The interface font is separate from the terminal font. |
+| Appearance | Theme **System, Dark, Light** (System follows the OS), language, application zoom, interface font and size (11 to 18 px), density, avatars and reduced motion. The interface font is separate from the terminal font. |
 | Workspace & navigation | Restore last workspace or open a new local terminal at launch, layout and reset, tree state, rail, Agents, Close and Minimize behaviour. |
-| Terminal | Monospace font, size, line height, ligatures, colour scheme, cursor, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
+| Terminal | Monospace font, size, regular and bold weights, line height, character spacing, ligatures, colour scheme, cursor, scroll speed, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
 | Agents & sessions | Agent CLIs found, executables and arguments, default runtime per host, rescan, attach and restore, status sources, agent modes (section 27). |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
@@ -1416,9 +1449,11 @@ actions**; there is no "Update all".
   as each device allows; a layout per device, never a shrunken desktop.
   Features that depend on hardware or the OS state their conditions.
 - **Mobile:**
-  - The phone layout is a responsive layout of the same webview, not a second
-    app and not a shell of its own. It applies when the window is under 760 px
-    wide, or under 500 px high on a coarse pointer (a phone in landscape).
+  - Desktop builds keep desktop navigation at every window size. Narrow
+    windows use the icon rail and open Hosts and Inspector as sheets.
+    The phone layout remains available for future web use through the
+    [build flag](design.md). When enabled it applies below 760 px wide,
+    or below 500 px high on a coarse pointer (a phone in landscape).
     Dialogs go full screen under 640 px of container width or 560 px of
     height. Native apps reuse this layout in a later release.
   - Bottom navigation: **Terminal**, **Agents**, **Hosts**, **More**.
@@ -1505,7 +1540,7 @@ actions**; there is no "Update all".
 8. No agent gains rights by itself. Orchestration (worktrees, fan-out, workers
    an agent starts, automations) runs only on the user's action or an
    automation the user set up. A worker never gets more rights than the agent
-   that started it, and an automation always runs supervised (sections 26,
+   that started it, and an automation always enforces mandatory safeguards (sections 26,
    27, 29). Automations are deferred to #808. The clause that it never
    targets a host the prod guard protects is deferred to #814.
 9. Every action targets the right host and scope.
@@ -1528,7 +1563,7 @@ actions**; there is no "Update all".
   with a view that compares their results and diffs.
 - **The `tauminus` command:** an agent can create worktrees and start workers
   through it. A worker stays on its parent's host and project, never gets more
-  rights than its parent (never full access unless the parent has it). Each
+  rights than its parent (never YOLO). Each
   new worker receives its own session and inherits no orchestration grant.
   No limit caps how many workers run at once; #807 revisits that.
 - Starting a run with orchestration enabled authorizes it for that run and
@@ -1571,14 +1606,14 @@ actions**; there is no "Update all".
 
 ([ADR 0038](adr/0038-agents-on-guarded-hosts.md))
 
-- **Modes:** supervised (every action the agent's CLI holds for approval in its
-  supervised mode waits for the user) or full access. The mode is stored per
-  device and never synced. Full access applies to This computer only: an agent
-  on a saved host runs supervised, and the desktop refuses full access there
-  before any dialog opens
-  ([ADR 0038 amendment](adr/0038-agents-on-guarded-hosts.md#amendment-the-guard-rules-are-deferred-to-814)).
-  On This computer, full access needs the user's yes in a system dialog that
-  names the host; the web view cannot grant it.
+- **Launch policy (supersedes prior modes in sections 17, 22 and 26):** Normal
+  inherits the CLI policy for interactive starts. YOLO applies only to
+  explicitly started local processes for installed, version-checked CLIs.
+  Native consent names the computer, selected tools and consequences before
+  enabling or expanding a device-only selection. Legacy defaults grant nothing.
+  Session information reports the launch record or Unknown. Resume never
+  inherits elevated rights. Worker and unattended launches retain mandatory
+  safeguards, even for a parent with elevated rights. See ADR 0038.
 - **The prod guard covers agents** (deferred to #814; a host tagged `prod`
   starts agents like any other host). An agent runs its own tool calls on the
   host, outside the pane's input. On a guarded host:
@@ -1594,10 +1629,7 @@ actions**; there is no "Update all".
     the reason and the refused call is not replayed on reconnect;
   - an agent CLI that cannot enforce the required approvals or disable
     unsupported tools cannot run there.
-- Tauminus passes the approval settings on the command line at every start.
-  For each CLI, a test checks that an edit to the agent's own settings file
-  cannot turn approvals off; a CLI where it can is treated as having no
-  approval step.
+- For required safeguards, refuse a CLI that cannot enforce them.
 - Agent sessions get no agent forwarding, no password fill and no vault secret
   in their environment.
 - Agent CLI tokens stay in the vault. Copying a token to a host needs a
@@ -1635,8 +1667,8 @@ Deferred to #811.
   - Webhooks are checked by HMAC in constant time, with a replay window and an
     idempotency key per delivery.
   - Only listed actors can trigger a run (for example repository members).
-  - A triggered run is always supervised, never targets a guarded host, and
-    never runs in full access.
+  - A triggered run is always subject to mandatory safeguards, never targets a guarded host, and
+    never runs in YOLO.
 - Automations are separate from triggers (17): a trigger acts on terminal
   output, an automation on outside events. Deferred to #808.
 

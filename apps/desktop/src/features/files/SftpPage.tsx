@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { displayPath } from "@/ipc/file-names.ts";
 import { createPortal } from "react-dom";
 import { Button } from "@/design/Button.tsx";
 import { countText } from "@/design/count.ts";
@@ -155,7 +156,6 @@ export function SftpPage({
   const finishConflicts = (choices?: ReadonlyMap<number, ConflictChoice>) => {
     pending?.resolve(choices);
     setPending(undefined);
-    if (!choices) setNotice("Transfer cancelled. No files were copied.");
   };
   const prepareCopy = (
     roots: readonly CopySource[],
@@ -554,7 +554,7 @@ export function SftpPage({
                 }
                 onClick={() => void copy("Destination")}
               >
-                <ArrowRight />
+                <ArrowRight size={18} />
               </button>
               <button
                 className="tm-icon-btn tm-icon-btn-sm"
@@ -566,7 +566,7 @@ export function SftpPage({
                 }
                 onClick={() => void copy("Source")}
               >
-                <ArrowLeft />
+                <ArrowLeft size={18} />
               </button>
             </div>
             {pane("Destination", destination, setDestination)}
@@ -594,8 +594,8 @@ export function SftpPage({
           )
           .map((group) => (
             <div key={group.ids[0]} className="sftp-group">
-              <span className="sftp-group-text" title={group.path}>
-                {countText(group.ids.length, "item")} → {group.path}
+              <span className="sftp-group-text" title={displayPath(group.path)}>
+                {countText(group.ids.length, "item")} → {displayPath(group.path)}
               </span>
               {group.roots.length > 0 &&
                 group.ids.some((id) =>
@@ -670,7 +670,7 @@ export function SftpPage({
               type="button"
               className="tm-icon-btn tm-icon-btn-sm sftp-info"
               aria-label="About restarting"
-              data-tip={`Copies the original selection again into a new folder under ${restart.path}. The previous destination stays in place.`}
+              data-tip={`Copies the original selection again into a new folder under ${displayPath(restart.path)}. The previous destination stays in place.`}
             >
               <Info aria-hidden="true" />
             </button>

@@ -42,10 +42,26 @@ test.beforeEach(async ({ page }) => {
 
 test("refuses a short or mistyped master password", async ({ page }) => {
   await frame(page).sidebarAction("Vault");
+  await Promise.all(
+    ["Master password", "Repeat it"].map(async (label) => {
+      const input = vault(page).getByLabel(label);
+      await expect(input).toHaveAttribute("type", "password");
+      await expect(input).toHaveAttribute("autocomplete", "new-password");
+      await expect(
+        vault(page)
+          .locator(".tm-field-control")
+          .filter({ has: page.getByLabel(label) })
+          .locator('span[aria-hidden="true"] svg'),
+      ).toBeVisible();
+    }),
+  );
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct hose");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
   await expect(vault(page).getByRole("alert")).toHaveText("The passwords do not match");
+  const repeat = vault(page).getByLabel("Repeat it");
+  await expect(repeat).toHaveAttribute("aria-invalid", "true");
+  await expect(repeat).toHaveAccessibleDescription("The passwords do not match");
   await vault(page).getByLabel("Master password").fill("short");
   await vault(page).getByLabel("Repeat it").fill("short");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
@@ -458,7 +474,11 @@ test("assigns an identity and names the host before deletion", async ({ page }) 
   await add.getByRole("button", { name: "Save host", exact: true }).click();
   await expect(add).toHaveCount(0);
   await createVault(page);
-  await pick(vault(page), "Target host", "build");
+  const tools = dialogs(page).named("Host tools");
+  const nav = tools.getByRole("navigation", { name: "Host tools sections" });
+  await nav.getByRole("button", { name: "Hosts", exact: true }).click();
+  await pick(tools, "Target host", "build");
+  await nav.getByRole("button", { name: "Keys & vaults" }).click();
   await vault(page).getByRole("button", { name: "Generate key" }).click();
   await vault(page).getByLabel("Name", { exact: true }).fill("Release key");
   await vault(page).getByRole("button", { name: "Save" }).click();
@@ -498,7 +518,7 @@ test("deletion includes a host that inherits the Connections default identity", 
   await vault(page).getByLabel("Name", { exact: true }).fill("Shared default");
   await vault(page).getByRole("button", { name: "Save" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
-  await settings(page).openWithShortcut();
+  await settings(page).open();
   await settings(page).group("Connections & hosts");
   // The default identity is chosen by its name.
   await settings(page).dialog.getByRole("button", { name: "Identity", exact: true }).click();

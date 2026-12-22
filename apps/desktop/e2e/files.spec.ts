@@ -17,6 +17,109 @@ test.beforeEach(async ({ page }) => {
   await dest.getByRole("button", { name: "Connect to browse" }).click();
   await expect(row(page, "Destination", "app.log")).toBeVisible();
 });
+for (const side of ["Source", "Destination"]) {
+  test(`bounds deep ${side} breadcrumbs to two rows without losing the path`, async ({ page }) => {
+    await page.setViewportSize({ width: 1080, height: 720 });
+    const panel = pane(page, side);
+    const trail = panel.getByRole("navigation", { name: side + " breadcrumbs" });
+    const input = panel.getByLabel(side + " path", { exact: true });
+    const base = await input.inputValue();
+    const folder = async (name: string) => {
+      await panel.getByRole("button", { name: "New folder", exact: true }).click();
+      const field = panel.getByRole("textbox", { name: "New folder name" });
+      await field.fill(name);
+      await field.press("Enter");
+      await row(page, side, name).dblclick();
+      await expect(trail.getByRole("button", { name, exact: true })).toHaveAttribute(
+        "aria-current",
+        "location",
+      );
+    };
+    const first = "parent-" + "a".repeat(45);
+    const second = "nested-" + "b".repeat(45);
+    const leaf = "current folder ".repeat(8) + "end";
+    await folder(first);
+    await folder(second);
+    await folder(leaf);
+    const current = trail.getByRole("button", { name: leaf });
+    await expect(current).toBeInViewport({ ratio: 1 });
+    const size = await trail.evaluate((el) => [
+      el.clientHeight,
+      el.scrollHeight,
+      el.scrollWidth - el.clientWidth,
+    ]);
+    expect(size[0]).toBe(56);
+    expect(size[1]).toBeGreaterThan(56);
+    expect(size[2]).toBe(0);
+    await panel.getByRole("button", { name: "Type a path" }).click();
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue([base, first, second, leaf].join("/"));
+    await input.press("Shift+Tab");
+    await expect(current).toBeFocused();
+    await current.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    const ancestor = trail.getByRole("button", { name: first });
+    await expect(ancestor).toBeFocused();
+    await expect(ancestor).toBeInViewport({ ratio: 1 });
+    await expect(ancestor).toHaveCSS("outline-offset", "-1px");
+    await expect.poll(() => trail.evaluate((el) => Math.abs(el.scrollTop) % 28)).toBe(0);
+    await ancestor.press("Enter");
+    await expect(input).toHaveValue(base + "/" + first);
+    await expect(ancestor).toBeFocused();
+    await expect(ancestor).toHaveAttribute("aria-current", "location");
+  });
+}
+
+test("keeps the selected host and tool width through every section and terminal tab", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const tools = page.getByRole("dialog", { name: "Host tools" });
+  const target = tools.getByRole("button", { name: "Target host", exact: true });
+  const host = await target.getAttribute("data-value");
+  expect(host).toBeTruthy();
+  const nav = tools.getByRole("navigation", { name: "Host tools sections" });
+  // Each click changes the active page before we can check its host identity.
+  /* oxlint-disable no-await-in-loop */
+  for (const name of ["Hosts", "Keys & vaults", "Tunnels", "Terminal tools"]) {
+    await nav.getByRole("button", { name, exact: true }).click();
+    await expect(target).toHaveAttribute("data-value", host!);
+    await expect(tools).toHaveCSS("width", "980px");
+  }
+  for (const name of ["Session logs", "History", "Snippets"]) {
+    await tools.getByRole("tab", { name, exact: true }).click();
+    await expect(target).toHaveAttribute("data-value", host!);
+  }
+  /* oxlint-enable no-await-in-loop */
+  await nav.getByRole("button", { name: "SFTP", exact: true }).click();
+  await expect(
+    tools.getByRole("button", { name: "Destination host", exact: true }),
+  ).toHaveAttribute("data-value", host!);
+});
+
+test("long tool panels scroll independently of their navigation", async ({ page }) => {
+  const tools = page.getByRole("dialog", { name: "Host tools" });
+  const nav = tools.getByRole("navigation", { name: "Host tools sections" });
+  // Exercise the same overflow regardless of the local vault and history size.
+  async function checkPanel(section: string, selector: string) {
+    await nav.getByRole("button", { name: section, exact: true }).click();
+    const tabs = tools.locator(".tm-ht-tabs");
+    const panel = tools.locator(selector);
+    const before = await tabs.boundingBox();
+    await panel.evaluate((el) => {
+      const spacer = document.createElement("div");
+      spacer.style.minHeight = "1200px";
+      el.append(spacer);
+    });
+    await panel.hover();
+    await page.mouse.wheel(0, 400);
+    await expect.poll(() => panel.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    expect(await tabs.boundingBox()).toEqual(before);
+  }
+  await checkPanel("Keys & vaults", ".tm-vault");
+  await checkPanel("Terminal tools", '[role="tabpanel"]');
+});
+
 test("keeps file dates and both metadata sort controls visible in a narrow pane", async ({
   page,
 }) => {
@@ -98,7 +201,8 @@ test("asks only about conflicting files and keeps both under an unused name", as
   await expect(dialog.getByRole("listitem")).toContainText("notes.txt");
   await expect(dialog.getByRole("button", { name: "Continue" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(page.getByText("Transfer cancelled. No files were copied.")).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("Transfer cancelled. No files were copied.")).toHaveCount(0);
   await expect(row(page, "Destination", "photos")).toHaveCount(0);
   await row(page, "Source", "notes.txt").click();
   const keepBoth = async (n: number) => {
@@ -143,3 +247,56 @@ test("changes explicit permissions and confirms deletion scope", async ({ page }
   await dest.getByRole("button", { name: "Confirm delete" }).click();
   await expect(row(page, "Destination", "app.log")).toHaveCount(0);
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test.describe("SFTP header in " + theme, () => {
+    test.use({ colorScheme: theme });
+    test("selected rows scroll underneath opaque independently sortable headers", async ({
+      page,
+    }) => {
+      expect(await page.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches)).toBe(
+        theme === "dark",
+      );
+      await page.evaluate(() => document.fonts.ready);
+      // Keep the fixture's short listings scrollable without changing the table.
+      await page.addStyleTag({ content: ".sftp-scroll { max-height: 50px; }" });
+      const check = async (name: string, other: string) => {
+        const here = pane(page, name);
+        const scroll = here.locator(".sftp-scroll");
+        const peer = pane(page, other).locator(".sftp-scroll");
+        const offset = await peer.evaluate((el) => el.scrollTop);
+        const head = here.locator("thead");
+        const sort = head.getByRole("button").first();
+        await sort.click();
+        await expect(head.locator("th").first()).toHaveAttribute(
+          "aria-sort",
+          /ascending|descending/u,
+        );
+        const first = here.locator(".sftp-row").first();
+        await first.click();
+        await expect(first).toHaveAttribute("aria-selected", "true");
+        await page.mouse.move(0, 0);
+        await scroll.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        const box = await head.boundingBox();
+        if (!box) throw new Error("Missing header");
+        const capture = () =>
+          page.screenshot({
+            animations: "disabled",
+            clip: { x: box.x + 1, y: box.y + 1, width: box.width - 2, height: box.height - 2 },
+          });
+        const before = await capture();
+        await scroll.evaluate((el) => {
+          el.scrollTop = 22;
+        });
+        await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBe(22);
+        expect(await head.boundingBox()).toEqual(box);
+        expect(await peer.evaluate((el) => el.scrollTop)).toBe(offset);
+        expect((await capture()).equals(before)).toBe(true);
+      };
+      await check("Source", "Destination");
+      await check("Destination", "Source");
+    });
+  });
+}

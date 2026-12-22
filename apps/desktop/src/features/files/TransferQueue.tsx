@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { displayPath } from "@/ipc/file-names.ts";
 import { memo, useId } from "react";
 import { ChevronRight, Close, Refresh, Reveal } from "@/design/icons.tsx";
 import { visibleRouteText, visibleText } from "@/features/terminal/visible-text.ts";
@@ -77,26 +78,52 @@ export function Transfers({
       className="transfer-queue"
       data-open={expanded || undefined}
     >
-      <button
-        type="button"
-        className="transfer-summary"
-        aria-expanded={expanded}
-        aria-controls={listId}
-        onClick={toggle}
-      >
-        <ChevronRight aria-hidden="true" className="transfer-chev" />
-        <span className="transfer-title">Transfers</span>
-        <span className="transfer-sum-text">
-          {queueRead === "ready"
-            ? summary.text
-            : queueRead === "loading"
-              ? "Reading transfers…"
-              : "Transfer status unavailable"}
-        </span>
-        {queueRead === "ready" && summary.failed > 0 && (
-          <span className="transfer-failed">{summary.failed} failed</span>
-        )}
-      </button>
+      <div className="transfer-head">
+        <button
+          type="button"
+          className="transfer-summary"
+          aria-expanded={expanded}
+          aria-controls={listId}
+          onClick={toggle}
+        >
+          <ChevronRight aria-hidden="true" className="transfer-chev" />
+          <span className="transfer-title">Transfers</span>
+          <span className="transfer-sum-text">
+            {queueRead === "ready"
+              ? summary.text
+              : queueRead === "loading"
+                ? "Reading transfers…"
+                : "Transfer status unavailable"}
+          </span>
+          {queueRead === "ready" && summary.failed > 0 && (
+            <span className="transfer-failed">{summary.failed} failed</span>
+          )}
+        </button>
+        {expanded &&
+          (cancellable.length > 1 || transfers.some((row) => isFinished(row.status.kind))) && (
+            <div className="transfer-tools">
+              {cancellable.length > 1 && (
+                <button
+                  className="tm-btn tm-btn-sm tm-btn-ghost"
+                  type="button"
+                  onClick={() => void store.cancelGroup(cancellable.map((t) => t.id))}
+                >
+                  Cancel all
+                </button>
+              )}
+              {transfers.some((row) => isFinished(row.status.kind)) && (
+                <button
+                  className="tm-btn tm-btn-sm tm-btn-ghost"
+                  type="button"
+                  data-tip="Remove finished rows. Transferred files stay in their destination."
+                  onClick={() => void store.clearHistory()}
+                >
+                  Clear history
+                </button>
+              )}
+            </div>
+          )}
+      </div>
       <TransferRecovery
         store={store}
         hostNames={hostNames}
@@ -107,28 +134,8 @@ export function Transfers({
       />
       <div id={listId} hidden={!expanded} className="transfer-body">
         {typeof queueRead === "object" && <p role="alert">{visibleText(queueRead.error)}</p>}
-        {(cancellable.length > 1 || transfers.some((row) => isFinished(row.status.kind))) && (
-          <div className="transfer-tools">
-            {cancellable.length > 1 && (
-              <button
-                className="tm-btn tm-btn-sm tm-btn-ghost"
-                type="button"
-                onClick={() => void store.cancelGroup(cancellable.map((t) => t.id))}
-              >
-                Cancel all
-              </button>
-            )}
-            {transfers.some((row) => isFinished(row.status.kind)) && (
-              <button
-                className="tm-btn tm-btn-sm tm-btn-ghost"
-                type="button"
-                data-tip="Remove finished rows. Transferred files stay in their destination."
-                onClick={() => void store.clearHistory()}
-              >
-                Clear history
-              </button>
-            )}
-          </div>
+        {queueRead === "ready" && transfers.length === 0 && (
+          <p className="transfer-empty">No transfers in history yet.</p>
         )}
         <ul aria-label="Transfers" className="transfer-list">
           {expanded &&
@@ -165,11 +172,11 @@ const TransferRow = memo(function TransferRow({
   const name = visibleRouteText(row.name);
   const dest = transferDestination(row);
   const srcHost = row.direction === "download" ? row.hosts[0] : undefined;
-  const source = visibleRouteText(row.source);
+  const source = visibleRouteText(displayPath(row.source));
   const from = srcHost
     ? visibleRouteText(transferHostName(hostNames, srcHost)) + ": " + source
     : source;
-  const route = `${from} → ${visibleRouteText(transferHostName(hostNames, dest.host))}: ${visibleRouteText(dest.path)}`;
+  const route = `${from} → ${visibleRouteText(transferHostName(hostNames, dest.host))}: ${visibleRouteText(displayPath(dest.path))}`;
   const detail = identifyByRoute ? ", " + route : "";
   return (
     <li data-state={tone(row.status.kind)}>
@@ -249,7 +256,7 @@ const TransferRow = memo(function TransferRow({
         {row.status.kind === "completed" && !row.publicationPending && (
           <button
             type="button"
-            className="tm-icon-btn tm-icon-btn-sm"
+            className="tm-icon-btn"
             data-reveal-transfer={row.id}
             aria-label={"Reveal " + name + " in destination" + detail}
             data-tip="Reveal in destination"

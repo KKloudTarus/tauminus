@@ -57,7 +57,7 @@ and fish. The "Install Linux system libraries" step of
 
 ```sh
 pnpm install
-pnpm exec playwright install chromium   # once, for the browser tests
+pnpm --filter @tauminus/desktop exec playwright install chromium   # once, for the browser tests
 pnpm dev                                # run the app with hot reload
 pnpm build                              # build the installers for this platform
 ```
@@ -81,7 +81,7 @@ runs on its own:
 |---|---|
 | `cargo xtask deps` | The dependency rules between layers (`LAYER_RULES` in `xtask/src/main.rs`) |
 | `cargo xtask rust` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| `cargo xtask bindings` | Regenerates `apps/desktop/src/ipc/bindings.ts`; commit the result |
+| `cargo xtask bindings` | Regenerates `apps/desktop/src/ipc/bindings.ts` and `apps/desktop/src/ipc/observed-agent-fixtures.ts`; commit both |
 | `cargo xtask web` | `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` |
 
 CI also runs `cargo deny`, `reuse lint`, `typos`, and `zizmor`. Run
@@ -99,6 +99,9 @@ The end-to-end tests are described in
 [apps/desktop/e2e/README.md](apps/desktop/e2e/README.md).
 
 ## Rules
+
+For desktop changes, start with the [design standard](docs/design.md) and
+[control ownership map](docs/design-controls.md).
 
 - **Tests ship with the change.** A behavior change without a test is not
   ready for review. Fakes of our own ports are fine; mocks of third-party

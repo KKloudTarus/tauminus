@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { LanguageContext, useUiText } from "@/app/language.ts";
+import { LanguageContext, useUiText } from "@/design/language.ts";
 import {
   lazy,
   Suspense,
@@ -36,11 +36,12 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { layerOpen } from "@/design/focus.ts";
+import { composing, focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { AddHostDialog } from "@/features/hosts/AddHostDialog.tsx";
 import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
 import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { WorkStatus } from "@/features/files/WorkStatus.tsx";
@@ -118,6 +119,7 @@ interface RootProps {
 }
 
 export function Root(props: RootProps) {
+  useFieldFocus();
   const settings = props.shell.settings;
   const subscribe = useCallback((changed: () => void) => settings.onAppChange(changed), [settings]);
   const language = useSyncExternalStore(subscribe, () => settings.language);
@@ -173,6 +175,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     inspectorWidth,
     capturesOpen,
     addingHost,
+    addHostMode,
     navSheet,
     maximized,
     pickedProject,
@@ -243,7 +246,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           return files.editorRequest(editor, path);
         })
         .catch((error: unknown) => {
-          if (current()) shell.toast(messageOf(error));
+          if (current()) shell.toast(messageOf(error), { kind: "error" });
         });
     },
     [project, editor, inspector, shell, activeTabId],
@@ -371,10 +374,36 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       if (
         !event.defaultPrevented &&
         !shell.getState().paletteOpen &&
-        !shell.serialPicker.getSnapshot() &&
-        !layerOpen()
+        !shell.serialPicker.getSnapshot()
       ) {
-        shell.handleKey(event);
+        if (!layerOpen()) shell.handleKey(event);
+        else if (event.target instanceof Element && event.target.closest(".tm-set")) {
+          // The Settings zoom control also follows remapped shortcuts. Other layers own their keys.
+          const action = shell.keymap.match(event);
+          if (
+            action === "terminal.zoomIn" ||
+            action === "terminal.zoomOut" ||
+            action === "terminal.zoomReset"
+          ) {
+            shell.handleKey(event);
+          }
+        }
+      }
+      // Never let the webview apply a second, untracked zoom when a shortcut
+      // is unbound or suppressed by a text field or a modal.
+      if (
+        !event.defaultPrevented &&
+        !composing(event) &&
+        !event.altKey &&
+        (shell.platform === "mac"
+          ? event.metaKey && !event.ctrlKey
+          : event.ctrlKey && !event.metaKey) &&
+        (["+", "=", "-", "0"].includes(event.key) ||
+          ["Equal", "Minus", "Digit0", "NumpadAdd", "NumpadSubtract", "Numpad0"].includes(
+            event.code,
+          ))
+      ) {
+        event.preventDefault();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -523,7 +552,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                   onClick={() => {
                     void focusedController
                       .allowClipboard("session")
-                      .catch((error: unknown) => shell.toast(messageOf(error)));
+                      .catch((error: unknown) => shell.toast(messageOf(error), { kind: "error" }));
                   }}
                 >
                   Allow for this session
@@ -535,7 +564,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                     onClick={() => {
                       void focusedController
                         .allowClipboard("host")
-                        .catch((error: unknown) => shell.toast(messageOf(error)));
+                        .catch((error: unknown) =>
+                          shell.toast(messageOf(error), { kind: "error" }),
+                        );
                     }}
                   >
                     Allow for this host
@@ -558,7 +589,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         inspectorWidth={inspectorWidth}
         onInspectorWidthChange={(width) => shell.windowLayout.setInspectorWidth(width)}
         inspectorRequest={inspectorRequest?.seq}
-        treeHeld={addingHost}
         navSheet={navSheet}
         onNavSheetChange={(open) => shell.windowLayout.setNavSheet(open)}
         onModeChange={(mode) => shell.windowLayout.setFrameMode(mode, "desktop")}
@@ -633,7 +663,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
               files={editor && project ? fileTabsView(project.id, editor) : undefined}
             />
           )}
-          <FirstLaunchHint shell={shell} />
+          <FirstLaunchHint shell={shell} phone={phone} />
           <AutoInputReport store={shell.terminalInput.automaticInput} />
           {project && <MissingSpaceBanner shell={shell} project={project} />}
           {/* One 8 px gutter with the tab strip: the first tab starts where the pane card does.
@@ -725,6 +755,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                               .catch((e: unknown) =>
                                 shell.toast(
                                   e instanceof Error ? e.message : "Could not open file.",
+                                  { kind: "error" },
                                 ),
                               );
                           },
@@ -766,7 +797,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                       onSpace={shell.tabs.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.hostActions.unlockVaultThen(retry)}
-                      onFixRuntime={(host) => shell.hostActions.openHostSettings(host ?? null)}
+                      onFixRuntime={(host) =>
+                        shell.settings.open({ group: "terminal", ...(host && { host }) })
+                      }
                       {...(shell.sync
                         ? {
                             onReview: (retry: () => void, host: string | undefined) =>
@@ -861,6 +894,22 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           tunnelProject={hostTools.tunnelProject}
           onClose={() => shell.hostActions.closeHostTools()}
           onShowWorkspace={showWorkspace}
+        />
+      )}
+      {/* The rail and palette can launch Add host while the tree is detached. */}
+      {addingHost && (
+        <AddHostDialog
+          phone={phone}
+          shell={shell}
+          identities={vault.identities}
+          mode={addHostMode}
+          onOpened={showWorkspace}
+          onClose={() => {
+            shell.hostActions.addHostDone();
+            requestAnimationFrame(() => {
+              if (focusFellBack()) shell.focusActivePane();
+            });
+          }}
         />
       )}
       <DeleteHostQuestion shell={shell} />
@@ -1069,8 +1118,6 @@ function HostSidebar({
       }}
       onDone={dismiss}
       onHostOpened={onShowWorkspace}
-      onOpenVault={() => shell.hostActions.openVault()}
-      {...(shell.sync ? { onOpenSync: () => shell.settings.open({ group: "security" }) } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.hostActions.openFiles(host) } : {})}
       identities={vault.identities}
       footer={
@@ -1224,11 +1271,7 @@ function EmptyState({
             >
               <row.Icon className="size-4 text-muted group-hover:text-accent" />
               <span className="flex-1">{row.label}</span>
-              {row.hint && (
-                <kbd className="inline-flex h-5 min-w-5 items-center rounded border border-line-strong px-1 text-xs text-muted">
-                  {row.hint}
-                </kbd>
-              )}
+              {row.hint && <kbd className="tm-keycap">{row.hint}</kbd>}
             </button>
           ))}
         </div>
@@ -1240,7 +1283,7 @@ function EmptyState({
 /** Shows the shell's workspace messages in the app-wide toast. */
 function ShellToasts({ shell }: { shell: Workbench }) {
   const toast = useToast();
-  useEffect(() => shell.onToast((message) => toast(message)), [shell, toast]);
+  useEffect(() => shell.onToast(toast), [shell, toast]);
   return null;
 }
 

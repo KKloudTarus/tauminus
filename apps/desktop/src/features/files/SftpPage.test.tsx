@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { choose, expectPicked, picker } from "@/design/select-testing.ts";
 import { render } from "vitest-browser-react";
+import type { ConnectionView, LinkView } from "@/ipc/host-links.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
@@ -18,6 +19,37 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+it.each([
+  ["\\\\?\\C:\\Users\\demo\\.docker", "C:\\Users\\demo\\.docker"],
+  ["\\\\?\\UNC\\server\\share\\photos", "\\\\server\\share\\photos"],
+  ["\\\\?\\Volume{abc}\\test", "\\\\?\\Volume{abc}\\test"],
+])("presents %s in the path editor and preserves the original on refresh", async (path, shown) => {
+  const client = fakeFiles();
+  const listing = await client.localList("/home/me");
+  const list = vi.spyOn(client, "localList").mockResolvedValue({ ...listing, path });
+  const settings = new SettingsHub(fakeSettings(), document.documentElement, () => {});
+  const view = await render(
+    <SftpPage
+      client={client}
+      shell={{ settings, hostActions: { unlockVaultThen: () => {} } }}
+      target="db"
+      hosts={[{ id: "db", label: "Build", protocol: "ssh" }]}
+      links={new Map()}
+      compact={false}
+    />,
+  );
+  const src = view.getByRole("region", { name: "Source", exact: true });
+  const input = src.getByLabelText("Source path");
+  await expect.element(input).toHaveValue(shown);
+  await src.getByRole("button", { name: "Type a path" }).click();
+  await expect.element(input).toHaveFocus();
+  await input.fill("edited");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(input).toHaveValue(shown);
+  await src.getByRole("button", { name: "Refresh", exact: true }).click();
+  expect(list).toHaveBeenCalledWith(path);
+});
 
 it("shows interrupted replacements after reopening transfers with both hosts offline", async () => {
   const client = fakeFiles();
@@ -236,6 +268,12 @@ it("opens the configured local folder and requires confirmation before queuing a
   const src = view.getByRole("region", { name: "Source", exact: true });
   const dst = view.getByRole("region", { name: "Destination", exact: true });
   await expect.element(src.getByLabelText("Source path")).toHaveValue("/home/me/photos");
+  const names = src.getByRole("columnheader", { name: "Name", exact: true });
+  await expect.element(names).toHaveAttribute("aria-sort", "ascending");
+  expect(names.element().querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  await names.getByRole("button").click();
+  await expect.element(names).toHaveAttribute("aria-sort", "descending");
+  await names.getByRole("button").click();
   await dst.getByRole("button", { name: "Connect to browse" }).click();
   await src.getByLabelText("Source path").fill("/home/me");
   await userEvent.keyboard("{Enter}");
@@ -428,7 +466,10 @@ it("cancels Replace all during verification without reading the next file or cop
   expect(copy).not.toHaveBeenCalled();
   await dialog.getByRole("button", { name: "Cancel" }).click();
   release.resolve();
-  await expect.element(page.getByText("Transfer cancelled. No files were copied.")).toBeVisible();
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect
+    .element(page.getByText("Transfer cancelled. No files were copied."))
+    .not.toBeInTheDocument();
   await Promise.all(lookup.mock.results.map((call) => call.value));
   expect(lookup.mock.calls.filter((call) => call[3])).toHaveLength(1);
   expect(copy).not.toHaveBeenCalled();
@@ -1563,30 +1604,41 @@ it.each(["Permissions", "Rename", "Delete", "New folder"])(
   },
 );
 
-it("opens a pane for a supervised connection and clears the listing after link removal", async () => {
+function browseLinks(connection: ConnectionView): Map<string, LinkView> {
+  return new Map([
+    [
+      "db",
+      {
+        kind: "status",
+        connection,
+        runtime: { kind: "notRunning" },
+        freshness: { kind: "live", atMs: 1 },
+        runtimes: [],
+        survivesLogout: "unknown",
+        survivesReboot: "unknown",
+      },
+    ],
+  ]);
+}
+
+it("shows the open SFTP session while the host is still connecting", async () => {
   const client = fakeFiles();
   const props = { client, shell, target: "db", hosts, compact: false };
   const view = await render(
-    <SftpPage
-      {...props}
-      links={
-        new Map([
-          [
-            "db",
-            {
-              kind: "status",
-              connection: { kind: "connected" },
-              runtime: { kind: "notRunning" },
-              freshness: { kind: "live", atMs: 1 },
-              runtimes: [],
-              survivesLogout: "unknown",
-              survivesReboot: "unknown",
-            },
-          ],
-        ])
-      }
-    />,
+    <SftpPage {...props} links={browseLinks({ kind: "connecting", syncing: false })} />,
   );
+  const pane = view.getByRole("region", { name: "Destination", exact: true });
+  const host = pane.getByRole("button", { name: "Destination host", exact: true });
+  await expect.element(host).toHaveTextContent("db (connecting)");
+  await pane.getByRole("button", { name: "Connect to browse" }).click();
+  await expect.element(pane.getByText("Connected", { exact: true })).toBeVisible();
+  await expect.element(host.getByText("db", { exact: true })).toBeVisible();
+});
+
+it("opens a pane for a supervised connection and clears the listing after link removal", async () => {
+  const client = fakeFiles();
+  const props = { client, shell, target: "db", hosts, compact: false };
+  const view = await render(<SftpPage {...props} links={browseLinks({ kind: "connected" })} />);
   const pane = view.getByRole("region", { name: "Destination", exact: true });
   await expect.element(pane.getByRole("grid")).toBeVisible();
   await view.rerender(<SftpPage {...props} links={new Map()} />);

@@ -835,8 +835,8 @@ describe("HostsPanel", () => {
     await localMenu.click();
     await action.click();
     await expect
-      .poll(() => toast.mock.calls.flat().join(" "))
-      .toContain("the folder does not exist");
+      .poll(() => toast.mock.calls.map(([message]) => message))
+      .toContainEqual(expect.stringContaining("the folder does not exist"));
 
     await page.getByRole("button", { name: `More actions for ${api.name}` }).click();
     await expect.element(action).toBeDisabled();
@@ -844,7 +844,7 @@ describe("HostsPanel", () => {
     expect(open).toHaveBeenCalledTimes(2);
   });
 
-  it("draws no line beside the sidebar, and Edit Tag… opens the host's Connections & hosts", async () => {
+  it("draws no line beside the sidebar, and Host settings opens the host's Connections & hosts", async () => {
     const { app, web } = await setup({ prod: true, settings: true });
     await show(app);
     const aside = page.getByRole("complementary", { name: "Hosts" }).element();
@@ -856,16 +856,24 @@ describe("HostsPanel", () => {
       .getByRole("menuitem")
       .elements()
       .map((el) => document.getElementById(el.getAttribute("aria-labelledby") ?? "")?.textContent);
-    expect(labels.indexOf("Edit Tag\u2026")).toBe(labels.indexOf("Host settings") - 1);
-    await page.getByRole("menuitem", { name: "Edit Tag\u2026" }).click();
+    expect(labels).not.toContain("Edit Tag\u2026");
+    await page.getByRole("menuitem", { name: "Host settings" }).click();
     expect(app.settings.controller.request).toMatchObject({ group: "connections", host: web.id });
     // What the dialog saves reaches the row through the hub.
     const client = app.settings.client!;
     app.settings.take(await client.override(web.id, "connections.tag", "live"), web.id);
     app.settings.take(await client.override(web.id, "connections.tagColor", "green"), web.id);
     await expect
-      .poll(() => [tag()?.textContent, tag()?.dataset["color"]])
-      .toEqual(["live", "green"]);
+      .poll(() =>
+        Array.from(item("web").element().querySelectorAll<HTMLElement>(".tm-host-tag"), (el) => [
+          el.textContent,
+          el.dataset["color"],
+        ]),
+      )
+      .toEqual([
+        ["prod", "neutral"],
+        ["live", "green"],
+      ]);
   });
 
   it("uses the same host commands for a phone menu button and long press, while allowing accessible reordering", async () => {
@@ -953,7 +961,7 @@ describe("HostsPanel", () => {
     expect(app.hosts.getSnapshot().notice).toBeUndefined();
   });
 
-  it("shows touch-sized host, project and tab rows, connection actions and the full-screen Add host form", async () => {
+  it("shows touch-sized host, project and tab rows, and connection actions", async () => {
     const links = new DrivenLinks();
     const { app, web, api } = await setup({ alpha: true, links, prod: true });
     const done = vi.fn<() => void>();
@@ -1019,6 +1027,20 @@ describe("HostsPanel", () => {
       .click();
     await expect.element(page.getByRole("dialog", { name: "Add project" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
+  });
+
+  it("opens the full-screen Add host form from both phone entry points", async ({
+    onTestFinished,
+  }) => {
+    const { app } = await setup();
+    const { innerWidth, innerHeight } = window;
+    onTestFinished(() => page.viewport(innerWidth, innerHeight));
+    await page.viewport(390, 844);
+    await render(<Root shell={app} />);
+    await page
+      .getByRole("navigation", { name: "Workspace views" })
+      .getByRole("button", { name: "Hosts" })
+      .click();
     const addButtons = page.getByRole("button", { name: "Add host", exact: true });
     expect(addButtons.elements()).toHaveLength(2);
     for (const add of addButtons.elements()) {
@@ -1353,31 +1375,6 @@ describe("HostsPanel", () => {
     await expect.element(page.getByText("No host matches.")).toBeVisible();
   });
 
-  it("opens New group and a group that holds no host in Host tools from the sidebar menu", async () => {
-    const { app } = await setup();
-    await app.hosts.saveGroup({ name: "staging", parent: null, settings: {} });
-    const staging = app.hosts.getSnapshot().view.groups[0]!;
-    await show(app);
-    // The tree has no group heading, and no host leads to the group.
-    expect(names()).not.toContain("staging");
-    await page.getByRole("button", { name: "More sidebar actions" }).click();
-    await page.getByRole("menuitem", { name: "Edit group staging" }).click();
-    expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: staging.id });
-    // Host tools holds the form; this panel opens no dialog of its own.
-    expect(page.getByRole("dialog").elements()).toHaveLength(0);
-    app.hostActions.closeHostTools();
-    await page.getByRole("button", { name: "More sidebar actions" }).click();
-    await page.getByRole("menuitem", { name: "New group" }).click();
-    expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: null });
-
-    await app.hosts.deleteGroup(staging.id);
-    await page.getByRole("button", { name: "More sidebar actions" }).click();
-    await expect.element(page.getByRole("menuitem", { name: "New group" })).toBeVisible();
-    await expect
-      .element(page.getByRole("menuitem", { name: "Edit group staging" }))
-      .not.toBeInTheDocument();
-  });
-
   it("opens a host's group in Host tools from the host's menu", async () => {
     const { app, web } = await setup();
     await app.hosts.saveGroup({ name: "prod", parent: null, settings: {} });
@@ -1471,7 +1468,7 @@ describe("HostsPanel", () => {
   });
   it("gives focus back to what opened Add host, and to the pane only once that is gone", async () => {
     const { app } = await setup();
-    await show(app);
+    await render(<Root shell={app} />);
     const focusPane = vi.spyOn(app, "focusActivePane");
     const dialog = page.getByRole("dialog", { name: "Add host" });
     // Its shortcut over a focused row of the docked tree: focus comes back to the row.
@@ -2682,6 +2679,66 @@ describe("HostsPanel", () => {
     await expect.poll(() => document.activeElement).toBe(item("api").element());
   });
 
+  it("keeps long load errors, Retry and notice dismissal independent at minimum width", async () => {
+    let failing = false;
+    const detail = "unreadable-".repeat(40);
+    const projects = fakeProjects({ home: "/home/me" });
+    const { app } = await setup({
+      hostsClient: (client) => ({
+        ...client,
+        list: () => (failing ? Promise.reject(new Error(detail)) : client.list()),
+      }),
+      list: () => (failing ? Promise.reject(new Error("state.db is locked")) : projects.list()),
+    });
+    failing = true;
+    await Promise.all([app.hosts.load(), app.projects.load()]);
+    app.hosts.notify("Imported 1 saved workspace: Development");
+    await render(
+      <div style={{ width: 184, height: 480, display: "flex", flexDirection: "column" }}>
+        <HostsPanel shell={app} onConnect={() => {}} />
+      </div>,
+    );
+    const hostError = page.getByRole("alert").filter({ hasText: "Saved hosts are unavailable" });
+    const projectError = page.getByRole("alert").filter({ hasText: "Projects are unavailable" });
+    expect(hostError.element().textContent).toContain(detail);
+    await expect
+      .element(projectError)
+      .toHaveTextContent("Projects are unavailable: state.db is locked");
+    const stack = document.querySelector(".tm-notice-stack");
+    if (!stack) throw new Error("Missing notice stack");
+    expect(stack.scrollWidth).toBe(stack.clientWidth);
+    expect(stack.scrollHeight).toBeGreaterThan(stack.clientHeight);
+    const more = page.getByRole("button", { name: "More host actions" }).element();
+    if (!(more instanceof HTMLButtonElement)) throw new Error("Expected host actions");
+    more.focus();
+    await userEvent.keyboard("{Tab}");
+    await expect.element(page.getByRole("button", { name: "Dismiss", exact: true })).toHaveFocus();
+    await userEvent.keyboard("{PageDown}");
+    await expect.poll(() => stack.scrollTop).toBeGreaterThan(0);
+    await userEvent.keyboard("{Home}");
+    await userEvent.keyboard("{Enter}");
+    expect(app.hosts.getSnapshot().notice).toBeUndefined();
+    await expect.element(hostError).toBeInTheDocument();
+    await expect.element(projectError).toBeInTheDocument();
+    failing = false;
+    more.focus();
+    await userEvent.keyboard("{Tab}");
+    await expect.element(page.getByRole("button", { name: "Retry" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(projectError).not.toBeInTheDocument();
+    await expect.element(hostError).toBeInTheDocument();
+    more.focus();
+    await userEvent.keyboard("{Tab}");
+    await expect.element(page.getByRole("region", { name: "Host notices" })).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    await expect.poll(() => stack.scrollTop).toBe(0);
+    await userEvent.keyboard("{PageDown}");
+    await expect.poll(() => stack.scrollTop).toBeGreaterThan(0);
+    await app.hosts.load();
+    await expect.element(hostError).not.toBeInTheDocument();
+    expect(document.querySelector(".tm-notice-stack")).toBeNull();
+  });
+
   it("says when the projects cannot be read, offers Retry and hides Add project", async () => {
     let fail = true;
     const projects = fakeProjects({ home: "/home/me" });
@@ -3136,7 +3193,9 @@ describe("HostsPanel", () => {
       );
       // The connection stays Connected beside the runtime issue.
       await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
-      expect(webStatus()?.querySelector(".bg-warn")).not.toBeNull();
+      const dot = webStatus()?.querySelector(".bg-warn");
+      expect(dot).not.toBeNull();
+      expect(dot?.getBoundingClientRect()).toMatchObject({ width: 6, height: 6 });
       held.end(inventoryAnswer([]));
     });
 

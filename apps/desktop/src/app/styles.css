@@ -156,6 +156,21 @@
     background: var(--tm-scrim);
   }
 
+  :root:has(.tm-sheet-navigation):not(:has(.tm-scrim, .tm-sheet-scrim ~ .tm-sheet-scrim))
+    .tm-desktop-titlebar::after {
+    background: var(--tm-navigation-scrim);
+  }
+
+  /* Leave the opener usable until another modal covers the navigation sheet. */
+  :root:not(:has(.tm-scrim, .tm-sheet-scrim ~ .tm-sheet-scrim))
+    .tm-desktop-titlebar
+    .tm-sheet-toggle {
+    position: relative;
+    z-index: 1;
+    background: var(--tm-select);
+    color: var(--tm-select-text);
+  }
+
   /*
    * The sidebar as an icon rail (spec 7.4-R6): 60 px, the host list
    * scrolls, the bottom group stays pinned.
@@ -167,20 +182,13 @@
     align-items: center;
     gap: 2px;
     min-height: 0;
-    padding: var(--tm-space-2) 0;
+    padding-bottom: var(--tm-space-1);
     background: var(--tm-rail);
   }
   .tm-rail .tm-rail-btn {
     flex: none;
     width: 40px;
     height: 40px;
-  }
-  .tm-rail-sep {
-    flex: none;
-    width: 24px;
-    height: 1px;
-    margin: var(--tm-space-1) 0;
-    background: var(--tm-line);
   }
   .tm-rail-hosts {
     display: flex;
@@ -197,21 +205,22 @@
     overflow-y: auto;
     scrollbar-width: none;
   }
-  .tm-rail-host {
+  .tm-rail-host,
+  .tm-rail .tm-rail-agents {
     display: grid;
     flex: none;
-    grid-template-rows: auto auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
     align-content: center;
     justify-items: center;
-    gap: 4px;
-    width: 52px;
-    min-height: 44px;
-    padding: 7px 4px 6px;
+    gap: 3px;
+    width: 48px;
+    height: 44px;
+    padding: var(--tm-space-1-5) 2px;
     border: 0;
-    border-radius: var(--tm-radius-lg);
+    border-radius: var(--tm-field-radius);
     background: transparent;
     color: var(--tm-muted);
-    cursor: pointer;
   }
   .tm-rail-host:hover {
     background: var(--tm-hover);
@@ -222,22 +231,14 @@
     outline-offset: -1px;
   }
   .tm-rail-host.is-current {
-    background: var(--tm-select);
-    color: var(--tm-text);
+    background: var(--tm-accent-soft);
+    color: var(--tm-accent);
   }
   .tm-rail-host.is-open {
     box-shadow: inset 0 0 0 1px var(--tm-line-strong);
   }
-  /* Agents shows its name under the icon, as a host does. */
   .tm-rail .tm-rail-agents {
-    display: grid;
-    grid-template-rows: auto auto;
-    align-content: center;
-    justify-items: center;
-    gap: 3px;
-    width: 52px;
-    height: 46px;
-    padding: 0;
+    margin-top: var(--tm-space-1-5);
   }
   .tm-rail-ico {
     position: relative;
@@ -266,21 +267,20 @@
       inset 0 0 0 1.5px var(--tm-dim),
       0 0 0 2px var(--tm-rail);
   }
-  /* One short line: a long name ends in an ellipsis ("This c…"); the
-     button's name and tooltip keep it whole. */
+  /* The button name and tooltip retain the complete host identity. */
   .tm-rail-name {
     display: block;
     max-width: 44px;
     overflow: hidden;
     color: var(--tm-dim);
-    font-size: 9px;
-    line-height: 1.15;
+    font-size: 10px;
+    line-height: 1.2;
     text-align: center;
     white-space: nowrap;
     text-overflow: ellipsis;
   }
   .tm-rail-host.is-current .tm-rail-name {
-    color: var(--tm-text);
+    color: var(--tm-accent);
   }
   .tm-rail.no-labels .tm-rail-name {
     display: none;
@@ -311,8 +311,7 @@
     flex-direction: column;
     gap: 2px;
     margin-top: auto;
-    padding-top: var(--tm-space-2);
-    border-top: 1px solid var(--tm-line);
+    padding-top: var(--tm-space-1);
   }
 
   /* A rail host's projects and tabs, beside its button. */
@@ -334,6 +333,16 @@
     font-size: var(--tm-fs-md);
     animation: tm-pop var(--tm-dur-fast) var(--tm-ease);
   }
+  .tm-flyout:not(.tm-status-flyout) {
+    border: 0;
+    border-radius: var(--tm-popover-radius);
+    box-shadow: var(--tm-elev-3);
+  }
+  @media (forced-colors: active) {
+    .tm-flyout:not(.tm-status-flyout) {
+      border: 1px solid CanvasText;
+    }
+  }
   .tm-flyout:focus-visible {
     outline: var(--tm-focus-ring);
     outline-offset: -1px;
@@ -342,13 +351,17 @@
     display: flex;
     flex: none;
     align-items: center;
+    gap: var(--tm-space-1);
+    padding: var(--tm-space-1-5) var(--tm-space-1-5) 2px var(--tm-space-3);
+  }
+  .tm-status-flyout .tm-flyout-head {
     gap: var(--tm-space-2);
     padding: var(--tm-space-1) var(--tm-space-1) var(--tm-space-1) var(--tm-space-3);
     border-bottom: 1px solid var(--tm-line);
   }
   .tm-flyout-body {
     min-height: 0;
-    padding: var(--tm-space-1);
+    padding: var(--tm-space-1) var(--tm-space-1-5) var(--tm-space-1-5);
     overflow-y: auto;
   }
   .tm-flyout-row {
@@ -356,32 +369,33 @@
     align-items: center;
     gap: var(--tm-space-2);
     width: 100%;
-    min-height: 28px;
+    min-height: var(--tm-ctl-h);
     padding: 0 var(--tm-space-2);
     border: 0;
-    border-radius: var(--tm-radius-sm);
+    border-radius: var(--tm-row-radius);
     background: transparent;
     color: inherit;
     font: inherit;
     text-align: left;
-    cursor: pointer;
   }
   .tm-flyout-row:hover {
     background: var(--tm-hover);
   }
   .tm-flyout-row.is-selected {
-    background: var(--tm-select);
+    background: var(--tm-accent-soft);
+    color: var(--tm-accent);
   }
   /* A row with a More action fills as one, name and action alike, as the
      reference: the row itself and its buttons stay transparent. */
   .tm-flyout-item {
-    border-radius: var(--tm-radius-sm);
+    border-radius: var(--tm-row-radius);
   }
   .tm-flyout-item:hover {
     background: var(--tm-hover);
   }
   .tm-flyout-item:has(> .tm-flyout-row.is-selected) {
-    background: var(--tm-select);
+    background: var(--tm-accent-soft);
+    color: var(--tm-accent);
   }
   .tm-flyout-item > .tm-flyout-row:is(:hover, .is-selected) {
     background: transparent;
@@ -435,7 +449,6 @@
     border-radius: 50%;
     color: transparent;
     box-shadow: inset 0 0 0 0.5px var(--tm-tl-ring);
-    cursor: default;
   }
   .tm-tl svg {
     width: 8px;
@@ -465,33 +478,10 @@
 
   /* Title bar search: 28 px tall, 280 px wide, 12 px text, filled
      instead of outlined, as the reference has. */
-  .tm-btn.tm-palette-btn {
-    gap: 8px;
-    height: 28px;
-    min-width: 280px;
-    padding: 0 6px 0 10px;
-    border-color: transparent;
-    background: var(--tm-pane);
-    color: var(--tm-muted);
-    font-size: 12px;
-  }
   #pane-layout-menu {
     padding-inline: 7px;
     border-radius: var(--tm-radius-lg);
   }
-  .tm-btn.tm-palette-btn:hover {
-    border-color: transparent;
-    color: var(--tm-text);
-  }
-  .tm-btn.tm-palette-btn svg {
-    width: 14px;
-    height: 14px;
-  }
-  .tm-btn.tm-palette-btn kbd {
-    margin-left: auto;
-    font-size: 11px;
-  }
-
   /* The edges paint nothing at rest. Pointing at one, focusing it or
      dragging it shows a thin line where it is, so the user sees what moves. */
   .tm-sidebar-edge:focus-visible,
@@ -523,14 +513,6 @@
   }
 }
 
-/* Dim the terminal in an unfocused pane. */
-.terminal-host {
-  transition: opacity var(--tm-dur) var(--tm-ease);
-}
-.pane-dim .terminal-host {
-  opacity: 0.62;
-}
-
 /* The percentage minimum of a nested split can leave less than one
    terminal row below the controls. Keep the live marker on their left. */
 @container pane (height < 7rem) {
@@ -550,10 +532,10 @@
   .broadcast-live:has(~ .tm-terminal-view .tm-find) {
     padding-inline: 2px;
   }
-  .broadcast-live:has(~ .tm-terminal-view .tm-find) > span {
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > .tm-broadcast-label {
     @apply sr-only;
   }
-  .broadcast-live:has(~ .tm-terminal-view .tm-find) > svg {
+  .broadcast-live:has(~ .tm-terminal-view .tm-find) > .tm-broadcast-icon {
     display: block;
   }
 }
@@ -567,6 +549,7 @@
     margin: 0;
     padding: 0;
     height: 3px;
+    background: currentColor;
     overflow: hidden;
   }
   .broadcast-live svg {
@@ -579,12 +562,13 @@
   margin: 0;
   padding: 0;
   height: 3px;
+  background: currentColor;
   overflow: hidden;
 }
-.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > svg {
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > .tm-broadcast-icon {
   display: none;
 }
-.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > span {
+.broadcast-live:has(~ .tm-terminal-view .tm-find[data-stripe]) > .tm-broadcast-label {
   @apply sr-only;
 }
 
@@ -599,12 +583,6 @@
   .terminal-host,
   .pane-size {
     transition: none;
-  }
-}
-
-@media (width > 640px) and (height > 560px) {
-  .tm-dialog.command-palette {
-    max-height: min(520px, 76dvh);
   }
 }
 

@@ -26,6 +26,7 @@
 // A tab outside a listed project shows under its host in a place row (No
 // project or Missing project), so no tab drops out of the tree (rule S6).
 
+import { displayPath } from "@/ipc/file-names.ts";
 import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -53,18 +54,17 @@ import {
   FolderPlus,
   HerdrMark,
   Layers,
-  LinuxMark,
   More,
   Plus,
   Server,
   TerminalTab,
   Warning,
 } from "@/design/icons.tsx";
-import { osMark } from "@/design/brand.ts";
+import { linuxMark, osMark } from "@/design/brand.ts";
 import { BrandMark } from "@/design/BrandMark.tsx";
 import { type MenuProps, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
-import { type HostTag, hostTag } from "./host-tag.ts";
+import type { HostTag } from "./host-tag.ts";
 import "./host-tag.css";
 import { TabRenameField } from "@/features/workspace/TabActions.tsx";
 import type { TaskWorktreeView } from "@/ipc/projects.ts";
@@ -131,10 +131,6 @@ interface TitleSource {
 }
 
 export interface HostTreeProps {
-  /**
-   * The tag each host row shows after the name (spec 7.4); without it a
-   * production host shows `prod` in the neutral colour.
-   */
   tagOf?: (host: HostNode) => HostTag | null;
   worktrees?: ProjectWorktrees;
   onOpenWorktree?: (project: ProjectView, worktree: TaskWorktreeView) => void;
@@ -284,7 +280,7 @@ export function HostTree({
   onMoveProject,
   onStepProject,
   avatars,
-  tagOf = defaultTag,
+  tagOf,
 }: HostTreeProps) {
   const open = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   // Hosts other than the one in use step back; the pointer on one brings it back.
@@ -670,7 +666,7 @@ export function HostTree({
             onAddProject={() => onAddProject(row.host)}
             menu={renderHostMenu}
             status={status}
-            tag={row.host.gone === undefined ? tagOf(row.host) : null}
+            tag={row.host.gone === undefined ? (tagOf?.(row.host) ?? null) : null}
             onToggle={() => tree.toggle(row.key)}
           />,
         );
@@ -869,7 +865,7 @@ export function HostTree({
             onActivate={() => activate(row)}
           >
             <Folder className="shrink-0" />
-            <span title={row.worktree.path} className="truncate">
+            <span title={displayPath(row.worktree.path)} className="truncate">
               {row.worktree.branch}
             </span>
           </Item>,
@@ -983,11 +979,6 @@ const GUIDES: Record<1 | 2 | 3, readonly number[]> = { 1: [], 2: [13], 3: [13, 3
 /** Space between a row's end and the tree's right edge, in px. */
 const ROW_INSET = 6;
 
-/** A production host's tag when it set none of its own: `prod`, neutral. */
-function defaultTag(host: HostNode): HostTag | null {
-  return hostTag(host.prod, undefined);
-}
-
 /** One treeitem: its indent and its content. */
 function Item({
   row,
@@ -1064,11 +1055,11 @@ function Item({
         onKeyDown(event);
       }}
       className={cx(
-        "group relative flex shrink-0 cursor-default items-center gap-2 rounded-md pr-1 outline-none select-none",
+        "group relative flex shrink-0 items-center gap-2 rounded-(--tm-row-radius) pr-1 outline-none select-none pointer-coarse:gap-0.5",
         "hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         // One fill at a time, as the reference does: an open project lets
         // its current tab carry the selection.
-        (current || (selected && expanded !== true)) && "bg-select",
+        (current || (selected && expanded !== true)) && "bg-accent-soft text-accent",
         disabledReason && "text-faint",
         "transition-opacity motion-reduce:transition-none",
         dimmed && "opacity-65 focus-within:opacity-100 focus:opacity-100",
@@ -1102,7 +1093,7 @@ function Item({
       ))}
       {children}
       {(menu || rowActions || trailing) && (
-        <span className="ml-auto flex max-w-[50%] min-w-0 items-center self-stretch">
+        <span className="ml-auto flex items-center self-stretch justify-end has-[.truncate]:min-w-20 has-[.truncate]:flex-1">
           {(menu || rowActions) && (
             <RowActions>
               {rowActions}
@@ -1220,7 +1211,7 @@ export function OsMark({
   }
   const props = { className: "shrink-0 text-muted", "data-os": os ?? "" };
   if (id !== null) return <Server {...props} />;
-  return <LinuxMark {...props} />;
+  return <BrandMark mark={linuxMark} {...props} />;
 }
 
 /** A host's tooltip: a saved host names where it connects. */
@@ -1301,18 +1292,35 @@ function HostRow({
       ) : (
         <OsMark host={host} localOs={localOs} systems={systems} />
       )}
-      <span className="min-w-0 truncate font-normal text-foreground" data-tip={hostTip(host)}>
-        {label}
-      </span>
-      {tag && (
+      <span className="flex min-w-0 items-center gap-2 pointer-coarse:flex-col pointer-coarse:items-start pointer-coarse:gap-0">
         <span
-          className="tm-host-tag"
-          data-color={tag.color}
-          data-tip={host.prod ? "Production host" : "Host tag"}
+          className="max-w-full min-w-0 truncate font-normal text-foreground"
+          data-tip={hostTip(host)}
         >
-          {tag.label}
+          {label}
         </span>
-      )}
+        {host.prod && (
+          <span
+            className="tm-host-tag inline-flex items-center gap-0.5"
+            data-color="neutral"
+            data-tip="Production host"
+            aria-label="Production host"
+          >
+            <Warning size={12} aria-hidden="true" />
+            prod
+          </span>
+        )}
+        {tag && (
+          <span
+            className="tm-host-tag max-w-full truncate"
+            data-color={tag.color}
+            data-tip="Display label"
+            aria-label={"Display label: " + tag.label}
+          >
+            {tag.label}
+          </span>
+        )}
+      </span>
     </Item>
   );
 }
@@ -1366,7 +1374,10 @@ function ProjectRow({
     >
       <ProjectIcon store={avatars} id={project.id} path={project.path} />
       <span
-        className={cx("min-w-0 truncate font-normal", selected ? "text-foreground" : "text-text-2")}
+        className={cx(
+          "min-w-0 truncate font-normal",
+          selected ? (row.open ? "text-foreground" : "text-accent") : "text-text-2",
+        )}
       >
         {project.name}
       </span>
@@ -1439,7 +1450,7 @@ function TabRow({
       }}
       rowRef={rowRef}
       {...(menu && { menu: (props: MenuPresentation) => menu(props, rename) })}
-      className="text-[13px] text-muted"
+      className={cx("text-[13px]", !active && "text-muted")}
     >
       {icon ?? <TerminalTab size={15} className="shrink-0 text-muted" />}
       {renaming ? (
@@ -1455,10 +1466,7 @@ function TabRow({
           }}
         />
       ) : (
-        <span
-          data-tab-id={row.tab.id}
-          className={cx("min-w-0 truncate", active && "text-foreground")}
-        >
+        <span data-tab-id={row.tab.id} className="min-w-0 truncate">
           {label}
         </span>
       )}

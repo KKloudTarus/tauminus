@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { displayPath } from "@/ipc/file-names.ts";
 import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useId,
   useRef,
@@ -14,10 +16,12 @@ import {
 } from "react";
 import { useFrame } from "@/app/Frame.tsx";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
+import { TextInput } from "@/design/Field.tsx";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Menu, type MenuEntry } from "@/design/Menu.tsx";
 import {
   ChevronRight,
+  Copy,
   CollapseAll,
   ExpandAll,
   Eye,
@@ -30,6 +34,8 @@ import {
   Reveal,
   Search,
 } from "@/design/icons.tsx";
+import { BrandMark } from "@/design/BrandMark.tsx";
+import { vsCodeMark } from "@/design/brand.ts";
 import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
@@ -50,7 +56,7 @@ import { ChangesPanel } from "./ChangesPanel.tsx";
 import { ProjectPorts, usePortScan } from "./ProjectPorts.tsx";
 import type { GitClient, GitStatusView } from "@/ipc/git.ts";
 import "./inspector.css";
-import { FileIcon } from "./FileIcon.tsx";
+import { FileIcon } from "@/design/FileIcon.tsx";
 import type { FsEntryView } from "@/ipc/project-files.ts";
 
 import { belowRoot, gitRoot } from "./git-root.ts";
@@ -67,8 +73,6 @@ import {
 const noStore = () => () => {};
 const noSnapshot = () => undefined;
 
-/** Expand all looks at the first rows only, so a huge folder lists a bounded number of folders. */
-const EXPAND_LIMIT = 200;
 /** Where a level of the Files tree starts, in px: 6 px, then 16 px a level. */
 const indent = (level: number): number => 6 + level * 16;
 
@@ -256,7 +260,12 @@ function TreePane({
     seq: 0,
   });
   const requested = asked && asked.seq > picked.seq ? asked.view : undefined;
-  const tab = phone?.panel ?? screenTab ?? requested ?? (portsSelected ? "ports" : picked.tab);
+  const [repository, setRepository] = useState<GitStatusView>();
+  const [changesError, setChangesError] = useState(CHECKING_GIT);
+  const filesTab = useRef<HTMLButtonElement>(null);
+  const desired = requested ?? (portsSelected ? "ports" : picked.tab);
+  const tab =
+    phone?.panel ?? screenTab ?? (desired === "changes" && !repository ? "files" : desired);
   const setTab = (next: "files" | "changes" | "ports") => {
     selectPorts(next === "ports");
     const seq = asked?.seq ?? 0;
@@ -264,8 +273,7 @@ function TreePane({
   };
   const state = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   const panelId = useId();
-  const [changesError, setChangesError] = useState(CHECKING_GIT);
-  const [repository, setRepository] = useState<GitStatusView>();
+
   // What Git ignores is dimmed, as the reference shows it: asked once per
   // listed folder (and again when its listing changes), project-relative.
   // Answers belong to one tree and repository; another one starts empty.
@@ -317,25 +325,61 @@ function TreePane({
     }
   }, [gitClient, repoRoot, visible, tree, state.folders, ignoredPaths]);
   const probeRevision = useRef({ revision: 0 });
+  const verified = useCallback((status: GitStatusView) => {
+    probeRevision.current.revision++;
+    setRepository(status);
+    setChangesError("");
+  }, []);
+  const unavailable = useCallback((reason: string, plain = false) => {
+    probeRevision.current.revision++;
+    setChangesError(plain ? "" : reason);
+    if (plain) {
+      setRepository(undefined);
+      const files = filesTab.current;
+      if (
+        files
+          ?.closest(".inspector")
+          ?.querySelector(
+            '[aria-label="Git changes"]:focus-within, [data-inspector-tab="changes"]:focus',
+          )
+      )
+        files.focus();
+    }
+  }, []);
+  // A folder may have become a repository since the last menu request.
+  const changesRequest = asked?.view === "changes" ? asked.seq : 0;
+  const [checkedRequest, setCheckedRequest] = useState(0);
+  if (
+    !phone &&
+    !screenTab &&
+    desired === "changes" &&
+    !repository &&
+    !changesError &&
+    checkedRequest === changesRequest
+  ) {
+    setPicked({ tab: "files", seq: asked?.seq ?? 0 });
+  }
   const probeRepository = useCallback(async () => {
     const revision = ++probeRevision.current.revision;
     if (!gitClient) {
-      setChangesError("Git is unavailable for this folder.");
+      unavailable("Git is unavailable for this folder.");
       return;
     }
     setChangesError(CHECKING_GIT);
     try {
       const status = await gitClient.status(tree.project.id, "manual");
-      if (revision === probeRevision.current.revision) {
-        setRepository(status.stale ? undefined : status);
-        setChangesError("");
-      }
+      if (revision !== probeRevision.current.revision) return;
+      if (status.stale) unavailable("Offline. Git status could not be verified.");
+      else verified(status);
     } catch (error) {
       if (revision === probeRevision.current.revision) {
-        setChangesError(error instanceof Error ? error.message : "Git unavailable.");
+        unavailable(
+          error instanceof Error ? error.message : "Git unavailable.",
+          error instanceof Error && "code" in error && error.code === "not_a_repository",
+        );
       }
     }
-  }, [gitClient, tree]);
+  }, [gitClient, tree, unavailable, verified]);
   // Changes reads its own status on open and reports availability from that request.
   const changesIsOpen = useEffectEvent(() => tab === "changes");
   useEffect(() => {
@@ -343,14 +387,25 @@ function TreePane({
     const probe = probeRevision.current;
     let active = true;
     queueMicrotask(() => {
-      if (active && !changesIsOpen()) void probeRepository();
+      if (!active) return;
+      setCheckedRequest(changesRequest);
+      if (!changesIsOpen()) void probeRepository();
     });
     return () => {
       active = false;
       probe.revision++;
     };
-  }, [visible, probeRepository]);
+  }, [visible, probeRepository, changesRequest]);
   const [query, setQuery] = useState("");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterButton = useRef<HTMLButtonElement>(null);
+  const filterField = useRef<HTMLInputElement>(null);
+  const mobile = !!phone || !!screenTab;
+  const toggleFilter = () => {
+    setFilterOpen(!filterOpen);
+    if (filterOpen) setQuery("");
+    else requestAnimationFrame(() => filterField.current?.focus());
+  };
   useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
   const preferences = shell.settings.fileSettings;
   const [hiddenOverride, setHidden] = useState<boolean>();
@@ -417,14 +472,16 @@ function TreePane({
   const syncScroll = () =>
     setScroll((list.current?.scrollTop ?? 0) - (entries.current?.offsetTop ?? 0));
   const [height, setHeight] = useState(600);
-  useEffect(() => {
-    if (tab !== "files") return undefined;
+  // Disconnect before the dock leaves the document during a frame resize.
+  // A parked tree has no height and must keep its last usable row window.
+  useLayoutEffect(() => {
+    if (!visible || tab !== "files") return undefined;
     const element = list.current;
     if (!element) return undefined;
     const observer = new ResizeObserver(() => setHeight(element.clientHeight));
     observer.observe(element);
     return () => observer.disconnect();
-  }, [tab]);
+  }, [tab, visible]);
   const rows = useMemo(
     () => flatten(state.folders, state.open, hidden, query, state.index),
     [state.folders, state.open, hidden, query, state.index],
@@ -433,7 +490,9 @@ function TreePane({
     () => filterLimited(state.index, query, hidden),
     [state.index, query, hidden],
   );
-  const tabbableTab = tab;
+  const tabsShown = repository
+    ? (["files", "changes", "ports"] as const)
+    : (["files", "ports"] as const);
   const root = state.folders.get("");
   const { host, download, viewInTerminal, editorRequest } = projectFileActions(shell, tree);
   useEffect(() => {
@@ -544,7 +603,7 @@ function TreePane({
     }
     pendingLink.current = undefined;
     if (row.entry.kind === "noAccess") {
-      shell.toast("Permission denied. Refresh or Retry the containing folder.");
+      shell.toast("Permission denied. Refresh or Retry the containing folder.", { kind: "error" });
       return;
     }
     if (row.entry.kind === "link") {
@@ -570,6 +629,7 @@ function TreePane({
           if (current())
             shell.toast(
               error instanceof Error ? error.message : "The link target could not be opened.",
+              { kind: "error" },
             );
         })
         .finally(() => {
@@ -609,7 +669,9 @@ function TreePane({
     }
   };
   const notify = (error: unknown) =>
-    shell.toast(error instanceof Error ? error.message : "The action could not finish.");
+    shell.toast(error instanceof Error ? error.message : "The action could not finish.", {
+      kind: "error",
+    });
   const reconnect = async (failedPath: string) => {
     if (!tree.project.host) return;
     const current = tree.captureIntent();
@@ -789,6 +851,7 @@ function TreePane({
         ? focusPath
         : rows[start]?.path;
   const errors = useMemo(() => {
+    if (![...state.folders.values()].some((folder) => folder.state === "failed")) return [];
     const paths = ["", ...rows.map((row) => row.path)];
     return paths.flatMap((failedPath) => {
       const folder = state.folders.get(failedPath);
@@ -804,6 +867,16 @@ function TreePane({
         : listing === "done" && root?.state === "ready"
           ? `Listed just now, ${rows.length} visible`
           : "";
+  const expansionScope = useRef({ hidden, query });
+  useEffect(() => {
+    const previous = expansionScope.current;
+    if (!rootOpen || previous.hidden !== hidden || previous.query !== query) tree.cancelExpansion();
+    expansionScope.current = { hidden, query };
+  }, [tree, rootOpen, hidden, query]);
+  const expandAll = () => {
+    setRootOpen(true);
+    void tree.expandAll(hidden, query ? new Set(rows.map((row) => row.path)) : undefined);
+  };
   const refreshListing = () => {
     const run = ++listingRun.current;
     setListing("running");
@@ -835,15 +908,15 @@ function TreePane({
             }
           }}
         >
-          {(["files", "changes", "ports"] as const).map((t) => (
+          {tabsShown.map((t) => (
             <button
               key={t}
               role="tab"
-              tabIndex={tabbableTab === t ? 0 : -1}
+              data-inspector-tab={t}
+              ref={t === "files" ? filesTab : undefined}
+              tabIndex={tab === t ? 0 : -1}
               aria-selected={tab === t}
               aria-controls={panelId}
-              // Changes always opens, as in the reference: without a
-              // repository it says so in its panel.
               onClick={() => setTab(t)}
             >
               {t.charAt(0).toUpperCase() + t.slice(1)}
@@ -857,17 +930,34 @@ function TreePane({
         aria-label={tab.charAt(0).toUpperCase() + tab.slice(1)}
         className="inspector-panel"
       >
+        {!phone &&
+          !screenTab &&
+          tab === "files" &&
+          changesError &&
+          changesError !== CHECKING_GIT && (
+            <div className="inspector-note">
+              <p role="alert">{changesError}</p>
+              {gitClient && (
+                <Button size="sm" onClick={() => void probeRepository()}>
+                  Retry Git status
+                </Button>
+              )}
+            </div>
+          )}
         {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
           visible && <ProjectPorts shell={shell} tree={tree} scan={portScan} />
         ) : tab === "changes" && gitClient ? (
           visible && (
             <ChangesPanel
+              checkoutContext={JSON.stringify([tree.project.host, tree.context])}
               projectRoot={tree.project.path}
               openPath={openDoc?.path}
               openOnTap={!!phone}
               reveal={(value) => void revealTree(value)}
-              onUnavailable={setChangesError}
+              key={repoRoot}
+              onVerified={verified}
+              onUnavailable={unavailable}
               git={gitClient}
               project={tree.project.id}
               toast={(message) => shell.toast(message)}
@@ -912,19 +1002,24 @@ function TreePane({
               onDragOver={fileActions.dragOver}
               onDrop={(e) => fileActions.drop(e, "")}
             >
-              <label className="inspector-search">
-                <Search />
-                <input
+              {(mobile || filterOpen) && (
+                <TextInput
+                  className="inspector-search"
+                  ref={filterField}
                   aria-label={`Filter files in ${tree.project.name}`}
                   aria-keyshortcuts="ArrowDown"
                   placeholder="Filter files"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape" && query) {
+                    if (e.key === "Escape" && (query || !mobile)) {
                       e.preventDefault();
                       e.stopPropagation();
-                      setQuery("");
+                      if (query) setQuery("");
+                      else {
+                        setFilterOpen(false);
+                        filterButton.current?.focus();
+                      }
                     } else if (e.key === "ArrowDown" && !e.nativeEvent.isComposing) {
                       // Down from the filter goes to the first match, or the focused row.
                       const needle = query.toLowerCase();
@@ -943,19 +1038,27 @@ function TreePane({
                     }
                   }}
                 />
-              </label>
+              )}
               <span className="inspector-tool-row" role="toolbar" aria-label="File tree actions">
+                {!mobile && (
+                  <IconButton
+                    size="sm"
+                    ref={filterButton}
+                    label="Filter files"
+                    aria-expanded={filterOpen}
+                    icon={<Search />}
+                    onClick={toggleFilter}
+                  />
+                )}
                 <IconButton
                   size="sm"
                   label="Refresh"
+                  className="inspector-refresh"
                   data-tip="Refresh listing"
                   icon={<Refresh />}
                   onClick={refreshListing}
                 />
-                {/* One button, as the reference has: Collapse all folds the
-                    tree to its root row; Expand all opens the root and its
-                    top folders. */}
-                {rootOpen ? (
+                {rootOpen || !mobile ? (
                   <IconButton
                     size="sm"
                     label="Collapse all folders"
@@ -972,31 +1075,30 @@ function TreePane({
                     label="Expand all folders"
                     data-tip="Expand all"
                     icon={<ExpandAll />}
-                    onClick={() => {
-                      setRootOpen(true);
-                      for (const row of rows.slice(0, EXPAND_LIMIT)) {
-                        if (row.depth === 0 && row.entry.kind === "dir" && !row.open)
-                          void tree.toggle(row.path);
-                      }
-                    }}
+                    onClick={expandAll}
                   />
                 )}
-                <IconButton
-                  size="sm"
-                  label={hidden ? "Hide hidden files" : "Show hidden files"}
-                  pressed={hidden}
-                  icon={hidden ? <Eye /> : <EyeOff />}
-                  onClick={() => setHidden(!hidden)}
-                />
-                <IconButton
-                  size="sm"
-                  label="Locate opened file"
-                  data-tip="Locate opened file"
-                  icon={<Reveal />}
-                  disabled={!openPath}
-                  reason="No file is open"
-                  onClick={() => openPath && void revealTree(openPath)}
-                />
+                {mobile && (
+                  <>
+                    {" "}
+                    <IconButton
+                      size="sm"
+                      label={hidden ? "Hide hidden files" : "Show hidden files"}
+                      pressed={hidden}
+                      icon={hidden ? <Eye /> : <EyeOff />}
+                      onClick={() => setHidden(!hidden)}
+                    />
+                    <IconButton
+                      size="sm"
+                      label="Locate opened file"
+                      data-tip="Locate opened file"
+                      icon={<Reveal />}
+                      disabled={!openPath}
+                      reason="No file is open"
+                      onClick={() => openPath && void revealTree(openPath)}
+                    />
+                  </>
+                )}
                 <IconButton
                   size="sm"
                   label="Project folder actions"
@@ -1017,6 +1119,17 @@ function TreePane({
               </span>
               <output className="sr-only">{listingStatus}</output>
             </div>
+            {state.expansion === "running" && (
+              <output className="inspector-note">Expanding folders…</output>
+            )}
+            {state.expansion === "partial" && (
+              <div className="inspector-note">
+                <output>Some folders remain closed.</output>{" "}
+                <Button size="sm" onClick={expandAll}>
+                  Continue expanding
+                </Button>
+              </div>
+            )}
             {root?.offline && (
               // The status above announces it; this line shows it.
               <p className="inspector-note" aria-hidden="true">
@@ -1079,7 +1192,7 @@ function TreePane({
                 style={{ height: rowHeight, minHeight: rowHeight }}
                 aria-expanded={rootOpen}
                 aria-controls={`${panelId}-entries`}
-                title={`${host}: ${tree.project.path}`}
+                title={`${host}: ${displayPath(tree.project.path)}`}
                 onFocus={() => setSelected("")}
                 onClick={() => setRootOpen(!rootOpen)}
                 onKeyDown={(e) => {
@@ -1107,9 +1220,9 @@ function TreePane({
                 }}
               >
                 <ChevronRight aria-hidden className={rootOpen ? "open" : undefined} />
-                <FolderOpen aria-hidden />
+                <Folder aria-hidden />
                 <span className="inspector-root-name">{tree.project.name}</span>
-                <span className="inspector-root-path">{tree.project.path}</span>
+                <span className="inspector-root-path">{displayPath(tree.project.path)}</span>
               </button>
               {rootOpen && fileActions.editAnchor === "" && fileActions.editor}
               {rootOpen && !rows.length && root?.state === "ready" && (
@@ -1256,26 +1369,57 @@ function TreePane({
           x={menu.x}
           y={menu.y}
           id={`${panelId}-folder-menu`}
-          head={
-            menu.row ? undefined : (
-              <>
-                <strong>{host}</strong>
-                <span>{tree.project.path}</span>
-              </>
-            )
-          }
           items={
             menu.row
               ? actions(menu.row)
               : [
+                  ...(!mobile
+                    ? [
+                        {
+                          label: "Expand all",
+                          icon: <ExpandAll />,
+                          ...(state.expansion === "running"
+                            ? { reason: "Expansion in progress" }
+                            : root?.state !== "ready"
+                              ? { reason: "The project folder has not been listed" }
+                              : { run: expandAll }),
+                        },
+                        {
+                          label: hidden ? "Hide hidden files" : "Show hidden files",
+                          icon: hidden ? <Eye /> : <EyeOff />,
+                          run: () => setHidden(!hidden),
+                        },
+                        {
+                          label: "Locate opened file",
+                          icon: <Reveal />,
+                          ...(openPath
+                            ? { run: () => void revealTree(openPath) }
+                            : { reason: "No file is open" }),
+                        },
+                        "sep" as const,
+                      ]
+                    : []),
                   ...fileActions.actions(""),
                   "sep",
                   {
                     label: "Copy absolute path",
+                    icon: <Copy />,
                     run: () => {
                       void shell.terminalTools.writeClipboardText(tree.project.path).catch(notify);
                     },
                   },
+                  ...(!mobile
+                    ? [
+                        {
+                          label: "Open in VS Code",
+                          icon: <BrandMark mark={vsCodeMark} />,
+                          reason:
+                            tree.project.host === null
+                              ? "No launcher in this build"
+                              : "Remote launch unavailable",
+                        },
+                      ]
+                    : []),
                 ]
           }
           opener={menu.opener}

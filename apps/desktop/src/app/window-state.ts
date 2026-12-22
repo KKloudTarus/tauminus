@@ -51,6 +51,7 @@ import type { MenuAnchor } from "@/design/Menu.tsx";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { LocalDeviceViewClient } from "@/ipc/device-view.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
+import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import type { CloseImpact } from "@/features/workspace/close-tab.ts";
 import type { PaneId } from "@/features/workspace/layout.ts";
@@ -129,10 +130,7 @@ export interface WindowState {
   frameMode: FrameMode;
   /** Whether the narrow window's tree sheet is open. Never saved. */
   navSheet: boolean;
-  /**
-   * Add host was chosen where the tree is not shown, such as on the rail:
-   * the tree shows until its editor closes. Never saved.
-   */
+  /** The rail or palette opened Add host. Never saved. */
   addingHost: boolean;
   /** The mode that Add host opens in, as `addHost` asked. Never saved. */
   addHostMode: AddHostMode;
@@ -304,6 +302,8 @@ export interface WorkbenchOptions {
   defaultRuntime?: (hostId: string) => "plain" | "tmux";
   zmodem?: ZmodemClient;
   renderer?: RendererPreference;
+  /** Where each terminal's Find searches; a worker per pane without it. */
+  findRunner?: MakeRunner;
   /** New versions; none never looks. */
   updates?: UpdatesClient;
   /** The settings store; without it Settings is unavailable and the appearance stays as it is. */

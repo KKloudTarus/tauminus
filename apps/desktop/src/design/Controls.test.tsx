@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useState } from "react";
-import { afterEach, describe, expect, it } from "vitest";
-import { userEvent } from "vitest/browser";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cdp, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Button, IconButton } from "./Button.tsx";
@@ -35,6 +35,9 @@ function Timed() {
   const toast = useToast();
   return (
     <>
+      <button type="button" onClick={() => toast("Retry sync.", { kind: "error", duration: 500 })}>
+        Timed error
+      </button>
       <button type="button" onClick={() => toast("First", { duration: 500 })}>
         Push first
       </button>
@@ -86,7 +89,17 @@ describe("Switch", () => {
   it("is a switch that Space and Enter toggle", async () => {
     const screen = await render(<Toggle />);
     const sw = screen.getByRole("switch", { name: "Reconnect on start" });
+    expect(sw.element().getBoundingClientRect()).toMatchObject({ width: 38, height: 22 });
+    expect(sw.element().querySelector("span")!.getBoundingClientRect()).toMatchObject({
+      width: 18,
+      height: 18,
+    });
     await expect.element(sw).toHaveAttribute("aria-checked", "false");
+    const track = getComputedStyle(sw.element());
+    expect(track.borderTopColor).toBe(track.backgroundColor);
+    expect(getComputedStyle(sw.element().querySelector("span")!).backgroundColor).not.toBe(
+      track.backgroundColor,
+    );
     html(sw.element()).focus();
     await userEvent.keyboard("{ }");
     await expect.element(sw).toHaveAttribute("aria-checked", "true");
@@ -107,6 +120,34 @@ describe("Switch", () => {
 });
 
 describe("Checkbox and Radio", () => {
+  it("keeps disabled choices out of change handlers for clicks, Space and arrow keys", async () => {
+    const changed: string[] = [];
+    const screen = await render(
+      <form onChange={() => changed.push("form")}>
+        <Checkbox label="Sync" disabled onChange={() => changed.push("box")} />
+        <RadioGroup label="Runtime">
+          <Radio name="runtime" label="Plain" defaultChecked />
+          <Radio name="runtime" label="tmux" disabled onChange={() => changed.push("radio")} />
+        </RadioGroup>
+      </form>,
+    );
+    const box = screen.getByRole("checkbox");
+    const plain = screen.getByRole("radio", { name: "Plain" });
+    const tmux = screen.getByRole("radio", { name: "tmux" });
+    for (const choice of [box, tmux]) {
+      html(choice.element()).click();
+      html(choice.element()).focus();
+      // oxlint-disable-next-line no-await-in-loop -- each input takes focus in turn
+      await userEvent.keyboard("{ }");
+    }
+    html(plain.element()).focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(changed).toEqual([]);
+    await expect.element(box).not.toBeChecked();
+    await expect.element(plain).toBeChecked();
+    await expect.element(tmux).not.toBeChecked();
+  });
+
   it("toggles a checkbox and shows the indeterminate state", async () => {
     const screen = await render(
       <>
@@ -119,6 +160,38 @@ describe("Checkbox and Radio", () => {
     await expect.element(box).toBeChecked();
     const all = html(screen.getByRole("checkbox", { name: "All" }).element());
     expect(all instanceof HTMLInputElement && all.indeterminate).toBe(true);
+    for (const theme of THEMES) {
+      setTheme(theme);
+      for (const control of [box.element(), all]) {
+        const style = getComputedStyle(control);
+        expect(style.width).toBe("18px");
+        const token = theme === "dark" ? "--tm-text" : "--tm-primary";
+        expect(style.getPropertyValue("--tm-check-fill")).toBe(style.getPropertyValue(token));
+      }
+    }
+  });
+
+  it("uses native mixed and unchecked checkboxes in forced colors", async () => {
+    const browser = cdp();
+    await browser.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "forced-colors", value: "active" }],
+    });
+    try {
+      const screen = await render(
+        <>
+          <Checkbox label="Group" indeterminate />
+          <Checkbox label="File" />
+        </>,
+      );
+      for (const name of ["Group", "File"]) {
+        const box = html(screen.getByRole("checkbox", { name }).element());
+        expect(box instanceof HTMLInputElement && box.indeterminate).toBe(name === "Group");
+        expect(getComputedStyle(box).appearance).toBe("auto");
+        expect(getComputedStyle(box, "::after").display).toBe("none");
+      }
+    } finally {
+      await browser.send("Emulation.setEmulatedMedia", { features: [] });
+    }
   });
 
   it("moves a radio group with the arrow keys", async () => {
@@ -142,11 +215,17 @@ describe("Pill", () => {
   it("states the status in text and shows the busy mark with it", async () => {
     const screen = await render(
       <>
-        <Pill tone="ok">Saved</Pill>
+        <Pill tone="ok" tip="Saved locally">
+          Saved
+        </Pill>
         <Pill tone="busy">Saving</Pill>
       </>,
     );
     await expect.element(screen.getByText("Saved")).toBeVisible();
+    const saved = screen.getByText("Saved").element();
+    expect(saved.getAttribute("data-tip")).toBe("Saved locally");
+    expect(saved.getBoundingClientRect().height).toBe(18);
+    expect(getComputedStyle(saved).paddingInlineStart).toBe("6px");
     const busy = screen.getByText("Saving").element();
     expect(busy.querySelector(".tm-spinner")).not.toBeNull();
     expect(busy.querySelector(".tm-spinner")?.getBoundingClientRect().width).toBeLessThanOrEqual(
@@ -155,7 +234,8 @@ describe("Pill", () => {
   });
 });
 
-function Notifier() {
+const noop = () => undefined;
+function Notifier({ undo = noop }: { undo?: () => void }) {
   const toast = useToast();
   return (
     <>
@@ -167,7 +247,7 @@ function Notifier() {
       </button>
       <button
         type="button"
-        onClick={() => toast("Host removed", { action: { label: "Undo", run: () => undefined } })}
+        onClick={() => toast("Host removed", { action: { label: "Undo", run: undo } })}
       >
         Remove
       </button>
@@ -192,13 +272,15 @@ describe("Toast", () => {
   });
 
   it("runs an action and closes", async () => {
+    const undo = vi.fn<() => void>();
     const screen = await render(
       <ToastProvider>
-        <Notifier />
+        <Notifier undo={undo} />
       </ToastProvider>,
     );
     await screen.getByRole("button", { name: "Remove" }).click();
     await screen.getByRole("button", { name: "Undo" }).click();
+    expect(undo).toHaveBeenCalledTimes(1);
     await expect.element(screen.getByText("Host removed")).not.toBeInTheDocument();
   });
 });
@@ -405,6 +487,40 @@ describe("Toast timing", () => {
     await sleep(1800);
     await expect.element(screen.getByText("Held")).toBeVisible();
     await userEvent.hover(screen.getByTestId("away"));
+    await expect.element(screen.getByText("Held")).not.toBeInTheDocument();
+  });
+
+  it("expires only the error with an explicit timeout", async () => {
+    const screen = await render(
+      <ToastProvider>
+        <Notifier />
+        <Timed />
+      </ToastProvider>,
+    );
+    await screen.getByRole("button", { name: "Fail" }).click();
+    await screen.getByRole("button", { name: "Timed error" }).click();
+    await expect.element(screen.getByText("Retry sync.")).toBeVisible();
+    await expect.element(screen.getByText("Retry sync.")).not.toBeInTheDocument();
+    await sleep(4800);
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("Could not connect");
+  });
+
+  it("keeps keyboard focus paused after the pointer leaves", async () => {
+    const screen = await render(
+      <ToastProvider>
+        <Timed />
+      </ToastProvider>,
+    );
+    await screen.getByRole("button", { name: "Push held" }).click();
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    await userEvent.hover(screen.getByText("Held"));
+    html(screen.getByRole("button", { name: "Push long" }).element()).focus();
+    await userEvent.keyboard("{Tab}");
+    await expect.element(dismiss).toHaveFocus();
+    await userEvent.hover(screen.getByTestId("away"));
+    await sleep(1800);
+    await expect.element(dismiss).toHaveFocus();
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
     await expect.element(screen.getByText("Held")).not.toBeInTheDocument();
   });
 

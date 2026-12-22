@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { displayPath } from "@/ipc/file-names.ts";
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
-import { Select } from "@/design/Select.tsx";
+import { HostSelect } from "../hosts/HostSelect.tsx";
 import { cx } from "@/design/cx.ts";
-import { FileIcon } from "@/features/inspector/FileIcon.tsx";
+import { TextInput } from "@/design/Field.tsx";
+import { FileIcon } from "@/design/FileIcon.tsx";
 import {
+  ArrowDown,
   ArrowUp,
   ChevronRight,
   File,
@@ -18,7 +21,7 @@ import {
   Upload,
   Warning,
 } from "@/design/icons.tsx";
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import type { FilesClient, HostView, EntryView, ChangeSpec } from "@/ipc/index.ts";
@@ -49,8 +52,7 @@ function sortEntries(entries: readonly EntryView[], key: Column, asc: boolean) {
  * (`\\?\C:\` reads `C:`, `\\?\UNC\srv\share` reads `\\srv\share`).
  */
 function rootLabel(root: string): string {
-  const unc = /^\\\\[?.]\\UNC\\/u;
-  const clean = unc.test(root) ? "\\\\" + root.replace(unc, "") : root.replace(/^\\\\[?.]\\/u, "");
+  const clean = displayPath(root);
   return /^[A-Za-z]:[\\/]$/u.test(clean)
     ? clean.slice(0, 2)
     : clean.replace(/[\\/]$/u, "") || clean;
@@ -97,13 +99,20 @@ export function FilePane({
   failure: string | undefined;
 }) {
   const { side, which, store } = model;
+  const browsing = model.snapshot.status === "open";
   const [sort, setSort] = useState<{ key: Column; asc: boolean }>({ key: "name", asc: true });
+  const SortArrow = sort.asc ? ArrowUp : ArrowDown;
   const rows = useMemo(() => sortEntries(side.entries, sort.key, sort.asc), [side.entries, sort]);
   const [typed, setTyped] = useState<string>();
   const [edit, setEdit] = useState<FileEdit & { directory: string; originalText: string }>();
   const beginEdit = (action: FileEdit) =>
     setEdit({ ...action, directory: side.path, originalText: action.text });
   if (edit && edit.directory !== side.path) setEdit(undefined);
+  const trail = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    // Reveal the new location without remounting the focused ancestor button.
+    if (side.path && trail.current) trail.current.scrollTop = 0;
+  }, [side.path]);
   const anchor = useRef<string | undefined>(undefined);
   const [active, setActive] = useState<string>();
   const [rowMenu, setRowMenu] = useState(false);
@@ -320,8 +329,17 @@ export function FilePane({
         }
       }}
     >
+      <div className="sftp-endpoint">
+        <span>{name}</span>
+        {model.host && (
+          <span className="sftp-connection" data-connected={browsing || undefined}>
+            {model.connection}
+          </span>
+        )}
+      </div>
       <div className="sftp-bar">
-        <Select
+        <HostSelect
+          context="endpoint"
           aria-label={name + " host"}
           value={model.host}
           options={[
@@ -329,7 +347,8 @@ export function FilePane({
             ...hosts
               .filter((h) => h.protocol !== "telnet")
               .map((h) => {
-                const state = connectionOf(links.get(h.id))?.kind;
+                const state =
+                  h.id === model.host && browsing ? undefined : connectionOf(links.get(h.id))?.kind;
                 return {
                   value: h.id,
                   label: state && state !== "connected" ? `${h.label} (${state})` : h.label,
@@ -342,10 +361,9 @@ export function FilePane({
             setHost(value);
           }}
         />
-        {model.host && <span className="sftp-connection">{model.connection}</span>}
         <button
           type="button"
-          className="tm-icon-btn tm-icon-btn-sm"
+          className="tm-icon-btn"
           aria-label="Parent folder"
           data-tip="Parent folder"
           disabled={!model.ready || !side.parent}
@@ -355,7 +373,7 @@ export function FilePane({
         </button>
         <button
           type="button"
-          className="tm-icon-btn tm-icon-btn-sm"
+          className="tm-icon-btn"
           aria-label="Refresh"
           data-tip="Refresh"
           disabled={!model.ready || !side.path}
@@ -372,26 +390,29 @@ export function FilePane({
             if (typed) go(typed);
           }}
         >
-          <nav className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
-            {crumbs(side.path).map((c, i, all) => (
-              <span key={c.path}>
-                {i > 0 && <ChevronRight aria-hidden="true" />}
-                <button
-                  type="button"
-                  aria-current={i === all.length - 1 ? "location" : undefined}
-                  onClick={() => go(c.path)}
-                >
-                  {c.name}
-                </button>
-              </span>
-            ))}
+          <nav ref={trail} className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
+            <div>
+              {crumbs(side.path).map((c, i, all) => (
+                <span key={c.path}>
+                  {i > 0 && <ChevronRight aria-hidden="true" />}
+                  <button
+                    type="button"
+                    aria-current={i === all.length - 1 ? "location" : undefined}
+                    data-tip={c.name}
+                    onClick={() => go(c.path)}
+                  >
+                    {c.name}
+                  </button>
+                </span>
+              ))}
+            </div>
           </nav>
           {/* Typing a path: hidden until focused, then it takes the crumbs' place. */}
-          <input
+          <TextInput
             className="sftp-path"
             aria-label={name + " path"}
             spellCheck={false}
-            value={typed ?? side.path}
+            value={typed ?? displayPath(side.path)}
             onChange={(e) => setTyped(e.target.value)}
             onBlur={() => setTyped(undefined)}
             onKeyDown={(e) => {
@@ -403,7 +424,7 @@ export function FilePane({
           />
           <button
             type="button"
-            className="tm-icon-btn tm-icon-btn-sm"
+            className="tm-icon-btn"
             aria-label="Type a path"
             data-tip="Type a path"
             onClick={(e) =>
@@ -455,6 +476,7 @@ export function FilePane({
                 <tr>
                   {columns.map((k) => (
                     <th
+                      scope="col"
                       key={k}
                       className={"c-" + k}
                       aria-sort={sort.key === k ? (sort.asc ? "ascending" : "descending") : "none"}
@@ -464,6 +486,7 @@ export function FilePane({
                         onClick={() => setSort({ key: k, asc: sort.key === k ? !sort.asc : true })}
                       >
                         {labels[k]}
+                        {sort.key === k && <SortArrow aria-hidden size={11} className="shrink-0" />}
                       </button>
                     </th>
                   ))}
@@ -529,8 +552,13 @@ export function FilePane({
             )}
           </div>
           <div className="sftp-tools">
+            {!rowMenu && (
+              <span className="sftp-count">
+                {rows.length} {rows.length === 1 ? "item" : "items"}
+              </span>
+            )}
             <button
-              className="tm-icon-btn tm-icon-btn-sm"
+              className="tm-icon-btn"
               type="button"
               aria-label="New folder"
               data-tip="New folder"
@@ -541,7 +569,7 @@ export function FilePane({
             {!compact && (
               <>
                 <button
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   type="button"
                   aria-label="Pick files"
                   data-tip="Copy files from this computer here"
@@ -550,7 +578,7 @@ export function FilePane({
                   <Upload />
                 </button>
                 <button
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   type="button"
                   aria-label="Pick folder"
                   data-tip="Copy a folder from this computer here"
@@ -562,10 +590,9 @@ export function FilePane({
             )}
             {one && (
               <>
-                <span className="sftp-tools-sep" aria-hidden="true" />
                 <button
                   type="button"
-                  className="tm-icon-btn tm-icon-btn-sm"
+                  className="tm-icon-btn"
                   aria-label="Row actions"
                   data-tip={"Actions for " + one.name}
                   aria-expanded={rowMenu}

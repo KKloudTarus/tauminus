@@ -38,6 +38,7 @@ mod links;
 mod migration_notice;
 mod mosh;
 mod notices;
+mod observed_agents;
 mod preflight;
 mod preview;
 mod projects;
@@ -154,6 +155,7 @@ macro_rules! registered_commands {
             hosts::host_set_startup_snippet,
             hosts::host_test,
             hosts::host_login,
+            hosts::host_connection_preview,
             hosts::host_duplicate,
             hosts::host_move,
             hosts::host_delete,
@@ -207,9 +209,8 @@ macro_rules! registered_commands {
             agents::agent_orchestration_revoke,
             agents::agent_orchestration_end_run,
             agents::agent_orchestration_spawn_worker,
-            agents::agent_host_mode,
-            agents::agent_set_host_mode,
-            agents::agent_set_session_mode,
+            agents::policy::agent_host_mode,
+            agents::policy::agent_set_host_mode,
             agents::plain::agent_open_plain::<tauri::Wry>,
             agents::agent_list,
             agents::agent_cancel,
@@ -393,6 +394,7 @@ macro_rules! registered_commands {
             sync::sync_reviews,
             sync::sync_review_accept,
             sync::sync_choose_folder::<tauri::Wry>,
+            settings::settings_fonts,
             settings::settings_list,
             settings::settings_overrides,
             settings::settings_set,
@@ -459,7 +461,13 @@ macro_rules! registered_commands {
 /// Collect the registered commands and their types for the TypeScript bindings.
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
     use tauri_specta::collect_commands;
-    tauri_specta::Builder::<R>::new().commands(registered_commands!(collect_commands))
+    tauri_specta::Builder::<R>::new()
+        .commands(registered_commands!(collect_commands))
+        // The observer's wire types (ADR 0051), ahead of the commands that carry them (#1047).
+        .typ::<observed_agents::ObservedAgentChangeView>()
+        .typ::<observed_agents::ObservedAgentSnapshotView>()
+        .typ::<observed_agents::ObserverCapabilityView>()
+        .typ::<observed_agents::PaneDetectorView>()
 }
 
 /// Build the runtime dispatcher without materializing Specta's export-only type graph.
@@ -1101,10 +1109,16 @@ fn manage_agents<R: tauri::Runtime>(
     #[cfg(test)]
     let sources = test_sources(app, sources);
     let helper = Arc::clone(&sources.helper);
+    let state_store = app
+        .state::<settings::StateDb>()
+        .store
+        .as_ref()
+        .ok()
+        .cloned();
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
         (Some(saved), Some(preflight)) => {
             let inventory: Arc<dyn tauminus_app::ports::AgentInventory> =
-                Arc::new(agents::PreflightInventory(preflight));
+                Arc::new(agents::PreflightInventory(preflight, state_store.clone()));
             app.manage(Arc::clone(&inventory));
             Arc::new(
                 tauminus_agents::TmuxAgentRuntime::new(
@@ -1148,12 +1162,6 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
-    let state_store = app
-        .state::<settings::StateDb>()
-        .store
-        .as_ref()
-        .ok()
-        .cloned();
     app.manage(
         agents::AgentsState::new(agent_sessions, screens, sources)
             .with_consent(consent)
