@@ -249,6 +249,15 @@ fn a_host_without_git_reads_as_missing_and_a_failing_git_does_not() {
         assert!(!is_git_missing(None, missing));
     }
     assert!(!is_git_missing(Some(127), b"sh: 1: hg: not found\n"));
+    // A hook that calls a missing tool names `.git/` in its path.
+    assert!(!is_git_missing(
+        Some(127),
+        b".git/hooks/pre-commit: 2: npx: not found\n"
+    ));
+    assert!(!is_git_missing(
+        Some(127),
+        b"/repo/.git/hooks/pre-commit: line 3: npx: command not found\n"
+    ));
     assert!(!is_git_missing(
         Some(128),
         b"fatal: not a git repository (or any of the parent directories): .git\n"

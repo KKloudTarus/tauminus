@@ -2536,6 +2536,44 @@ async fn commit_falls_back_to_hook_paths_when_git_hook_list_is_unsupported() {
 }
 
 #[tokio::test]
+async fn a_pre_commit_hook_that_cannot_find_a_tool_keeps_its_own_words() {
+    let (exec, git, id, scope) = setup([
+        ("rev-parse", ok(format!("{OLD_HEAD}\n").as_bytes())),
+        ("status", ok(b"1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 a\0")),
+        ("cat-file", ok(MISSING_OPS)),
+        ("status", ok(b"On branch main\n")),
+        ("config", output(1, b"", b"")),
+        ("stripspace", ok(b"change\n")),
+        ("config", output(1, b"", b"")),
+    ]);
+    // Git ran the hook, so its 127 is the hook's, even when the program the
+    // hook missed is `git` on the hook's own PATH.
+    let stderr = b".git/hooks/pre-commit: 3: git: not found\n";
+    exec.replies.lock().unwrap().extend([
+        (
+            "hook",
+            Ok(output(129, b"", b"error: unknown subcommand: `list'\n")),
+        ),
+        (
+            "rev-parse",
+            Ok(ok(
+                b"/repo/.git/hooks/prepare-commit-msg\n/repo/.git/hooks/commit-msg\n",
+            )),
+        ),
+        ("hook", Ok(output(127, b"", stderr))),
+    ]);
+    let Err(GitError::CommandFailed {
+        code,
+        stderr: words,
+    }) = git.commit(&id, &scope, "change").await
+    else {
+        panic!("the hook's failure became another error");
+    };
+    assert_eq!(code, Some(127));
+    assert!(words.contains("pre-commit: 3: git: not found"), "{words}");
+}
+
+#[tokio::test]
 async fn old_git_on_a_saved_host_reports_the_missing_safe_attribute_capability() {
     let (_, git, id, mut scope) = setup([
         ("probe", output(129, b"", b"unknown option")),

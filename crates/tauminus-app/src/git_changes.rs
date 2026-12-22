@@ -3179,7 +3179,7 @@ impl<'a> GitHost<'a> {
         let sign = self.commit_signing().await?;
         self.check_message_hooks().await?;
         self.project.mark_stale();
-        check_write(
+        check_hook(
             &self
                 .write_pinned(
                     &["hook", "run", "--ignore-missing", "pre-commit"],
@@ -6055,6 +6055,18 @@ fn check(output: ExecOutput, accept_one: bool) -> Result<ExecOutput, GitError> {
             stderr: cap_stderr(&output.stderr),
         })
     }
+}
+
+/// A hook's status is the hook's own: Git ran it, so a 127 means the hook
+/// could not find a program, and its stderr says which.
+fn check_hook(output: &ExecOutput) -> Result<(), GitError> {
+    if output.code == Some(0) {
+        return Ok(());
+    }
+    Err(GitError::CommandFailed {
+        code: output.code,
+        stderr: cap_stderr(&output.stderr),
+    })
 }
 
 fn check_write(output: &ExecOutput) -> Result<(), GitError> {

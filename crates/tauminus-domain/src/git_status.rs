@@ -908,11 +908,19 @@ pub fn is_not_a_repository(code: Option<i32>, stderr: &[u8]) -> bool {
 /// find. A `git` that runs and fails never exits 127.
 #[must_use]
 pub fn is_git_missing(code: Option<i32>, stderr: &[u8]) -> bool {
+    // `git` must be the program the shell or `env` could not find, not a
+    // word elsewhere in the line: a hook at `.git/hooks/pre-commit` that
+    // calls a missing `npx` also exits 127 and says "not found".
     code == Some(127)
-        && stderr_contains(stderr, b"git")
-        && [b"no such file or directory".as_slice(), b"not found"]
-            .iter()
-            .any(|message| stderr_contains(stderr, message))
+        && [
+            b"'git': no such file or directory".as_slice(),
+            b": git: no such file or directory",
+            b": git: not found",
+            b" git: command not found",
+            b"command not found: git",
+        ]
+        .iter()
+        .any(|message| stderr_contains(stderr, message))
 }
 
 #[must_use]
