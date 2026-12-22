@@ -534,7 +534,7 @@ Terminal output uses a `Channel<OutputChunk>` that delivers raw `ArrayBuffer`
 bytes ([ADR 0003](adr/0003-workspace-layout.md#typed-ipc-with-tauri-specta)).
 CI checks for retired commands from the AI assistant, external editor,
 ad hoc SSH connection, tmux and Herdr flows
-([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 
 ## State storage
 
@@ -631,7 +631,7 @@ Bounds, with F = 64 KiB the flush size and C = 64 KiB the largest PTY read:
 ### Native session load
 
 This benchmark was removed with the tmux and Herdr runtimes
-([ADR 0051](adr/0051-remove-tmux-and-herdr.md)): its detached records stood for
+([ADR 0052](adr/0052-remove-tmux-and-herdr.md)): its detached records stood for
 sessions Tauminus no longer lists. The method and results stay as history.
 
 The Linux Bench job opens 64 local PTY tabs in the release desktop. Each has
@@ -1034,7 +1034,7 @@ when the user chooses to start with a new terminal. A missing host or folder
 leaves an error in the saved tab. A pane saved with a tmux or Herdr session
 stays as a legacy record: it says that Tauminus no longer attaches to it, offers
 a new terminal on the host and is written back unchanged
-([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 
 App shortcuts avoid keys the shell needs, with one table per platform in
 [ADR 0040](adr/0040-shortcuts-leave-shell-keys.md): Ctrl+Shift on Linux and

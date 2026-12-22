@@ -12,7 +12,7 @@ and this project adheres to
 
 - The tmux and Herdr integrations
   ([#1079](https://github.com/KKloudTarus/tauminus/issues/1079),
-  [ADR 0051](docs/adr/0051-remove-tmux-and-herdr.md)).
+  [ADR 0052](docs/adr/0052-remove-tmux-and-herdr.md)).
   - Tauminus no longer finds, attaches to, creates or installs tmux or Herdr
     sessions. An SSH terminal or remote agent now ends with its connection.
   - Agents can no longer create worktrees or start workers. Task worktrees you

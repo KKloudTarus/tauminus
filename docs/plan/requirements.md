@@ -10,7 +10,7 @@ commit `0ac58f0`.
 - Where the spec and an ADR disagree, the ADR records the decision and the spec is corrected.
 - Part 2 lists the rules every change must respect, with ids such as `H3` and `S1`.
 - "Deferred to #N" marks a requirement, or the named part of one, that is out of release 0.1.0 and tracked by that issue: #807 worker limits, #808 automations, #809 GitHub and Linear workflows, #810 relay, phone and several devices (split on 2026-12-15 into #986 to #991), #811 chat view, Design Mode and the emulator view, #814 the prod guard.
-- [ADR 0051](../adr/0051-remove-tmux-and-herdr.md) removes the tmux and Herdr runtimes. "Withdrawn by ADR 0051" keeps the id and the old text of a requirement that no longer holds. "Deferred until a runtime exists" keeps one that needs a replacement runtime. No id is reused.
+- [ADR 0052](../adr/0052-remove-tmux-and-herdr.md) removes the tmux and Herdr runtimes. "Withdrawn by ADR 0052" keeps the id and the old text of a requirement that no longer holds. "Deferred until a runtime exists" keeps one that needs a replacement runtime. No id is reused.
 
 # Part 1. Spec requirements by section
 
@@ -35,14 +35,14 @@ Fixed structure: **Host → Project → Tab → Pane**.
 - 1-R4 Pane: an area inside a tab attached to its own session or process.
 - 1-R5 Session: a terminal or agent session on a host; lives as long as its process or connection and never outlives them; has a stable identity, a link to a project, its own connection state.
 - 1-R6 Runtime: *Plain terminal* (shell or SSH directly) is the only one. Tauminus manages no tmux or Herdr session.
-- 1-R7 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Discovered session: a tmux or Herdr session already on the host, seen before it is assigned to a project or opened as a tab.
+- 1-R7 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Discovered session: a tmux or Herdr session already on the host, seen before it is assigned to a project or opened as a tab.
 - 1-R8 Worktree: a Git worktree of a project with its own branch and folder, used for one task (section 26).
 - 1-R9 Identity: reusable sign-in data for many hosts.
 - 1-R10 Vault: personal or team resources (hosts, identities, keys, snippets, more) with its own access rights and sync policy.
 - 1-R11 The same repository on two hosts is two projects.
 - 1-R12 Project origin and session kind are separate attributes. A project's origin never decides which tabs it can hold.
 - 1-R13 Session identity = host + the id Tauminus gives the session when it opens it. Renaming creates no copy; opening a tab, a row or a restored layout never reruns a task. A runtime instance and session id saved by an earlier version are kept as a record and never used to attach.
-- 1-R14 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* When a host's runtime is reinstalled, or another runtime answers at the same place, the user is told and old sessions are never merged with new ones.
+- 1-R14 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* When a host's runtime is reinstalled, or another runtime answers at the same place, the user is told and old sessions are never merged with new ones.
 - 1-R15 The agent CLI's conversation reference (`claude --resume`, `codex resume` id) is stored apart, used only to resume that conversation, never as session identity.
 - 1-R16 Every action that runs a command, starts an agent, reads or writes a file or forwards a port has a definite target host and project.
 - 1-R17 Changing context (another project, closing a dialog, collapsing the tree) never closes a session, stops an agent or cancels a transfer.
@@ -151,8 +151,8 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 4.5-R1 Checks OS, architecture, access rights, and what connections and sessions need.
 - 4.5-R2 Shells: finds shells that really exist, their executables, the current login shell. Default shell chosen among valid ones (bash, zsh, fish, pwsh, cmd, custom). Neither bash nor pwsh is assumed. Default is stored per host, applies to new terminals, never changes a running session.
 - 4.5-R3 Agent CLIs: which are installed, executables, versions, whether they run for the connected account. *Installed* is told apart from *signed in and ready* where the CLI allows the check.
-- 4.5-R4 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Runtimes: finds tmux and Herdr, compatible versions, existing sessions. Choices: **Reuse installed**, **Install tmux**, **Install Herdr Core**, **Continue without persistence**. Before confirming, the choice says what survives a lost connection.
-- 4.5-R5 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* An install runs only after the user's explicit action, with progress, a log, and a version check afterwards. Missing permission and errors are reported, with retry, another runtime, or plain SSH as ways forward.
+- 4.5-R4 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Runtimes: finds tmux and Herdr, compatible versions, existing sessions. Choices: **Reuse installed**, **Install tmux**, **Install Herdr Core**, **Continue without persistence**. Before confirming, the choice says what survives a lost connection.
+- 4.5-R5 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* An install runs only after the user's explicit action, with progress, a log, and a version check afterwards. Missing permission and errors are reported, with retry, another runtime, or plain SSH as ways forward.
 - 4.5-R6 Preflight and every background check never install or upgrade anything, change host configuration, or end a session by themselves (25.7). The one change preflight makes is an agent hook entry in the agent's config, only after the user's yes (ADR 0037).
 - 4.5-R7 Preflight can run again at any time. Results go into **one shared inventory** read by the launcher, Settings and session capabilities.
 
@@ -177,8 +177,8 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 5-R2 Name it, change its path, open recent projects, remove it from the workspace. Removing deletes no folder or repository.
 - 5-R3 Finds the Git root and branch. A folder without Git still works; the Inspector opens on **Files**.
 - 5-R4 Origin: Added manually. A project saved as Discovered via Herdr or created in Assign session keeps that record and is shown like one added manually. Nothing found on a host creates a project by itself.
-- 5-R5 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A host loads the Herdr projects that exist on that same host. A project can hold at once: tabs loaded from Herdr, tabs opened fresh in Tauminus, tmux tabs opened in it.
-- 5-R6 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* The project row shows a Herdr marker when the project comes from Herdr and a tmux marker when it holds at least one tmux tab; it can show both.
+- 5-R5 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A host loads the Herdr projects that exist on that same host. A project can hold at once: tabs loaded from Herdr, tabs opened fresh in Tauminus, tmux tabs opened in it.
+- 5-R6 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* The project row shows a Herdr marker when the project comes from Herdr and a tmux marker when it holds at least one tmux tab; it can show both.
 - 5-R7 A project with no tab shows an empty state with its host and path, plus **Open terminal** and **New tab**.
 - 5-R8 A project keeps its path, tabs, panes and services. It runs several terminals and agents at once.
 - 5-R9 Leaving a project and coming back keeps its tabs and the selected tab.
@@ -189,31 +189,31 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 ### 6.1 Inventory (spec:428-436)
 
-- 6.1-R1 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Each host has an inventory: runtimes, versions, tmux and Herdr sessions, last scan.
-- 6.1-R2 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* **Rescan** updates the inventory of a connected host. A failed scan shows its cause and offers a retry; it is never read as "no runtime".
-- 6.1-R3 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Each session records two working directories: the one it started in, and the current one of the foreground process when the OS reports it. Matching uses the start directory or a mapping the user confirmed.
+- 6.1-R1 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Each host has an inventory: runtimes, versions, tmux and Herdr sessions, last scan.
+- 6.1-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* **Rescan** updates the inventory of a connected host. A failed scan shows its cause and offers a retry; it is never read as "no runtime".
+- 6.1-R3 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Each session records two working directories: the one it started in, and the current one of the foreground process when the OS reports it. Matching uses the start directory or a mapping the user confirmed.
 
 ### 6.2 Matching a session to a project (spec:438-451)
 
-- 6.2-R1 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Only within the same host. Never across hosts by project or repository name.
-- 6.2-R2 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Paths are normalised for the host's OS: Windows accepts `/` and `\` and ignores case; Linux is case sensitive. `~` resolves to the host's home.
-- 6.2-R3 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Paths are compared on directory boundaries, never as string prefixes (`/src/app` does not match `/src/app2`). The project with the deepest matching root wins.
-- 6.2-R4 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A match is suggested only when every window of the session points to the same project.
-- 6.2-R5 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* The **Home** project takes no session by default.
-- 6.2-R6 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A mapping the user confirmed is stored and respected across restarts. A later `cd` never moves the session to another project.
+- 6.2-R1 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Only within the same host. Never across hosts by project or repository name.
+- 6.2-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Paths are normalised for the host's OS: Windows accepts `/` and `\` and ignores case; Linux is case sensitive. `~` resolves to the host's home.
+- 6.2-R3 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Paths are compared on directory boundaries, never as string prefixes (`/src/app` does not match `/src/app2`). The project with the deepest matching root wins.
+- 6.2-R4 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A match is suggested only when every window of the session points to the same project.
+- 6.2-R5 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* The **Home** project takes no session by default.
+- 6.2-R6 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A mapping the user confirmed is stored and respected across restarts. A later `cd` never moves the session to another project.
 
 ### 6.3 Unassigned sessions (spec:453-460)
 
-- 6.3-R1 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A session without a working directory, outside every project, or spread across several projects goes into an **Unassigned** group under its host, with the reason. The group holds sessions waiting to be assigned; it is not a fake project.
-- 6.3-R2 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* **Assign session** shows each window and its working directory. The user picks a project on the same host or creates one from a path found.
+- 6.3-R1 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A session without a working directory, outside every project, or spread across several projects goes into an **Unassigned** group under its host, with the reason. The group holds sessions waiting to be assigned; it is not a fake project.
+- 6.3-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* **Assign session** shows each window and its working directory. The user picks a project on the same host or creates one from a path found.
 
 ### 6.4 Session actions (spec:462-480)
 
-- 6.4-R1 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Create, attach, detach, rename, end sessions where the runtime allows. Attaching an identity already open selects its tab instead of opening another.
-- 6.4-R2 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A tmux session with one clear context attaches as a terminal tab with a tmux marker in that project, keeping its window and pane structure where the runtime allows. A session with more windows than fit gets a window switcher in the tab.
+- 6.4-R1 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Create, attach, detach, rename, end sessions where the runtime allows. Attaching an identity already open selects its tab instead of opening another.
+- 6.4-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A tmux session with one clear context attaches as a terminal tab with a tmux marker in that project, keeping its window and pane structure where the runtime allows. A session with more windows than fit gets a window switcher in the tab.
 - 6.4-R3 **Session info**: host, project, session id, connection state, working directory, what a disconnect does to it, and Explain status (2.3).
 - 6.4-R4 A plain terminal records its real lifecycle (tied to its process or connection) and never implies persistence.
-- 6.4-R5 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* Cases to handle: a project from Herdr; tmux matching a project; tmux unassigned or spanning several working directories; a plain terminal in a project; metadata that cannot be read.
+- 6.4-R5 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Cases to handle: a project from Herdr; tmux matching a project; tmux unassigned or spanning several working directories; a plain terminal in a project; metadata that cannot be read.
 - 6.4-R6 The user always knows which host and project a session belongs to. A session is never moved to another project by a guess.
 
 ## 7 Workspace: tabs, panes, navigation (spec:482-573)
@@ -318,7 +318,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 ## 10 Session and app lifecycle (spec:667-722)
 
 - 10-R1 A local shell and an SSH session live as long as their process or connection. No session that Tauminus opens on a host outlives its connection: a remote process left behind is unverified and cannot be attached again.
-- 10-R2 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* After reconnecting, verify the stored runtime instance and session ID before attaching. If either differs or the session is gone, keep the old tab and offer an explicit action to open a new session. If verification fails, keep the cached tab and show the error so the user can retry.
+- 10-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* After reconnecting, verify the stored runtime instance and session ID before attaching. If either differs or the session is gone, keep the old tab and offer an explicit action to open a new session. If verification fails, keep the cached tab and show the error so the user can retry.
 - 10-R3 A session can continue from another device, as rights and the runtime's multi-client support allow. Restoring a layout is separate from checking, attaching or starting processes. Deferred to #987.
 - 10-R4 One user, several devices, one session: one device **controls** (sends input, sets size); the others **watch** until control moves. Deferred to #987.
 - 10-R5 A watching device takes control with **Take control**. Once control transfers, the runtime accepts input and resize only from the new holder. Deferred to #987.
@@ -554,8 +554,8 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 22.3-R4 Host dependencies (choose the host first): the agent CLIs with version, time of the check, install source, compatibility, status as in 2.5.
 - 22.3-R5 A failed check keeps the last known data and differs from "not installed".
 - 22.3-R6 An agent CLI is installed or updated only on request, on the chosen host, through the method that fits the OS and the existing install source; a manual install is never replaced by another mechanism.
-- 22.3-R7 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* With sessions running, the impact is shown and the update can be postponed or continued; the tmux server is never killed and the runtime never restarted by itself.
-- 22.3-R8 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* A runtime that can hand sessions over keeps them through the update. Otherwise the sessions that would be lost are listed first.
+- 22.3-R7 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* With sessions running, the impact is shown and the update can be postponed or continued; the tmux server is never killed and the runtime never restarted by itself.
+- 22.3-R8 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A runtime that can hand sessions over keeps them through the update. Otherwise the sessions that would be lost are listed first.
 - 22.3-R9 A failed check can be retried. An agent CLI with no safe update method shows instructions for a manual update.
 - 22.3-R10 Results go into the same inventory as preflight (4.5).
 - 22.3-R11 Agent CLIs: listed with their status and how they are managed. A direct Update only when a safe update method is known; otherwise **Open instructions** for their install source.
@@ -594,17 +594,17 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 25.5 Losing the network or a permission keeps unsaved data and reports the cause; a failed action is never reported as done.
 - 25.6 Viewing a file or a diff, changing project, closing a preview or a dialog, or collapsing the queue runs no command, changes no data on the host and changes no task's lifecycle.
 - 25.7 Nothing is installed, upgraded or reconfigured on a host, and no session is ended, by itself.
-- 25.8 No agent gains rights by itself. Orchestration (worktrees, fan-out, workers an agent starts, automations) runs only on the user's action or an automation the user set up. Fan-out, workers and worktrees an agent creates are unavailable until a runtime exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)). A worker never gets more rights than the agent that started it. Automations are deferred to #808. An automation always runs supervised and never targets a host the prod guard protects (sections 26, 27, 29). The prod guard clause is deferred to #814.
+- 25.8 No agent gains rights by itself. Orchestration (worktrees, fan-out, workers an agent starts, automations) runs only on the user's action or an automation the user set up. Fan-out, workers and worktrees an agent creates are unavailable until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)). A worker never gets more rights than the agent that started it. Automations are deferred to #808. An automation always runs supervised and never targets a host the prod guard protects (sections 26, 27, 29). The prod guard clause is deferred to #814.
 - 25.9 Every action targets the right host and scope.
 - 25.10 "Not known" is never shown as "stopped", "done" or "succeeded".
 
 ## 26 Worktrees and the task loop (spec:1180-1207)
 
 - 26-R1 A worktree per task, on this computer or on a remote host, with its own branch and folder. The user chooses the agent and the host for each worktree. A project can declare setup commands that run in a new worktree.
-- 26-R2 A worktree is created on the user's action, from New tab, from the palette or from an issue (section 29, deferred to #809). It shows in the tree under its project. *Creation by an agent through the `tauminus` command is deferred until a runtime exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)).*
-- 26-R3 *Deferred until a runtime exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)).* Fan-out: one prompt sent to several agents, each in its own worktree, with a view that compares their results and diffs.
-- 26-R4 *Deferred until a runtime exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)).* The `tauminus` command: an agent can create worktrees and start workers through it. A worker stays on its parent's host and project, never gets more rights than its parent (never full access unless the parent has it). No limit caps how many workers run at once; #807 revisits that.
-- 26-R5 *Deferred until a runtime exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)).* Starting a run with orchestration enabled authorizes it for that run and project, including the project's configured setup commands. The backend verifies each request against the authorized parent session. The grant ends when the run ends or the user revokes it.
+- 26-R2 A worktree is created on the user's action, from New tab, from the palette or from an issue (section 29, deferred to #809). It shows in the tree under its project. *Creation by an agent through the `tauminus` command is deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).*
+- 26-R3 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* Fan-out: one prompt sent to several agents, each in its own worktree, with a view that compares their results and diffs.
+- 26-R4 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* The `tauminus` command: an agent can create worktrees and start workers through it. A worker stays on its parent's host and project, never gets more rights than its parent (never full access unless the parent has it). No limit caps how many workers run at once; #807 revisits that.
+- 26-R5 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* Starting a run with orchestration enabled authorizes it for that run and project, including the project's configured setup commands. The backend verifies each request against the authorized parent session. The grant ends when the run ends or the user revokes it.
 - 26-R6 Review loop: the diff of a worktree (section 12), line notes sent back to the agent, a drafted commit message and pull request from the diff, failing checks and review comments sent back to the agent (section 29). Sending failing checks and review comments is deferred to #809.
 - 26-R7 An agent run can be replayed from its recording, with its tool calls on the timeline (section 16).
 - 26-R8 Removing a worktree asks first and states whether its branch and changes are kept.
@@ -685,7 +685,7 @@ Each rule lists its source. Treat these as acceptance criteria on every issue.
 - S1 Changing context (project, dialog, tree collapse, Host tools, queue, preview) never closes a session, stops an agent, cancels a transfer or stops a tunnel (1, 7.4, 13.2, 14.2, 21, 25.6).
 - S2 Viewing a file or a diff runs no command and changes nothing on the host (12, 25.6).
 - S3 Session identity is host + the id Tauminus gives the session. Going to a session never duplicates a process; restoring never starts another agent and never reruns a task; sessions are never merged (1, 7.5, 9.1, 9.2).
-- S4 *Withdrawn by [ADR 0051](../adr/0051-remove-tmux-and-herdr.md).* After reconnect, verify runtime instance and session ID before attaching; on mismatch keep the old tab and offer an explicit new session (10, ADR 0017 amendment).
+- S4 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* After reconnect, verify runtime instance and session ID before attaching; on mismatch keep the old tab and offer an explicit new session (10, ADR 0017 amendment).
 - S5 A command that may already have changed the host is never sent again by itself (4.6). A refused agent call is not replayed on reconnect (27).
 - S6 Every "lost" case keeps layout, tabs and metadata (10). A tab whose folder is gone stays in place with an error (3, 10).
 - S7 Reconnecting never changes the selected host, tab or pane (4.6). Input is locked in a pane showing old data (4.6).
@@ -724,7 +724,7 @@ Issue #815 takes the prod guard out of the first release, and #814 brings it bac
 
 ## 2.6 Agents and input
 
-- A1 No agent gains rights by itself. Orchestration runs only on the user's action or an automation the user set up, and what needs a runtime is unavailable until one exists ([ADR 0051](../adr/0051-remove-tmux-and-herdr.md)). A worker never gets more rights than its parent (25.8, 26).
+- A1 No agent gains rights by itself. Orchestration runs only on the user's action or an automation the user set up, and what needs a runtime is unavailable until one exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)). A worker never gets more rights than its parent (25.8, 26).
 - A2 No automatic input goes into a session in Needs input without a confirmation for that session. Re-check status at the point of sending; skip Unknown or cached and report why (9.1, 15, ADR 0038). Idle does not authorise sending (2.1).
 - A3 Full access applies to This computer only; saved hosts run agents supervised (ADR 0038 amendment). It is granted only in a native dialog naming the host; the webview cannot grant it; mode is per device and never synced (27).
 - A4 Agent sessions get no agent forwarding, no password fill, no vault secret in the environment (27).

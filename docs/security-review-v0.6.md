@@ -1,6 +1,6 @@
 # Security review for v0.6
 
-> History: the tmux and Herdr parts below no longer apply. See [ADR 0051](adr/0051-remove-tmux-and-herdr.md).
+> History: the tmux and Herdr parts below no longer apply. See [ADR 0052](adr/0052-remove-tmux-and-herdr.md).
 
 This review used the earlier v0.6 label for the rebuild, which shipped as release 0.1.0 on 2026-12-13. Its baseline `0df817d7` and its reviewed revision `41ec699f` are both ancestors of the v0.1.0 tag; changes after them are not reviewed here.
 

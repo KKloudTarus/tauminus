@@ -76,7 +76,7 @@ Full access is available on This computer only, after you confirm it in a
 system dialog.
 
 A host needs no session manager. Tauminus does not find, attach to or install tmux
-or Herdr ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)). An SSH terminal or
+or Herdr ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)). An SSH terminal or
 remote agent ends with its connection. To keep work running, start tmux yourself
 in a terminal and use `tmux attach` after you reconnect.
 

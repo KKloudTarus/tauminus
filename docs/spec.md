@@ -23,7 +23,7 @@ and the [ADRs](adr/), and the schedule in [roadmap.md](roadmap.md).
   #808 automations, #809 GitHub and Linear workflows, #810 relay, phone and
   several devices, #811 chat view, Design Mode and the emulator view, #814 the
   prod guard.
-- Tauminus manages no tmux or Herdr session ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+- Tauminus manages no tmux or Herdr session ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
   A passage marked "withdrawn" no longer holds. One marked "deferred until a
   runtime exists" needs a replacement runtime, which does not exist yet.
 
@@ -211,7 +211,7 @@ Sources, in order of precedence:
 ### 2.4 Host status
 
 A host has two independent axes ([ADR 0036](adr/0036-agent-workspace.md)). The
-third, the runtime on the host, is withdrawn ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+third, the runtime on the host, is withdrawn ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 
 | Axis | Values |
 |---|---|
@@ -377,7 +377,7 @@ permission, unsupported platform. Each class has its own message and action.
   and whether they run for the connected account. *Installed* is told apart
   from *signed in and ready* where the CLI allows the check.
 - Finding, choosing and installing tmux or Herdr is withdrawn
-  ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)). Preflight looks for neither.
+  ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)). Preflight looks for neither.
 - Preflight and every background check never install or upgrade anything,
   change a host's configuration or end an existing session by themselves
   (25.7). The one change preflight makes is an agent hook entry in the agent's
@@ -429,7 +429,7 @@ permission, unsupported platform. Each class has its own message and action.
   Inspector opens on **Files**.
 - Origin: **Added manually**. Nothing found on a host creates a project by
   itself. Loading Herdr projects, **Assign session** and the tmux and Herdr
-  markers are withdrawn ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)); a
+  markers are withdrawn ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)); a
   project saved with one of those origins is shown like one added manually.
 - A project with no tab shows an empty state with its host and path, and
   **Open terminal** and **New tab**.
@@ -442,7 +442,7 @@ permission, unsupported platform. Each class has its own message and action.
 
 ## 6 Session discovery (tmux and Herdr)
 
-Withdrawn by [ADR 0051](adr/0051-remove-tmux-and-herdr.md): the inventory of
+Withdrawn by [ADR 0052](adr/0052-remove-tmux-and-herdr.md): the inventory of
 sessions and **Rescan** (6.1), matching a session to a project (6.2), and
 **Unassigned** and **Assign session** (6.3). Tauminus looks for no session on a
 host and shows none that it did not open.
@@ -743,7 +743,7 @@ rebound.
   reported location, and **Copy path** copies that location. Unsent multiline
   diff notes stay saved. This rule from
   [ADR 0044](adr/0044-runtimes-and-herdr.md) stays in force
-  ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+  ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 - Opening a terminal and **Resume conversation** are separate actions. A session
   that ended is never attached again.
 - When the terminal session is gone but the agent's own reference remains,
@@ -816,7 +816,7 @@ rebound.
 - A local shell and an SSH session live as long as their process or connection.
   No SSH terminal or remote agent that Tauminus opens outlives its connection.
   A remote process that stays behind is unverified and cannot be attached
-  again ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+  again ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 - After a lost link a terminal pane keeps its screen, says that the connection
   was lost, and connects to a new shell when the host is back. An agent is
   never started again by itself.
@@ -1479,7 +1479,7 @@ actions**; there is no "Update all".
 8. No agent gains rights by itself. Orchestration (worktrees, fan-out, workers
    an agent starts, automations) runs only on the user's action or an
    automation the user set up. Fan-out, workers and worktrees an agent creates
-   are deferred until a runtime exists ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+   are deferred until a runtime exists ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
    A worker never gets more rights than the agent
    that started it, and an automation always enforces mandatory safeguards (sections 26,
    27, 29). Automations are deferred to #808. The clause that it never
@@ -1500,7 +1500,7 @@ actions**; there is no "Update all".
 - A worktree is created on the user's action, from New tab, from the palette or
   from an issue (section 29, deferred to #809). It shows in the tree under its
   project.
-- **Deferred until a runtime exists** ([ADR 0051](adr/0051-remove-tmux-and-herdr.md)).
+- **Deferred until a runtime exists** ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
   None of this works today, and the launcher does not offer it:
   - **Fan-out:** one prompt sent to several agents, each in its own worktree,
     with a view that compares their results and diffs.
