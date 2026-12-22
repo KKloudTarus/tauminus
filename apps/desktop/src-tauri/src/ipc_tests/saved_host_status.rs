@@ -108,7 +108,8 @@ fn saved_host_views_hide_stale_paths() {
             version: Some("2.1.5".into()),
             failed: None,
             checked_ms: 41,
-            path: None,
+            path: Some("/usr/bin/claude".into()),
+            package: Some("@anthropic-ai/claude-code".into()),
         },
     );
     tauri::async_runtime::block_on(cache.put(&host, &fresh, 41)).unwrap();

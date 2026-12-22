@@ -4,16 +4,17 @@
 //! How each agent CLI of a host was installed, read without running it.
 //!
 //! The read is one fixed script with no host-supplied text. It changes nothing: it finds each CLI
-//! on the account's `PATH`, follows its links to the file and names the layout that file is in.
+//! on the account's `PATH`, follows its links to the file and names that file.
 //! Its output is a closed set of tab-separated records; a line that is not one of them fails the
 //! whole read.
 
 use crate::host_access::{ENV_LAUNCHER, SH_LAUNCHER};
 use std::collections::BTreeMap;
+use tauminus_domain::agent_product::{AgentProduct, Key};
 
 /// Output of the read, in bytes. A longer answer is a failed read.
 pub(super) const FACTS_CAP: usize = 64 * 1024;
-/// Records one read may hold: three for each CLI, and one for the bootstrap.
+/// Records one read may hold: two for each CLI, and one for the bootstrap.
 const MAX_LINES: usize = 16;
 
 /// The first statements of the script: a fixed `PATH`, nothing a shell reads at start, no alias,
@@ -131,7 +132,7 @@ bootstrap_ok() {
 }
 "#;
 
-const AGENTS_SH: &str = r#"# The login's PATH is only data. Resolve the executable into a known layout without starting it.
+const AGENTS_SH: &str = r#"# The login's PATH is only data. Resolve the executable to its file without starting it.
 for agent in claude codex opencode gemini; do
   rest=$OLDPATH
   while :; do
@@ -142,17 +143,12 @@ for agent in claude codex opencode gemini; do
       if [ -f "$p" ] && [ -x "$p" ]; then
         case "$p" in *[[:space:][:cntrl:]]*) break;; esac
         if resolve "$p"; then
-          # Read to its file: what follows names its layout, or that none is known.
+          # Read to its file. The checker names its layout from the target, by the same rule
+          # the update advice follows, so the script holds no list of layouts of its own.
           rec inspected "$agent" "$p"
           # A target the record cannot hold (a tab, a newline) is left out: the CLI then goes
-          # uncompared, and the other records stay readable.
+          # uncompared and unlabelled, and the other records stay readable.
           case $RES in *[[:cntrl:]]*) ;; *) rec target "$agent" "$RES";; esac
-          case "$RES" in
-            # A store's own copy first: a Node package it wraps follows the store, not npm.
-            /nix/store/*) rec "$agent" "$p" 'Nix store';;
-            /opt/homebrew/Cellar/*|/usr/local/Cellar/*|/home/linuxbrew/.linuxbrew/Cellar/*) rec "$agent" "$p" 'Homebrew Cellar';;
-            */node_modules/@openai/codex/bin/codex.js|*/node_modules/@anthropic-ai/claude-code/cli.js|*/node_modules/@google/gemini-cli/dist/index.js|*/node_modules/opencode-ai/bin/opencode) rec "$agent" "$p" 'Node package';;
-          esac
         fi
         break
       fi;;
@@ -208,7 +204,8 @@ fi
 
 #[derive(Debug, Default)]
 pub(super) struct HostFacts {
-    /// The copy and the layout of each CLI whose layout is known.
+    /// The layout of each inspected copy whose target was kept and is known
+    /// ([`agent_layout`]), with the path of that copy.
     pub(super) agent_sources: BTreeMap<String, (String, String)>,
     /// The agent CLIs whose copy the read resolved to its file, with the path of that copy.
     /// A CLI missing here was skipped (a space in its path, a link that would not resolve)
@@ -220,6 +217,63 @@ pub(super) struct HostFacts {
     /// The programs the read itself used were not all found at their fixed locations and closed to
     /// others: the read says nothing else.
     pub(super) bootstrap_bad: bool,
+}
+
+/// Whether `name` is an agent CLI the read looks for: one of the catalog's probe groups.
+fn agent_cli(name: &str) -> bool {
+    AgentProduct::from_key(Key::ProbeGroup, name).is_some()
+}
+
+/// The layout shown as an agent CLI's source.
+pub(super) const NODE_PACKAGE: &str = "Node package";
+pub(super) const NIX_STORE: &str = "Nix store";
+pub(super) const HOMEBREW_CELLAR: &str = "Homebrew Cellar";
+
+/// How the copy of `product` whose link led to `target` is managed: the one rule behind
+/// both the source its row shows and whether its update advice compares it with npm.
+///
+/// A copy inside the Nix store, or in a Homebrew keg under any prefix (Linuxbrew's older
+/// `~/.linuxbrew`, a custom one), follows its store even where it wraps a Node package.
+/// Node's own keg (`Cellar/node/...`, `Cellar/node@22/...`) is the exception: a package
+/// npm installed there is still npm's. Any other copy is a Node package only when the
+/// file its link led to is one of the product's npm entry points in the catalog. A native
+/// installer's copy, or a file the catalog does not name, has no known layout.
+pub(super) fn agent_layout(product: AgentProduct, target: &str) -> Option<&'static str> {
+    if target.starts_with("/nix/store/") {
+        return Some(NIX_STORE);
+    }
+    let mut parts = target.split('/');
+    while let Some(part) = parts.next() {
+        if part == "Cellar"
+            && let Some(keg) = parts.next()
+            && !keg.is_empty()
+            && keg != "node"
+            && !keg.starts_with("node@")
+        {
+            return Some(HOMEBREW_CELLAR);
+        }
+    }
+    matches!(
+        tauminus_domain::agent_release::npm_source_at(product, target),
+        tauminus_domain::agent_product::Fact::Known(_)
+    )
+    .then_some(NODE_PACKAGE)
+}
+
+/// The layout of each inspected copy whose target the read kept, by [`agent_layout`],
+/// keyed by CLI with the path of that copy. A copy with no known layout is left out.
+fn agent_layouts(
+    inspected: &BTreeMap<String, String>,
+    targets: &BTreeMap<String, String>,
+) -> BTreeMap<String, (String, String)> {
+    inspected
+        .iter()
+        .filter_map(|(cli, path)| {
+            let product = AgentProduct::from_key(Key::ProbeGroup, cli)?;
+            let layout = agent_layout(product, targets.get(cli)?)?;
+            Some((cli.clone(), (path.clone(), layout.to_owned())))
+        })
+        .collect()
 }
 
 /// Characters that reorder, hide or fake text: bidirectional controls, zero-width and invisible
@@ -260,26 +314,17 @@ impl HostFacts {
     /// Takes one record. A path [`found_path`] refuses leaves its CLI without that record; it
     /// never costs the rest of the read.
     fn take(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
-        let known = |cli| matches!(cli, "claude" | "codex" | "opencode" | "gemini");
         let repeated = match kind {
             "bootstrap" if a == "bad" && b.is_empty() => {
                 self.bootstrap_bad = true;
                 false
             }
-            "inspected" if known(a) => found_path(b)
+            "inspected" if agent_cli(a) => found_path(b)
                 .and_then(|path| self.agent_inspected.insert(a.to_owned(), path))
                 .is_some(),
-            "target" if known(a) => found_path(b)
+            "target" if agent_cli(a) => found_path(b)
                 .and_then(|path| self.agent_targets.insert(a.to_owned(), path))
                 .is_some(),
-            cli if known(cli) && matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") => {
-                found_path(a)
-                    .and_then(|path| {
-                        self.agent_sources
-                            .insert(cli.to_owned(), (path, b.to_owned()))
-                    })
-                    .is_some()
-            }
             _ => return None,
         };
         (!repeated).then_some(())
@@ -310,19 +355,12 @@ fn framed<'a>(text: &'a str, token: &str) -> Option<impl Iterator<Item = &'a str
 /// except a record of an agent CLI (its path or link target on a file system that
 /// allows any bytes): that line is left out, and its CLI just goes without it.
 fn readable(bytes: &[u8]) -> Option<String> {
-    const OPTIONAL: [&[u8]; 6] = [
-        b"inspected\t",
-        b"target\t",
-        b"claude\t",
-        b"codex\t",
-        b"opencode\t",
-        b"gemini\t",
-    ];
+    let optional = |line: &[u8]| line.starts_with(b"inspected\t") || line.starts_with(b"target\t");
     let mut text = String::with_capacity(bytes.len());
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         match std::str::from_utf8(line) {
             Ok(line) => text.push_str(line),
-            Err(_) if OPTIONAL.iter().any(|kind| line.starts_with(kind)) => {}
+            Err(_) if optional(line) => {}
             Err(_) => return None,
         }
     }
@@ -347,6 +385,7 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         };
         facts.take(kind, a, b)?;
     }
+    facts.agent_sources = agent_layouts(&facts.agent_inspected, &facts.agent_targets);
     Some(facts)
 }
 
@@ -402,14 +441,19 @@ mod tests {
     #[test]
     fn a_well_formed_read_parses() {
         let facts = parse(
-            "inspected\tcodex\t/usr/local/bin/codex\ntarget\tcodex\t/opt/codex.js\n\
-             codex\t/usr/local/bin/codex\tNode package\ninspected\tclaude\t/usr/bin/claude\n",
+            "inspected\tcodex\t/usr/local/bin/codex\n\
+             target\tcodex\t/usr/lib/node_modules/@openai/codex/bin/codex.js\n\
+             inspected\tclaude\t/usr/bin/claude\n",
         )
         .unwrap();
         assert!(!facts.bootstrap_bad);
         assert_eq!(facts.agent_inspected["codex"], "/usr/local/bin/codex");
         assert_eq!(facts.agent_inspected["claude"], "/usr/bin/claude");
-        assert_eq!(facts.agent_targets["codex"], "/opt/codex.js");
+        assert_eq!(
+            facts.agent_targets["codex"],
+            "/usr/lib/node_modules/@openai/codex/bin/codex.js"
+        );
+        assert!(!facts.agent_sources.contains_key("claude"));
         assert_eq!(
             facts.agent_sources["codex"],
             ("/usr/local/bin/codex".to_owned(), "Node package".to_owned())
@@ -422,9 +466,10 @@ mod tests {
         let one = "inspected\tcodex\t/usr/bin/codex\n";
         for case in [
             "extra\tx\ty\n".to_owned(),
-            "codex\t/usr/bin/codex\n".to_owned(),
-            "codex\t/usr/bin/codex\tNode package\tmore\n".to_owned(),
-            "codex\t/usr/bin/codex\tmaybe\n".to_owned(),
+            "inspected\tcodex\n".to_owned(),
+            "inspected\tcodex\t/usr/bin/codex\tmore\n".to_owned(),
+            // The layout is worked out here: a read that names one is refused.
+            "codex\t/usr/bin/codex\tNode package\n".to_owned(),
             "inspected\tevil\t/usr/bin/evil\n".to_owned(),
             "bootstrap\tgood\t\n".to_owned(),
             format!("{one}{one}"),
@@ -448,7 +493,7 @@ mod tests {
             &format!("/{}", "a".repeat(512)),
         ] {
             let facts = parse(&format!(
-                "inspected\tcodex\t{odd}\ncodex\t{odd}\tNode package\ninspected\tclaude\t/usr/bin/claude\n"
+                "inspected\tcodex\t{odd}\ntarget\tcodex\t{odd}\ninspected\tclaude\t/usr/bin/claude\n"
             ))
             .unwrap();
             assert!(!facts.agent_inspected.contains_key("codex"), "{odd:?}");
@@ -463,12 +508,11 @@ mod tests {
         let mut bytes = b"tauminus-begin \n".to_vec();
         bytes.extend_from_slice(b"inspected\tclaude\t/usr/local/bin/claude\n");
         bytes.extend_from_slice(b"target\tclaude\t/opt/caf\xe9/claude\n");
-        bytes.extend_from_slice(b"codex\t/opt/x\xe9/codex\tNode package\n");
         bytes.extend_from_slice(b"tauminus-end \n");
         let facts = super::parse(&bytes, "").expect("the other records are still read");
         assert_eq!(facts.agent_inspected["claude"], "/usr/local/bin/claude");
         assert!(!facts.agent_targets.contains_key("claude"));
-        assert!(!facts.agent_sources.contains_key("codex"));
+        assert!(!facts.agent_sources.contains_key("claude"));
     }
 
     #[test]
@@ -581,17 +625,22 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
     }
 
-    /// The layout the read names for an agent CLI at the resolved path `res`, by the script's
-    /// own `case`, run alone.
-    #[cfg(unix)]
-    fn layout_of(res: &str) -> String {
-        let start = AGENTS_SH.find("          case \"$RES\" in").unwrap();
-        let end = start + AGENTS_SH[start..].find("          esac").unwrap() + 14;
-        let script = format!(
-            "rec() {{ printf '%s' \"$3\"; }}\nagent=gemini\np=/usr/local/bin/gemini\nRES='{res}'\n{}\n",
-            &AGENTS_SH[start..end]
-        );
-        Sandbox::new("agent-layout").run(&script)
+    /// A catalog product the host check probes is looked for by the facts read too.
+    #[test]
+    fn the_read_looks_for_every_probed_agent_cli() {
+        let line = AGENTS_SH
+            .lines()
+            .find(|line| line.starts_with("for agent in "))
+            .unwrap();
+        let listed: Vec<_> = line
+            .trim_start_matches("for agent in ")
+            .trim_end_matches("; do")
+            .split(' ')
+            .collect();
+        let probed: Vec<_> = tauminus_domain::agent_release::probed_clis()
+            .map(|(_, cli)| cli)
+            .collect();
+        assert_eq!(listed, probed);
     }
 
     #[cfg(unix)]
@@ -613,28 +662,74 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_store_wrapped_node_cli_is_classed_by_its_store_not_by_npm() {
+    fn a_copy_s_layout_follows_its_store_before_its_npm_entry_point() {
+        use tauminus_domain::agent_product::AgentProduct::{ClaudeCode, GeminiCli, OpenCode};
         let node = "lib/node_modules/@google/gemini-cli/dist/index.js";
-        for (res, layout) in [
+        for (product, target, layout) in [
             (
+                GeminiCli,
                 format!("/opt/homebrew/Cellar/gemini-cli/0.73.0/libexec/{node}"),
-                "Homebrew Cellar",
+                Some(HOMEBREW_CELLAR),
             ),
             (
+                GeminiCli,
                 format!("/home/linuxbrew/.linuxbrew/Cellar/gemini-cli/1/libexec/{node}"),
-                "Homebrew Cellar",
+                Some(HOMEBREW_CELLAR),
+            ),
+            // A keg under a prefix the script never listed is still Homebrew's.
+            (
+                GeminiCli,
+                format!("/home/me/.linuxbrew/Cellar/gemini-cli/0.35.3/libexec/{node}"),
+                Some(HOMEBREW_CELLAR),
             ),
             (
+                GeminiCli,
                 format!("/nix/store/abc-gemini-cli-0.73.0/{node}"),
-                "Nix store",
+                Some(NIX_STORE),
             ),
-            (format!("/usr/{node}"), "Node package"),
-            (format!("/opt/homebrew/{node}"), "Node package"),
-            ("/opt/homebrew/Caskroom/gemini/1/gemini".to_owned(), ""),
+            (GeminiCli, format!("/usr/{node}"), Some(NODE_PACKAGE)),
+            (
+                GeminiCli,
+                format!("/opt/homebrew/{node}"),
+                Some(NODE_PACKAGE),
+            ),
+            // npm installed into Node's own keg: npm's, not a formula's.
+            (
+                GeminiCli,
+                format!("/usr/local/Cellar/node@22/22.1.0/{node}"),
+                Some(NODE_PACKAGE),
+            ),
+            // The entry points of the current npm releases, from the catalog.
+            (
+                GeminiCli,
+                "/usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js".to_owned(),
+                Some(NODE_PACKAGE),
+            ),
+            (
+                ClaudeCode,
+                "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe".to_owned(),
+                Some(NODE_PACKAGE),
+            ),
+            (
+                OpenCode,
+                "/usr/lib/node_modules/opencode-ai/bin/opencode.exe".to_owned(),
+                Some(NODE_PACKAGE),
+            ),
+            // Another product's package, a native install, a cask: no known layout.
+            (ClaudeCode, format!("/usr/{node}"), None),
+            (
+                ClaudeCode,
+                "/home/me/.local/share/claude/versions/2.1.4".to_owned(),
+                None,
+            ),
+            (
+                GeminiCli,
+                "/opt/homebrew/Caskroom/gemini/1/gemini".to_owned(),
+                None,
+            ),
         ] {
-            assert_eq!(layout_of(&res), layout, "{res}");
+            assert_eq!(agent_layout(product, &target), layout, "{target}");
         }
     }
 
