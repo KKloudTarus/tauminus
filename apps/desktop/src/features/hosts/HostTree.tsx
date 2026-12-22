@@ -1172,8 +1172,8 @@ function Chevron({ open }: { open: boolean }) {
 /**
  * A host's operating system mark (spec 7.4): This computer's from the
  * platform the app runs on, a saved host's from its last preflight check.
- * A system without a mark keeps the generic icon: the server for a saved
- * host, the Linux mark for This computer.
+ * Any Linux shows the Linux mark when its distribution has none; a host
+ * never checked keeps the generic server icon.
  */
 export function OsMark({
   host,
@@ -1195,7 +1195,8 @@ export function OsMark({
     id === null ? undefined : systems?.system(id),
   );
   const os = id === null ? localOs : checked;
-  const mark = osMark(os);
+  // A Linux without its own distribution mark still shows Linux's.
+  const mark = osMark(os) ?? (os && /\blinux\b/iu.test(os) ? linuxMark : undefined);
   if (mark) {
     return (
       <span
