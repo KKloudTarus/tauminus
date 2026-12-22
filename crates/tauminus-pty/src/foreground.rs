@@ -48,8 +48,36 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Foreground {
     let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
         return Foreground::Running;
     };
+    classify_executable(&exe, || std::fs::File::open(dir.join("cmdline")).ok())
+}
+
+/// Classifies a process by its resolved executable path. Claude Code's own
+/// installer runs a binary named after its version, reached through a
+/// `claude` symlink, so the name alone would miss it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn classify_executable<R: Read>(exe: &Path, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
+    if native_claude(exe) {
+        return Foreground::Agent(ForegroundAgent::ClaudeCode);
+    }
     let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    classify(name, || std::fs::File::open(dir.join("cmdline")).ok())
+    classify(name, cmdline)
+}
+
+/// `~/.local/share/claude/versions/<version>`, where the native installer
+/// keeps each release.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn native_claude(exe: &Path) -> bool {
+    let version = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut parts = version.split('.');
+    let numeric = parts
+        .by_ref()
+        .take(3)
+        .filter(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()));
+    numeric.count() == 3
+        && parts.next().is_none()
+        && exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with(".local/share/claude/versions"))
 }
 
 /// Only a supported interpreter may use its first script argument to identify an agent.
@@ -260,6 +288,33 @@ mod tests {
                     panic!("unexpected cmdline read")
                 }),
                 Foreground::Running
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_installers_versioned_binary_is_claude_code() {
+        let claude = Foreground::Agent(ForegroundAgent::ClaudeCode);
+        let none = || -> Option<&[u8]> { panic!("unexpected cmdline read") };
+        for exe in [
+            "/Users/test/.local/share/claude/versions/2.1.354",
+            "/home/test/.local/share/claude/versions/10.0.1",
+            "/usr/local/bin/claude",
+        ] {
+            assert_eq!(classify_executable(Path::new(exe), none), claude, "{exe}");
+        }
+        for exe in [
+            "/Users/test/.local/share/claude/versions/2.1",
+            "/Users/test/.local/share/claude/versions/2.1.354.bak",
+            "/Users/test/.local/share/claude/versions/2.1.x",
+            "/Users/test/.local/share/other/versions/2.1.354",
+            "/Users/test/claude/versions/2.1.354",
+            "/opt/bin/2.1.354",
+        ] {
+            assert_eq!(
+                classify_executable(Path::new(exe), none),
+                Foreground::Running,
+                "{exe}"
             );
         }
     }

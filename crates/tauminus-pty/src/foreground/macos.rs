@@ -51,11 +51,8 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>, tty: Option<&Pat
     let Some(exe) = executable(pid) else {
         return Foreground::Running;
     };
-    let name = Path::new(&exe)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let found = super::classify(name, || arguments(pid).map(std::io::Cursor::new));
+    let found =
+        super::classify_executable(Path::new(&exe), || arguments(pid).map(std::io::Cursor::new));
     // The pid may have been reused, or the process may have run another
     // program, while its path and arguments were read.
     if member(pid) == Some(before) {
