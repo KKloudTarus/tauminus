@@ -681,8 +681,9 @@ fn install_key(found: &PathMatch, family: OsFamily) -> String {
 }
 
 /// A path as the check compares it: on Windows with `/` and in lower case,
-/// as its file systems compare names, and on both with repeated separators collapsed, as a shell that joins a
-/// `PATH` entry ending in `/` with a name spells it (`/bin//claude`).
+/// as its file systems compare names, and on both with repeated separators
+/// collapsed, as a shell that joins a `PATH` entry ending in `/` with a name
+/// spells it (`/bin//claude`).
 fn normal(path: &str, family: OsFamily) -> String {
     let path = match family {
         OsFamily::Windows => path.replace('\\', "/").to_lowercase(),
