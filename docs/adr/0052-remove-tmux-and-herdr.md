@@ -35,10 +35,10 @@ program or file there. The host helper of
 what Tauminus no longer uses is ignored or written back unchanged:
 
 - A pane saved with a tmux or Herdr session stays in its tab as a legacy record
-  and is saved back unchanged. It says: "This pane showed a tmux session on
-  web-1. Tauminus no longer attaches to it, but it may still be running there.
-  Open a terminal on the host to attach to it." The runtime and host are the
-  saved ones. The pane offers **New terminal** on that host. With an agent
+  and is saved back unchanged. It says: "This pane showed a {runtime} session
+  on {host}. Tauminus no longer attaches to it, but it may still be running
+  there. Open a terminal on the host to attach to it." `{runtime}` is tmux or
+  Herdr, as the saved record says, and `{host}` is the saved host's name. The pane offers **New terminal** on that host. With an agent
   conversation it shows the same message and no **Resume conversation**, so an
   agent that may still run on the host is not started a second time.
 - Projects with the origin *Discovered via Herdr* or *Created from Assign

@@ -258,10 +258,11 @@ third, the runtime on the host, is withdrawn ([ADR 0052](adr/0052-remove-tmux-an
 - **A restore that cannot fully happen** never blocks the screen. A tab whose
   folder is gone keeps its place with an error (10).
 - **A pane saved with a tmux or Herdr session** keeps its place and says: "This
-  pane showed a tmux session on web-1. Tauminus no longer attaches to it, but
-  it may still be running there. Open a terminal on the host to attach to it."
-  - The message names the saved runtime and host. The pane offers **New
-    terminal** on that host.
+  pane showed a {runtime} session on {host}. Tauminus no longer attaches to it,
+  but it may still be running there. Open a terminal on the host to attach to
+  it."
+  - `{runtime}` is tmux or Herdr, as the saved record says, and `{host}` is the
+    saved host's name. The pane offers **New terminal** on that host.
   - A pane whose saved agent has a conversation shows the same message and no
     **Resume conversation**, so an agent that may still run there is not
     started twice.
