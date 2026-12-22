@@ -980,6 +980,131 @@ async fn the_windows_script_never_follows_a_shim_to_a_network_share() {
     fixture.assert_nothing_ran();
 }
 
+/// Windows only: each hop of a link is checked before anything looks it up. A path that is not
+/// on a drive gives nothing, so it is never opened or expanded.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_link_hop_never_leaves_the_drives() {
+    use std::fmt::Write as _;
+    let calls = [
+        (r"node_modules\x\cli.js", r"C:\npm\node_modules\x\cli.js"),
+        (r"..\other\cli.js", r"C:\other\cli.js"),
+        (r"D:\tools\cli.js", r"D:\tools\cli.js"),
+        (r"\\share.invalid\s\cli.js", ""),
+        (r"//share.invalid/s/cli.js", ""),
+        (r"\\share~1.invalid\s\cli.js", ""),
+        (r"\\?\C:\cli.js", ""),
+        (r"\\.\pipe\cli", ""),
+        (r"\cli.js", ""),
+    ];
+    let mut script = format!(
+        "{}\n{}\n",
+        scripts::windows_prelude(),
+        scripts::windows_agent_functions()
+    );
+    for (text, _) in &calls {
+        let _ = writeln!(
+            script,
+            "[Console]::WriteLine('<' + (Hop 'C:\\npm' '{text}') + '>')"
+        );
+    }
+    let output = tokio::process::Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let got: Vec<_> = text.lines().filter(|l| l.starts_with('<')).collect();
+    let want: Vec<_> = calls.iter().map(|(_, full)| format!("<{full}>")).collect();
+    assert_eq!(got, want, "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// Windows only: a package directory that is a junction is followed on the drive and its
+/// `package.json` read. Where the account may create symbolic links (an administrator, as on
+/// CI), a `.cmd` that is itself a link to a share is left unread, an `.exe` whose second hop is
+/// a share is unknown, and a `package.json` linked to a share is not read, while the rest of
+/// the inventory is still returned.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_never_opens_a_link_to_a_network_share() {
+    let fixture = WindowsFixture::new("links");
+    let npm = fixture.root.join("npm");
+    // The codex package lives elsewhere; `node_modules\@openai\codex` is a junction to it.
+    let real = fixture.root.join("store");
+    fixture.package(&real, "@openai/codex", r"bin\codex.js", "0.179.0");
+    std::fs::create_dir_all(npm.join(r"node_modules\@openai")).unwrap();
+    let junction = tokio::process::Command::new("cmd.exe")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(npm.join(r"node_modules\@openai\codex"))
+        .arg(real.join(r"node_modules\@openai\codex"))
+        .output()
+        .await
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    fixture.cmd_shim(
+        &npm,
+        "codex",
+        r"node_modules\@openai\codex\bin\codex.js",
+        true,
+    );
+    let share = |file: &str| format!(r"\\share.invalid\s\{file}");
+    let links = (|| -> std::io::Result<()> {
+        use std::os::windows::fs::symlink_file;
+        symlink_file(share("claude.cmd"), npm.join("claude.cmd"))?;
+        symlink_file(share("claude.exe"), npm.join("hop.exe"))?;
+        symlink_file(npm.join("hop.exe"), npm.join("claude.exe"))?;
+        fixture.package(&npm, "@google/gemini-cli", r"dist\index.js", "0.9.0");
+        let json = npm.join(r"node_modules\@google\gemini-cli\package.json");
+        std::fs::remove_file(&json)?;
+        symlink_file(share("package.json"), &json)?;
+        fixture.cmd_shim(
+            &npm,
+            "gemini",
+            r"node_modules\@google\gemini-cli\dist\index.js",
+            true,
+        );
+        Ok(())
+    })();
+    let linked = match links {
+        Ok(()) => true,
+        // ERROR_PRIVILEGE_NOT_HELD: this account may not create symbolic links (no
+        // administrator rights, no Developer Mode), so only the junction case runs.
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("{e}"),
+    };
+    let found = parse(
+        &fixture.run(&npm.display().to_string()).await,
+        OsFamily::Windows,
+    )
+    .unwrap();
+    let codex = found.iter().find(|m| m.command == "codex").unwrap();
+    assert_eq!(codex.state, TargetState::Resolved, "{found:#?}");
+    assert_eq!(
+        codex.package.as_ref().map(|p| p.name.as_str()),
+        Some("@openai/codex")
+    );
+    if linked {
+        let claude: Vec<_> = found.iter().filter(|m| m.command == "claude").collect();
+        assert_eq!(claude.len(), 2, "{found:#?}");
+        for entry in claude {
+            assert_eq!(entry.state, TargetState::Unknown, "{entry:#?}");
+            assert_eq!(entry.target, None, "{entry:#?}");
+        }
+        let gemini = found.iter().find(|m| m.command == "gemini").unwrap();
+        assert_eq!(gemini.state, TargetState::Resolved, "{gemini:#?}");
+        assert_eq!(gemini.package, None, "{gemini:#?}");
+    }
+    fixture.assert_nothing_ran();
+}
+
 /// Only a banner that names the product is evidence of identity: a bare version, which the
 /// gemini and opencode checks accept, is not.
 #[test]

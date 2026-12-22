@@ -564,15 +564,50 @@ done
 
 /// The Windows inventory, with the same records as [`POSIX_AGENTS`]. A `.exe` or `.com` is the
 /// program, or a symbolic link to it; a `.cmd`, `.bat` or `.ps1` is followed only when it is an
-/// npm-style shim of at most 16 KiB naming one file under its own directory. A followed target
-/// must be on a drive (`C:\...`), as `PATH` entries must: any other (a UNC share, a device
-/// path) is left unread with state unknown, so no network path is opened. A native target's
+/// npm-style shim of at most 16 KiB naming one file under its own directory. Nothing off a drive
+/// is opened: every link met (the `.exe`, a shim's target, a package directory or its
+/// `package.json`, and each further hop) is read from its own entry, and the path it names
+/// must be on a drive (`C:\...`), as `PATH` entries must, before anything looks it up. A UNC
+/// share, a device path or another kind of reparse point leaves that file unread, with state
+/// unknown or no package. A shim that is itself a link is not read at all. A native target's
 /// version resource gives the last two fields. A run past the shared deadline prints `late`
 /// instead of a partial list.
 const WINDOWS_AGENTS: &str = r#"$script:left = 524288
+# Whether a followed path is on a drive. A UNC share or a device path is never opened.
+function OnDrive($target) { return $target -match '^[A-Za-z]:\\' }
+# Whether $file is a link or another reparse point, from its own entry: what it names is not
+# opened. A file that cannot be read is not one; State reports it.
+function IsLink($file) {
+  try { return ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }
+  catch { return $false }
+}
+# The full path a link in $dir names by $text, or nothing when that is not on a drive. The
+# check comes first: GetFullPath itself can query the file system.
+function Hop($dir, $text) {
+  if ([IO.Path]::IsPathRooted($text)) { $full = $text } else { $full = [IO.Path]::Combine($dir, $text) }
+  if (!(OnDrive $full)) { return $null }
+  return [IO.Path]::GetFullPath($full)
+}
+# Where $path leads once every link on it is followed, at most 8, each hop checked by Hop
+# before it is looked up; nothing when one leaves the drives or is not a symbolic link or
+# junction (an app execution alias, a cloud placeholder).
+function Resolve($path) {
+  $p = $path
+  for ($i = 0; $i -lt 8; $i++) {
+    if (!(IsLink $p)) { return $p }
+    $item = Get-Item -LiteralPath $p -Force
+    if ($item.LinkType -ne 'SymbolicLink' -and $item.LinkType -ne 'Junction') { return $null }
+    $p = Hop ([IO.Path]::GetDirectoryName($p)) ([string]@($item.Target)[0])
+    if (!$p) { return $null }
+  }
+  return $null
+}
 function Meta($root) {
-  $file = [IO.Path]::Combine($root, 'package.json')
   try {
+    $folder = Resolve $root
+    if (!$folder) { return 'denied' }
+    $file = Resolve ([IO.Path]::Combine($folder, 'package.json'))
+    if (!$file) { return 'denied' }
     $info = New-Object IO.FileInfo($file)
     if (!$info.Exists) { return '-' }
     if ($info.Length -gt 16384 -or $info.Length -gt $script:left) { return 'big' }
@@ -607,8 +642,6 @@ function RootOf($target) {
   if ($parts.Count -lt 2) { return $null }
   return $base + $parts[0]
 }
-# Whether a followed target is on a drive. A UNC share or a device path is never opened.
-function OnDrive($target) { return $target -match '^[A-Za-z]:\\' }
 function Item($name, $path) {
   $state = 'self'; $target = $path; $runner = '-'
   $pkg = '-'; $product = ''; $version = ''
@@ -617,10 +650,9 @@ function Item($name, $path) {
   try {
     if ($extension -eq '.exe' -or $extension -eq '.com') {
       $runner = 'native'
-      $item = Get-Item -LiteralPath $path -Force
-      if ($item.LinkType -eq 'SymbolicLink') {
-        $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, [string]@($item.Target)[0]))
-        if (OnDrive $target) { $state = State $target } else { $target = ''; $state = 'unknown' }
+      if (IsLink $path) {
+        $target = Resolve $path
+        if ($target) { $state = State $target } else { $target = ''; $state = 'unknown' }
       } else {
         $state = State $path
         if ($state -eq 'ok') { $state = 'self' }
@@ -628,7 +660,9 @@ function Item($name, $path) {
     } else {
       $state = 'unknown'; $target = ''
       $info = New-Object IO.FileInfo($path)
-      if ($info.Length -le 16384) {
+      # A shim that is a link is left unread: its text may lie on a share, and its own length
+      # says nothing of the file it names.
+      if (!(IsLink $path) -and $info.Length -le 16384) {
         $text = [IO.File]::ReadAllText($path)
         if ($extension -eq '.ps1') {
           $found = [regex]::Matches($text, '"\$basedir/([^"$`]+)"')
@@ -639,8 +673,9 @@ function Item($name, $path) {
         }
         $files = @($found | ForEach-Object { $_.Groups[1].Value.Replace('/', '\') } | Where-Object { $_ -notmatch '^node(\.exe)?$' } | Select-Object -Unique)
         if ($files.Count -eq 1) {
-          $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $files[0]))
-          if (OnDrive $target) {
+          $first = Hop $dir $files[0]
+          if ($first) { $target = Resolve $first }
+          if ($target) {
             $state = State $target
             if ($node) { $runner = 'script' } else { $runner = 'native' }
           } else { $target = '' }
@@ -690,6 +725,15 @@ foreach ($dir in $entries) {
 #[cfg(test)]
 pub(super) fn windows_prelude() -> &'static str {
     WINDOWS
+}
+
+/// The Windows inventory's functions, without the scan that follows them.
+#[cfg(all(test, windows))]
+pub(super) fn windows_agent_functions() -> &'static str {
+    let end = WINDOWS_AGENTS
+        .find("$seen = @{}")
+        .expect("the scan follows the functions");
+    &WINDOWS_AGENTS[..end]
 }
 
 pub(super) fn windows(group: &str) -> String {
