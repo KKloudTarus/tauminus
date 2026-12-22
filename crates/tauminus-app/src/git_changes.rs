@@ -14,8 +14,8 @@ use tauminus_domain::git_status::{
     GIT_TIMEOUT_MS, GitBranch, GitFileState, GitMessageError, GitParseError, GitPathError,
     GitStatus, GitStatusEntry, MAX_COMMIT_MESSAGE_BYTES, MAX_DIFF_BYTES, MAX_STATUS_BYTES,
     MAX_STATUS_ENTRIES, MAX_STDERR_BYTES, REFRESH_DEBOUNCE_MS, RefreshDirective, RefreshSchedule,
-    RefreshTrigger, cap_stderr, is_not_a_repository, parse_diff_with_numstat, parse_status,
-    parse_tree_changes, validate_commit_message, validate_repo_path,
+    RefreshTrigger, cap_stderr, is_git_missing, is_not_a_repository, parse_diff_with_numstat,
+    parse_status, parse_tree_changes, validate_commit_message, validate_repo_path,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
 use thiserror::Error;
@@ -104,7 +104,9 @@ pub enum GitError {
     ScopeChanged(String),
     #[error("{0}")]
     Parse(String),
-    #[error("git exited with status {code:?}: {stderr}")]
+    #[error("Git isn't installed on this host. Install it, then retry")]
+    NotInstalled,
+    #[error("git {}: {stderr}", code.map_or_else(|| "stopped without an exit status".to_owned(), |code| format!("exited with status {code}")))]
     CommandFailed { code: Option<i32>, stderr: String },
 }
 
@@ -6043,6 +6045,8 @@ fn check(output: ExecOutput, accept_one: bool) -> Result<ExecOutput, GitError> {
         Ok(output)
     } else if is_not_a_repository(output.code, &output.stderr) {
         Err(GitError::NotARepository)
+    } else if is_git_missing(output.code, &output.stderr) {
+        Err(GitError::NotInstalled)
     } else if ConversionConfig::rejected_by_git(&output) {
         Err(ConversionConfig::unavailable())
     } else {
@@ -6054,6 +6058,9 @@ fn check(output: ExecOutput, accept_one: bool) -> Result<ExecOutput, GitError> {
 }
 
 fn check_write(output: &ExecOutput) -> Result<(), GitError> {
+    if is_git_missing(output.code, &output.stderr) {
+        return Err(GitError::NotInstalled);
+    }
     if output.code != Some(0) {
         return Err(GitError::CommandFailed {
             code: output.code,

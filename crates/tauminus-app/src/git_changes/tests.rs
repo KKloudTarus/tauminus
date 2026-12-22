@@ -593,6 +593,43 @@ async fn diff_rejects_a_different_snapshot_when_reading_omitted_context() {
 }
 
 #[tokio::test]
+async fn a_host_without_git_says_so_in_words() {
+    let (_, git, id, scope) = setup([(
+        "status",
+        output(127, b"", b"env: 'git': No such file or directory\n"),
+    )]);
+    let status = git.status(&id, &scope, RefreshTrigger::Manual).await;
+    let Err(error) = status else {
+        panic!("status ran without git");
+    };
+    assert_eq!(error, GitError::NotInstalled);
+    assert_eq!(
+        error.to_string(),
+        "Git isn't installed on this host. Install it, then retry"
+    );
+}
+
+#[test]
+fn a_failed_git_names_its_exit_status_as_a_number() {
+    let failed = GitError::CommandFailed {
+        code: Some(128),
+        stderr: "fatal: bad object".into(),
+    };
+    assert_eq!(
+        failed.to_string(),
+        "git exited with status 128: fatal: bad object"
+    );
+    let stopped = GitError::CommandFailed {
+        code: None,
+        stderr: "killed".into(),
+    };
+    assert_eq!(
+        stopped.to_string(),
+        "git stopped without an exit status: killed"
+    );
+}
+
+#[tokio::test]
 async fn failed_diff_preserves_passive_command_bounds_and_policy() {
     let (exec, git, id, scope) = setup([
         ("status", ok(b"")),

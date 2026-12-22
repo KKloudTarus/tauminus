@@ -903,6 +903,18 @@ pub fn is_not_a_repository(code: Option<i32>, stderr: &[u8]) -> bool {
     code == Some(128) && stderr_contains(stderr, b"not a git repository")
 }
 
+/// True when the host has no `git` to run: the shell's or `env`'s "not
+/// found" with exit status 127, the status POSIX gives a command it cannot
+/// find. A `git` that runs and fails never exits 127.
+#[must_use]
+pub fn is_git_missing(code: Option<i32>, stderr: &[u8]) -> bool {
+    code == Some(127)
+        && stderr_contains(stderr, b"git")
+        && [b"no such file or directory".as_slice(), b"not found"]
+            .iter()
+            .any(|message| stderr_contains(stderr, message))
+}
+
 #[must_use]
 pub fn is_unborn_head(code: Option<i32>, stderr: &[u8]) -> bool {
     code == Some(128)
