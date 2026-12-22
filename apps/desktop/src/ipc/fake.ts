@@ -473,7 +473,8 @@ async function fakeHostAuth(
   const ask = onPrompt ?? (async () => ({ kind: "cancel" }) as const);
   const { host, port } = destination;
   const endpoint = `${destination.user || "me"}@${host}`;
-  if (host === "reconnect.test") return `Welcome to ${host}\r\n`;
+  // Add host trusts the key of `auth.test` and signs in before its shell opens.
+  if (host === "reconnect.test" || host === "auth.test") return `Welcome to ${host}\r\n`;
   if (host === "changed.test") {
     throw fail(
       "host_key_changed",

@@ -4,7 +4,7 @@
 import type { AgentKeyView } from "./agents.ts";
 import type { LifecycleClient, LifecycleEvent, LifecycleStatus } from "./lifecycle.ts";
 
-export type FakeWindowState = "open" | "minimized" | "tray" | "quit";
+type FakeWindowState = "open" | "minimized" | "tray" | "quit";
 
 declare global {
   /** Lets the browser fixture exercise native tray events between window actions. */

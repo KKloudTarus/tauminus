@@ -131,7 +131,6 @@ export {
   type ProjectCheck,
   type ProjectMoveTarget,
   type ProjectForge,
-  type ProjectOriginView,
   type ProjectView,
   type ProjectsClient,
   errorField,
