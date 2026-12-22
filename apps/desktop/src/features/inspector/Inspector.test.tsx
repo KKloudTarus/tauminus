@@ -232,14 +232,11 @@ it("shows the files of a shell folder however the shell reached it", async () =>
   const list = vi.mocked(f.client.list).getMockImplementation()!;
   vi.mocked(f.client.list).mockImplementation(async (id, path) => {
     const listing = await list(id, path);
-    return path
-      ? listing
-      : {
-          ...listing,
-          entries: listing.entries.map((entry) =>
-            entry.rawName === "alias" ? { ...entry, kind: "link" as const } : entry,
-          ),
-        };
+    if (path) return listing;
+    const entries = structuredClone(listing.entries);
+    const alias = entries.find((entry) => entry.rawName === "alias");
+    if (alias) Object.assign(alias, { kind: "link" });
+    return { ...listing, entries };
   });
   await view.getByRole("button", { name: "Refresh" }).click();
   await view.rerender(shown("/work/alias"));
@@ -300,7 +297,9 @@ it("moves focus to the root row when Project root is pressed", async () => {
 it("starts the tree at a shell folder that is large, unreadable or listed late", async () => {
   const f = await fixture();
   await f.files.create("p", "big", "dir");
-  for (let i = 0; i < 5_100; i++) await f.files.create("p", `big/f${i}.txt`, "file");
+  await Promise.all(
+    Array.from({ length: 5_100 }, (_, i) => f.files.create("p", `big/f${i}.txt`, "file")),
+  );
   const shown = (followFolder?: string) => (
     <div style={{ height: 500, width: 340 }}>
       <Inspector {...f} project={project} visible followFolder={followFolder} />
