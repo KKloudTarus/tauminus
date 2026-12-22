@@ -1081,7 +1081,7 @@ fn refuse_share_below(canonical: &Path, relative: &Path) -> Result<(), FsError> 
     match crate::share_links::reaches_network_below(base, &names, &crate::share_links::DiskLinks) {
         Ok(false) => Ok(()),
         Ok(true) => Err(FsError::PermissionDenied(format!(
-            "{}: a link here leads to a network share",
+            "{}: a link here leads to a network share, or to a place that could not be checked",
             candidate.display()
         ))),
         Err(error) => Err(map_io(error, &candidate)),

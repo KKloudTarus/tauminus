@@ -153,7 +153,12 @@ fn place(text: &str) -> Start {
             return Start::Local(root, names(names_text));
         }
         // A volume name is always a local disk.
-        if rest.len() > 7 && rest[..7].eq_ignore_ascii_case("Volume{") {
+        // `get` and not `[..7]`: byte 7 can fall inside a server name's
+        // letter, as in `UNC\nhà-pc\share`.
+        if rest
+            .get(..7)
+            .is_some_and(|v| v.eq_ignore_ascii_case("Volume{"))
+        {
             let end = rest.find('\\').unwrap_or(rest.len());
             let root = format!("\\\\?\\{}", &rest[..end]);
             return Start::Local(root, names(&rest[end..]));
@@ -576,6 +581,17 @@ mod tests {
             assert!(reaches_network_below(base, &below(&["other"]), &share).unwrap());
             assert!(reaches_network_below(base, &below(&["self"]), &share).unwrap());
         }
+        // A server name whose letters take more than one byte.
+        let mut nha = Share::default();
+        nha.0.insert(
+            "\\\\?\\unc\\nhà-pc\\share\\proj\\out".to_owned(),
+            "\\\\?\\UNC\\nhà-pc\\share".to_owned(),
+        );
+        for base in ["\\\\?\\UNC\\nhà-pc\\share\\proj", "\\\\nhà-pc\\share\\proj"] {
+            assert!(!reaches_network_below(base, &below(&["src"]), &nha).unwrap());
+            assert!(reaches_network_below(base, &below(&["out"]), &nha).unwrap());
+        }
+        assert!(reaches_network("\\\\?\\UNC\\nhà-pc\\share", &nha).unwrap());
         // Any other device path is refused outright.
         assert!(
             reaches_network_below("\\\\.\\pipe\\x", &below(&["a"]), &Share::default()).unwrap()
