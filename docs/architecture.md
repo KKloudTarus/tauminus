@@ -979,12 +979,28 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   the name: a catalog entry point (the native Claude Code installer's
   `versions/<version>` file among them), a catalog install path, a version
   resource, or this check's own explicit version banner for that path when
-  the banner names the product. The rest stay inconclusive with their
-  candidates. Each install records its
-  source when the metadata proves a catalog one, and its version with where
-  it came from. The result is `HostInventory::agents`, stored with the
-  host's facts and dropped when the host is repointed; a failed check keeps
-  the last installs, stale, as the groups do.
+  the banner names the product. A Python console script matching a catalog
+  entry point is not such evidence on its own: any script of that name in a
+  virtual environment matches it. The rest stay inconclusive with their
+  candidates. Each install records its source when the metadata proves a
+  catalog one, and its version with where it came from. A copy in the Nix
+  store, a Homebrew Cellar keg or a Caskroom (`store_managed`), at any
+  prefix, is never an npm source, even with an npm package inside it; only
+  Node's own keg (`node`, `node@22`) holds npm's global packages. The
+  result is `HostInventory::agents`, stored with the host's facts and
+  dropped when the host is repointed; a failed check keeps the last
+  installs, stale, as the groups do.
+- Update advice (`agent_release`) keeps the installed copy apart from the
+  release read. An `Installation` names the product, the install source
+  inventory found for that copy, the channel it follows (the catalog's for
+  that source unless inventory knows another), and its version with where
+  it was read. `release_lookup` gives a copy a registry read only when it comes
+  from the product's release package on that package's npm `latest`
+  channel, and `checked_packages` is the fixed set a dependency check asks
+  for. Any other source, package or channel, or an unknown one, gets no
+  comparison. Until host inventory (#1057) resolves sources, the dependency
+  check takes a copy's source from the facts read on POSIX hosts, and on
+  Windows hosts it is unknown.
 
 ### Passive agent observation
 
