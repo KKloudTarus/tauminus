@@ -965,6 +965,23 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   `AgentCli` ids in workspace files, launch records and the launch policy
   (`claude-code`, `gemini-cli`). A custom command has no product. Tests in the domain, app,
   PTY, agents and desktop crates hold each key space to the catalog.
+- Installations come from the host check, not from terminal input or
+  foreground observation. After the explicit groups, a full check runs one
+  more read-only script that lists every catalog command on the host's
+  `PATH` and reads bounded metadata next to it: where a symbolic link or npm
+  shim leads, that npm package's `package.json`, the first line of the
+  target, and on Windows a native program's version resource. It starts
+  none of them; `claude --version` and the other explicit groups stay as
+  they were. `agent_inventory::resolve` in the domain groups the paths by
+  installation (npm package, Homebrew keg or cask, `WinGet` package, else
+  file), keeps every path to one, and names a product only with evidence
+  beyond the name: a catalog entry point, a catalog install path, a version
+  resource, or this check's own explicit version banner for that path. The
+  rest stay inconclusive with their candidates. Each install records its
+  source when the metadata proves a catalog one, and its version with where
+  it came from. The result is `HostInventory::agents`, stored with the
+  host's facts and dropped when the host is repointed; a failed check keeps
+  the last installs, stale, as the groups do.
 
 ### Passive agent observation
 

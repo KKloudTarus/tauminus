@@ -388,6 +388,230 @@ function Discover($name, $flag) {
 }
 "#;
 
+/// The argv of the agent CLI inventory. Its script lists every file on `PATH` named like a
+/// catalog command and reads bounded metadata next to it; it starts none of them. Like the
+/// groups, it holds no host-supplied text: the command names are the catalog's own.
+pub(super) fn agents_argv(family: OsFamily) -> Vec<String> {
+    let commands = tauminus_domain::agent_inventory::commands().join(" ");
+    match family {
+        OsFamily::Posix => vec![
+            "sh".into(),
+            "-c".into(),
+            POSIX_AGENTS.replace("@COMMANDS@", &commands),
+        ],
+        OsFamily::Windows => {
+            let list = tauminus_domain::agent_inventory::commands()
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            vec![
+                "powershell.exe".into(),
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "{WINDOWS}\n{}\nexit 0\n",
+                    WINDOWS_AGENTS.replace("@COMMANDS@", &list)
+                ),
+            ]
+        }
+    }
+}
+
+/// The largest `package.json` the inventory reads, and the largest shim it parses.
+pub(super) const PACKAGE_CAP: usize = 16384;
+
+/// One record per file on `PATH` named like a catalog command:
+/// `agent  command  path  entry  state  target  runner  package  product  version`, where
+/// `entry` is file, link or shim; `state` is self, ok, missing, denied or unknown; `runner` is
+/// native, script, python or `-`, from the first line of the target; `package` is the target's
+/// npm `package.json` as one line, or `-`, `big` or `denied`. The last two fields are empty
+/// here: only Windows has version resources. Nothing found is started: `dd` reads 128 bytes.
+const POSIX_AGENTS: &str = r#"export LC_ALL=C
+set -f
+meta() {
+  f=$1/package.json
+  if [ ! -e "$f" ]; then printf %s -
+  elif [ ! -r "$f" ]; then printf denied
+  else
+    size=$(wc -c < "$f" 2>/dev/null | tr -d ' ') || size=
+    case "$size" in ''|*[!0-9]*) printf denied;; *)
+      if [ "$size" -gt 16384 ]; then printf big; else tr '\t\r\n' '   ' < "$f"; fi;;
+    esac
+  fi
+}
+# The npm package root of the target $1, in $r: the components after its last node_modules.
+root_of() {
+  r=
+  case "$1" in */node_modules/*)
+    rest=${1##*/node_modules/}; base=${1%"$rest"}
+    case "$rest" in
+      @*/*/*) scope=${rest%%/*}; tail=${rest#*/}; r=$base$scope/${tail%%/*};;
+      @*) ;;
+      */*) r=$base${rest%%/*};;
+    esac;;
+  esac
+}
+item() {
+  entry=file state=self t=$2
+  if [ -L "$2" ]; then
+    entry=link
+    t=$(readlink -f -- "$2" 2>/dev/null) || t=$(realpath -- "$2" 2>/dev/null) || t=
+    case "$t" in /*) ;; *) t=;; esac
+    if [ -z "$t" ]; then state=unknown
+    elif [ ! -e "$t" ]; then state=missing
+    elif [ -d "$t" ]; then return 0
+    elif [ ! -r "$t" ]; then state=denied
+    else state=ok; fi
+  elif [ ! -r "$2" ]; then state=denied
+  fi
+  case "$t" in *[[:cntrl:]]*) t=; state=unknown;; esac
+  runner=- pkg=-
+  if [ "$state" = ok ] || [ "$state" = self ]; then
+    first=$(dd if="$t" bs=128 count=1 2>/dev/null | tr -d '\000' | head -n 1) || first=
+    case "$first" in
+      '#!'*node*|'#!'*bun*) runner=script;;
+      '#!'*python*) runner=python;;
+      '#!'*) ;;
+      *) runner=native;;
+    esac
+    root_of "$t"
+    [ -z "$r" ] || pkg=$(meta "$r")
+  fi
+  printf 'agent\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t\n' "$1" "$2" "$entry" "$state" "$t" "$runner" "$pkg"
+}
+seen=: dirs=0
+oldifs=$IFS; IFS=:; set -- $PATH; IFS=$oldifs
+for dir do
+  case "$dir" in /*) ;; *) continue;; esac
+  case "$dir" in ?*/) dir=${dir%/};; esac
+  case "$dir" in *[[:cntrl:]]*) continue;; esac
+  case "$seen" in *":$dir:"*) continue;; esac
+  seen=$seen$dir:
+  dirs=$((dirs + 1))
+  [ "$dirs" -le 256 ] || break
+  for name in @COMMANDS@; do
+    p=$dir/$name
+    [ ! -d "$p" ] || continue
+    if [ -L "$p" ] || { [ -f "$p" ] && [ -x "$p" ]; }; then item "$name" "$p"; fi
+  done
+done
+"#;
+
+/// The Windows inventory, with the same records as [`POSIX_AGENTS`]. A `.exe` or `.com` is the
+/// program, or a symbolic link to it; a `.cmd`, `.bat` or `.ps1` is followed only when it is an
+/// npm-style shim of at most 16 KiB naming one file under its own directory. A native target's
+/// version resource gives the last two fields. A run past the shared deadline prints `late`
+/// instead of a partial list.
+const WINDOWS_AGENTS: &str = r#"function Meta($root) {
+  $file = [IO.Path]::Combine($root, 'package.json')
+  try {
+    $info = New-Object IO.FileInfo($file)
+    if (!$info.Exists) { return '-' }
+    if ($info.Length -gt 16384) { return 'big' }
+    return ([IO.File]::ReadAllText($file) -replace '[\t\r\n]', ' ')
+  } catch { return 'denied' }
+}
+function State($target) {
+  try {
+    $null = [IO.File]::GetAttributes($target)
+    if ([IO.Directory]::Exists($target)) { return 'missing' }
+    $stream = [IO.File]::Open($target, 'Open', 'Read', 'ReadWrite')
+    $stream.Dispose()
+    return 'ok'
+  } catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { return 'missing' }
+    if ($e -is [UnauthorizedAccessException] -or $e -is [IO.IOException]) { return 'denied' }
+    return 'unknown'
+  }
+}
+function RootOf($target) {
+  $at = $target.ToLowerInvariant().LastIndexOf('\node_modules\')
+  if ($at -lt 0) { return $null }
+  $base = $target.Substring(0, $at + 14)
+  $parts = $target.Substring($at + 14).Split('\')
+  if ($parts[0].StartsWith('@')) {
+    if ($parts.Count -lt 3) { return $null }
+    return $base + $parts[0] + '\' + $parts[1]
+  }
+  if ($parts.Count -lt 2) { return $null }
+  return $base + $parts[0]
+}
+function Item($name, $path) {
+  $entry = 'file'; $state = 'self'; $target = $path; $runner = '-'
+  $pkg = '-'; $product = ''; $version = ''
+  $dir = [IO.Path]::GetDirectoryName($path)
+  $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
+  try {
+    if ($extension -eq '.exe' -or $extension -eq '.com') {
+      $runner = 'native'
+      $item = Get-Item -LiteralPath $path -Force
+      if ($item.LinkType -eq 'SymbolicLink') {
+        $entry = 'link'
+        $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, [string]@($item.Target)[0]))
+        $state = State $target
+      } else {
+        $state = State $path
+        if ($state -eq 'ok') { $state = 'self' }
+      }
+    } else {
+      $entry = 'shim'; $state = 'unknown'; $target = ''
+      $info = New-Object IO.FileInfo($path)
+      if ($info.Length -le 16384) {
+        $text = [IO.File]::ReadAllText($path)
+        if ($extension -eq '.ps1') {
+          $found = [regex]::Matches($text, '"\$basedir/([^"$`]+)"')
+          $node = $text.Contains('node$exe')
+        } else {
+          $found = [regex]::Matches($text, '"%(?:~dp0|dp0%)\\([^"%]+)"')
+          $node = $text.Contains('%_prog%') -or $text -match '(?im)node(\.exe)?"?\s+"%'
+        }
+        $files = @($found | ForEach-Object { $_.Groups[1].Value.Replace('/', '\') } | Where-Object { $_ -notmatch '^node(\.exe)?$' } | Select-Object -Unique)
+        if ($files.Count -eq 1) {
+          $target = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $files[0]))
+          $state = State $target
+          if ($node) { $runner = 'script' } else { $runner = 'native' }
+        }
+      }
+    }
+  } catch { $state = 'denied' }
+  if ($state -eq 'ok' -or $state -eq 'self') {
+    $root = RootOf $target
+    if ($root) { $pkg = Meta $root }
+    if ($runner -eq 'native') {
+      try {
+        $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($target)
+        $product = Clean $resource.ProductName
+        $version = Clean $resource.ProductVersion
+      } catch { }
+    }
+  }
+  [Console]::WriteLine("agent`t$name`t$(Clean $path)`t$entry`t$state`t$(Clean $target)`t$runner`t$(Clean $pkg)`t$product`t$version")
+}
+$seen = @{}
+$dirs = 0
+foreach ($dir in ("$env:PATH" -split ';')) {
+  if ([DateTime]::UtcNow -gt $deadline) { [Console]::WriteLine('late'); break }
+  $dir = $dir.Trim().Trim([char]34)
+  if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
+  try { $full = [IO.Path]::GetFullPath($dir) } catch { continue }
+  $key = $full.TrimEnd('\')
+  if ($seen.ContainsKey($key)) { continue }
+  $seen[$key] = 1
+  $dirs++
+  if ($dirs -gt 256) { break }
+  foreach ($name in @(@COMMANDS@)) {
+    foreach ($wanted in @('.exe','.com','.cmd','.bat','.ps1')) {
+      $path = [IO.Path]::Combine($full, $name + $wanted)
+      if ([IO.File]::Exists($path)) { Item $name $path }
+    }
+  }
+}"#;
+
 /// The helper functions every Windows script starts with.
 #[cfg(test)]
 pub(super) fn windows_prelude() -> &'static str {

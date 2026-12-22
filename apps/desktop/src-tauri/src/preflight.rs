@@ -796,6 +796,7 @@ mod tests {
             }],
             default_shell: default.map(Into::into),
             host_binding: None,
+            agents: None,
         }
     }
 

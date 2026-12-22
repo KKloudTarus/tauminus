@@ -139,6 +139,9 @@ pub struct HostInventory {
     pub agent_latest: std::collections::BTreeMap<String, LatestRelease>,
     pub tmux_package: Option<TmuxPackage>,
     pub probes: Vec<ProbeResult>,
+    /// Every agent CLI installation on the host's `PATH`, grouped by
+    /// installation. `None` until a full check has run.
+    pub agents: Option<crate::agent_inventory::AgentInventory>,
     /// An executable selected from a successful shell discovery.
     pub default_shell: Option<String>,
     pub host_binding: Option<String>,

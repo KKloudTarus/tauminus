@@ -348,6 +348,9 @@ impl Host {
                 return Seen::Step(step_words(request).to_vec());
             }
         }
+        if crate::preflight::agents_probe_argv(OsFamily::Posix).get(2) == Some(&script.to_owned()) {
+            return Seen::Probe("agents".into());
+        }
         for group in crate::preflight::probe_groups() {
             if crate::preflight::probe_argv(OsFamily::Posix, group, None).get(2)
                 == Some(&script.to_owned())

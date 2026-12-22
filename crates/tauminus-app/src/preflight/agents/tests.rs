@@ -1,0 +1,689 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use tauminus_domain::agent_inventory::{Evidence, Identity, VersionFrom};
+use tauminus_domain::agent_product::{Fact, InstallSource};
+
+fn record(fields: [&str; 9]) -> String {
+    format!("agent\t{}\n", fields.join("\t"))
+}
+
+const CLAUDE_PACKAGE: &str = r#"{ "name": "@anthropic-ai/claude-code", "version": "2.1.100", "bin": { "claude": "cli.js" } }"#;
+
+#[test]
+fn records_read_into_path_matches_with_their_metadata() {
+    let text = [
+        record([
+            "claude",
+            r"C:\npm\claude.cmd",
+            "shim",
+            "ok",
+            r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js",
+            "script",
+            CLAUDE_PACKAGE,
+            "",
+            "",
+        ]),
+        record([
+            "claude",
+            r"C:\Users\PC\.local\bin\claude.exe",
+            "file",
+            "self",
+            r"C:\Users\PC\.local\bin\claude.exe",
+            "native",
+            "-",
+            "Claude Code",
+            "2.1.355.0",
+        ]),
+        record([
+            "codex",
+            r"C:\b\codex.cmd",
+            "shim",
+            "unknown",
+            "",
+            "-",
+            "-",
+            "",
+            "",
+        ]),
+    ]
+    .concat();
+    let found = parse(text.as_bytes(), OsFamily::Windows).unwrap();
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[0].entry, Entry::Shim);
+    assert_eq!(found[0].state, TargetState::Resolved);
+    assert_eq!(found[0].runner, Some(EntryKind::Script));
+    assert_eq!(
+        found[0].package,
+        Some(PackageMeta {
+            name: "@anthropic-ai/claude-code".into(),
+            version: Some("2.1.100".into())
+        })
+    );
+    assert_eq!(
+        found[1].file,
+        Some(FileMeta {
+            product: "Claude Code".into(),
+            version: Some("2.1.355.0".into())
+        })
+    );
+    assert_eq!(found[1].state, TargetState::Itself);
+    assert_eq!(found[2].target, None);
+    assert_eq!(found[2].state, TargetState::Unknown);
+    // Nothing listed is a conclusive empty listing.
+    assert_eq!(parse(b"", OsFamily::Posix).unwrap(), Vec::new());
+}
+
+#[test]
+fn a_record_out_of_shape_fails_the_whole_read() {
+    let good = [
+        "claude",
+        "/usr/bin/claude",
+        "link",
+        "ok",
+        "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        "script",
+        "-",
+        "",
+        "",
+    ];
+    assert!(parse(record(good).as_bytes(), OsFamily::Posix).is_ok());
+    let cases: [(usize, &str); 9] = [
+        // A command the catalog does not have.
+        (0, "bash"),
+        // A relative path, or one that names another file.
+        (1, "claude"),
+        (1, "/usr/bin/codex"),
+        (1, "/usr/bin/claude.exe"),
+        (2, "junction"),
+        (3, "fine"),
+        // A target with a control character.
+        (4, "/usr/lib/a\u{7}b"),
+        (5, "perl"),
+        (4, "relative/cli.js"),
+    ];
+    for (at, value) in cases {
+        let mut fields = good;
+        fields[at] = value;
+        assert_eq!(
+            parse(record(fields).as_bytes(), OsFamily::Posix),
+            Err(Reason::BadRecord),
+            "{at}: {value}"
+        );
+    }
+    assert_eq!(
+        parse(b"agent\tclaude\t/usr/bin/claude\n", OsFamily::Posix),
+        Err(Reason::BadRecord)
+    );
+    assert_eq!(
+        parse(b"found\tclaude\n", OsFamily::Posix),
+        Err(Reason::BadRecord)
+    );
+    assert_eq!(parse(&[0xff, 0xfe], OsFamily::Posix), Err(Reason::NotUtf8));
+    let late = format!("{}late\n", record(good));
+    assert_eq!(
+        parse(late.as_bytes(), OsFamily::Posix),
+        Err(Reason::AgentScanLate)
+    );
+    let many = record(good).repeat(MAX_MATCHES + 1);
+    assert_eq!(
+        parse(many.as_bytes(), OsFamily::Posix),
+        Err(Reason::TooManyAgentPaths)
+    );
+    assert_eq!(
+        parse(record(good).repeat(MAX_MATCHES).as_bytes(), OsFamily::Posix)
+            .unwrap()
+            .len(),
+        MAX_MATCHES
+    );
+}
+
+/// Metadata the inventory cannot use leaves that fact unknown; it never fails the read and
+/// never reaches the inventory as text.
+#[test]
+fn unreadable_or_hostile_metadata_is_dropped_not_kept() {
+    let with = |package: &str, product: &str, version: &str| {
+        let text = record([
+            "claude",
+            "/usr/bin/claude",
+            "link",
+            "ok",
+            "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "script",
+            package,
+            product,
+            version,
+        ]);
+        parse(text.as_bytes(), OsFamily::Posix).unwrap().remove(0)
+    };
+    for package in [
+        "-",
+        "big",
+        "denied",
+        "{ not json",
+        "[1, 2]",
+        r#"{"version": "1.0.0"}"#,
+        r#"{"name": "Evil Name", "version": "1.0.0"}"#,
+        r#"{"name": "@scope", "version": "1.0.0"}"#,
+        r#"{"name": "../../etc", "version": "1.0.0"}"#,
+        r#"{"name": 7}"#,
+    ] {
+        assert_eq!(with(package, "", "").package, None, "{package}");
+    }
+    let odd = with(
+        r#"{"name": "@anthropic-ai/claude-code", "version": "2.1.0; rm -rf /"}"#,
+        "",
+        "",
+    );
+    assert_eq!(
+        odd.package,
+        Some(PackageMeta {
+            name: "@anthropic-ai/claude-code".into(),
+            version: None
+        })
+    );
+    let big = format!(
+        r#"{{"name": "@anthropic-ai/claude-code", "version": "1.0.0", "x": "{}"}}"#,
+        "a".repeat(scripts::PACKAGE_CAP)
+    );
+    assert_eq!(with(&big, "", "").package, None);
+    assert_eq!(with("-", "Evil\u{202e}Name", "1.0").file, None);
+    assert_eq!(
+        with(
+            "-",
+            "Microsoft\u{ae} Windows\u{ae} Operating System",
+            "10.0"
+        )
+        .file,
+        None
+    );
+    assert_eq!(
+        with("-", "Claude Code", "banner 1.0").file,
+        Some(FileMeta {
+            product: "Claude Code".into(),
+            version: None
+        })
+    );
+}
+
+fn install(product: Option<AgentProduct>, at: i64) -> AgentInstall {
+    AgentInstall {
+        identity: product.map_or_else(
+            || Identity::Inconclusive {
+                candidates: vec![AgentProduct::Goose],
+            },
+            |product| Identity::Confirmed {
+                product,
+                by: Evidence::EntryPoint,
+            },
+        ),
+        target: Some("/t".into()),
+        state: TargetState::Resolved,
+        paths: vec!["/usr/bin/x".into()],
+        source: Fact::Known(InstallSource::Npm("@openai/codex")),
+        version: Some(agent_inventory::Versioned {
+            version: "1.0.0".into(),
+            from: VersionFrom::PackageMetadata,
+        }),
+        observed_ms: Some(at),
+    }
+}
+
+/// The merge table of the inventory: a listing replaces, an empty listing proves absence, a
+/// failure keeps the last listing with its own old times.
+#[test]
+fn the_merge_table_keeps_stale_installs_only_through_failures() {
+    let earlier = merge(None, Ok(vec![install(Some(AgentProduct::Codex), 0)]), 10);
+    assert_eq!(earlier.status, CheckStatus::Found);
+    assert_eq!(earlier.installs[0].observed_ms, Some(10));
+    assert!(!earlier.is_stale(&earlier.installs[0]));
+
+    let failed = merge(Some(earlier.clone()), Err(Reason::Timeout), 20);
+    assert_eq!(failed.status, CheckStatus::Failed);
+    assert_eq!(failed.reason.as_deref(), Some(Reason::Timeout.message()));
+    assert_eq!(failed.checked_ms, 20);
+    assert_eq!(failed.observed_ms, Some(10));
+    assert_eq!(failed.installs, earlier.installs);
+    assert!(failed.is_stale(&failed.installs[0]));
+
+    let gone = merge(Some(failed), Ok(Vec::new()), 30);
+    assert_eq!(gone.status, CheckStatus::NotFound);
+    assert_eq!(gone.reason.as_deref(), Some(Reason::NotInstalled.message()));
+    assert_eq!(gone.installs, Vec::<AgentInstall>::new());
+    assert_eq!(gone.observed_ms, Some(30));
+
+    let first_failure = merge(None, Err(Reason::BadRecord), 40);
+    assert_eq!(first_failure.observed_ms, None);
+    assert_eq!(first_failure.installs, Vec::<AgentInstall>::new());
+
+    let mut host = HostInventory {
+        agents: Some(earlier.clone()),
+        ..HostInventory::default()
+    };
+    failed_scan(&mut host);
+    let agents = host.agents.unwrap();
+    assert_eq!(agents.status, CheckStatus::Failed);
+    assert_eq!(agents.installs, earlier.installs);
+}
+
+fn failed_scan(host: &mut HostInventory) {
+    failed(host, Reason::Unreachable, 50);
+}
+
+/// Windows only: the exact inventory script over fixture directories of npm shims. It must
+/// follow the shims without starting them, keep alternate paths to one package together,
+/// keep two versions apart, and mark a target that is gone or unreadable.
+#[cfg(windows)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture host, one listing and the table of what it must show"
+)]
+async fn the_windows_script_resolves_npm_shims_without_running_them() {
+    let fixture = WindowsFixture::new("npm");
+    let root = fixture.root.clone();
+    let npm = root.join("npm");
+    fixture.package(&npm, "@anthropic-ai/claude-code", "cli.js", "2.1.100");
+    fixture.package(&npm, "@openai/codex", r"bin\codex.js", "0.179.0");
+    fixture.cmd_shim(
+        &npm,
+        "claude",
+        r"node_modules\@anthropic-ai\claude-code\cli.js",
+        true,
+    );
+    fixture.ps1_shim(
+        &npm,
+        "claude",
+        "node_modules/@anthropic-ai/claude-code/cli.js",
+        true,
+    );
+    fixture.cmd_shim(
+        &npm,
+        "codex",
+        r"node_modules\@openai\codex\bin\codex.js",
+        true,
+    );
+    // A second, independent install with its own version.
+    let other = root.join("other");
+    fixture.package(&other, "@anthropic-ai/claude-code", "cli.js", "1.0.30");
+    fixture.cmd_shim(
+        &other,
+        "claude",
+        r"node_modules\@anthropic-ai\claude-code\cli.js",
+        true,
+    );
+    // Another directory whose shim leads into the first install.
+    let alias = root.join("alias");
+    fixture.cmd_shim(
+        &alias,
+        "claude",
+        r"..\npm\node_modules\@anthropic-ai\claude-code\cli.js",
+        true,
+    );
+    // A shim whose package was removed.
+    let broken = root.join("broken");
+    fixture.cmd_shim(
+        &broken,
+        "codex",
+        r"node_modules\@openai\codex\bin\codex.js",
+        true,
+    );
+    // A native npm bin (Claude Code 2.1.113 and later), started without Node.
+    let native = root.join("native");
+    fixture.package(
+        &native,
+        "@anthropic-ai/claude-code",
+        r"bin\claude.exe",
+        "2.1.355",
+    );
+    fixture.cmd_shim(
+        &native,
+        "claude",
+        r"node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+        false,
+    );
+    // A program that only shares a name.
+    let tools = root.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("goose.exe"), b"MZ not a real program").unwrap();
+    let path = [&npm, &npm, &other, &alias, &broken, &native, &tools]
+        .map(|d| d.display().to_string())
+        .join(";");
+    let output = fixture.run(&path).await;
+    let found = parse(&output, OsFamily::Windows).unwrap();
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Windows);
+    let summary: Vec<_> = installs
+        .iter()
+        .map(|i| {
+            (
+                i.identity.product(),
+                i.state,
+                i.paths.len(),
+                i.version.as_ref().map(|v| (v.version.as_str(), v.from)),
+            )
+        })
+        .collect();
+    let from_package = VersionFrom::PackageMetadata;
+    assert_eq!(
+        summary,
+        [
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                3,
+                Some(("2.1.100", from_package))
+            ),
+            (
+                Some(AgentProduct::Codex),
+                TargetState::Resolved,
+                1,
+                Some(("0.179.0", from_package))
+            ),
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                1,
+                Some(("1.0.30", from_package))
+            ),
+            (None, TargetState::Missing, 1, None),
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                1,
+                Some(("2.1.355", from_package))
+            ),
+            (None, TargetState::Itself, 1, None),
+        ],
+        "{installs:#?}"
+    );
+    let first = &installs[0];
+    let expected: Vec<_> = [
+        npm.join("claude.cmd"),
+        npm.join("claude.ps1"),
+        alias.join("claude.cmd"),
+    ]
+    .iter()
+    .map(|p| p.display().to_string())
+    .collect();
+    assert_eq!(first.paths, expected);
+    assert_eq!(
+        first.source,
+        Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
+    );
+    assert_eq!(
+        installs[4].identity,
+        Identity::Confirmed {
+            product: AgentProduct::ClaudeCode,
+            by: Evidence::EntryPoint
+        }
+    );
+    assert_eq!(
+        installs[5].identity,
+        Identity::Inconclusive {
+            candidates: vec![AgentProduct::Goose]
+        }
+    );
+    fixture.assert_nothing_ran();
+}
+
+/// Windows only: a target the account may not read is reported as denied, not as missing, and
+/// names no product.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_reports_an_unreadable_target() {
+    let fixture = WindowsFixture::new("denied");
+    let npm = fixture.root.join("npm");
+    fixture.package(&npm, "@openai/codex", r"bin\codex.js", "0.179.0");
+    fixture.cmd_shim(
+        &npm,
+        "codex",
+        r"node_modules\@openai\codex\bin\codex.js",
+        true,
+    );
+    let target = npm.join(r"node_modules\@openai\codex\bin\codex.js");
+    let deny = tokio::process::Command::new("icacls")
+        .arg(&target)
+        .args(["/deny", "*S-1-1-0:(R)"])
+        .output()
+        .await
+        .unwrap();
+    assert!(deny.status.success(), "{deny:?}");
+    let output = fixture.run(&npm.display().to_string()).await;
+    let restore = tokio::process::Command::new("icacls")
+        .arg(&target)
+        .args(["/remove:d", "*S-1-1-0"])
+        .output()
+        .await
+        .unwrap();
+    assert!(restore.status.success(), "{restore:?}");
+    let found = parse(&output, OsFamily::Windows).unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].state, TargetState::Denied);
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Windows);
+    assert_eq!(installs[0].identity.product(), None);
+    assert_eq!(installs[0].version, None);
+}
+
+#[cfg(windows)]
+struct WindowsFixture {
+    root: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsFixture {
+    fn new(label: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("tauminus-agents-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    /// An npm package under `prefix\node_modules` with its entry file and `package.json`. The
+    /// entry file, if anything ran it, would leave a mark.
+    fn package(&self, prefix: &std::path::Path, name: &str, entry: &str, version: &str) {
+        let home = prefix.join("node_modules").join(name.replace('/', "\\"));
+        let file = home.join(entry);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "require('fs').writeFileSync('{}', 'x')\n",
+                self.mark().display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("package.json"),
+            format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\"\n}}\n"),
+        )
+        .unwrap();
+    }
+
+    /// An npm `cmd-shim` `.cmd`, the way npm 7 and later write it; `node` says whether it
+    /// starts the target with Node. Its first command leaves a mark if anything runs it.
+    fn cmd_shim(&self, dir: &std::path::Path, name: &str, target: &str, node: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let start = if node {
+            format!(
+                "IF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{target}\" %*\r\n"
+            )
+        } else {
+            format!("\"%dp0%\\{target}\"   %*\r\n")
+        };
+        let text = format!(
+            "@ECHO off\r\necho ran> \"{}\"\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n{start}",
+            self.mark().display()
+        );
+        std::fs::write(dir.join(format!("{name}.cmd")), text).unwrap();
+    }
+
+    /// An npm `cmd-shim` `.ps1`.
+    fn ps1_shim(&self, dir: &std::path::Path, name: &str, target: &str, node: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = if node {
+            format!("& \"$basedir/node$exe\"  \"$basedir/{target}\" $args")
+        } else {
+            format!("& \"$basedir/{target}\" $args")
+        };
+        let text = format!(
+            "#!/usr/bin/env pwsh\n[IO.File]::WriteAllText('{}', 'x')\n$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\n$exe=\"\"\nif ($PSVersionTable.PSVersion -lt \"6.0\" -or $IsWindows) {{\n  $exe=\".exe\"\n}}\n{run}\nexit $LASTEXITCODE\n",
+            self.mark().display()
+        );
+        std::fs::write(dir.join(format!("{name}.ps1")), text).unwrap();
+    }
+
+    fn mark(&self) -> std::path::PathBuf {
+        self.root.join("ran.txt")
+    }
+
+    /// Runs the exact inventory script with only `path` and the system directories on `PATH`.
+    async fn run(&self, path: &str) -> Vec<u8> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        let system32 = format!("{root}\\System32");
+        let powershell = format!("{system32}\\WindowsPowerShell\\v1.0");
+        let argv = scripts::agents_argv(OsFamily::Windows);
+        let output = tokio::process::Command::new(format!("{powershell}\\powershell.exe"))
+            .args(&argv[1..])
+            .env_clear()
+            .env("SystemRoot", &root)
+            .env("ComSpec", format!("{system32}\\cmd.exe"))
+            .env("PATH", format!("{path};{system32};{root};{powershell}"))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn assert_nothing_ran(&self) {
+        assert!(!self.mark().exists(), "a shim or entry point was started");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Unix only: the exact POSIX script over symbolic links the way npm installs them, a broken
+/// link, a native program that only shares a name, and an unreadable target.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_posix_script_follows_npm_links_without_running_them() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("tauminus-agents-posix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mark = root.join("ran");
+    let package = |prefix: &str, name: &str, entry: &str, version: &str| {
+        let home = root.join(prefix).join("lib/node_modules").join(name);
+        let file = home.join(entry);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "#!/usr/bin/env node\nrequire('fs').writeFileSync('{}', 'x')\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            home.join("package.json"),
+            format!("{{\n\t\"name\": \"{name}\",\n\t\"version\": \"{version}\"\n}}\n"),
+        )
+        .unwrap();
+        file
+    };
+    let claude = package("a", "@anthropic-ai/claude-code", "cli.js", "2.1.100");
+    let older = package("b", "@anthropic-ai/claude-code", "cli.js", "1.0.30");
+    let codex = package("a", "@openai/codex", "bin/codex.js", "0.179.0");
+    let bins = ["a/bin", "b/bin", "alias", "tools"].map(|d| root.join(d));
+    for dir in &bins {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    symlink(&claude, bins[0].join("claude")).unwrap();
+    symlink(&codex, bins[0].join("codex")).unwrap();
+    symlink(&older, bins[1].join("claude")).unwrap();
+    // A relative link to the first install.
+    symlink(
+        "../a/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        bins[2].join("claude"),
+    )
+    .unwrap();
+    symlink(root.join("gone/cli.js"), bins[2].join("codex")).unwrap();
+    let goose = bins[3].join("goose");
+    std::fs::write(&goose, b"\x7fELF not a real program").unwrap();
+    std::fs::set_permissions(&goose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = bins
+        .iter()
+        .map(|d| d.display().to_string())
+        .chain(["/usr/bin".into(), "/bin".into()])
+        .collect::<Vec<_>>()
+        .join(":");
+    let argv = scripts::agents_argv(OsFamily::Posix);
+    let output = tokio::process::Command::new("/bin/sh")
+        .args(&argv[1..])
+        .env_clear()
+        .env("PATH", format!("{path}:{}", bins[0].display()))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = parse(&output.stdout, OsFamily::Posix).unwrap();
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Posix);
+    let summary: Vec<_> = installs
+        .iter()
+        .map(|i| {
+            (
+                i.identity.product(),
+                i.state,
+                i.paths.len(),
+                i.version.as_ref().map(|v| v.version.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                2,
+                Some("2.1.100")
+            ),
+            (
+                Some(AgentProduct::Codex),
+                TargetState::Resolved,
+                1,
+                Some("0.179.0")
+            ),
+            (
+                Some(AgentProduct::ClaudeCode),
+                TargetState::Resolved,
+                1,
+                Some("1.0.30")
+            ),
+            (None, TargetState::Missing, 1, None),
+            (None, TargetState::Itself, 1, None),
+        ],
+        "{installs:#?}"
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::Npm("@anthropic-ai/claude-code"))
+    );
+    assert!(!mark.exists(), "an entry point was started");
+    std::fs::remove_dir_all(&root).unwrap();
+}

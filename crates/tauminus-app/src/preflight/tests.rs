@@ -37,9 +37,30 @@ impl HostBindings for Bind {
         Box::pin(async { Ok(self.0.lock().unwrap().clone()) })
     }
 }
+/// Answers the probe groups from `responses`, in order, and the agent inventory apart from
+/// them, from `agents` (an empty listing once that runs out), so a test of the groups counts
+/// only group requests.
 struct Fake {
     responses: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
     requests: Mutex<Vec<ExecRequest>>,
+    agents: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
+    agent_requests: Mutex<Vec<ExecRequest>>,
+}
+impl Fake {
+    fn new(responses: Vec<Result<ExecOutput, ExecError>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+            agents: Mutex::new(VecDeque::new()),
+            agent_requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+/// Whether `request` is the agent inventory of either family.
+fn is_agents(request: &ExecRequest) -> bool {
+    [OsFamily::Posix, OsFamily::Windows]
+        .into_iter()
+        .any(|family| request.argv == scripts::agents_argv(family))
 }
 impl HostExec for Fake {
     fn run<'a>(
@@ -47,6 +68,16 @@ impl HostExec for Fake {
         _: &'a HostRef,
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        if is_agents(&request) {
+            self.agent_requests.lock().unwrap().push(request);
+            let result = self
+                .agents
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| output(""));
+            return Box::pin(async move { result });
+        }
         self.requests.lock().unwrap().push(request);
         let result = self.responses.lock().unwrap().pop_front().unwrap();
         Box::pin(async move { result })
@@ -71,10 +102,7 @@ fn setup(responses: Vec<Result<ExecOutput, ExecError>>) -> (Preflight, Arc<Fake>
     (preflight, fake)
 }
 fn setup_bound(responses: Vec<Result<ExecOutput, ExecError>>) -> (Preflight, Arc<Fake>, Arc<Bind>) {
-    let fake = Arc::new(Fake {
-        responses: Mutex::new(responses.into()),
-        requests: Mutex::new(Vec::new()),
-    });
+    let fake = Arc::new(Fake::new(responses));
     let bind = Arc::new(Bind::default());
     (
         Preflight::new(fake.clone(), Arc::new(Memory::default()), bind.clone()),
@@ -463,6 +491,11 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
             .iter()
             .all(|p| p.status == CheckStatus::Unsupported && p.reason.is_some())
     );
+    // The agent inventory keeps the same boundary.
+    assert!(fake.agent_requests.lock().unwrap().is_empty());
+    let agents = inventory.agents.unwrap();
+    assert_eq!(agents.status, CheckStatus::Unsupported);
+    assert_eq!(agents.reason.as_deref(), Some(Reason::WindowsSsh.message()));
 }
 
 /// The version a recognized banner gives for a tool, by the test's own table of banner
@@ -2863,10 +2896,9 @@ impl InventoryStore for Corrupt {
 
 #[tokio::test]
 async fn an_unreadable_row_is_reported_by_reads_only_and_a_refresh_replaces_it() {
-    let fake = Arc::new(Fake {
-        responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tyes\n").into()),
-        requests: Mutex::new(Vec::new()),
-    });
+    let fake = Arc::new(Fake::new(round(
+        "found\tbash\t/bin/bash\tbash 5\tunknown\tyes\n",
+    )));
     let preflight = Preflight::new(
         fake,
         Arc::new(Corrupt(Mutex::new(None))),
@@ -2954,10 +2986,9 @@ async fn a_transient_read_failure_writes_nothing_and_a_repairable_row_is_replace
         || StateError::Closed,
     ] {
         let store = flaky(Some(transient));
-        let fake = Arc::new(Fake {
-            responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tno\n").into()),
-            requests: Mutex::new(Vec::new()),
-        });
+        let fake = Arc::new(Fake::new(round(
+            "found\tbash\t/bin/bash\tbash 5\tunknown\tno\n",
+        )));
         let preflight = Preflight::new(fake, store.clone(), Arc::new(Bind::default()));
         assert!(
             preflight
@@ -2992,10 +3023,9 @@ async fn a_transient_read_failure_writes_nothing_and_a_repairable_row_is_replace
         },
     ] {
         let store = flaky(Some(repairable));
-        let fake = Arc::new(Fake {
-            responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tno\n").into()),
-            requests: Mutex::new(Vec::new()),
-        });
+        let fake = Arc::new(Fake::new(round(
+            "found\tbash\t/bin/bash\tbash 5\tunknown\tno\n",
+        )));
         let preflight = Preflight::new(fake, store.clone(), Arc::new(Bind::default()));
         let fresh = preflight
             .preflight_run(&HostRef::Local, OsFamily::Posix, 5)
@@ -3384,6 +3414,9 @@ async fn local_agent_probe_rechecks_only_one_cli_without_replacing_saved_results
     assert_eq!(exec.requests.lock().unwrap().len(), 1);
     let inventory = preflight.inventory_get(&HostRef::Local).await.unwrap();
     assert_eq!(inventory.probes, [] as [ProbeResult; 0]);
+    // The recheck before a launch reads no inventory.
+    assert!(exec.agent_requests.lock().unwrap().is_empty());
+    assert_eq!(facts.agents, None);
 }
 
 /// The agent probe groups are the catalog's, so the saved inventory keys
@@ -3404,5 +3437,259 @@ fn agent_probe_groups_are_the_catalogs() {
             tauminus_domain::agent_product::candidates(group).any(|c| c.product == product),
             "{group}"
         );
+    }
+}
+
+/// The group outputs of a Windows check whose explicit `claude` group found the native install
+/// at `path` and read its banner.
+fn windows_round(path: &str) -> Vec<Result<ExecOutput, ExecError>> {
+    let mut responses =
+        round("found\tpowershell.exe\tC:\\Windows\\powershell.exe\t5.1\tunknown\tyes\n");
+    responses[3] = output(&format!(
+        "found\tclaude\t{path}\t2.1.355 (Claude Code)\u{1f}0\u{1f}\tunknown\tno\nauth\tclaude\t{{\"loggedIn\": true}}\n"
+    ));
+    responses[4] = output("");
+    responses[5] = output("");
+    responses
+}
+
+fn agent_record(fields: [&str; 9]) -> String {
+    format!("agent\t{}\n", fields.join("\t"))
+}
+
+/// A full check runs the inventory once, after the explicit groups, with the same limits and
+/// no new prompt, and the native `~\.local\bin\claude.exe` is Claude Code by its own explicit
+/// version check, while a Codex npm shim is Codex by its package.
+#[tokio::test]
+async fn a_full_check_inventories_agent_clis_beside_the_explicit_checks() {
+    use tauminus_domain::agent_inventory::{Evidence, Identity, VersionFrom};
+    use tauminus_domain::agent_product::{AgentProduct, Fact, InstallSource};
+    let native = r"C:\Users\PC\.local\bin\claude.exe";
+    let (preflight, fake) = setup(windows_round(native));
+    let codex = r"C:\Users\PC\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js";
+    let listing = [
+        agent_record([
+            "claude", native, "file", "self", native, "native", "-", "", "",
+        ]),
+        agent_record([
+            "codex",
+            r"C:\Users\PC\AppData\Roaming\npm\codex.cmd",
+            "shim",
+            "ok",
+            codex,
+            "script",
+            r#"{"name": "@openai/codex", "version": "0.179.0"}"#,
+            "",
+            "",
+        ]),
+    ]
+    .concat();
+    fake.agents.lock().unwrap().push_back(output(&listing));
+    let result = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Windows, 77)
+        .await
+        .unwrap();
+    // The explicit checks are as they were: eight groups, the claude row with its version.
+    assert_eq!(fake.requests.lock().unwrap().len(), 8);
+    let claude = &result.probe("claude").unwrap().data[0];
+    assert_eq!(claude.version.as_deref(), Some("2.1.355"));
+    assert_eq!(claude.signed_in, SignIn::SignedIn);
+    {
+        let requests = fake.agent_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].argv, scripts::agents_argv(OsFamily::Windows));
+        assert!(requests[0].live_only);
+        assert_eq!(requests[0].timeout, EXEC_TIMEOUT);
+        assert_eq!(requests[0].max_output, EXEC_OUTPUT);
+    }
+    let agents = result.agents.as_ref().unwrap();
+    assert_eq!(agents.status, CheckStatus::Found);
+    assert_eq!(agents.checked_ms, 77);
+    assert_eq!(agents.installs.len(), 2);
+    let native_install = &agents.installs[0];
+    assert_eq!(
+        native_install.identity,
+        Identity::Confirmed {
+            product: AgentProduct::ClaudeCode,
+            by: Evidence::VersionCommand
+        }
+    );
+    assert_eq!(native_install.paths, [native]);
+    assert_eq!(native_install.source, Fact::Unknown);
+    let version = native_install.version.as_ref().unwrap();
+    assert_eq!(
+        (version.version.as_str(), version.from),
+        ("2.1.355", VersionFrom::VersionCommand)
+    );
+    assert_eq!(native_install.observed_ms, Some(77));
+    let npm = &agents.installs[1];
+    assert_eq!(npm.identity.product(), Some(AgentProduct::Codex));
+    assert_eq!(npm.source, Fact::Known(InstallSource::Npm("@openai/codex")));
+    // Stored with the rest of the host's facts.
+    assert_eq!(
+        preflight.inventory_get(&HostRef::Local).await.unwrap(),
+        result
+    );
+}
+
+/// A check after `PATH` changed replaces the installs; a check whose inventory fails keeps the
+/// last ones, stale, with their own time; a clean empty listing proves them gone. An explicit
+/// check from an earlier run never confirms a product.
+#[tokio::test]
+async fn a_changed_path_replaces_installs_and_a_failure_keeps_them_stale() {
+    use tauminus_domain::agent_product::AgentProduct;
+    let mut responses = round("found\tbash\t/bin/bash\tbash\tunknown\tyes\n");
+    for _ in 0..3 {
+        responses.extend(round("found\tbash\t/bin/bash\tbash\tunknown\tyes\n"));
+    }
+    let (preflight, fake) = setup(responses);
+    let at = |dir: &str| {
+        agent_record([
+            "claude",
+            &format!("{dir}/claude"),
+            "link",
+            "ok",
+            &format!("{dir}/../lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            "script",
+            "-",
+            "",
+            "",
+        ])
+    };
+    {
+        let mut agents = fake.agents.lock().unwrap();
+        agents.push_back(output(&at("/a/bin")));
+        agents.push_back(output(&at("/b/bin")));
+        agents.push_back(Err(ExecError::TimedOut));
+        agents.push_back(output(""));
+    }
+    let run = |at| {
+        let preflight = &preflight;
+        async move {
+            preflight
+                .preflight_run(&HostRef::Local, OsFamily::Posix, at)
+                .await
+                .unwrap()
+                .agents
+                .unwrap()
+        }
+    };
+    let first = run(1).await;
+    assert_eq!(first.installs[0].paths, ["/a/bin/claude"]);
+    let second = run(2).await;
+    assert_eq!(second.installs.len(), 1, "the old PATH entry is gone");
+    assert_eq!(second.installs[0].paths, ["/b/bin/claude"]);
+    assert_eq!(
+        second.installs[0].identity.product(),
+        Some(AgentProduct::ClaudeCode)
+    );
+    let third = run(3).await;
+    assert_eq!(third.status, CheckStatus::Failed);
+    assert_eq!(third.reason.as_deref(), Some(Reason::Timeout.message()));
+    assert_eq!(third.installs, second.installs);
+    assert_eq!(third.observed_ms, Some(2));
+    assert!(third.is_stale(&third.installs[0]));
+    let fourth = run(4).await;
+    assert_eq!(fourth.status, CheckStatus::NotFound);
+    assert_eq!(fourth.installs.len(), 0, "{fourth:?}");
+}
+
+/// An offline or unreachable host keeps its last inventory, marked failed; a repointed host
+/// keeps none of the old endpoint's.
+#[tokio::test]
+async fn an_offline_host_keeps_its_last_inventory_and_a_repointed_one_drops_it() {
+    let mut responses = round("found\tbash\t/bin/bash\tbash\tunknown\tyes\n");
+    responses.extend(round("found\tbash\t/bin/bash\tbash\tunknown\tyes\n"));
+    let (preflight, fake, bind) = setup_bound(responses);
+    fake.agents.lock().unwrap().push_back(output(&agent_record([
+        "goose",
+        "/usr/local/bin/goose",
+        "file",
+        "self",
+        "/usr/local/bin/goose",
+        "native",
+        "-",
+        "",
+        "",
+    ])));
+    bind.set("endpoint-a");
+    let checked = checked_under(&preflight, "endpoint-a", 5).await;
+    let before = checked.agents.unwrap();
+    assert_eq!(before.installs.len(), 1);
+    assert_eq!(before.installs[0].identity.product(), None, "a name alone");
+    let offline = preflight
+        .failed(
+            &saved(),
+            Reason::Unreachable,
+            6,
+            Ok(Some("endpoint-a".into())),
+        )
+        .await
+        .unwrap()
+        .agents
+        .unwrap();
+    assert_eq!(offline.status, CheckStatus::Failed);
+    assert_eq!(
+        offline.reason.as_deref(),
+        Some(Reason::Unreachable.message())
+    );
+    assert_eq!(offline.installs, before.installs);
+    assert_eq!(offline.observed_ms, Some(5));
+    bind.set("endpoint-b");
+    assert_eq!(
+        preflight.inventory_get(&saved()).await.unwrap().agents,
+        None
+    );
+    let repointed = checked_under(&preflight, "endpoint-b", 7)
+        .await
+        .agents
+        .unwrap();
+    assert_eq!(repointed.status, CheckStatus::NotFound);
+    assert_eq!(repointed.installs.len(), 0, "{repointed:?}");
+}
+
+/// The inventory scripts only list and read: they start no agent CLI, install nothing, change
+/// no profile and reach no network. The command names they hold are the catalog's.
+#[test]
+fn the_inventory_scripts_only_read() {
+    for family in [OsFamily::Posix, OsFamily::Windows] {
+        let argv = scripts::agents_argv(family);
+        let script = argv.last().unwrap();
+        for forbidden in [
+            "install ",
+            "upgrade ",
+            "update",
+            "--version",
+            " login",
+            "auth ",
+            "Native ",
+            "Start-Process",
+            "Invoke-",
+            "Set-Content",
+            "Remove-Item",
+            "New-Item",
+            "Out-File",
+            "sudo ",
+            "curl",
+            "wget",
+            "http",
+            "npm install",
+            "npx ",
+            "$PROFILE",
+            ".bashrc",
+            "eval",
+            "exec ",
+        ] {
+            let body = match family {
+                // The Windows prelude defines the launcher of the explicit groups; the
+                // inventory body never calls it.
+                OsFamily::Windows => script.split("function Meta(").nth(1).unwrap(),
+                OsFamily::Posix => script.as_str(),
+            };
+            assert!(!body.contains(forbidden), "{family:?}: {forbidden}");
+        }
+        for command in tauminus_domain::agent_inventory::commands() {
+            assert!(script.contains(command), "{command}");
+        }
     }
 }
