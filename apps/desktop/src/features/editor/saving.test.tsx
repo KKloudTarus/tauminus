@@ -58,6 +58,34 @@ it("saves by itself 900 ms after typing stops, as an automatic save", async () =
   expect(vi.mocked(f.client.write).mock.calls[0]?.[4]).toMatchObject({ auto: true });
 });
 
+it("holds the auto save while Save changes? asks, so Discard drops the text", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  await pastDelay();
+  expect(f.client.write).not.toHaveBeenCalled();
+
+  // Keep editing starts the wait again.
+  await dialog.getByRole("button", { name: "Keep editing" }).click();
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list ()");
+
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect.element(dialog).toBeVisible();
+  await pastDelay();
+  await dialog.getByRole("button", { name: "Discard" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  await pastDelay();
+  expect(await f.text("notes.txt")).toBe("list ()");
+  expect(f.client.write).toHaveBeenCalledTimes(1);
+});
+
 it("a pending auto save does not write when the host leaves the list during the delay", async () => {
   const f = await fixture(undefined, { autoSave: true });
   await render(<Mounted f={f} />);

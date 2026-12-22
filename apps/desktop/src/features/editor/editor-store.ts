@@ -710,6 +710,7 @@ export class EditorStore {
           fromPreviewClick: request.keepTab === false,
         },
       });
+      this.#cancel(request.projectId);
       return;
     }
     this.#replace(request);
@@ -976,15 +977,25 @@ export class EditorStore {
   /** Starts the 900 ms wait for an automatic save, again from now. */
   #schedule(projectId: string): void {
     this.#cancel(projectId);
+    if (this.#asks(projectId)) return;
     if (!this.#autoSaveOf(this.#snapshot.docs.get(projectId)).on) return;
     const timer = setTimeout(() => {
       this.#timers.delete(projectId);
       // Asked again when it is due: the host may have been removed meanwhile.
+      if (this.#asks(projectId)) return;
       if (this.#autoSaveOf(this.#snapshot.docs.get(projectId)).on)
         void this.save(projectId, "auto");
       else this.#refresh();
     }, AUTO_SAVE_DELAY_MS);
     this.#timers.set(projectId, timer);
+  }
+
+  /**
+   * Whether the unsaved question is open for the project. No automatic save
+   * runs meanwhile, so Discard drops what the question was about.
+   */
+  #asks(projectId: string): boolean {
+    return this.#snapshot.asking?.projectId === projectId;
   }
 
   #cancel(projectId: string): void {
@@ -1663,6 +1674,7 @@ export class EditorStore {
     if (doc.dirty) {
       this.#next.delete(projectId);
       this.#set({ asking: { projectId } });
+      this.#cancel(projectId);
       return false;
     }
     this.#remove(projectId);
@@ -1682,7 +1694,11 @@ export class EditorStore {
     const next = this.#next.get(projectId);
     this.#next.delete(projectId);
     this.#set({ asking: undefined });
-    if (choice === "keep") return "kept";
+    if (choice === "keep") {
+      // The wait for an automatic save starts again from the answer.
+      if (this.#snapshot.docs.get(projectId)?.dirty) this.#schedule(projectId);
+      return "kept";
+    }
     if (choice === "save") {
       const generation = this.#snapshot.docs.get(projectId)?.generation;
       const latest = this.#deferNavigation(projectId);

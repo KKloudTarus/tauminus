@@ -677,6 +677,11 @@
   min-width: 0;
   max-width: 100%;
 }
+/* A host name reads as one word: the file path takes the narrowing. */
+.editor-unsaved-host {
+  flex: none;
+  white-space: nowrap;
+}
 .editor-unsaved-where > .font-mono {
   font-weight: 600;
   overflow-wrap: anywhere;
