@@ -1,5 +1,7 @@
 # Security review for v0.6
 
+> History: the tmux and Herdr parts below no longer apply. See [ADR 0051](adr/0051-remove-tmux-and-herdr.md).
+
 This review used the earlier v0.6 label for the rebuild, which shipped as release 0.1.0 on 2026-12-13. Its baseline `0df817d7` and its reviewed revision `41ec699f` are both ancestors of the v0.1.0 tag; changes after them are not reviewed here.
 
 This review follows a user action from the desktop or phone UI to the component that can change a host, a credential or local state. It covers plan §3.9 and requirements 27-R4 (guarded shell calls), 27-R8 (agent credentials), 14.3-R1 (preview isolation) and 25.8 (agent authority). The source baseline is `0df817d7575ac49ae04ed75a262f22b0fa35cf73`. Independent source review covered the command inventory, native vault boundary, preview platform gate and the limits of the M6 demo. [Plan](plan/epic.md#39-ipc-surface-changes), [Requirements](plan/requirements.md), [Review issue](https://github.com/KKloudTarus/tauminus/issues/221)
