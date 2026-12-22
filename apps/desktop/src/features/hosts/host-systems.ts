@@ -16,6 +16,10 @@
 //      Overlapping live checks use request order, independent of the desktop clock.
 //   4. A check that did not find the system keeps the one found before: a
 //      host that was offline for one check keeps its mark.
+//   5. A host saved without a check (imported, or saved from the form) has
+//      no system. Once its row shows it connected, the store checks it once
+//      per run. The check reuses the live login and never prompts; one that
+//      fails is not retried until the app starts again.
 //
 // Cost: a lookup is one map probe. At most SYSTEM_REQUESTS reads run at once;
 // the remaining stored reads wait in a queue.
@@ -30,6 +34,7 @@ import type {
   PreflightClient,
   SettingsSpec,
 } from "@/ipc/index.ts";
+import type { HostLinkClient } from "@/ipc/host-links.ts";
 
 /** Reads in flight at once. */
 export const SYSTEM_REQUESTS = 4;
@@ -61,6 +66,10 @@ interface HostSystem {
   read?: StoredRead;
   /** Infinity while reading or after success. A failure records its retry deadline. */
   nextRead: number;
+  /** A stored read came back without the `os` check: the host was never checked. */
+  unchecked?: boolean;
+  /** Watches the host's link while it waits for its first check. */
+  stopLink?: () => void;
   timer?: ReturnType<typeof setTimeout>;
   listeners: Set<() => void>;
 }
@@ -111,11 +120,15 @@ export class HostSystems {
   readonly #inner: PreflightClient | undefined;
   readonly #entries = new Map<string | null, HostSystem>();
   readonly #queue = new Set<StoredRead>();
+  readonly #links: HostLinkClient | undefined;
+  /** Hosts checked this run because they had no system: never twice. */
+  readonly #learned = new Set<string>();
   #targets?: Map<string, string>;
   #running = 0;
 
-  constructor(inner: PreflightClient | undefined) {
+  constructor(inner: PreflightClient | undefined, links?: HostLinkClient) {
     this.#inner = inner;
+    this.#links = links;
     this.client = inner && {
       get: (host) => this.#stored(host, true),
       run: (host) => this.#read(host, () => inner.run(host)),
@@ -154,6 +167,8 @@ export class HostSystems {
     return () => {
       entry.listeners.delete(listener);
       if (!entry.listeners.size) {
+        entry.stopLink?.();
+        delete entry.stopLink;
         this.#cancel(entry, false);
         if (this.#targets && !this.#targets.has(host)) this.#entries.delete(host);
       }
@@ -247,6 +262,32 @@ export class HostSystems {
     }
   }
 
+  /** Rule 5: check a never-checked host once, when its link is up. */
+  #learnWhenConnected(host: string, entry: HostSystem): void {
+    const run = this.client?.run;
+    if (!this.#links || !run || entry.stopLink || this.#learned.has(host)) return;
+    if (!entry.listeners.size) return;
+    let stop: (() => void) | undefined = undefined;
+    const done = () => {
+      stop?.();
+      if (entry.stopLink && entry.stopLink === stop) delete entry.stopLink;
+    };
+    stop = this.#links.subscribe(
+      host,
+      (view) => {
+        if (view.kind !== "status" || view.connection.kind !== "connected") return;
+        if (this.#learned.has(host) || !entry.unchecked) return done();
+        this.#learned.add(host);
+        done();
+        void run(host).catch(() => {});
+      },
+      () => done(),
+    );
+    // The first status can arrive before subscribe returns.
+    if (this.#learned.has(host)) stop();
+    else entry.stopLink = stop;
+  }
+
   async #read(
     host: string | null,
     load: () => Promise<InventoryView>,
@@ -271,6 +312,10 @@ export class HostSystems {
       }
       if (host === null || (this.#targets && !this.#targets.has(host))) return view;
       const found = systemOf(view);
+      if (stored && !view.probes.some((p) => p.group === "os")) {
+        entry.unchecked = true;
+        this.#learnWhenConnected(host, entry);
+      }
       if (found && found !== entry.system) {
         entry.system = found;
         for (const listener of entry.listeners) listener();

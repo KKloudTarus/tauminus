@@ -3,7 +3,8 @@
 
 import { describe, expect, test, vi } from "vitest";
 
-import type { InventoryView, PreflightClient } from "@/ipc/index.ts";
+import type { HostLinkClient } from "@/ipc/host-links.ts";
+import type { InventoryView, LinkView, PreflightClient } from "@/ipc/index.ts";
 
 import { HostSystems, RETRY_MS, SYSTEM_REQUESTS, systemOf } from "./host-systems.ts";
 
@@ -95,6 +96,71 @@ describe("systemOf", () => {
 });
 
 describe("HostSystems", () => {
+  /** A link client whose statuses the test sends. */
+  function links() {
+    const listeners = new Map<string, (view: LinkView) => void>();
+    let stops = 0;
+    const fake: HostLinkClient = {
+      subscribe: (id, status) => {
+        listeners.set(id, status);
+        return () => {
+          stops++;
+          listeners.delete(id);
+        };
+      },
+      reconnect: async () => {},
+      cancel: async () => {},
+      disable: async () => {},
+    };
+    const send = (id: string, kind: "connected" | "disconnected") =>
+      listeners.get(id)?.({ kind: "status", connection: { kind } } as unknown as LinkView);
+    return { fake, send, listening: (id: string) => listeners.has(id), stops: () => stops };
+  }
+
+  test("checks a never-checked host once, when it connects", async () => {
+    const { fake, reads, runs } = client();
+    const link = links();
+    const systems = new HostSystems(fake, link.fake);
+    systems.watch("oci", () => {});
+    reads[0]?.resolve({ ...inventory(undefined), probes: [] });
+    await settle();
+    expect(link.listening("oci")).toBe(true);
+    link.send("oci", "disconnected");
+    expect(runs).toHaveLength(0);
+    link.send("oci", "connected");
+    expect(runs.map((r) => r.host)).toEqual(["oci"]);
+    expect(link.listening("oci")).toBe(false);
+    runs[0]?.resolve(inventory("Linux", "ol"));
+    await settle();
+    expect(systems.system("oci")).toBe("Linux");
+    // Never twice in a run, even when a row asks again.
+    systems.watch("oci", () => {});
+    link.send("oci", "connected");
+    expect(runs).toHaveLength(1);
+  });
+
+  test("leaves a host with a kept os check, even a failed one, to explicit checks", async () => {
+    const { fake, reads, runs } = client();
+    const link = links();
+    const systems = new HostSystems(fake, link.fake);
+    systems.watch("web", () => {});
+    reads[0]?.resolve(inventory("failed"));
+    await settle();
+    expect(link.listening("web")).toBe(false);
+    expect(runs).toHaveLength(0);
+  });
+
+  test("stops waiting for the link when the last row goes", async () => {
+    const { fake, reads } = client();
+    const link = links();
+    const systems = new HostSystems(fake, link.fake);
+    const unwatch = systems.watch("oci", () => {});
+    reads[0]?.resolve({ ...inventory(undefined), probes: [] });
+    await settle();
+    unwatch();
+    expect(link.listening("oci")).toBe(false);
+  });
+
   test("reads a host's kept checks once, however many rows ask", async () => {
     const { fake, reads } = client();
     const systems = new HostSystems(fake);
