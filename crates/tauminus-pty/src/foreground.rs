@@ -2,20 +2,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Foreground activity in a local terminal, sampled only when asked.
-//! Windows inspects descendants' executable names. Linux inspects the
+//! Windows inspects descendants' executable names. Linux and macOS inspect the
 //! foreground group leader's executable and, for known interpreters only,
 //! its script entry point. Only the closed set of badge identifiers leaves here.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
 #[cfg(any(windows, test))]
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::io::{BufRead, BufReader, Read};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 use tauminus_app::ports::{Foreground, ForegroundAgent};
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn agent(name: &str) -> Option<ForegroundAgent> {
     use ForegroundAgent::{ClaudeCode, Codex, Cursor, GeminiCli, Hermes, Omp, OpenCode, Pi};
     Some(match name {
@@ -51,7 +54,7 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Foreground {
 
 /// Only a supported interpreter may use its first script argument to identify an agent.
 /// An ordinary executable's operands are never read, even if one happens to name an agent.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
     if let Some(found) = agent(name) {
         return Foreground::Agent(found);
@@ -67,7 +70,7 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
     let Some(input) = cmdline() else {
         return Foreground::Running;
     };
-    // Two Linux paths plus their delimiters. A missing or truncated script isn't a match.
+    // Two paths at Linux's PATH_MAX, which exceeds macOS's, plus their delimiters. A missing or truncated script isn't a match.
     let mut input = BufReader::new(input.take(2 * 4096 + 2));
     let mut script = Vec::new();
     if input.skip_until(0).is_err()
