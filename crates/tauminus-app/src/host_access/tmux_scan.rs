@@ -11,7 +11,6 @@ use tauminus_domain::{
     read_created, read_created_with_pane, read_probe, tmux_session_id,
 };
 
-use crate::connections::LiveKey;
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan, TmuxVersionRead};
 use crate::ports::{
     AdmissionFence, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture,
@@ -20,9 +19,9 @@ use crate::ports::{
 use crate::tmux::{Change, TmuxError, interruptible};
 
 use super::{
-    Arc, AtomicBool, ExecError, ExecOutput, ExecRequest, Future, HostId, OpenClass, OsFamily,
+    AgentLink, Arc, AtomicBool, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, OsFamily,
     SshConnection, SshHosts, family_of_login_dir, open_sftp, remote_command, run_command,
-    run_command_noting, watch,
+    run_command_noting,
 };
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -948,63 +947,6 @@ const LAUNCH_POLL: Duration = if cfg!(test) {
     Duration::from_millis(100)
 };
 
-/// Launch data delivered outside the exec request for a host whose shell
-/// caps its command line (cmd.exe on Windows, 8,191 characters).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlainStaging {
-    /// Stages complete stdin until the PTY reads it or the host-side wait expires.
-    /// The transport appends the byte `1` to complete input only.
-    pub write: String,
-    /// The launch payload sent on stdin.
-    pub data: Vec<u8>,
-}
-
-/// Output kept from a staging command, which prints nothing when it works.
-const STAGE_OUTPUT: usize = 4 * 1024;
-/// A staging command that has not finished by then is given up.
-const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Runs the write of `staging` under the agent's admission `fence`. Errors
-/// name the failure and its exit status, never the data.
-async fn stage_plain(
-    channels: &super::ExecChannels,
-    connection: &Arc<dyn SshConnection>,
-    staging: &PlainStaging,
-    fence: &AdmissionFence,
-) -> Result<(), AgentRuntimeError> {
-    let permits = channels
-        .admit(OpenClass::Regular)
-        .map_err(|error| AgentRuntimeError::Unavailable(error.to_string()))?;
-    let mut request = ExecRequest::new(Vec::new()).limited(STAGE_OUTPUT, STAGE_TIMEOUT);
-    request.stdin = Some(staging.data.clone());
-    request.atomic_stdin = true;
-    let output = super::run_admitted_exec(
-        &channels.opens,
-        permits,
-        connection,
-        &staging.write,
-        &mut request,
-        None,
-        super::ExecReceipt {
-            admission: Some(fence),
-            ..super::ExecReceipt::default()
-        },
-    )
-    .await
-    .map_err(|error| {
-        AgentRuntimeError::Failed(format!(
-            "the agent's launch data could not be sent to the host: {error}"
-        ))
-    })?;
-    match output.code {
-        Some(0) => Ok(()),
-        code => Err(AgentRuntimeError::Failed(format!(
-            "the host could not save the agent's launch data (exit status {})",
-            code.map_or_else(|| "unknown".to_owned(), |code| code.to_string())
-        ))),
-    }
-}
-
 /// The words that verify a selected task checkout in the pane, checked with the
 /// launch words they precede. A run with worktree and worker access starts from
 /// the project's own checkout, never a selected task checkout.
@@ -1032,63 +974,7 @@ fn task_checkout_guard(
     Ok(guard)
 }
 
-/// Why no open link to a host could be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LiveLinkMiss {
-    /// The host is this computer, not a saved host.
-    NotSaved,
-    /// The login or its authorization refused, with the reason.
-    Refused(String),
-    /// No connection to the host is open.
-    NotConnected,
-}
-
-impl LiveLinkMiss {
-    /// The miss as a command that needed the link reports it.
-    pub(crate) fn into_reason(self) -> String {
-        match self {
-            Self::NotSaved => "This computer is not a saved host".to_owned(),
-            Self::Refused(reason) => reason,
-            Self::NotConnected => "not connected".to_owned(),
-        }
-    }
-}
-
-/// A link to a saved host that is open and authorized already, with what an
-/// action on it is raced against: the host being disabled or its sign-in
-/// changing.
-pub(crate) struct AgentLink {
-    task_checkout: Option<crate::ports::TaskAgentPin>,
-    pub(crate) host: HostId,
-    pub(crate) connection: Arc<dyn SshConnection>,
-    /// The host's admission epoch.
-    pub(crate) mode: watch::Receiver<u64>,
-    pub(crate) sign_in: Option<LiveKey>,
-}
-
 impl AgentLink {
-    #[cfg(test)]
-    pub(crate) fn unpinned_fixture(
-        host: HostId,
-        connection: Arc<dyn SshConnection>,
-        mode: watch::Receiver<u64>,
-        sign_in: Option<LiveKey>,
-    ) -> Self {
-        Self {
-            task_checkout: None,
-            host,
-            connection,
-            mode,
-            sign_in,
-        }
-    }
-
-    pub(super) fn binding(&self) -> Option<String> {
-        self.sign_in
-            .as_ref()
-            .map(|key| crate::preflight::target_binding(&key.target, key.identity.as_ref()))
-    }
-
     fn check_login(&self, expected: Option<&str>) -> Result<(), AgentRuntimeError> {
         if expected.is_some() && self.binding().as_deref() == expected {
             Ok(())
@@ -1096,20 +982,6 @@ impl AgentLink {
             Err(AgentRuntimeError::Unavailable(
                 "The saved host now uses another SSH login.".into(),
             ))
-        }
-    }
-
-    pub(super) fn revoked(&self) -> impl Future<Output = ()> + use<> {
-        let mut mode = self.mode.clone();
-        async move {
-            let _ = mode.changed().await;
-        }
-    }
-
-    async fn sign_in_changed(&self) {
-        match &self.sign_in {
-            Some(key) => key.sign_in_changed().await,
-            None => std::future::pending().await,
         }
     }
 }
@@ -1663,49 +1535,6 @@ impl SshHosts {
         }
     }
 
-    /// The link an agent action uses: one that is open and authorized
-    /// already. It never logs in and never prompts, so starting an agent
-    /// cannot open a connection of its own.
-    pub(super) async fn agent_link(&self, host: &HostRef) -> Result<AgentLink, AgentRuntimeError> {
-        self.live_link(host).await.map_err(|miss| {
-            AgentRuntimeError::Unavailable(match miss {
-                LiveLinkMiss::NotSaved => {
-                    "agent sessions run in tmux on a saved host: This computer has no tmux runtime yet"
-                        .into()
-                }
-                LiveLinkMiss::Refused(reason) => reason,
-                LiveLinkMiss::NotConnected => "the host is not connected: connect to it first".into(),
-            })
-        })
-    }
-
-    /// The open, authorized link to a saved host, without logging in or
-    /// prompting. Each caller words a miss for what it was asked to do.
-    pub(super) async fn live_link(&self, host: &HostRef) -> Result<AgentLink, LiveLinkMiss> {
-        let HostRef::Saved(id) = host else {
-            return Err(LiveLinkMiss::NotSaved);
-        };
-        let mode = self.connections.gate(id).mode.subscribe();
-        let admitted = *mode.borrow();
-        let key = self
-            .logins
-            .live_key(id)
-            .await
-            .map_err(LiveLinkMiss::Refused)?;
-        let (key, live) = self
-            .connections
-            .authorized_saved_target_by(&key, admitted)
-            .map_err(|e| LiveLinkMiss::Refused(e.to_string()))?
-            .ok_or(LiveLinkMiss::NotConnected)?;
-        Ok(AgentLink {
-            task_checkout: None,
-            host: id.clone(),
-            connection: live.connection,
-            mode,
-            sign_in: Some(key),
-        })
-    }
-
     /// Name the live SSH route whose binding supplied the orchestration checkout.
     pub async fn reviewed_agent_target(
         &self,
@@ -1717,73 +1546,6 @@ impl SshHosts {
         link.sign_in
             .map(|key| key.target)
             .ok_or_else(|| AgentRuntimeError::Unavailable("The SSH login is unavailable.".into()))
-    }
-
-    /// Resolve the lease first, then verify the lifetime captured under the host
-    /// book lock. Any lease obtained after replacement fails this check. After
-    /// it succeeds, all I/O uses this particular connection.
-    pub(super) async fn launch_lease(
-        &self,
-        host: &HostRef,
-        expected: Option<&crate::ports::AgentLink>,
-    ) -> Result<AgentLink, AgentRuntimeError> {
-        let mut lease = self.agent_link(host).await?;
-        if expected.is_some_and(crate::ports::AgentLink::retired) {
-            return Err(AgentRuntimeError::Unavailable(
-                "the saved host link was removed".into(),
-            ));
-        }
-        if let Some(pin) = expected.and_then(|link| link.1.as_ref()) {
-            if pin.connection
-                != Some(
-                    self.exec_channels(&lease.host, &lease.connection)
-                        .generation,
-                )
-            {
-                return Err(AgentRuntimeError::Unavailable(
-                    "The selected SSH connection changed.".into(),
-                ));
-            }
-            lease.task_checkout = Some(pin.clone());
-        }
-        Ok(lease)
-    }
-
-    /// Opens one agent on the already-authorized saved login. The transport
-    /// checks the fence at exec, after the PTY request, and owns no mux client.
-    /// With `staging`, the launch data reaches the host first, on the stdin
-    /// of a channel with no PTY, so `command` stays the same size whatever
-    /// the agent's arguments. The host expires unread data independently.
-    pub async fn open_plain_agent(
-        &self,
-        host: &HostRef,
-        expected: Option<&crate::ports::AgentLink>,
-        size: tauminus_domain::TerminalSize,
-        command: &str,
-        staging: Option<&PlainStaging>,
-    ) -> Result<crate::ports::TerminalStream, AgentRuntimeError> {
-        let link = self.launch_lease(host, expected).await?;
-        let admission = self
-            .agent_admission
-            .get()
-            .ok_or_else(|| AgentRuntimeError::Unavailable("host policy unavailable".into()))?;
-        let fence = admission.admit(&link.host).await?;
-        let channels = self.exec_channels(&link.host, &link.connection);
-        let start = async {
-            if let Some(staging) = staging {
-                stage_plain(&channels, &link.connection, staging, &fence).await?;
-            }
-            link.connection
-                .open_agent_pty(size, command, &fence)
-                .await
-                .map_err(|error| AgentRuntimeError::Failed(error.to_string()))
-        };
-        tokio::select! {
-            biased;
-            () = link.revoked() => Err(AgentRuntimeError::Unavailable("host disconnected".into())),
-            () = link.sign_in_changed() => Err(AgentRuntimeError::Unavailable("saved host login changed".into())),
-            opened = start => opened,
-        }
     }
 
     /// Starts an agent over `link`, raced against the host being disabled
