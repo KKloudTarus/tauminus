@@ -463,30 +463,33 @@ canon() {
   c=$(readlink -f -- "$1" 2>/dev/null) || c=$(realpath -- "$1" 2>/dev/null) || c=
   case "$c" in /*) ;; *) c=;; esac
 }
-# $1 with . and .. resolved as text, in $c.
-norm() {
-  out= rest=${1#/}
+# Where the link $1 leads when canon cannot tell, in $c: canon gives nothing once a parent of
+# the target is gone or cannot be searched. The path is resolved as the kernel does, one
+# component at a time from the root: every link met on the way, a linked directory included,
+# is replaced by what it names (at most 40 links), and `..` then leaves the real directory, not
+# the spelled one. From the first component that does not exist, or that a directory the
+# account cannot search hides, the rest is kept as written. A loop, or a link readlink cannot
+# read, gives nothing.
+follow() {
+  c= rest=${1#/} hops=0
   while [ -n "$rest" ]; do
     case "$rest" in */*) part=${rest%%/*}; rest=${rest#*/};; *) part=$rest; rest=;; esac
-    case "$part" in ''|.) ;; ..) out=${out%/*};; *) out=$out/$part;; esac
+    case "$part" in ''|.) continue;; ..) c=${c%/*}; continue;; esac
+    if [ -L "$c/$part" ]; then
+      hops=$((hops + 1))
+      [ "$hops" -le 40 ] || { c=; return 0; }
+      next=$(readlink -- "$c/$part" 2>/dev/null) || next=
+      case "$next" in '') c=; return 0;; /*) c=;; esac
+      rest=${next#/}${rest:+/$rest}
+    else
+      c=$c/$part
+    fi
   done
-  c=${out:-/}
-}
-# Where the link $1 leads when canon cannot tell, in $c: canon gives nothing once a parent of
-# the target is gone or cannot be searched. The link is followed one hop at a time with plain
-# readlink, at most 40 hops. A loop, or a hop readlink cannot read, gives nothing.
-follow() {
-  c=$1 hops=0
-  while [ -L "$c" ]; do
-    hops=$((hops + 1))
-    [ "$hops" -le 40 ] || { c=; return 0; }
-    next=$(readlink -- "$c" 2>/dev/null) || next=
-    case "$next" in '') c=; return 0;; /*) c=$next;; *) c=${c%/*}/$next;; esac
-  done
-  norm "$c"
+  c=${c:-/}
 }
 # The state of a target $1 that does not exist for this account, in $state: missing, unless
-# the nearest directory above it that exists is one the account cannot search.
+# the nearest directory above it that exists is one the account cannot search. $1 comes from
+# follow, so every directory above it that exists is a real one, never a link.
 gone() {
   d=${1%/*}
   while [ -n "$d" ] && [ ! -e "$d" ]; do d=${d%/*}; done

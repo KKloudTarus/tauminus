@@ -848,6 +848,103 @@ async fn the_posix_script_tells_missing_denied_and_runners_apart() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Unix only: a broken link is resolved through linked directories as the kernel resolves it.
+/// On a merged `/usr`, the same removed package reached from `/usr/bin` and `/bin` is one
+/// missing install; a package directory that links into a directory the account cannot search
+/// is denied; and `..` after a linked `PATH` directory leaves the real directory, so a file that
+/// only the spelled path would name is not taken for the target.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_posix_script_resolves_broken_links_through_linked_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("tauminus-agents-dirs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mkdir = |dir: &str| std::fs::create_dir_all(root.join(dir)).unwrap();
+    // Merged /usr: `bin` links to `usr/bin`, and the codex package directory was removed.
+    mkdir("usr/bin");
+    mkdir("usr/lib/node_modules/@openai");
+    symlink("usr/bin", root.join("bin")).unwrap();
+    symlink(
+        "../lib/node_modules/@openai/codex/bin/codex.js",
+        root.join("usr/bin/codex"),
+    )
+    .unwrap();
+    // `npm link` run as another account: the package directory links into its home.
+    let locked = root.join("home-other");
+    mkdir("home-other/src/claude-code");
+    std::fs::write(
+        locked.join("src/claude-code/cli.js"),
+        b"#!/usr/bin/env node\n",
+    )
+    .unwrap();
+    mkdir("usr/lib/node_modules/@anthropic-ai");
+    symlink(
+        locked.join("src/claude-code"),
+        root.join("usr/lib/node_modules/@anthropic-ai/claude-code"),
+    )
+    .unwrap();
+    symlink(
+        "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        root.join("usr/bin/claude"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A linked `PATH` directory whose entry names `../lib/x.js`: spelled from the link, that
+    // is a file that exists; from the real directory, it is gone.
+    mkdir("deep/a/bin");
+    mkdir("lib");
+    std::fs::write(root.join("lib/x.js"), b"#!/usr/bin/env node\n").unwrap();
+    symlink("deep/a/bin", root.join("bin2")).unwrap();
+    symlink("../lib/x.js", root.join("deep/a/bin/opencode")).unwrap();
+    let path = ["usr/bin", "bin", "bin2"]
+        .map(|d| root.join(d).display().to_string())
+        .join(":");
+    let argv = scripts::agents_argv(OsFamily::Posix);
+    let output = tokio::process::Command::new("/bin/sh")
+        .args(&argv[1..])
+        .env_clear()
+        .env("PATH", format!("{path}:/usr/bin:/bin"))
+        .output()
+        .await
+        .unwrap();
+    let privileged = std::fs::metadata(locked.join("src")).is_ok();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = parse(&output.stdout, OsFamily::Posix).unwrap();
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Posix);
+    let codex: Vec<_> = installs
+        .iter()
+        .filter(|i| i.paths.iter().any(|p| p.ends_with("/codex")))
+        .collect();
+    assert_eq!(codex.len(), 1, "{installs:#?}");
+    assert_eq!(codex[0].state, TargetState::Missing);
+    assert_eq!(codex[0].paths.len(), 2, "{installs:#?}");
+    assert_eq!(
+        codex[0].target.as_deref(),
+        root.join("usr/lib/node_modules/@openai/codex/bin/codex.js")
+            .to_str()
+    );
+    let claude: Vec<_> = found.iter().filter(|m| m.command == "claude").collect();
+    assert_eq!(claude.len(), 2, "{found:#?}");
+    let denied = if privileged {
+        TargetState::Resolved
+    } else {
+        TargetState::Denied
+    };
+    assert!(claude.iter().all(|m| m.state == denied), "{claude:#?}");
+    let opencode = found.iter().find(|m| m.command == "opencode").unwrap();
+    assert_eq!(opencode.state, TargetState::Missing, "{opencode:#?}");
+    assert_eq!(
+        opencode.target.as_deref(),
+        root.join("deep/a/lib/x.js").to_str()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Windows only: a shim that names a file on a network share is never followed there. Its
 /// record keeps no target, the rest of the inventory is still read, and nothing is opened.
 #[cfg(windows)]
