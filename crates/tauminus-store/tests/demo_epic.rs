@@ -5,7 +5,6 @@
 //! v0.1.0 with tmux and Herdr panes) and a host setting survive quit. The
 //! fixture never opens a connection.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -117,7 +116,6 @@ async fn save(path: &Path, host: &HostId) {
             tab: tab.clone(),
         });
         doc.tabs.push(SavedTab {
-            window_ratios: BTreeMap::new(),
             id: tab,
             title: title.into(),
             host: target.clone(),

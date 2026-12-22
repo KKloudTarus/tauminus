@@ -270,8 +270,6 @@ pub(crate) struct SavedTabSpec {
     #[serde(default)]
     pub(crate) folder: Option<String>,
     pub(crate) tree: PaneTreeSpec,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) window_ratios: std::collections::BTreeMap<String, Vec<f64>>,
 }
 
 /// The tab selected in one project.
@@ -486,7 +484,6 @@ fn doc_of(spec: WorkspaceSpec) -> Result<WorkspaceDoc, CommandError> {
                 },
                 folder: tab.folder,
                 tree: tree_of(tab.tree)?,
-                window_ratios: tab.window_ratios,
             })
         })
         .collect::<Result<_, CommandError>>()?;
@@ -637,7 +634,6 @@ fn workspace_spec(doc: WorkspaceDoc) -> WorkspaceSpec {
                 },
                 folder: tab.folder,
                 tree: tree_spec(tab.tree),
-                window_ratios: tab.window_ratios,
             })
             .collect(),
         active_tab: doc.active_tab,

@@ -3661,7 +3661,6 @@ export type SavedTabSpec_Deserialize = {
 	kind: TabKindSpec,
 	folder?: string | null,
 	tree: PaneTreeSpec_Deserialize,
-	windowRatios?: { [key in string]: (number | null)[] },
 };
 
 export type SavedTabSpec_Serialize = {
@@ -3678,7 +3677,6 @@ export type SavedTabSpec_Serialize = {
 	kind: TabKindSpec,
 	folder: string | null,
 	tree: PaneTreeSpec_Serialize,
-	windowRatios?: { [key in string]: (number | null)[] },
 };
 
 export type SearchPageView = {
