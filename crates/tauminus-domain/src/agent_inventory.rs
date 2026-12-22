@@ -38,7 +38,13 @@
 //! and either may be unknown. A source names where the vendor publishes
 //! what is installed, not the tool that placed it: an npm package installed
 //! globally by npm, pnpm or Bun is `Npm` alike, and a Homebrew keg is its
-//! formula or cask even when an npm package lies inside it. A stale install
+//! formula or cask even when an npm package lies inside it. That holds under
+//! the prefixes the check trusts (`/opt/homebrew`, `/usr/local`,
+//! `/home/linuxbrew/.linuxbrew`) for a keg or cask the catalog lists; one
+//! elsewhere, or a Nix store copy, has an unknown source and is never `Npm`
+//! ([`store_managed`]). Node's own keg (`node`, `node@22`) holds npm's global
+//! packages, which stay `Npm`. A Python console script matching an entry
+//! point confirms no product on its own. A stale install
 //! (its `observed_ms` older than the inventory's `checked_ms`) is the last
 //! known state of a check that did not conclude. An inconclusive install
 //! names no product and grants nothing.
@@ -542,25 +548,24 @@ fn in_brew_room(target: &str) -> bool {
 }
 
 /// Whether a store manages the copy at `target`, under any prefix: the Nix
-/// store, or a Homebrew keg (`.../Cellar/<keg>/...`) other than Node's own
-/// (`node`, `node@22`), whose global `node_modules` a keg-only Node's npm
-/// installs into. Such a copy is never npm's, even when an npm package lies
-/// inside it, so its release is the store's, not the registry's. One rule
-/// for the inventory's source and for the update advice (#1058).
+/// store, a Homebrew cask (`.../Caskroom/<cask>/...`), or a Homebrew keg
+/// (`.../Cellar/<keg>/...`) other than Node's own (`node`, `node@22`), whose
+/// global `node_modules` a keg-only Node's npm installs into. Such a copy is
+/// never npm's, even when an npm package lies inside it, so its release is
+/// the store's, not the registry's. The inventory's sources follow it; the
+/// update advice (#1058) still has its own copy of the rule until it reads
+/// this inventory (recorded on #1042).
 #[must_use]
 pub fn store_managed(target: &str) -> bool {
     if target.starts_with("/nix/store/") {
         return true;
     }
-    let mut parts = target.split('/');
-    while let Some(part) = parts.next() {
-        if part == "Cellar"
-            && let Some(keg) = parts.next()
-        {
-            return !keg.is_empty() && keg != "node" && !keg.starts_with("node@");
-        }
-    }
-    false
+    let parts: Vec<&str> = target.split('/').collect();
+    parts.windows(2).find_map(|pair| match pair {
+        ["Caskroom", cask] => Some(!cask.is_empty()),
+        ["Cellar", keg] => Some(!keg.is_empty() && *keg != "node" && !keg.starts_with("node@")),
+        _ => None,
+    }) == Some(true)
 }
 
 /// Whether `target` lies in a Homebrew Node keg (`node`, `node@22`), whose

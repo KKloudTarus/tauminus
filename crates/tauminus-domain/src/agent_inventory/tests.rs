@@ -998,6 +998,8 @@ fn store_managed_copies_are_told_by_their_store_under_any_prefix() {
         ),
         ("/opt/nix/store/x", false),
         ("/opt/Cellar", false),
+        ("/home/u/brew/Caskroom/codex/1.0/codex", true),
+        ("/opt/Caskroom", false),
     ] {
         assert_eq!(store_managed(path), managed, "{path}");
     }
