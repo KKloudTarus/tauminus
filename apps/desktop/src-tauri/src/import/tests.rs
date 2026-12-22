@@ -257,6 +257,10 @@ fn a_picked_key_under_home_reads_as_the_form_writes_it() {
         home_relative(Path::new("/Users/ana/.ssh/id_ed25519"), Some(home)),
         "~/.ssh/id_ed25519"
     );
+    assert_eq!(
+        home_relative(Path::new("/Users/ana/.ssh/work/id_rsa"), Some(home)),
+        "~/.ssh/work/id_rsa"
+    );
     // Outside home, or with no home known, the path stays as picked.
     assert_eq!(
         home_relative(Path::new("/Volumes/keys/ops"), Some(home)),
@@ -269,5 +273,18 @@ fn a_picked_key_under_home_reads_as_the_form_writes_it() {
     assert_eq!(
         home_relative(Path::new("/Users/ana/k"), None),
         "/Users/ana/k"
+    );
+}
+
+/// The field writes `~/` with a forward slash on Windows too.
+#[cfg(windows)]
+#[test]
+fn a_picked_key_under_a_windows_home_uses_forward_slashes() {
+    assert_eq!(
+        home_relative(
+            Path::new(r"C:\Users\ana\.ssh\id_ed25519"),
+            Some(Path::new(r"C:\Users\ana"))
+        ),
+        "~/.ssh/id_ed25519"
     );
 }

@@ -248,10 +248,8 @@ export function Dialog({
                   <p>What you typed in “{name}” will be lost.</p>
                 </div>
               </div>
+              {/* Discard first, as it is shown, so Tab follows the screen. */}
               <div className="tm-dialog-foot">
-                <Button variant="primary" data-autofocus onClick={keepEditing}>
-                  Keep editing
-                </Button>
                 <Button
                   variant="ghost"
                   className="tm-dialog-discard"
@@ -260,6 +258,9 @@ export function Dialog({
                   onClick={discard}
                 >
                   Discard
+                </Button>
+                <Button variant="primary" data-autofocus onClick={keepEditing}>
+                  Keep editing
                 </Button>
               </div>
             </>

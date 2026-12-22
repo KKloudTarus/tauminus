@@ -122,10 +122,17 @@ pub(crate) async fn key_file_pick<R: tauri::Runtime>(
     Ok(picked.map(|path| home_relative(&path, home.as_deref())))
 }
 
-/// `path` as `~/…` when it is under `home`, else as it is.
+/// `path` as `~/…` when it is under `home`, else as it is. The part after
+/// `~` uses `/` on every system, as the field's `~/.ssh/id_ed25519` does.
 fn home_relative(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        Some(rest) if !rest.as_os_str().is_empty() => {
+            let names: Vec<_> = rest
+                .components()
+                .map(|name| name.as_os_str().to_string_lossy())
+                .collect();
+            format!("~/{}", names.join("/"))
+        }
         _ => path.display().to_string(),
     }
 }

@@ -1120,7 +1120,6 @@
     background: transparent;
   }
   .tm-dialog-confirm > .tm-dialog-foot > .tm-dialog-discard {
-    order: -1;
     margin-inline-end: auto;
     color: var(--tm-red);
   }
