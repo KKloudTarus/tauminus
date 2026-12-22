@@ -73,6 +73,11 @@ function crumbs(path: string) {
   }
   return result;
 }
+/** Fades the crumbs' start while earlier folders are scrolled out of view. */
+function clipped(nav: HTMLElement) {
+  nav.toggleAttribute("data-clipped", nav.scrollLeft > 0);
+}
+
 export function FilePane({
   name,
   model,
@@ -110,8 +115,13 @@ export function FilePane({
   if (edit && edit.directory !== side.path) setEdit(undefined);
   const trail = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    // Reveal the new location without remounting the focused ancestor button.
-    if (side.path && trail.current) trail.current.scrollTop = 0;
+    // Reveal the new location without remounting the focused ancestor button:
+    // one row, scrolled to its end, so the last folders always show.
+    const nav = trail.current;
+    if (side.path && nav) {
+      nav.scrollLeft = nav.scrollWidth;
+      clipped(nav);
+    }
   }, [side.path]);
   const anchor = useRef<string | undefined>(undefined);
   const [active, setActive] = useState<string>();
@@ -390,7 +400,12 @@ export function FilePane({
             if (typed) go(typed);
           }}
         >
-          <nav ref={trail} className="sftp-crumbs" aria-label={name + " breadcrumbs"}>
+          <nav
+            ref={trail}
+            className="sftp-crumbs"
+            aria-label={name + " breadcrumbs"}
+            onScroll={(e) => clipped(e.currentTarget)}
+          >
             <div>
               {crumbs(side.path).map((c, i, all) => (
                 <span key={c.path}>
