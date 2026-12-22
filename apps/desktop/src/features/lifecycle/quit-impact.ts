@@ -7,7 +7,9 @@
 // port forwards, active transfers, plain SSH sessions per host) and what
 // happens on remote hosts with tmux or Herdr (kept only when connected and
 // confirmed by current per-runtime evidence; offline or rescanning hosts
-// retain their last confirmed runtime and state last seen / unknown).
+// retain their last confirmed runtime and state last seen / unknown). Files
+// with unsaved text are named too: the text lives only in memory, so quitting
+// or restarting loses it (ADR 0041).
 
 import {
   type LiveState,
@@ -52,8 +54,29 @@ interface UnknownHostImpact {
   readonly text: string;
 }
 
+/** An open file whose text differs from what was last saved (ADR 0041). */
+export interface UnsavedFileImpact {
+  readonly projectId: string;
+  readonly projectName: string;
+  /** Where the project lives: "This computer" or the saved host's name. */
+  readonly host: string;
+  readonly path: string;
+}
+
+/** The line both confirmations show for a file with unsaved text. */
+export function unsavedText(file: UnsavedFileImpact): string {
+  return `Unsaved changes to ${file.path} (${file.projectName} on ${file.host}) are lost`;
+}
+
+/** What the impact reads of an open document; the editor's `EditorDoc` fits. */
+interface OpenDocument extends UnsavedFileImpact {
+  readonly dirty: boolean;
+}
+
 export interface QuitImpact {
   readonly localTabs: number;
+  /** Open files whose unsaved text quitting or restarting loses. */
+  readonly unsavedFiles: readonly UnsavedFileImpact[];
   readonly activeForwards: number;
   readonly activeTransfers: number;
   readonly transfersStatus:
@@ -77,6 +100,8 @@ interface QuitImpactInput {
   readonly lastConfirmed?: ReadonlyMap<string, LastConfirmedRuntime>;
   readonly activeForwards: number;
   readonly transfers: readonly TransferView[] | QuitTransfersState;
+  /** The editor's open documents, one per project; the dirty ones are listed. */
+  readonly documents?: Iterable<OpenDocument>;
   /**
    * Custom formatter for `last seen <time>` timestamps (defaults to local
    * `HH:MM` today and `YYYY-MM-DD HH:MM` for an earlier day, as Host tools).
@@ -384,8 +409,16 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
         ? { kind: "loading" as const }
         : { kind: "ready" as const };
 
+  const unsavedFiles: UnsavedFileImpact[] = [];
+  for (const doc of input.documents ?? []) {
+    if (!doc.dirty) continue;
+    const { projectId, projectName, host, path } = doc;
+    unsavedFiles.push({ projectId, projectName, host, path });
+  }
+
   return {
     localTabs: localTabs.size,
+    unsavedFiles,
     activeForwards: Math.max(0, input.activeForwards),
     activeTransfers,
     transfersStatus,
