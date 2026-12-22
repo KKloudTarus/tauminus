@@ -1100,6 +1100,18 @@ impl Draft {
             .then(|| s.to_owned())
         };
         match kind {
+            "candidate" if self.candidate.is_none() && b.is_empty() => {
+                self.candidate = Some(version(a)?);
+            }
+            "package" if self.installed.is_none() => {
+                self.installed = Some(version(a)?);
+                self.newer = match b {
+                    "newer" => Some(true),
+                    "equal" => Some(false),
+                    "unknown" => None,
+                    _ => return None,
+                };
+            }
             kind if agent_cli(kind) => {
                 if !matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") {
                     return None;
@@ -1117,18 +1129,6 @@ impl Draft {
                     return None;
                 }
             }
-            "candidate" if self.candidate.is_none() && b.is_empty() => {
-                self.candidate = Some(version(a)?);
-            }
-            "package" if self.installed.is_none() => {
-                self.installed = Some(version(a)?);
-                self.newer = match b {
-                    "newer" => Some(true),
-                    "equal" => Some(false),
-                    "unknown" => None,
-                    _ => return None,
-                };
-            }
             _ => return None,
         }
         Some(())
@@ -1138,7 +1138,6 @@ impl Draft {
     fn take(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
         match kind {
             "candidate" | "package" => return self.dependency_record(kind, a, b),
-            kind if agent_cli(kind) => return self.dependency_record(kind, a, b),
             "inspected" if agent_cli(a) => {
                 // A path the read cannot keep (one the shell let through, such as a no-break
                 // space, that the path check refuses) only leaves that CLI uncompared: it
@@ -1250,6 +1249,8 @@ impl Draft {
                     None => self.tmux.push(TmuxCopy { path, owned }),
                 }
             }
+            // After every fixed kind, so a probe group never takes another record's place.
+            kind if agent_cli(kind) => return self.dependency_record(kind, a, b),
             _ => return None,
         }
         Some(())
@@ -1280,19 +1281,20 @@ pub(super) fn framed<'a>(text: &'a str, token: &str) -> Option<impl Iterator<Ite
 /// except a record of an optional agent CLI (its path or link target on a file system that
 /// allows any bytes): that line is left out, and its CLI just goes without it.
 fn readable(bytes: &[u8]) -> Option<String> {
-    const OPTIONAL: [&[u8]; 6] = [
-        b"inspected\t",
-        b"target\t",
-        b"claude\t",
-        b"codex\t",
-        b"opencode\t",
-        b"gemini\t",
-    ];
+    // The record's kind, the bytes before its first tab.
+    let optional = |line: &[u8]| {
+        line.iter()
+            .position(|&b| b == b'\t')
+            .is_some_and(|tab| match &line[..tab] {
+                b"inspected" | b"target" => true,
+                kind => std::str::from_utf8(kind).is_ok_and(agent_cli),
+            })
+    };
     let mut text = String::with_capacity(bytes.len());
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         match std::str::from_utf8(line) {
             Ok(line) => text.push_str(line),
-            Err(_) if OPTIONAL.iter().any(|kind| line.starts_with(kind)) => {}
+            Err(_) if optional(line) => {}
             Err(_) => return None,
         }
     }
