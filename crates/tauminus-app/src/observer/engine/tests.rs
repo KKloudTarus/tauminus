@@ -1568,3 +1568,290 @@ fn a_last_probe_that_left_early_ends_planning_with_a_retry_due() {
         [5110, 5270, 5670, 6420, 7120]
     );
 }
+
+/// Another process in front until `ready`, then Codex.
+fn codex_from(ready: u64) -> World {
+    Box::new(move |_, at| {
+        if at < ready {
+            ForegroundRead::OtherProcess
+        } else {
+            agent("codex", CODEX)
+        }
+    })
+}
+
+/// A prompt return: `D` then `A` in a shell that sends `C`, which follows
+/// with the next command's `C`; only `A` in one without it.
+fn prompt_return(sim: &mut Sim, marks: bool) {
+    if marks {
+        sim.evidence(1, Evidence::PromptReturn);
+        sim.evidence(1, Evidence::PromptReturn);
+        sim.evidence(1, Evidence::CommandStart);
+    } else {
+        sim.evidence(1, Evidence::PromptReturn);
+    }
+}
+
+/// A submit, with its own `C` 1 ms later in a shell that sends it.
+fn submit(sim: &mut Sim, marks: bool) {
+    sim.evidence(1, Evidence::Submit);
+    if marks {
+        let next = sim.now + 1;
+        sim.run(next);
+        sim.evidence(1, Evidence::CommandStart);
+    }
+}
+
+#[test]
+fn a_command_typed_after_the_first_window_closed_gets_its_window() {
+    // High 1: `git pull` at 5000, its window closes after 7000. `codex`
+    // typed ahead at 8000 opens a window; the pull returns at 9800, and
+    // Codex's edge at 9900 pulls the last probe to 9950.
+    for marks in [true, false] {
+        let mut sim = Sim::new(codex_from(10_050));
+        sim.attach(local(1), false);
+        sim.run(5000);
+        submit(&mut sim, marks);
+        sim.run(8000);
+        sim.evidence(1, Evidence::Submit);
+        sim.run(9800);
+        prompt_return(&mut sim, marks);
+        sim.run(9900);
+        sim.evidence(1, Evidence::ModeEdge { fresh: true });
+        sim.run(12_000);
+        assert_eq!(
+            reads_between(&sim, 9800, 12_000),
+            [9950, 10_350, 10_710],
+            "marks {marks}"
+        );
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "marks {marks}");
+    }
+}
+
+#[test]
+fn a_command_typed_during_the_first_window_gets_its_window_after_its_own() {
+    // `codex` typed at 10_800 during the window of the submit at 10_000:
+    // its own window starts at 12_000. The first command returns at
+    // 12_700, and Codex's edge comes at 12_750.
+    for marks in [true, false] {
+        let mut sim = Sim::new(codex_from(12_950));
+        sim.attach(local(1), false);
+        sim.run(10_000);
+        submit(&mut sim, marks);
+        sim.run(10_800);
+        sim.evidence(1, Evidence::Submit);
+        sim.run(12_700);
+        prompt_return(&mut sim, marks);
+        sim.run(12_750);
+        sim.evidence(1, Evidence::ModeEdge { fresh: true });
+        sim.run(15_000);
+        // The read at 12_800 is the window's last planned probe, with the
+        // edge's read merged into it.
+        assert_eq!(
+            reads_between(&sim, 12_700, 15_000),
+            [12_800, 12_850, 13_250, 13_610],
+            "marks {marks}"
+        );
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "marks {marks}");
+    }
+}
+
+#[test]
+fn the_third_of_three_typed_lines_gets_its_window() {
+    // Three lines at 5000, 5100 and 5200; prompt returns at 15_000 and
+    // 16_900, and Codex's edge at 16_950.
+    for marks in [true, false] {
+        let mut sim = Sim::new(codex_from(17_150));
+        sim.attach(local(1), false);
+        sim.run(5000);
+        submit(&mut sim, marks);
+        for at in [5100, 5200] {
+            sim.run(at);
+            sim.evidence(1, Evidence::Submit);
+        }
+        for at in [15_000, 16_900] {
+            sim.run(at);
+            prompt_return(&mut sim, marks);
+        }
+        sim.run(16_950);
+        sim.evidence(1, Evidence::ModeEdge { fresh: true });
+        sim.run(20_000);
+        assert_eq!(
+            reads_between(&sim, 16_900, 20_000),
+            [17_000, 17_050, 17_450, 17_810],
+            "marks {marks}"
+        );
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "marks {marks}");
+    }
+}
+
+#[test]
+fn a_multi_line_paste_with_marks_gets_a_window_for_its_second_command() {
+    // One submit for two lines at 5000. The first returns at 6900 with the
+    // second's `C`; Codex's edge at 6950.
+    let mut sim = Sim::new(codex_from(7150));
+    sim.attach(local(1), false);
+    sim.run(5000);
+    submit(&mut sim, true);
+    sim.run(6900);
+    prompt_return(&mut sim, true);
+    sim.run(6950);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(10_000);
+    assert_eq!(reads_between(&sim, 6900, 10_000), [7000, 7050, 7450, 7810]);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+}
+
+#[test]
+fn an_empty_enter_at_the_prompt_gets_one_window() {
+    for marks in [true, false] {
+        let mut sim = Sim::new(Box::new(|_, _| ForegroundRead::NoForeground));
+        sim.attach(local(1), false);
+        sim.run(5000);
+        sim.evidence(1, Evidence::Submit);
+        sim.run(5003);
+        sim.evidence(1, Evidence::PromptReturn);
+        if marks {
+            sim.evidence(1, Evidence::PromptReturn);
+        }
+        sim.run(20_000);
+        assert_eq!(
+            reads_between(&sim, 5000, 20_000),
+            [5150, 5550, 6300, 7000],
+            "marks {marks}"
+        );
+    }
+}
+
+#[test]
+fn enters_read_by_a_pager_count_against_no_later_command() {
+    // A pager from 5000 to 9500 reads five Enters from 8000 to 8400. Once
+    // the shell is idle, a later command gets its four probes only.
+    for marks in [true, false] {
+        let mut sim = Sim::new(Box::new(|_, at| {
+            if (5000..9500).contains(&at) {
+                ForegroundRead::OtherProcess
+            } else {
+                ForegroundRead::NoForeground
+            }
+        }));
+        sim.attach(local(1), false);
+        sim.run(5000);
+        submit(&mut sim, marks);
+        for at in [8000, 8100, 8200, 8300, 8400] {
+            sim.run(at);
+            sim.evidence(1, Evidence::Submit);
+        }
+        sim.run(9500);
+        sim.evidence(1, Evidence::PromptReturn);
+        if marks {
+            sim.evidence(1, Evidence::PromptReturn);
+        }
+        sim.run(20_000);
+        // The window from 8000 ends at 10_000. The rest is the last Enter's
+        // window, moved to the prompt return: the one extra window the
+        // pager's Enters can cost. Reading stops at 11_500.
+        assert_eq!(
+            reads_between(&sim, 9500, 20_000),
+            [10_000, 10_050, 10_800, 11_500],
+            "marks {marks}"
+        );
+        assert!(!sim.tracker.reading(sid(1)));
+        sim.evidence(1, Evidence::Submit);
+        sim.run(20_100);
+        sim.evidence(1, Evidence::PromptReturn);
+        if marks {
+            sim.evidence(1, Evidence::PromptReturn);
+        }
+        sim.run(30_000);
+        assert_eq!(
+            reads_between(&sim, 20_000, 30_000),
+            [20_150, 20_550, 21_300, 22_000],
+            "marks {marks}"
+        );
+    }
+}
+
+/// Submits at 0 and 100, and a 1 s read at 1300: the remembered submit at
+/// 100 starts its window when the 2000 probe leaves at 2300, with every
+/// probe already past. Run to 2305.
+fn every_probe_covered() -> Sim {
+    let mut sim = Sim::new(Box::new(|_, _| ForegroundRead::NoForeground));
+    sim.delay = Box::new(|at| if at == 1300 { 1000 } else { 10 });
+    sim.attach(local(1), false);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(2305);
+    sim
+}
+
+#[test]
+fn a_submit_after_a_window_with_every_probe_covered_gets_its_window() {
+    // Low 2: without `done` set in `start`, this reaches the restart
+    // branch in `settle`, which reads it the same way.
+    let mut sim = every_probe_covered();
+    sim.evidence(1, Evidence::Submit);
+    sim.run(10_000);
+    assert_eq!(
+        reads_between(&sim, 2001, 10_000),
+        [2300, 2455, 2855, 3605, 4305]
+    );
+}
+
+#[test]
+fn a_mode_edge_after_a_window_with_every_probe_covered_gets_a_full_window() {
+    let mut sim = every_probe_covered();
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(10_000);
+    assert_eq!(
+        reads_between(&sim, 2001, 10_000),
+        [2300, 2355, 2455, 2855, 3605, 4305]
+    );
+}
+
+#[test]
+fn a_first_command_read_as_no_process_keeps_the_typed_line_waiting() {
+    // Without `C`: a builtin in front of the first command reads idle, and
+    // an unreadable one reads unavailable. Neither returned to the prompt,
+    // so `codex` typed ahead still gets its window at the prompt return.
+    let cases: [(ForegroundRead, u64, u64); 2] = [
+        (ForegroundRead::NoForeground, 8000, 9800),
+        (
+            ForegroundRead::Unavailable(Unavailable::AccessDenied),
+            12_000,
+            13_800,
+        ),
+    ];
+    for (first, typed, end) in cases {
+        let ready = end + 250;
+        let label = format!("{first:?}");
+        let mut sim = Sim::new(Box::new(move |_, at| {
+            if at < 5000 {
+                ForegroundRead::NoForeground
+            } else if at < end {
+                first.clone()
+            } else if at < ready {
+                ForegroundRead::OtherProcess
+            } else {
+                agent("codex", CODEX)
+            }
+        }));
+        sim.attach(local(1), false);
+        sim.run(5000);
+        sim.evidence(1, Evidence::Submit);
+        sim.run(typed);
+        sim.evidence(1, Evidence::Submit);
+        sim.run(end);
+        sim.evidence(1, Evidence::PromptReturn);
+        sim.run(end + 100);
+        sim.evidence(1, Evidence::ModeEdge { fresh: true });
+        sim.run(end + 3000);
+        assert_eq!(
+            reads_between(&sim, end, end + 1000),
+            [end + 150, end + 550, end + 910],
+            "{label}"
+        );
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "{label}");
+    }
+}

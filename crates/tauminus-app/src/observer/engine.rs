@@ -20,18 +20,23 @@
 //! still planning probes is kept: an Enter in a TUI, or a burst of them,
 //! never restarts it. With no fresh run, the latest submit or command
 //! start made during the window is remembered, and a prompt return moves
-//! it to its own time. It always gets a window from that time: when the
-//! window's last planned probe leaves, skipping probes already past, or at
-//! the latest once nothing more is due, with one read now for the probes
-//! already past. A pane with a fresh run never opens a window for a
-//! submit: it makes one check read [`CHECK_MS`] later, at most once per
-//! [`CHECK_SPACING_MS`], so a read failure, a stopped job or a missed exit
-//! shows at the next Enter without polling the TUI. A fresh mode edge asks
-//! for a read within [`MODE_EDGE_MS`]. Reads due within [`COALESCE_MS`] of
-//! each other leave together, one process list for the batch. The first
-//! idle read is inconclusive; the window stops at a bound run, a verified
-//! prompt return, or its last probe. Nothing reads an idle shell outside a
-//! window.
+//! it to its own time. The pane also counts the lines entered with no
+//! fresh run whose command has not returned: a prompt return with lines
+//! still waiting starts the next one at that time, even when its own Enter
+//! opened the window that is planning, and a command start with none
+//! waiting is a new command. A window that closes with no process read
+//! after a prompt return clears the count. A remembered command always gets a window from its
+//! time: when the window's last planned probe leaves, skipping probes
+//! already past, or at the latest once nothing more is due, with one read
+//! now for the probes already past. A pane with a fresh run never opens a
+//! window for a submit: it makes one check read [`CHECK_MS`] later, at
+//! most once per [`CHECK_SPACING_MS`], so a read failure, a stopped job or
+//! a missed exit shows at the next Enter without polling the TUI. A fresh
+//! mode edge asks for a read within [`MODE_EDGE_MS`]. Reads due within
+//! [`COALESCE_MS`] of each other leave together, one process list for the
+//! batch. The first idle read is inconclusive; the window stops at a bound
+//! run, a verified prompt return, or its last probe. Nothing reads an idle
+//! shell outside a window.
 //!
 //! Each pane has a read budget, so no stream of evidence reads without a
 //! limit. A boundary on a fresh run, and any evidence for a run whose exit
@@ -63,7 +68,14 @@
 //! followed an earlier command's read. In the other direction, one line
 //! that runs two commands (`vim; claude -p`) gives the second the first's
 //! edges, and trusted attach state with no command since then goes to the
-//! next CLI read: each looks like a wrapper read before its own CLI.
+//! next CLI read: each looks like a wrapper read before its own CLI. A
+//! late exit notification also drops evidence the next CLI showed before
+//! it, because an exit, unlike a verified prompt return, has no issue time.
+//!
+//! Counting lines has two accepted limits. A multi-line paste sent as one
+//! submit to a shell without `C` marks looks like one command and its
+//! prompt return. An Enter read by a pager looks like a line typed ahead,
+//! and costs at most one extra window at a prompt return.
 //!
 //! # Generations and failures
 //!
@@ -192,6 +204,12 @@ struct Pane {
     seen: Option<u64>,
     /// When the latest submit or command start came.
     last_command: Option<u64>,
+    /// Lines entered with no fresh run whose command has not returned yet.
+    /// A prompt return takes one off, and a window that closes with no
+    /// process read after a prompt return clears them: the shell is idle.
+    waiting: usize,
+    /// When the latest prompt return came.
+    returned: Option<u64>,
     /// When the latest spaced window's reads began.
     spaced: Option<u64>,
     /// The current period of edge reads: its start and reads made in it.
@@ -231,6 +249,8 @@ impl Pane {
             restart: None,
             seen: None,
             last_command: None,
+            waiting: 0,
+            returned: None,
             spaced: None,
             edges: None,
             dropped: false,
@@ -267,7 +287,8 @@ impl Pane {
     /// Starts a window for evidence that came at `from`. Its probes fall no
     /// earlier than `floor`. One already past `now` is dropped when
     /// `covered`, because a read issued at `now` serves it, and otherwise
-    /// read at `now`.
+    /// read at `now`. A window whose probes are all covered that way has
+    /// nothing left to plan, so the next evidence opens a full one.
     fn start(&mut self, from: u64, now: u64, floor: u64, covered: bool) {
         let mut last = from;
         for offset in PROBES_MS {
@@ -282,7 +303,7 @@ impl Pane {
         self.window = Some(Window {
             opened: from,
             last,
-            done: false,
+            done: covered && last <= now,
             late_confirm: false,
         });
     }
@@ -462,6 +483,17 @@ impl Pane {
             self.start(from, now, floor, false);
             return;
         }
+        if self.seen.is_none()
+            && self
+                .returned
+                .is_some_and(|at| self.last_command.is_none_or(|command| at > command))
+        {
+            // Nothing was in front since the shell came back to its
+            // prompt: it is idle, and lines a pager read count against no
+            // later command. A command whose reads found no process, a
+            // builtin or one that could not be read, has not returned.
+            self.waiting = 0;
+        }
         self.window = None;
         self.pending = None;
         self.interactive = None;
@@ -601,6 +633,7 @@ impl RunTracker {
                 if pane.fresh_run() {
                     pane.open_spaced(now);
                 } else if pane.restart.is_some()
+                    || pane.waiting == 0
                     || pane
                         .window
                         .is_none_or(|w| earlier.is_none_or(|at| at < w.opened))
@@ -608,7 +641,8 @@ impl RunTracker {
                     // Like a submit: a window still planning keeps it for
                     // the next one. The `C` of the submit that opened this
                     // window, or came during it with nothing waiting, is
-                    // that command's own and starts nothing new.
+                    // that command's own and starts nothing new. With no
+                    // entered line left, no earlier submit can own it.
                     pane.submit(now);
                 }
             }
@@ -616,9 +650,19 @@ impl RunTracker {
                 // The command ended: its evidence binds nothing after it.
                 // A command typed ahead and waiting starts now, when the
                 // shell runs it: Bash before 4.4 sends no `C` mark for it.
+                // Lines still waiting mean one was typed ahead: it starts
+                // now even when its own Enter already opened the window
+                // that is planning. A shell that sends `C` sends both `D`
+                // and `A` for one return, so the count can reach zero
+                // early; its `C` then still counts as a new command.
                 pane.last_edge = None;
                 pane.seen = None;
+                pane.waiting = pane.waiting.saturating_sub(1);
+                pane.returned = Some(now);
                 pane.restart = pane.restart.map(|_| now);
+                if pane.waiting > 0 && !pane.fresh_run() && pane.planning() {
+                    pane.restart = Some(now);
+                }
                 if pane.bound.is_none() {
                     pane.interactive = None;
                     pane.pending = None;
@@ -634,6 +678,7 @@ impl RunTracker {
             // after Ctrl+Z verifies the stopped run.
             Evidence::Submit if !pane.fresh_run() => {
                 pane.last_command = Some(now);
+                pane.waiting += 1;
                 pane.submit(now);
             }
             Evidence::Submit => {
