@@ -177,6 +177,25 @@ it("starts the tree at the folder the focused shell moved to, keeping focus wher
   await view.rerender(shown("/work/src"));
   await expect.poll(rootName).toBe("src");
 
+  // While the next folder is listed the tree stays on the one it shows, so a
+  // cd never flashes an empty tree.
+  await f.files.create("p", "src/slow", "dir");
+  await f.files.create("p", "src/slow/late.txt", "file");
+  const listed = deferred<void>();
+  const list = f.client.list;
+  vi.mocked(list).mockImplementation(async (p, path) => {
+    if (path === "src/slow") await listed.promise;
+    return f.files.list(p, path);
+  });
+  await view.rerender(shown("/work/src/slow"));
+  await new Promise((done) => setTimeout(done, 50));
+  expect(rootName()).toBe("src");
+  expect(row("src/deep")).toBeTruthy();
+  listed.resolve();
+  await expect.poll(rootName).toBe("slow");
+  await expect.poll(() => row("src/slow/late.txt")).toBeTruthy();
+  vi.mocked(list).mockImplementation((p, path) => f.files.list(p, path));
+
   // A folder outside the project, or the project itself, shows the project.
   await view.rerender(shown("/workshop"));
   await expect.poll(rootName).toBe("Work");

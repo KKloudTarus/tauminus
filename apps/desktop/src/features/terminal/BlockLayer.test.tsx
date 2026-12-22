@@ -903,6 +903,11 @@ describe("a command's block", () => {
     // A shell that marks only its prompts (bash 3.2) changes folder.
     await show(`cd /tmp\r\n${prompt("/tmp")}`);
     expect(controller.folder).toBe("/tmp");
+    // A running command keeps the folder until the next prompt reports one.
+    await show("sleep 5\r\n\u001b]133;C\u0007");
+    expect(controller.folder).toBe("/tmp");
+    await show(`\u001b]133;D;0\u0007${prompt("/srv")}`);
+    expect(controller.folder).toBe("/srv");
   });
 
   it("forgets a block that began in the scrollback when the screen is erased", async () => {

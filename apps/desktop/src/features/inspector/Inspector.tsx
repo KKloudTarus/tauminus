@@ -530,7 +530,12 @@ function TreePane({
   const [rootFor, setRootFor] = useState<string>();
   // Project root holds only for the folder it was pressed in: the next cd follows again.
   if (rootFor !== undefined && shellFolder !== rootFor) setRootFor(undefined);
-  const base = shellFolder && shellFolder !== rootFor ? shellFolder : "";
+  const target = shellFolder && shellFolder !== rootFor ? shellFolder : "";
+  // The tree moves only once the new folder is listed (or failed), so a cd
+  // swaps one listing for the next instead of flashing an empty one.
+  const [base, setBase] = useState(target);
+  const targetState = target ? state.folders.get(target)?.state : "ready";
+  if (base !== target && targetState !== undefined && targetState !== "loading") setBase(target);
   const rows = useMemo(
     () => flatten(state.folders, state.open, hidden, query, state.index, base),
     [state.folders, state.open, hidden, query, state.index, base],
@@ -793,11 +798,23 @@ function TreePane({
   };
   // The folder the tree starts at is listed like any opened folder; the
   // terminal keeps focus.
+  // It opens like any folder; the terminal keeps focus.
   useEffect(() => {
-    if (!base || !visible) return;
+    if (!target || !visible) return;
     setRootOpen(true);
-    void tree.openDirectory(base, tree.captureIntent()).catch(() => {});
-  }, [base, visible, tree]);
+    const intent = tree.captureIntent();
+    // A folder the shell just made (`mkdir x && cd x`) is not in its parent's
+    // listing yet: list the parent again before opening it.
+    const slash = target.lastIndexOf("/");
+    const parent = slash < 0 ? "" : target.slice(0, slash);
+    const known = tree
+      .getSnapshot()
+      .folders.get(parent)
+      ?.entries.some((entry) => entry.rawName === target.slice(slash + 1));
+    void (known ? Promise.resolve(true) : tree.list(parent, true))
+      .then(() => tree.openDirectory(target, intent))
+      .catch(() => {});
+  }, [target, visible, tree]);
   const statuses = folderStatuses(state.changes);
   // While this tree shows, the editor's Reveal in tree and View diff come here.
   const changed = useMemo(
