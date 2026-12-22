@@ -466,6 +466,29 @@ async fn the_windows_script_refuses_a_path_longer_than_it_reads() {
     );
 }
 
+/// Windows only: a stray quote in `PATH` leaves its entries separate, so the scan still
+/// lists every directory around it.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_script_reads_a_path_with_a_stray_quote() {
+    let fixture = WindowsFixture::new("quote");
+    let npm = fixture.root.join("npm");
+    fixture.package(&npm, "@anthropic-ai/claude-code", "cli.js", "2.1.100");
+    fixture.cmd_shim(
+        &npm,
+        "claude",
+        r"node_modules\@anthropic-ai\claude-code\cli.js",
+        true,
+    );
+    let path = format!(r#"{};C:\Program Files\stray"quote"#, npm.display());
+    let found = parse(&fixture.run(&path).await, OsFamily::Windows).unwrap();
+    assert_eq!(
+        found.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(),
+        [npm.join("claude.cmd").display().to_string()]
+    );
+    fixture.assert_nothing_ran();
+}
+
 /// Windows only: a target the account may not read is reported as denied, not as missing, and
 /// names no product.
 #[cfg(windows)]

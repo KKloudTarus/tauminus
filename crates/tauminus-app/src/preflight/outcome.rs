@@ -403,13 +403,13 @@ const KSH93: [&str; 3] = [
 ];
 const MKSH: [&str; 2] = ["@(#)MIRBSD KSH {rv} {date}", "@(#)LEGACY KSH {rv} {date}"];
 
-/// Tools that print the bare version and nothing else.
 /// Whether every banner `tool`'s version check accepts names it: not a bare version, which
 /// any program could print.
 pub(super) fn banner_names_tool(tool: &str) -> bool {
     !prints_bare_version(tool) && !banner_patterns(tool).is_empty()
 }
 
+/// Tools that print the bare version and nothing else.
 fn prints_bare_version(tool: &str) -> bool {
     matches!(
         tool.strip_suffix(".exe").unwrap_or(tool),

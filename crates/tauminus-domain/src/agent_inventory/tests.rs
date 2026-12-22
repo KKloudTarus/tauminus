@@ -815,11 +815,28 @@ fn an_npm_package_inside_a_homebrew_keg_is_the_formulas() {
     // A keg the catalog does not list for the product proves no source at all.
     let other = PathMatch {
         target: Some(target.replace("Cellar/gemini-cli", "Cellar/other")),
-        ..found
+        ..found.clone()
     };
     let installs = resolve(&[other], &[], OsFamily::Posix);
     assert_eq!(installs[0].source, Fact::Unknown);
     assert_eq!(installs[0].version, None);
+    // A keg-only Node's npm installs its global packages in the Node keg: those are npm's.
+    let node = PathMatch {
+        target: Some(
+            "/opt/homebrew/Cellar/node@22/22.11.0/lib/node_modules/@google/gemini-cli/dist/index.js"
+                .to_owned(),
+        ),
+        ..found
+    };
+    let installs = resolve(&[node], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::Npm("@google/gemini-cli"))
+    );
+    assert_eq!(
+        installs[0].version,
+        versioned("0.9.0", VersionFrom::PackageMetadata)
+    );
 }
 
 /// One file reached through two `PATH` directories, one a link to the

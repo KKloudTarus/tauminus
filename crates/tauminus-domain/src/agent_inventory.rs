@@ -384,11 +384,14 @@ fn identify<'a>(
             let (source, version) = match released {
                 Some(release) => vendor_source(product, release),
                 // A Homebrew formula may install an npm package in its keg: the keg is the
-                // source, whatever package lies inside it.
-                None if in_brew_room(target) => install_path(target, &[product])
-                    .map_or((Fact::Unknown, None), |(_, source, version)| {
-                        (source, version)
-                    }),
+                // source, whatever package lies inside it. A keg-only Node's own global
+                // packages are npm's.
+                None if in_brew_room(target) && !in_node_keg(target) => {
+                    install_path(target, &[product])
+                        .map_or((Fact::Unknown, None), |(_, source, version)| {
+                            (source, version)
+                        })
+                }
                 None => npm_source(product, target, best.package.as_ref()),
             };
             return (confirmed(product, Evidence::EntryPoint), source, version);
@@ -543,6 +546,18 @@ fn in_brew_room(target: &str) -> bool {
     })
 }
 
+/// Whether `target` lies in a Homebrew Node keg (`node`, `node@22`), whose
+/// global `node_modules` a keg-only Node's npm installs into.
+fn in_node_keg(target: &str) -> bool {
+    BREW_PREFIXES.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix("Cellar/"))
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|keg| keg == "node" || keg.starts_with("node@"))
+    })
+}
+
 /// The product whose catalog Homebrew formula or cask, or `WinGet` package,
 /// holds `target`, among `names`. A Homebrew version comes from the keg or
 /// cask directory.
@@ -665,10 +680,8 @@ fn install_key(found: &PathMatch, family: OsFamily) -> String {
     cut.map_or(normal_target.clone(), |cut| parts[..cut].join("/"))
 }
 
-/// A path with `/` separators; on Windows also in lower case, as its file
-/// systems compare names.
 /// A path as the check compares it: on Windows with `/` and in lower case,
-/// and on both with repeated separators collapsed, as a shell that joins a
+/// as its file systems compare names, and on both with repeated separators collapsed, as a shell that joins a
 /// `PATH` entry ending in `/` with a name spells it (`/bin//claude`).
 fn normal(path: &str, family: OsFamily) -> String {
     let path = match family {

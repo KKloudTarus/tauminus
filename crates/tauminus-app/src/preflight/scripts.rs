@@ -608,8 +608,12 @@ function Item($name, $path) {
 }
 $seen = @{}
 $dirs = 0
-# A quoted entry may hold a ';'. A UNC entry is skipped: reading it could reach the network.
-foreach ($dir in [regex]::Split("$env:PATH", ';(?=(?:[^"]*"[^"]*")*[^"]*$)')) {
+# A quoted entry may hold a ';', unless a stray quote leaves them unpaired. A UNC entry is
+# skipped: reading it could reach the network.
+$raw = "$env:PATH"
+if (($raw.Split([char]34).Count - 1) % 2) { $entries = $raw -split ';' }
+else { $entries = [regex]::Split($raw, ';(?=(?:[^"]*"[^"]*")*[^"]*$)') }
+foreach ($dir in $entries) {
   if ([DateTime]::UtcNow -gt $deadline) { [Console]::WriteLine('late'); break }
   $dir = $dir.Trim().Trim([char]34)
   if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
