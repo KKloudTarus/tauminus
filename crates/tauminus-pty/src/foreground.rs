@@ -15,21 +15,49 @@ use std::path::Path;
 #[cfg(any(windows, target_os = "linux", test))]
 use tauminus_app::ports::{Foreground, ForegroundAgent};
 
+/// The command names the badge recognizes. Each is a catalog alias of its
+/// product (`tauminus_domain::agent_product`); the catalog's other aliases,
+/// such as Cursor's generic `agent`, are not matched here.
+#[cfg(any(windows, target_os = "linux", test))]
+const COMMANDS: [(&str, ForegroundAgent); 8] = [
+    ("claude", ForegroundAgent::ClaudeCode),
+    ("codex", ForegroundAgent::Codex),
+    ("opencode", ForegroundAgent::OpenCode),
+    ("gemini", ForegroundAgent::GeminiCli),
+    ("hermes", ForegroundAgent::Hermes),
+    ("omp", ForegroundAgent::Omp),
+    ("pi", ForegroundAgent::Pi),
+    ("cursor-agent", ForegroundAgent::Cursor),
+];
+
 #[cfg(any(windows, target_os = "linux", test))]
 fn agent(name: &str) -> Option<ForegroundAgent> {
-    use ForegroundAgent::{ClaudeCode, Codex, Cursor, GeminiCli, Hermes, Omp, OpenCode, Pi};
-    Some(match name {
-        "claude" => ClaudeCode,
-        "codex" => Codex,
-        "opencode" => OpenCode,
-        "gemini" => GeminiCli,
-        "hermes" => Hermes,
-        "omp" => Omp,
-        "pi" => Pi,
-        "cursor-agent" => Cursor,
-        _ => return None,
-    })
+    COMMANDS
+        .into_iter()
+        .find_map(|(command, agent)| (command == name).then_some(agent))
 }
+
+/// The same Node package entry points used by host installation inventory.
+/// Each is a catalog entry point of its product.
+#[cfg(any(target_os = "linux", test))]
+const NODE_ENTRY_POINTS: [(&str, ForegroundAgent); 4] = [
+    (
+        "node_modules/@anthropic-ai/claude-code/cli.js",
+        ForegroundAgent::ClaudeCode,
+    ),
+    (
+        "node_modules/@openai/codex/bin/codex.js",
+        ForegroundAgent::Codex,
+    ),
+    (
+        "node_modules/opencode-ai/bin/opencode",
+        ForegroundAgent::OpenCode,
+    ),
+    (
+        "node_modules/@google/gemini-cli/dist/index.js",
+        ForegroundAgent::GeminiCli,
+    ),
+];
 
 #[cfg(windows)]
 pub(crate) fn below(shell: u32) -> Foreground {
@@ -87,35 +115,17 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
         path.ends_with("bin/hermes")
             .then_some(ForegroundAgent::Hermes)
     } else {
-        // The same Node package entry points used by host installation inventory.
-        [
-            (
-                "node_modules/@anthropic-ai/claude-code/cli.js",
-                ForegroundAgent::ClaudeCode,
-            ),
-            (
-                "node_modules/@openai/codex/bin/codex.js",
-                ForegroundAgent::Codex,
-            ),
-            (
-                "node_modules/opencode-ai/bin/opencode",
-                ForegroundAgent::OpenCode,
-            ),
-            (
-                "node_modules/@google/gemini-cli/dist/index.js",
-                ForegroundAgent::GeminiCli,
-            ),
-        ]
-        .into_iter()
-        .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
-        .or_else(|| {
-            let parent = path.parent()?;
-            if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
-                return None;
-            }
-            let id = agent(path.file_name()?.to_str()?)?;
-            (id != ForegroundAgent::Hermes).then_some(id)
-        })
+        NODE_ENTRY_POINTS
+            .into_iter()
+            .find_map(|(suffix, id)| path.ends_with(suffix).then_some(id))
+            .or_else(|| {
+                let parent = path.parent()?;
+                if !parent.ends_with("bin") && !parent.ends_with("node_modules/.bin") {
+                    return None;
+                }
+                let id = agent(path.file_name()?.to_str()?)?;
+                (id != ForegroundAgent::Hermes).then_some(id)
+            })
     };
     found.map_or(Foreground::Running, Foreground::Agent)
 }
@@ -208,6 +218,31 @@ mod tests {
             .iter()
             .map(|&(pid, parent, name)| (pid, parent, name.to_owned()))
             .collect()
+    }
+
+    /// Detection keys off the product catalog: every name and entry point
+    /// recognized here is one the catalog registers for the same product.
+    #[test]
+    fn recognized_names_and_entry_points_are_catalog_evidence() {
+        use tauminus_domain::agent_product::{by_entry_point, candidates};
+        for (command, agent) in COMMANDS {
+            assert!(
+                candidates(command).any(|c| c.product == agent.candidate()),
+                "{command}"
+            );
+        }
+        let mut agents: Vec<_> = COMMANDS.iter().map(|&(_, agent)| agent).collect();
+        agents.dedup();
+        assert_eq!(agents, ForegroundAgent::ALL);
+        for (path, agent) in NODE_ENTRY_POINTS {
+            assert_eq!(
+                by_entry_point(path).collect::<Vec<_>>(),
+                [agent.candidate()],
+                "{path}"
+            );
+        }
+        // Names the catalog marks as shared with other programs stay unmatched.
+        assert_eq!(agent("agent"), None);
     }
 
     #[test]
