@@ -1539,9 +1539,11 @@ fn init_logging() {
         .init();
 }
 
-/// The app's builder, with the macOS menu that has no Close Window.
+/// The app's builder, with the macOS menu that has no Close Window and whose
+/// Quit asks first.
 fn builder() -> tauri::Builder<tauri::Wry> {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .on_menu_event(|app, event| lifecycle::on_app_menu_event(app, &event));
     #[cfg(target_os = "macos")]
     let builder = builder.menu(mac_window::app_menu);
     builder

@@ -13,19 +13,27 @@
 )]
 
 use objc2_app_kit::{NSWindow, NSWindowButton, NSWindowCollectionBehavior};
-use tauri::menu::{Menu, MenuBuilder, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder, WINDOW_SUBMENU_ID};
 use tauri::{App, AppHandle, Manager, Runtime, WebviewWindow};
 
 /// The app menu: macOS's usual one without Close Window. With the system
 /// frame its Cmd+W would hide the window to the tray (the close request),
 /// where the frameless window never answered it. Edit stays, so copy, paste
-/// and undo keep their shortcuts in the page. No Full Screen either: see
+/// and undo keep their shortcuts in the page. Quit is a plain item that asks
+/// first ([`crate::lifecycle::on_app_menu_event`]): `AppKit`'s own `terminate:`
+/// would end the app with no Quit confirmation. Window carries Tauri's id, so
+/// macOS treats it as the Window menu. No Full Screen either: see
 /// [`hide_main_traffic_lights`].
 ///
 /// # Errors
 /// A menu item could not be built.
 pub(crate) fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    let name = SubmenuBuilder::new(app, &app.package_info().name)
+    let app_name = &app.package_info().name;
+    let quit =
+        MenuItemBuilder::with_id(crate::lifecycle::APP_MENU_QUIT, format!("Quit {app_name}"))
+            .accelerator("CmdOrCtrl+Q")
+            .build(app)?;
+    let name = SubmenuBuilder::new(app, app_name)
         .about(None)
         .separator()
         .services()
@@ -34,7 +42,7 @@ pub(crate) fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>>
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        .item(&quit)
         .build()?;
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
@@ -45,7 +53,7 @@ pub(crate) fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>>
         .paste()
         .select_all()
         .build()?;
-    let window = SubmenuBuilder::new(app, "Window")
+    let window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
         .minimize()
         .maximize()
         .build()?;

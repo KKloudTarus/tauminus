@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_domain::settings::Value;
 use tauri::ipc::Channel;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuEvent, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Runtime, State, WebviewWindow};
 
@@ -31,6 +31,9 @@ pub(crate) const TRAY_ID: &str = "main-tray";
 pub(crate) const TRAY_MENU_SHOW: &str = "tray.show";
 /// Tray menu item that opens the Quit confirmation dialog.
 pub(crate) const TRAY_MENU_QUIT: &str = "tray.quit";
+/// The app menu's Quit (macOS, Cmd+Q). A plain item, not `AppKit`'s
+/// `terminate:`, which would end the app without the Quit confirmation.
+pub(crate) const APP_MENU_QUIT: &str = "app.quit";
 /// Maximum wait for an individual Linux tray probe step (D-Bus, `KScreen`, or X11).
 #[cfg_attr(
     not(any(target_os = "linux", test)),
@@ -1503,6 +1506,14 @@ pub(crate) fn on_second_launch<R: Runtime>(app: &AppHandle<R>, _args: Vec<String
     restore_main_window(app);
 }
 
+/// An app menu item was chosen. Quit asks first, as the tray's Quit does
+/// (spec 10-R13), from the window or from the tray.
+pub(crate) fn on_app_menu_event<R: Runtime>(app: &AppHandle<R>, event: &MenuEvent) {
+    if event.id() == APP_MENU_QUIT {
+        request_quit_with_restore(app);
+    }
+}
+
 /// Restores and focuses the main window, invalidates any in-flight hide probe,
 /// and requests the Quit confirmation dialog atomically under `transition_lock`.
 /// Shared by tray Quit, app-menu/palette Quit, and Close-triggered Quit.
@@ -2953,6 +2964,52 @@ plugin=org.kde.plasma.digitalclock
         state.set_channel(channel);
         assert!(!state.has_pending_quit());
         assert_eq!(*seen.lock().unwrap(), vec![LifecycleEvent::QuitRequested]);
+    }
+
+    /// Cmd+Q and the app menu's Quit ask first, from the tray too, and
+    /// never quit by themselves; other items leave the window alone.
+    #[test]
+    fn app_menu_quit_brings_the_window_back_and_asks_to_quit() {
+        use tauri::menu::MenuId;
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let app = mock_builder()
+            .manage(LifecycleState::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let state = app.state::<LifecycleState>();
+        let (channel, seen) = capture_channel();
+        state.set_tray_status(true, false);
+        state.set_channel(channel);
+        hide_to_tray(app.handle(), &window);
+
+        on_app_menu_event(
+            app.handle(),
+            &MenuEvent {
+                id: MenuId::new("other"),
+            },
+        );
+        assert!(state.in_tray());
+
+        on_app_menu_event(
+            app.handle(),
+            &MenuEvent {
+                id: MenuId::new(APP_MENU_QUIT),
+            },
+        );
+        assert!(!state.in_tray());
+        assert!(!state.is_quitting());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                LifecycleEvent::HiddenToTray,
+                LifecycleEvent::RestoredFromTray,
+                LifecycleEvent::QuitRequested
+            ]
+        );
     }
 
     #[test]
