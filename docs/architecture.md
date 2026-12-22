@@ -954,10 +954,11 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   and Gemini CLI map to the four built-in adapters. Grants and launch
   eligibility stay with the launch policy.
 - Saved data keeps its keys. `Key` maps each older key space to a product
-  and back: preflight probe groups and host inventory rows (`claude`,
-  `gemini`), the foreground badge (`claude-code`, `cursor`), screen rule
-  sets and the `AgentCli` ids in settings and records (`claude-code`,
-  `gemini-cli`). A custom command has no product. Tests in the domain, app,
+  and back: preflight probe groups, which also key host inventory rows and
+  the saved launch arguments `agents.{group}Args` (`claude`, `gemini`), the
+  foreground badge (`claude-code`, `cursor`), screen rule sets and the
+  `AgentCli` ids in workspace files, launch records and the launch policy
+  (`claude-code`, `gemini-cli`). A custom command has no product. Tests in the domain, app,
   PTY, agents and desktop crates hold each key space to the catalog.
 
 ### Passive agent observation

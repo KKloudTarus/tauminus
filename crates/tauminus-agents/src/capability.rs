@@ -190,7 +190,7 @@ mod tests {
             );
             // A launched pane's screen tap is keyed by its adapter's id.
             if product.profile().launch.is_some() {
-                assert_eq!(product.key(Key::Settings), Some(set.agent()));
+                assert_eq!(product.key(Key::LaunchAdapter), Some(set.agent()));
             }
             rule_sets.push(product);
         }

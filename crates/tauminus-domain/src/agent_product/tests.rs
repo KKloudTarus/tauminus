@@ -296,8 +296,8 @@ fn old_records_map_to_products_and_back_without_rewriting() {
         ("gemini", P::GeminiCli, "gemini-cli"),
     ] {
         assert_eq!(P::from_key(Key::ProbeGroup, group), Some(product));
-        assert_eq!(product.key(Key::Settings), Some(setting));
-        assert_eq!(P::from_key(Key::Settings, setting), Some(product));
+        assert_eq!(product.key(Key::LaunchAdapter), Some(setting));
+        assert_eq!(P::from_key(Key::LaunchAdapter, setting), Some(product));
         assert_eq!(product.key(Key::ProbeGroup), Some(group));
         let cli = AgentCli::from_id(setting).unwrap();
         assert_eq!(P::for_cli(cli), Some(product));
@@ -333,11 +333,11 @@ fn old_records_map_to_products_and_back_without_rewriting() {
     // Each space keeps its own keys.
     assert_eq!(P::from_key(Key::Foreground, "claude"), None);
     assert_eq!(P::from_key(Key::ProbeGroup, "claude-code"), None);
-    assert_eq!(P::from_key(Key::Settings, "claude"), None);
-    assert_eq!(P::from_key(Key::Settings, "gemini"), None);
+    assert_eq!(P::from_key(Key::LaunchAdapter, "claude"), None);
+    assert_eq!(P::from_key(Key::LaunchAdapter, "gemini"), None);
     // A custom command is still a custom command, with no product.
     assert_eq!(AgentCli::from_id("custom"), Some(AgentCli::Custom));
-    assert_eq!(P::from_key(Key::Settings, "custom"), None);
+    assert_eq!(P::from_key(Key::LaunchAdapter, "custom"), None);
     assert_eq!(P::for_cli(AgentCli::Custom), None);
     for unknown in ["", "my-agent", "Claude-Code", "claude-code "] {
         for space in [
@@ -345,11 +345,29 @@ fn old_records_map_to_products_and_back_without_rewriting() {
             Key::ProbeGroup,
             Key::Foreground,
             Key::RuleSet,
-            Key::Settings,
+            Key::LaunchAdapter,
         ] {
             assert_eq!(P::from_key(space, unknown), None, "{space:?} {unknown:?}");
         }
     }
+}
+
+#[test]
+fn saved_launch_arguments_are_keyed_by_probe_group() {
+    let mut want: HashSet<String> = AgentProduct::ALL
+        .into_iter()
+        .filter(|p| p.profile().launch.is_some())
+        .map(|p| format!("agents.{}Args", p.key(Key::ProbeGroup).unwrap()))
+        .collect();
+    want.insert("agents.customArgs".to_owned());
+    let have: HashSet<String> = crate::settings::BUILTIN
+        .iter()
+        .map(|d| d.id)
+        .filter(|id| id.starts_with("agents.") && id.ends_with("Args"))
+        .map(str::to_owned)
+        .collect();
+    // Never a launch adapter id: no `agents.gemini-cliArgs`.
+    assert_eq!(have, want);
 }
 
 #[test]
@@ -359,7 +377,7 @@ fn every_saved_key_round_trips_through_its_product() {
         Key::ProbeGroup,
         Key::Foreground,
         Key::RuleSet,
-        Key::Settings,
+        Key::LaunchAdapter,
     ] {
         let mut keys = HashSet::new();
         for product in AgentProduct::ALL {

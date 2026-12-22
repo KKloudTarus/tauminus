@@ -21,9 +21,10 @@
 //! nothing. Grants and launch eligibility belong to the launch policy.
 //!
 //! Saved data keeps its keys. [`Key`] names each older key space (preflight
-//! probe groups and host inventory, the foreground badge, screen rule sets,
-//! settings and records that store an [`AgentCli`] id) so they map to a
-//! product and back without rewriting what was saved.
+//! probe groups, which also key host inventory and the saved launch
+//! arguments, the foreground badge, screen rule sets, and the records that
+//! store an [`AgentCli`] id) so they map to a product and back without
+//! rewriting what was saved.
 
 use crate::agent_launch::AgentCli;
 use crate::agent_status::Source;
@@ -255,16 +256,20 @@ pub enum Key {
     /// The catalog's own stable id.
     Product,
     /// A preflight probe group, which also keys a host inventory's agent
-    /// sources, release reads and dependency rows: `claude`, `gemini`.
+    /// sources, release reads and dependency rows, and the saved launch
+    /// arguments `agents.{group}Args` (`agents.claudeArgs`,
+    /// `agents.geminiArgs`): `claude`, `gemini`.
     ProbeGroup,
     /// The local foreground badge: `claude-code`, `cursor`.
     Foreground,
     /// A built-in screen rule set's `agent`: `claude-code`, `codex`.
     RuleSet,
-    /// An [`AgentCli`] id, as settings, workspace files, launch records,
-    /// agent tokens and supervised requests store it: `claude-code`,
-    /// `gemini-cli`. A custom command has no product.
-    Settings,
+    /// An [`AgentCli`] id, as workspace files, launch records, the local
+    /// launch policy's grants, agent tokens and supervised requests store
+    /// it: `claude-code`, `gemini-cli`. Settings ids are not in this space:
+    /// the saved launch arguments are keyed by [`Key::ProbeGroup`]. A custom
+    /// command has no product.
+    LaunchAdapter,
 }
 
 /// The keys saved data already uses for a product, where it has any.
@@ -371,7 +376,7 @@ impl AgentProduct {
             Key::ProbeGroup => profile.keys.probe_group,
             Key::Foreground => profile.keys.foreground,
             Key::RuleSet => profile.keys.rule_set,
-            Key::Settings => profile.launch.map(AgentCli::id),
+            Key::LaunchAdapter => profile.launch.map(AgentCli::id),
         }
     }
 
