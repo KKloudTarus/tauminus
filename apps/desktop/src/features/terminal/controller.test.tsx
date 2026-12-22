@@ -19,6 +19,7 @@ import {
   type SessionSpec,
   type TerminalSession,
 } from "@/ipc/index.ts";
+import type { ForegroundView } from "@/ipc/sessions.ts";
 import type { ZmodemClient, ZmodemView } from "@/ipc/zmodem.ts";
 
 // The app's styles, so views get the layout they have in the app; without
@@ -30,6 +31,7 @@ import { loadKeymap } from "@/features/keymap/editing.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
 import { TerminalController } from "./controller.ts";
+import { FIRST_LOOK_MS, RUNNING_LOOK_MS } from "./foreground.ts";
 import { windowsAdapterName } from "./renderer.ts";
 import type { PathSource } from "@/features/complete/path-suggestions.ts";
 import { mostUrgent } from "./activity.ts";
@@ -3641,4 +3643,70 @@ describe("a command's full output", () => {
     expect(controller.copyTarget?.fullOutput).toBeUndefined();
     expect(controller.outputTarget).toBeUndefined();
   });
+});
+
+describe("foreground detector ownership", () => {
+  it("keeps each foreground badge in one legacy detector when products switch in a shell", async () => {
+    const { sessions, controller } = setup();
+    const view = await mount(controller);
+    let state: ForegroundView = { running: false, agent: null };
+    const foreground = vi.fn<() => Promise<ForegroundView>>(async () => state);
+    sessions.resolveOpen({
+      ...sessions.session,
+      detector: { detector: "legacy", reason: "disabled" },
+      foreground,
+    });
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    vi.useFakeTimers();
+    try {
+      const badges = [
+        ["claude-code", "Claude Code"],
+        ["codex", "Codex"],
+        ["gemini-cli", "Gemini CLI"],
+        ["opencode", "OpenCode"],
+        ["hermes", "Hermes"],
+        ["pi", "Pi"],
+        ["omp", "oh-my-pi"],
+        ["cursor", "Cursor"],
+      ] as const;
+      for (const [index, [agent, badge]] of badges.entries()) {
+        state = { running: true, agent };
+        controller.terminal.input("\r");
+        // oxlint-disable-next-line no-await-in-loop -- Each product runs in the same shell in order.
+        await vi.advanceTimersByTimeAsync(FIRST_LOOK_MS + 50);
+        expect(controller.foregroundAgent).toBe(badge);
+        expect(foreground).toHaveBeenCalledTimes(index + 1);
+      }
+      controller.dispose();
+      await vi.advanceTimersByTimeAsync(RUNNING_LOOK_MS * 2);
+      expect(foreground).toHaveBeenCalledTimes(badges.length);
+    } finally {
+      vi.useRealTimers();
+      await view.unmount();
+    }
+  });
+
+  it.each(["observer", "managed"] as const)(
+    "never starts the legacy detector on a %s pane",
+    async (detector) => {
+      const { sessions, controller } = setup();
+      const view = await mount(controller);
+      const foreground = vi.fn<() => Promise<ForegroundView>>(async () => ({
+        running: true,
+        agent: "codex",
+      }));
+      sessions.resolveOpen({ ...sessions.session, detector: { detector }, foreground });
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      vi.useFakeTimers();
+      try {
+        controller.terminal.input("\r");
+        await vi.advanceTimersByTimeAsync(FIRST_LOOK_MS + RUNNING_LOOK_MS);
+        expect(controller.foregroundAgent).toBeUndefined();
+        expect(foreground).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        await view.unmount();
+      }
+    },
+  );
 });

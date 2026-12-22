@@ -96,6 +96,10 @@ export const commands = {
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
 	/**  Whether a local shell has foreground work and which known agent, if any, to mark. */
 	sessionForeground: (id: SessionHandle) => typedError<ForegroundView, CommandError>(__TAURI_INVOKE("session_foreground", { id })),
+	observedAgentsCapability: () => __TAURI_INVOKE<ObserverCapabilityView>("observed_agents_capability"),
+	observedAgentsSnapshot: () => typedError<ObservedAgentSnapshotView, CommandError>(__TAURI_INVOKE("observed_agents_snapshot")),
+	observedAgentsSubscribe: (onEvent: Channel<ObservedAgentFeedView>) => __TAURI_INVOKE<void>("observed_agents_subscribe", { onEvent }),
+	observedAgentsUnsubscribe: (id: number) => __TAURI_INVOKE<void>("observed_agents_unsubscribe", { id }),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostOpenBegin: (hostId: string) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId })),
@@ -3137,6 +3141,9 @@ export type NoticeView = {
  *  [`ObservedAgentSnapshotView`].
  */
 export type ObservedAgentChangeView = { kind: "upsert"; seq: number; row: ObservedAgentView } | { kind: "removed"; seq: number; observationId: string };
+
+/**  Feed overflow is transport state, independent of capability and row state. */
+export type ObservedAgentFeedView = { kind: "change"; change: ObservedAgentChangeView } | { kind: "gap" };
 
 /**
  *  Every observed run, and the number of the last change included. Subscribe

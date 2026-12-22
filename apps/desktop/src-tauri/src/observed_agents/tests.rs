@@ -200,3 +200,61 @@ fn export_observed_agent_fixtures() {
     // REUSE-IgnoreEnd
     std::fs::write(&target, text).expect("write the fixtures");
 }
+
+#[test]
+fn fake_feed_coalesces_and_unsubscribes_when_replaced_or_closed() {
+    use tauminus_app::observer::fake::{FakeProducer, status};
+
+    let fake = FakeProducer::new();
+    let generation = fake.attach(1);
+    let hub = Arc::new(fake.hub);
+    let state = ObservedAgents::new(hub.clone());
+    let (mut first, mut first_stop) = state.subscribe("main", 7);
+    let snapshot = state.port.snapshot();
+    assert_eq!(snapshot.watermark, 0);
+    assert_eq!(snapshot.rows, []);
+    let process = identity(42);
+    hub.batch(|batch| {
+        batch
+            .report(
+                tauminus_domain::SessionId::new(1),
+                generation,
+                process,
+                status("codex"),
+            )
+            .unwrap();
+        batch
+            .mark_stale(tauminus_domain::SessionId::new(1), generation)
+            .unwrap();
+    });
+    let Some(StreamItem::Change(change)) = first.try_next() else {
+        panic!("expected one coalesced change");
+    };
+    let ObservedAgentChangeView::Upsert { seq, row } = (&change).try_into().unwrap() else {
+        panic!("expected an upsert");
+    };
+    assert_eq!(seq, 1);
+    assert!(row.stale);
+    assert_eq!(row.revision, 1);
+    assert!(first.try_next().is_none());
+
+    let (second, mut second_stop) = state.subscribe("main", 8);
+    assert!(
+        first_stop
+            .try_recv()
+            .is_err_and(|error| error == oneshot::error::TryRecvError::Closed)
+    );
+    state.unsubscribe("main", Some(7));
+    assert!(
+        second_stop
+            .try_recv()
+            .is_err_and(|error| error == oneshot::error::TryRecvError::Empty)
+    );
+    state.unsubscribe("main", Some(8));
+    assert!(
+        second_stop
+            .try_recv()
+            .is_err_and(|error| error == oneshot::error::TryRecvError::Closed)
+    );
+    drop(second);
+}

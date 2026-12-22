@@ -28,6 +28,7 @@ import type { Workspace } from "@/features/workspace/workspace.ts";
 import { type Opened } from "@/features/workspace/workspace.ts";
 import { HostsStore } from "@/features/hosts/hosts-store.ts";
 import { CloudMachinesStore } from "@/features/hosts/cloud-machines-store.ts";
+import { ObservedAgentStore } from "@/features/agents/observed-agent-store.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { HostSystems } from "@/features/hosts/host-systems.ts";
@@ -87,6 +88,7 @@ export class Workbench {
   readonly windowLayout: WindowLayout;
   readonly windowLifecycle: WindowLifecycle;
   readonly agentActivity: AgentActivityController;
+  readonly observedAgents: ObservedAgentStore | undefined;
   /** Stops finished agents off screen after the chosen time (spec 10-R10). */
   readonly agentSleep: AgentSleep;
   readonly agentContext: AgentContext;
@@ -103,6 +105,10 @@ export class Workbench {
     this.windowLayout = new WindowLayout(this, options);
     this.windowLifecycle = new WindowLifecycle(this);
     this.agentActivity = new AgentActivityController(this);
+    if (options.sessions.observedAgents) {
+      this.observedAgents = new ObservedAgentStore(options.sessions.observedAgents);
+      void this.observedAgents.connect();
+    }
     this.agentSleep = new AgentSleep(this);
     this.agentContext = new AgentContext(this);
     this.serialPicker = new SerialPicker();
@@ -459,6 +465,7 @@ export class Workbench {
     this.#stopScheme?.();
     this.#stopHostSystems();
     this.agentActivity.dispose();
+    this.observedAgents?.disconnect();
     this.agentSleep.dispose();
     this.agentSessions?.dispose();
     this.tabNames.dispose();

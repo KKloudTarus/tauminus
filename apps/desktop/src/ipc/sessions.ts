@@ -19,6 +19,10 @@ import {
   type ForegroundView,
   type GridSize,
   type LocalShellView,
+  type ObservedAgentFeedView,
+  type ObservedAgentSnapshotView,
+  type ObserverCapabilityView,
+  type PaneDetectorView,
   type PaneLaunchSpec,
   type PromptKind,
   type PromptRequest,
@@ -36,6 +40,9 @@ export type {
   ForegroundView,
   GridSize,
   LocalShellView,
+  ObservedAgentFeedView,
+  ObservedAgentSnapshotView,
+  ObserverCapabilityView,
   PromptKind,
 };
 
@@ -226,6 +233,8 @@ export interface TerminalSession {
   close(): Promise<void>;
   /** Local foreground activity and an optional recognized agent identifier. */
   foreground?(): Promise<ForegroundView>;
+  /** The attach-time detector claim, when passive observation is connected. */
+  detector?: PaneDetectorView;
   /**
    * Whether the session's saved host has a login password the vault may
    * type, and the identity's name (`null` while the vault is locked);
@@ -242,6 +251,7 @@ export interface TerminalSession {
 
 /** Opens terminal sessions. Components depend on this, never on Tauri. */
 export interface SessionClient {
+  observedAgents?: ObservedAgentClient;
   open(spec: SessionSpec, size: GridSize, events: SessionEvents): Promise<TerminalSession>;
   /** The shells a terminal on This computer may start, the default first. */
   localShells?(): Promise<LocalShellView[]>;
@@ -251,7 +261,7 @@ type CommandResult<T> = Promise<
   { status: "ok"; data: T } | { status: "error"; error: CommandError }
 >;
 
-type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "conversation">;
+type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "conversation" | "detector">;
 
 async function unwrap<T>(result: CommandResult<T>): Promise<T> {
   const outcome = await result;
@@ -264,6 +274,33 @@ async function unwrap<T>(result: CommandResult<T>): Promise<T> {
 async function done(result: CommandResult<null>): Promise<void> {
   await unwrap(result);
 }
+
+/** Desktop-local read port. Subscription resolves once the feed is registered. */
+export interface ObservedAgentClient {
+  capability(): Promise<ObserverCapabilityView>;
+  snapshot(): Promise<ObservedAgentSnapshotView>;
+  subscribe(receive: (event: ObservedAgentFeedView) => void): Promise<() => Promise<void>>;
+}
+
+const tauriObservedAgents: ObservedAgentClient = {
+  capability: () => commands.observedAgentsCapability(),
+  snapshot: () => unwrap(commands.observedAgentsSnapshot()),
+  async subscribe(receive) {
+    const channel = new Channel<ObservedAgentFeedView>();
+    channel.onmessage = receive;
+    try {
+      await commands.observedAgentsSubscribe(channel);
+    } catch (error) {
+      const { __TAURI_INTERNALS__: runtime } = window;
+      runtime.unregisterCallback(channel.id);
+      throw error;
+    }
+    return async () => {
+      channel.onmessage = () => {};
+      await commands.observedAgentsUnsubscribe(channel.id);
+    };
+  },
+};
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 
@@ -301,6 +338,7 @@ async function withHostOpen<T>(
 }
 
 export const tauriSessions: SessionClient = {
+  observedAgents: tauriObservedAgents,
   async open(spec, size, events) {
     if (spec.kind === "unavailable") {
       throw new SessionCommandError({ code: "not_found", message: spec.message });

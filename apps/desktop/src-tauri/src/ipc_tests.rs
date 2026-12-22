@@ -7274,3 +7274,75 @@ fn terminal_take_control_uses_the_displayed_session_and_grant_through_ipc() {
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
 }
+
+#[test]
+fn observed_agents_ipc_is_read_only_and_desktop_local() {
+    use tauminus_app::observer::fake::{FakeProducer, identity, status};
+    use tauminus_domain::SessionId;
+
+    let fake = FakeProducer::new();
+    let generation = fake.attach(1);
+    let neighbor = fake.attach(2);
+    let hub = Arc::new(fake.hub);
+    let (send, receive) = std::sync::mpsc::channel();
+    let builder = mock_builder()
+        .manage(crate::observed_agents::ObservedAgents::new(hub.clone()))
+        .channel_interceptor(move |_, CallbackFn(id), _, body| {
+            if id == 41
+                && let InvokeResponseBody::Json(json) = body
+            {
+                let _ = send.send(json.clone());
+            }
+            true
+        });
+    let (app, _dir) = app_with_builder("observed-agents", |_| {}, builder);
+    assert_eq!(
+        call(&app, "observed_agents_capability", json!({})).unwrap(),
+        json!({"status": "supported"})
+    );
+    call(
+        &app,
+        "observed_agents_subscribe",
+        json!({"onEvent": "__CHANNEL__:41"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&app, "observed_agents_snapshot", json!({})).unwrap(),
+        json!({"watermark": 0, "rows": []})
+    );
+    hub.batch(|batch| {
+        batch
+            .report(SessionId::new(1), generation, identity(42), status("codex"))
+            .unwrap();
+    });
+    let message = receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let event: Value = serde_json::from_str(&message).unwrap();
+    let snapshot = call(&app, "observed_agents_snapshot", json!({})).unwrap();
+    assert_eq!(snapshot["watermark"], 1);
+    let row = &snapshot["rows"][0];
+    assert_eq!(row["sessionId"], 1);
+    assert_eq!(
+        event,
+        json!({"kind": "change", "change": {"kind": "upsert", "seq": 1, "row": row}})
+    );
+    assert!(
+        call(
+            &app,
+            "agent_answer",
+            json!({"key": row["observationId"], "session": 1, "revision": "1", "hotkey": "y"})
+        )
+        .is_err()
+    );
+    hub.batch(|batch| {
+        batch
+            .report(SessionId::new(2), neighbor, identity(43), status("codex"))
+            .unwrap();
+        batch.mark_managed(SessionId::new(1));
+    });
+    let snapshot = call(&app, "observed_agents_snapshot", json!({})).unwrap();
+    assert_eq!(snapshot["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["rows"][0]["sessionId"], 2);
+    call(&app, "observed_agents_unsubscribe", json!({"id": 41})).unwrap();
+}

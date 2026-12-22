@@ -739,6 +739,19 @@ export class TerminalController {
    */
   #sentSize: GridSize | undefined;
 
+  #updateForegroundWatch(): void {
+    const detector = this.#session?.detector?.detector;
+    if (this.#spec.kind !== "local" || detector === "observer" || detector === "managed") {
+      this.#foreground?.dispose();
+      this.#foreground = undefined;
+      return;
+    }
+    this.#foreground ??= new ForegroundWatch(
+      () => this.#session?.foreground?.() ?? Promise.resolve({ running: false, agent: null }),
+      () => this.#notify(),
+    );
+  }
+
   constructor(
     sessions: SessionClient,
     options: {
@@ -805,12 +818,6 @@ export class TerminalController {
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.#spec = options.spec ?? LOCAL;
-    if (this.#spec.kind === "local") {
-      this.#foreground = new ForegroundWatch(
-        () => this.#session?.foreground?.() ?? Promise.resolve({ running: false, agent: null }),
-        () => this.#notify(),
-      );
-    }
     this.#savedLinkHost = this.#spec.kind === "host" ? this.#spec.hostId : undefined;
     this.#hostLinks = options.hostLinks;
     this.openFresh = options.openFresh;
@@ -3900,6 +3907,7 @@ export class TerminalController {
           this.#specChanged?.();
         }
         this.#session = opened;
+        this.#updateForegroundWatch();
         if (this.#screenGap && !this.#screenReplay) this.#requestScreen();
         if (OUTPUT_KINDS.has(this.#spec.kind)) {
           const size = this.#sentSize ?? { cols: this.terminal.cols, rows: this.terminal.rows };

@@ -16,17 +16,21 @@
 //! Numbers are JavaScript numbers. Sequence numbers, generations and
 //! revisions count from 1 and stay far below 2^53 in any real process.
 //!
-//! No command carries them yet: #1047 adds the commands and the store, and
-//! the bindings export them now so the fixtures and the store share one
-//! type.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::observer::{
-    ChangeKind, DetectorClaim, Observation, ObservationChange, ObservationId, ObservationSnapshot,
+    ChangeKind, DetectorClaim, Observation, ObservationChange, ObservationHub, ObservationId,
+    ObservationSnapshot, ObservationStream, Observations, ObserverMode, StreamItem,
 };
 use tauminus_app::ports::{ObserverCapability, UnsupportedReason};
+use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
+use tauri::{Builder, Manager, Runtime, State, Webview, WindowEvent, ipc::Channel};
+use tokio::sync::oneshot;
 
 use crate::agents::{ActivityView, EvidenceSourceView, InputKindView, TurnResultView};
 use crate::ipc::{CommandError, SessionHandle};
@@ -249,6 +253,147 @@ const fn turn_result(result: TurnResult) -> TurnResultView {
         TurnResult::Interrupted => TurnResultView::Interrupted,
         TurnResult::Unconfirmed => TurnResultView::Unconfirmed,
     }
+}
+
+/// Feed overflow is transport state, independent of capability and row state.
+#[derive(Debug, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ObservedAgentFeedView {
+    Change { change: ObservedAgentChangeView },
+    Gap,
+}
+
+type Subscriptions = HashMap<String, (u32, oneshot::Sender<()>)>;
+
+pub(crate) struct ObservedAgents {
+    port: Arc<dyn Observations>,
+    subscriptions: Mutex<Subscriptions>,
+}
+
+impl ObservedAgents {
+    pub(crate) fn new(port: Arc<dyn Observations>) -> Self {
+        Self {
+            port,
+            subscriptions: Mutex::default(),
+        }
+    }
+
+    fn subscribe(&self, label: &str, id: u32) -> (ObservationStream, oneshot::Receiver<()>) {
+        let stream = self.port.subscribe();
+        let (stop, cancelled) = oneshot::channel();
+        self.subscriptions
+            .lock()
+            .expect("observed subscriptions")
+            .insert(label.into(), (id, stop));
+        (stream, cancelled)
+    }
+
+    pub(crate) fn unsubscribe(&self, label: &str, id: Option<u32>) {
+        let mut subscriptions = self.subscriptions.lock().expect("observed subscriptions");
+        if id.is_none()
+            || subscriptions
+                .get(label)
+                .is_some_and(|(current, _)| Some(*current) == id)
+        {
+            subscriptions.remove(label);
+        }
+    }
+}
+
+/// Installs the local read port. The session service supplies its producer.
+pub(crate) fn configure<R: Runtime>(app: Builder<R>, mode: ObserverMode) -> Builder<R> {
+    app.manage(ObservedAgents::new(Arc::new(ObservationHub::new(mode))))
+        .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .state::<ObservedAgents>()
+                    .unsubscribe(window.label(), None);
+            }
+        })
+}
+
+pub(crate) fn page_reloaded<R: Runtime>(webview: &Webview<R>) {
+    webview
+        .state::<ObservedAgents>()
+        .unsubscribe(webview.label(), None);
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the command arguments"
+)]
+pub(crate) fn observed_agents_capability(
+    state: State<'_, ObservedAgents>,
+) -> ObserverCapabilityView {
+    state.port.capability(&HostRef::Local).into()
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the command arguments"
+)]
+pub(crate) fn observed_agents_snapshot(
+    state: State<'_, ObservedAgents>,
+) -> Result<ObservedAgentSnapshotView, CommandError> {
+    (&state.port.snapshot()).try_into()
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the command arguments"
+)]
+pub(crate) fn observed_agents_subscribe<R: Runtime>(
+    state: State<'_, ObservedAgents>,
+    webview: Webview<R>,
+    on_event: Channel<ObservedAgentFeedView>,
+) {
+    let (stream, cancelled) = state.subscribe(webview.label(), on_event.id());
+    tauri::async_runtime::spawn(forward(stream, cancelled, on_event));
+}
+
+async fn forward(
+    mut stream: ObservationStream,
+    mut cancelled: oneshot::Receiver<()>,
+    on_event: Channel<ObservedAgentFeedView>,
+) {
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = &mut cancelled => return,
+            item = stream.next() => item,
+        };
+        let event = match item {
+            Some(StreamItem::Change(change)) => match (&change).try_into() {
+                Ok(change) => ObservedAgentFeedView::Change { change },
+                Err(_) => ObservedAgentFeedView::Gap,
+            },
+            Some(StreamItem::Gap) => ObservedAgentFeedView::Gap,
+            None => return,
+        };
+        if on_event.send(event).is_err() {
+            return;
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the command arguments"
+)]
+pub(crate) fn observed_agents_unsubscribe<R: Runtime>(
+    state: State<'_, ObservedAgents>,
+    webview: Webview<R>,
+    id: u32,
+) {
+    state.unsubscribe(webview.label(), Some(id));
 }
 
 #[cfg(test)]

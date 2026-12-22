@@ -62,6 +62,7 @@ mod zmodem;
 
 use std::sync::Arc;
 
+use tauminus_app::observer::ObserverMode;
 use tauminus_app::vault::Vault;
 use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
@@ -115,6 +116,10 @@ macro_rules! registered_commands {
             commands::session_acknowledge,
             commands::session_close,
             commands::session_foreground,
+            observed_agents::observed_agents_capability,
+            observed_agents::observed_agents_snapshot,
+            observed_agents::observed_agents_subscribe::<tauri::Wry>,
+            observed_agents::observed_agents_unsubscribe::<tauri::Wry>,
             ssh::ssh_prompt_reply,
             host_opens::host_open_begin,
             host_opens::host_open_cancel,
@@ -432,10 +437,6 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
     use tauri_specta::collect_commands;
     tauri_specta::Builder::<R>::new()
         .commands(registered_commands!(collect_commands))
-        // The observer's wire types (ADR 0051), ahead of the commands that carry them (#1047).
-        .typ::<observed_agents::ObservedAgentChangeView>()
-        .typ::<observed_agents::ObservedAgentSnapshotView>()
-        .typ::<observed_agents::ObserverCapabilityView>()
         .typ::<observed_agents::PaneDetectorView>()
 }
 
@@ -1393,7 +1394,7 @@ pub fn run() -> anyhow::Result<()> {
     let app = ipc_bounds::configure(lifecycle::single_instance(builder()));
     #[cfg(feature = "bench-terminal-trace")]
     let app = bench_echo::configure(app);
-    let app = app
+    let app = observed_agents::configure(app, ObserverMode::Legacy)
         // Called from Rust only (`notices`); the window has none of its
         // permissions.
         .plugin(tauri_plugin_notification::init())
@@ -1470,6 +1471,7 @@ pub fn run() -> anyhow::Result<()> {
         // to the old sessions again. End them instead of leaking shells.
         .on_page_load(|webview, payload| {
             if ends_sessions(webview.label(), payload.event() == PageLoadEvent::Started) {
+                observed_agents::page_reloaded(webview);
                 // The main page's tabs are gone with it, and their previews.
                 let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
                 // First, so an open that is still resolving registers nothing.
