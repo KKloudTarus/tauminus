@@ -1103,7 +1103,7 @@ function TreePane({
                     size="sm"
                     label="Git isn't installed on this host. Check again"
                     className="inspector-no-git"
-                    data-tip="No Git on this host · check again"
+                    data-tip="Git isn't installed here. Click to check again."
                     icon={<GitBranch />}
                     onClick={() => void probeRepository()}
                   />

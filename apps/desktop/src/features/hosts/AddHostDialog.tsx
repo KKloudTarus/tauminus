@@ -20,18 +20,22 @@ import {
 } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
-import { Button } from "@/design/Button.tsx";
+import { Button, IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import { Field, FieldControl, TextInput, Textarea } from "@/design/Field.tsx";
 import {
+  ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   KeyMark,
   FileLock,
   FolderOpen,
   FileText,
   Fingerprint,
+  Preferences,
   TerminalMark,
   UserMark,
   Server,
@@ -493,7 +497,7 @@ export function AddHostDialog({
     body = <FirstKey prompt={verify.prompt} />;
     footer = (
       <>
-        <Button className="tm-step-back" onClick={back}>
+        <Button variant="ghost" icon={<ArrowLeft />} className="tm-step-back" onClick={back}>
           Back
         </Button>
         <Button
@@ -525,6 +529,8 @@ export function AddHostDialog({
         <Button
           disabled={busy !== undefined}
           reason="Replacing the saved key"
+          variant="ghost"
+          icon={<ArrowLeft />}
           className="tm-step-back"
           onClick={back}
         >
@@ -560,7 +566,14 @@ export function AddHostDialog({
       <output className="block text-sm text-muted">{busy ?? `Signing in to ${target}…`}</output>
     );
     footer = (
-      <Button disabled reason="Signing in" className="tm-step-back" data-autofocus>
+      <Button
+        disabled
+        reason="Signing in"
+        variant="ghost"
+        icon={<ArrowLeft />}
+        className="tm-step-back"
+        data-autofocus
+      >
         Back
       </Button>
     );
@@ -697,7 +710,22 @@ export function AddHostDialog({
               : ""}
           </output>
         )}
-        {mode === "create" && stepsShown && <Steps now={stepNow} failed={stepFailed} />}
+        {mode === "create" && stepsShown && (
+          <StepHero
+            now={stepNow}
+            failed={stepFailed}
+            title={stepNow === "ready" && added ? `${added.label} is ready` : undefined}
+            subtitle={
+              stepNow === "ready"
+                ? "Your SSH host is configured."
+                : stepNow === "verify" && verify?.kind === "new"
+                  ? `First connection to ${verify.prompt.port === 22 ? verify.prompt.host : `${verify.prompt.host}:${verify.prompt.port}`}.`
+                  : stepNow === "verify" && verify?.kind === "changed"
+                    ? "The host presented a different key."
+                    : (added?.target ?? target)
+            }
+          />
+        )}
         <div
           role={switchable ? "tabpanel" : undefined}
           className={grouped ? `tm-ah-panel tm-ah-${mode}` : undefined}
@@ -816,40 +844,57 @@ const shellWord = (text: string) => {
   return text.startsWith("~/") ? `~/${quoted(text.slice(2))}` : quoted(text);
 };
 
-function Steps({ now, failed }: { now: Step; failed: boolean }) {
+/** Each later step's mark and title, as its hero shows them. */
+const STEP_HERO: Record<Exclude<Step, "connection">, { icon: ReactNode; title: string }> = {
+  verify: { icon: <Fingerprint />, title: "Verify host identity" },
+  preflight: { icon: <Server />, title: "Preflight checks" },
+  environment: { icon: <Preferences />, title: "Choose environment" },
+  ready: { icon: <TerminalMark />, title: "Ready" },
+};
+
+/**
+ * The step's hero: its mark, its title and what it is about, with the step
+ * count beside it. The list keeps every step's name for assistive tech.
+ */
+function StepHero({
+  now,
+  failed,
+  title,
+  subtitle,
+}: {
+  now: Step;
+  failed: boolean;
+  title?: string | undefined;
+  subtitle: ReactNode;
+}) {
   const at = STEPS.indexOf(now);
-  // A slim bar of segments, one per step, and the current step's name under
-  // it: the list keeps every name for assistive tech, but only one shows.
+  const hero = now === "connection" ? undefined : STEP_HERO[now];
   return (
-    <div className="add-host-progress">
-      <ol aria-label="Add host steps" className="add-host-steps">
-        {STEPS.map((step, i) => {
-          const done = i < at;
-          const current = i === at;
-          return (
-            <li
-              key={step}
-              aria-current={current ? "step" : undefined}
-              data-state={current ? (failed ? "failed" : "current") : done ? "done" : "next"}
-            >
-              <span className="sr-only">
-                {done ? "Done: " : ""}
-                {STEP_LABEL[step]}
-              </span>
-            </li>
-          );
-        })}
+    <div
+      className="add-host-hero"
+      data-tone={failed ? "danger" : now === "ready" ? "ok" : undefined}
+    >
+      <ol aria-label="Add host steps" className="sr-only">
+        {STEPS.map((step, i) => (
+          <li key={step} aria-current={i === at ? "step" : undefined}>
+            {STEP_LABEL[step]}
+          </li>
+        ))}
       </ol>
-      <p aria-hidden className={cx("add-host-step-name", failed && "text-danger")}>
-        {failed ? (
-          <WarningCircle className="size-3.5" />
-        ) : (
-          <span className="text-muted">
-            {at + 1} / {STEPS.length}
+      {hero && (
+        <>
+          <span className="add-host-hero-icon" aria-hidden="true">
+            {failed ? <WarningCircle /> : hero.icon}
           </span>
-        )}
-        {STEP_LABEL[now]}
-      </p>
+          <div className="add-host-hero-text">
+            <h3>{title ?? hero.title}</h3>
+            <p>{subtitle}</p>
+          </div>
+        </>
+      )}
+      <span className="add-host-step-count" aria-hidden="true">
+        Step {at + 1} of {STEPS.length}
+      </span>
     </div>
   );
 }
@@ -871,12 +916,10 @@ function InfoList({ rows }: { rows: readonly (readonly [string, ReactNode])[] })
 }
 
 function FirstKey({ prompt }: { prompt: NewKey }) {
-  const host = prompt.port === 22 ? prompt.host : `[${prompt.host}]:${prompt.port}`;
   return (
     <>
-      <p className="mb-3 text-sm">
-        First connection to <strong>{host}</strong>. Compare this fingerprint with the one the host
-        owner gave you.
+      <p className="mt-0 mb-3 text-sm">
+        Compare this fingerprint with the one from the host owner.
       </p>
       {prompt.certificateExpected && (
         <p
@@ -888,18 +931,34 @@ function FirstKey({ prompt }: { prompt: NewKey }) {
           why.
         </p>
       )}
-      <InfoList
-        rows={[
-          ["Key type", prompt.algorithm],
-          [
-            "Fingerprint",
-            <code key="f" className="font-mono text-xs" data-testid="host-key-fingerprint">
-              {prompt.fingerprint}
-            </code>,
-          ],
-        ]}
-      />
+      <KeyCard algorithm={prompt.algorithm} fingerprint={prompt.fingerprint} />
     </>
+  );
+}
+
+/** A host key as one soft card: its type, a copy button, and the fingerprint. */
+function KeyCard({ algorithm, fingerprint }: { algorithm: string; fingerprint: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="add-host-key">
+      <div className="add-host-key-head">
+        <span>{algorithm.replace(/^ssh-/u, "").toUpperCase()}</span>
+        <IconButton
+          size="sm"
+          label={copied ? "Copied" : "Copy fingerprint"}
+          icon={copied ? <Check /> : <Copy />}
+          onClick={() =>
+            void navigator.clipboard?.writeText(fingerprint).then(
+              () => setCopied(true),
+              () => undefined,
+            )
+          }
+        />
+      </div>
+      <code className="font-mono" data-testid="host-key-fingerprint">
+        {fingerprint}
+      </code>
+    </div>
   );
 }
 
@@ -1410,7 +1469,7 @@ function ConnectionStep({
           </div>
           <Field
             label="Other options"
-            hint="One per line · ForwardAgent, SetEnv, IdentityAgent"
+            hint="ForwardAgent, SetEnv or IdentityAgent, one per line"
             error={shown("options")}
           >
             {(control) => (
@@ -1434,7 +1493,7 @@ function ConnectionStep({
       <div className="tm-validation">
         {quickError && (
           <p id={`${validationId}-quick`} role="alert">
-            Quick connect · {quickError}
+            Quick connect: {quickError}
           </p>
         )}
         {portError && (

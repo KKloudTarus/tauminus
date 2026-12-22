@@ -359,137 +359,130 @@
   overflow-wrap: anywhere;
 }
 
-/* Wizard progress: one slim segment per step, the current step's name below. */
-.add-host-progress {
-  margin: 0 0 var(--tm-space-4);
-}
-.add-host-steps {
-  display: flex;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.add-host-steps > li {
-  flex: 1;
-  height: 3px;
-  border-radius: 999px;
-  background: var(--tm-line);
-  transition: background var(--tm-dur) var(--tm-ease);
-}
-.add-host-steps > li:is([data-state="done"], [data-state="current"]) {
-  background: var(--tm-accent);
-}
-.add-host-steps > li[data-state="failed"] {
-  background: var(--tm-red);
-}
-.add-host-step-name {
+/* A later step's hero: a soft tile with the step's mark, its title and
+   what it is about, and the step count at the right. */
+.add-host-hero {
   display: flex;
   align-items: center;
-  gap: var(--tm-space-2);
-  margin: var(--tm-space-2) 0 0;
-  font-size: var(--tm-fs-sm);
-  font-weight: 600;
-}
-
-/* Preflight: the host on one line, what it has as small chips. */
-.add-host-facts {
+  gap: 14px;
   margin: 0 0 var(--tm-space-4);
-  padding: var(--tm-space-3);
-  border-radius: var(--tm-field-radius);
-  background: var(--tm-elev);
 }
-.add-host-target {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px var(--tm-space-2);
-  margin: 0 0 var(--tm-space-2);
-  font-size: var(--tm-fs-sm);
-  overflow-wrap: anywhere;
+.add-host-hero-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--tm-radius-lg);
+  background: var(--tm-accent-soft);
+  color: var(--tm-accent);
 }
-.add-host-target > .font-mono {
-  font-weight: 600;
+.add-host-hero-icon > svg {
+  width: 24px;
+  height: 24px;
 }
-.add-host-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+.add-host-hero[data-tone="ok"] .add-host-hero-icon {
+  background: color-mix(in srgb, var(--tm-green) 14%, transparent);
+  color: var(--tm-green);
 }
-.add-host-chips > li {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  padding: 2px 9px 2px 7px;
-  border-radius: 999px;
-  background: var(--tm-field-bg);
-  font-size: var(--tm-fs-xs);
-  overflow-wrap: anywhere;
-}
-.add-host-chips > li[data-kind="absent"] {
-  color: var(--tm-muted);
-}
-.add-host-chips > li[data-kind="failed"] {
+.add-host-hero[data-tone="danger"] .add-host-hero-icon {
   background: var(--tm-danger-bg);
   color: var(--tm-red);
 }
-
-/* Runtime choices as cards: the whole row is the target, the chosen one rings. */
-.add-host-options {
-  display: grid;
-  gap: 6px;
-  margin-top: var(--tm-space-4);
+.add-host-hero-text {
+  flex: 1;
+  min-width: 0;
 }
-.add-host-options > .tm-choice {
-  align-items: flex-start;
-  padding: 9px var(--tm-space-3);
-  border: 1px solid var(--tm-line);
-  border-radius: var(--tm-field-radius);
-}
-.add-host-options > .tm-choice > .tm-radio {
-  margin-top: 2px;
-}
-.add-host-options > .tm-choice:has(:checked) {
-  border-color: var(--tm-accent);
-  background: var(--tm-accent-soft);
-}
-.add-host-options > .tm-choice:hover:not(:has(:disabled, [aria-disabled="true"], :checked)) {
-  background: var(--tm-hover);
-}
-
-/* Ready: a clear confirmation, then the summary as one soft block. */
-.add-host-ready {
-  display: flex;
-  align-items: center;
-  gap: var(--tm-space-2);
-  margin: var(--tm-space-1) 0 var(--tm-space-4);
+.add-host-hero-text > h3 {
+  margin: 0;
   font-size: var(--tm-fs-lg);
   font-weight: 600;
+  line-height: 1.3;
 }
-.add-host-summary {
+.add-host-hero-text > p {
+  margin: 2px 0 0;
+  color: var(--tm-muted);
+  font-size: var(--tm-fs-sm);
+  overflow-wrap: anywhere;
+}
+.add-host-step-count {
+  flex: none;
+  align-self: flex-start;
+  margin-inline-start: auto;
+  color: var(--tm-muted);
+  font-size: var(--tm-fs-xs);
+}
+
+/* Facts as quiet rows: a mark, the name, the value; no rules between. */
+.add-host-facts {
   display: grid;
-  gap: var(--tm-space-2);
-  margin: 0 0 var(--tm-space-3);
-  padding: var(--tm-space-3);
+  gap: 2px;
+  margin: 0 0 var(--tm-space-4);
+  padding: 6px var(--tm-space-3);
   border-radius: var(--tm-field-radius);
   background: var(--tm-elev);
   font-size: var(--tm-fs-sm);
 }
-.add-host-summary > div {
+.add-host-facts > div {
   display: grid;
-  grid-template-columns: 120px 1fr;
+  grid-template-columns: 140px 1fr;
   gap: var(--tm-space-3);
+  align-items: baseline;
+  padding: 6px 0;
 }
-.add-host-summary dt {
+.add-host-facts dt {
+  display: flex;
+  align-items: center;
+  gap: var(--tm-space-2);
+  font-weight: 550;
+}
+.add-host-facts dt > span {
+  display: inline-flex;
   color: var(--tm-muted);
 }
-.add-host-summary dd {
+.add-host-facts dt svg {
+  width: 16px;
+  height: 16px;
+}
+.add-host-facts dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.add-host-facts > div[data-tone="danger"] dd {
+  color: var(--tm-red);
+}
+
+/* The default shell sits on one row: its name, then the picker. */
+.add-host-inline-field {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  align-items: center;
+  gap: var(--tm-space-3);
+}
+
+/* A host key: its type and a copy button over the fingerprint, one soft card. */
+.add-host-key {
+  padding: 10px var(--tm-space-3) var(--tm-space-3);
+  border-radius: var(--tm-field-radius);
+  background: var(--tm-elev);
+}
+.add-host-key-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: var(--tm-fs-sm);
+  font-weight: 600;
+}
+.add-host-key > code {
+  display: block;
+  font-size: var(--tm-fs-xs);
+  overflow-wrap: anywhere;
+}
+
+/* Back stands apart at the left of a step's footer. */
+.tm-dialog-foot > .tm-step-back {
+  margin-inline-end: auto;
 }
 
 /* Key file: the path field takes the row, Browse sits at its end. */

@@ -12,9 +12,16 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
 import { Button } from "@/design/Button.tsx";
-import { Radio, RadioGroup } from "@/design/Controls.tsx";
 import { Field } from "@/design/Field.tsx";
-import { CheckCircle, Minus, Warning, WarningCircle } from "@/design/icons.tsx";
+import {
+  AgentMark,
+  ArrowLeft,
+  CheckCircle,
+  Server,
+  TerminalMark,
+  Warning,
+  WarningCircle,
+} from "@/design/icons.tsx";
 import { Select } from "@/design/Select.tsx";
 import { InstallDialog } from "@/features/settings-dialog/InstallDialog.tsx";
 import type { InstallRuntime, InventoryView, PromptHandler } from "@/ipc/index.ts";
@@ -171,13 +178,8 @@ export function useEnvironmentSteps({
         completedInstall.current = undefined;
       }
     }
-    setRuntime((now) => {
-      if (now === "reuse") return firstRuntime(done.facts);
-      // Installed already, so there is nothing to install: it is reused.
-      if (isInstall(now) && installedNow(done.facts, now)) return "reuse";
-      if (now === "tmux" && done.facts.tmuxCheckReason) return firstRuntime(done.facts);
-      return now ?? firstRuntime(done.facts);
-    });
+    // tmux and Herdr are being removed (#1078): a new host is plain SSH.
+    setRuntime("none");
     setStep("environment");
   };
 
@@ -373,6 +375,8 @@ export function useEnvironmentSteps({
         <Button
           disabled={busy !== undefined}
           reason="Preflight is running"
+          variant="ghost"
+          icon={<ArrowLeft />}
           className="tm-step-back"
           onClick={back}
         >
@@ -402,14 +406,7 @@ export function useEnvironmentSteps({
     body = (
       <>
         <PreflightList host={host} facts={facts} />
-        <Field
-          label="Default shell"
-          hint={
-            facts.login
-              ? `For new terminals. Login shell: ${facts.login.path}`
-              : "For new terminals."
-          }
-        >
+        <Field className="add-host-inline-field" label="Default shell">
           {(control) => (
             <Select
               {...control}
@@ -428,36 +425,6 @@ export function useEnvironmentSteps({
             />
           )}
         </Field>
-        <RadioGroup label="Session runtime" className="add-host-options">
-          {options.map((option) => (
-            <Radio
-              key={option.value}
-              name="add-host-runtime"
-              value={option.value}
-              checked={runtime === option.value}
-              disabled={busy !== undefined || option.unavailable !== undefined}
-              {...(option.unavailable !== undefined && { reason: option.unavailable })}
-              onChange={() => {
-                installIntent.current = undefined;
-                if (option.value !== "reuse") completedInstall.current = undefined;
-                setInstalled(undefined);
-                setRuntime(option.value);
-                setFailure(undefined);
-              }}
-              label={
-                <span className="grid gap-0.5">
-                  <span>{option.label}</span>
-                  <span className="text-xs text-muted">{option.detail}</span>
-                </span>
-              }
-            />
-          ))}
-        </RadioGroup>
-        {choice && (
-          <p className="mt-3 mb-0 text-sm" data-testid="runtime-survives">
-            {choice.survives}
-          </p>
-        )}
         {busy && <p className="mt-3 mb-0 text-sm text-muted">{busy}</p>}
         {failure && (
           <div className="mt-3">
@@ -479,22 +446,13 @@ export function useEnvironmentSteps({
         <Button
           disabled={busy !== undefined}
           reason={busy ?? ""}
+          variant="ghost"
+          icon={<ArrowLeft />}
           className="tm-step-back"
           onClick={back}
         >
           Back
         </Button>
-        {(facts.tmuxCheckReason || facts.tmuxUpdateReason) && (
-          <Button
-            disabled={busy !== undefined}
-            onClick={() => {
-              installIntent.current = undefined;
-              void runPreflight();
-            }}
-          >
-            Retry preflight
-          </Button>
-        )}
         {wantsInstall ? (
           <Button
             variant="primary"
@@ -543,30 +501,21 @@ export function useEnvironmentSteps({
     body =
       ready && facts && confirmed ? (
         <>
-          <p className="add-host-ready">
-            <CheckCircle className="size-6 shrink-0 text-ok" aria-hidden />
-            {host.label} is ready.
-          </p>
-          <dl className="add-host-summary">
-            {(
-              [
-                [
-                  "Target",
-                  <span key="target" className="font-mono">
-                    {host.target}
-                  </span>,
-                ],
-                ["Default shell", confirmed.shell],
-                ["Runtime", confirmed.summary],
-                ["Agents", agentsSummary(facts)],
-              ] as const
-            ).map(([term, value]) => (
-              <div key={term}>
-                <dt>{term}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
+          <FactRows
+            rows={[
+              {
+                icon: <Server />,
+                term: "Target",
+                value: <span className="font-mono">{host.target}</span>,
+              },
+              {
+                icon: <TerminalMark />,
+                term: "Default shell",
+                value: <span className="font-mono">{confirmed.shell}</span>,
+              },
+              { icon: <AgentMark />, term: "Agents", value: agentsSummary(facts) },
+            ]}
+          />
           {busy && <p className="m-0 text-sm text-muted">{busy}</p>}
           {openError && <Failure title={openError} />}
         </>
@@ -578,6 +527,8 @@ export function useEnvironmentSteps({
         <Button
           disabled={busy !== undefined}
           reason={busy ?? ""}
+          variant="ghost"
+          icon={<ArrowLeft />}
           className="tm-step-back"
           onClick={back}
         >
@@ -639,66 +590,52 @@ function Failure({ title }: { title: string }) {
   );
 }
 
-/** What preflight found, one line per kind; a failed check names its reason. */
-function PreflightList({ host, facts }: { host: AddedHost; facts: PreflightFacts }) {
-  const shells = facts.shells.map((s) => s.name).join(", ");
-  return (
-    <div className="add-host-facts">
-      <p className="add-host-target">
-        <span className="font-mono">{host.target}</span>
-        {facts.os ? <span className="text-muted">{facts.os}</span> : null}
-      </p>
-      <ul aria-label="Preflight results" className="add-host-chips">
-        {facts.shells.length > 0 && (
-          <Found>
-            Shells: {shells}
-            {facts.login ? ` (login: ${facts.login.name})` : ""}
-          </Found>
-        )}
-        {facts.agents.length > 0 && (
-          <Found>
-            Agent CLIs:{" "}
-            {facts.agents.map((a) => `${a.name}${a.version ? ` ${a.version}` : ""}`).join(", ")}
-          </Found>
-        )}
-        {facts.runtimes.length > 0 ? (
-          <Found>Runtimes: {facts.runtimes.map(described).join(", ")}</Found>
-        ) : (
-          // An unchecked runtime is listed below as unsupported or failed, never as absent.
-          !facts.runtimesUnchecked && <Absent>No tmux or Herdr Core installed</Absent>
-        )}
-        {facts.unsupported.map((u) => (
-          <Absent key={u.check}>
-            {u.check}: unsupported, {u.reason}
-          </Absent>
-        ))}
-        {facts.failed.map((f) => (
-          <li key={f.check} data-kind="failed">
-            <WarningCircle className="size-3.5 shrink-0" aria-hidden />
-            <span>
-              {f.check}: check failed, {f.reason}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
+/** What preflight found, one row per kind; a failed check names its reason. */
+function PreflightList({ facts }: { host: AddedHost; facts: PreflightFacts }) {
+  const shells = facts.shells
+    .map((s) => (s.name === facts.login?.name ? `${s.name} (login)` : s.name))
+    .join(", ");
+  const rows: FactRow[] = [];
+  if (facts.os)
+    rows.push({ icon: <CheckCircle className="text-ok" />, term: "System", value: facts.os });
+  if (facts.shells.length > 0)
+    rows.push({ icon: <CheckCircle className="text-ok" />, term: "Shells", value: shells });
+  if (facts.agents.length > 0)
+    rows.push({
+      icon: <CheckCircle className="text-ok" />,
+      term: "Agent CLIs",
+      value: facts.agents.map((a) => `${a.name}${a.version ? ` ${a.version}` : ""}`).join(", "),
+    });
+  for (const f of facts.failed)
+    rows.push({
+      icon: <WarningCircle className="text-danger" />,
+      term: f.check,
+      value: `Check failed: ${f.reason}`,
+      tone: "danger",
+    });
+  return <FactRows label="Preflight results" rows={rows} />;
 }
 
-function Found({ children }: { children: ReactNode }) {
-  return (
-    <li data-kind="found">
-      <CheckCircle className="size-3.5 shrink-0 text-ok" aria-hidden />
-      <span>{children}</span>
-    </li>
-  );
+interface FactRow {
+  icon: ReactNode;
+  term: string;
+  value: ReactNode;
+  tone?: "danger";
 }
 
-function Absent({ children }: { children: ReactNode }) {
+/** Facts as quiet rows: a mark, a name and its value, without rules between them. */
+function FactRows({ rows, label }: { rows: readonly FactRow[]; label?: string }) {
   return (
-    <li data-kind="absent">
-      <Minus className="size-3.5 shrink-0" aria-hidden />
-      <span>{children}</span>
-    </li>
+    <dl className="add-host-facts" {...(label && { "aria-label": label })}>
+      {rows.map((row) => (
+        <div key={row.term} data-tone={row.tone}>
+          <dt>
+            <span aria-hidden="true">{row.icon}</span>
+            {row.term}
+          </dt>
+          <dd>{row.value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
