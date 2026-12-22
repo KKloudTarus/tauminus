@@ -28,6 +28,7 @@ import {
   EyeOff,
   Folder,
   FolderOpen,
+  GitBranch,
   Locked,
   More,
   Refresh,
@@ -101,6 +102,12 @@ function rowTip(entry: FsEntryView, remote: boolean): string {
 
 export type InspectorPanel = "files" | "changes" | "ports";
 const CHECKING_GIT = "Checking Git repository...";
+/**
+ * The start of the host's answer when it has no Git (`GitError::NotInstalled`).
+ * Many hosts have none: the tree says so with a quiet toolbar mark, not a
+ * banner above the files.
+ */
+const GIT_MISSING = "Git isn't installed on this host";
 const NONE_IGNORED: ReadonlySet<string> = new Set();
 interface PhonePanel {
   panel: InspectorPanel;
@@ -281,6 +288,7 @@ function TreePane({
   const requested = asked && asked.seq > picked.seq ? asked.view : undefined;
   const [repository, setRepository] = useState<GitStatusView>();
   const [changesError, setChangesError] = useState(CHECKING_GIT);
+  const gitMissing = changesError.startsWith(GIT_MISSING);
   const filesTab = useRef<HTMLButtonElement>(null);
   const desired = requested ?? (portsSelected ? "ports" : picked.tab);
   const tab =
@@ -963,6 +971,7 @@ function TreePane({
           tab === "files" &&
           changesError &&
           changesError !== CHECKING_GIT &&
+          !gitMissing &&
           // A host that is down says so once, with Reconnect, below.
           !root?.offline &&
           !hostDown && (
@@ -1089,6 +1098,16 @@ function TreePane({
                   icon={<Refresh />}
                   onClick={refreshListing}
                 />
+                {gitMissing && gitClient && (
+                  <IconButton
+                    size="sm"
+                    label="Git isn't installed on this host. Check again"
+                    className="inspector-no-git"
+                    data-tip="No Git on this host · check again"
+                    icon={<GitBranch />}
+                    onClick={() => void probeRepository()}
+                  />
+                )}
                 {rootOpen || !mobile ? (
                   <IconButton
                     size="sm"

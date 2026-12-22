@@ -172,8 +172,13 @@
 .inspector-tool-row .tm-icon-btn:where(:enabled:not([aria-disabled="true"])) {
   color: var(--tm-text);
 }
-.inspector-tool-row .inspector-refresh {
+.inspector-tool-row .inspector-refresh,
+.inspector-tool-row .inspector-no-git {
   margin-right: auto;
+}
+/* With no Git, the dimmed mark sits beside Refresh and the push moves to it. */
+.inspector-tool-row .inspector-refresh:has(+ .inspector-no-git) {
+  margin-right: 0;
 }
 .inspector-refresh
   ~ .tm-icon-btn:not(

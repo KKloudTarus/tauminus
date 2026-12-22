@@ -495,6 +495,31 @@ it("reads Git again once Reconnect brings the host back", async () => {
   expect(view.getByRole("button", { name: "Retry Git status" }).query()).toBeNull();
 });
 
+it("marks a host without Git in the toolbar instead of above the files", async () => {
+  const f = await fixture();
+  const working = f.gitStatus.getMockImplementation()!;
+  f.gitStatus.mockRejectedValue(
+    new SessionCommandError({
+      code: "unavailable",
+      message: "Git isn't installed on this host. Install it, then retry",
+    }),
+  );
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  const mark = view.getByRole("button", { name: "Git isn't installed on this host. Check again" });
+  await expect.element(mark).toBeVisible();
+  // No banner pushes the tree down, and no Retry button stands above it.
+  expect(view.getByRole("alert").query()).toBeNull();
+  expect(view.getByRole("button", { name: "Retry Git status" }).query()).toBeNull();
+  // Once Git is installed, the mark checks again and goes.
+  f.gitStatus.mockImplementation(working);
+  await mark.click();
+  await expect.element(mark).not.toBeInTheDocument();
+});
+
 it("says why a host is offline once, as sentences", async () => {
   const f = await fixture();
   const remote = { ...project, host: "saved" };
