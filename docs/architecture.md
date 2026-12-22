@@ -966,9 +966,10 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   (`claude-code`, `gemini-cli`). A custom command has no product. Tests in the domain, app,
   PTY, agents and desktop crates hold each key space to the catalog.
 - Update advice (`agent_release`) keeps the installed copy apart from the
-  release read. An `Installation` names the product, the install source and
-  channel inventory verified for that copy, and its version with where it
-  was read. `release_lookup` gives a copy a registry read only when it comes
+  release read. An `Installation` names the product, the install source
+  inventory found for that copy, the channel it follows (the catalog's for
+  that source unless inventory knows another), and its version with where
+  it was read. `release_lookup` gives a copy a registry read only when it comes
   from the product's release package on that package's npm `latest`
   channel, and `checked_packages` is the fixed set a dependency check asks
   for. Any other source, package or channel, or an unknown one, gets no

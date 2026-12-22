@@ -49,6 +49,19 @@ fn an_automatic_check_asks_only_for_the_catalogs_release_packages() {
     }
 }
 
+/// An answer is kept under its product's probe group, so a package with no
+/// probe group would be asked for and its answer never used.
+#[test]
+fn every_checked_package_has_a_probed_cli() {
+    for (product, package) in checked_packages() {
+        assert!(
+            probed_clis().any(|(probed, _)| probed == product),
+            "{}",
+            package.name
+        );
+    }
+}
+
 #[test]
 fn the_probed_clis_are_the_catalogs_probe_groups() {
     let groups: Vec<_> = probed_clis().map(|(_, group)| group).collect();

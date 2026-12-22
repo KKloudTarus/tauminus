@@ -7,8 +7,8 @@
 //! Three questions are kept apart:
 //!
 //! - What is installed: an [`Installation`], one copy of a product with the
-//!   install source and channel host inventory verified for it, and its
-//!   version. Inventory (#1057) fills it in; a fact it could not verify is
+//!   install source host inventory found for it, the channel it follows, and
+//!   its version. Inventory (#1057) fills it in; a fact it could not verify is
 //!   [`Fact::Unknown`].
 //! - Which registry read can judge that copy: [`release_lookup`]. Only the
 //!   product's release package on its npm `latest` channel is ever read, and
@@ -69,7 +69,9 @@ pub struct Installation {
     /// Where this copy came from. Always one of the product's catalog
     /// sources when known.
     pub source: Fact<InstallSource>,
-    /// The channel this copy follows.
+    /// The channel this copy follows: the catalog's for its source (see
+    /// [`Installation::from_source`]) unless inventory knows another, such as
+    /// an npm copy installed from a `next` tag.
     pub channel: Fact<Channel>,
     /// `None` when no version could be read.
     pub version: Option<InstalledVersion>,

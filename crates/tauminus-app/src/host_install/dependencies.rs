@@ -200,18 +200,28 @@ fn agent_dependency(
 
 /// The install source of the copy of `cli` the facts read resolved to its file. A Nix
 /// store or Homebrew Cellar copy follows its store, for which the catalog verifies no
-/// channel. Any other copy is an npm source only when the file its link led to is one of
-/// the product's entry points inside that package; a native installer's copy, or any file
-/// the catalog does not name, is unknown. Host inventory (#1057) takes this over.
+/// channel: the read's own layout says so for the usual prefixes, and a target inside any
+/// `/nix/store/` or `Cellar` directory (Linuxbrew's older `~/.linuxbrew`, a custom
+/// prefix) is taken for one too. Any other copy is an npm source only when the file its
+/// link led to is one of the product's entry points inside that package; a native
+/// installer's copy, or any file the catalog does not name, is unknown. Host inventory
+/// (#1057) takes this over.
 fn inspected_source(facts: &HostFacts, product: AgentProduct, cli: &str) -> Fact<InstallSource> {
-    let store = facts
+    let labelled = facts
         .agent_sources
         .get(cli)
         .is_some_and(|(_, layout)| matches!(layout.as_str(), "Nix store" | "Homebrew Cellar"));
     match facts.agent_targets.get(cli) {
-        Some(target) if !store => agent_release::npm_source_at(product, target),
+        Some(target) if !labelled && !in_store(target) => {
+            agent_release::npm_source_at(product, target)
+        }
         _ => Fact::Unknown,
     }
+}
+
+/// Whether `path` lies in a Nix store or a Homebrew Cellar, wherever its prefix is.
+fn in_store(path: &str) -> bool {
+    path.starts_with("/nix/store/") || path.split('/').any(|part| part == "Cellar")
 }
 
 /// What each CLI keeps of the registry's answers: only the answer for the package its
@@ -464,7 +474,10 @@ fn package_facts(facts: &HostFacts, at: i64) -> TmuxPackage {
 
 /// Stores the package layout the facts read named for each probed agent CLI whose probe
 /// answered in this check, and forgets the layout of one it named none for.
-fn record_agent_sources(inventory: &mut HostInventory, result: &Result<HostFacts, Refusal>) {
+pub(super) fn record_agent_sources(
+    inventory: &mut HostInventory,
+    result: &Result<HostFacts, Refusal>,
+) {
     let Ok(facts) = result else {
         return;
     };

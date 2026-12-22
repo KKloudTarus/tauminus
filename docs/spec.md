@@ -1446,8 +1446,7 @@ actions**; there is no "Update all".
     `opencode-ai`), one whose source is unknown (every copy on a Windows
     host until host inventory resolves sources), and one newer than the
     release, whose version cannot be read, or found since that check. A
-    failed read keeps a matched copy Installed and says why. No agent CLI
-    gets an install or update action.
+    failed read keeps a matched copy Installed and says why.
 - Cases to handle: success, no update, host offline, missing permission,
   sessions running, update failed.
 

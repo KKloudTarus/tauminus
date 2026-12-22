@@ -680,6 +680,85 @@ async fn opencode_from_its_cli_package_is_not_judged_by_opencode_ai() {
     }
 }
 
+#[tokio::test]
+async fn a_store_copy_of_an_npm_package_is_not_compared_with_npm() {
+    let node = "lib/node_modules/@google/gemini-cli/dist/index.js";
+    for (target, layout) in [
+        // The read names the store for the usual prefixes.
+        (
+            format!("/nix/store/abc-gemini-cli-0.70.0/{node}"),
+            "Nix store",
+        ),
+        (
+            format!("/opt/homebrew/Cellar/gemini-cli/0.70.0/libexec/{node}"),
+            "Homebrew Cellar",
+        ),
+        // Linuxbrew's older prefix, which the read takes for a plain Node package.
+        (
+            format!("/home/me/.linuxbrew/Cellar/gemini-cli/0.70.0/libexec/{node}"),
+            "Node package",
+        ),
+    ] {
+        let (_, wired) = registry();
+        let text = format!(
+            "{}gemini\t/usr/local/bin/gemini\t{layout}\n",
+            facts_resolving("gemini", &target)
+        );
+        let r = rig_with(&text, wired);
+        r.host.set_runtimes(Ok(TMUX_34));
+        r.host.has_cli("gemini", "/usr/local/bin/gemini", "0.70.0");
+        let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+        assert!(!checked.agent_latest.contains_key("gemini"), "{target}");
+        let rows = dependencies(&checked);
+        let gemini = rows.iter().find(|row| row.id == "gemini").unwrap();
+        assert_eq!(gemini.status, DependencyStatus::Installed, "{target}");
+        assert_eq!(gemini.source.as_deref(), Some(layout), "{target}");
+    }
+}
+
+/// npm whose request for `@openai/codex` stops before it answers; the rest answer as
+/// [`Releases`] does.
+#[derive(Default)]
+struct Stopping(Releases);
+
+impl crate::ports::ReleaseRegistry for Stopping {
+    fn latest<'a>(
+        &'a self,
+        package: &'a tauminus_domain::agent_release::CliPackage,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        let answer = self.0.latest(package);
+        Box::pin(async move {
+            assert_ne!(package.name, "@openai/codex", "the request stops here");
+            answer.await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_stops_reads_as_failed_and_the_others_still_land() {
+    let stopping = Arc::new(Stopping::default());
+    let r = rig_with(
+        &facts_inspecting(&["claude", "codex"]),
+        Some(Arc::clone(&stopping) as Arc<dyn crate::ports::ReleaseRegistry>),
+    );
+    r.host.set_runtimes(Ok(TMUX_34));
+    r.host
+        .has_cli("claude", "/usr/local/bin/claude", "2.1.4 (Claude Code)");
+    r.host
+        .has_cli("codex", "/usr/local/bin/codex", "codex-cli 0.9.0");
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(locked(&stopping.0.asked).len(), 4);
+    let rows = dependencies(&checked);
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row("codex").status, DependencyStatus::Installed);
+    assert_eq!(
+        row("codex").reason.as_deref(),
+        Some("Could not read the newest release: the request did not finish.")
+    );
+    assert_eq!(row("claude").status, DependencyStatus::UpdateAvailable);
+    assert_eq!(row("claude").available_version.as_deref(), Some("2.1.5"));
+}
+
 /// npm that fails every request.
 #[derive(Default)]
 struct Offline {
