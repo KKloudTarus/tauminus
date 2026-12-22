@@ -3395,35 +3395,6 @@ impl Drop for SavedGitFixture {
 }
 
 #[cfg(unix)]
-async fn saved_orchestration_project(
-    ssh: &Arc<SshHosts>,
-    host: &HostRef,
-    root: &HostPath,
-) -> (Projects, tauminus_domain::ProjectId) {
-    let store = Arc::new(MemoryProjects::default());
-    let project = tauminus_domain::ProjectId::parse("remote").unwrap();
-    let mut list = ProjectList::default();
-    list.add(
-        project.clone(),
-        host.clone(),
-        root.clone(),
-        Label::parse("Remote").unwrap(),
-        ProjectOrigin::Manual,
-    )
-    .unwrap();
-    store.save(&list).await.unwrap();
-    let hosts = Arc::new(
-        HostBook::open(Arc::new(MemoryHosts::default()))
-            .await
-            .unwrap(),
-    );
-    let projects = Projects::open(store, ssh.clone(), ssh.clone(), hosts, None)
-        .await
-        .unwrap();
-    (projects, project)
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn saved_git_counts_new_files_in_private_batches() {
     use tauminus_domain::{ProjectId, git_status::RefreshTrigger};

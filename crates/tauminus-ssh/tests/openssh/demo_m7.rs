@@ -356,12 +356,9 @@ impl tauminus_app::ports::AgentAdmission for Permit {
     fn admit<'a>(
         &'a self,
         _: &'a HostId,
-    ) -> BoxFuture<
-        'a,
-        Result<tauminus_app::ports::AdmissionFence, tauminus_app::ports::AgentRuntimeError>,
-    > {
+    ) -> BoxFuture<'a, Result<AdmissionFence, tauminus_app::ports::AgentRuntimeError>> {
         Box::pin(async {
-            Ok(tauminus_app::ports::AdmissionFence::new(
+            Ok(AdmissionFence::new(
                 self.0.subscribe(),
                 Arc::new(Mutex::new(())),
             ))

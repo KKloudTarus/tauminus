@@ -1247,10 +1247,9 @@ fn full_native_pty_refuses_guarded_keys_before_drain_and_preserves_manual_input(
         );
     });
     let active = Arc::new(AtomicBool::new(true));
-    for (key, interrupt) in [(b'x', false), (3, true)] {
+    for key in [b'x', 3] {
         let valid = Arc::clone(&active);
-        let (guard, outcome) =
-            InputDelivery::for_test(interrupt, move || valid.load(Ordering::Acquire));
+        let (guard, outcome) = InputDelivery::for_test(move || valid.load(Ordering::Acquire));
         sender
             .blocking_send(TerminalInput::Pending(
                 Box::new(TerminalInput::Data(vec![key])),
