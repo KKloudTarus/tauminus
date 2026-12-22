@@ -18,28 +18,34 @@
 //!
 //! Evidence opens a window of probes at [`PROBES_MS`] after it. A window
 //! already open is kept: an Enter in a TUI, or a burst of them, never
-//! restarts it, and a pane with a run takes a submit as no evidence at
-//! all. A fresh mode edge asks for a read within [`MODE_EDGE_MS`]. Reads
-//! due within [`COALESCE_MS`] of each other leave together, one process
-//! list for the batch. The first idle read is inconclusive; the window
-//! stops at a bound run, a verified prompt return, or its last probe.
-//! Nothing reads an idle shell outside a window.
+//! restarts it. A pane with a fresh run never opens a window for a submit:
+//! it makes one check read [`CHECK_MS`] later, at most once per
+//! [`CHECK_SPACING_MS`], so a read failure, a stopped job or a missed exit
+//! shows at the next Enter without polling the TUI. A fresh mode edge asks
+//! for a read within [`MODE_EDGE_MS`]. Reads due within [`COALESCE_MS`] of
+//! each other leave together, one process list for the batch. The first
+//! idle read is inconclusive; the window stops at a bound run, a verified
+//! prompt return, or its last probe. Nothing reads an idle shell outside a
+//! window.
 //!
 //! # Binding
 //!
-//! A run binds when the same verified identity is read twice at least
-//! [`MIN_APART_MS`] apart (a confirming read [`CONFIRM_MS`] after the
-//! first sample, when the window has none) and the run has interactive
-//! evidence of its own: a fresh mode edge after the evidence that opened
-//! the window, or, on attach, the PTY's trusted mode state. Modes the
-//! shell inherited count for nothing.
+//! A run binds when the same verified identity is read twice, the second
+//! read issued at least [`MIN_APART_MS`] after the first was applied (a
+//! confirming read [`CONFIRM_MS`] after the first sample, when the window
+//! has none), and the run has interactive evidence of its own: a fresh
+//! mode edge after the evidence that opened the window, or, on attach, the
+//! PTY's trusted mode state. That evidence lasts only as long as the window
+//! it came in. Modes the shell inherited count for nothing.
 //!
 //! # Generations and failures
 //!
 //! Each read carries the generation it was issued under. A read, an exit or
 //! a watch failure from an older one changes nothing. A failed or
 //! unavailable read marks the run stale and retries at [`RETRIES_MS`], then
-//! waits for fresh evidence. Disconnect and suspension, a stopped job
+//! waits for fresh evidence. An exit wait that could not be registered does
+//! the same on a counter of its own, and the read that verifies the run
+//! again asks for the wait again. Disconnect and suspension, a stopped job
 //! included (#1086), are never an exit.
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
@@ -48,7 +54,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tauminus_domain::SessionId;
 
-use super::{Batch, Rejected, RunStatus};
+use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::ports::{
     Candidate, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
 };
@@ -65,6 +71,10 @@ pub const MODE_EDGE_MS: u64 = 50;
 pub const RETRIES_MS: [u64; 3] = [250, 1000, 3000];
 /// Reads due this close together leave in one batch.
 pub const COALESCE_MS: u64 = 50;
+/// The check read after a submit to a pane with a fresh run.
+pub const CHECK_MS: u64 = 150;
+/// The least time between two submits that each make a check read.
+pub const CHECK_SPACING_MS: u64 = 2000;
 
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +101,8 @@ pub struct Probe {
     pub root: ProbeRoot,
     pub generation: RunGeneration,
     ticket: u64,
+    /// When the read was issued: the time passed to [`RunTracker::due`].
+    issued: u64,
 }
 
 /// What the caller does about exit waits after a call.
@@ -120,12 +132,18 @@ struct Pane {
     window: Option<u64>,
     /// Interactive evidence for the run being looked for.
     interactive: bool,
-    /// A verified identity read once, and when.
+    /// A verified identity read once, and when that read was applied.
     pending: Option<(Candidate, u64)>,
     /// The bound run's process and the status last reported for it.
     bound: Option<(ProcessIdentity, RunStatus)>,
     /// Failed reads in a row.
     failures: usize,
+    /// The bound run has no exit wait: its registration failed.
+    watch_missing: bool,
+    /// Failed exit registrations under this generation.
+    watch_failures: usize,
+    /// When a submit to a fresh run last made a check read.
+    last_check: Option<u64>,
     /// When the last fresh mode edge came, even while a run was in front:
     /// a run that replaces it may have caused it.
     last_edge: Option<u64>,
@@ -143,14 +161,24 @@ impl Pane {
             pending: None,
             bound: None,
             failures: 0,
+            watch_missing: false,
+            watch_failures: 0,
+            last_check: None,
             last_edge: None,
         }
     }
 
-    /// Asks for a read at `time`, unless one is due within [`COALESCE_MS`]
-    /// of it already.
+    /// Asks for a read at `time`. One due within [`COALESCE_MS`] of it
+    /// already serves both, at the earlier of the two times.
     fn at(&mut self, time: u64) {
-        if self.due.iter().any(|&t| t.abs_diff(time) <= COALESCE_MS) {
+        if let Some(t) = self
+            .due
+            .iter_mut()
+            .find(|t| t.abs_diff(time) <= COALESCE_MS)
+        {
+            // The first match is the earliest within reach, so every
+            // earlier time is more than COALESCE_MS before `time`.
+            *t = (*t).min(time);
             return;
         }
         let i = self.due.partition_point(|&t| t < time);
@@ -177,6 +205,8 @@ impl Pane {
         self.pending = None;
         self.bound = None;
         self.failures = 0;
+        self.watch_missing = false;
+        self.watch_failures = 0;
     }
 
     fn fresh_run(&self) -> bool {
@@ -184,12 +214,13 @@ impl Pane {
     }
 
     /// Closes the window once nothing more is due: a first sample that was
-    /// never confirmed is forgotten with it, and the next evidence opens a
-    /// new window.
+    /// never confirmed, and the window's interactive evidence, are
+    /// forgotten with it, and the next evidence opens a new window.
     fn settle(&mut self) {
         if self.due.is_empty() && self.in_flight.is_none() {
             self.window = None;
             self.pending = None;
+            self.interactive = false;
         }
     }
 }
@@ -211,18 +242,18 @@ impl RunTracker {
         self.panes.insert(session, Pane::new(root, generation));
     }
 
-    /// The attach path rebound `from` to `to` ([`Batch::rebind`]) at
-    /// `generation`. A run the hub kept stays bound, stale, until a read
-    /// verifies it again; the reconnect opens a window for that read.
+    /// The attach path rebound `from` to `to` with [`Batch::rebind`], which
+    /// returned `rebound`. A run the hub kept stays bound, stale, until a
+    /// read verifies it again; the reconnect opens a window for that read.
     pub fn rebind(
         &mut self,
         from: SessionId,
         to: SessionId,
         root: ProbeRoot,
-        generation: RunGeneration,
-        kept: bool,
+        rebound: Rebound,
         now: u64,
     ) -> Vec<Action> {
+        let Rebound { generation, kept } = rebound;
         let old = self.panes.remove(&from);
         let mut pane = Pane::new(root, generation);
         let mut actions = vec![Action::DropWatch { session: from }];
@@ -238,6 +269,21 @@ impl RunTracker {
         self.panes.insert(to, pane);
         self.evidence(to, Evidence::Reconnect, now);
         actions
+    }
+
+    /// A reset of the pane, in the hub and here at once: its run goes, a new
+    /// generation starts, and nothing is looked for until new evidence.
+    pub fn reset(&mut self, batch: &mut Batch<'_>, session: SessionId) -> Vec<Action> {
+        let Some(pane) = self.panes.get_mut(&session) else {
+            return Vec::new();
+        };
+        match batch.advance(session, pane.generation) {
+            Ok(next) => {
+                pane.advance(next);
+                vec![Action::DropWatch { session }]
+            }
+            Err(rejected) => self.lost(session, rejected),
+        }
     }
 
     /// The session ended, or the managed path took it over. Drop its wait.
@@ -269,9 +315,18 @@ impl RunTracker {
             }
             Evidence::Reconnect | Evidence::Boundary => pane.open(now),
             // A fresh run in front owns its Enter and its modes: a TUI's
-            // input is not evidence. A stale one is checked again, so `fg`
+            // input opens no window. A stale one is checked again, so `fg`
             // after Ctrl+Z verifies the stopped run.
             Evidence::Submit if !pane.fresh_run() => pane.open(now),
+            Evidence::Submit => {
+                if pane
+                    .last_check
+                    .is_none_or(|at| now >= at + CHECK_SPACING_MS)
+                {
+                    pane.last_check = Some(now);
+                    pane.at(now + CHECK_MS);
+                }
+            }
             Evidence::ModeEdge { fresh: true } if !pane.fresh_run() => {
                 pane.last_edge = Some(now);
                 pane.interactive = true;
@@ -279,7 +334,7 @@ impl RunTracker {
                 pane.at(now + MODE_EDGE_MS);
             }
             Evidence::ModeEdge { fresh: true } => pane.last_edge = Some(now),
-            Evidence::Submit | Evidence::ModeEdge { .. } => {}
+            Evidence::ModeEdge { fresh: false } => {}
         }
     }
 
@@ -315,6 +370,7 @@ impl RunTracker {
                     root: pane.root,
                     generation: pane.generation,
                     ticket: self.last_ticket,
+                    issued: now,
                 },
             );
         }
@@ -356,7 +412,7 @@ impl RunTracker {
             ForegroundRead::OtherProcess => pane.failures = 0,
             ForegroundRead::Candidate(candidate) => {
                 pane.failures = 0;
-                match self.candidate(batch, session, candidate, now) {
+                match self.candidate(batch, session, candidate, probe.issued, now) {
                     Ok(more) => actions.extend(more),
                     Err(rejected) => return self.lost(session, rejected),
                 }
@@ -378,6 +434,7 @@ impl RunTracker {
         batch: &mut Batch<'_>,
         session: SessionId,
         candidate: Candidate,
+        issued: u64,
         now: u64,
     ) -> Result<Vec<Action>, Rejected> {
         let Some(pane) = self.panes.get_mut(&session) else {
@@ -392,6 +449,14 @@ impl RunTracker {
                     batch.report(session, pane.generation, *process, status.clone())?;
                 }
                 pane.due.clear();
+                if pane.watch_missing {
+                    pane.watch_missing = false;
+                    actions.push(Action::WatchExit {
+                        session,
+                        generation: pane.generation,
+                        process: *process,
+                    });
+                }
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one, within
@@ -405,9 +470,12 @@ impl RunTracker {
                 opened.is_some_and(|at| pane.last_edge.is_some_and(|edge| edge >= at));
             actions.push(Action::DropWatch { session });
         }
-        let confirmed = pane.pending.as_ref().is_some_and(|(first, at)| {
-            *first == candidate && now.saturating_sub(*at) >= MIN_APART_MS
-        });
+        // The second read must have sampled at least MIN_APART_MS after
+        // the first was applied: a slow first read may have sampled late.
+        let confirmed = pane
+            .pending
+            .as_ref()
+            .is_some_and(|(first, at)| *first == candidate && issued >= *at + MIN_APART_MS);
         if confirmed && pane.interactive {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status.clone())?;
@@ -503,16 +571,49 @@ impl RunTracker {
         match error {
             ExitWatchError::Gone => self.exited(batch, session, generation, process),
             ExitWatchError::Unavailable(_) | ExitWatchError::Failed(_) => {
-                let current = self
-                    .panes
-                    .get(&session)
-                    .is_some_and(|pane| pane.generation == generation);
-                if current && let Err(rejected) = self.failed(batch, session, now) {
-                    return self.lost(session, rejected);
+                match self.watch_lost(batch, session, generation, process, now) {
+                    Ok(()) => Vec::new(),
+                    Err(rejected) => self.lost(session, rejected),
                 }
-                Vec::new()
             }
         }
+    }
+
+    /// The bound run has no exit wait. It is stale until a read verifies it
+    /// again, and that read asks for the wait again. Retries run on their
+    /// own counter: a good read resets `failures`, so sharing it would
+    /// retry forever. When they run out, the run stays stale and the next
+    /// submit makes one more attempt.
+    fn watch_lost(
+        &mut self,
+        batch: &mut Batch<'_>,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+        now: u64,
+    ) -> Result<(), Rejected> {
+        let Some(pane) = self.panes.get_mut(&session) else {
+            return Ok(());
+        };
+        if pane.generation != generation {
+            return Ok(());
+        }
+        let Some((bound, status)) = &mut pane.bound else {
+            return Ok(());
+        };
+        if *bound != process {
+            return Ok(());
+        }
+        pane.watch_missing = true;
+        if !status.stale {
+            status.stale = true;
+            batch.mark_stale(session, generation)?;
+        }
+        if let Some(&delay) = RETRIES_MS.get(pane.watch_failures) {
+            pane.at(now + delay);
+        }
+        pane.watch_failures += 1;
+        Ok(())
     }
 
     /// The hub no longer lets this pane change: stop work for it.

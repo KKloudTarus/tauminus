@@ -315,6 +315,15 @@ pub enum Rejected {
     Unobservable,
 }
 
+/// What a [`Batch::rebind`] left the pane with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rebound {
+    /// The pane's new generation.
+    pub generation: RunGeneration,
+    /// Whether the run was kept, stale, for the producer to verify again.
+    pub kept: bool,
+}
+
 /// The observer's runs and their stream (see the module documentation).
 pub struct ObservationHub {
     mode: ObserverMode,
@@ -682,11 +691,7 @@ impl Batch<'_> {
     /// [`Rejected::UnknownSession`], [`Rejected::Managed`],
     /// [`Rejected::SessionTaken`], [`Rejected::OtherHost`] or
     /// [`Rejected::Unobservable`]. The attach path then claims `to` instead.
-    pub fn rebind(
-        &mut self,
-        session: SessionId,
-        to: PaneAttach,
-    ) -> Result<RunGeneration, Rejected> {
+    pub fn rebind(&mut self, session: SessionId, to: PaneAttach) -> Result<Rebound, Rejected> {
         let state = &mut *self.state;
         let PaneAttach {
             binding: to,
@@ -720,6 +725,7 @@ impl Batch<'_> {
         let same_pane = pane.binding.instance == to.instance
             && pane.binding.pane.is_some()
             && pane.binding.pane == to.pane;
+        let kept = same_pane && pane.run.is_some();
         if !same_pane {
             if let Some(run) = pane.run.take() {
                 state.runs.remove(&run.id);
@@ -733,7 +739,7 @@ impl Batch<'_> {
         let generation = pane.generation;
         pane.binding = to;
         state.panes.insert(pane.binding.session, pane);
-        Ok(generation)
+        Ok(Rebound { generation, kept })
     }
 
     /// A claimed session now runs a managed agent: the managed path owns it
