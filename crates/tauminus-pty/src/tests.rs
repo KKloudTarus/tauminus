@@ -216,7 +216,7 @@ mod unix {
 
     struct Desktop;
     impl OutputSink for Desktop {
-        fn send_output(&self, _: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), SinkClosed> {
             Ok(())
         }
         fn send_exit(&self, _: Option<u32>) {}

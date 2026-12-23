@@ -26,10 +26,10 @@ interface Route {
   /** The panes the key may reach: none while a maximised tab pauses broadcast. */
   readonly peers: ReadonlyMap<
     PaneId,
-    { session: number | undefined; membership: number | undefined }
+    { session: string | undefined; membership: number | undefined }
   >;
   readonly sourceMembership: number | undefined;
-  readonly sourceSession: number | undefined;
+  readonly sourceSession: string | undefined;
   readonly sourceAdmission?: Promise<boolean>;
   readonly acceptance?: boolean;
   /** The source's output parsed when a completion was accepted: its line. */
@@ -80,7 +80,7 @@ export class BroadcastInput {
   readonly #ready = new WeakMap<
     TerminalController,
     {
-      promise: Promise<number | undefined>;
+      promise: Promise<string | undefined>;
     }
   >();
 
@@ -426,7 +426,7 @@ export class BroadcastInput {
    * stream cannot send its result after a reconnect.
    */
   startupOn(controller: TerminalController, hostId: string): void {
-    const ready = deferred<number | undefined>();
+    const ready = deferred<string | undefined>();
     this.#ready.set(controller, ready);
     const snippets = this.#app.snippets;
     let started = false;
@@ -541,7 +541,7 @@ export class BroadcastInput {
     return this.#startupTyped.get(pane) === false;
   }
 
-  readyFor(pane: TerminalController): Promise<number | undefined> | undefined {
+  readyFor(pane: TerminalController): Promise<string | undefined> | undefined {
     return this.#ready.get(pane)?.promise;
   }
 }

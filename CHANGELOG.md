@@ -24,6 +24,9 @@ and this project adheres to
 
 ### Fixed
 
+- Reloading the window no longer ends the terminals in it. Each tab shows its
+  running session again, with its screen, title, folder and command blocks.
+  The scrollback above the screen does not come back.
 - Command-block copy waits for the clipboard write and reports a copy that
   failed, instead of announcing a copy that left older text on the clipboard
   ([#892](https://github.com/KKloudTarus/tauminus/pull/892)).

@@ -5,7 +5,8 @@
 //! Short sessions retain their ordered input until a checkpoint is needed.
 
 use super::SessionError;
-use std::{fmt, sync::Arc};
+use super::shell::{ShellState, ShellTracker};
+use std::{fmt, sync::Arc, time::Instant};
 use tauminus_domain::TerminalSize;
 use tokio::sync::broadcast;
 
@@ -52,8 +53,12 @@ pub enum ScreenFrame {
 pub(super) struct ScreenHistory {
     initial: TerminalSize,
     size: TerminalSize,
-    journal: Vec<ScreenFrame>,
+    /// Each with when it came and whether a line had been sent before it.
+    journal: Vec<(ScreenFrame, Instant, bool)>,
     bytes: usize,
+    shell: ShellTracker,
+    /// No line was sent to the session yet.
+    untouched: bool,
     emulator: Option<avt::Terminal>,
     prefix: Vec<u8>,
     // The next live scalar may combine with this glyph. Replay it after the
@@ -83,6 +88,8 @@ impl ScreenHistory {
             size,
             journal: Vec::new(),
             bytes: 0,
+            shell: ShellTracker::new(),
+            untouched: true,
             emulator: None,
             prefix: Vec::new(),
             last_glyph: String::new(),
@@ -102,7 +109,7 @@ impl ScreenHistory {
             avt::Terminal::packed_screen_model(usize::from(cols), usize::from(rows), PACKED_BYTES)
         }
         .expect("TerminalSize guarantees nonzero dimensions");
-        for frame in std::mem::take(&mut self.journal) {
+        for (frame, came, untouched) in std::mem::take(&mut self.journal) {
             match frame {
                 ScreenFrame::Grid(grid) => {
                     emulator.feed(self.last_glyph.as_str());
@@ -110,12 +117,23 @@ impl ScreenHistory {
                     emulator.resize(usize::from(grid.cols()), usize::from(grid.rows()));
                 }
                 ScreenFrame::Bytes(data) => {
-                    feed(&mut emulator, &mut self.last_glyph, &mut self.prefix, &data);
+                    Feed {
+                        emulator: &mut emulator,
+                        pending: &mut self.last_glyph,
+                        prefix: &mut self.prefix,
+                        shell: &mut self.shell,
+                    }
+                    .bytes(&data, came, untouched);
                 }
             }
         }
         self.emulator = Some(emulator);
         self.bytes = 0;
+    }
+
+    /// A line was sent to the session before the output from here on.
+    pub(super) fn line_sent(&mut self) {
+        self.untouched = false;
     }
 
     pub(super) fn output(&mut self, bytes: &[u8]) {
@@ -128,9 +146,16 @@ impl ScreenHistory {
             None
         };
         if let Some(emulator) = &mut self.emulator {
-            feed(emulator, &mut self.last_glyph, &mut self.prefix, bytes);
+            Feed {
+                emulator,
+                pending: &mut self.last_glyph,
+                prefix: &mut self.prefix,
+                shell: &mut self.shell,
+            }
+            .bytes(bytes, Instant::now(), self.untouched);
         } else if let Some(frame) = &frame {
-            self.journal.push(frame.clone());
+            self.journal
+                .push((frame.clone(), Instant::now(), self.untouched));
             self.bytes += bytes.len();
         }
         if let (Some(live), Some(frame)) = (&self.live, frame) {
@@ -158,7 +183,7 @@ impl ScreenHistory {
                 emulator.restore_dense_rows();
             }
         } else {
-            self.journal.push(frame.clone());
+            self.journal.push((frame.clone(), Instant::now(), false));
         }
         if let Some(live) = &self.live {
             let _ = live.send(frame);
@@ -218,6 +243,27 @@ impl ScreenHistory {
         })
     }
 
+    /// The history of a session that ended, taken from its last owner. Those
+    /// who listened to it hear that it is over.
+    pub(super) fn take(&mut self) -> Self {
+        let mut ended = std::mem::take(self);
+        ended.live = None;
+        ended
+    }
+
+    pub(super) fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    /// What the output so far said beyond the screen.
+    pub(super) fn shell(&mut self) -> ShellState {
+        self.materialize();
+        self.emulator
+            .as_ref()
+            .map(|emulator| self.shell.state(emulator))
+            .unwrap_or_default()
+    }
+
     pub(super) fn subscribe(
         &mut self,
     ) -> Result<(ScreenSnapshot, broadcast::Receiver<ScreenFrame>), SessionError> {
@@ -230,57 +276,85 @@ impl ScreenHistory {
     }
 }
 
-fn feed_text(emulator: &mut avt::Terminal, pending: &mut String, text: &str) {
-    if let Some((at, ch)) = text.char_indices().rfind(|&(_, ch)| !avt::is_combining(ch)) {
-        emulator.feed(pending.as_str());
-        emulator.feed(&text[..at]);
-        pending.clear();
-        // A CSI final byte can change whether recovery is possible. Apply control
-        // sequences at this output boundary; only a printed glyph needs replay.
-        if emulator.parser_in_ground_state() && !ch.is_control() {
-            pending.push_str(&text[at..]);
-        } else {
-            emulator.feed(&text[at..]);
-        }
-    } else {
-        pending.push_str(text);
-    }
-    // Overflow is recorded by the emulator. Never accumulate an unbounded
-    // string of combining marks across PTY reads.
-    if pending.len() > 9 && pending.chars().count() > 9 {
-        emulator.feed(pending.as_str());
-        pending.clear();
-    }
+/// The model and what it carries between chunks, borrowed for one chunk.
+struct Feed<'a> {
+    emulator: &'a mut avt::Terminal,
+    pending: &'a mut String,
+    prefix: &'a mut Vec<u8>,
+    shell: &'a mut ShellTracker,
 }
 
-fn feed(emulator: &mut avt::Terminal, pending: &mut String, prefix: &mut Vec<u8>, bytes: &[u8]) {
-    let joined;
-    let mut rest = if prefix.is_empty() {
-        bytes
-    } else {
-        joined = [prefix.as_slice(), bytes].concat();
-        prefix.clear();
-        &joined
-    };
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                feed_text(emulator, pending, text);
-                return;
+impl Feed<'_> {
+    /// Feeds one chunk, stopping at the end of each command mark to note
+    /// where the cursor is then. O(n).
+    fn bytes(&mut self, bytes: &[u8], came: Instant, untouched: bool) {
+        let mut start = 0;
+        for (end, mark) in self.shell.scan(bytes) {
+            self.decode(&bytes[start..end]);
+            start = end;
+            // The glyph held back is before the cursor the mark is at.
+            self.flush();
+            self.shell.mark(mark, self.emulator, came, untouched);
+        }
+        self.decode(&bytes[start..]);
+    }
+
+    fn feed(&mut self, text: &str) {
+        self.emulator.feed_with(text, self.shell.heard());
+    }
+
+    fn flush(&mut self) {
+        self.emulator
+            .feed_with(self.pending.as_str(), self.shell.heard());
+        self.pending.clear();
+    }
+
+    fn text(&mut self, text: &str) {
+        if let Some((at, ch)) = text.char_indices().rfind(|&(_, ch)| !avt::is_combining(ch)) {
+            self.flush();
+            self.feed(&text[..at]);
+            // A CSI final byte can change whether recovery is possible. Apply control
+            // sequences at this output boundary; only a printed glyph needs replay.
+            if self.emulator.parser_in_ground_state() && !ch.is_control() {
+                self.pending.push_str(&text[at..]);
+            } else {
+                self.feed(&text[at..]);
             }
-            Err(error) => {
-                let (valid, remaining) = rest.split_at(error.valid_up_to());
-                feed_text(
-                    emulator,
-                    pending,
-                    std::str::from_utf8(valid).expect("validated UTF-8 prefix"),
-                );
-                if let Some(length) = error.error_len() {
-                    feed_text(emulator, pending, "\u{fffd}");
-                    rest = &remaining[length..];
-                } else {
-                    prefix.extend_from_slice(remaining);
+        } else {
+            self.pending.push_str(text);
+        }
+        // Overflow is recorded by the emulator. Never accumulate an unbounded
+        // string of combining marks across PTY reads.
+        if self.pending.len() > 9 && self.pending.chars().count() > 9 {
+            self.flush();
+        }
+    }
+
+    fn decode(&mut self, bytes: &[u8]) {
+        let joined;
+        let mut rest = if self.prefix.is_empty() {
+            bytes
+        } else {
+            joined = [self.prefix.as_slice(), bytes].concat();
+            self.prefix.clear();
+            &joined
+        };
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.text(text);
                     return;
+                }
+                Err(error) => {
+                    let (valid, remaining) = rest.split_at(error.valid_up_to());
+                    self.text(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                    if let Some(length) = error.error_len() {
+                        self.text("\u{fffd}");
+                        rest = &remaining[length..];
+                    } else {
+                        self.prefix.extend_from_slice(remaining);
+                        return;
+                    }
                 }
             }
         }
@@ -890,7 +964,13 @@ mod tests {
         };
         let mut prefix = snapshot.utf8_prefix;
         let mut pending = String::new();
-        feed(&mut replay, &mut pending, &mut prefix, &continuation);
+        Feed {
+            emulator: &mut replay,
+            pending: &mut pending,
+            prefix: &mut prefix,
+            shell: &mut ShellTracker::new(),
+        }
+        .bytes(&continuation, Instant::now(), true);
         replay.feed(pending.as_str());
         assert_eq!(prefix, Vec::<u8>::new());
         assert_eq!(replay.cursor().position(), Some((80, 2)));

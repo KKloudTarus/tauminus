@@ -71,7 +71,7 @@ export interface SnippetTarget {
   pane: PaneId;
   host: string | null;
   label: string;
-  session: number | undefined;
+  session: string | undefined;
 }
 
 export interface WindowState {

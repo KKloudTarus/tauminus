@@ -145,7 +145,7 @@ impl TryFrom<&Observation> for ObservedAgentView {
         let status = &row.status;
         Ok(Self {
             observation_id: observation_id(row.id),
-            session_id: SessionHandle::try_from(row.session)?,
+            session_id: row.session.into(),
             generation: row.generation.get(),
             cli_id: status.cli.as_str().to_owned(),
             activity: activity(status.activity),

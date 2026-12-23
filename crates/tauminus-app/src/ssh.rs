@@ -110,6 +110,7 @@ impl SshSessions {
             SessionMeta {
                 kind: SessionKind::Ssh,
                 host: Some(host),
+                opened_from: None,
                 transfers: target.session.encoding == Encoding::Utf8,
                 agent,
                 software_flow: false,
@@ -190,7 +191,7 @@ mod tests {
     struct Quiet;
 
     impl OutputSink for Quiet {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
             Ok(())
         }
 

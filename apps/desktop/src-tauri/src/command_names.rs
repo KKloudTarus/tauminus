@@ -30,6 +30,8 @@ const COMMANDS: &[&str] = &[
     "session_resize",
     "session_watch_control",
     "session_recover_screen",
+    "session_attach",
+    "session_list",
     "session_take_control",
     "session_acknowledge",
     "session_close",

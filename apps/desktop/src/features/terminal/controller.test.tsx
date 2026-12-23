@@ -42,7 +42,7 @@ import { TerminalView } from "./TerminalView.tsx";
 class FakeSessions implements SessionClient {
   opened: { spec: SessionSpec; size: GridSize; events: SessionEvents }[] = [];
   session = {
-    id: 1,
+    id: "1",
     write: vi.fn<TerminalSession["write"]>(async () => {}),
     writeBytes: vi.fn<TerminalSession["writeBytes"]>(async () => {}),
     resize: vi.fn<TerminalSession["resize"]>(async () => {}),
@@ -270,7 +270,7 @@ describe("TerminalController with TerminalView", () => {
     controller.type("blocked");
     expect(sessions.session.write).not.toHaveBeenCalled();
     expect(sessions.session.close).not.toHaveBeenCalled();
-    expect(controller.sessionId).toBe(1);
+    expect(controller.sessionId).toBe("1");
     expect(controller.terminal.buffer.active.getLine(0)?.translateToString(true)).not.toContain(
       "DISCARDED",
     );
@@ -278,11 +278,11 @@ describe("TerminalController with TerminalView", () => {
     controller.retry({ focus: false });
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     sessions.events.onGrid?.({ cols: 100, rows: 35 });
-    sessions.resolveOpen({ ...sessions.session, id: 2 });
+    sessions.resolveOpen({ ...sessions.session, id: "2" });
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     old.onScreenGap?.();
     await expect.element(gap).not.toBeInTheDocument();
-    expect(controller.sessionId).toBe(2);
+    expect(controller.sessionId).toBe("2");
     expect(controller.terminal.cols).toBe(100);
     controller.type("fresh");
     await expect.poll(() => sessions.session.write.mock.calls).toEqual([["fresh"]]);
@@ -367,7 +367,7 @@ describe("TerminalController with TerminalView", () => {
     await expect
       .poll(() => controller.terminal.buffer.active.getLine(0)?.translateToString(true))
       .toBe("PRIMARY");
-    expect(controller.sessionId).toBe(1);
+    expect(controller.sessionId).toBe("1");
     expect(sessions.opened).toHaveLength(1);
     expect(sessions.session.close).not.toHaveBeenCalled();
     await expect.element(view.getByText(/Screen out of sync/)).not.toBeInTheDocument();
@@ -417,8 +417,8 @@ describe("TerminalController with TerminalView", () => {
     controller.retry({ focus: false });
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     const current = sessions.events;
-    sessions.resolveOpen({ ...sessions.session, id: 2 });
-    await vi.waitFor(() => expect(controller.sessionId).toBe(2));
+    sessions.resolveOpen({ ...sessions.session, id: "2" });
+    await vi.waitFor(() => expect(controller.sessionId).toBe("2"));
     old.onOutput(Uint8Array.of(0x8d));
     current.onOutput(Uint8Array.of(0x8d, 0x21));
     const buffer = controller.terminal.buffer.active;
@@ -459,8 +459,8 @@ describe("TerminalController with TerminalView", () => {
     controller.retry({ focus: false });
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     const next = sessions.events;
-    sessions.resolveOpen({ ...sessions.session, id: 2 });
-    await vi.waitFor(() => expect(controller.sessionId).toBe(2));
+    sessions.resolveOpen({ ...sessions.session, id: "2" });
+    await vi.waitFor(() => expect(controller.sessionId).toBe("2"));
     next.onScreenSnapshot?.({ cols: 24, rows: 3 }, "S\x1b[31", []);
     next.onOutput(Uint8Array.of(0x6d, 0x21));
     await expect.poll(line).toBe("S!");
@@ -575,11 +575,11 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     const takeControl = vi.fn<NonNullable<TerminalSession["takeControl"]>>(async () => {});
     sessions.events.onControl?.(false, 1);
-    sessions.resolveOpen({ ...sessions.session, id: 2, takeControl });
+    sessions.resolveOpen({ ...sessions.session, id: "2", takeControl });
     old.onControl?.(true, 9);
     fail(new Error("old request"));
     await expect.element(button).toBeEnabled();
-    expect(controller.sessionId).toBe(2);
+    expect(controller.sessionId).toBe("2");
     expect(controller.inputLocked).toBe(true);
     await button.click();
     expect(takeControl.mock.calls).toEqual([[1]]);
@@ -3426,16 +3426,16 @@ async function receiving() {
 describe("files the host sends", () => {
   it("asks first, and sends the answer for this session only", async () => {
     const { controller, screen, client, send } = await receiving();
-    send({ kind: "offered", session: 2, offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "offered", session: "2", offer: 1, wants: "receive", protocol: "zmodem" });
     expect(controller.getZmodem()).toBeUndefined();
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "zmodem" });
     await expect.poll(() => banner(screen)).toContain("wants to send files");
     // A click as it appears was meant for what was there before.
     controller.answerZmodem(true);
     expect(client.receive).not.toHaveBeenCalled();
     await new Promise((resolve) => setTimeout(resolve, SETTLE));
     await screen.getByRole("button", { name: "Receive" }).click();
-    expect(client.receive).toHaveBeenCalledWith(1, 1, true);
+    expect(client.receive).toHaveBeenCalledWith("1", 1, true);
     // One answer per offer: a second click does nothing.
     await expect.element(screen.getByRole("button", { name: "Receive" })).toBeDisabled();
     controller.answerZmodem(true);
@@ -3444,7 +3444,7 @@ describe("files the host sends", () => {
 
   it("shows the accept bar beside the terminal grid, not in it, and sends nothing before an answer", async () => {
     const { sessions, controller, screen, client, send } = await receiving();
-    send({ kind: "offered", session: 1, offer: 1, wants: "send", protocol: "trzsz" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "send", protocol: "trzsz" });
     await expect.poll(() => banner(screen)).toContain("waits for files (trz)");
     const bar = screen.getByTestId("receive").element();
     const grid = screen.getByTestId("terminal-host").element();
@@ -3465,17 +3465,17 @@ describe("files the host sends", () => {
 
   it("keeps keys from the host while files come, and Ctrl+C stops them", async () => {
     const { sessions, controller, screen, client, send } = await receiving();
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });
-    send({ kind: "started", session: 1, folder: "/d" });
-    send({ kind: "file", session: 1, name: "big.bin", size: 1_048_575 });
-    send({ kind: "progress", session: 1, bytes: 1000, size: 1_048_575 });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "started", session: "1", folder: "/d" });
+    send({ kind: "file", session: "1", name: "big.bin", size: 1_048_575 });
+    send({ kind: "progress", session: "1", bytes: 1000, size: 1_048_575 });
     // Sizes read as the file panes show them, in powers of 1000.
     await expect.poll(() => banner(screen)).toContain("big.bin · 1.0 kB of 1.0 MB");
     controller.focus();
     await userEvent.keyboard("ls");
     controller.terminal.input("\u0003");
-    expect(client.cancel).toHaveBeenCalledWith(1);
-    send({ kind: "failed", session: 1, reason: "cancelled" });
+    expect(client.cancel).toHaveBeenCalledWith("1");
+    send({ kind: "failed", session: "1", reason: "cancelled" });
     await expect.poll(() => banner(screen)).toContain("Transfer stopped: cancelled");
     expect(sessions.session.write).not.toHaveBeenCalled();
     // Keys go in again once it ended.
@@ -3485,26 +3485,26 @@ describe("files the host sends", () => {
 
   it("names trzsz's tsz and trz in the offer", async () => {
     const { screen, send } = await receiving();
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "trzsz" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "trzsz" });
     await expect.poll(() => banner(screen)).toContain("wants to send files (tsz)");
-    send({ kind: "offered", session: 1, offer: 2, wants: "send", protocol: "trzsz" });
+    send({ kind: "offered", session: "1", offer: 2, wants: "send", protocol: "trzsz" });
     await expect.poll(() => banner(screen)).toContain("waits for files (trz)");
   });
 
   it("lets the user choose files for rz, and says what went", async () => {
     const { controller, screen, client, send } = await receiving();
-    send({ kind: "offered", session: 1, offer: 1, wants: "send", protocol: "zmodem" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "send", protocol: "zmodem" });
     await expect.poll(() => banner(screen)).toContain("waits for files (rz)");
     await new Promise((resolve) => setTimeout(resolve, SETTLE));
     await screen.getByRole("button", { name: "Choose files…" }).click();
-    expect(client.choose).toHaveBeenCalledWith(1, 1);
+    expect(client.choose).toHaveBeenCalledWith("1", 1);
     expect(client.receive).not.toHaveBeenCalled();
-    send({ kind: "started", session: 1, folder: null });
-    send({ kind: "file", session: 1, name: "notes.txt", size: 4096 });
+    send({ kind: "started", session: "1", folder: null });
+    send({ kind: "file", session: "1", name: "notes.txt", size: 4096 });
     await expect.poll(() => banner(screen)).toContain("Sending notes.txt");
     send({
       kind: "finished",
-      session: 1,
+      session: "1",
       folder: null,
       files: ["notes.txt"],
       moreFiles: 0,
@@ -3522,28 +3522,28 @@ describe("files the host sends", () => {
   it("says why an answer failed, and declines the offer", async () => {
     const { controller, screen, client, send } = await receiving();
     client.receive.mockRejectedValueOnce(new Error("could not open Downloads/Tauminus"));
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "zmodem" });
     await new Promise((resolve) => setTimeout(resolve, SETTLE));
     await screen.getByRole("button", { name: "Receive" }).click();
     await expect.poll(() => banner(screen)).toContain("could not open Downloads/Tauminus");
-    expect(client.cancel).toHaveBeenCalledWith(1);
+    expect(client.cancel).toHaveBeenCalledWith("1");
     await screen.getByRole("button", { name: "Close" }).click();
     await vi.waitFor(() => expect(controller.getZmodem()).toBeUndefined());
   });
 
   it("names what came and what was skipped, and a decline shows nothing", async () => {
     const { controller, screen, client, send } = await receiving();
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "zmodem" });
     await new Promise((resolve) => setTimeout(resolve, SETTLE));
     await screen.getByRole("button", { name: "Decline" }).click();
-    expect(client.receive).toHaveBeenCalledWith(1, 1, false);
-    send({ kind: "declined", session: 1 });
+    expect(client.receive).toHaveBeenCalledWith("1", 1, false);
+    send({ kind: "declined", session: "1" });
     await vi.waitFor(() => expect(controller.getZmodem()).toBeUndefined());
-    send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });
-    send({ kind: "started", session: 1, folder: "/d" });
+    send({ kind: "offered", session: "1", offer: 1, wants: "receive", protocol: "zmodem" });
+    send({ kind: "started", session: "1", folder: "/d" });
     send({
       kind: "finished",
-      session: 1,
+      session: "1",
       folder: "/d",
       files: ["a.txt"],
       moreFiles: 2,
@@ -3565,7 +3565,7 @@ describe("a command's full output", () => {
   /** A Telnet pane whose recorder answers a numbered command with its kept output. */
   async function keeping(answer: typeof KEPT | null = KEPT) {
     const recorded: RecordedCommand[] = [];
-    const watched: [number, GridSize][] = [];
+    const watched: [string, GridSize][] = [];
     const opened: [string, string][] = [];
     const { sessions, controller } = setup({
       spec: { kind: "telnet", hostId: "box", label: "box" },
@@ -3597,7 +3597,7 @@ describe("a command's full output", () => {
   it("claims by the session's numbering, which a reopened view goes on with", async () => {
     const { sessions, controller, view, recorded, watched, opened, show, run } = await keeping();
     // Watched at the size the session opened at; resizes after it follow.
-    expect(watched).toEqual([[1, sessions.opened[0]?.size]]);
+    expect(watched).toEqual([["1", sessions.opened[0]?.size]]);
     // A command the recorder never ran still takes a number.
     await show("\u001b]133;A\u0007\u001b]133;B\u0007\u001b]133;C\u0007\u001b]133;D;0\u0007");
     // The view goes and comes back; the session and its count stay.

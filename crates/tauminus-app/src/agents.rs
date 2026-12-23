@@ -878,6 +878,12 @@ impl AgentSessions {
         *kept = (*kept).max(epoch);
     }
 
+    /// The newest input epoch known for `id`: where a view that takes the
+    /// session over counts on from. O(1).
+    pub fn input_epoch(&self, id: SessionId) -> u64 {
+        self.book().input_epochs.get(&id).copied().unwrap_or(0)
+    }
+
     /// Adopt a write's epoch for each live pane unless it already knows a
     /// newer one. Under the record lock.
     fn accept_epochs(&self, book: &mut Book, guards: &[InputGuard]) -> Result<(), Refusal> {
@@ -1422,8 +1428,10 @@ impl AgentSessions {
         (
             StreamSink {
                 inner,
-                sessions: Arc::downgrade(self),
-                handle: Arc::clone(&handle),
+                follower: Arc::new(StreamEnd {
+                    sessions: Arc::downgrade(self),
+                    handle: Arc::clone(&handle),
+                }),
             },
             handle,
         )
@@ -1450,6 +1458,12 @@ impl AgentSessions {
 #[derive(Debug)]
 pub struct StreamSink<S> {
     inner: S,
+    follower: Arc<StreamEnd>,
+}
+
+/// Follows an agent's stream to its end, whichever view shows it by then.
+#[derive(Debug)]
+struct StreamEnd {
     sessions: Weak<AgentSessions>,
     handle: Arc<StreamHandle>,
 }
@@ -1487,7 +1501,7 @@ impl StreamHandle {
     }
 }
 
-impl<S> StreamSink<S> {
+impl crate::ports::StreamFollower for StreamEnd {
     fn ended(&self, lost: bool) {
         // The flags first: a stream that is registered after this point
         // reads them, and one registered before is found below.
@@ -1506,8 +1520,8 @@ impl<S> StreamSink<S> {
 }
 
 impl<S: OutputSink> OutputSink for StreamSink<S> {
-    fn send_screen(&self, snapshot: crate::ScreenSnapshot) -> bool {
-        self.inner.send_screen(snapshot)
+    fn send_screen(&self, at: u64, snapshot: crate::ScreenSnapshot) -> bool {
+        self.inner.send_screen(at, snapshot)
     }
 
     fn send_gap(&self) {
@@ -1518,25 +1532,24 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
         self.inner.send_grid(size);
     }
 
-    fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
-        let sent = self.inner.send_output(batch);
-        if sent.is_err() {
-            // The view closed: the session ends its stream without a word to
-            // the sink (`Pump::deliver`), so this is the only place the end
-            // is certain.
-            self.ended(false);
-        }
-        sent
+    fn send_output(&self, at: u64, batch: Vec<u8>) -> Result<(), SinkClosed> {
+        self.inner.send_output(at, batch)
     }
 
     fn send_exit(&self, code: Option<u32>) {
         self.inner.send_exit(code);
-        self.ended(false);
     }
 
     fn send_lost(&self) {
         self.inner.send_lost();
-        self.ended(true);
+    }
+
+    fn page(&self) -> Option<u64> {
+        self.inner.page()
+    }
+
+    fn follower(&self) -> Option<Arc<dyn crate::ports::StreamFollower>> {
+        Some(Arc::clone(&self.follower) as Arc<dyn crate::ports::StreamFollower>)
     }
 }
 

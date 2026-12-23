@@ -101,7 +101,14 @@ it.each([
   // A change to the tab saves it, with the old session as it was read.
   shell.workspace.renameTab(shell.workspace.activeTab!.id, "Renamed");
   await vi.waitFor(() => expect(store.saved?.tabs[0]?.title).toBe("Renamed"));
-  expect(store.saved?.tabs[0]?.tree).toEqual(tab.tree);
+  const [sibling, kept] = tab.tree.children;
+  const session = shell.workspace.terminal(panes.shell)!.keptSession;
+  expect(session).toBeDefined();
+  // Beside it, the id of the terminal that runs.
+  expect(store.saved?.tabs[0]?.tree).toEqual({
+    ...tab.tree,
+    children: [{ ...sibling, session }, kept],
+  });
 
   await view.getByRole("button", { name: "New terminal", exact: true }).click();
   await vi.waitFor(() =>

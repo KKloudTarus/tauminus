@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+
+import "@/app/styles.css";
+import {
+  type GridSize,
+  type SessionClient,
+  SessionCommandError,
+  type SessionEvents,
+  type SessionSpec,
+  type TerminalSession,
+} from "@/ipc/index.ts";
+import type { AttachedState, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
+
+import { TerminalController } from "./controller.ts";
+import type { RecordedCommand } from "./recorder.ts";
+import { TerminalView } from "./TerminalView.tsx";
+
+const ID = "0123456789abcdef0123456789abcdef";
+const SIZE: GridSize = { cols: 60, rows: 12 };
+const encoder = new TextEncoder();
+const gone = () => new SessionCommandError({ code: "not_found", message: "no such session" });
+
+const controllers: TerminalController[] = [];
+afterEach(() => {
+  for (const controller of controllers.splice(0)) controller.dispose();
+});
+
+/** A backend with one session that runs already, or that it does not know. */
+class LiveSession implements SessionClient {
+  readonly opened: SessionSpec[] = [];
+  readonly attached: string[] = [];
+  readonly ended: string[] = [];
+  /** What `attach` fails with, taken one a call. */
+  failures: unknown[] = [];
+  events!: SessionEvents;
+  /** Offset of the next byte the session prints. */
+  at = 0;
+  readonly session = {
+    id: ID,
+    write: vi.fn<TerminalSession["write"]>(async () => {}),
+    writeBytes: vi.fn<TerminalSession["writeBytes"]>(async () => {}),
+    resize: vi.fn<TerminalSession["resize"]>(async () => {}),
+    acknowledge: vi.fn<TerminalSession["acknowledge"]>(async () => {}),
+    close: vi.fn<TerminalSession["close"]>(async () => {}),
+  } satisfies TerminalSession;
+  extra: Partial<TerminalSession> = {};
+  begin: (events: SessionEvents) => void;
+
+  constructor(contents: string, shell: Partial<ShellStateView> = {}, at = 1000) {
+    this.at = at;
+    this.begin = (events) => {
+      const state: AttachedState = {
+        size: SIZE,
+        at,
+        shell: {
+          title: null,
+          folder: null,
+          program: null,
+          firstFolder: null,
+          prompted: false,
+          numbered: 0,
+          marks: [],
+          ...shell,
+        },
+        inputEpoch: 3,
+      };
+      events.onGrid?.(SIZE);
+      events.onAttached?.(state);
+      events.onScreenSnapshot?.(SIZE, contents, [], at);
+    };
+  }
+
+  async open(spec: SessionSpec, _size: GridSize, events: SessionEvents): Promise<TerminalSession> {
+    this.opened.push(spec);
+    this.events = events;
+    return { ...this.session, id: "f".repeat(32) };
+  }
+
+  async attach(id: string, events: SessionEvents): Promise<TerminalSession> {
+    this.attached.push(id);
+    const failure = this.failures.shift();
+    if (failure) throw failure;
+    this.events = events;
+    this.begin(events);
+    return { ...this.session, ...this.extra };
+  }
+
+  async end(id: string): Promise<void> {
+    this.ended.push(id);
+  }
+
+  /** The program prints `text` now. */
+  print(text: string): void {
+    const data = encoder.encode(text);
+    this.events.onOutput(data, undefined, this.at);
+    this.at += data.byteLength;
+  }
+}
+
+type Options = NonNullable<ConstructorParameters<typeof TerminalController>[1]>;
+
+function adopt(sessions: LiveSession, options: Options = {}): TerminalController {
+  const controller = new TerminalController(sessions, { adopt: ID, ...options });
+  controllers.push(controller);
+  controller.adopt();
+  return controller;
+}
+
+async function painted(controller: TerminalController): Promise<void> {
+  await vi.waitFor(() => {
+    expect(controller.status.kind).not.toBe("starting");
+    expect(controller.inputLocked).toBe(false);
+  });
+}
+
+async function print(controller: TerminalController, sessions: LiveSession, text: string) {
+  sessions.print(text);
+  await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+}
+
+function screen(controller: TerminalController): string[] {
+  const { active } = controller.terminal.buffer;
+  const lines: string[] = [];
+  for (let y = 0; y < active.length; y += 1)
+    lines.push(active.getLine(y)?.translateToString(true) ?? "");
+  while (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+const mark = (
+  data: string,
+  at: [number, number] | null,
+  ageMs = 0,
+  folder: string | null = null,
+): ShellMarkView => ({ data, at, ageMs, folder });
+
+/** `$ make` ran for two seconds and failed; `$ gi` is being typed. */
+const SHELL_SCREEN = "$ make\r\nno rule\r\n$ gi";
+const SHELL: Partial<ShellStateView> = {
+  title: "~/work",
+  program: "ShellIntegrationVersion=14;shell=zsh",
+  firstFolder: "file://mac.local/work",
+  prompted: true,
+  numbered: 7,
+  marks: [
+    mark("A", [0, 0], 9000, "file://mac.local/work"),
+    mark("B", [0, 2], 9000),
+    mark("C", [1, 0], 5000),
+    mark("D;2", [2, 0], 3000),
+    mark("A", [2, 0], 3000, "file://mac.local/work/sub"),
+    mark("B", [2, 2], 3000),
+  ],
+};
+
+describe("a terminal that shows a session already running", () => {
+  it("shows its screen, title, folder and commands before any view is there", async () => {
+    const sessions = new LiveSession(SHELL_SCREEN, SHELL);
+    const controller = adopt(sessions);
+    await painted(controller);
+    expect(controller.status.kind).toBe("running");
+    expect(sessions.opened).toEqual([]);
+    expect(controller.sessionId).toBe(ID);
+    expect(controller.keptSession).toBe(ID);
+    expect(screen(controller)).toEqual(["$ make", "no rule", "$ gi"]);
+    expect(controller.title).toBe("~/work");
+    expect(controller.folder).toBe("/work/sub");
+    expect(controller.trustedFolder).toBe("/work/sub");
+    expect(controller.canJump).toBe(true);
+    expect(controller.copyTarget).toMatchObject({ exit: 2, place: "/work", time: "2.0s" });
+    expect(controller.inputEpoch).toBeGreaterThanOrEqual(3);
+    // Its size is the session's until a view measures its own.
+    expect(sessions.session.resize).not.toHaveBeenCalled();
+  });
+
+  it("goes on with live output from the checkpoint, acknowledging only that", async () => {
+    const sessions = new LiveSession("one\r\n", {}, 5_000_000_000);
+    // Behind the checkpoint in the same task: it is not painted yet.
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      begin(events);
+      sessions.print("two\r\n");
+    };
+    const controller = adopt(sessions);
+    await painted(controller);
+    await print(controller, sessions, "three");
+    expect(screen(controller)).toEqual(["one", "two", "three"]);
+    expect(controller.outputSeen).toBe(5_000_000_010);
+    const flood = "x".repeat(200_000);
+    await print(controller, sessions, flood);
+    await vi.waitFor(() => {
+      const acked = sessions.session.acknowledge.mock.calls.reduce((sum, [n]) => sum + n, 0);
+      expect(acked).toBeGreaterThan(0);
+      expect(acked).toBeLessThanOrEqual(flood.length + 10);
+    });
+  });
+
+  it("numbers and records the next command as the backend does", async () => {
+    const recorded: RecordedCommand[] = [];
+    const sessions = new LiveSession(SHELL_SCREEN, SHELL);
+    const controller = adopt(sessions, {
+      beginRecord: () => (entry) => {
+        recorded.push(entry);
+      },
+    });
+    await painted(controller);
+    expect(recorded).toEqual([]);
+    await print(controller, sessions, "t status");
+    controller.type("\r");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalled());
+    await print(
+      controller,
+      sessions,
+      "\r\n\x1b]133;C\x07clean\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    );
+    await vi.waitFor(() => expect(recorded).toHaveLength(1));
+    // Seven before the checkpoint's marks, and `make` in them.
+    expect(recorded[0]).toMatchObject({
+      command: "git status",
+      output: "clean",
+      exit: 0,
+      mark: { ordinal: 9, exit: 0 },
+    });
+  });
+
+  it("places the shell's marks once a full-screen program leaves", async () => {
+    const sessions = new LiveSession("$ make\r\nno rule\r\n$ vim\r\n\x1b[?1049h\x1b[HFILE", {
+      ...SHELL,
+      marks: [...SHELL.marks!, mark("C", [3, 0], 1000)],
+    });
+    const controller = adopt(sessions);
+    await painted(controller);
+    expect(controller.terminal.buffer.active.type).toBe("alternate");
+    await print(controller, sessions, "\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    expect(controller.copyTarget).toMatchObject({ exit: 0 });
+    expect(controller.jumpToCommand(-1)).toBe(true);
+    expect(screen(controller)).toEqual(["$ make", "no rule", "$ vim", "$ "]);
+  });
+
+  it("keeps the commands of a checkpoint in place when the pane narrows", async () => {
+    const long = "y".repeat(50);
+    const sessions = new LiveSession(`$ echo ${long}\r\n${long}\r\n$ `, {
+      ...SHELL,
+      marks: [
+        mark("A", [0, 0]),
+        mark("B", [0, 2]),
+        mark("C", [1, 0]),
+        mark("D;0", [2, 0]),
+        mark("A", [2, 0]),
+        mark("B", [2, 2]),
+      ],
+    });
+    const controller = adopt(sessions);
+    await painted(controller);
+    const block = controller.copyTarget!;
+    expect(controller.copyTarget).toMatchObject({ firstRow: 0, rows: 2 });
+    controller.terminal.resize(30, 12);
+    // Two rows of the command and two of its output.
+    await vi.waitFor(() => expect(controller.copyTarget).toMatchObject({ firstRow: 0, rows: 4 }));
+    expect(controller.copyTarget!.id).toBe(block.id);
+  });
+
+  it("answers queries in live output only", async () => {
+    // A checkpoint never has these; an answer would be typed into the program.
+    const sessions = new LiveSession("\x1b[6n\x1b[c\x1b]11;?\x07$ ");
+    const controller = adopt(sessions);
+    await painted(controller);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sessions.session.write).not.toHaveBeenCalled();
+    await print(controller, sessions, "\x1b[6n");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalledWith("\x1b[1;3R"));
+  });
+
+  it("answers a query whose last bytes came after the checkpoint", async () => {
+    const sessions = new LiveSession("$ \x1b[6");
+    const controller = adopt(sessions);
+    await painted(controller);
+    await print(controller, sessions, "n");
+    await vi.waitFor(() => expect(sessions.session.write.mock.calls).toEqual([["\x1b[1;3R"]]));
+  });
+
+  it("keeps a checkpoint from rules, the clipboard, the bell and the activity mark", async () => {
+    const fire = vi.fn<(handle: number, lines: string[]) => Promise<never[]>>(async () => []);
+    const osc52Write = vi.fn<(id: string, payload: string) => Promise<never>>();
+    const ring = vi.fn<() => void>();
+    const onCommandEnded = vi.fn<() => void>();
+    const sessions = new LiveSession(
+      "ERROR old\r\n\x07\x1b]0;forged\x07\x1b]52;c;aGk=\x07\x1b]133;D;1\x07Continue? [y/N] ",
+      { title: "build" },
+    );
+    const controller = adopt(sessions, {
+      ring,
+      onCommandEnded,
+      triggers: {
+        source: {
+          prepare: async () => ({
+            handle: 1,
+            styles: [],
+            triggers: [
+              { name: "error", action: { kind: "notify" } },
+              { name: "answer", action: { kind: "send", text: "y", enter: true } },
+            ],
+          }),
+          fire,
+        },
+        fired: () => {},
+      },
+      clipboardGate: {
+        osc52Write,
+        osc52Read: vi.fn<() => Promise<never>>(),
+        allowSession: vi.fn<() => Promise<never>>(),
+        allowHost: vi.fn<() => Promise<never>>(),
+      },
+    });
+    controller.setWatched(false);
+    await painted(controller);
+    // Longer than the wait before a send rule reads the cursor's line.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(fire).not.toHaveBeenCalled();
+    expect(osc52Write).not.toHaveBeenCalled();
+    expect(ring).not.toHaveBeenCalled();
+    expect(onCommandEnded).not.toHaveBeenCalled();
+    expect(controller.title).toBe("build");
+    expect(controller.getActivity()).toBe("idle");
+    await print(controller, sessions, "n\r\nERROR new\r\n");
+    await vi.waitFor(() =>
+      expect(fire).toHaveBeenCalledWith(1, ["Continue? [y/N] n", "ERROR new"]),
+    );
+  });
+
+  it("does not offer a password again at a prompt in the checkpoint", async () => {
+    const sessions = new LiveSession("$ sudo ls\r\n[sudo] password for ops: ", {}, 40);
+    const fillOffer = vi.fn<NonNullable<TerminalSession["fillOffer"]>>(async () => ({
+      identity: "deploy",
+      login: "ops@db",
+    }));
+    const fillPassword = vi.fn<NonNullable<TerminalSession["fillPassword"]>>(async () => {});
+    sessions.extra = { fillOffer, fillPassword };
+    const controller = adopt(sessions, {
+      spec: { kind: "host", hostId: "db", label: "db", target: null },
+    });
+    await painted(controller);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(fillOffer).not.toHaveBeenCalled();
+    expect(controller.getFill()).toBeUndefined();
+    expect(await controller.fillPassword()).toBe("none");
+    const again = "\r\nSorry, try again.\r\n[sudo] password for ops: ";
+    await print(controller, sessions, again);
+    await vi.waitFor(() => expect(controller.getFill()?.kind).toBe("offer"));
+    expect(await controller.fillPassword()).toBe("filled");
+    // The backend counts from the session's first byte.
+    expect(fillPassword).toHaveBeenCalledWith(40 + again.length);
+  });
+
+  it("opens what the tab opened when the backend does not know the session", async () => {
+    const sessions = new LiveSession("");
+    sessions.failures = [gone()];
+    const spec: SessionSpec = { kind: "local", project: "notes" };
+    const controller = adopt(sessions, { spec });
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.attached).toEqual([ID]);
+    expect(sessions.opened).toEqual([spec]);
+    expect(controller.keptSession).toBe("f".repeat(32));
+  });
+
+  it("asks for the same session again after any other failure, and starts none", async () => {
+    const sessions = new LiveSession("still here");
+    sessions.failures = [new SessionCommandError({ code: "internal", message: "try later" })];
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("failed"));
+    expect(controller.keptSession).toBe(ID);
+    controller.retry();
+    await painted(controller);
+    expect(sessions.attached).toEqual([ID, ID]);
+    expect(sessions.opened).toEqual([]);
+    expect(screen(controller)).toEqual(["still here"]);
+  });
+
+  it("ends a session it could not show when its tab closes", async () => {
+    const sessions = new LiveSession("");
+    sessions.failures = [new SessionCommandError({ code: "internal", message: "try later" })];
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("failed"));
+    controller.dispose();
+    await controller.closed;
+    expect(sessions.ended).toEqual([ID]);
+  });
+
+  it("shows how a session ended unwatched, and closes it with the tab", async () => {
+    const sessions = new LiveSession("bye");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      begin(events);
+      events.onExit(3, false, 0);
+    };
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ kind: "exited", code: 3 }));
+    await vi.waitFor(() => expect(screen(controller)).toEqual(["bye"]));
+    // Another page shows the same end.
+    await vi.waitFor(() => expect(controller.keptSession).toBe(ID));
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    controller.dispose();
+    await controller.closed;
+    expect(sessions.session.close).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the full-screen program's screen when the connection went unwatched", async () => {
+    const sessions = new LiveSession("$ vim\r\n\x1b[?1049h\x1b[HFILE");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      begin(events);
+      events.onExit(null, true, 0);
+    };
+    const controller = adopt(sessions, { spec: { kind: "telnet", hostId: "sw", label: "sw" } });
+    await vi.waitFor(() =>
+      expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true }),
+    );
+    await vi.waitFor(() => expect(controller.terminal.buffer.active.type).toBe("normal"));
+    expect(screen(controller)).toContain("[connection lost]");
+    expect(screen(controller)[0]).toBe("$ vim");
+  });
+
+  it("offers no new agent it cannot start when a remote agent's connection goes", async () => {
+    const sessions = new LiveSession("working");
+    const controller = adopt(sessions, {
+      spec: { kind: "plain-agent", label: "Codex", hostId: "web", hostLabel: "web" },
+    });
+    await painted(controller);
+    sessions.events.onExit(null, true, 0);
+    expect(controller.hasPlainAgentRequest).toBe(false);
+    expect(controller.status).toEqual({ kind: "exited", code: null, lost: true });
+  });
+
+  it("looks at once for an agent that runs in its shell", async () => {
+    const sessions = new LiveSession("$ claude\r\n");
+    sessions.extra = {
+      foreground: vi.fn<NonNullable<TerminalSession["foreground"]>>(async () => ({
+        running: true,
+        agent: "claude-code",
+      })),
+    };
+    const controller = adopt(sessions);
+    await painted(controller);
+    await vi.waitFor(() => expect(sessions.extra.foreground).toHaveBeenCalled(), 5000);
+    expect(sessions.session.write).not.toHaveBeenCalled();
+  });
+
+  it("ends the session when its tab closes before the attach is answered", async () => {
+    const sessions = new LiveSession("late");
+    let answer: (() => void) | undefined;
+    const attach = sessions.attach.bind(sessions);
+    sessions.attach = async (id, events) => {
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return attach(id, events);
+    };
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    controller.dispose();
+    answer!();
+    await controller.closed;
+    expect(sessions.session.close.mock.calls.length + sessions.ended.length).toBeGreaterThan(0);
+    expect(sessions.opened).toEqual([]);
+  });
+
+  it("numbers commands on after a second checkpoint inside a full-screen program", async () => {
+    const recorded: RecordedCommand[] = [];
+    const sessions = new LiveSession("$ vim\r\n\x1b[?1049h\x1b[HFILE", {
+      ...SHELL,
+      marks: [...SHELL.marks!, mark("C", [3, 0], 1000)],
+    });
+    const controller = adopt(sessions, {
+      beginRecord: () => (entry) => {
+        recorded.push(entry);
+      },
+    });
+    await painted(controller);
+    sessions.events.onScreenGap?.();
+    sessions.events.onScreenSnapshot?.(SIZE, "$ vim\r\n\x1b[?1049h\x1b[HAGAIN", [], sessions.at);
+    await painted(controller);
+    await print(
+      controller,
+      sessions,
+      "\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07ls",
+    );
+    controller.type("\r");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalled());
+    await print(controller, sessions, "\r\n\x1b]133;C\x07x\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    // Seven, `make`, `vim`, then this one.
+    await vi.waitFor(() => expect(recorded.at(-1)?.mark?.ordinal).toBe(10));
+  });
+
+  it("takes the size of the view that comes to show it", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions);
+    await painted(controller);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    expect(sessions.session.resize.mock.calls.at(-1)?.[0]).not.toEqual(SIZE);
+    expect(sessions.attached).toEqual([ID]);
+  });
+});
