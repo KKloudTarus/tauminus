@@ -1033,11 +1033,15 @@ The port, the hub with its fakes, the wire views and their fixtures exist,
 and so do the five `observed_agents_*` commands and the desktop's
 ephemeral store that carry the views to the webview (#1047, described in
 ADR 0051). Production runs `ObserverMode::Passive` (#1046): the session
-manager feeds each local pane's output marks, mode switches, OSC 7501
-reports and submits to the observer task, which schedules reads, follows
-session lifecycles and binds runs. A pane the observer claims drops
-`ForegroundWatch`; remote panes, and every pane on a host whose probe is
-unsupported (macOS until #1052), keep it.
+manager's feed (`observer::feed`) sends each local pane's output marks,
+mode switches, OSC 7501 reports and submits to the observer task
+(`observer::driver`). The task follows session lifecycles and runs
+`RunTracker` (`observer::engine`, #1091), which decides when to read a
+root, what a read means for the pane's run, and when to stop. Only local
+panes ever have `ForegroundWatch`: one the observer or the managed path
+claims drops it, and a local pane the observer does not claim keeps it (a
+stream with no probe root, such as a WSL shell, and every pane on a host
+whose probe is unsupported, macOS until #1052). Remote panes have neither.
 
 ### Concurrency
 

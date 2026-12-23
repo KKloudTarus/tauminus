@@ -823,10 +823,10 @@ impl SessionManager {
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         // Scanned before the lock; reported once the text is admitted.
-        let submit = permit
+        let lines = permit
             .observed
             .as_ref()
-            .is_some_and(|feed| feed.submits(text.as_bytes()));
+            .map_or(0, |feed| feed.submits(text.as_bytes()));
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
         entry.check_controller(InputSource::Desktop)?;
@@ -847,14 +847,14 @@ impl SessionManager {
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
             }
-            let observed = permit.observed.filter(|_| submit);
+            let observed = permit.observed.filter(|_| lines > 0);
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
             // Not under the registry's lock.
             drop(sessions);
             if let Some(observed) = observed {
-                observed.submitted();
+                observed.submitted_lines(lines);
             }
         }
         Ok(true)
@@ -1203,17 +1203,20 @@ impl SessionManager {
             return Ok(());
         };
         // Scanned outside the registry's lock, and only for an observed pane.
-        let observed = observed.filter(|feed| match &message {
-            TerminalInput::Data(bytes) => feed.submits(bytes),
-            TerminalInput::Text(text) => feed.submits(text.as_bytes()),
-            _ => false,
+        let observed = observed.and_then(|feed| {
+            let lines = match &message {
+                TerminalInput::Data(bytes) => feed.submits(bytes),
+                TerminalInput::Text(text) => feed.submits(text.as_bytes()),
+                _ => 0,
+            };
+            (lines > 0).then_some((feed, lines))
         });
         input
             .send(message.with_delivery(Some(delivery)))
             .await
             .map_err(|_| SessionError::NotFound(id))?;
-        if let Some(observed) = observed {
-            observed.submitted();
+        if let Some((observed, lines)) = observed {
+            observed.submitted_lines(lines);
         }
         Ok(())
     }

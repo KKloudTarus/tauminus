@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 
-use super::{Feed, FeedQueues, Lifecycle, Observed, PaneFeed, Paste};
+use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
 use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};
@@ -150,6 +150,54 @@ fn reads_a_command_and_its_modes_in_output_order() {
     assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
 }
 
+/// One return is one event in a shell that sends `D` and `A` but never
+/// `C`, even when they come in two chunks: the `D` is not dropped there.
+/// A line typed ahead then runs with nothing to take the pane off the
+/// prompt, so its own return is not sent (`Evidence::PromptReturn`). With
+/// `C`, each typed-ahead command's return is.
+#[test]
+fn a_return_is_one_event_and_without_c_a_typed_ahead_return_is_not_sent() {
+    let (_hub, feed, mut queues) = passive(64);
+    let without_c = pane(&feed, &mut queues, 1);
+    without_c.output(b"\x1b]133;A\x07$ ");
+    // A second line typed ahead while the first runs.
+    without_c.submitted();
+    without_c.submitted();
+    without_c.output(b"\x1b]133;D;0\x07");
+    without_c.output(b"\x1b]133;A\x07$ ");
+    assert_eq!(
+        drain(&mut queues),
+        [
+            Ok(Evidence::Submit),
+            Ok(Evidence::Submit),
+            Ok(Evidence::PromptReturn)
+        ]
+    );
+    // The line typed ahead returns.
+    without_c.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    assert_eq!(drain(&mut queues), []);
+
+    let with_c = pane(&feed, &mut queues, 2);
+    with_c.output(b"\x1b]133;A\x07$ ");
+    with_c.submitted();
+    with_c.submitted();
+    for _ in 0..2 {
+        with_c.output(b"\x1b]133;C\x07");
+        with_c.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    }
+    assert_eq!(
+        drain(&mut queues),
+        [
+            Ok(Evidence::Submit),
+            Ok(Evidence::Submit),
+            Ok(Evidence::CommandStart),
+            Ok(Evidence::PromptReturn),
+            Ok(Evidence::CommandStart),
+            Ok(Evidence::PromptReturn)
+        ]
+    );
+}
+
 #[test]
 fn a_mark_split_across_chunks_is_read_once() {
     let (_hub, feed, mut queues) = passive(64);
@@ -215,17 +263,25 @@ fn a_gone_observer_costs_the_session_nothing() {
 #[test]
 fn a_line_end_submits() {
     let submits = |bytes: &[u8]| Paste::default().submits(bytes);
-    assert!(submits(b"claude\r"));
-    assert!(submits(b"a\nb"));
-    // A pasted line end is inserted, not run; Enter after the paste runs it.
-    assert!(!submits(b"\x1b[200~one\rtwo\x1b[201~"));
-    assert!(!submits(b"\x1b[200~one\ntwo"));
-    assert!(submits(b"\x1b[200~one\rtwo\x1b[201~\r"));
-    assert!(submits(b"ls\r\x1b[200~one\x1b[201~"));
-    assert!(!submits(b"\x1b[200~a\n\x1b[201~\x1b[200~b\r\x1b[201~"));
-    assert!(!submits(b"claude"));
-    assert!(!submits(b"\x1b[13u"));
-    assert!(!submits(b""));
+    assert_eq!(submits(b"claude\r"), 1);
+    assert_eq!(submits(b"a\nb"), 1);
+    // Each line once, a CRLF once.
+    assert_eq!(submits(b"sleep 1\nsleep 1\nclaude\n"), 3);
+    assert_eq!(submits(b"one\r\ntwo\r\n"), 2);
+    assert_eq!(submits(b"\r\r"), 2);
+    assert_eq!(submits(b"\x1b[200~one\rtwo\x1b[201~"), 0);
+    assert_eq!(submits(b"\x1b[200~one\ntwo"), 0);
+    assert_eq!(submits(b"\x1b[200~one\rtwo\x1b[201~\r"), 1);
+    assert_eq!(submits(b"ls\r\x1b[200~one\x1b[201~"), 1);
+    assert_eq!(submits(b"\x1b[200~a\n\x1b[201~\x1b[200~b\r\x1b[201~"), 0);
+    assert_eq!(submits(b"claude"), 0);
+    assert_eq!(submits(b"\x1b[13u"), 0);
+    assert_eq!(submits(b""), 0);
+    // A CR in one write and its LF in the next end one line.
+    let mut paste = Paste::default();
+    assert_eq!(paste.submits(b"ls\r"), 1);
+    assert_eq!(paste.submits(b"\n"), 0);
+    assert_eq!(paste.submits(b"\n"), 1);
 }
 
 /// A large paste reaches the PTY in several writes, and its brackets may
@@ -237,7 +293,7 @@ fn a_paste_over_several_writes_submits_only_after_it() {
         for second in cut..=bytes.len() {
             let mut paste = Paste::default();
             let parts = [&bytes[..cut], &bytes[cut..second], &bytes[second..]];
-            let submitted: Vec<bool> = parts.iter().map(|part| paste.submits(part)).collect();
+            let submitted: Vec<bool> = parts.iter().map(|part| paste.submits(part) > 0).collect();
             let last = parts.iter().rposition(|part| !part.is_empty());
             for (at, submitted) in submitted.iter().enumerate() {
                 assert_eq!(
@@ -425,4 +481,23 @@ fn one_chunk_of_every_kind_reads_the_same_split_anywhere() {
     for cut in 1..bytes.len() {
         assert_eq!(read(&[cut]), whole, "cut at {cut}");
     }
+}
+
+/// A write of several lines submits each, up to the cap, so lines typed
+/// ahead are counted and a long paste without brackets fills no queue.
+#[test]
+fn a_write_of_several_lines_submits_each_up_to_the_cap() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted_lines(3);
+    assert_eq!(
+        drain(&mut queues),
+        [
+            Ok(Evidence::Submit),
+            Ok(Evidence::Submit),
+            Ok(Evidence::Submit)
+        ]
+    );
+    pane.submitted_lines(1000);
+    assert_eq!(drain(&mut queues).len(), MAX_SUBMITS);
 }

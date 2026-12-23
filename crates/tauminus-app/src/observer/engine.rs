@@ -24,8 +24,10 @@
 //! fresh run whose command has not returned: a prompt return with lines
 //! still waiting starts the next one at that time, even when its own Enter
 //! opened the window that is planning, and a command start with none
-//! waiting is a new command. A window that closes with no process read
-//! after a prompt return clears the count. A remembered command always gets a window from its
+//! waiting is a new command. A window that closes clears the count only
+//! when the latest prompt return came after the latest submit or command
+//! start, and no read since that return found a process: the shell is idle
+//! at its prompt. A remembered command always gets a window from its
 //! time: when the window's last planned probe leaves, skipping probes
 //! already past, or at the latest once nothing more is due, with one read
 //! now for the probes already past. A pane with a fresh run never opens a
@@ -72,10 +74,21 @@
 //! late exit notification also drops evidence the next CLI showed before
 //! it, because an exit, unlike a verified prompt return, has no issue time.
 //!
-//! Counting lines has two accepted limits. A multi-line paste sent as one
-//! submit to a shell without `C` marks looks like one command and its
-//! prompt return. An Enter read by a pager looks like a line typed ahead,
-//! and costs at most one extra window at a prompt return.
+//! Counting lines has these accepted limits. Two come from a shell
+//! without `C` marks:
+//!
+//! - A silent command typed ahead, such as `wait`, can read as idle for its
+//!   whole window, and that window's close clears the count. If the window
+//!   of a line typed after it is still planning when it returns, a CLI that
+//!   starts slowly from that line stays hidden until a fresh mode edge.
+//! - A line entered before attach or rebind was never counted, so a prompt
+//!   return inside the attach or reconnect window starts no new window for
+//!   it.
+//!
+//! In any shell, an Enter read by a pager looks like a line typed ahead,
+//! and costs at most one extra window at a prompt return; so does each
+//! line of an unbracketed paste a program reads rather than the shell. More
+//! lines than `feed::MAX_SUBMITS` in one write count as that many.
 //!
 //! # Generations and failures
 //!
@@ -129,9 +142,29 @@ pub enum Evidence {
     /// A dropped connection's session was rebound to the pane.
     Reconnect,
     /// The shell accepted a line: CR or LF, typed bytes or a paste.
+    ///
+    /// Send one per line the session accepts, as the feed does: each CR or
+    /// LF outside a bracketed paste, with a CRLF counted once even across
+    /// two writes, so an unbracketed paste of three lines is three submits.
+    /// One write sends at most `feed::MAX_SUBMITS`; more lines than that
+    /// typed ahead at once count as that many. A bracketed paste submits
+    /// nothing, since the line editor inserts its lines rather than running
+    /// them; the Enter after it does.
     Submit,
     /// The shell returned to its prompt: OSC 133 `D`, or a primary `A`.
     /// The command that ran has ended.
+    ///
+    /// Send one per return: each takes one line off the count. The feed
+    /// sends it at the first `D` or primary `A` after a submit or a command
+    /// start and none until the next, so a shell that sends both counts
+    /// each return once, with or without `C`. It can still be off by one:
+    /// a submit that lands between a `D` and its `A` makes two events of
+    /// one return, and returns that land in one output batch make one.
+    /// Without `C`, nothing takes the feed off the prompt when a line typed
+    /// ahead runs, so that command's own return is not sent. A count left
+    /// too high costs an extra window at a prompt return until a window
+    /// closes at an idle prompt. In a shell that sends `C`, one left too
+    /// low is made up by the next `C`, which then counts as a new command.
     PromptReturn,
     /// A command started: OSC 133 `C`.
     CommandStart,
@@ -208,8 +241,9 @@ struct Pane {
     /// When the latest submit or command start came.
     last_command: Option<u64>,
     /// Lines entered with no fresh run whose command has not returned yet.
-    /// A prompt return takes one off, and a window that closes with no
-    /// process read after a prompt return clears them: the shell is idle.
+    /// A prompt return takes one off. A window that closes clears them only
+    /// when the latest prompt return came after the latest submit or
+    /// command start and no read since found a process: the shell is idle.
     waiting: usize,
     /// When the latest prompt return came.
     returned: Option<u64>,
@@ -657,9 +691,10 @@ impl RunTracker {
                 // shell runs it: Bash before 4.4 sends no `C` mark for it.
                 // Lines still waiting mean one was typed ahead: it starts
                 // now even when its own Enter already opened the window
-                // that is planning. A shell that sends `C` sends both `D`
-                // and `A` for one return, so the count can reach zero
-                // early; its `C` then still counts as a new command.
+                // that is planning. One event is one return (see
+                // `Evidence::PromptReturn`); when two reach here for one,
+                // the count reaches zero early, and in a shell that sends
+                // `C` the next `C` still counts as a new command.
                 pane.last_edge = None;
                 pane.seen = None;
                 pane.waiting = pane.waiting.saturating_sub(1);

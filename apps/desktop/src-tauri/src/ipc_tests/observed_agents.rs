@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tauminus_app::observer::fake::FakeProducer;
-use tauminus_app::ports::ForegroundProbe as _;
 use tauri::Manager as _;
 use tauri::ipc::{CallbackFn, InvokeResponseBody};
 use tauri::test::mock_builder;

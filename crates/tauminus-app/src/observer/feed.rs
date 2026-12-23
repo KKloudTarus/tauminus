@@ -30,6 +30,19 @@
 //! queue of their own that is never full: one item at each end of a
 //! session, so it holds at most two per session alive.
 //!
+//! Each line a write ends outside a bracketed paste is one submit, a CRLF
+//! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
+//! at the first `D` or primary `A` after a submit or a command start, and
+//! not again until the next one, so the `D` and the `A` of one return are
+//! one event, with or without `C` ([`Evidence::PromptReturn`] has the
+//! contract and its limits). In a shell that never sends `C` the `D` is
+//! kept, not dropped: dropping it would count each return no better and
+//! would lose every return of a shell that sends `D` without `A`. Counting
+//! each primary `A` instead would make a prompt redrawn in place (Ctrl+L,
+//! a resize, an asynchronous prompt) a return. What such a shell does not
+//! show is a line typed ahead starting: nothing takes the pane off the
+//! prompt, so that command's own return is not sent.
+//!
 //! A mode switched on by a command the shell runs is fresh: one that came
 //! after a submit or a command start (OSC 133 `C`), with no prompt return
 //! (`D`, or a primary `A`) since. One the shell switched on at its prompt,
@@ -205,6 +218,10 @@ impl Feed {
     }
 }
 
+/// The most [`Evidence::Submit`] one write sends: more lines than this typed
+/// ahead in one write are counted as this many.
+pub const MAX_SUBMITS: usize = 8;
+
 /// Where the input stands in a bracketed paste, across writes: the
 /// terminal brackets a paste only when the line editor turned bracketed
 /// paste on, and that editor inserts a pasted line end rather than running
@@ -215,22 +232,33 @@ struct Paste {
     inside: bool,
     /// How much of a bracket the last write ended in.
     matched: usize,
+    /// The last byte outside a paste was a CR, so an LF after it, in this
+    /// write or the next, ends the same line.
+    after_cr: bool,
 }
 
 impl Paste {
     /// `ESC [ 2 0`, then `0` or `1`, then `~`.
     const PREFIX: &'static [u8] = b"\x1b[20";
 
-    /// Whether `bytes` hold a CR or an LF outside a paste.
-    fn submits(&mut self, bytes: &[u8]) -> bool {
-        let mut submit = false;
+    /// How many lines `bytes` end outside a paste: each CR or LF, with a
+    /// CRLF counted once, also across two writes.
+    fn submits(&mut self, bytes: &[u8]) -> usize {
+        let mut lines = 0;
         for &byte in bytes {
             self.bracket(byte);
-            if !self.inside && matches!(byte, b'\r' | b'\n') {
-                submit = true;
+            if self.inside {
+                self.after_cr = false;
+                continue;
             }
+            match byte {
+                b'\r' => lines += 1,
+                b'\n' if !self.after_cr => lines += 1,
+                _ => {}
+            }
+            self.after_cr = byte == b'\r';
         }
-        submit
+        lines
     }
 
     fn bracket(&mut self, byte: u8) {
@@ -460,22 +488,33 @@ impl PaneFeed {
         state.shrink();
     }
 
-    /// The session accepted a write that [`submits`]: typed, sent as bytes
-    /// or pasted.
-    /// Whether input the session is about to write submits a line: a CR
-    /// or an LF outside a bracketed paste. A secret is never passed here.
-    /// Called with the input, before [`Self::submitted`].
-    pub fn submits(&self, bytes: &[u8]) -> bool {
+    /// How many lines input the session is about to write submits: each CR
+    /// or LF outside a bracketed paste, a CRLF once ([`Evidence::Submit`]).
+    /// A secret is never passed here. Called with the input, before
+    /// [`Self::submitted_lines`].
+    pub fn submits(&self, bytes: &[u8]) -> usize {
         self.paste
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .submits(bytes)
     }
 
+    /// The session accepted a write that [`Self::submits`]: typed, sent as
+    /// bytes or pasted.
     pub fn submitted(&self) {
+        self.submitted_lines(1);
+    }
+
+    /// The session accepted a write that submits `lines` lines: one
+    /// [`Evidence::Submit`] each, at most [`MAX_SUBMITS`], so a long paste
+    /// without brackets cannot fill the queue.
+    pub fn submitted_lines(&self, lines: usize) {
         let mut state = self.lock();
         state.at_prompt = false;
-        self.send(&mut state, Evidence::Submit, Instant::now());
+        let at = Instant::now();
+        for _ in 0..lines.min(MAX_SUBMITS) {
+            self.send(&mut state, Evidence::Submit, at);
+        }
     }
 
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {

@@ -393,7 +393,7 @@ fn tail(pane: &Pane) -> String {
         .match_indices("\x1b[?")
         .filter_map(|(at, _)| {
             let rest = &text[at + 3..];
-            let end = rest.find(|c: char| c == 'h' || c == 'l')?;
+            let end = rest.find(['h', 'l'])?;
             (end < 12).then(|| &text[at + 3..=at + 3 + end])
         })
         .collect();

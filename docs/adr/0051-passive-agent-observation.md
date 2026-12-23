@@ -128,7 +128,8 @@ A stopped job is a suspension. On Linux or macOS, Ctrl+Z in an agent
 returns the shell to its prompt while the agent process stays alive. When a
 job in the root's session is stopped, the adapter reports
 `Unavailable(Suspended)`, not `NoForeground`: the run stays, stale, and
-`fg` brings back the same process under the same observation id. The
+`fg` brings back the same process under the same observation id, unless
+another run has replaced it in the pane meanwhile. The
 agent's exit wait is unaffected, so a real exit, stopped or not, still ends
 the run.
 
@@ -152,6 +153,7 @@ inside `ObservationHub::batch`:
 | `report(session, generation, process, status)` | A confirmed candidate, or new activity | Starts or updates the run |
 | `status_report(session, generation, process, report, stamp)` | An OSC 7501 report in the pane's output | Sets the run's activity (see Activity of an observed run) |
 | `mark_stale(session, generation)` | A transient read failure, a failed exit registration, a disconnect | The run stays, stale |
+| `mark_fresh(session, generation, process)` | A read verified a stale run's process again, after a read failure, a failed exit registration or a reconnect | Only the stale flag changes; another process is refused (`IdentityChanged`) |
 | `advance(session, generation)` | A reset, a run replacement, a verified prompt return | Removes the run; new generation |
 | `exited(session, generation, process)` | An exit wait fired, or a read verified the end | As `advance`, if that process is the run or the pane has none yet |
 | `rebind(session, to)` | A reconnect gives the pane a new session on the same host, within the reconnect window | New generation; keeps the run, stale, only on the same stable pane of the same instance |
@@ -368,10 +370,15 @@ rule: two reads of one identity at least 300 ms apart), plus the legacy read
 replacement, and a checkpoint just after it resolves expects no mark
 (2050 ms; 2300 and 2600 ms), so an observer that applies a stale result
 fails. `foreground-traces.test.ts` replays both on that schedule, with and
-without dropping stale reads. The epic lets #1046 revise the schedule or the
-rule on evidence, including the interactive evidence it asks for and what an
-attach may use; a change that does so moves the slow windows and those
-checkpoints in the same pull request, with the reason.
+without dropping stale reads. The replay models the schedule with a new
+submit or attach cancelling the previous burst's probes that have not run
+yet, keeping a pending confirming read; `RunTracker` instead defers a
+submit until the window's last planned probe. Both put the confirming read
+inside the slow windows (910 and 1000 ms after the attach).
+The epic lets #1046 revise the schedule or the rule on evidence, including
+the interactive evidence it asks for and what an attach may use; a change
+that does so moves the slow windows and those checkpoints in the same pull
+request, with the reason.
 
 ### Evidence slots
 
