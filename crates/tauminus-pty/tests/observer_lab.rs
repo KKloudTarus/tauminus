@@ -152,7 +152,8 @@ struct Pane {
 
 impl Lab {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("tauminus-observer-lab-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tauminus-observer-lab-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("integration")).unwrap();
         let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
         let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
@@ -187,9 +188,19 @@ impl Lab {
 
     fn shell(&self, integration: bool) -> LocalShell {
         #[cfg(windows)]
-        let (program, args) = ("powershell.exe", vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()]);
+        let (program, args) = (
+            "powershell.exe",
+            vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()],
+        );
         #[cfg(target_os = "linux")]
-        let (program, args) = ("bash", vec!["--noprofile".to_owned(), "--norc".to_owned(), "-i".to_owned()]);
+        let (program, args) = (
+            "bash",
+            vec![
+                "--noprofile".to_owned(),
+                "--norc".to_owned(),
+                "-i".to_owned(),
+            ],
+        );
         LocalShell {
             program: Some(program.into()),
             args,
@@ -229,7 +240,9 @@ impl Lab {
         );
         if managed {
             // The managed path holds output until its screen tap is in.
-            let _ = self.sessions.set_tap(id, tauminus_app::TapKind::Agent, None);
+            let _ = self
+                .sessions
+                .set_tap(id, tauminus_app::TapKind::Agent, None);
         }
         let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
@@ -332,9 +345,9 @@ impl Lab {
         let _ = self.sessions.close(pane.id);
         let id = pane.id;
         let gone = until(Duration::from_secs(10), || {
-                self.hub.detector(id).is_none() && self.row(&pane).is_none()
-            })
-            .await;
+            self.hub.detector(id).is_none() && self.row(&pane).is_none()
+        })
+        .await;
         assert!(gone.is_some(), "the session's claim stayed");
     }
 }
@@ -389,7 +402,12 @@ fn percentiles(samples: &[Duration]) -> String {
     let mut ms: Vec<u128> = samples.iter().map(Duration::as_millis).collect();
     ms.sort_unstable();
     let at = |p: usize| ms[(ms.len() * p).div_ceil(100).saturating_sub(1)];
-    format!("p50 {} ms, p95 {} ms, max {} ms", at(50), at(95), ms[ms.len() - 1])
+    format!(
+        "p50 {} ms, p95 {} ms, max {} ms",
+        at(50),
+        at(95),
+        ms[ms.len() - 1]
+    )
 }
 
 #[derive(Default)]
@@ -490,10 +508,10 @@ async fn two_panes(lab: &Lab, integration: bool, cli: &str, command: &str) {
     lab.type_line(&first, command).await;
     lab.type_line(&second, command).await;
     let both = until(FIND, || {
-            lab.row(&first).is_some_and(|(id, _)| id == cli)
-                && lab.row(&second).is_some_and(|(id, _)| id == cli)
-        })
-        .await;
+        lab.row(&first).is_some_and(|(id, _)| id == cli)
+            && lab.row(&second).is_some_and(|(id, _)| id == cli)
+    })
+    .await;
     println!("two panes, {cli}: {both:?}; rows {}", lab.rows().len());
     assert!(both.is_some(), "two panes of one CLI");
     assert_eq!(lab.rows().len(), 2);

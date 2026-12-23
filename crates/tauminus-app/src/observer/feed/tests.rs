@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 
-use super::{Feed, FeedQueues, Lifecycle, Observed, Paste, PaneFeed};
+use super::{Feed, FeedQueues, Lifecycle, Observed, PaneFeed, Paste};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
 use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};

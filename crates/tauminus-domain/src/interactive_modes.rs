@@ -216,7 +216,6 @@ impl ModeScanner {
                 if byte == ESC {
                     self.state = State::Escape;
                 }
-                return;
             }
             State::Escape => self.escape(byte, &mut found),
             State::Csi { .. } => self.csi_byte(byte, &mut found),
