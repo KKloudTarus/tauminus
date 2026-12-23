@@ -368,6 +368,18 @@ impl Terminal {
         Some(dump)
     }
 
+    /// Whether the first row of the primary screen goes on from the row above
+    /// it, which a dump cannot say.
+    pub fn first_row_continues(&self) -> bool {
+        self.engine.first_row_continues()
+    }
+
+    /// Restores [`first_row_continues`](Self::first_row_continues) after the
+    /// rows above were written.
+    pub fn set_first_row_continues(&mut self, continues: bool) {
+        self.engine.set_first_row_continues(continues);
+    }
+
     pub fn cursor_key_app_mode(&self) -> bool {
         self.engine.cursor_keys_app_mode()
     }

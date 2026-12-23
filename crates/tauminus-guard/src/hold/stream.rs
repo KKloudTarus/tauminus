@@ -7,13 +7,15 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Frame, MAX_CHUNK, MIN_WINDOW, Profile, RING, Resume, WINDOW};
 
+use super::carry::Parts;
 use super::history;
-use super::model::Model;
+use super::model::{Model, ModelState, Saved};
 use super::pace::Pace;
-use super::ring::{Next, Position, Ring};
+use super::ring::{Next, Position, Ring, RingState};
 
 /// The most read from the program at once.
 pub(super) const READ: usize = 64 * 1024;
@@ -42,7 +44,88 @@ pub(super) struct Output {
     history: usize,
 }
 
+/// The numbers of an [`Output`], for the holder's next release. Fields are
+/// only ever added.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct OutputState {
+    ring: RingState,
+    size: (u16, u16),
+    broken: Option<u64>,
+    /// `None` when the screen could not be painted.
+    model: Option<ModelState>,
+}
+
 impl Output {
+    /// Puts the bytes of this in `parts`. The model must have read all.
+    pub(super) fn save(&self, parts: &mut Parts) -> Option<OutputState> {
+        if self.read != self.ring.tail() {
+            return None;
+        }
+        let (ring, bytes) = self.ring.save();
+        parts.put("ring", bytes);
+        parts.put("profile", self.model.profile().encode());
+        // A fault in what paints the screen must not end the program.
+        let paint = || self.model.save(self.ring.start());
+        let saved = catch_unwind(AssertUnwindSafe(paint)).ok().flatten();
+        let model = saved.map(|saved| {
+            parts.put("text", saved.text);
+            parts.put("lines", saved.lines);
+            parts.put("paint", saved.paint);
+            saved.state
+        });
+        Some(OutputState {
+            ring,
+            size: (self.size.cols(), self.size.rows()),
+            broken: self.broken,
+            model,
+        })
+    }
+
+    /// `None` when the parts do not belong together.
+    pub(super) fn load(state: OutputState, parts: &mut Parts, history: usize) -> Option<Self> {
+        let ring = Ring::load(&state.ring, parts.take("ring")?, RING)?;
+        let size = TerminalSize::new(state.size.0, state.size.1).ok()?;
+        let profile = Profile::decode(&parts.take("profile")?).ok()?;
+        let (model, broken) = if let Some(state) = state.model.map(|model| (model, state.broken)) {
+            let saved = Saved {
+                state: state.0,
+                text: parts.take("text")?,
+                lines: parts.take("lines")?,
+                paint: parts.take("paint")?,
+            };
+            let model = Model::load(saved, size, profile, |from| ring.since(from))?;
+            (model, state.1)
+        } else {
+            let model = Model::new(size, profile, history, ring.end());
+            (model, Some(ring.end()))
+        };
+        Some(Self {
+            read: ring.tail(),
+            ring,
+            model,
+            size,
+            broken,
+            history,
+        })
+    }
+
+    /// For output that is lost up to `end`, and the screen with it.
+    pub(super) fn lost(size: TerminalSize, history: usize, end: u64) -> Self {
+        let ring = Ring::from(end, RING, size);
+        Self {
+            read: ring.tail(),
+            ring,
+            model: Model::new(size, Profile::default(), history, end),
+            size,
+            broken: Some(end),
+            history,
+        }
+    }
+
+    pub(super) fn history(&self) -> usize {
+        self.history
+    }
+
     pub(super) fn new(size: TerminalSize, profile: Profile, history: usize) -> Self {
         let ring = Ring::new(RING, size);
         Self {

@@ -17,14 +17,17 @@ use nix::sys::signal::Signal as Kill;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Details, Exit, Frame, Greeting, HeldId, Hello, INPUT_QUEUE,
-    Info, Launch, Nonce, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
+    Info, Launch, Nonce, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, Upgrade,
+    VERSIONS,
 };
 
-use super::place::{Ending, Place, Record, now_ms};
+use super::carry::{self, Core, InputState, Parts, Session, State};
+use super::place::{Ending, Files, Place, Record, now_ms};
 use super::pty::{Pty, reap};
-use super::signals::Signals;
+use super::signals::{self, Came, Signals};
 use super::start::last_fault;
 use super::stream::{Output, READ, Sent, View};
+use super::upgrade::{self, Given, Hands};
 use crate::sys;
 
 /// Connections at once. The app has one, and a view of a few more.
@@ -52,6 +55,11 @@ const KEEP: Duration = Duration::from_hours(7 * 24);
 /// How long the output stays as it is once the program ended and nobody
 /// looks: a client whose connection broke comes back for the rest of it.
 const LINGER: Duration = Duration::from_secs(30);
+/// How long the program waits for the app after an update of this. Its output
+/// would otherwise push out what the app still needs.
+const RETURN: Duration = Duration::from_secs(2);
+/// The most a client is told of an update that failed.
+const REASON: usize = 256;
 /// Frames a client can be owed besides output. One that asks and does not
 /// read is dropped.
 const OWED: usize = 64;
@@ -101,6 +109,10 @@ struct Client {
     /// The device, once attached.
     device: Option<[u8; 16]>,
     told_exit: bool,
+    /// The release it wants this holder to become.
+    wants: Option<Upgrade>,
+    /// It waits to hear that this failed.
+    asked: bool,
     /// Closes when what it is owed is written.
     leaving: bool,
     /// It reads nothing more. What it sent before may still be here.
@@ -117,6 +129,18 @@ impl Client {
             self.gone = true;
         } else {
             self.owed.push_back(frame);
+        }
+    }
+
+    /// Says that this end goes, after what it is owed. Does not wait for it.
+    fn say_goodbye(&mut self, retry: bool, input: &Input) {
+        let input = input.taken(self.device);
+        self.owe(Frame::GoAway { retry, input });
+        while !self.flush() {
+            let Some(frame) = self.owed.pop_front() else {
+                break;
+            };
+            self.out = frame.encode();
         }
     }
 
@@ -260,6 +284,82 @@ impl Input {
         }
     }
 
+    /// Puts the bytes of this in `parts`.
+    fn save(&self, parts: &mut Parts) -> InputState {
+        let mut bytes = self.current.clone();
+        for (.., input) in &self.queue {
+            bytes.extend_from_slice(input);
+        }
+        parts.put("input", bytes);
+        InputState {
+            current: (self.current.len(), self.at),
+            number: self.number.map(|(d, n)| (carry::name(d), n)),
+            replies: self.replies.clone(),
+            queue: self
+                .queue
+                .iter()
+                .map(|(d, n, bytes)| (carry::name(*d), *n, bytes.len()))
+                .collect(),
+            senders: self
+                .senders
+                .iter()
+                .map(|s| (carry::name(s.device), s.taken, s.done, s.queued))
+                .collect(),
+        }
+    }
+
+    /// `None` when the parts do not belong together.
+    fn load(state: InputState, parts: &mut Parts) -> Option<Self> {
+        let bytes = parts.take("input")?;
+        let (len, at) = state.current;
+        let (current, mut rest) = bytes.split_at_checked(len)?;
+        let mut queue = VecDeque::new();
+        for (device, number, len) in state.queue {
+            let (input, after) = rest.split_at_checked(len)?;
+            queue.push_back((carry::device(&device)?, number, input.to_vec()));
+            rest = after;
+        }
+        let senders = state
+            .senders
+            .into_iter()
+            .map(|(device, taken, done, queued)| {
+                Some(Sender {
+                    device: carry::device(&device)?,
+                    taken,
+                    done,
+                    queued,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let number = match state.number {
+            Some((device, number)) => Some((carry::device(&device)?, number)),
+            None => None,
+        };
+        (at <= len && rest.is_empty()).then(|| Self {
+            current: current.to_vec(),
+            at,
+            number,
+            replies: state.replies,
+            queue,
+            senders,
+        })
+    }
+
+    /// What is known without the rest: the app sends again what the program
+    /// did not take.
+    fn after(done: &[([u8; 16], u64)]) -> Self {
+        let senders = done.iter().map(|&(device, done)| Sender {
+            device,
+            taken: done,
+            done,
+            queued: 0,
+        });
+        Self {
+            senders: senders.collect(),
+            ..Self::default()
+        }
+    }
+
     /// Nobody will read what is left.
     fn clear(&mut self) {
         *self = Self {
@@ -334,6 +434,8 @@ struct Holder {
     done: Option<Done>,
     /// The end of the program is the user's wish: nothing is kept of it.
     unwanted: bool,
+    /// The program is not read before this, unless the controller is back.
+    quiet: Option<Instant>,
     /// The listener is not looked at before this.
     full: Option<Instant>,
     /// When nobody looks any more after the program ended.
@@ -361,7 +463,7 @@ pub(super) fn run(
     // The program's memory never needs it.
     launch.secret = Secret::from_bytes([0; 32]);
     let history = usize::try_from(launch.history).unwrap_or(usize::MAX);
-    let mut holder = Holder {
+    Holder {
         session: launch.session,
         keys,
         record,
@@ -381,32 +483,202 @@ pub(super) fn run(
         killing: None,
         done: None,
         unwanted: false,
+        quiet: None,
+        full: None,
+        unseen: None,
+        retired: false,
+        failures: 0,
+        buffer: Vec::new(),
+    }
+    .hold();
+}
+
+/// Everything in `parts` but who the session is.
+fn read_parts(mut parts: Parts, history: usize) -> Option<(Output, Input, Option<TerminalSize>)> {
+    let state: State = parts.json("state")?;
+    if !state.is_known() {
+        return None;
+    }
+    let output = Output::load(state.output, &mut parts, history)?;
+    let input = Input::load(state.input, &mut parts)?;
+    let size = state.size.and_then(|(c, r)| TerminalSize::new(c, r).ok());
+    Some((output, input, size))
+}
+
+/// Whether this release can go on from `whole`.
+pub(super) fn try_load(whole: &[u8]) -> Result<(), &'static str> {
+    let mut parts = Parts::decode(whole).ok_or("the new version cannot read the session")?;
+    let core: Core = parts
+        .json("core")
+        .ok_or("the new version does not know the session")?;
+    core.session()
+        .and_then(|_| read_parts(parts, core.history))
+        .map(|_| ())
+        .ok_or("the new version cannot go on with the session")
+}
+
+/// Goes on with a session the release before this one held. Without `parts`
+/// the screen is lost, and the program still runs.
+pub(super) fn go_on(
+    hands: Hands,
+    session: Session,
+    files: Files,
+    parts: Option<Parts>,
+) -> io::Result<()> {
+    let core = hands.core;
+    let pty = Pty::from_parts(hands.master, hands.slave, core.program)?;
+    let place = Place::from_parts(files, hands.lock, hands.listener)?;
+    let signals = Signals::new()?;
+    let read = || parts.and_then(|parts| read_parts(parts, core.history));
+    let read = catch_unwind(AssertUnwindSafe(read)).ok().flatten();
+    let (output, input, size) = read.unwrap_or_else(|| {
+        let output = Output::lost(session.size, core.history, core.end);
+        (output, Input::after(&session.done), None)
+    });
+    let mut record = core.record;
+    record.version = env!("CARGO_PKG_VERSION").into();
+    record.fault = last_fault();
+    let _ = place.files.write_record(&record);
+    let now = Instant::now();
+    let mut holder = Holder {
+        session: session.id,
+        keys: session.keys,
+        record,
+        note: session.note,
+        place,
+        signals,
+        clients: Vec::new(),
+        controller: session.controller,
+        output,
+        more: true,
+        input,
+        size,
+        program: Program::Running(pty),
+        deadline: None,
+        waits: Waits::default(),
+        core: core.dumps,
+        killing: None,
+        done: None,
+        unwanted: false,
+        quiet: session.controller.map(|_| now + RETURN),
         full: None,
         unseen: None,
         retired: false,
         failures: 0,
         buffer: Vec::new(),
     };
-    let done = holder.serve();
-    // Tell whoever is still there before the socket goes.
-    for client in &mut holder.clients {
-        client.owe(Frame::GoAway {
-            retry: false,
-            input: holder.input.taken(client.device),
-        });
-        let _ = client.flush();
-        while let Some(frame) = client.owed.pop_front() {
-            client.out = frame.encode();
-            if client.flush() {
-                break;
-            }
-        }
-    }
-    let Place { files, lock, .. } = holder.place;
-    files.remove(lock, done == Done::Unread);
+    // The program may have ended in between, and nothing would tell.
+    holder.heed(signals::waiting(), now);
+    holder.hold();
+    Ok(())
 }
 
 impl Holder {
+    /// Serves the session until it is over, and leaves its place.
+    fn hold(mut self) {
+        let done = self.serve();
+        // Tell whoever is still there before the socket goes.
+        for client in &mut self.clients {
+            client.say_goodbye(false, &self.input);
+        }
+        let Place { files, lock, .. } = self.place;
+        files.remove(lock, done == Done::Unread);
+    }
+
+    /// Becomes another release if a client asked for it. When this returns,
+    /// that failed, and everything is as it was.
+    fn upgrade(&mut self) {
+        let Some(wanted) = self.clients.iter_mut().find_map(|c| c.wants.take()) else {
+            return;
+        };
+        let mut reason = match self.try_become(&wanted) {
+            Ok(never) => match never {},
+            Err(reason) => reason,
+        };
+        reason.truncate(reason.floor_char_boundary(REASON));
+        for client in &mut self.clients {
+            if client.asked {
+                client.asked = false;
+                client.owe(Frame::UpgradeFailed(reason.clone()));
+            }
+        }
+        // Sent without waiting for something else to happen.
+        self.more = true;
+    }
+
+    fn try_become(&mut self, wanted: &Upgrade) -> Result<std::convert::Infallible, String> {
+        let program = match &self.program {
+            Program::Running(pty) if self.killing.is_none() && !self.unwanted => pty.pid(),
+            _ => return Err("its program does not run".into()),
+        };
+        let next = upgrade::find(wanted)?;
+        // The model reads what it is behind, at most the ring.
+        loop {
+            self.think();
+            if !self.more {
+                break;
+            }
+        }
+        self.more = true;
+        let failed = || "the session could not be written down".to_owned();
+        let core = Core::new(
+            &Session {
+                id: self.session,
+                folder: self.place.files.folder().into(),
+                keys: self.keys.clone(),
+                note: self.note.clone(),
+                size: self.output.size(),
+                controller: self.controller,
+                done: self
+                    .input
+                    .senders
+                    .iter()
+                    .map(|s| (s.device, s.done))
+                    .collect(),
+            },
+            self.record.clone(),
+            (program, self.core),
+            (self.output.end(), self.output.history()),
+        );
+        let mut core = serde_json::to_vec(&core).map_err(|_| failed())?;
+        let mut parts = Parts::default();
+        parts.put("core", core.clone());
+        let state = State {
+            needs: Vec::new(),
+            output: self.output.save(&mut parts).ok_or_else(failed)?,
+            input: self.input.save(&mut parts),
+            size: self.size.map(|size| (size.cols(), size.rows())),
+        };
+        parts.put_json("state", &state).ok_or_else(failed)?;
+        let mut whole = parts.encode();
+        let keeper = upgrade::check(&next, &wanted.version, &whole);
+        upgrade::wipe(&mut whole);
+        let keeper = keeper?;
+        let Program::Running(pty) = &self.program else {
+            return Err(failed());
+        };
+        let [master, slave] = pty.ends();
+        let given = Given {
+            files: [master, slave, self.place.lock.as_fd()],
+            listener: self.place.listener.as_fd(),
+            keeper: keeper.as_fd(),
+        };
+        // The new release knows none of these connections. Who asked for it
+        // may still have to hear that it did not start.
+        for client in &mut self.clients {
+            if !client.asked {
+                client.say_goodbye(true, &self.input);
+                client.leaving = true;
+            }
+        }
+        let error = match upgrade::become_next(&next, &core, &given) {
+            Ok(never) => match never {},
+            Err(error) => error,
+        };
+        upgrade::wipe(&mut core);
+        Err(format!("the new version did not start: {error}"))
+    }
+
     fn serve(&mut self) -> Done {
         loop {
             let now = Instant::now();
@@ -436,6 +708,7 @@ impl Holder {
             self.type_in();
             self.close();
             self.settle(now);
+            self.upgrade();
         }
     }
 
@@ -446,6 +719,9 @@ impl Holder {
         // It cannot make more, so whoever is behind catches up later.
         if matches!(self.program, Program::Draining { .. }) {
             return Reading::Now;
+        }
+        if let Some(until) = self.quiet {
+            return Reading::Until(until);
         }
         let Some(controller) = self.controller else {
             return Reading::Now;
@@ -570,6 +846,9 @@ impl Holder {
         if self.full.is_some_and(|at| at <= now) {
             self.full = None;
         }
+        if self.quiet.is_some_and(|at| at <= now) {
+            self.quiet = None;
+        }
         if let Program::Draining {
             pty, until, end, ..
         } = &self.program
@@ -598,7 +877,11 @@ impl Holder {
     }
 
     fn signal(&mut self, now: Instant) {
-        let signals = self.signals.take();
+        let came = self.signals.take();
+        self.heed(came, now);
+    }
+
+    fn heed(&mut self, signals: Came, now: Instant) {
         if signals.child {
             // Also what the program left behind, for as long as this lives.
             let ended = reap(match &self.program {
@@ -697,6 +980,8 @@ impl Holder {
                 view: None,
                 device: None,
                 told_exit: false,
+                wants: None,
+                asked: false,
                 leaving: false,
                 deaf: false,
                 gone: false,
@@ -856,6 +1141,10 @@ impl Holder {
                     }
                 }
             }
+            Frame::Upgrade(wanted) if may => {
+                let client = &mut self.clients[index];
+                (client.wants, client.asked) = (Some(wanted), true);
+            }
             Frame::Kill if may => {
                 self.unwanted = true;
                 self.finish(now);
@@ -903,6 +1192,10 @@ impl Holder {
         }
         let control = attach.control && may;
         self.clients[index].device = Some(attach.client);
+        if control {
+            // Whoever is in control reads what comes from here on.
+            self.quiet = None;
+        }
         if control {
             if let Some(profile) = attach.profile {
                 self.output.set_profile(profile);
@@ -1021,11 +1314,20 @@ impl Holder {
             return;
         };
         self.buffer.resize(READ, 0);
-        // Nothing when every program closed the terminal, or none wrote.
-        if let Ok(n @ 1..) = pty.read(&mut self.buffer) {
-            let (output, buffer) = (&mut self.output, &self.buffer);
-            output.push(&buffer[..n]);
-            self.more = true;
+        match pty.read(&mut self.buffer) {
+            Ok(n @ 1..) => {
+                self.output.push(&self.buffer[..n]);
+                self.more = true;
+            }
+            // The terminal is closed. macOS does that when the program ends,
+            // and from then on calls it readable for ever.
+            Ok(0) => {
+                if let Program::Draining { end, .. } = &mut self.program {
+                    *end = Instant::now();
+                }
+            }
+            // None wrote.
+            Err(_) => {}
         }
     }
 

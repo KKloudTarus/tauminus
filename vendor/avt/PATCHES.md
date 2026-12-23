@@ -141,6 +141,8 @@ Known differences, left out of the vectors:
 - `Terminal::keep_erased_screen(false)` stops ED 2 from moving the screen into
   the scrollback.
 - `Terminal::dump_screen` is `dump` without the unfinished sequence.
+- `Terminal::first_row_continues` and its setter carry the one wrap between the
+  scrollback and the screen that a dump leaves out.
   `Terminal::margins`, `Terminal::scrollback_len` and
   `Terminal::set_scrollback_limit` give and change what their names say.
 - `Line::dump_into` writes one row as text and pen changes and leaves erased

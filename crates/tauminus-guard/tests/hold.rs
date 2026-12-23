@@ -21,6 +21,9 @@ use tauminus_domain::hold::{
     Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
 };
 
+#[path = "hold/upgrade.rs"]
+mod upgrade;
+
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(20);
 
@@ -119,7 +122,16 @@ impl Place {
     }
 
     fn start_in(&self, launch: &Launch, env: &[(&str, &str)]) -> Result<Held, String> {
-        let mut child = Command::new(GUARD)
+        self.start_from(Path::new(GUARD), launch, env)
+    }
+
+    fn start_from(
+        &self,
+        guard: &Path,
+        launch: &Launch,
+        env: &[(&str, &str)],
+    ) -> Result<Held, String> {
+        let mut child = Command::new(guard)
             .arg("hold")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
@@ -1242,6 +1254,23 @@ fn a_process_left_behind_does_not_hide_the_end() {
     assert_eq!(exit.code, Some(5));
     assert!(client.sees("last words"));
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_end_is_told_at_once() {
+    let place = Place::new();
+    for _ in 0..3 {
+        let held = place.start(&place.sh("read -r x; echo bye")).unwrap();
+        let (mut client, _) = held.attach();
+        client.type_in("\n");
+        let began = Instant::now();
+        client.exit();
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(700), "{took:?}");
+        assert!(client.sees("bye"));
+        client.send(&Frame::ExitAck);
+        clean(&place, &held);
+    }
 }
 
 #[test]

@@ -39,7 +39,7 @@ impl Profile {
     /// The largest encoded profile a holder keeps.
     pub const MAX: usize = 4096;
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let words =
             |list: &[u16]| -> Vec<u8> { list.iter().flat_map(|n| n.to_be_bytes()).collect() };
         let rgb = |colour: Option<Rgb>| colour.map(|c| [c.0, c.1, c.2]);
@@ -59,7 +59,9 @@ impl Profile {
         out.finish()
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+    /// # Errors
+    /// When the bytes are not a profile.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
         if bytes.len() > Self::MAX {
             return Err(Malformed);
         }

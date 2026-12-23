@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
 use tauminus_domain::TerminalSize;
 
 /// Resizes kept. A reader that is behind an older one gets a snapshot.
@@ -38,6 +39,17 @@ pub(super) enum Next {
     Lost,
 }
 
+/// A ring without its bytes, for the holder's next release. Fields are only
+/// ever added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RingState {
+    pub(super) end: u64,
+    first: (u16, u16),
+    /// Offset, columns and rows, for the newest resizes.
+    marks: Vec<(u64, u16, u16)>,
+    marked: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct Ring {
     bytes: VecDeque<u8>,
@@ -60,6 +72,63 @@ impl Ring {
             end: 0,
             marks: VecDeque::new(),
             marked: 0,
+        }
+    }
+
+    pub(super) fn save(&self) -> (RingState, Vec<u8>) {
+        let state = RingState {
+            end: self.end,
+            first: (self.first.cols(), self.first.rows()),
+            marks: self
+                .marks
+                .iter()
+                .map(|m| (m.offset, m.size.cols(), m.size.rows()))
+                .collect(),
+            marked: self.marked,
+        };
+        (state, self.bytes.iter().copied().collect())
+    }
+
+    /// `None` when the parts do not belong together.
+    pub(super) fn load(state: &RingState, bytes: Vec<u8>, limit: usize) -> Option<Self> {
+        let known = state.marks.len();
+        let oldest = state.marked.checked_sub(known as u64)?;
+        let in_order = state.marks.is_sorted_by_key(|m| m.0);
+        let last = state.marks.last().map_or(0, |m| m.0);
+        if bytes.len() > limit
+            || bytes.len() as u64 > state.end
+            || known > MARKS
+            || !in_order
+            || last > state.end
+        {
+            return None;
+        }
+        let marks = (oldest..)
+            .zip(&state.marks)
+            .map(|(number, &(offset, cols, rows))| {
+                let size = TerminalSize::new(cols, rows).ok()?;
+                Some(Mark {
+                    number,
+                    offset,
+                    size,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            bytes: bytes.into(),
+            limit,
+            end: state.end,
+            first: TerminalSize::new(state.first.0, state.first.1).ok()?,
+            marks,
+            marked: state.marked,
+        })
+    }
+
+    /// An empty ring for the output from `end` on.
+    pub(super) fn from(end: u64, limit: usize, size: TerminalSize) -> Self {
+        Self {
+            end,
+            ..Self::new(limit, size)
         }
     }
 
@@ -201,6 +270,12 @@ impl Ring {
         out
     }
 
+    /// Everything from `offset` on, `None` when some of it is gone.
+    pub(super) fn since(&self, offset: u64) -> Option<Vec<u8>> {
+        let known = (self.start()..=self.end).contains(&offset);
+        known.then(|| self.copy(offset, self.end, usize::MAX))
+    }
+
     /// Keeps only what a client that is almost done still needs.
     pub(super) fn shrink(&mut self) {
         let excess = self.bytes.len().saturating_sub(FIRST);
@@ -220,6 +295,42 @@ mod tests {
 
     fn size(cols: u16, rows: u16) -> TerminalSize {
         TerminalSize::new(cols, rows).unwrap()
+    }
+
+    #[test]
+    fn a_ring_comes_back_as_it_was_and_a_broken_one_not_at_all() {
+        let mut ring = Ring::new(16, size(80, 24));
+        for n in 0..100 {
+            ring.push(b"abc");
+            ring.resize(size(10 + n, 5));
+        }
+        let (state, bytes) = ring.save();
+        let back = Ring::load(&state, bytes.clone(), 16).unwrap();
+        assert_eq!((back.head(), back.tail()), (ring.head(), ring.tail()));
+        for offset in 280..=301 {
+            assert_eq!(back.at(offset), ring.at(offset), "{offset}");
+        }
+        let mut at = ring.head();
+        while ring.next(at, 5) != Next::Nothing {
+            let next = back.next(at, 5);
+            assert_eq!(next, ring.next(at, 5));
+            match next {
+                Next::Bytes(bytes) => at.offset += bytes.len() as u64,
+                _ => at.mark += 1,
+            }
+        }
+        let broken = |change: &dyn Fn(&mut RingState)| {
+            let mut state = state.clone();
+            change(&mut state);
+            Ring::load(&state, bytes.clone(), 16).is_none()
+        };
+        assert!(Ring::load(&state, vec![0; 17], 16).is_none());
+        assert!(broken(&|s| s.end = 3));
+        assert!(broken(&|s| s.marked = 3));
+        assert!(broken(&|s| s.first = (0, 5)));
+        assert!(broken(&|s| s.marks[3].1 = 0));
+        assert!(broken(&|s| s.marks[3].0 = 900));
+        assert!(broken(&|s| s.marks = vec![(1, 1, 1); 65]));
     }
 
     #[test]

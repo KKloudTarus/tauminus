@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -186,6 +186,10 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub(super) fn new(folder: &Path, id: HeldId) -> Self {
         Self {
             folder: folder.into(),
@@ -345,6 +349,20 @@ pub(super) struct Place {
     pub(super) files: Files,
     pub(super) lock: Lock,
     pub(super) listener: UnixListener,
+}
+
+impl Place {
+    /// The place this process already has, from the release before.
+    pub(super) fn from_parts(files: Files, lock: OwnedFd, listener: OwnedFd) -> io::Result<Self> {
+        // It is the same open file, so this is the lock it has.
+        let lock = sys::try_lock(lock.into())?
+            .ok_or_else(|| io::Error::other("another process has the lock"))?;
+        Ok(Self {
+            files,
+            lock,
+            listener: listener.into(),
+        })
+    }
 }
 
 /// Takes the lock for `id`, then listens. The socket gets its name when it is

@@ -37,7 +37,7 @@ pub(super) struct Pty {
     master: OwnedFd,
     /// Kept open: without an open end here, what the program wrote last could
     /// be gone when it exits.
-    _slave: OwnedFd,
+    slave: OwnedFd,
     pid: Pid,
 }
 
@@ -117,9 +117,28 @@ impl Pty {
         }
         Ok(Self {
             master: pair.master,
-            _slave: pair.slave,
+            slave: pair.slave,
             pid,
         })
+    }
+
+    /// The terminal and the program of the release before this one.
+    pub(super) fn from_parts(master: OwnedFd, slave: OwnedFd, pid: u32) -> io::Result<Self> {
+        let pid = i32::try_from(pid).map_err(io::Error::other)?;
+        // Zero and one would mean a group of others.
+        if pid < 2 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            master,
+            slave,
+            pid: Pid::from_raw(pid),
+        })
+    }
+
+    /// Both ends of the terminal.
+    pub(super) fn ends(&self) -> [BorrowedFd<'_>; 2] {
+        [self.master.as_fd(), self.slave.as_fd()]
     }
 
     pub(super) fn pid(&self) -> u32 {

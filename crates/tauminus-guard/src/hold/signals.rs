@@ -38,6 +38,40 @@ fn set() -> SigSet {
     .collect()
 }
 
+/// What came before this process was this release, and still waits.
+#[cfg(target_os = "linux")]
+pub(super) fn waiting() -> Came {
+    // A `signalfd` tells of them. Only the end of a child may not have been
+    // told: its signal is dropped when another one waits.
+    Came {
+        child: true,
+        terminate: false,
+    }
+}
+
+/// What came before this process was this release, and still waits. The queue
+/// tells only of what comes after it was made.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn waiting() -> Came {
+    let mut came = Came {
+        child: true,
+        terminate: false,
+    };
+    // Only one that surely waits makes this return at once. The lowest number
+    // comes first, so it is `SIGTERM` if that waits.
+    let last = Signal::SIGUSR2;
+    let ours: SigSet = [Signal::SIGTERM, last].into_iter().collect();
+    if ours.thread_block().is_ok() && nix::sys::signal::raise(last).is_ok() {
+        while let Ok(signal) = ours.wait() {
+            came.add(signal as i32);
+            if signal == last {
+                break;
+            }
+        }
+    }
+    came
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(super) struct Signals(nix::sys::signalfd::SignalFd);

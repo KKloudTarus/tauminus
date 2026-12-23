@@ -6,6 +6,8 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 /// Lines kept, whatever their length.
 pub(super) const LINES: usize = 10_000;
 /// Bytes kept, unless a setting raises it.
@@ -19,6 +21,19 @@ struct Entry {
     wrapped: bool,
     bare: bool,
 }
+
+/// A history without its text and lines, for the holder's next release.
+/// Fields are only ever added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct HistoryState {
+    limit: usize,
+    added: u64,
+    forgot: Option<u64>,
+}
+
+/// One line as [`History::save`] writes it: its length, where it left the
+/// screen, and two flags.
+const LINE: usize = 13;
 
 /// One line and where it belongs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +65,55 @@ impl History {
             added: 0,
             forgot: None,
         }
+    }
+
+    /// The rest, the text and the lines.
+    pub(super) fn save(&self) -> (HistoryState, Vec<u8>, Vec<u8>) {
+        let state = HistoryState {
+            limit: self.limit,
+            added: self.added,
+            forgot: self.forgot,
+        };
+        let mut lines = Vec::with_capacity(self.lines.len() * LINE);
+        for line in &self.lines {
+            lines.extend_from_slice(&line.len.to_be_bytes());
+            lines.extend_from_slice(&line.left.to_be_bytes());
+            lines.push(u8::from(line.wrapped) | u8::from(line.bare) << 1);
+        }
+        (state, self.text.iter().copied().collect(), lines)
+    }
+
+    /// `None` when the parts do not belong together.
+    pub(super) fn load(state: &HistoryState, text: Vec<u8>, lines: &[u8]) -> Option<Self> {
+        let (lines, rest) = lines.as_chunks::<LINE>();
+        let mut total = 0_usize;
+        let lines: VecDeque<Entry> = lines
+            .iter()
+            .map(|line| {
+                let (len, rest) = line.split_first_chunk::<4>()?;
+                let (left, flags) = rest.split_first_chunk::<8>()?;
+                let len = u32::from_be_bytes(*len);
+                total = total.checked_add(len as usize)?;
+                Some(Entry {
+                    len,
+                    left: u64::from_be_bytes(*left),
+                    wrapped: flags[0] & 1 != 0,
+                    bare: flags[0] & 2 != 0,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let whole = rest.is_empty()
+            && total == text.len()
+            && text.len() <= state.limit
+            && lines.len() <= LINES
+            && lines.len() as u64 <= state.added;
+        whole.then(|| Self {
+            text: text.into(),
+            lines,
+            limit: state.limit,
+            added: state.added,
+            forgot: state.forgot,
+        })
     }
 
     /// The number of the next line. Numbers start at zero after a clear.
@@ -167,6 +231,29 @@ mod tests {
         assert_eq!(text(&history.read(10, 10)), [""; 0]);
         // A line longer than one read still goes out, on its own.
         assert_eq!(text(&history.read(7, 1)), ["line7"]);
+    }
+
+    #[test]
+    fn it_comes_back_as_it_was_and_a_broken_one_not_at_all() {
+        let mut history = History::new(20);
+        for n in 0..10_u64 {
+            history.push(&format!("line{n}"), n == 8, n == 7, n * 10);
+        }
+        let (state, text, lines) = history.save();
+        let back = History::load(&state, text.clone(), &lines).unwrap();
+        assert_eq!(back.read(0, usize::MAX), history.read(0, usize::MAX));
+        assert_eq!((back.start(), back.end()), (6, 10));
+        for offset in 0..100 {
+            assert_eq!(back.after(offset), history.after(offset));
+        }
+        assert_eq!(back.save(), (state.clone(), text.clone(), lines.clone()));
+        assert!(History::load(&state, text.clone(), &lines[1..]).is_none());
+        assert!(History::load(&state, text.clone(), &lines[LINE..]).is_none());
+        assert!(History::load(&state, text[1..].to_vec(), &lines).is_none());
+        let few = HistoryState { added: 3, ..state };
+        assert!(History::load(&few, text.clone(), &lines).is_none());
+        let small = HistoryState { limit: 19, ..few };
+        assert!(History::load(&small, text, &lines).is_none());
     }
 
     #[test]

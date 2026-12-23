@@ -22,11 +22,12 @@ use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{SigSet, Signal};
 use tauminus_domain::hold::{Launch, Launched};
 
-use super::place::{self, Record};
+use super::place::{self, Files, Record};
 use super::pty::own_program;
 use super::server::{self, Waits};
 use super::signals::Signals;
 use super::stay::{self, Stay};
+use super::upgrade;
 
 /// The argument that selects [`run`].
 pub(super) const RUN: &str = "hold-run";
@@ -154,24 +155,56 @@ pub(crate) fn run() -> ExitCode {
                 place.files.remove(place.lock, false);
                 return ExitCode::FAILURE;
             }
-            note_faults();
             let files = place.files.clone();
-            let held = || server::run(launch, place, signals, record, core, Waits::default());
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(held)).is_ok() {
-                return ExitCode::SUCCESS;
-            }
-            // The program ended with its terminal. Say where this failed.
-            if let Some(mut record) = files.known().record() {
-                record.fault = last_fault();
-                let _ = files.write_record(&record);
-            }
-            ExitCode::FAILURE
+            hold(&files, || {
+                server::run(launch, place, signals, record, core, Waits::default());
+            })
         }
         Err(reason) => {
             answer(&Launched::Refused(reason));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs a holder to its end.
+fn hold(files: &Files, held: impl FnOnce()) -> ExitCode {
+    note_faults();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(held)).is_ok() {
+        return ExitCode::SUCCESS;
+    }
+    // The program ended with its terminal. Say where this failed.
+    if let Some(mut record) = files.known().record() {
+        record.fault = last_fault();
+        let _ = files.write_record(&record);
+    }
+    ExitCode::FAILURE
+}
+
+/// Goes on as the holder of a session after the release before this one
+/// became it.
+pub(crate) fn resume() -> ExitCode {
+    protect();
+    // Without these there is nothing to go on with. The terminal closes with
+    // this process, and the record tells the app that the session was lost.
+    let Ok(mut hands) = upgrade::receive() else {
+        return ExitCode::FAILURE;
+    };
+    let _ = leave_streams();
+    let Some(session) = hands.core.session() else {
+        return ExitCode::FAILURE;
+    };
+    let files = Files::new(&session.folder, session.id);
+    hold(&files.clone(), || {
+        let parts = hands.parts();
+        if let Err(error) = server::go_on(hands, session, files.clone(), parts) {
+            // Its text names no secret and nothing the terminal showed.
+            if let Some(mut record) = files.known().record() {
+                record.fault = Some(format!("after an update: {error}"));
+                let _ = files.write_record(&record);
+            }
+        }
+    })
 }
 
 static FAULT: Mutex<Option<String>> = Mutex::new(None);
@@ -244,7 +277,7 @@ fn read_launch() -> Option<Launch> {
 }
 
 /// Keeps what the terminal showed out of core files and other processes.
-fn protect() {
+pub(super) fn protect() {
     // Best effort: a system that refuses this still runs the session.
     if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_CORE) {
         let _ = setrlimit(Resource::RLIMIT_CORE, 0, hard);
@@ -269,7 +302,7 @@ pub(super) fn set_core_limit(soft: u64) {
     }
 }
 
-fn leave_streams() -> io::Result<()> {
+pub(super) fn leave_streams() -> io::Result<()> {
     let null = File::options().read(true).write(true).open("/dev/null")?;
     nix::unistd::dup2_stdin(&null)?;
     nix::unistd::dup2_stdout(&null)?;

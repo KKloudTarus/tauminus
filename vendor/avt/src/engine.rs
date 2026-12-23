@@ -1697,6 +1697,14 @@ impl Engine {
         }
     }
 
+    pub fn first_row_continues(&self) -> bool {
+        self.primary_buffer.incoming_wrap(0)
+    }
+
+    pub fn set_first_row_continues(&mut self, continues: bool) {
+        self.primary_buffer.set_incoming_wrap(0, continues);
+    }
+
     pub fn emit_dump(&self, emit: impl FnMut(Function)) {
         let primary_ctx = &self.saved_cursor(ScreenKind::Primary);
         let alternate_ctx = &self.saved_cursor(ScreenKind::Alternate);

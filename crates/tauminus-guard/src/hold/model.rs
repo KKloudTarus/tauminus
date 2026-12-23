@@ -10,11 +10,13 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
+use serde::{Deserialize, Serialize};
+
 use avt::{Line, Observation, Observer, Operation, Pen, ScreenKind, Sequence, Terminal};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::Profile;
 
-use super::history::{History, Kept};
+use super::history::{History, HistoryState, Kept};
 use super::modes::{Facts, Modes};
 
 /// Rows kept above the screen, so a taller window shows them again as the
@@ -165,6 +167,31 @@ pub(super) struct Screen {
     pub(super) bytes: String,
 }
 
+/// A model for the holder's next release. The screen goes as what paints it,
+/// so neither release has to know how the other keeps one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Saved {
+    pub(super) state: ModelState,
+    pub(super) text: Vec<u8>,
+    pub(super) lines: Vec<u8>,
+    /// The rows above the screen, the screen and the modes.
+    pub(super) paint: Vec<u8>,
+}
+
+/// The numbers of a [`Saved`]. Fields are only ever added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ModelState {
+    history: HistoryState,
+    /// The output that follows the paint starts here.
+    offset: u64,
+    fed: u64,
+    left: Vec<u64>,
+    clears: u64,
+    resized_at: Option<u64>,
+    /// The first row of the screen goes on from the one above.
+    continues: bool,
+}
+
 /// Rows of the scrollback, ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Rows {
@@ -256,6 +283,66 @@ impl Model {
             #[cfg(test)]
             poisoned: false,
         }
+    }
+
+    /// This for the next release, or `None` if it cannot paint the screen.
+    /// `oldest` is the oldest output that goes with it.
+    pub(super) fn save(&self, oldest: u64) -> Option<Saved> {
+        let screen = self.screen(oldest)?;
+        let (history, text, lines) = self.state.history.save();
+        let rows = self.rows(self.state.history.end(), false, usize::MAX);
+        let mut paint = rows.bytes;
+        if !paint.is_empty() || rows.next > self.state.history.end() {
+            paint.extend_from_slice(self.settle(rows.open).as_bytes());
+        }
+        paint.extend_from_slice(screen.bytes.as_bytes());
+        Some(Saved {
+            state: ModelState {
+                history,
+                offset: screen.offset,
+                fed: self.fed,
+                left: self.state.left.iter().copied().collect(),
+                clears: self.state.clears,
+                resized_at: self.resized_at,
+                continues: self.terminal.first_row_continues(),
+            },
+            text,
+            lines,
+            paint,
+        })
+    }
+
+    /// The model `saved` was. `output` gives what the program wrote from an
+    /// offset on. `None` when the parts do not belong together.
+    pub(super) fn load(
+        saved: Saved,
+        size: TerminalSize,
+        profile: Profile,
+        output: impl FnOnce(u64) -> Option<Vec<u8>>,
+    ) -> Option<Self> {
+        let Saved { state, .. } = saved;
+        let history = History::load(&state.history, saved.text, &saved.lines)?;
+        let mut model = Self::new(size, profile, 0, 0);
+        model.feed(&saved.paint);
+        model.release();
+        if !model.prefix.is_empty() || !model.sees() {
+            return None;
+        }
+        // Of a sequence that comes with the paint, the start is not in the
+        // output any more.
+        model.acted = !model.terminal.parser_in_ground_state();
+        model.terminal.set_first_row_continues(state.continues);
+        model.state.history = history;
+        model.state.clears = state.clears;
+        model.state.replies.clear();
+        model.state.left = state.left.into();
+        let above = model.terminal.scrollback_len();
+        model.state.left.resize(above, state.offset);
+        model.resized_at = state.resized_at;
+        (model.fed, model.sequence_at) = (state.offset, state.offset);
+        model.feed(&output(state.offset)?);
+        model.state.replies.clear();
+        (model.fed == state.fed).then_some(model)
     }
 
     #[cfg(test)]
@@ -695,6 +782,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What the next release makes of `model`.
+    fn handed_over(model: &Model, all: &[u8], oldest: u64) -> Model {
+        let saved = model.save(oldest).unwrap();
+        let end = usize::try_from(model.fed()).unwrap();
+        let output = |from: u64| Some(all[usize::try_from(from).unwrap()..end].to_vec());
+        Model::load(saved, model.size(), model.profile(), output).unwrap()
+    }
+
+    #[test]
+    fn the_next_release_goes_on_where_this_one_stopped() {
+        let mut resized = 0;
+        for seed in 1..=1500_u64 {
+            let mut random = Random::new(seed);
+            let mut model = blank(20, 8);
+            let mut all = Vec::new();
+            for _ in 0..random.below(250) {
+                all.extend_from_slice(random.piece().as_bytes());
+            }
+            // Anywhere, also inside a sequence or a character.
+            let cut = random.below(all.len() + 1);
+            let early = random.below(cut + 1);
+            model.feed(&all[..early]);
+            if random.below(3) == 0 {
+                model.resize(size(20, 11));
+            }
+            model.feed(&all[early..cut]);
+            let _ = model.replies();
+            // Only a sequence can be longer than the output that is kept.
+            let long = model.held.is_empty() && random.below(2) == 0;
+            let oldest = if long { cut as u64 } else { 0 };
+            let mut next = handed_over(&model, &all, oldest);
+            let context = |what: &str| format!("seed {seed}, cut {cut}, {what}");
+            assert_eq!(next.clears(), model.clears(), "{}", context("clears"));
+            assert_eq!(next.rows_end(), model.rows_end(), "{}", context("rows"));
+            for offset in 0..=cut as u64 {
+                let missed = (next.missed(offset), model.missed(offset));
+                assert_eq!(missed.0, missed.1, "{}", context("missed"));
+            }
+            assert_eq!(next.replies(), "", "{}", context("old questions"));
+            // The rest comes, with a question, and windows of other sizes. A
+            // wide character that did not fit at the end of a row leaves a gap
+            // there, which a painted row keeps when the width changes.
+            let text = String::from_utf8_lossy(&all);
+            let narrow = !text.contains(['\u{4e2d}', '\u{1f600}']);
+            let sizes = [
+                None,
+                Some(size(20, 6)),
+                narrow.then(|| size(13, 9)),
+                narrow.then(|| size(31, 9)),
+            ];
+            resized += usize::from(narrow);
+            let part = (all.len() - cut) / sizes.len();
+            for (step, to) in sizes.into_iter().enumerate() {
+                let from = cut + step * part;
+                for model in [&mut model, &mut next] {
+                    if let Some(size) = to {
+                        model.resize(size);
+                    }
+                    model.feed(&all[from..from + part]);
+                    model.feed(b"\x1b[6n\x1b[?25$p\x18");
+                }
+                let context = context(&format!("step {step}"));
+                assert_eq!(next.replies(), model.replies(), "{context}");
+                assert_eq!(next.rows_end(), model.rows_end(), "{context}");
+            }
+            let (mut next, mut model) = (User(next), User(model));
+            assert_eq!(next.screen(), model.screen(), "{}", context("screen"));
+            assert_eq!(next.lines(), model.lines(), "{}", context("scrollback"));
+        }
+        assert!(resized > 100, "{resized}");
+    }
+
+    #[test]
+    fn a_model_that_was_cut_is_not_taken() {
+        let mut model = blank(20, 8);
+        model.feed("line\r\n".repeat(200).as_bytes());
+        let good = model.save(0).unwrap();
+        let load = |saved: Saved, more: &[u8]| {
+            let more = more.to_vec();
+            Model::load(saved, size(20, 8), Profile::default(), |_| Some(more)).is_some()
+        };
+        assert!(load(good.clone(), b""));
+        assert!(!load(good.clone(), b"x"), "more output than it says");
+        let mut cut = good.clone();
+        cut.text.pop();
+        assert!(!load(cut, b""));
+        let mut half = good;
+        half.paint.extend_from_slice(b"\xe4\xb8");
+        assert!(!load(half, b""));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! gone (ADR 0053).
 
 mod account;
+mod carry;
 mod history;
 mod list;
 mod model;
@@ -21,6 +22,7 @@ mod stay;
 mod stream;
 #[cfg(test)]
 mod testing;
+mod upgrade;
 
 use std::ffi::OsString;
 use std::io;
@@ -38,6 +40,10 @@ pub(crate) enum Task {
     Launch,
     /// Is the holder.
     Run,
+    /// Tries the state of an older holder.
+    Check,
+    /// Is the holder, after an older release.
+    Resume,
     /// Becomes the program in the terminal.
     Child(Vec<OsString>),
     List(Option<PathBuf>),
@@ -54,6 +60,8 @@ impl Task {
             pty::CHILD
                 | "hold"
                 | start::RUN
+                | upgrade::CHECK
+                | upgrade::RESUME
                 | "hold-list"
                 | "hold-forget"
                 | "hold-stop"
@@ -84,6 +92,8 @@ impl Task {
         match (mode, id) {
             ("hold", None) if folder.is_none() => Some(Self::Launch),
             (start::RUN, None) if folder.is_none() => Some(Self::Run),
+            (upgrade::CHECK, None) if folder.is_none() => Some(Self::Check),
+            (upgrade::RESUME, None) if folder.is_none() => Some(Self::Resume),
             ("hold-list", None) => Some(Self::List(folder)),
             ("hold-forget", Some(id)) => Some(Self::Forget(folder, id)),
             ("hold-stop", Some(id)) => Some(Self::Stop(folder, id)),
@@ -110,6 +120,8 @@ impl Task {
         match self {
             Self::Launch => start::launch(),
             Self::Run => start::run(),
+            Self::Check => upgrade::checker(),
+            Self::Resume => start::resume(),
             Self::Child(args) => pty::child(&args),
             Self::List(folder) => within(folder, &|folder| list::list(&folder)),
             Self::Forget(folder, id) => within(folder, &|folder| list::drop_record(&folder, id)),
