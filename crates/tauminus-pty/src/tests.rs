@@ -109,6 +109,7 @@ fn shell(program: &str, args: &[&str]) -> LocalShell {
         cwd: None,
         env: Vec::new(),
         integration: false,
+        typed: false,
     }
 }
 
@@ -202,6 +203,72 @@ fn user_library_path_is_kept_outside_appimage() {
     command.env("LD_LIBRARY_PATH", "/opt/lib");
     remove_launcher_environment(&mut command);
     assert!(command.get_env("LD_LIBRARY_PATH").is_some());
+}
+
+/// Only a shell a person types in, on this machine's own process tree, gets
+/// a root for the passive observer.
+#[test]
+fn only_typed_in_local_shells_are_observable() {
+    let typed = |program: Option<&str>| LocalShell {
+        program: program.map(Into::into),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        integration: true,
+        typed: true,
+    };
+    for program in [
+        None,
+        Some("powershell.exe"),
+        Some(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        Some(r"C:\Windows\System32\cmd.exe"),
+        Some(r"C:\Program Files\Git\bin\bash.exe"),
+        Some("C:/Program Files/Git/usr/bin/bash.exe"),
+        // PowerShell from the Store runs through its alias.
+        Some(r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe"),
+        Some("nu.exe"),
+    ] {
+        assert!(observable(&typed(program)), "{program:?}");
+    }
+    for program in [
+        "wsl.exe",
+        r"C:\Windows\System32\wsl.exe",
+        r"C:\Windows\System32\bash.exe",
+        "C:/Windows/Sysnative/bash.exe",
+        r"C:\Windows\SysWOW64\bash.exe",
+        // App execution aliases: WSL's bash and wsl, and distro launchers.
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wsl.exe",
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\ubuntu.exe",
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\ubuntu2404.exe",
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\debian.exe",
+        r"C:\Program Files\WindowsApps\CanonicalGroupLimited.Ubuntu_2404.1.0_x64__79rhkp1fndgsc\ubuntu.exe",
+        r"C:\Program Files\WSL\wsl.exe",
+        r"C:\Windows\System32\OpenSSH\ssh.exe",
+        "mosh-client",
+    ] {
+        assert!(!observable(&typed(Some(program))), "{program}");
+    }
+    // On Windows `PATH` finds the bash Windows ships; elsewhere it is the
+    // system's own.
+    for bare in ["bash", "bash.exe"] {
+        assert_eq!(observable(&typed(Some(bare))), !cfg!(windows), "{bare}");
+    }
+    // With Shell integration off, a typed-in shell is still observed.
+    assert!(observable(&LocalShell {
+        integration: false,
+        ..typed(Some("/usr/bin/bash"))
+    }));
+    assert!(observable(&LocalShell {
+        integration: false,
+        ..typed(Some("powershell.exe"))
+    }));
+    // A transport client or an agent is never typed in, whatever it asks.
+    assert!(!observable(&shell("powershell.exe", &[])));
+    assert!(!observable(&LocalShell {
+        integration: true,
+        ..shell("powershell.exe", &[])
+    }));
 }
 
 #[cfg(unix)]

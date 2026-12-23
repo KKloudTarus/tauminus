@@ -135,8 +135,9 @@ the run.
 `CliId` is opaque and shaped (lowercase letters, digits and inner hyphens,
 at most 32 bytes). An adapter makes one only from the catalog id of the
 product it verified, never from a process name or anything else it read.
-The product catalog (#1056) will own the ids; until it lands, they are the
-ids the PTY already recognizes.
+The product catalog (`tauminus_domain::agent_product`, #1056) owns the
+ids: an adapter takes `AgentProduct::id` of the product it verified, and a
+test holds every catalog id to the `CliId` shape.
 
 ### Runs and generations
 
@@ -149,6 +150,7 @@ inside `ObservationHub::batch`:
 | Producer call | When | Effect |
 |---|---|---|
 | `report(session, generation, process, status)` | A confirmed candidate, or new activity | Starts or updates the run |
+| `status_report(session, generation, process, report, stamp)` | An OSC 7501 report in the pane's output | Sets the run's activity (see Activity of an observed run) |
 | `mark_stale(session, generation)` | A transient read failure, a failed exit registration, a disconnect | The run stays, stale |
 | `advance(session, generation)` | A reset, a run replacement, a verified prompt return | Removes the run; new generation |
 | `exited(session, generation, process)` | An exit wait fired, or a read verified the end | As `advance`, if that process is the run or the pane has none yet |
@@ -224,16 +226,74 @@ exactly these keys, checked by a serialization test against an allowlist:
 | `stale` | Boolean |
 | `revision` | Number |
 
-`ObservedAgentChangeView` (`upsert` with a row, `removed` with an id) and
-`ObservedAgentSnapshotView` (watermark and rows) carry the stream.
+`ObservedAgentChangeView` (`upsert` with a row, `removed` with an id,
+`badge` with a session and a catalog id or `null`) and
+`ObservedAgentSnapshotView` (watermark, rows and badges) carry the stream.
 `ObserverCapabilityView` and `PaneDetectorView` carry capability and claims;
 an unsupported backend appears there, never as a row. The views are
-desktop-local: not synced, not sent to a paired phone, not stored. The
-bindings export them now; #1047 adds the commands that carry them.
+desktop-local: not synced, not sent to a paired phone, not stored.
+
+### Badges
+
+A product whose adapter is not verified yet (Gemini CLI, OpenCode, Hermes,
+Pi, OMP and Cursor today) is recognized by name only. The producer records
+it with `Batch::recognize(session, generation, cli)`; `None` clears it. A
+badge is not a run: it has no observation id, activity, revision or row,
+so it reaches no list, control, grant or notification, and nothing can
+start an observed session from it. A pane shows a run or a badge, never
+both: `recognize` is refused with `Rejected::HasRun` while the pane has a
+run, a report replaces the badge with the run, and `advance`, `rebind` and
+the session's end drop it. Badges share the change numbering; a batch
+publishes removals, then badges, then upserts.
+
+### Commands
+
+Five desktop commands carry the views (#1047):
+
+| Command | Returns |
+|---|---|
+| `observed_agents_watch(onEvent)` | A subscription id; `ObservedAgentEventView` events follow on the channel |
+| `observed_agents_snapshot()` | `ObservedAgentSnapshotView` |
+| `observed_agents_release(subscription)` | Nothing; ends that subscription |
+| `observed_agents_capability(host)` | `ObserverCapabilityView` for a host, `null` for This computer |
+| `observed_agents_detector(session)` | `PaneDetectorView`, or `null` for a session with no claim |
+
+`watch` subscribes before it returns, so a snapshot taken after it misses
+nothing the channel will not send. Each wake of the forwarding task sends
+what waits, up to the stream's capacity, as one `changes` event; a lagged
+stream or a change that cannot be converted sends `gap`. A window holds at
+most eight subscriptions, and a page reload ends them all. The production
+build composes the hub with `ObserverMode::Legacy`, so until #1046 every
+snapshot is empty and every claim reads `legacy` with `disabled`.
+
+### Desktop store and pane ownership
+
+`ObservedAgentsStore` (`features/agents/observed-store.ts`) follows
+`ObservationMirror`: it subscribes, then loads a snapshot; buffers the
+changes that arrive meanwhile and reconciles them against the watermark;
+drops older revisions, a generation its pane has left (also after the
+run's removal) and duplicates; and loads one snapshot again, single-flight,
+on a gap, a hole in the numbers, a reconnect or more than 1024 buffered
+changes. Its read state (`live`, `loading`, `failed`, `off`) is apart from
+the capability and from the rows: a failed read keeps the last rows and
+reads again at the next change the backend sends. It sets no timer and
+keeps nothing past the page.
+
+`TerminalController` asks the store which detector owns a local pane once
+its session is open, and caches the capability so a disabled switch costs
+one IPC call per window. Until the answer arrives the legacy watch waits:
+a submit meanwhile is held and pokes it only if the answer is `legacy`, so
+no two detectors read one pane. `observer` disposes the pane's `ForegroundWatch` and reads the store's run
+or badge; `managed` stops both; `legacy` keeps the watch. When the store
+stops (a rollback), every observer-owned pane drops its observed state and
+starts one legacy watch again; a claim answered after the store stopped
+counts as `legacy`, so a submit held meanwhile pokes that watch once. While
+the store's subscription has failed it answers `legacy` for every pane, as
+no stream would mark one.
 
 `apps/desktop/src/ipc/observed-agent-fixtures.ts` is generated from the fake
 producer's scenarios through these views (run replacement, stale state,
-managed takeover, reconnect). `cargo xtask bindings` regenerates it with the
+managed takeover, reconnect, and a badge). `cargo xtask bindings` regenerates it with the
 bindings, and CI fails when either is stale.
 
 ### One switch and one detector per pane
@@ -241,7 +301,8 @@ bindings, and CI fails when either is stale.
 `ObserverMode` is the one internal composition switch: a constant in the
 desktop's composition root, never a user setting. The backend claims each
 pane in the session's attach path (`ObservationHub::claim`), before the
-session's handle reaches the view, and returns the claim with the handle.
+session's handle reaches the view; the view reads the claim with
+`observed_agents_detector`.
 The claim takes the pane's binding, the stream's probe root and whether
 the session is managed (`PaneAttach`):
 
@@ -301,6 +362,133 @@ rule on evidence, including the interactive evidence it asks for and what an
 attach may use; a change that does so moves the slow windows and those
 checkpoints in the same pull request, with the reason.
 
+### Evidence slots
+
+What tells one product's interactive run from everything else that shares
+its process lives in that product's own slot (#1061):
+`crates/tauminus-domain/src/agent_product/evidence/<id>.rs`, named by the
+catalog's stable id. A slot holds:
+- the one-shot arguments taken from the product's own `--help`, with the
+  version they come from;
+- a native binary whose version resource names the product and its vendor,
+  where an install has no catalog path;
+- what Node running one of its scripts is: the session, or a launcher whose
+  native child is the session;
+- its fixtures, one or more for each shared check;
+- its measured results, per operating system.
+
+The domain's build script collects the directory, so an adapter change adds
+or edits one file and never a table another change also edits. A process
+adapter reads only the slots: Windows inspects the images the slots name
+and matches the signers they list, with no product named in its code.
+
+A product with a `Presence` is observed. One without it keeps the
+badge-only fallback when it has a foreground key, and shows nothing
+otherwise. Each of the eight foreground ids takes exactly one of those
+routes, so no product gets a second detector or a second indicator.
+
+Every observed slot covers the same eleven checks, or says why one cannot
+apply: interactive entry, wrapper and child, missing version, same-name
+program, generic interpreter, help or version, long one-shot, background
+job, helper, copied output, and verified exit. Each process adapter runs
+every slot's fixtures through its own walk. A new adapter (Linux, macOS)
+runs the same cases against its own fake process tree, and a new product
+brings its cases with its slot.
+
+`docs/agent-results.md` is assembled from the slots by `cargo xtask
+bindings` and checked like the bindings. Inventory, presence and activity
+are recorded separately, and each outcome is a native pass, fixtures only,
+failed, blocked or unsupported, with its reason.
+
+### Activity of an observed run
+
+An observed run starts with Unknown activity, and one kind of evidence can
+change it: an OSC 7501 report the pane's output carries, of the root record,
+naming the run's product in `app` (#1049). The producer hands each report to
+`status_report(session, generation, process, report, stamp)`, which runs it
+through the status machine of ADR 0037, so report numbering, precedence and
+the `clear` release hold as for a managed launch, and a request's kind and a
+turn's result stay apart from its activity. A report read before the run was
+found (`NoRun`), under a generation the pane has left, for another process,
+of a child record or naming another product or none (`Unbound`) is refused,
+except the root record's release (`state=clear` with no `app`), which Codex
+0.180.0 sends when it exits: a release can only make the activity Unknown.
+
+Nothing else sets it. A hook needs the launch key an observed run never has.
+Screen rules are not taken: they were measured on managed launches, and an
+observed run gives no held-out trace that they add requests without false
+ones. OSC 9, OSC 777, BEL, the title, silence, output volume, process
+presence and exit codes prove no work and no result. The app answers no
+query: Claude Code 2.1.355 asks `OSC 7501 ; ?` at start on Windows and Linux
+and then sends no report, and Codex sends none, so both stay Unknown
+(`tests/fixtures/*/no-prompt-*.bin` in `tauminus-agents`).
+
+The sixteen expansion products (#1062 to #1077) needed three more things a
+slot can say, each still read from the product's own `--help`:
+- **Launchers.** A file name, such as `aider.exe` from uv or pipx, that
+  starts the run as its child and stays its parent. An adapter looks below a
+  launcher and proves nothing by it: Aider is its environment's
+  `uv\tools\aider-chat\Scripts\python.exe`, a catalog entry point.
+- **One-shot values.** A flag that is one-shot only with some values, as
+  `--mode json` or `--mode rpc` beside an interactive `--mode text`.
+- **Positional prompts.** Qwen Code answers a prompt given as its first
+  argument and exits unless `-i` asks for the session. Every other product
+  seeds its session with one.
+
+Windows paths ignore case, so the Windows adapter matches entry points with
+ASCII case folded; Linux keeps case. A product's own children of the same
+product, as Gemini CLI restarting Node with more memory or Oh My Pi's
+supervised worker, are part of its run: Windows stops at the first agent it
+meets, and Linux counts only the outermost agent of a product.
+
+### WSL
+
+A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
+process this machine can read for it is the launcher: `wsl.exe`, the
+`bash.exe` Windows ships (in a system folder, as an app execution alias, or
+found by `PATH` under its bare name), or a distro's launcher such as
+`ubuntu.exe`. A Linux run's identity lives in the distro's own process
+tree. Reading it would need a reader inside the distro, and the observer
+never invokes WSL, wakes or lists a distro, or deploys a helper. A Windows
+pid, a distro's name or the launcher's arguments are never evidence for a
+Linux run.
+
+So the local adapter mints no probe root for a shell that starts WSL, and
+the hub claims its pane for the legacy path with `Remote`. Typed inside a
+PowerShell or cmd pane, `wsl` is another process in front: the walk checks
+only that it is alive and never opens its arguments or anything below it,
+including a Windows binary started through interop. A managed launch into
+WSL keeps its managed claim. Supporting WSL needs a backend that holds an
+authenticated distro instance with a Linux PTY and a verified foreground
+identity there, scoped by host, distro instance, session, pane and
+generation. That backend would declare its own capability.
+
+### SSH
+
+An SSH pane is unsupported, with `Remote` (#1054). A shell channel carries
+bytes, a PTY size and an exit status, and nothing about which process
+holds its foreground. The remote pid, the host's name, prompt text,
+titles and OSC marks all come from the remote side, and any program can
+print them. Learning the foreground process would take a reader on the
+host: an extra channel, an `exec` or a helper. The observer does none of
+these.
+
+So an SSH stream mints no probe root, and no saved host registers an
+observer backend. Every SSH pane is claimed for the legacy path with
+`Remote`: it holds no row, its reports are refused, and no reconnect,
+second channel on the same connection or equal pid elsewhere moves a run
+to or from it. A disconnect ends the pane's attention without being taken
+as proof that the run exited. A managed launch over SSH keeps its managed
+claim. `tauminus-ssh/tests/observer_requests.rs` records every request an
+in-process server receives while two shells on one connection print a
+spoofed title, prompt marks and an agent's name. The server gets the
+session, PTY and shell requests, and the window changes the user made.
+There is no `exec`, no subsystem and no extra channel. Supporting SSH
+needs a host backend with a verified foreground identity tied to host,
+connection instance, channel, PTY, pane and generation. That backend
+would declare its own capability. A local `ssh.exe` pane gets no root
+either.
+
 ## Consequences
 
 - #1045 and the other native adapters implement `ForegroundProbe` and
@@ -312,12 +500,13 @@ checkpoints in the same pull request, with the reason.
   paths. It tests the same scenarios as `foreground-traces.ts` in Rust.
 - #1047 adds the commands that carry these views, a store that follows
   `ObservationMirror`, and retires `ForegroundWatch` for panes claimed by
-  the observer. Its integration tests replay `foreground-traces.ts` through
-  a fake backend and must meet every checkpoint; the characterization tests
-  in `foreground.test.ts` then go with the legacy watch.
+  the observer. Replaying `foreground-traces.ts` needs the probe schedule,
+  so the test that meets every checkpoint through the desktop store lands
+  with #1046; until then the characterization tests in
+  `foreground.test.ts` keep the legacy watch.
 - Evidence reaches the producer from the pump and the input writer as a
   non-blocking per-session signal; neither ever takes the hub's lock or
   waits for the producer, so observation adds nothing measurable to input
   or output latency.
-- When #1056 lands, `CliId` is built only from its catalog, and the
-  desktop view can refuse an id the catalog does not know.
+- With the catalog of #1056 in place, `CliId` is built only from it, and
+  the desktop view can refuse an id the catalog does not know.

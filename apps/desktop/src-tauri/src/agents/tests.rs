@@ -1002,6 +1002,7 @@ pub(super) mod runtime {
                     observed_ms: Some(1),
                 }],
             }],
+            agents: Some(agents_leading("/bin/codex", "/opt/codex.js")),
             ..HostInventory::default()
         };
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 1)).unwrap();
@@ -1017,6 +1018,7 @@ pub(super) mod runtime {
         assert_eq!(set(2, true).unwrap()["enabled"], true);
         assert_eq!(consent.asked.lock().unwrap().len(), 3);
         facts.probes[0].data[0].path = "/moved/codex".into();
+        facts.agents = Some(agents_leading("/moved/codex", "/opt/codex.js"));
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 2)).unwrap();
         assert_eq!(read()["selected"], json!([]));
         consent.allow.store(false, Ordering::SeqCst);
@@ -1026,5 +1028,252 @@ pub(super) mod runtime {
         assert_eq!(read()["available"], json!([]));
         assert!(set(3, true).is_err());
         assert_eq!(set(3, false).unwrap()["enabled"], false);
+    }
+
+    /// The agent scan's record of `path` leading to `target`.
+    fn agents_leading(
+        path: &str,
+        target: &str,
+    ) -> tauminus_domain::agent_inventory::AgentInventory {
+        use tauminus_domain::agent_inventory::{
+            AgentInstall, AgentInventory, Identity, TargetState,
+        };
+        use tauminus_domain::agent_product::{AgentProduct, Fact};
+        AgentInventory {
+            status: CheckStatus::Found,
+            reason: None,
+            checked_ms: 1,
+            observed_ms: Some(1),
+            installs: vec![AgentInstall {
+                // An empty list is not a valid record, and is not stored.
+                identity: Identity::Inconclusive {
+                    candidates: vec![AgentProduct::Codex],
+                },
+                target: Some(target.into()),
+                state: TargetState::Resolved,
+                paths: vec![path.into()],
+                source: Fact::Unknown,
+                version: None,
+                observed_ms: Some(1),
+            }],
+        }
+    }
+
+    /// `probes` with an agent scan that read where each found path leads.
+    fn scanned(probes: Vec<ProbeResult>) -> HostInventory {
+        let mut agents = agents_leading("", "");
+        agents.installs = probes
+            .iter()
+            .flat_map(|probe| &probe.data)
+            .flat_map(|found| {
+                agents_leading(&found.path, &format!("/opt{}.js", found.path)).installs
+            })
+            .collect();
+        HostInventory {
+            probes,
+            agents: Some(agents),
+            ..HostInventory::default()
+        }
+    }
+
+    /// #1042 W7: a shim that leads to another file at the same path and
+    /// version loses its grant, at review and at launch, and only a new
+    /// confirmation restores it. A policy saved before grants were bound to
+    /// a target grants nothing.
+    #[test]
+    fn a_retargeted_shim_loses_its_grant_until_reviewed_again() {
+        use tauminus_app::preflight::InventoryStore;
+        let consent = Arc::new(RecordingConsent::default());
+        consent.allow.store(true, Ordering::SeqCst);
+        let injected = Arc::clone(&consent) as Arc<dyn AgentConsent>;
+        let (app, _scratch, _) =
+            app_with("agent-yolo-retarget", |builder| builder.manage(injected));
+        let db = app.state::<crate::settings::StateDb>();
+        let store = db.store.clone().unwrap();
+        let inventory = tauminus_store::preflight::StateInventory::new(store.clone());
+        let read = || call(&app, "agent_host_mode", json!({})).unwrap();
+        let set = |revision: u32| {
+            call(
+                &app,
+                "agent_set_host_mode",
+                json!({"revision":revision,"enabled":true,"selected":["codex"]}),
+            )
+        };
+        let found = FoundAgent {
+            executable: "/bin/codex".into(),
+            version: Some("0.175.0".into()),
+        };
+        let granted = |target: &str| {
+            tauri::async_runtime::block_on(policy::granted(
+                &store,
+                AgentCli::Codex,
+                &found,
+                Some(target),
+            ))
+        };
+        let mut facts = HostInventory {
+            probes: vec![found_probe("codex", Some("0.175.0"))],
+            agents: Some(agents_leading("/bin/codex", "/opt/a/codex.js")),
+            ..HostInventory::default()
+        };
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 1)).unwrap();
+        assert_eq!(set(0).unwrap()["selected"], json!(["codex"]));
+        assert_eq!(consent.asked.lock().unwrap().len(), 1);
+        assert!(granted("/opt/a/codex.js"));
+        // The launch recheck reads another target: no grant.
+        assert!(!granted("/opt/b/codex.js"));
+
+        // The scan now finds the shim leading elsewhere, same path and version.
+        facts.agents = Some(agents_leading("/bin/codex", "/opt/b/codex.js"));
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 2)).unwrap();
+        assert_eq!(read()["selected"], json!([]));
+        assert_eq!(read()["available"][0]["path"], "/bin/codex");
+        // Enabling it again is a new grant, confirmed again.
+        assert_eq!(set(1).unwrap()["selected"], json!(["codex"]));
+        assert_eq!(consent.asked.lock().unwrap().len(), 2);
+        assert!(granted("/opt/b/codex.js"));
+        assert!(!granted("/opt/a/codex.js"));
+
+        // A policy saved before targets were recorded grants nothing.
+        tauri::async_runtime::block_on(store.put_setting(
+            "agents.yolo.local.v1".into(),
+            r#"{"revision":5,"enabled":true,"selected":[["codex","/bin/codex","0.175.0"]]}"#.into(),
+        ))
+        .unwrap();
+        assert_eq!(read()["selected"], json!([]));
+        assert!(!granted("/opt/b/codex.js"));
+        assert_eq!(set(5).unwrap()["selected"], json!(["codex"]));
+        assert_eq!(consent.asked.lock().unwrap().len(), 3);
+    }
+
+    fn found_probe(group: &str, version: Option<&str>) -> ProbeResult {
+        ProbeResult {
+            group: group.into(),
+            status: CheckStatus::Found,
+            reason: None,
+            checked_ms: 1,
+            observed_ms: Some(1),
+            data: vec![Discovery {
+                name: group.into(),
+                path: format!("/bin/{group}"),
+                version: version.map(Into::into),
+                distro_id: None,
+                signed_in: SignIn::Unknown,
+                login: false,
+                args: vec![],
+                observed_ms: Some(1),
+            }],
+        }
+    }
+
+    /// The scan's tools each land in `available` or in `excluded` with why;
+    /// a missing tool is in neither, and an excluded one is never granted
+    /// (#1040).
+    #[test]
+    fn found_tools_yolo_cannot_include_are_listed_with_why() {
+        use tauminus_app::preflight::InventoryStore;
+        let consent = Arc::new(RecordingConsent::default());
+        consent.allow.store(true, Ordering::SeqCst);
+        let injected = Arc::clone(&consent) as Arc<dyn AgentConsent>;
+        let (app, _scratch, _) =
+            app_with("agent-yolo-excluded", |builder| builder.manage(injected));
+        let db = app.state::<crate::settings::StateDb>();
+        let inventory = tauminus_store::preflight::StateInventory::new(db.store.clone().unwrap());
+        let read = || call(&app, "agent_host_mode", json!({})).unwrap();
+        let cases = [
+            // Claude Code 2.1.353 found, Codex 0.179.0 found, OpenCode found,
+            // Gemini CLI missing: the mixed scan of the issue.
+            (
+                vec![
+                    found_probe("claude", Some("2.1.353")),
+                    found_probe("codex", Some("0.179.0")),
+                    found_probe("opencode", Some("2.6.3")),
+                ],
+                json!(["claude-code", "codex"]),
+                json!([{"id":"opencode","name":"OpenCode","version":"2.6.3","reason":"noApprovalMode"}]),
+            ),
+            // Codex alone, verified.
+            (
+                vec![found_probe("codex", Some("0.179.0"))],
+                json!(["codex"]),
+                json!([]),
+            ),
+            // A future release, a pre-release and a release never checked.
+            (
+                vec![found_probe("codex", Some("0.180.0"))],
+                json!([]),
+                json!([{"id":"codex","name":"Codex","version":"0.180.0","reason":"unverifiedVersion"}]),
+            ),
+            (
+                vec![found_probe("codex", Some("0.179.0-alpha.1"))],
+                json!([]),
+                json!([{"id":"codex","name":"Codex","version":"0.179.0-alpha.1","reason":"unverifiedVersion"}]),
+            ),
+            (
+                vec![found_probe("codex", Some("0.177.0"))],
+                json!([]),
+                json!([{"id":"codex","name":"Codex","version":"0.177.0","reason":"unverifiedVersion"}]),
+            ),
+            // No version, or one that is not a release number.
+            (
+                vec![found_probe("codex", None)],
+                json!([]),
+                json!([{"id":"codex","name":"Codex","version":null,"reason":"unknownVersion"}]),
+            ),
+            (
+                vec![found_probe("gemini", Some("latest"))],
+                json!([]),
+                json!([{"id":"gemini-cli","name":"Gemini CLI","version":"latest","reason":"unknownVersion"}]),
+            ),
+        ];
+        for (at, (probes, available, excluded)) in (1..).zip(cases) {
+            let facts = scanned(probes);
+            tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, at)).unwrap();
+            let view = read();
+            let ids: Vec<_> = view["available"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["id"].clone())
+                .collect();
+            assert_eq!(json!(ids), available, "{facts:?}");
+            assert_eq!(view["excluded"], excluded, "{facts:?}");
+        }
+
+        // A failed scan lists nothing either way.
+        let mut failed = found_probe("codex", Some("0.180.0"));
+        failed.status = CheckStatus::Failed;
+        let facts = HostInventory {
+            probes: vec![failed],
+            ..HostInventory::default()
+        };
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 20)).unwrap();
+        assert_eq!(read()["available"], json!([]));
+        assert_eq!(read()["excluded"], json!([]));
+
+        // A verified release whose file the scan could not read is left
+        // out too: a grant could not tell when it leads elsewhere (#1042 W7).
+        let facts = HostInventory {
+            probes: vec![found_probe("codex", Some("0.179.0"))],
+            ..HostInventory::default()
+        };
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 19)).unwrap();
+        assert_eq!(read()["available"], json!([]));
+        assert_eq!(
+            read()["excluded"],
+            json!([{"id":"codex","name":"Codex","version":"0.179.0","reason":"unknownTarget"}])
+        );
+
+        // An excluded tool cannot be granted, and asks for no consent.
+        let facts = scanned(vec![found_probe("codex", Some("0.180.0"))]);
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 21)).unwrap();
+        let refused = call(
+            &app,
+            "agent_set_host_mode",
+            json!({"revision":0,"enabled":true,"selected":["codex"]}),
+        );
+        assert!(refused.is_err());
+        assert!(consent.asked.lock().unwrap().is_empty());
+        assert_eq!(read()["enabled"], false);
     }
 }
