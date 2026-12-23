@@ -13,8 +13,10 @@ import {
   type SessionSpec,
   type TerminalSession,
 } from "@/ipc/index.ts";
+import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import type { AttachedState, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
 
+import { isLive } from "../workspace/close-tab.ts";
 import { TerminalController } from "./controller.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { TerminalView } from "./TerminalView.tsx";
@@ -512,6 +514,91 @@ describe("a terminal that shows a session already running", () => {
     await print(controller, sessions, "\r\n\x1b]133;C\x07x\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
     // Seven, `make`, `vim`, then this one.
     await vi.waitFor(() => expect(recorded.at(-1)?.mark?.ordinal).toBe(10));
+  });
+
+  it("waits with its session for a host that is out of reach, and goes on", async () => {
+    const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+    let publish: ((link: LinkView) => void) | undefined;
+    const hostLinks: HostLinkClient = {
+      subscribe(_id, status) {
+        publish = status;
+        return () => {};
+      },
+      reconnect,
+      cancel: async () => {},
+      async disable() {},
+    };
+    const spec: SessionSpec = {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+    };
+    const sessions = new LiveSession("$ ");
+    const begin = sessions.begin;
+    // The app started again before the host could be reached.
+    sessions.begin = (events) => {
+      events.onAnswered?.();
+      events.onAway?.(true);
+      begin(events);
+    };
+    const controller = adopt(sessions, { spec, hostLinks, openFresh: () => {} });
+    const view = await render(<TerminalView controller={controller} />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("away"));
+    // It is no lost session: quitting keeps it and closing it would end it.
+    expect(controller.outlivesApp).toBe(true);
+    expect(isLive(controller.status.kind)).toBe(true);
+    expect(controller.inputLocked).toBe(true);
+    const bar = view.getByTestId("cached-terminal");
+    expect(bar.element().textContent).toContain("This session keeps running on its host");
+    expect(view.getByRole("button", { name: "New terminal" }).query()).toBeNull();
+    publish?.({
+      kind: "status",
+      connection: { kind: "unreachable", sinceMs: null, class: "networkOrDns", reason: "no route" },
+      freshness: { kind: "neverRead" },
+      unconfirmed: null,
+    });
+    await view.getByRole("button", { name: "Reconnect host" }).click();
+    expect(reconnect).toHaveBeenCalledOnce();
+
+    sessions.events.onAway?.(false);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(view.getByTestId("cached-terminal").query()).toBeNull();
+    await print(controller, sessions, "back");
+    expect(screen(controller)).toEqual(["$ back"]);
+    controller.type("x");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalledWith("x"));
+    expect(sessions.opened).toEqual([]);
+
+    // Out of reach once more, and then its host says that it is over.
+    sessions.events.onAway?.(true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("away"));
+    sessions.events.onExit(4, false);
+    await vi.waitFor(() => expect(controller.status).toEqual({ kind: "exited", code: 4 }));
+  });
+
+  it("says that a kept session is gone, not that its connection ended it", async () => {
+    const spec: SessionSpec = {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+    };
+    const sessions = new LiveSession("$ ");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      events.onAnswered?.();
+      begin(events);
+    };
+    const controller = adopt(sessions, { spec });
+    const view = await render(<TerminalView controller={controller} />);
+    await painted(controller);
+    sessions.events.onExit(null, true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+    expect(view.getByTestId("cached-terminal").element().textContent).toContain(
+      "can no longer be found on its host",
+    );
+    expect(isLive(controller.status.kind)).toBe(false);
   });
 
   it("takes the size of the view that comes to show it", async () => {

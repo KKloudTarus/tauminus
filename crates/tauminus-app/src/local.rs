@@ -96,6 +96,12 @@ impl LocalShells {
             .map_err(SessionError::Launch)
     }
 
+    /// Where its sessions are.
+    #[must_use]
+    pub fn sessions(&self) -> &SessionManager {
+        &self.sessions
+    }
+
     /// Goes on with the shells from before this run of the app, and lists
     /// those that are over so their tabs can say how they ended. The agents
     /// among them are in `agents` again. Blocks, on a blocking thread of a tokio runtime.

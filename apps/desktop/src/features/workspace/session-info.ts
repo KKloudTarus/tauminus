@@ -49,6 +49,8 @@ export function statusText(status: TerminalStatus): string {
       return status.code === null ? "Ended" : `Ended with code ${status.code}`;
     case "cached":
       return "Cached";
+    case "away":
+      return "Running, host out of reach";
     case "failed":
     default:
       return `Failed: ${status.message}`;

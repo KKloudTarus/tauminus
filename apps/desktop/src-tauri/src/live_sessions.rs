@@ -230,6 +230,8 @@ pub(crate) async fn session_list(
 pub(crate) async fn session_attach(
     sessions: State<'_, Arc<SessionManager>>,
     agents: State<'_, AgentsState>,
+    hosts: State<'_, crate::hosts::Hosts>,
+    links: State<'_, Arc<crate::host_links::SavedLinks>>,
     id: SessionHandle,
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
@@ -237,6 +239,16 @@ pub(crate) async fn session_attach(
     let sink = ChannelSink::new(on_output, on_exit, sessions.page());
     let id = SessionId::from(id);
     let attached = sessions.attach_view(id, sink).await?;
+    // One that is kept on its host needs the way there. It asks nothing: a
+    // host that needs an answer says so in the terminal.
+    if attached.end.is_none()
+        && let Some(host) = attached.meta.saved_host()
+    {
+        // Sent only as it is awaited; what it starts goes on by itself.
+        if let Some(started) = crate::host_links::start_after_open(&hosts, &links, host).await {
+            started.await;
+        }
+    }
     Ok(AttachedSessionView {
         view: attached.view,
         kind: attached.meta.kind.into(),

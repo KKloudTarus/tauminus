@@ -1,23 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Local terminals that go on when the app ends (ADR 0053): what starts them,
-//! and finding them again before the page asks which sessions there are.
+//! Terminals that go on when the app ends (ADR 0053): what starts them, and
+//! finding them again before the page asks which sessions there are.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tauminus_app::agents::AgentSessions;
 use tauminus_app::held::Looks;
+use tauminus_app::held_host::HostShells;
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager};
-use tauminus_domain::hold::Rgb;
+use tauminus_domain::hold::{Rgb, Secret};
 use tauminus_pty::{IntegratedPtyLauncher, NativeShellFinder, ShellIntegration};
 use tokio::sync::watch;
 
 /// The sessions of the app before this one, and whether they were looked for.
 pub(crate) struct Kept {
     shells: Option<Arc<dyn KeptShells>>,
+    /// The same on saved hosts.
+    hosts: OnceLock<HostShells>,
+    key: OwnKey,
     looked: watch::Sender<bool>,
 }
 
@@ -40,6 +44,9 @@ impl Kept {
         if let Some(shells) = &self.shells {
             shells.set_looks(looks);
         }
+        if let Some(hosts) = self.hosts.get() {
+            hosts.set_looks(looks);
+        }
     }
 
     /// Looks for them, off the async workers.
@@ -56,13 +63,17 @@ impl Kept {
                 self.0.looked.send_replace(true);
             }
         }
-        let Some(kept) = self.shells.clone() else {
-            self.looked.send_replace(true);
-            return;
-        };
         let looked = Looked(Arc::clone(self));
-        tauri::async_runtime::spawn_blocking(move || {
-            shells.restore(&*kept, Some((&agents, &*screens)));
+        let (local, hosts) = (self.shells.clone(), self.hosts.get().cloned());
+        tauri::async_runtime::spawn(async move {
+            // Those on hosts first: none of them waits for an answer.
+            if let Some(hosts) = hosts {
+                hosts.restore(shells.sessions()).await;
+            }
+            if let Some(local) = local {
+                let work = move || shells.restore(&*local, Some((&agents, &*screens)));
+                let _ = tauri::async_runtime::spawn_blocking(work).await;
+            }
             drop(looked);
         });
     }
@@ -126,14 +137,80 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     let plain = IntegratedPtyLauncher::new(ShellIntegration::new(
         local_data_dir.join("shell-integration"),
     ));
-    let (launcher, kept) = launchers(app, plain, local_data_dir, home);
+    let key = own_key(local_data_dir);
+    let (launcher, kept) = launchers(app, plain, local_data_dir, home, Arc::clone(&key));
     let shells =
         LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
     let kept = Arc::new(Kept {
         shells: kept,
+        hosts: OnceLock::new(),
+        key,
         looked: watch::Sender::new(false),
     });
     (shells, kept)
+}
+
+/// Gives this user's own key. It may ask the keychain, and blocks.
+type OwnKey = Arc<dyn Fn() -> Result<Secret, String> + Send + Sync>;
+
+/// Reads the key once: the keychain asks about every new build that is not
+/// signed, and each terminal would wait for the answer.
+fn own_key(local_data_dir: &Path) -> OwnKey {
+    let file = local_data_dir.join("holder").join("key");
+    let known = std::sync::Mutex::new(None::<Secret>);
+    Arc::new(move || {
+        let mut known = known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = &*known {
+            return Ok(key.clone());
+        }
+        let key = read_key(&file)?;
+        *known = Some(key.clone());
+        Ok(key)
+    })
+}
+
+#[cfg(not(test))]
+fn read_key(file: &Path) -> Result<Secret, String> {
+    #[cfg(unix)]
+    if cfg!(debug_assertions) {
+        return key_in_file(file).map_err(|error| error.to_string());
+    }
+    let _ = file;
+    key_in_keychain()
+}
+
+/// Tests leave the keychain alone.
+#[cfg(test)]
+fn read_key(_file: &Path) -> Result<Secret, String> {
+    Err("tests keep no sessions".into())
+}
+
+/// Keeps terminals on saved hosts too, before their sessions are looked for.
+pub(crate) fn keep_on_hosts<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    local_data_dir: &Path,
+    saved: Arc<tauminus_app::SshHosts>,
+) {
+    use tauri::Manager as _;
+    let kept = app.state::<Arc<Kept>>();
+    let key = Arc::clone(&kept.key);
+    let folder = local_data_dir.join("holder").join("hosts");
+    let shells = HostShells::new(
+        saved,
+        Arc::new(tauminus_store::HostSessionFiles::new(folder)),
+        Arc::new(move |id| Ok(key()?.of_session(id))),
+        Arc::new(|| Ok(rand::random())),
+    );
+    match shells {
+        Ok(shells) => {
+            app.state::<tauminus_app::SshSessions>()
+                .keep_with(shells.clone());
+            let _ = kept.hosts.set(shells);
+        }
+        Err(error) => tracing::warn!(%error, "terminals on hosts end with the app"),
+    }
 }
 
 type Launchers = (Arc<dyn PtyLauncher>, Option<Arc<dyn KeptShells>>);
@@ -144,6 +221,7 @@ fn launchers<R: tauri::Runtime>(
     plain: IntegratedPtyLauncher,
     local_data_dir: &Path,
     home: Option<&Path>,
+    key: OwnKey,
 ) -> Launchers {
     use tauri::Manager as _;
     let helper = home
@@ -157,20 +235,11 @@ fn launchers<R: tauri::Runtime>(
         return (Arc::new(plain), None);
     };
     let folder = local_data_dir.join("holder");
-    let key = folder.join("key");
     let held = tauminus_pty::held::HeldPtyLauncher::new(
         plain.clone(),
         home,
         Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder)),
-        Arc::new(move || {
-            // The keychain asks about every new build that is not signed, and
-            // each terminal would wait for the answer.
-            if cfg!(debug_assertions) {
-                key_in_file(&key).map_err(|error| error.to_string())
-            } else {
-                key_in_keychain()
-            }
-        }),
+        key,
     );
     match held {
         Ok(held) => {
@@ -191,15 +260,15 @@ fn launchers<R: tauri::Runtime>(
     plain: IntegratedPtyLauncher,
     _local_data_dir: &Path,
     _home: Option<&Path>,
+    _key: OwnKey,
 ) -> Launchers {
     (Arc::new(plain), None)
 }
 
 /// The key from which every held session's secret comes, made on first use.
 /// It is on this device only, and not in what sync carries.
-#[cfg(all(unix, not(test)))]
-fn key_in_keychain() -> Result<tauminus_domain::hold::Secret, String> {
-    use tauminus_domain::hold::Secret;
+#[cfg(not(test))]
+fn key_in_keychain() -> Result<Secret, String> {
     use tauminus_store::KeyStore as _;
     const NAME: &str = "held-sessions";
     let keychain = tauminus_store::OsKeychain::new();
@@ -214,7 +283,7 @@ fn key_in_keychain() -> Result<tauminus_domain::hold::Secret, String> {
 
 /// The same for a debug build, in a file only this user reads.
 #[cfg(unix)]
-fn key_in_file(path: &Path) -> std::io::Result<tauminus_domain::hold::Secret> {
+fn key_in_file(path: &Path) -> std::io::Result<Secret> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut key = zeroize::Zeroizing::new([0; 32]);
@@ -235,7 +304,7 @@ fn key_in_file(path: &Path) -> std::io::Result<tauminus_domain::hold::Secret> {
         }
         Err(error) => return Err(error),
     }
-    Ok(tauminus_domain::hold::Secret::from_bytes(*key))
+    Ok(Secret::from_bytes(*key))
 }
 
 #[cfg(all(unix, test))]

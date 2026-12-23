@@ -396,6 +396,9 @@ impl Pump {
         if self.terminator.outlives() {
             view.sink.send_answered();
         }
+        if self.control.away.load(Ordering::Relaxed) {
+            view.sink.send_away(true);
+        }
         if let Ok(snapshot) = snapshot {
             if !view.sink.send_screen(self.delivered, snapshot) {
                 return Err(SessionError::ViewReplaced);

@@ -45,6 +45,8 @@ pub(crate) enum TerminalFrame {
     Gap,
     /// This view must answer nothing the program asks the terminal.
     Answered,
+    /// The session's host cannot be reached for now, or can be again.
+    Away(bool),
     /// The screen after the first `at` bytes of output.
     Snapshot {
         at: u64,
@@ -70,6 +72,7 @@ impl IpcResponse for TerminalFrame {
             })
             .body(),
             Self::Answered => Ok(InvokeResponseBody::Json(r#"{"answered":true}"#.into())),
+            Self::Away(away) => Ok(InvokeResponseBody::Json(format!(r#"{{"away":{away}}}"#))),
             Self::Gap => Ok(InvokeResponseBody::Json(r#"{"screenGap":true}"#.into())),
         }
     }
@@ -78,7 +81,7 @@ impl IpcResponse for TerminalFrame {
 impl Type for TerminalFrame {
     fn definition(_: &mut specta::Types) -> DataType {
         DataType::Reference(specta_typescript::define(
-            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[] }",
+            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[] }",
         ))
     }
 }
@@ -372,6 +375,10 @@ impl OutputSink for ChannelSink {
 
     fn send_answered(&self) {
         let _ = self.output.send(TerminalFrame::Answered);
+    }
+
+    fn send_away(&self, away: bool) {
+        let _ = self.output.send(TerminalFrame::Away(away));
     }
 
     fn send_gap(&self) {

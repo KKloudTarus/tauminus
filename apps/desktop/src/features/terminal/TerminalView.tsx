@@ -142,24 +142,25 @@ export function TerminalView({
         data-testid="terminal-host"
         {...{ [PRESS_FOCUS_ATTR]: "" }}
       />
-      {screenGap && (status.kind === "running" || status.kind === "cached") && (
-        <p role="alert" className="border-t border-line px-3 py-1 text-sm text-warn">
-          {checkpointUnavailable ? (
-            <>
-              The host could not restore this screen. The session is still running.{" "}
-              <button
-                type="button"
-                className="tm-btn tm-btn-sm"
-                onClick={() => controller.resumeLiveOutput()}
-              >
-                Resume with a blank screen
-              </button>
-            </>
-          ) : (
-            "Screen out of sync. Input is locked until a fresh screen is attached."
-          )}
-        </p>
-      )}
+      {screenGap &&
+        (status.kind === "running" || status.kind === "cached" || status.kind === "away") && (
+          <p role="alert" className="border-t border-line px-3 py-1 text-sm text-warn">
+            {checkpointUnavailable ? (
+              <>
+                The host could not restore this screen. The session is still running.{" "}
+                <button
+                  type="button"
+                  className="tm-btn tm-btn-sm"
+                  onClick={() => controller.resumeLiveOutput()}
+                >
+                  Resume with a blank screen
+                </button>
+              </>
+            ) : (
+              "Screen out of sync. Input is locked until a fresh screen is attached."
+            )}
+          </p>
+        )}
       {!screenGap && status.kind === "running" && control?.local === false && (
         <div
           data-block-obstacle
@@ -200,7 +201,9 @@ export function TerminalView({
           {controller.inputLocked && " Type after the session opens."}
         </output>
       )}
-      {status.kind === "cached" && <CachedPane status={status} controller={controller} />}
+      {(status.kind === "cached" || status.kind === "away") && (
+        <CachedPane status={status} controller={controller} />
+      )}
       {status.kind === "exited" && (
         <output className="block border-t border-line px-3 py-1.5 text-xs text-muted">
           {remote
@@ -561,19 +564,19 @@ function useCurrentDay(): number {
 
 /**
  * A cached screen and its supervised host state (spec 4.6-R6, 4.6-R7): the
- * time it was last known. Its session ended with the connection, so input
- * stays locked.
+ * time it was last known. Its session ended with the connection, or goes on
+ * out of reach. Input stays locked either way.
  */
 function CachedPane({
   status,
   controller,
 }: {
-  status: Extract<TerminalStatus, { kind: "cached" }>;
+  status: WaitingStatus;
   controller: TerminalController;
 }) {
   const removed = status.link?.kind === "removed";
   const connection = connectionOf(status.link);
-  const notice = status.error ?? cachedConnectionText(status.link);
+  const notice = status.error ?? cachedConnectionText(status);
   const canOpen = !removed && connection?.kind !== "disabled";
   const retrying =
     connection?.kind === "connecting" ||
@@ -585,8 +588,10 @@ function CachedPane({
   return (
     <div data-testid="cached-terminal" className={CACHED_BAR}>
       <output className={CACHED_TEXT}>
-        Cached at {observedAt(at, nowMs)}. Input is locked because this session ended with its
-        connection. {notice}
+        {status.kind === "away"
+          ? `Out of reach since ${observedAt(at, nowMs)}. This session keeps running on its host, and input is locked until the host is back.`
+          : `Cached at ${observedAt(at, nowMs)}. Input is locked because this session ${status.kept ? "can no longer be found on its host" : "ended with its connection"}.`}{" "}
+        {notice}
       </output>
       {connection && canOpen && connection.kind !== "connecting" && (
         <button
@@ -606,7 +611,7 @@ function CachedPane({
           Cancel reconnect
         </button>
       )}
-      {controller.openFresh && canOpen && (
+      {status.kind === "cached" && controller.openFresh && canOpen && (
         <button
           type="button"
           className="tm-btn tm-btn-ghost tm-btn-sm"
@@ -629,14 +634,19 @@ const CACHED_BAR =
   "flex flex-wrap items-center gap-x-1 gap-y-1.5 border-t border-line px-3 py-2 text-xs leading-relaxed text-muted";
 const CACHED_TEXT = "min-w-0 basis-full";
 
-function cachedConnectionText(link: Extract<TerminalStatus, { kind: "cached" }>["link"]): string {
+/** A terminal whose host is not connected to it. */
+type WaitingStatus = Extract<TerminalStatus, { kind: "cached" | "away" }>;
+
+function cachedConnectionText(status: WaitingStatus): string {
+  const { kind, link } = status;
   if (link?.kind === "removed") return "The saved host was removed.";
-  if (link?.kind !== "status") return "The previous connection was lost.";
+  if (link?.kind !== "status")
+    return kind === "away" ? "Waiting for the host." : "The previous connection was lost.";
   if (link.connection.kind === "connected") {
     const unconfirmed = unconfirmedText(link);
-    return unconfirmed
-      ? sentence(`Sign-in: ${unconfirmed}`)
-      : "The previous session has not been verified.";
+    if (unconfirmed) return sentence(`Sign-in: ${unconfirmed}`);
+    if (kind === "away") return "The host is connected; looking for the session.";
+    return status.kept ? "" : "The previous session has not been verified.";
   }
   if (link.connection.kind === "disabled") return "This host is disabled.";
   return sentence(connectionDetail(link.connection));

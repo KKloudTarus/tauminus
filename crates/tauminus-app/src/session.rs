@@ -292,6 +292,8 @@ struct SessionControl {
     view_gone: Notify,
     /// Someone sent the session a line.
     line_sent: AtomicBool,
+    /// The session's host cannot be reached for now.
+    away: AtomicBool,
     closed: Notify,
     /// The agent slot of the taps was set: the pump of an agent's session
     /// stops holding its output.
@@ -1717,6 +1719,14 @@ impl Pump {
                 // In order with the output: the screen before it goes first.
                 Some(TerminalEvent::Resized(size)) => self.screen_boundary(size),
                 Some(TerminalEvent::Repaint(paint)) => self.repaint(paint),
+                Some(TerminalEvent::Away(away)) => {
+                    // What came before it is seen before it.
+                    self.flush();
+                    self.control.away.store(away, Ordering::Relaxed);
+                    if let Some(view) = &self.view {
+                        view.sink.send_away(away);
+                    }
+                }
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
                 Some(TerminalEvent::Closed) | None => return self.finish(SessionEnd::default()),

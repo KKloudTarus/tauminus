@@ -35,6 +35,10 @@ const GREETING: Duration = Duration::from_secs(10);
 /// Tries again after this, twice as long each time up to [`SLOWEST`].
 const FIRST_WAIT: Duration = Duration::from_millis(50);
 const SLOWEST: Duration = Duration::from_secs(2);
+/// A broken link can look like a refusal. This many in a row do not.
+const REFUSALS: u32 = 10;
+/// A link that is back sooner is not worth a word.
+const SHORT: Duration = Duration::from_millis(500);
 /// Output given to the session and not taken by it yet, in events.
 const EVENTS: usize = 4;
 /// Events waiting for a place among those. The socket is not read past it.
@@ -52,6 +56,28 @@ pub struct Looks {
     pub background: Option<Rgb>,
     pub cursor: Option<Rgb>,
     pub palette: Vec<Rgb>,
+}
+
+/// What the terminals of this app say about themselves: what xterm.js
+/// answers, so that a program sees the same terminal with and without a
+/// holder.
+#[must_use]
+pub fn profile(looks: &Looks) -> Profile {
+    Profile {
+        primary: vec![1, 2],
+        secondary: vec![0, 276, 0],
+        version: String::new(),
+        foreground: looks.foreground,
+        background: looks.background,
+        cursor: looks.cursor,
+        palette: looks.palette.clone(),
+        modes: vec![
+            1, 6, 7, 8, 9, 12, 25, 45, 47, 66, 67, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016,
+            1047, 1048, 1049, 2004, 2026,
+        ],
+        cell: None,
+        keyboard: false,
+    }
 }
 
 /// A connection to a holder, however it is reached.
@@ -98,6 +124,24 @@ pub trait HolderDial: Send + Sync + 'static {
     /// session has recorded that it was lost.
     fn clear(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
+    }
+
+    /// Called once the holder was told that the end of its program is known.
+    fn over(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// The user ends the session. Called before its holder is told: the
+    /// connection may be dead without anybody knowing, and the app may be gone
+    /// before that shows.
+    fn ending(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// The user ended the session while its holder cannot be reached. True
+    /// when this sees to it later, so nobody has to wait.
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(false))
     }
 
     /// What runs in front of the program `pid`, where that can be read.
@@ -177,40 +221,118 @@ pub async fn attach(
     }
     let details = link.details.as_mut();
     let note = details.map_or_else(Vec::new, |details| std::mem::take(&mut details.note));
+    let (stream, ends) = ends(&dial);
+    let size = attached.size;
+    tokio::spawn(Driver::new(dial, session, ends, link, &attached).run());
+    Ok(HeldTerminal { stream, note, size })
+}
+
+/// Goes on with a session whose holder may be out of reach for now: its
+/// stream says nothing until then, and what is typed waits.
+pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> TerminalStream {
+    let (stream, mut ends) = ends(&dial);
+    tokio::spawn(async move {
+        match connect(&*dial, &session, session.size, None, &mut ends).await {
+            // It never ran, so nothing of it is left to see.
+            Ok((_, attached)) if attached.failure.is_some() => {
+                let _ = ends.events.send(TerminalEvent::Lost).await;
+            }
+            Ok((link, attached)) => {
+                Driver::new(dial, session, ends, link, &attached)
+                    .run()
+                    .await;
+            }
+            Err(stop) => ends.leave(&*dial, VecDeque::new(), &stop).await,
+        }
+    });
+    stream
+}
+
+/// The holder's side of a session's stream.
+struct Ends {
+    events: mpsc::Sender<TerminalEvent>,
+    inputs: mpsc::Receiver<TerminalInput>,
+    ending: watch::Receiver<bool>,
+    program: watch::Sender<u32>,
+    /// The session was told that its holder cannot be reached.
+    away: bool,
+}
+
+impl Ends {
+    /// The user ended the session.
+    fn ended(&self) -> bool {
+        *self.ending.borrow()
+    }
+
+    /// Hands over what is left. False when nobody takes it.
+    async fn flush(&self, waiting: &mut VecDeque<TerminalEvent>) -> bool {
+        while let Some(event) = waiting.pop_front() {
+            if self.events.send(event).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The last word of a session without a holder to talk to.
+    async fn leave(&self, dial: &dyn HolderDial, mut waiting: VecDeque<TerminalEvent>, why: &Stop) {
+        if matches!(why, Stop::Left) {
+            return;
+        }
+        waiting.push_back(if self.ended() {
+            TerminalEvent::Closed
+        } else {
+            TerminalEvent::Lost
+        });
+        let told = self.flush(&mut waiting).await;
+        if matches!(why, Stop::Gone) && (told || self.ended()) {
+            // If the app dies before that, its next start tells.
+            self.events.closed().await;
+            dial.clear().await;
+        }
+    }
+
+    /// Waits before another try. The user may end the session meanwhile.
+    async fn pause(&mut self, wait: Duration) {
+        let ended = self.ended();
+        let ending = async {
+            if ended || self.ending.wait_for(|end| *end).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let left = async {
+            if ended {
+                std::future::pending::<()>().await;
+            }
+            self.events.closed().await;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = ending => {}
+            () = left => {}
+        }
+    }
+}
+
+fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (events, received) = mpsc::channel(EVENTS);
     let (input, inputs) = mpsc::channel(INPUTS);
     let (end, ending) = watch::channel(false);
-    let (program, pid) = watch::channel(attached.pid);
-    let mut driver = Driver {
-        size: session.size,
-        shown: attached.size,
-        session,
-        dial: Arc::clone(&dial),
-        link,
+    let (program, pid) = watch::channel(0);
+    let dial = Arc::clone(dial);
+    let stream = TerminalStream {
+        input,
+        events: received,
+        terminator: Box::new(HeldTerminator { end, pid, dial }),
+    };
+    let ends = Ends {
         events,
-        waiting: VecDeque::new(),
-        inputs: Some(inputs),
-        unwritten: VecDeque::new(),
-        unwritten_bytes: 0,
-        sent: attached.input,
+        inputs,
         ending,
         program,
-        offset: None,
-        bulk: 0,
-        replaying: false,
-        live_from: 0,
+        away: false,
     };
-    driver.begin(&attached);
-    tokio::spawn(driver.run());
-    Ok(HeldTerminal {
-        stream: TerminalStream {
-            input,
-            events: received,
-            terminator: Box::new(HeldTerminator { end, pid, dial }),
-        },
-        note,
-        size: attached.size,
-    })
+    (stream, ends)
 }
 
 impl HeldSession {
@@ -392,15 +514,14 @@ struct Driver {
     session: HeldSession,
     dial: Arc<dyn HolderDial>,
     link: Link,
-    events: mpsc::Sender<TerminalEvent>,
+    ends: Ends,
     waiting: VecDeque<TerminalEvent>,
-    inputs: Option<mpsc::Receiver<TerminalInput>>,
+    /// Nobody will type any more.
+    untyped: bool,
     unwritten: VecDeque<Sent>,
     unwritten_bytes: usize,
     /// The number of the last input.
     sent: u64,
-    ending: watch::Receiver<bool>,
-    program: watch::Sender<u32>,
     /// The size the session wants, and the one its screen has.
     size: Option<TerminalSize>,
     shown: TerminalSize,
@@ -428,6 +549,8 @@ enum Turn {
 enum Stop {
     /// Connect again. As the last word: it does not answer any more.
     Broken,
+    /// The user ended it, and its holder will be told when it can be reached.
+    Later,
     /// Nobody listens to the stream any more. The program goes on.
     Left,
     Exited(Exit),
@@ -435,10 +558,39 @@ enum Stop {
 }
 
 impl Driver {
+    fn new(
+        dial: Arc<dyn HolderDial>,
+        session: HeldSession,
+        ends: Ends,
+        link: Link,
+        attached: &Attached,
+    ) -> Self {
+        let mut driver = Self {
+            size: session.size,
+            shown: attached.size,
+            session,
+            dial,
+            link,
+            ends,
+            waiting: VecDeque::new(),
+            untyped: false,
+            unwritten: VecDeque::new(),
+            unwritten_bytes: 0,
+            sent: attached.input,
+            offset: None,
+            bulk: 0,
+            replaying: false,
+            live_from: 0,
+        };
+        driver.back();
+        driver.begin(attached);
+        driver
+    }
+
     /// Takes a holder's answer to `ATTACH`, or its word that this client
     /// fell too far behind.
     fn begin(&mut self, attached: &Attached) {
-        self.program.send_replace(attached.pid);
+        self.ends.program.send_replace(attached.pid);
         self.replaying = match attached.resume {
             Resume::Exact => {
                 // A session just started has nothing before it.
@@ -466,6 +618,13 @@ impl Driver {
             }
         }
         self.resized(attached.size);
+    }
+
+    /// The holder can be reached again.
+    fn back(&mut self) {
+        if std::mem::take(&mut self.ends.away) {
+            self.waiting.push_back(TerminalEvent::Away(false));
+        }
     }
 
     fn repaint(&mut self, paint: Repaint) {
@@ -503,19 +662,8 @@ impl Driver {
             };
             match last {
                 Stop::Exited(exit) => self.finish(exit).await,
-                Stop::Gone | Stop::Broken => {
-                    let ended = *self.ending.borrow();
-                    let event = if ended {
-                        TerminalEvent::Closed
-                    } else {
-                        TerminalEvent::Lost
-                    };
-                    self.waiting.push_back(event);
-                    if self.flush().await && matches!(last, Stop::Gone) {
-                        // If the app dies before that, its next start tells.
-                        self.events.closed().await;
-                        self.dial.clear().await;
-                    }
+                Stop::Gone | Stop::Broken | Stop::Later => {
+                    self.ends.leave(&*self.dial, self.waiting, &last).await;
                 }
                 Stop::Left => debug!(id = %self.session.id, "left a kept session running"),
             }
@@ -523,32 +671,23 @@ impl Driver {
         }
     }
 
-    /// Hands over what is left. False when nobody takes it.
-    async fn flush(&mut self) -> bool {
-        while let Some(event) = self.waiting.pop_front() {
-            if self.events.send(event).await.is_err() {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Reports the end, and lets the holder go once the session has it.
     async fn finish(&mut self, exit: Exit) {
         let code = exit.code.map(i32::cast_unsigned);
         self.waiting.push_back(TerminalEvent::Exited { code });
-        if !self.flush().await {
+        if !self.ends.flush(&mut self.waiting).await && !self.ends.ended() {
             return;
         }
         // The session drops its end once it has recorded how the program
         // ended. If the app dies before that, the holder still has it.
-        self.events.closed().await;
+        self.ends.events.closed().await;
         self.link.queue(&Frame::ExitAck);
         // Until its goodbye it may not have read it.
         let told = async { while self.link.exchange(true).await.is_ok() {} };
         if timeout(GREETING, told).await.is_err() {
             debug!(id = %self.session.id, "the holder was not told that its end is known");
         }
+        self.dial.over().await;
     }
 
     /// Moves frames both ways until the connection or the session ends.
@@ -571,32 +710,44 @@ impl Driver {
                     }
                 }
             }
-            if *self.ending.borrow() && !killed {
+            let ended = self.ends.ended();
+            if ended && !killed {
                 killed = true;
+                self.dial.ending().await;
                 self.link.queue(&Frame::Kill);
+            }
+            if ended && !self.waiting.is_empty() && self.ends.events.is_closed() {
+                // The holder still has to hear it, and to say how it ended.
+                self.waiting.clear();
+                self.acknowledge();
             }
             let room = self.waiting.len() < WAITING;
             let typing = self.unwritten_bytes < UNWRITTEN && self.link.out.len() < UNWRITTEN;
             let turn = tokio::select! {
                 biased;
-                changed = self.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
-                input = next_input(&mut self.inputs), if typing => Turn::Input(input),
+                changed = self.ends.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
+                input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
-                place = self.events.reserve(), if !self.waiting.is_empty() => {
-                    let Ok(place) = place else { return Stop::Left };
+                place = self.ends.events.reserve(), if !self.waiting.is_empty() => {
+                    let Ok(place) = place else {
+                        if self.ends.ended() {
+                            continue;
+                        }
+                        return Stop::Left;
+                    };
                     if let Some(event) = self.waiting.pop_front() {
                         place.send(event);
                     }
                     Turn::Given
                 }
-                () = self.events.closed(), if self.waiting.is_empty() => return Stop::Left,
+                () = self.ends.events.closed(), if !ended && self.waiting.is_empty() => return Stop::Left,
                 moved = self.link.exchange(room) => Turn::Moved(moved.is_ok()),
             };
             match turn {
                 // Its owner dropped it: nobody will ask any more.
                 Turn::Ending(asked) => killed |= !asked,
                 Turn::Input(Some(input)) => self.type_in(input),
-                Turn::Input(None) => self.inputs = None,
+                Turn::Input(None) => self.untyped = true,
                 Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
                 Turn::Profile(None) => self.session.profile = None,
                 Turn::Given => self.acknowledge(),
@@ -735,51 +886,81 @@ impl Driver {
 
     /// Connects again after a break, and goes on where the output stopped.
     async fn reconnect(&mut self) -> Result<(), Stop> {
-        let until = Instant::now() + self.dial.patience();
-        let mut wait = FIRST_WAIT;
         // What the session was not given yet stays in order before the rest.
-        loop {
-            if self.events.is_closed() {
-                return Err(Stop::Left);
+        let resume = self.offset.filter(|_| !self.replaying);
+        let (link, attached) = connect(
+            &*self.dial,
+            &self.session,
+            self.size,
+            resume,
+            &mut self.ends,
+        )
+        .await?;
+        debug!(id = %self.session.id, resume = ?attached.resume, "connected again");
+        self.link = link;
+        self.bulk = 0;
+        self.back();
+        self.begin(&attached);
+        self.sent = self.sent.max(attached.input);
+        // What it has already counts until it says that the program took it.
+        for sent in std::mem::take(&mut self.unwritten) {
+            if sent.seq > attached.input {
+                self.send_input(&sent);
             }
-            let resume = self.offset.filter(|_| !self.replaying);
-            let opened = timeout(GREETING, async {
-                let mut link = Link::open(&*self.dial, &self.session).await?;
-                link.queue(&Frame::Attach(self.session.ask(self.size, resume)));
-                let attached = link.attached().await?;
-                Ok::<_, HeldError>((link, attached))
-            })
-            .await;
-            match opened {
-                Ok(Ok((link, attached))) => {
-                    debug!(id = %self.session.id, resume = ?attached.resume, "connected again");
-                    self.link = link;
-                    self.bulk = 0;
-                    self.begin(&attached);
-                    self.sent = self.sent.max(attached.input);
-                    // What it has already counts until it says that the
-                    // program took it.
-                    for sent in std::mem::take(&mut self.unwritten) {
-                        if sent.seq > attached.input {
-                            self.send_input(&sent);
-                        }
-                        self.unwritten.push_back(sent);
-                    }
-                    return Ok(());
-                }
-                Ok(Err(HeldError::Dial(DialError::Gone))) => return Err(Stop::Gone),
-                Ok(Err(HeldError::Version)) => return Err(Stop::Broken),
-                // A refusal looks like a connection that broke again, and it
-                // was accepted before.
-                Ok(Err(error)) => debug!(id = %self.session.id, %error, "not connected yet"),
-                Err(_) => debug!(id = %self.session.id, "no answer yet"),
-            }
-            if Instant::now() + wait > until {
-                return Err(Stop::Broken);
-            }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(SLOWEST);
+            self.unwritten.push_back(sent);
         }
+        Ok(())
+    }
+}
+
+/// Tries until a holder answers, there is none, or nobody waits any more.
+async fn connect(
+    dial: &dyn HolderDial,
+    session: &HeldSession,
+    size: Option<TerminalSize>,
+    resume: Option<u64>,
+    ends: &mut Ends,
+) -> Result<(Link, Attached), Stop> {
+    let id = session.id;
+    let began = Instant::now();
+    let until = began + dial.patience();
+    let mut wait = FIRST_WAIT;
+    let mut refusals = 0;
+    loop {
+        if ends.events.is_closed() && !ends.ended() {
+            return Err(Stop::Left);
+        }
+        let opened = timeout(GREETING, async {
+            let mut link = Link::open(dial, session).await?;
+            link.queue(&Frame::Attach(session.ask(size, resume)));
+            let attached = link.attached().await?;
+            Ok::<_, HeldError>((link, attached))
+        })
+        .await;
+        refusals = match &opened {
+            Ok(Err(HeldError::Refused)) => refusals + 1,
+            _ => 0,
+        };
+        match opened {
+            Ok(Ok(opened)) => return Ok(opened),
+            Ok(Err(HeldError::Dial(DialError::Gone))) => return Err(Stop::Gone),
+            Ok(Err(HeldError::Version)) => return Err(Stop::Broken),
+            Ok(Err(error)) => debug!(%id, %error, "not connected yet"),
+            Err(_) => debug!(%id, "no answer yet"),
+        }
+        if ends.ended() && dial.end_later().await {
+            return Err(Stop::Later);
+        }
+        if refusals == REFUSALS || Instant::now() + wait > until {
+            return Err(Stop::Broken);
+        }
+        if !ends.away && began.elapsed() >= SHORT {
+            ends.away = true;
+            // Nobody listening shows at the top of the loop.
+            let _ = ends.events.send(TerminalEvent::Away(true)).await;
+        }
+        ends.pause(wait).await;
+        wait = (wait * 2).min(SLOWEST);
     }
 }
 
@@ -793,13 +974,5 @@ async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) ->
         if let Some(profile) = &*now.borrow_and_update() {
             return Some(profile.clone());
         }
-    }
-}
-
-/// The next input, or never once there will be none.
-async fn next_input(inputs: &mut Option<mpsc::Receiver<TerminalInput>>) -> Option<TerminalInput> {
-    match inputs {
-        Some(inputs) => inputs.recv().await,
-        None => std::future::pending().await,
     }
 }

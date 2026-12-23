@@ -9,6 +9,8 @@
 //! A link that is down says nothing about a session. It is over only when the
 //! helper on the host says so.
 
+mod shells;
+
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,6 +35,11 @@ const PATIENCE: Duration = Duration::from_hours(30 * 24);
 /// Printed after a list that is whole.
 const WHOLE: &str = "tauminus-list-is-whole";
 
+pub use shells::{
+    HostLinks, HostSession, HostSessionStore, HostShells, NewNonce, NoHelper, NotKept,
+    SessionSecret,
+};
+
 /// The host as it can be reached now.
 pub struct Reached {
     /// Open, and authorized by the user before.
@@ -51,7 +58,11 @@ impl std::fmt::Debug for Reached {
 
 /// The way to one host. It never signs in and never asks the user.
 pub trait HostWay: Send + Sync + 'static {
-    fn reach(&self) -> BoxFuture<'_, Result<Reached, String>>;
+    /// A connection that is open, and authorized by the user before.
+    fn link(&self) -> BoxFuture<'_, Result<Arc<dyn SshConnection>, String>>;
+
+    /// The same with the helper there.
+    fn helper(&self) -> BoxFuture<'_, Result<Reached, String>>;
 
     /// Bytes nobody can guess, new at every call.
     fn nonce(&self) -> io::Result<Nonce>;
@@ -82,7 +93,7 @@ impl HostHolders {
     }
 
     async fn run(&self, args: &str) -> Result<Box<dyn Duplex>, String> {
-        let Reached { connection, helper } = self.way.reach().await?;
+        let Reached { connection, helper } = self.way.helper().await?;
         let command = format!("{helper} {args}");
         let pipe = connection.open_pipe(&command).await;
         pipe.map_err(|error| error.to_string())
@@ -163,6 +174,21 @@ impl HostHolders {
         }
     }
 
+    /// Ends the session's program, and its holder with it.
+    async fn stop(&self, id: HeldId) -> Result<(), String> {
+        let work = async {
+            let pipe = self.run(&format!("hold-stop {id} && echo {WHOLE}")).await?;
+            let mut said = Vec::new();
+            let read = pipe.take(LIST).read_to_end(&mut said).await;
+            read.map_err(|error| error.to_string())?;
+            let stopped = String::from_utf8_lossy(&said).contains(WHOLE);
+            stopped.then_some(()).ok_or_else(|| "it did not end".into())
+        };
+        timeout(ANSWER, work)
+            .await
+            .map_err(|_| "the helper did not answer".to_owned())?
+    }
+
     /// The way to one holder. `socket` is where it listens, when known.
     pub fn dial(&self, id: HeldId, socket: Option<String>) -> Arc<HostDial> {
         Arc::new(HostDial {
@@ -192,6 +218,10 @@ impl std::fmt::Debug for HostDial {
 }
 
 impl HostDial {
+    fn id(&self) -> HeldId {
+        self.id
+    }
+
     fn known(&self) -> Option<String> {
         let socket = self.socket.lock();
         socket.unwrap_or_else(PoisonError::into_inner).clone()
@@ -199,7 +229,7 @@ impl HostDial {
 
     /// `None` when the server did not connect to it.
     async fn direct(&self, socket: &str) -> Result<Option<Box<dyn Duplex>>, DialError> {
-        let Reached { connection, .. } = self.holders.way.reach().await.map_err(down)?;
+        let connection = self.holders.way.link().await.map_err(down)?;
         match connection.open_socket(socket).await {
             Ok(stream) => Ok(Some(stream)),
             Err(SocketError::Refused) => Ok(None),

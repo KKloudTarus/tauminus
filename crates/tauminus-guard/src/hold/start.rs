@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Starting a holder. The app runs `hold`, which starts `hold-run` and ends,
-//! so the holder is nobody's child that would need collecting. `hold-run`
-//! leaves the caller's session, reads its [`Launch`] and says on standard
-//! output whether it listens.
+//! Starting a holder. The app runs `hold`, which starts `hold-run`, passes on
+//! its answer and ends, so the holder is nobody's child that would need
+//! collecting. `hold-run` leaves the caller's session, reads its [`Launch`]
+//! and says on standard output whether it listens.
+//!
+//! `hold` stays for the answer because an SSH server closes the input of a
+//! command as soon as that ends, whatever is still on its way.
 
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,11 +30,26 @@ use super::signals::Signals;
 /// The argument that selects [`run`].
 pub(super) const RUN: &str = "hold-run";
 
-/// Starts the holder with this process's standard streams.
+/// Starts the holder with this process's standard input, and passes on what it
+/// says about itself.
 pub(crate) fn launch() -> ExitCode {
     close_inherited();
-    let started = own_program().and_then(|program| start_clean(&program));
-    match started {
+    let answered = own_program()
+        .and_then(|program| start_clean(&program))
+        .and_then(|mut said| {
+            let mut answer = Vec::new();
+            // Ends once the holder leaves its streams, or is gone.
+            let most = 4 + Launched::MAX as u64;
+            said.by_ref().take(most).read_to_end(&mut answer)?;
+            if answer.is_empty() {
+                return Err(io::Error::other("it ended without a word"));
+            }
+            let mut out = io::stdout().lock();
+            // The app is gone if this fails, and the holder ends by itself.
+            let _ = out.write_all(&answer).and_then(|()| out.flush());
+            Ok(())
+        });
+    match answered {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             answer(&Launched::Refused(format!("the holder: {error}")));
@@ -41,8 +60,9 @@ pub(crate) fn launch() -> ExitCode {
 
 /// Starts `hold-run` with every signal as the system has it at first. What a
 /// caller ignores stays ignored across an exec: Ctrl+C would do nothing in
-/// the terminal, and the holder would not hear that its program ended.
-fn start_clean(program: &Path) -> io::Result<()> {
+/// the terminal, and the holder would not hear that its program ended. Gives
+/// what it writes to its standard output.
+fn start_clean(program: &Path) -> io::Result<io::PipeReader> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawn};
     let text = |bytes: &[u8]| CString::new(bytes).map_err(io::Error::other);
     let signals: SigSet = Signal::iterator()
@@ -59,9 +79,11 @@ fn start_clean(program: &Path) -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     let program = text(program.as_os_str().as_bytes())?;
     let args = [program.clone(), text(RUN.as_bytes())?];
-    let actions = PosixSpawnFileActions::init()?;
+    let (said, says) = io::pipe()?;
+    let mut actions = PosixSpawnFileActions::init()?;
+    actions.add_dup2(says.as_raw_fd(), io::stdout().as_raw_fd())?;
     posix_spawn(program.as_c_str(), &actions, &attributes, &args, &env)?;
-    Ok(())
+    Ok(said)
 }
 
 /// Closes what the caller left open. The holder would keep it for as long as

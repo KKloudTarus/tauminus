@@ -611,6 +611,9 @@ pub enum TerminalEvent {
     /// What a held session showed before, for the screen alone: no recording,
     /// trigger or password prompt may see it as new (ADR 0053).
     Repaint(Repaint),
+    /// The host of a held session cannot be reached, or can be again. The
+    /// program goes on there either way.
+    Away(bool),
     /// The remote side reported that the program ended. `code` is `None` when the platform
     /// reports no exit status, for example after a signal. A stream that carries a remote
     /// exit report (an SSH channel) sends this only for a report the server made.
@@ -1229,6 +1232,8 @@ pub trait OutputSink: Send + Sync + 'static {
     /// Something else answers what the program asks the terminal: this view
     /// must send no answer of its own. Comes before anything else.
     fn send_answered(&self) {}
+    /// The session's host cannot be reached for now, or can be again.
+    fn send_away(&self, _away: bool) {}
     /// The view has missed screen changes. The underlying process is still live.
     fn send_gap(&self) {
         self.send_lost();
@@ -1715,7 +1720,9 @@ impl ExecChannelStream {
                     TerminalEvent::Exited { code } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
-                    TerminalEvent::Resized(_) | TerminalEvent::Repaint(_) => continue,
+                    TerminalEvent::Resized(_)
+                    | TerminalEvent::Repaint(_)
+                    | TerminalEvent::Away(_) => continue,
                 };
                 ended |= matches!(event, ExecEvent::Exited { .. } | ExecEvent::Lost);
                 let _ = tx.send(event).await;

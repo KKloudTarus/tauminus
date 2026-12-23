@@ -203,6 +203,8 @@ export interface SessionEvents {
    * must not. Called before any output.
    */
   onAnswered?: () => void;
+  /** The host of a session that goes on there cannot be reached, or can be again. */
+  onAway?: (away: boolean) => void;
   /** A checkpoint: the screen as `at` bytes of output left it. */
   onScreenSnapshot?: (size: GridSize, contents: string, utf8Prefix: number[], at?: number) => void;
   onControl?: (local: boolean, revision: number, size?: GridSize) => void;
@@ -302,6 +304,7 @@ type OutputFrame =
   | GridSize
   | { screenGap: true }
   | { answered: true }
+  | { away: boolean }
   | { screenSnapshot: string; at: number; size: GridSize; utf8Prefix: number[] };
 
 /** Bytes before the output in a frame: the offset of its first byte, little-endian. */
@@ -404,6 +407,7 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
       if (owed) report(owed);
     } else if ("screenGap" in frame) events.onScreenGap?.();
     else if ("answered" in frame) events.onAnswered?.();
+    else if ("away" in frame) events.onAway?.(frame.away);
     else events.onGrid?.(frame);
   };
   output.onmessage = (frame) => pass(() => show(frame));

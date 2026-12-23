@@ -16,15 +16,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::*;
-use tauminus_app::held::{HeldSession, HeldTerminal, attach};
-use tauminus_app::held_host::{HostHolders, HostWay, Reached};
-use tauminus_app::ports::{
-    BoxFuture, KeptState, Repaint, SshConnection, SshConnector as _, TerminalEvent, TerminalInput,
-    TerminalStream,
+use tauminus_app::held::{
+    DialError, Dialled, HeldSession, HeldTerminal, HolderDial, attach, attach_later,
 };
-use tauminus_domain::hold::{HeldId, Launch, Nonce, Profile, Secret};
-use tauminus_domain::{Route, SessionId, SshTarget, TerminalSize};
+use tauminus_app::held_host::{
+    HostHolders, HostLinks, HostSessionStore as _, HostShells, HostWay, NoHelper, NotKept, Reached,
+};
+use tauminus_app::ports::{
+    BoxFuture, ConnectError, HeldNote, KeptState, Repaint, SshConnection, SshConnector as _,
+    TerminalEvent, TerminalInput, TerminalStream,
+};
+use tauminus_app::{SessionConfig, SessionManager};
+use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce, Profile, Secret};
+use tauminus_domain::{
+    HostId, HostPath, OsFamily, Route, SavedHost, SessionId, SessionOptions, SshTarget,
+    TerminalSize,
+};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
+use tauminus_store::HostSessionFiles;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(30);
@@ -97,6 +107,8 @@ impl Host {
             now: tokio::sync::Mutex::default(),
             down: AtomicBool::new(false),
             tries: Mutex::default(),
+            unlinked: AtomicBool::new(false),
+            looks: Mutex::default(),
         })
     }
 
@@ -130,10 +142,14 @@ struct App {
     /// The network is gone.
     down: AtomicBool,
     tries: Mutex<u32>,
+    /// The host has no link but the terminals' own.
+    unlinked: AtomicBool,
+    /// Each look for the helper: whether a terminal's connection was given.
+    looks: Mutex<Vec<bool>>,
 }
 
 impl HostWay for App {
-    fn reach(&self) -> BoxFuture<'_, Result<Reached, String>> {
+    fn link(&self) -> BoxFuture<'_, Result<Arc<dyn SshConnection>, String>> {
         Box::pin(async move {
             *self.tries.lock().unwrap() += 1;
             if self.down.load(Ordering::Relaxed) {
@@ -153,8 +169,14 @@ impl HostWay for App {
                 let made = made.await.map_err(|error| error.to_string())?;
                 now.insert(made).clone()
             };
+            Ok(connection)
+        })
+    }
+
+    fn helper(&self) -> BoxFuture<'_, Result<Reached, String>> {
+        Box::pin(async move {
             Ok(Reached {
-                connection,
+                connection: HostWay::link(self).await?,
                 helper: self.helper.clone(),
             })
         })
@@ -177,28 +199,30 @@ fn session(id: HeldId, size: Option<TerminalSize>) -> HeldSession {
     }
 }
 
+/// The account's shell.
+fn launch(id: HeldId) -> Launch {
+    Launch {
+        session: id,
+        secret: KEY.of_session(id),
+        argv: Vec::new(),
+        arg0: None,
+        cwd: Vec::new(),
+        account: true,
+        env: vec![(b"TERM".to_vec(), b"xterm-256color".to_vec())],
+        size: TerminalSize::default(),
+        folder: Vec::new(),
+        profile: Profile::default(),
+        full_access: false,
+        history: Launch::HISTORY,
+        note: b"mine".to_vec(),
+    }
+}
+
 /// Opens the account's shell as the app would.
 async fn open(app: &Arc<App>) -> (HeldId, HeldTerminal) {
     let id = HeldId::from_bytes(random());
     let holders = HostHolders::new(app.clone());
-    let waiting = holders
-        .start(&Launch {
-            session: id,
-            secret: KEY.of_session(id),
-            argv: Vec::new(),
-            arg0: None,
-            cwd: Vec::new(),
-            account: true,
-            env: vec![(b"TERM".to_vec(), b"xterm-256color".to_vec())],
-            size: TerminalSize::default(),
-            folder: Vec::new(),
-            profile: Profile::default(),
-            full_access: false,
-            history: Launch::HISTORY,
-            note: b"mine".to_vec(),
-        })
-        .await
-        .unwrap();
+    let waiting = holders.start(&launch(id)).await.unwrap();
     let dial = holders.dial(id, Some(waiting.socket));
     let size = Some(TerminalSize::default());
     let held = attach(dial, session(id, size)).await.unwrap();
@@ -235,7 +259,11 @@ impl Screen {
                     ) => {
                         self.text.push_str(&String::from_utf8_lossy(&bytes));
                     }
-                    Some(TerminalEvent::Resized(_) | TerminalEvent::Repaint(_)) => {}
+                    Some(
+                        TerminalEvent::Resized(_)
+                        | TerminalEvent::Repaint(_)
+                        | TerminalEvent::Away(_),
+                    ) => {}
                     last => return last,
                 }
             }
@@ -356,5 +384,388 @@ fn a_dead_holder_on_a_host_is_told_as_lost() {
             }
         };
         tokio::time::timeout(SOON, gone).await.unwrap();
+    });
+}
+
+/// As the app's own dial, which remembers what to end later.
+struct Remembering {
+    dial: Arc<dyn HolderDial>,
+    later: AtomicBool,
+}
+
+impl HolderDial for Remembering {
+    fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+        self.dial.dial()
+    }
+
+    fn patience(&self) -> Duration {
+        self.dial.patience()
+    }
+
+    fn nonce(&self) -> Result<Nonce, DialError> {
+        self.dial.nonce()
+    }
+
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        self.later.store(true, Ordering::Relaxed);
+        Box::pin(std::future::ready(true))
+    }
+}
+
+#[test]
+fn a_session_waits_for_its_host_when_the_app_starts() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let app = host.app();
+        let (id, held) = open(&app).await;
+        let mut screen = Screen::new(held);
+        screen.type_in("kept=yes; echo up\n").await;
+        screen.until("up").await;
+        drop(screen);
+
+        let next = host.app();
+        next.down.store(true, Ordering::Relaxed);
+        let holders = HostHolders::new(next.clone());
+        let stream = attach_later(holders.dial(id, None), session(id, None));
+        let mut screen = Screen {
+            stream,
+            text: String::new(),
+        };
+        screen.type_in("echo \"still $kept\"\n").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // It is told once that the host is away, and then that it is back.
+        assert_eq!(
+            screen.stream.events.try_recv(),
+            Ok(TerminalEvent::Away(true))
+        );
+        assert!(screen.stream.events.try_recv().is_err());
+        next.down.store(false, Ordering::Relaxed);
+        let back = tokio::time::timeout(SOON, screen.stream.events.recv()).await;
+        assert_eq!(back.unwrap(), Some(TerminalEvent::Away(false)));
+        assert!(screen.until("still yes").await.is_none());
+        // The session ends though nobody reads its last words.
+        screen.stream.terminator.terminate();
+        drop(screen);
+        let gone = async {
+            while !host.helper(&["hold-list"]).is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(SOON, gone).await.unwrap();
+    });
+}
+
+#[test]
+fn a_session_closed_without_a_network_is_ended_later() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let app = host.app();
+        let (id, held) = open(&app).await;
+        drop(held);
+        app.down.store(true, Ordering::Relaxed);
+        host.sshd.kill_sessions();
+        let dial = Arc::new(Remembering {
+            dial: HostHolders::new(app.clone()).dial(id, None),
+            later: AtomicBool::new(false),
+        });
+        let mut stream = attach_later(dial.clone(), session(id, None));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!dial.later.load(Ordering::Relaxed));
+        stream.terminator.terminate();
+        let end = async {
+            loop {
+                match stream.events.recv().await {
+                    Some(TerminalEvent::Away(_)) => {}
+                    last => return last,
+                }
+            }
+        };
+        let end = tokio::time::timeout(Duration::from_secs(3), end).await;
+        assert_eq!(end.unwrap(), Some(TerminalEvent::Closed));
+        assert!(dial.later.load(Ordering::Relaxed));
+        assert!(host.helper(&["hold-list"]).contains(&id.to_string()));
+    });
+}
+
+impl HostLinks for App {
+    fn link<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+        HostWay::link(self)
+    }
+
+    fn helper<'a>(
+        &'a self,
+        _: &'a HostId,
+        own: Option<&'a Arc<dyn SshConnection>>,
+    ) -> BoxFuture<'a, Result<String, NoHelper>> {
+        self.looks.lock().unwrap().push(own.is_some());
+        let unlinked = self.unlinked.load(Ordering::Relaxed);
+        let seen = if own.is_none() && unlinked {
+            Err(NoHelper::Unknown)
+        } else if std::path::Path::new(&self.helper).exists() {
+            Ok(self.helper.clone())
+        } else {
+            Err(NoHelper::Absent)
+        };
+        Box::pin(std::future::ready(seen))
+    }
+}
+
+/// One run of the app, whose files are in `host.client`.
+struct Run {
+    app: Arc<App>,
+    shells: HostShells,
+    files: HostSessionFiles,
+    saved: SavedHost,
+}
+
+impl Host {
+    fn run(&self) -> Run {
+        let app = self.app();
+        let folder = self.client.path("hosts");
+        let shells = HostShells::new(
+            app.clone(),
+            Arc::new(HostSessionFiles::new(folder.clone())),
+            Arc::new(|id| Ok(KEY.of_session(id))),
+            Arc::new(|| Ok(random())),
+        );
+        Run {
+            app,
+            shells: shells.unwrap(),
+            files: HostSessionFiles::new(folder),
+            saved: SavedHost {
+                id: HostId::parse("web").unwrap(),
+                identity: None,
+                login: self.sshd.endpoint(),
+            },
+        }
+    }
+}
+
+impl Run {
+    async fn open(
+        &self,
+        id: SessionId,
+        options: &SessionOptions,
+    ) -> Result<TerminalStream, NotKept> {
+        let connection = HostWay::link(&*self.app).await.unwrap();
+        let size = TerminalSize::default();
+        let note = HeldNote::default();
+        (self.shells)
+            .open(id, &self.saved, connection, options, size, &note)
+            .await
+    }
+}
+
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let come = async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let come = tokio::time::timeout(SOON, come).await;
+    come.unwrap_or_else(|_| panic!("{what} did not happen"));
+}
+
+fn screen(stream: TerminalStream) -> Screen {
+    Screen {
+        stream,
+        text: String::new(),
+    }
+}
+
+#[test]
+fn the_app_finds_its_shells_on_a_host_again() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let folder = host.home.join("a b'c");
+        std::fs::create_dir(&folder).unwrap();
+        let options = SessionOptions {
+            folder: Some(HostPath::parse(OsFamily::Posix, folder.to_str().unwrap()).unwrap()),
+            env: vec![tauminus_domain::EnvVar::parse("MINE", "it is").unwrap()],
+            ..SessionOptions::default()
+        };
+        let mut first = screen(run.open(SessionId::new(1), &options).await.unwrap());
+        first.type_in("echo \"$MINE in $PWD\"\n").await;
+        first.until(&format!("it is in {}", folder.display())).await;
+        let mut second = screen(run.open(SessionId::new(2), &options).await.unwrap());
+        second.type_in("exit 4\n").await;
+        let end = second.until("nothing more comes").await;
+        assert!(
+            matches!(end, Some(TerminalEvent::Exited { code: Some(4) })),
+            "{end:?} after {:?}",
+            second.text
+        );
+        drop(second);
+        eventually("forgetting the ended one", || {
+            run.files.load().unwrap().len() == 1
+        })
+        .await;
+        drop((first, run));
+
+        // The host is away when the app starts again.
+        let run = host.run();
+        run.app.down.store(true, Ordering::Relaxed);
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions).await;
+        let shown = sessions.list();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, SessionId::new(1));
+        assert_eq!(shown[0].meta.host, Some(run.saved.clone()));
+        assert!(shown[0].outlives && shown[0].end.is_none());
+
+        // It is closed before the host is back, and ends once it is.
+        sessions.close(SessionId::new(1)).unwrap();
+        eventually("writing down that it ends", || {
+            run.files.load().unwrap().iter().all(|one| one.ending)
+        })
+        .await;
+        assert_ne!(host.helper(&["hold-list"]), "");
+        drop((sessions, run));
+
+        // Even by the next run of the app, which shows it no more.
+        let run = host.run();
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions).await;
+        assert_eq!(sessions.list().len(), 0);
+        eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+/// A server closes the input of a command as soon as that ends, and on a slow
+/// network the launch comes later than the command.
+#[test]
+fn a_launch_may_come_long_after_its_command() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let app = host.app();
+        let connection = HostWay::link(&*app).await.unwrap();
+        let command = format!("{} hold", app.helper);
+        let mut pipe = connection.open_pipe(&command).await.unwrap();
+        let id = HeldId::from_bytes(random());
+        let launch = launch(id).encode();
+        for part in launch.chunks(launch.len() / 3 + 1) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            pipe.write_all(part).await.unwrap();
+            pipe.flush().await.unwrap();
+        }
+        let len = tokio::time::timeout(SOON, pipe.read_u32()).await.unwrap();
+        let mut said = vec![0; usize::try_from(len.unwrap()).unwrap()];
+        pipe.read_exact(&mut said).await.unwrap();
+        let said = Launched::decode(&said).unwrap();
+        assert!(matches!(said, Launched::Ready { .. }), "{said:?}");
+        // Nothing of the holder keeps the command's channel open.
+        let mut more = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(3), pipe.read_to_end(&mut more));
+        assert_eq!(end.await.unwrap().unwrap(), 0);
+    });
+}
+
+/// The connection is dead and nobody knows yet, as the network just went.
+#[test]
+fn a_quit_right_after_the_network_went_still_ends_the_session() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let options = SessionOptions::default();
+        let stream = run.open(SessionId::new(1), &options).await.unwrap();
+        let mut shell = screen(stream);
+        shell.type_in("echo up\n").await;
+        shell.until("up").await;
+        let line: serde_json::Value =
+            serde_json::from_str(host.helper(&["hold-list"]).trim()).unwrap();
+        let holder = i32::try_from(line["record"]["holder"].as_i64().unwrap()).unwrap();
+        let holder = nix::unistd::Pid::from_raw(holder);
+        nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGSTOP).unwrap();
+        shell.stream.terminator.terminate();
+        // The app waits no longer than two seconds for a session to end.
+        let known = async {
+            while !run.files.load().unwrap().iter().all(|one| one.ending) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let known = tokio::time::timeout(Duration::from_secs(1), known).await;
+        run.app.down.store(true, Ordering::Relaxed);
+        host.sshd.kill_sessions();
+        drop((shell, run));
+        nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGCONT).unwrap();
+        known.expect("the wish to end it is written down");
+
+        let run = host.run();
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions).await;
+        assert_eq!(sessions.list().len(), 0);
+        eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+#[test]
+fn what_a_holder_cannot_give_is_left_to_the_app() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let folder = |path: &str| SessionOptions {
+            folder: Some(HostPath::parse(OsFamily::Posix, path).unwrap()),
+            ..SessionOptions::default()
+        };
+        let missing = run
+            .open(SessionId::new(1), &folder("/no/such/folder"))
+            .await;
+        match missing {
+            Err(NotKept::Failed(ConnectError::FolderUnavailable(_))) => {}
+            Err(why) => panic!("it failed for another reason: {why}"),
+            Ok(_) => panic!("a shell opened in another folder"),
+        }
+        let keys = SessionOptions {
+            forward_agent: true,
+            ..SessionOptions::default()
+        };
+        let shell = SessionOptions {
+            shell: Some(("/no/such/shell".into(), Vec::new())),
+            ..SessionOptions::default()
+        };
+        for options in [keys, shell] {
+            let plain = run.open(SessionId::new(2), &options).await;
+            assert!(matches!(plain, Err(NotKept::Plain(_))), "{options:?}");
+        }
+        assert_eq!(run.files.load().unwrap(), []);
+        eventually("nothing staying", || host.helper(&["hold-list"]).is_empty()).await;
+    });
+}
+
+#[test]
+fn a_terminal_looks_for_a_helper_only_where_one_was_seen() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let options = SessionOptions::default();
+        // A host this computer knows nothing of, and which has no link yet.
+        let run = host.run();
+        run.app.unlinked.store(true, Ordering::Relaxed);
+        let plain = run.open(SessionId::new(1), &options).await;
+        assert!(matches!(plain, Err(NotKept::Plain(_))));
+        assert_eq!(*run.app.looks.lock().unwrap(), [false]);
+        // Its link shows the helper, and the next run of the app knows.
+        run.app.unlinked.store(false, Ordering::Relaxed);
+        drop(run.open(SessionId::new(2), &options).await.unwrap());
+        drop(run);
+        let run = host.run();
+        run.app.unlinked.store(true, Ordering::Relaxed);
+        drop(run.open(SessionId::new(3), &options).await.unwrap());
+        assert!(run.app.looks.lock().unwrap()[0]);
+        assert_eq!(run.files.load().unwrap().len(), 2);
+
+        // It was removed from the host.
+        let script = std::fs::read(&host.helper).unwrap();
+        std::fs::remove_file(&host.helper).unwrap();
+        for given in [true, false] {
+            run.app.looks.lock().unwrap().clear();
+            let plain = run.open(SessionId::new(4), &options).await;
+            assert!(matches!(plain, Err(NotKept::Plain(_))));
+            assert_eq!(*run.app.looks.lock().unwrap(), [given]);
+        }
+        std::fs::write(&host.helper, script).unwrap();
+        std::fs::set_permissions(&host.helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     });
 }

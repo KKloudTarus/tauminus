@@ -298,7 +298,16 @@ const ACK_RETRY_MS = 100;
 export type TerminalStatus =
   | { kind: "starting" }
   | { kind: "running" }
-  | { kind: "cached"; since: number; link: LinkView | undefined; error: string | undefined }
+  | {
+      kind: "cached";
+      since: number;
+      link: LinkView | undefined;
+      error: string | undefined;
+      /** It was kept on its host, so it did not end with a connection. */
+      kept?: true;
+    }
+  /** Its program goes on, on a host that cannot be reached for now. */
+  | { kind: "away"; since: number; link: LinkView | undefined; error: string | undefined }
   | { kind: "exited"; code: number | null; lost?: true }
   | {
       kind: "failed";
@@ -536,6 +545,8 @@ export class TerminalController {
   #inflight: Promise<unknown> | undefined;
   #stopLink: (() => void) | undefined;
   #link: LinkView | undefined;
+  /** Since when the host of a session that goes on there is out of reach. */
+  #awaySince: number | undefined;
   #linkError: string | undefined;
 
   readonly #fit = new FitAddon();
@@ -1486,13 +1497,19 @@ export class TerminalController {
   }
 
   #refreshCached(): void {
-    if (this.#disposed || this.#status.kind !== "cached") return;
-    this.#setStatus({ ...this.#status, link: this.#link, error: this.#linkError });
+    const status = this.#status;
+    if (this.#disposed || (status.kind !== "cached" && status.kind !== "away")) return;
+    this.#setStatus({ ...status, link: this.#link, error: this.#linkError });
+  }
+
+  /** Whether the bar about the supervised host shows. */
+  get #waitsForHost(): boolean {
+    return this.#status.kind === "cached" || this.#status.kind === "away";
   }
 
   /** Reconnects the supervised host now. */
   reconnectNow(): void {
-    if (this.#status.kind !== "cached" || !this.#savedLinkHost || !this.#hostLinks) return;
+    if (!this.#waitsForHost || !this.#savedLinkHost || !this.#hostLinks) return;
     void this.#hostLinks
       .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
       .catch((error: unknown) => this.#linkFailed(error));
@@ -1500,7 +1517,7 @@ export class TerminalController {
 
   /** Its program goes on when the app ends, and the next start finds it. */
   get outlivesApp(): boolean {
-    return this.#answered && this.#status.kind === "running";
+    return this.#answered && (this.#status.kind === "running" || this.#status.kind === "away");
   }
 
   /** What this terminal opens: the spec it was made with, or the key of the session it made. */
@@ -1601,7 +1618,7 @@ export class TerminalController {
 
   /** Cancels the supervised host's current reconnect. */
   stopReconnecting(): void {
-    if (this.#status.kind !== "cached" || !this.#savedLinkHost || !this.#hostLinks) return;
+    if (!this.#waitsForHost || !this.#savedLinkHost || !this.#hostLinks) return;
     void this.#hostLinks
       .cancel(this.#savedLinkHost)
       .catch((error: unknown) => this.#linkFailed(error));
@@ -1621,7 +1638,7 @@ export class TerminalController {
       this.#screenGap ||
       this.#desktopControl?.local === false ||
       this.#afterLoss ||
-      this.#status.kind === "cached"
+      this.#waitsForHost
     );
   }
 
@@ -3828,7 +3845,9 @@ export class TerminalController {
 
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view. */
   get keepsProcessOnSwitch(): boolean {
-    return this.#started && ["starting", "running", "cached"].includes(this.getStatus().kind);
+    return (
+      this.#started && ["starting", "running", "cached", "away"].includes(this.getStatus().kind)
+    );
   }
 
   /** Removes the terminal from its host. The session keeps running. */
@@ -3994,6 +4013,7 @@ export class TerminalController {
     this.#sessionParsed = 0;
     this.#finalOutput = undefined;
     this.#exitAfterReplay = undefined;
+    this.#awaySince = undefined;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -4033,6 +4053,9 @@ export class TerminalController {
         },
         onAnswered: () => {
           if (current()) this.#answered = true;
+        },
+        onAway: (away) => {
+          if (current() && !ended) this.#receiveAway(away);
         },
         onAttached: (state) => {
           if (current()) this.#receiveAttached(state);
@@ -4189,7 +4212,7 @@ export class TerminalController {
           this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
-        this.#setStatus({ kind: "running" });
+        this.#setStatus(this.#runningStatus());
         this.#flushAcknowledgements();
         // The grid may have changed while the session was opening.
         this.#resizeSession();
@@ -4253,9 +4276,26 @@ export class TerminalController {
     this.#open();
   }
 
+  /** A session that goes on, as its host can be reached or not. */
+  #runningStatus(): TerminalStatus {
+    return this.#awaySince === undefined
+      ? { kind: "running" }
+      : { kind: "away", since: this.#awaySince, link: this.#link, error: this.#linkError };
+  }
+
+  /** Nothing of the session ends: it stands still until its host is back. */
+  #receiveAway(away: boolean): void {
+    this.#awaySince = away ? (this.#awaySince ?? Date.now()) : undefined;
+    if (away) this.#watchLink();
+    // While it opens, the open reply sets the status.
+    if (this.#status.kind === "running" || this.#status.kind === "away")
+      this.#setStatus(this.#runningStatus());
+  }
+
   /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
-    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[connection lost]\u001b[0m\r\n`);
+    const what = this.#answered && this.#savedLinkHost ? "session" : "connection";
+    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[${what} lost]\u001b[0m\r\n`);
     this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
     this.#closeCompletion();
@@ -4263,7 +4303,13 @@ export class TerminalController {
     const now = Date.now();
     if (this.#savedLinkHost) {
       this.#watchLink();
-      this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
+      this.#setStatus({
+        kind: "cached",
+        since: now,
+        link: this.#link,
+        error: this.#linkError,
+        ...(this.#answered ? { kept: true as const } : {}),
+      });
       return;
     }
     if (this.#spec.kind === "plain-agent" && !this.#agentRequest) {

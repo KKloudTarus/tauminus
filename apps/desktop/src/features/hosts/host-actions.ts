@@ -139,6 +139,7 @@ export class HostActions {
       else if (status.kind === "starting") opening += 1;
       else if (
         status.kind === "cached" ||
+        status.kind === "away" ||
         (status.kind === "exited" && status.lost) ||
         (status.kind === "failed" && status.afterLoss)
       ) {
@@ -223,7 +224,7 @@ export class HostActions {
       if (savedHostId(terminal.spec) !== hostId) return;
       const status = terminal.getStatus();
       if (status.kind === "running") connected = true;
-      if (status.kind === "cached") {
+      if (status.kind === "cached" || status.kind === "away") {
         const connection = connectionOf(status.link);
         if (connection?.kind === "connected") {
           connected = true;

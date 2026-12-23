@@ -779,7 +779,7 @@ pub(super) async fn confirm_task_start(
                                     exited = true;
                                     return Err(std::io::Error::other("The task launcher exited before connecting."));
                                 }
-                                Some(TerminalEvent::Resized(_) | TerminalEvent::Repaint(_)) => continue,
+                                Some(TerminalEvent::Resized(_) | TerminalEvent::Repaint(_) | TerminalEvent::Away(_)) => continue,
                                 Some(TerminalEvent::Closed | TerminalEvent::Lost) => {
                                     return Err(std::io::Error::other("The task terminal closed before connecting."));
                                 }

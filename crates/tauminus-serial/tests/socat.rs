@@ -125,7 +125,8 @@ async fn ended(stream: &mut TerminalStream) -> bool {
                 Some(
                     TerminalEvent::Output(_)
                     | TerminalEvent::Resized(_)
-                    | TerminalEvent::Repaint(_),
+                    | TerminalEvent::Repaint(_)
+                    | TerminalEvent::Away(_),
                 ) => {}
             }
         }

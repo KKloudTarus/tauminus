@@ -105,13 +105,6 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
 
   const kept: KeptTerminal[] = [];
-  /** Whether everything in these panes goes on. */
-  function keeps(tab: Tab, panes: readonly string[]): boolean {
-    const found = panes.flatMap((paneId) => input.keptOf?.(paneId, tab) ?? []);
-    kept.push(...found);
-    return found.length > 0 && found.length === panes.length;
-  }
-
   function countSession(spec: SessionSpec): void {
     // A saved-host agent on a plain PTY holds an SSH channel as a shell does.
     if (spec.kind === "plain-agent" && spec.hostId !== null) {
@@ -135,11 +128,18 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   for (const tab of input.tabs) {
     const panes = paneIds(tab.root);
     const local = tab.host === null && (tab.kind === "terminal" || tab.kind === "agent");
-    if (local && !keeps(tab, panes)) localTabs.add(tab);
+    let stops = false;
     for (const paneId of panes) {
+      const goesOn = input.keptOf?.(paneId, tab);
+      if (goesOn) {
+        kept.push(goesOn);
+        continue;
+      }
+      stops = true;
       const spec = input.specOf(paneId);
       if (spec) countSession(spec);
     }
+    if (local && stops) localTabs.add(tab);
   }
   for (const { tab, terminal } of input.retained ?? []) {
     if (terminal.outlivesApp) {
@@ -150,7 +150,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       (terminal.spec.kind === "plain-agent" && terminal.spec.hostId === null)
     )
       localTabs.add(tab);
-    countSession(terminal.spec);
+    if (!terminal.outlivesApp) countSession(terminal.spec);
   }
 
   const plainSshByHost: PlainSshHostImpact[] = Array.from(plainSshCounts, ([hostId, entry]) => ({

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use portable_pty::CommandBuilder;
 use tauminus_app::held::{
-    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, Looks, attach,
+    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, Looks, attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
 use tauminus_app::ports::{
@@ -44,28 +44,6 @@ const PATIENCE: Duration = Duration::from_secs(5);
 pub type HelperPath = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// Gives this user's own key, from which every session's secret comes.
 pub type OwnKey = Arc<dyn Fn() -> Result<Secret, String> + Send + Sync>;
-
-/// What the terminals of this app say about themselves: what xterm.js
-/// answers, so that a program sees the same terminal with and without a
-/// holder.
-#[must_use]
-pub fn terminal_profile(looks: &Looks) -> Profile {
-    Profile {
-        primary: vec![1, 2],
-        secondary: vec![0, 276, 0],
-        version: String::new(),
-        foreground: looks.foreground,
-        background: looks.background,
-        cursor: looks.cursor,
-        palette: looks.palette.clone(),
-        modes: vec![
-            1, 6, 7, 8, 9, 12, 25, 45, 47, 66, 67, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016,
-            1047, 1048, 1049, 2004, 2026,
-        ],
-        cell: None,
-        keyboard: false,
-    }
-}
 
 /// The folder of the holders, and the helper that keeps it.
 #[derive(Clone)]
@@ -209,8 +187,7 @@ impl HeldPtyLauncher {
             env: argv.env,
             size,
             folder: self.holders.folder.as_os_str().as_bytes().to_vec(),
-            profile: (self.profile.borrow().clone())
-                .unwrap_or_else(|| terminal_profile(&Looks::default())),
+            profile: (self.profile.borrow().clone()).unwrap_or_else(|| profile(&Looks::default())),
             full_access: note.full_access,
             history: Launch::HISTORY,
             note: serde_json::to_vec(note).map_err(|error| not(error.to_string()))?,
@@ -257,11 +234,11 @@ impl PtyLauncher for HeldPtyLauncher {
 
 impl KeptShells for HeldPtyLauncher {
     fn set_looks(&self, looks: &Looks) {
-        let profile = Some(terminal_profile(looks));
+        let new = Some(profile(looks));
         self.profile.send_if_modified(|now| {
-            let new = *now != profile;
-            *now = profile;
-            new
+            let changed = *now != new;
+            *now = new;
+            changed
         });
     }
 

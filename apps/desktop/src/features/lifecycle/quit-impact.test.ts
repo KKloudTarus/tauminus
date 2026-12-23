@@ -70,6 +70,33 @@ describe("plain agents", () => {
     expect(result.plainSshByHost).toEqual([{ hostId: "gpu", hostName: "gpu", count: 1 }]);
   });
 });
+
+describe("terminals a host keeps", () => {
+  it.each([null, "gpu"])(
+    "are kept and not counted among the SSH sessions that end (tab of %s)",
+    (tabHost) => {
+      const there = { paneId: "remote1-pane", title: "db", fullAccess: false };
+      const result = computeQuitImpact({
+        tabs: [agentTab("remote1", tabHost), agentTab("remote2", "gpu")],
+        specOf: () => agent("gpu"),
+        keptOf: (paneId) => (paneId === there.paneId ? there : undefined),
+        retained: [
+          { tab: agentTab("remote3", "gpu"), terminal: { spec: agent("gpu"), outlivesApp: true } },
+        ],
+        hosts: [host],
+        activeForwards: 0,
+        transfers: [],
+      });
+      expect(result.kept).toEqual([
+        there,
+        { paneId: "remote3-pane", title: "Terminal", fullAccess: false },
+      ]);
+      expect(result.plainSshByHost).toEqual([{ hostId: "gpu", hostName: "gpu", count: 1 }]);
+      expect(result.localTabs).toBe(0);
+    },
+  );
+});
+
 const doc = (projectId: string, dirty: boolean) => ({
   projectId,
   projectName: `Project ${projectId}`,

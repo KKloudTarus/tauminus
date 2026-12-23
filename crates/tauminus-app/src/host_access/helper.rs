@@ -66,6 +66,7 @@ use tauminus_domain::agent_journal::{
 use tauminus_domain::agent_launch::is_plain_path;
 use tauminus_domain::{HostRef, OsFamily, family_of_login_dir};
 
+use crate::held_host::{HostLinks, NoHelper};
 use crate::ports::{
     AgentEventSource, BoxFuture, EntryKind, EventSourceError, HelperLocator, JournalStream,
     Located, RemoteMetadata, SshConnection, TerminalEvent, TerminalStream,
@@ -683,7 +684,7 @@ impl JournalStream for SshJournal {
                         Some(
                             TerminalEvent::Output(_)
                             | TerminalEvent::Resized(_)
-                            | TerminalEvent::Repaint(_),
+                            | TerminalEvent::Repaint(_) | TerminalEvent::Away(_),
                         ) => {}
                         // The link dropped, or the helper ended cleanly: the
                         // stream is over, and a reader opens another from its
@@ -740,6 +741,52 @@ impl HelperLocator for SshHosts {
         if let HostRef::Saved(id) = host {
             self.helpers.forget(id);
         }
+    }
+}
+
+impl HostLinks for SshHosts {
+    fn link<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+        Box::pin(async move {
+            let link = self.agent_link(&HostRef::Saved(host.clone())).await;
+            link.map(|link| link.connection)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn helper<'a>(
+        &'a self,
+        host: &'a HostId,
+        own: Option<&'a Arc<dyn SshConnection>>,
+    ) -> BoxFuture<'a, Result<String, NoHelper>> {
+        Box::pin(async move {
+            // The verdict kept for the host's link spares a terminal with a
+            // connection of its own a dozen round trips.
+            let link = self.agent_link(&HostRef::Saved(host.clone())).await;
+            let probe = if let Ok(link) = link {
+                self.look_for_helper(&link).await
+            } else {
+                let connection = own.ok_or(NoHelper::Unknown)?;
+                let link = AgentLink {
+                    task_checkout: None,
+                    host: host.clone(),
+                    connection: Arc::clone(connection),
+                    mode: self.connections.gate(host).mode.subscribe(),
+                    sign_in: None,
+                };
+                tokio::time::timeout(PROBE_TIMEOUT, self.probe_helper(&link))
+                    .await
+                    .unwrap_or(Probe::Failed)
+            };
+            match probe {
+                Probe::Found(found) => Ok(found.path),
+                Probe::Absent => Err(NoHelper::Absent),
+                Probe::Unusable => Err(NoHelper::Unusable),
+                Probe::Inconclusive | Probe::Failed => Err(NoHelper::Unknown),
+            }
+        })
     }
 }
 

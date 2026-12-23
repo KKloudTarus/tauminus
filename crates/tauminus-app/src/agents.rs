@@ -1551,6 +1551,10 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
         self.inner.send_answered();
     }
 
+    fn send_away(&self, away: bool) {
+        self.inner.send_away(away);
+    }
+
     fn send_gap(&self) {
         self.inner.send_gap();
     }
