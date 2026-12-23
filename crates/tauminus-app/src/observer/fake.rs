@@ -492,10 +492,10 @@ pub fn scenarios() -> Vec<Scenario> {
             // Claude Code then runs in the same shell, exits, and OpenCode is
             // recognized at the next read.
             let generation = p.attach(6);
-            p.recognize(6, generation, Some("gemini")).unwrap();
+            p.recognize(6, generation, Some("gemini-cli")).unwrap();
             p.found(6, generation, "claude-code", claude_pid).unwrap();
             assert_eq!(
-                p.recognize(6, generation, Some("gemini")),
+                p.recognize(6, generation, Some("gemini-cli")),
                 Err(Rejected::HasRun)
             );
             let next = p.exited(6, generation, claude_pid).unwrap();

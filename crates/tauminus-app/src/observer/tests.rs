@@ -817,10 +817,10 @@ fn a_badge_shows_only_where_no_run_does() {
     let p = FakeProducer::new();
     let mut stream = p.hub.subscribe();
     let g = p.attach(1);
-    let gemini = CliId::new("gemini").unwrap();
-    p.recognize(1, g, Some("gemini")).unwrap();
+    let gemini = CliId::new("gemini-cli").unwrap();
+    p.recognize(1, g, Some("gemini-cli")).unwrap();
     // The same badge again is no change.
-    p.recognize(1, g, Some("gemini")).unwrap();
+    p.recognize(1, g, Some("gemini-cli")).unwrap();
     assert_eq!(
         changes(&mut stream)
             .into_iter()
@@ -834,7 +834,7 @@ fn a_badge_shows_only_where_no_run_does() {
             }
         )]
     );
-    assert!(p.hub.snapshot().rows.is_empty());
+    assert_eq!(p.hub.snapshot().rows, []);
     assert_eq!(
         p.hub.snapshot().badges,
         [PaneBadge {
@@ -854,7 +854,7 @@ fn a_badge_shows_only_where_no_run_does() {
     );
     assert!(matches!(&got[1].kind, ChangeKind::Upsert(row) if row.id == id));
     assert_eq!(
-        p.recognize(1, g, Some("gemini")),
+        p.recognize(1, g, Some("gemini-cli")),
         Err(Rejected::HasRun),
         "a badge never sits beside a run"
     );
@@ -868,24 +868,24 @@ fn a_badge_shows_only_where_no_run_does() {
     );
     // A badge under an old generation is refused, as a report is.
     assert_eq!(
-        p.recognize(1, g, Some("gemini")),
+        p.recognize(1, g, Some("gemini-cli")),
         Err(Rejected::StaleGeneration)
     );
     // A new generation, a managed takeover, a rebind and the end each drop it.
     let third = p.hub.batch(|b| b.advance(sid(1), next)).unwrap();
-    assert!(p.hub.snapshot().badges.is_empty());
+    assert_eq!(p.hub.snapshot().badges, []);
     p.recognize(1, third, Some("pi")).unwrap();
     p.managed(1);
-    assert!(p.hub.snapshot().badges.is_empty());
+    assert_eq!(p.hub.snapshot().badges, []);
     assert_eq!(p.recognize(1, third, Some("pi")), Err(Rejected::Managed));
     let g2 = p.attach_as(in_pane(2, 9));
     p.recognize(2, g2, Some("hermes")).unwrap();
     let rebound = p.rebind_to(2, in_pane(3, 9)).unwrap();
-    assert!(p.hub.snapshot().badges.is_empty());
+    assert_eq!(p.hub.snapshot().badges, []);
     p.recognize(3, rebound, Some("hermes")).unwrap();
     p.hub.release(sid(3));
     p.hub.release(sid(1));
-    assert!(p.hub.snapshot().badges.is_empty());
+    assert_eq!(p.hub.snapshot().badges, []);
     assert_eq!(p.hub.sizes(), [0; 6]);
 }
 
