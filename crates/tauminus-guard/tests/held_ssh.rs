@@ -906,6 +906,8 @@ fn what_a_holder_cannot_give_is_left_to_the_app() {
         let missing = run
             .open(SessionId::new(1), &folder("/no/such/folder"))
             .await;
+        // That says nothing of other terminals there.
+        assert_eq!(run.shells.outlive(&run.saved.id), None);
         match missing {
             Err(NotKept::Failed(ConnectError::FolderUnavailable(_))) => {}
             Err(why) => panic!("it failed for another reason: {why}"),
@@ -922,6 +924,7 @@ fn what_a_holder_cannot_give_is_left_to_the_app() {
         for options in [keys, shell] {
             let plain = run.open(SessionId::new(2), &options).await;
             assert!(matches!(plain, Err(NotKept::Plain(_))), "{options:?}");
+            assert!(matches!(run.shells.outlive(&run.saved.id), Some(Err(_))));
         }
         assert_eq!(run.files.load().unwrap(), []);
         eventually("nothing staying", || host.helper(&["hold-list"]).is_empty()).await;
@@ -942,6 +945,7 @@ fn a_terminal_looks_for_a_helper_only_where_one_was_seen() {
         // Its link shows the helper, and the next run of the app knows.
         run.app.unlinked.store(false, Ordering::Relaxed);
         drop(run.open(SessionId::new(2), &options).await.unwrap());
+        assert_eq!(run.shells.outlive(&run.saved.id), Some(Ok(())));
         drop(run);
         let run = host.run();
         run.app.unlinked.store(true, Ordering::Relaxed);

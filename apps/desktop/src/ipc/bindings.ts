@@ -102,6 +102,15 @@ export const commands = {
 	 */
 	sessionList: () => typedError<LiveSessionView[], CommandError>(__TAURI_INVOKE("session_list")),
 	/**
+	 *  What the last terminal on `host` showed of it, `null` before the first in
+	 *  this run of the app.
+	 */
+	hostTerminalsOutlive: (host: string) => __TAURI_INVOKE<{
+	outlive: boolean,
+	/**  Why they do not. */
+	reason: string | null,
+} | null>("host_terminals_outlive", { host }),
+	/**
 	 *  Tells the terminals their colours, which a program may ask for while the
 	 *  app is closed.
 	 */
@@ -2739,6 +2748,13 @@ export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: stri
 export type HostOverridesView = {
 	host: string,
 	values: OverrideView[],
+};
+
+/**  Whether terminals on a saved host go on when the app ends. */
+export type HostTerminalsView = {
+	outlive: boolean,
+	/**  Why they do not. */
+	reason: string | null,
 };
 
 /**  How a try of a host went, when it reached the host. */

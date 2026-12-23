@@ -5,7 +5,7 @@
 //! them again is written on this computer before one starts: a host lists
 //! its sessions only once it can be reached, and the tabs are there before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -174,6 +174,15 @@ struct Shared {
     helped: tokio::sync::Mutex<Option<Vec<String>>>,
     /// The sessions that are being ended in the background.
     ending: Mutex<HashSet<HeldId>>,
+    /// What became of the last terminal that each host was asked to keep:
+    /// nothing, or why it could not.
+    kept: Mutex<HashMap<HostId, Option<String>>>,
+}
+
+impl Shared {
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<HostId, Option<String>>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl std::fmt::Debug for HostShells {
@@ -285,6 +294,7 @@ impl HostShells {
             known: Mutex::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
+            kept: Mutex::default(),
         })))
     }
 
@@ -312,9 +322,32 @@ impl HostShells {
         size: TerminalSize,
         note: &HeldNote,
     ) -> Result<TerminalStream, NotKept> {
-        let launch = launch_of(options).map_err(|why| NotKept::Plain(why.into()))?;
-        self.start(id, host, connection, launch, size, note, None)
-            .await
+        let opened = match launch_of(options) {
+            Ok(launch) => {
+                self.start(id, host, connection, launch, size, note, None)
+                    .await
+            }
+            Err(why) => Err(NotKept::Plain(why.into())),
+        };
+        self.remember(&host.id, opened)
+    }
+
+    fn remember<T>(&self, host: &HostId, opened: Result<T, NotKept>) -> Result<T, NotKept> {
+        let said = match &opened {
+            Ok(_) => None,
+            Err(NotKept::Plain(why)) => Some(why.clone()),
+            // No terminal opened at all.
+            Err(NotKept::Failed(_)) => return opened,
+        };
+        self.0.kept().insert(host.clone(), said);
+        opened
+    }
+
+    /// Whether terminals on `host` go on without the app, as far as the last
+    /// one showed: `Err` says why not. `None` before the first.
+    pub fn outlive(&self, host: &HostId) -> Option<Result<(), String>> {
+        let said = self.0.kept().get(host).cloned()?;
+        Some(said.map_or(Ok(()), Err))
     }
 
     /// Opens an agent the same way, if the decision of `fence` holds when its
@@ -334,16 +367,9 @@ impl HostShells {
         note: &HeldNote,
         fence: &AdmissionFence,
     ) -> Result<TerminalStream, NotKept> {
-        self.start(
-            id,
-            host,
-            connection,
-            agent.launch(),
-            size,
-            note,
-            Some(fence),
-        )
-        .await
+        let launch = agent.launch();
+        let opened = self.start(id, host, connection, launch, size, note, Some(fence));
+        self.remember(&host.id, opened.await)
     }
 
     #[expect(clippy::too_many_arguments, reason = "each says another thing")]

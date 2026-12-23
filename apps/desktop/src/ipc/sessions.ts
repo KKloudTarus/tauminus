@@ -19,6 +19,7 @@ import {
   type ForegroundAgentView,
   type ForegroundView,
   type GridSize,
+  type HostTerminalsView,
   type LiveSessionView,
   type LocalShellView,
   type PaneLaunchSpec,
@@ -39,6 +40,7 @@ export type {
   ForegroundAgentView,
   ForegroundView,
   GridSize,
+  HostTerminalsView,
   LiveSessionView,
   LocalShellView,
   PromptKind,
@@ -287,6 +289,8 @@ export interface SessionClient {
   attach?(id: string, events: SessionEvents): Promise<TerminalSession>;
   /** The sessions `attach` takes. */
   list?(): Promise<LiveSessionView[]>;
+  /** Whether terminals on a host go on without the app, `null` while that is not known. */
+  hostTerminals?(host: string): Promise<HostTerminalsView | null>;
   /** Ends a session no view shows. */
   end?(id: string): Promise<void>;
   /** The shells a terminal on This computer may start, the default first. */
@@ -608,6 +612,7 @@ export const tauriSessions: SessionClient = {
     );
   },
   list: () => unwrap(commands.sessionList()),
+  hostTerminals: (host) => commands.hostTerminalsOutlive(host),
   end: (id) => done(commands.sessionClose(id)),
   localShells: () => unwrap(commands.localShells()),
 };

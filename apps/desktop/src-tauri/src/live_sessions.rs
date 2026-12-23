@@ -11,7 +11,7 @@ use specta::Type;
 use tauminus_app::agents::AgentRow;
 use tauminus_app::{SessionEnd, SessionManager, SessionSummary, ShellMark, ShellState};
 use tauminus_domain::shell_marks::Mark;
-use tauminus_domain::{SessionId, SessionKind, TerminalSize};
+use tauminus_domain::{HostId, SessionId, SessionKind, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -86,6 +86,35 @@ pub(crate) struct LiveSessionView {
     end: Option<SessionEndView>,
     /// A view has shown that end, so no tab but its own has to.
     seen: bool,
+}
+
+/// Whether terminals on a saved host go on when the app ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostTerminalsView {
+    outlive: bool,
+    /// Why they do not.
+    reason: Option<String>,
+}
+
+/// What the last terminal on `host` showed of it, `null` before the first in
+/// this run of the app.
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a Tauri command takes its arguments by value"
+)]
+pub(crate) fn host_terminals_outlive(
+    host: String,
+    kept: State<'_, Arc<crate::held::Kept>>,
+) -> Option<HostTerminalsView> {
+    let host = HostId::parse(&host).ok()?;
+    let said = kept.on_hosts()?.outlive(&host)?;
+    Some(HostTerminalsView {
+        outlive: said.is_ok(),
+        reason: said.err(),
+    })
 }
 
 /// One OSC 133 mark from before the checkpoint.

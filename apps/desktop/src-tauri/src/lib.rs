@@ -112,6 +112,7 @@ macro_rules! registered_commands {
             commands::session_recover_screen,
             live_sessions::session_attach,
             live_sessions::session_list,
+            live_sessions::host_terminals_outlive,
             held::terminal_looks,
             commands::session_take_control,
             commands::session_acknowledge,
