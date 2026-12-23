@@ -32,8 +32,9 @@ pub(super) static EVIDENCE: Evidence = Evidence {
     product: AgentProduct::Cline,
     presence: Some(Presence {
         one_shot: OneShot {
-            // `-p` is plan mode and `-v` verbose. A positional prompt is left
-            // interactive: its help does not say it exits.
+            // `-p` is plan mode and `-v` verbose. A positional prompt runs in
+            // yolo mode without the TUI, which only `-i` (`--tui`) opens
+            // (`cline --help` on 3.0.77).
             source: "`cline --help` on 3.0.77",
             flags: &["-h", "--help", "-V", "--version", "--update", "--kanban", "--acp"],
             commands: &[
@@ -54,7 +55,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "kanban",
             ],
             values: &[],
-            prompt: Prompt::Interactive,
+            prompt: Prompt::OneShotUnless(&["-i", "--tui"]),
         },
         signer: None,
         node: NodeRole::Launcher,
@@ -133,6 +134,24 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                     other(1, CLINE, "auth"),
                 ],
                 Expect::Other,
+            ),
+            // A positional prompt runs once without the TUI; with `-i` it
+            // opens the session.
+            case(
+                Check::LongOneShot,
+                &[
+                    other(0, NODE, r"C:\Users\me\AppData\Roaming\npm/node_modules/cline/bin/cline"),
+                    other(1, CLINE, r#""summarize the diff""#),
+                ],
+                Expect::Other,
+            ),
+            case(
+                Check::InteractiveEntry,
+                &[
+                    other(0, NODE, r"C:\Users\me\AppData\Roaming\npm/node_modules/cline/bin/cline"),
+                    other(1, CLINE, r#"-i "summarize the diff""#),
+                ],
+                Expect::Run(2),
             ),
             case(
                 Check::LongOneShot,

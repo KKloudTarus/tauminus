@@ -48,6 +48,7 @@ fn drain(queues: &mut FeedQueues) -> Vec<Result<Evidence, bool>> {
         out.push(match item {
             Observed::Evidence { evidence, .. } => Ok(evidence),
             Observed::Resync { interactive, .. } => Err(interactive),
+            Observed::Status { .. } => continue,
         });
     }
     out
@@ -306,5 +307,34 @@ fn recorded_clis_show_fresh_mode_edges() {
         assert!(found.contains(&Ok(FRESH)), "{name}: {found:?}");
         assert!(!found.contains(&Ok(INHERITED)), "{name}: {found:?}");
         assert!(!found.iter().any(Result::is_err), "{name}: no resync");
+    }
+}
+
+#[test]
+fn only_root_status_reports_go_on_and_without_their_text() {
+    use tauminus_domain::osc_status::StatusState;
+
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    let bytes: &[u8] = b"\x1b]7501;?\x07\
+        \x1b]7501;state=working:app=codex:id=worker.1\x1b\\\
+        \x1b]9;Approve?\x07\x07\
+        \x1b]7501;state=blocked:kind=question:app=codex\x1b\\";
+    // Whole and a byte at a time.
+    for chunk in [bytes.len(), 1] {
+        for part in bytes.chunks(chunk) {
+            pane.output(part);
+        }
+        let mut reports = Vec::new();
+        while let Ok(item) = queues.evidence.try_recv() {
+            if let Observed::Status { report, .. } = item {
+                reports.push(report);
+            }
+        }
+        assert_eq!(reports.len(), 1, "{chunk}-byte chunks");
+        assert_eq!(reports[0].state, StatusState::Blocked);
+        assert_eq!(reports[0].app.as_deref(), Some("codex"));
+        assert_eq!(reports[0].id, None);
+        assert_eq!(reports[0].question, None, "no text is kept");
     }
 }

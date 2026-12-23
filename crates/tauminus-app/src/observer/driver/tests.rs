@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 
+use tauminus_domain::agent_status::Activity;
+
 use super::Driver;
 use crate::observer::fake::{FakeProbe, identity};
 use crate::observer::feed::{Feed, PaneFeed};
@@ -80,6 +82,16 @@ impl World {
     fn end(&self, session: u64) {
         self.feed()
             .ended(SessionId::new(session), SessionKind::Local);
+    }
+
+    /// The activity the pane's run shows.
+    fn activity(&self, session: u64) -> Option<Activity> {
+        self.hub
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session == SessionId::new(session))
+            .map(|row| row.status.activity)
     }
 
     /// The CLI the pane shows.
@@ -230,4 +242,29 @@ async fn the_task_ends_with_the_feed_and_drops_every_wait() {
     drop(pane);
     (&mut world.task).await.unwrap();
     assert_eq!(world.probe.waits(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bound_runs_status_reports_set_its_activity() {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    // Before the run is found: refused, as the hub would.
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    // Another product's report, or a child's, changes nothing.
+    pane.output(b"\x1b]7501;state=working:app=claude-code\x1b\\");
+    pane.output(b"\x1b]7501;state=working:app=codex:id=w\x1b\\");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    // The release at its exit makes it unknown again.
+    pane.output(b"\x1b]7501;state=clear\x1b\\");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
 }

@@ -15,6 +15,12 @@
 //! mode switches ([`ModeScanner`]), and a write is only looked at for a
 //! line end.
 //!
+//! A third scanner ([`OscScanner`]) finds OSC 7501 status reports. Only
+//! the root record's go on, without any question text: the observer hands
+//! them to the pane's bound run, which refuses one that is not its
+//! product's (ADR 0051, #1049). Queries, child records, notifications and
+//! BEL are not evidence of an observed run's activity and go nowhere.
+//!
 //! What it finds goes out as [`Observed`] items on one bounded queue
 //! ([`EVIDENCE_QUEUE`]), with `try_send`: the pump and the writers never
 //! wait for the observer. A full queue loses the item and every later one
@@ -52,6 +58,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
+use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 use tokio::sync::mpsc;
@@ -81,7 +88,7 @@ pub enum Lifecycle {
 }
 
 /// What a session's output or input showed, for the observer's task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed {
     Evidence {
         session: SessionId,
@@ -96,12 +103,20 @@ pub enum Observed {
         interactive: bool,
         at: Instant,
     },
+    /// An OSC 7501 report of the root record, with no question text.
+    Status {
+        session: SessionId,
+        report: StatusReport,
+        at: Instant,
+    },
 }
 
 impl Observed {
     pub const fn session(&self) -> SessionId {
         match self {
-            Self::Evidence { session, .. } | Self::Resync { session, .. } => *session,
+            Self::Evidence { session, .. }
+            | Self::Resync { session, .. }
+            | Self::Status { session, .. } => *session,
         }
     }
 }
@@ -207,6 +222,7 @@ pub struct PaneFeed {
 struct PaneState {
     marks: MarkScanner,
     switches: ModeScanner,
+    reports: OscScanner,
     /// Every mode on, as the output set them.
     modes: Modes,
     /// The modes switched on since the running command started; none at
@@ -226,6 +242,7 @@ impl Default for PaneState {
         Self {
             marks: MarkScanner::new(),
             switches: ModeScanner::new(),
+            reports: OscScanner::new(),
             modes: Modes::default(),
             fresh: Modes::default(),
             at_prompt: true,
@@ -245,7 +262,8 @@ impl PaneFeed {
         state.found_switches.clear();
         let _ = state.marks.scan(bytes, &mut state.found_marks);
         state.switches.scan(bytes, &mut state.found_switches);
-        if state.found_marks.is_empty() && state.found_switches.is_empty() {
+        let reports = state.reports.feed(bytes);
+        if state.found_marks.is_empty() && state.found_switches.is_empty() && reports.is_empty() {
             return;
         }
         let at = Instant::now();
@@ -278,6 +296,20 @@ impl PaneFeed {
         }
         state.found_marks = marks;
         state.found_switches = switches;
+        for signal in reports {
+            if let OscSignal::Status(mut report) = signal
+                && report.id.is_none()
+            {
+                // No text is kept.
+                report.question = None;
+                let item = Observed::Status {
+                    session: self.session,
+                    report,
+                    at,
+                };
+                self.queue(state, item, at);
+            }
+        }
     }
 
     /// The session accepted a write that [`submits`]: typed, sent as bytes
@@ -322,6 +354,32 @@ impl PaneFeed {
     }
 
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {
+        // The resync stands for the evidence it replaced, this item
+        // included: the running command's modes are what it reports.
+        let edge = matches!(evidence, Evidence::ModeEdge { .. });
+        let item = Observed::Evidence {
+            session: self.session,
+            evidence,
+            at,
+        };
+        if self.resynced(state, at) && edge {
+            return;
+        }
+        if !state.lost && !self.offer(item) {
+            state.lost = true;
+        }
+    }
+
+    fn queue(&self, state: &mut PaneState, item: Observed, at: Instant) {
+        self.resynced(state, at);
+        if !state.lost && !self.offer(item) {
+            state.lost = true;
+        }
+    }
+
+    /// Sends the resync a lost item owes, when there is room. Whether it
+    /// was sent now; `state.lost` stays set when it could not be.
+    fn resynced(&self, state: &mut PaneState, at: Instant) -> bool {
         if state.lost {
             let resync = Observed::Resync {
                 session: self.session,
@@ -329,23 +387,12 @@ impl PaneFeed {
                 at,
             };
             if !self.offer(resync) {
-                return;
+                return false;
             }
             state.lost = false;
-            // The resync stands for the evidence it replaced, this item
-            // included: the running command's modes are what it reports.
-            if matches!(evidence, Evidence::ModeEdge { .. }) {
-                return;
-            }
+            return true;
         }
-        let item = Observed::Evidence {
-            session: self.session,
-            evidence,
-            at,
-        };
-        if !self.offer(item) {
-            state.lost = true;
-        }
+        false
     }
 
     /// Whether the item was queued, or needs no queue: an observer that is

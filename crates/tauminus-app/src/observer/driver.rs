@@ -23,6 +23,12 @@
 //! Times are milliseconds since the task started, as the tracker takes
 //! them; evidence keeps the time the session path saw it.
 //!
+//! An OSC 7501 report goes to the pane's bound run, under the generation
+//! and process the tracker bound it with, numbered in the order the task
+//! takes them. A report with no bound run is dropped, as the hub would
+//! refuse it: a run's activity starts from the first report after it was
+//! found (ADR 0051).
+//!
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauminus_domain::SessionId;
+use tauminus_domain::agent_status::{HostTime, Stamp};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -52,6 +59,8 @@ pub struct Driver {
     epoch: Instant,
     watches: HashMap<SessionId, Watch>,
     exits: Arc<Notify>,
+    /// The last status report's number.
+    reports: u64,
 }
 
 impl std::fmt::Debug for Driver {
@@ -88,6 +97,7 @@ impl Driver {
             epoch: Instant::now(),
             watches: HashMap::new(),
             exits: Arc::new(Notify::new()),
+            reports: 0,
         }
     }
 
@@ -191,6 +201,24 @@ impl Driver {
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive }, at);
+            }
+            Observed::Status {
+                session,
+                report,
+                at,
+            } => {
+                let Some((generation, process)) = self.tracker.bound(session) else {
+                    return;
+                };
+                self.reports += 1;
+                let stamp = Stamp {
+                    seq: self.reports,
+                    at: HostTime(self.ms(at)),
+                };
+                // A refused report changes nothing.
+                let _ = self.hub.batch(|batch| {
+                    batch.status_report(session, generation, process, &report, stamp)
+                });
             }
         }
     }

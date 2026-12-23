@@ -393,12 +393,17 @@ fn the_view_holds_a_bounded_number_of_subscriptions() {
     observed.clear_streams();
 }
 
-/// The production switch keeps every pane on the foreground path: nothing
-/// is claimed, every snapshot is empty and the stream stays silent.
+/// The switch is on in production.
+#[test]
+fn the_production_switch_is_passive() {
+    assert_eq!(OBSERVER_MODE, ObserverMode::Passive);
+}
+
+/// The switch off keeps every pane on the foreground path: nothing is
+/// claimed, every snapshot is empty and the stream stays silent.
 #[test]
 fn the_legacy_switch_observes_nothing() {
-    assert_eq!(OBSERVER_MODE, ObserverMode::Legacy);
-    let hub = Arc::new(ObservationHub::new(OBSERVER_MODE));
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Legacy));
     let observed = ObservedAgents::new(hub.clone());
     let (send, received) = mpsc::channel();
     observed

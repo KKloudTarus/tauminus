@@ -29,9 +29,9 @@
 //! The composition root decides the hub's mode once ([`OBSERVER_MODE`]).
 //! With [`ObserverMode::Passive`], [`start_observer`] starts the producer
 //! on this machine's probe (#1045, #1046): local panes are claimed as they
-//! attach and fed to its task. It stays [`ObserverMode::Legacy`] until the
-//! producer is measured on real panes (#1050): every pane keeps the
-//! foreground path, every snapshot is empty and no change is ever sent.
+//! attach and fed to its task. With [`ObserverMode::Legacy`] every pane
+//! keeps the foreground path, every snapshot is empty and no change is ever
+//! sent.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,8 +56,10 @@ use crate::agents::{ActivityView, EvidenceSourceView, InputKindView, TurnResultV
 use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
 /// The observer's composition switch (ADR 0051): a constant, never a
-/// setting. Legacy until the producer is measured on real panes (#1050).
-pub(crate) const OBSERVER_MODE: ObserverMode = ObserverMode::Legacy;
+/// setting. Passive since the producer was measured on real panes on
+/// Windows and Linux (#1050, #1051). A host whose probe is unsupported, as
+/// macOS still is (#1052), claims its panes for the legacy path.
+pub(crate) const OBSERVER_MODE: ObserverMode = ObserverMode::Passive;
 
 /// Starts the producer on this machine's probe when the switch is on:
 /// local sessions attached from now on are claimed and observed. With it

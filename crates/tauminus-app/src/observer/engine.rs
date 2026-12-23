@@ -702,6 +702,14 @@ impl RunTracker {
         }
     }
 
+    /// The pane's bound run, stale or not, and the generation it is bound
+    /// under: what a status report from the pane's output is checked
+    /// against.
+    pub fn bound(&self, session: SessionId) -> Option<(RunGeneration, ProcessIdentity)> {
+        let pane = self.panes.get(&session)?;
+        pane.bound.map(|(process, _)| (pane.generation, process))
+    }
+
     /// When the next read falls due, for the caller's timer.
     pub fn next_due(&self) -> Option<u64> {
         self.panes
