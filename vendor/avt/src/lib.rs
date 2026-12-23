@@ -51,7 +51,7 @@ pub use input::{AsInput, Input, IntoInputs};
 pub use line::Line;
 pub use observer::{Observation, Observer};
 pub use operation::{IntoOperations, Operation};
-pub use parser::Parser;
+pub use parser::{Param, Parser, Sequence};
 pub use pen::Pen;
 
 include!("unicode11_delta.rs");
@@ -171,7 +171,13 @@ impl Terminal {
     }
 
     fn feed_char<O: Observer>(&mut self, ch: char, observer: &mut O) {
-        if let Some(function) = self.parser.feed(ch) {
+        let function = self.parser.feed(ch);
+
+        if let Some(sequence) = self.parser.finished() {
+            observer.sequence(self.engine.cursor(), &sequence);
+        }
+
+        if let Some(function) = function {
             self.apply(Operation::Function(function), observer);
         }
     }
