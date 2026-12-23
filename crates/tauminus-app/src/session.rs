@@ -142,9 +142,15 @@ pub(crate) const AGENT_TAP_WAIT: Duration = Duration::from_secs(5);
 pub struct SessionSlot {
     _permit: OwnedSemaphorePermit,
     size: TerminalSize,
+    id: SessionId,
 }
 
 impl SessionSlot {
+    /// The id the session of this slot gets.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
     /// Records the dimensions used when starting this stream.
     #[must_use]
     pub fn with_size(mut self, size: TerminalSize) -> Self {
@@ -576,11 +582,20 @@ impl SessionManager {
     }
 
     pub fn reserve(&self) -> Result<SessionSlot, SessionError> {
+        self.reserve_as(new_id())
+    }
+
+    /// The same for a session from before this run of the app.
+    ///
+    /// # Errors
+    /// As [`reserve`](Self::reserve).
+    pub fn reserve_as(&self, id: SessionId) -> Result<SessionSlot, SessionError> {
         Arc::clone(&self.slots)
             .try_acquire_owned()
             .map(|permit| SessionSlot {
                 _permit: permit,
                 size: TerminalSize::default(),
+                id,
             })
             .map_err(|_| SessionError::LimitReached {
                 max: self.config.max_sessions,
@@ -601,15 +616,54 @@ impl SessionManager {
         sink: impl OutputSink,
         meta: SessionMeta,
     ) -> SessionId {
+        let follower = sink.follower();
+        self.run(slot, stream, Some(Box::new(sink)), meta, follower)
+    }
+
+    /// Goes on with a session from before this run of the app, with no view
+    /// yet: [`attach_view`](Self::attach_view) shows it.
+    ///
+    /// Must be called inside a tokio runtime, as [`attach`](Self::attach).
+    pub fn attach_kept(
+        &self,
+        slot: SessionSlot,
+        stream: TerminalStream,
+        meta: SessionMeta,
+        follower: Option<Arc<dyn crate::ports::StreamFollower>>,
+    ) -> SessionId {
+        self.run(slot, stream, None, meta, follower)
+    }
+
+    /// Lists a session from before this run that is over, with `words` in
+    /// place of the last screen nobody has.
+    pub fn keep_ended(&self, slot: SessionSlot, meta: SessionMeta, words: &str, end: SessionEnd) {
+        let id = slot.id;
+        let mut screen = screen::ScreenHistory::new(slot.size);
+        screen.output(words.as_bytes());
+        lock(&self.ended).keep(id, screen, 0, meta, end, Some(slot));
+    }
+
+    fn run(
+        &self,
+        slot: SessionSlot,
+        stream: TerminalStream,
+        sink: Option<Box<dyn OutputSink>>,
+        meta: SessionMeta,
+        follower: Option<Arc<dyn crate::ports::StreamFollower>>,
+    ) -> SessionId {
         let TerminalStream {
             input,
             events,
             terminator,
         } = stream;
-        let id = new_id();
-        let page = sink.page();
-        let follower = sink.follower();
+        let id = slot.id;
+        let page = sink.as_ref().and_then(|sink| sink.page());
+        // A kept one has its screen to paint, whatever its agent's tap does.
+        let kept = sink.is_none();
         let terminator: Arc<dyn Terminator> = Arc::from(terminator);
+        if let Some(sink) = sink.as_ref().filter(|_| terminator.outlives()) {
+            sink.send_answered();
+        }
         let agent = meta.agent;
         let control = Arc::new(SessionControl {
             screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
@@ -659,9 +713,9 @@ impl SessionManager {
             id,
             meta,
             events,
-            view: Some(View {
+            view: sink.map(|sink| View {
                 number: FIRST_VIEW,
-                sink: Box::new(sink),
+                sink,
             }),
             delivered: 0,
             desktop_pending: Vec::new(),
@@ -677,7 +731,7 @@ impl SessionManager {
             last_flush: None,
             closing: false,
             transfer,
-            awaiting_tap: agent,
+            awaiting_tap: agent && !kept,
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1071,6 +1125,27 @@ impl SessionManager {
         }
     }
 
+    /// Ends every session that would go on without the app, and waits as
+    /// [`close_and_wait`](Self::close_and_wait) does, for all of them at once.
+    pub async fn close_outliving(&self) {
+        let ending: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            let outlives =
+                |entry: &&SessionEntry| entry.terminator.upgrade().is_some_and(|t| t.outlives());
+            let controls = sessions.values().filter(outlives);
+            controls.map(|entry| Arc::clone(&entry.control)).collect()
+        };
+        for control in &ending {
+            control.closed.notify_one();
+        }
+        let ended = async {
+            for control in &ending {
+                control.released().await;
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
+    }
+
     /// Ends the session and waits until its pump has ended and its permit is
     /// back, so a replacement that reserves next cannot meet the limit
     /// because the old session is still winding down. Waits at most
@@ -1087,16 +1162,7 @@ impl SessionManager {
         let Some(control) = running else {
             return Ok(());
         };
-        let released = async {
-            loop {
-                let woken = control.released_wake.notified();
-                if control.released.load(Ordering::Acquire) {
-                    return;
-                }
-                woken.await;
-            }
-        };
-        let _ = tokio::time::timeout(RELEASE_WAIT, released).await;
+        let _ = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
         Ok(())
     }
 
@@ -1219,6 +1285,17 @@ impl SessionManager {
 }
 
 impl SessionControl {
+    /// Waits until the session's pump ended and its permit is back.
+    async fn released(&self) {
+        loop {
+            let woken = self.released_wake.notified();
+            if self.released.load(Ordering::Acquire) {
+                return;
+            }
+            woken.await;
+        }
+    }
+
     fn notify_resize(&self, size: TerminalSize) {
         let taps = lock(&self.tap.0).all();
         for tap in taps.into_iter().flatten() {

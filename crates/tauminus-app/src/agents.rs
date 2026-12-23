@@ -62,6 +62,7 @@
 //! The list streams as changes: a subscriber gets every row once, then one
 //! change per update.
 
+mod kept;
 #[cfg(test)]
 mod tests;
 
@@ -786,6 +787,28 @@ impl AgentSessions {
         conversation: Option<AgentRef>,
         launch_mode: Option<AgentMode>,
     ) -> Result<SessionKey, AgentError> {
+        self.record(
+            key,
+            token,
+            request.cli,
+            AgentState::launched,
+            launch_mode,
+            request.project,
+            conversation,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the parts of one new record")]
+    fn record(
+        &self,
+        key: SessionKey,
+        token: LaunchToken,
+        cli: AgentCli,
+        state: fn(HostTime) -> AgentState,
+        launch_mode: Option<AgentMode>,
+        project: Option<ProjectId>,
+        conversation: Option<AgentRef>,
+    ) -> Result<SessionKey, AgentError> {
         let mut book = self.book();
         if book.records.contains_key(&key) || book.by_agent.contains_key(&token) {
             return Err(AgentError::Duplicate);
@@ -795,10 +818,10 @@ impl AgentSessions {
         book.made += 1;
         let record = Record {
             agent: Some(token),
-            cli: Some(request.cli),
+            cli: Some(cli),
             launch_mode,
-            project: request.project,
-            state: AgentState::launched(at),
+            project,
+            state: state(at),
             attached: None,
             seen_serial: [0; 2],
             question: None,
@@ -1424,17 +1447,17 @@ impl AgentSessions {
     /// the end pass through, and the end detaches the record. The handle is
     /// where the stream's id goes once the session is attached.
     pub fn sink<S: OutputSink>(self: &Arc<Self>, inner: S) -> (StreamSink<S>, Arc<StreamHandle>) {
+        let (follower, handle) = self.follow();
+        (StreamSink { inner, follower }, handle)
+    }
+
+    fn follow(self: &Arc<Self>) -> (Arc<StreamEnd>, Arc<StreamHandle>) {
         let handle = Arc::new(StreamHandle::default());
-        (
-            StreamSink {
-                inner,
-                follower: Arc::new(StreamEnd {
-                    sessions: Arc::downgrade(self),
-                    handle: Arc::clone(&handle),
-                }),
-            },
-            handle,
-        )
+        let follower = Arc::new(StreamEnd {
+            sessions: Arc::downgrade(self),
+            handle: Arc::clone(&handle),
+        });
+        (follower, handle)
     }
 
     /// Every row now.
@@ -1522,6 +1545,10 @@ impl crate::ports::StreamFollower for StreamEnd {
 impl<S: OutputSink> OutputSink for StreamSink<S> {
     fn send_screen(&self, at: u64, snapshot: crate::ScreenSnapshot) -> bool {
         self.inner.send_screen(at, snapshot)
+    }
+
+    fn send_answered(&self) {
+        self.inner.send_answered();
     }
 
     fn send_gap(&self) {

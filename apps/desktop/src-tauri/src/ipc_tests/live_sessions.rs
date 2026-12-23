@@ -76,7 +76,8 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     assert_eq!(
         listed,
         json!([{
-            "id": id.hex(), "kind": "ssh", "hostId": null, "runsAgent": false, "agent": null,
+            "id": id.hex(), "kind": "ssh", "hostId": null, "outlives": false, "runsAgent": false,
+            "agent": null,
             "end": null, "seen": false,
         }])
     );
@@ -147,7 +148,13 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     assert_eq!(next(&messages), (71, Err(ended.clone())));
 
     // It ended while shown. Its tab still finds how after another reload,
-    // and once the tab closes it is gone.
+    // and once the tab closes it is gone. The view hears of the end a moment
+    // before it is recorded.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while call(&app, "session_list", json!({})).unwrap()[0]["end"].is_null() {
+        assert!(std::time::Instant::now() < deadline, "the end is recorded");
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
     crate::host_opens::page_reloaded(app.get_webview_window("main").unwrap().as_ref());
     let listed = call(&app, "session_list", json!({})).unwrap();
     assert_eq!(listed[0]["seen"], true);

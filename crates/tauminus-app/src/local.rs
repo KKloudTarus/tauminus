@@ -5,8 +5,12 @@ use std::sync::Arc;
 
 use tauminus_domain::{LocalShell, SessionId, SessionMeta, TerminalSize};
 
-use crate::ports::{FoundShell, OutputSink, PtyLauncher, ShellFinder};
-use crate::session::{SessionError, SessionManager};
+use crate::agents::AgentSessions;
+use crate::ports::{
+    FoundShell, HeldNote, KeptSession, KeptShells, KeptState, OutputSink, PtyLauncher, ScreenModel,
+    ShellFinder,
+};
+use crate::session::{SessionEnd, SessionError, SessionManager};
 
 /// A shell asked for by path that is not one This computer offers.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -78,15 +82,110 @@ impl LocalShells {
         })
     }
 
-    /// Starts the executable and argv chosen by the native agent planner.
+    /// Starts the executable and argv chosen by the native agent planner, as
+    /// session `id`.
     pub fn launch_agent(
         &self,
+        id: SessionId,
         process: &LocalShell,
         size: TerminalSize,
+        note: &HeldNote,
     ) -> Result<crate::ports::TerminalStream, SessionError> {
         self.launcher
-            .launch(process, size)
+            .launch_kept(id, process, size, note)
             .map_err(SessionError::Launch)
+    }
+
+    /// Goes on with the shells from before this run of the app, and lists
+    /// those that are over so their tabs can say how they ended. The agents
+    /// among them are in `agents` again. Blocks, on a blocking thread of a tokio runtime.
+    ///
+    /// A session that cannot be reached is shown as such and never started
+    /// again: it may still run.
+    pub fn restore(
+        &self,
+        kept: &dyn KeptShells,
+        agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
+    ) {
+        let mut found = match kept.list() {
+            Ok(found) => found,
+            Err(why) => {
+                tracing::warn!(%why, "the kept sessions could not be listed");
+                return;
+            }
+        };
+        // One that does not answer takes a while, and must not hide the rest.
+        found.sort_by_key(|one| one.state == KeptState::Unreachable);
+        for one in found {
+            self.restore_one(kept, one, agents);
+        }
+    }
+
+    fn restore_one(
+        &self,
+        kept: &dyn KeptShells,
+        KeptSession { id, state }: KeptSession,
+        agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
+    ) {
+        let slot = match self.sessions.reserve_as(id) {
+            Ok(slot) => slot,
+            Err(error) => {
+                // It goes on, and the next start may have a place for it.
+                tracing::warn!(%id, %error, "a kept session is not shown");
+                return;
+            }
+        };
+        let meta = SessionMeta::local();
+        let (words, code, lost) = match state {
+            KeptState::Here | KeptState::Unreachable => {
+                match kept.attach(id, TerminalSize::default()) {
+                    Ok((note, size, stream)) => {
+                        let meta = SessionMeta {
+                            agent: note.agent.is_some(),
+                            ..meta
+                        };
+                        let slot = slot.with_size(size);
+                        let back = note.agent.as_ref().zip(agents);
+                        let back = back.and_then(|(agent, (list, screens))| {
+                            let back = list.returning(agent);
+                            let back = back.inspect_err(|error| {
+                                tracing::warn!(%id, %error, "a kept agent is not in the list");
+                            });
+                            Some((back.ok()?, list, screens))
+                        });
+                        let follower = back.as_ref().map(|(one, ..)| Arc::clone(&one.follower));
+                        self.sessions.attach_kept(slot, stream, meta, follower);
+                        if let Some((one, list, screens)) = back {
+                            list.returned(one, id, screens, size, &self.sessions);
+                        }
+                        return;
+                    }
+                    Err(why) => {
+                        tracing::warn!(%id, %why, "a kept session could not be reached");
+                        let words = "This session does not answer. It may still run.";
+                        (words, None, true)
+                    }
+                }
+            }
+            KeptState::Ended { code } => {
+                ("This session ended while Tauminus was closed.", code, false)
+            }
+            KeptState::Lost { restarted: true } => (
+                "This session ended because the computer restarted.",
+                None,
+                true,
+            ),
+            KeptState::Lost { restarted: false } => (
+                "This session was lost: the process that kept it is gone.",
+                None,
+                true,
+            ),
+        };
+        self.sessions
+            .keep_ended(slot, meta, words, SessionEnd { code, lost });
+        if matches!(state, KeptState::Ended { .. } | KeptState::Lost { .. }) {
+            kept.forget(id);
+        }
     }
 
     /// Starts a local shell and streams its output to `sink` until it exits.
@@ -103,7 +202,7 @@ impl LocalShells {
         let slot = self.sessions.reserve()?;
         let stream = self
             .launcher
-            .launch(shell, size)
+            .launch_kept(slot.id(), shell, size, &HeldNote::default())
             .map_err(SessionError::Launch)?;
         Ok(self
             .sessions

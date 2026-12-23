@@ -42,8 +42,18 @@ interface OpenDocument extends UnsavedFileImpact {
   readonly dirty: boolean;
 }
 
+/** A terminal that goes on when the app quits, and comes back with it. */
+export interface KeptTerminal {
+  readonly paneId: string;
+  readonly title: string;
+  /** It runs an agent that may do anything without asking. */
+  readonly fullAccess: boolean;
+}
+
 export interface QuitImpact {
+  /** Local tabs with something that stops. */
   readonly localTabs: number;
+  readonly kept: readonly KeptTerminal[];
   /** Open files whose unsaved text quitting or restarting loses. */
   readonly unsavedFiles: readonly UnsavedFileImpact[];
   readonly activeForwards: number;
@@ -58,8 +68,13 @@ export interface QuitImpact {
 interface QuitImpactInput {
   readonly tabs: readonly Tab[];
   readonly specOf: (paneId: string) => SessionSpec | undefined;
+  /** Says how a pane goes on without the app; `undefined` for one that stops. */
+  readonly keptOf?: (paneId: string, tab: Tab) => KeptTerminal | undefined;
   /** Live processes whose tabs were detached during a workspace switch. */
-  readonly retained?: readonly { tab: Tab; terminal: { readonly spec: SessionSpec } }[];
+  readonly retained?: readonly {
+    tab: Tab;
+    terminal: { readonly spec: SessionSpec; readonly outlivesApp?: boolean };
+  }[];
   readonly hosts: readonly HostView[];
   readonly activeForwards: number;
   readonly transfers: readonly TransferView[] | QuitTransfersState;
@@ -89,6 +104,14 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const localTabs = new Set<Tab>();
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
 
+  const kept: KeptTerminal[] = [];
+  /** Whether everything in these panes goes on. */
+  function keeps(tab: Tab, panes: readonly string[]): boolean {
+    const found = panes.flatMap((paneId) => input.keptOf?.(paneId, tab) ?? []);
+    kept.push(...found);
+    return found.length > 0 && found.length === panes.length;
+  }
+
   function countSession(spec: SessionSpec): void {
     // A saved-host agent on a plain PTY holds an SSH channel as a shell does.
     if (spec.kind === "plain-agent" && spec.hostId !== null) {
@@ -110,14 +133,18 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   }
 
   for (const tab of input.tabs) {
-    if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) localTabs.add(tab);
-    for (const paneId of paneIds(tab.root)) {
+    const panes = paneIds(tab.root);
+    const local = tab.host === null && (tab.kind === "terminal" || tab.kind === "agent");
+    if (local && !keeps(tab, panes)) localTabs.add(tab);
+    for (const paneId of panes) {
       const spec = input.specOf(paneId);
       if (spec) countSession(spec);
     }
   }
   for (const { tab, terminal } of input.retained ?? []) {
-    if (
+    if (terminal.outlivesApp) {
+      kept.push({ paneId: tab.focused, title: tab.name ?? "Terminal", fullAccess: false });
+    } else if (
       terminal.spec.kind === "local" ||
       terminal.spec.kind === "serial" ||
       (terminal.spec.kind === "plain-agent" && terminal.spec.hostId === null)
@@ -153,6 +180,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
 
   return {
     localTabs: localTabs.size,
+    kept,
     unsavedFiles,
     activeForwards: Math.max(0, input.activeForwards),
     activeTransfers,

@@ -22,6 +22,7 @@ mod forwards;
 mod fs;
 mod git;
 mod guard;
+mod held;
 mod history;
 mod hook_entries;
 mod host_dependencies;
@@ -68,10 +69,7 @@ use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
 };
 use tauminus_domain::{HostPath, OsFamily};
-use tauminus_pty::{
-    IntegratedPtyLauncher, LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder,
-    ShellIntegration,
-};
+use tauminus_pty::{LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder};
 use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector, SshHostFs};
 use tauminus_store::vault::VaultFile;
 use tauminus_store::{
@@ -1002,6 +1000,11 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
+    app.state::<Arc<held::Kept>>().look(
+        app.state::<LocalShells>().inner().clone(),
+        Arc::clone(&agent_sessions),
+        screens.clone(),
+    );
     app.manage(
         agents::AgentsState::new(agent_sessions, screens, helper)
             .with_consent(consent)
@@ -1063,15 +1066,9 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(windows_shells::WindowsShells::new(Arc::new(
         NativeShellFinder,
     )));
-    app.manage(
-        LocalShells::new(
-            Arc::new(IntegratedPtyLauncher::new(ShellIntegration::new(
-                local_data_dir.join("shell-integration"),
-            ))),
-            Arc::clone(&sessions),
-        )
-        .with_finder(Arc::new(NativeShellFinder)),
-    );
+    let (shells, kept) = held::local_shells(app, &local_data_dir, home.as_deref(), &sessions);
+    app.manage(shells);
+    app.manage(kept);
     app.manage(Arc::new(ssh::PromptBroker::default()));
     app.manage(clipboard::Clipboard::default());
     app.manage(notices::Notices::default());

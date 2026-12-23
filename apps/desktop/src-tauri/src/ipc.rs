@@ -43,6 +43,8 @@ pub(crate) enum TerminalFrame {
     },
     Grid(GridSize),
     Gap,
+    /// This view must answer nothing the program asks the terminal.
+    Answered,
     /// The screen after the first `at` bytes of output.
     Snapshot {
         at: u64,
@@ -67,6 +69,7 @@ impl IpcResponse for TerminalFrame {
                 "utf8Prefix": snapshot.utf8_prefix,
             })
             .body(),
+            Self::Answered => Ok(InvokeResponseBody::Json(r#"{"answered":true}"#.into())),
             Self::Gap => Ok(InvokeResponseBody::Json(r#"{"screenGap":true}"#.into())),
         }
     }
@@ -75,7 +78,7 @@ impl IpcResponse for TerminalFrame {
 impl Type for TerminalFrame {
     fn definition(_: &mut specta::Types) -> DataType {
         DataType::Reference(specta_typescript::define(
-            "ArrayBuffer | GridSize | { screenGap: true } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[] }",
+            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[] }",
         ))
     }
 }
@@ -365,6 +368,10 @@ impl OutputSink for ChannelSink {
 
     fn page(&self) -> Option<u64> {
         Some(self.page)
+    }
+
+    fn send_answered(&self) {
+        let _ = self.output.send(TerminalFrame::Answered);
     }
 
     fn send_gap(&self) {

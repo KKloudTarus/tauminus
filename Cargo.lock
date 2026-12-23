@@ -5873,6 +5873,7 @@ dependencies = [
  "tauminus-agents",
  "tauminus-app",
  "tauminus-domain",
+ "tauminus-pty",
  "tauminus-ssh",
  "tauminus-store",
  "tempfile",
@@ -5954,6 +5955,7 @@ dependencies = [
  "tracing",
  "windows-sys 0.101.0",
  "xattr",
+ "zeroize",
 ]
 
 [[package]]

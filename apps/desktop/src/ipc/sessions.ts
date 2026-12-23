@@ -198,6 +198,11 @@ export interface SessionEvents {
   /** This desktop's host-verified right to write and resize this session. */
   onGrid?: (size: GridSize) => void;
   onScreenGap?: () => void;
+  /**
+   * Something else answers what the program asks the terminal, so this view
+   * must not. Called before any output.
+   */
+  onAnswered?: () => void;
   /** A checkpoint: the screen as `at` bytes of output left it. */
   onScreenSnapshot?: (size: GridSize, contents: string, utf8Prefix: number[], at?: number) => void;
   onControl?: (local: boolean, revision: number, size?: GridSize) => void;
@@ -296,6 +301,7 @@ type OutputFrame =
   | ArrayBuffer
   | GridSize
   | { screenGap: true }
+  | { answered: true }
   | { screenSnapshot: string; at: number; size: GridSize; utf8Prefix: number[] };
 
 /** Bytes before the output in a frame: the offset of its first byte, little-endian. */
@@ -397,6 +403,7 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
       events.onScreenSnapshot?.(frame.size, frame.screenSnapshot, frame.utf8Prefix, frame.at);
       if (owed) report(owed);
     } else if ("screenGap" in frame) events.onScreenGap?.();
+    else if ("answered" in frame) events.onAnswered?.();
     else events.onGrid?.(frame);
   };
   output.onmessage = (frame) => pass(() => show(frame));

@@ -73,6 +73,8 @@ pub struct AttachedView {
 pub struct SessionSummary {
     pub id: SessionId,
     pub meta: SessionMeta,
+    /// It goes on when the app ends.
+    pub outlives: bool,
     /// Set when its stream ended.
     pub end: Option<SessionEnd>,
     /// A view has shown that end. Its own tab may still ask for it; no other
@@ -312,6 +314,10 @@ impl SessionManager {
             .map(|(id, entry)| SessionSummary {
                 id: *id,
                 meta: entry.meta.clone(),
+                outlives: entry
+                    .terminator
+                    .upgrade()
+                    .is_some_and(|terminator| terminator.outlives()),
                 end: None,
                 seen: false,
             })
@@ -322,6 +328,7 @@ impl SessionManager {
                 list.push(SessionSummary {
                     id: *id,
                     meta: session.meta.clone(),
+                    outlives: false,
                     end: Some(session.end),
                     seen: session.unseen.is_none(),
                 });
@@ -377,6 +384,9 @@ impl Pump {
             let mut screen = lock(&self.control.screen);
             (screen.size(), screen.snapshot(), screen.shell())
         };
+        if self.terminator.outlives() {
+            view.sink.send_answered();
+        }
         if let Ok(snapshot) = snapshot {
             if !view.sink.send_screen(self.delivered, snapshot) {
                 return Err(SessionError::ViewReplaced);

@@ -49,6 +49,20 @@ pub const MAX_SOCKET_PATH: usize = 100;
 /// share.
 pub const FOLDER: &str = ".tauminus/hold";
 
+/// The name of a machine's folder below [`FOLDER`], from the machine's `id`:
+/// a digest, since the id itself is private.
+pub fn machine_folder(id: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"tauminus hold ")
+        .chain_update(id.trim_ascii())
+        .finalize();
+    digest[..4].iter().fold(String::new(), |mut name, byte| {
+        let _ = fmt::Write::write_fmt(&mut name, format_args!("{byte:02x}"));
+        name
+    })
+}
+
 /// Bytes a client may have received without acknowledging them.
 pub const WINDOW: u32 = 256 * 1024;
 /// The least window a client may ask for.

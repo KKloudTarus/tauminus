@@ -713,6 +713,13 @@ pub trait Terminator: Send + Sync + 'static {
         Foreground::Idle
     }
 
+    /// Whether what runs goes on when the app ends, and is found again. Its
+    /// keeper then also answers the program's questions to the terminal, so
+    /// no view may.
+    fn outlives(&self) -> bool {
+        false
+    }
+
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.
     /// `None` for streams whose adapter has no [`ForegroundProbe`], and for
@@ -1087,6 +1094,86 @@ pub enum LaunchError {
 pub trait PtyLauncher: Send + Sync + 'static {
     fn launch(&self, shell: &LocalShell, size: TerminalSize)
     -> Result<TerminalStream, LaunchError>;
+
+    /// Like [`launch`](Self::launch), and where it can, the shell goes on
+    /// when the app ends: [`KeptShells`] finds it again under `id`, and gives
+    /// `note` back. Runs on a blocking thread of a tokio runtime.
+    ///
+    /// # Errors
+    /// Only when the program itself cannot start.
+    fn launch_kept(
+        &self,
+        _id: tauminus_domain::SessionId,
+        shell: &LocalShell,
+        size: TerminalSize,
+        _note: &HeldNote,
+    ) -> Result<TerminalStream, LaunchError> {
+        self.launch(shell, size)
+    }
+}
+
+/// What the app must know of a session it did not start in this run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HeldNote {
+    /// The agent CLI it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<HeldAgent>,
+    /// The agent may do anything without asking.
+    pub full_access: bool,
+}
+
+/// What the agents list keeps of an agent, as the ids it is stored under.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HeldAgent {
+    pub token: String,
+    pub cli: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+}
+
+/// A session from before this run of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptSession {
+    pub id: tauminus_domain::SessionId,
+    pub state: KeptState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptState {
+    /// It runs, or its last screen is still there.
+    Here,
+    /// Only how it ended is known.
+    Ended { code: Option<u32> },
+    /// Nothing says how it ended. `restarted`: the computer started again.
+    Lost { restarted: bool },
+    /// Something holds it and does not answer. It may still run.
+    Unreachable,
+}
+
+/// Finds the shells [`PtyLauncher::launch_kept`] started. Every call blocks.
+pub trait KeptShells: Send + Sync + 'static {
+    /// # Errors
+    /// The reason, for the log, when nobody can tell which there are.
+    fn list(&self) -> Result<Vec<KeptSession>, String>;
+
+    /// Goes on with one: its note, the size of its screen and its stream.
+    ///
+    /// # Errors
+    /// The reason, for the log.
+    fn attach(
+        &self,
+        id: tauminus_domain::SessionId,
+        size: TerminalSize,
+    ) -> Result<(HeldNote, TerminalSize, TerminalStream), String>;
+
+    /// Drops what is left of one that is over and known to be.
+    fn forget(&self, id: tauminus_domain::SessionId);
 }
 
 /// A shell This computer offers a new terminal.
@@ -1137,6 +1224,9 @@ pub trait OutputSink: Send + Sync + 'static {
     fn send_screen(&self, _at: u64, _snapshot: crate::ScreenSnapshot) -> bool {
         false
     }
+    /// Something else answers what the program asks the terminal: this view
+    /// must send no answer of its own. Comes before anything else.
+    fn send_answered(&self) {}
     /// The view has missed screen changes. The underlying process is still live.
     fn send_gap(&self) {
         self.send_lost();

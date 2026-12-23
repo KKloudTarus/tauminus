@@ -2554,7 +2554,18 @@ mod tests {
         std::fs::write(&head, b"ref: refs/heads/other\n").unwrap();
         assert!(
             launcher()
-                .open(&shells, &preflight, &HostRef::Local, None, Some(pin), size)
+                .open(
+                    &shells,
+                    &preflight,
+                    &HostRef::Local,
+                    None,
+                    Some(pin),
+                    size,
+                    (
+                        tauminus_domain::SessionId::new(1),
+                        tauminus_app::ports::HeldNote::default(),
+                    ),
+                )
                 .await
                 .is_err()
         );

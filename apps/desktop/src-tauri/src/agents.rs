@@ -187,6 +187,18 @@ impl HelperLocator for NoHelperKnown {
     }
 }
 
+/// The helper for this machine that the app carries, and the digest this
+/// build was made with.
+#[cfg(unix)]
+pub(crate) fn native_helper(
+    resources: &std::path::Path,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    const NATIVE_HELPER: Option<(&str, &str)> =
+        include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
+    let (name, digest) = NATIVE_HELPER?;
+    Some((resources.join(crate::guard::BUNDLE_DIR).join(name), digest))
+}
+
 /// Saved hosts use their verified install. The local PTY runs the native
 /// release resource in place, with its digest pinned into this desktop build.
 #[cfg(any(unix, windows))]
@@ -208,14 +220,7 @@ impl HelperLocator for AgentHelpers {
         }
         #[cfg(unix)]
         Box::pin(async move {
-            const NATIVE_HELPER: Option<(&str, &str)> =
-                include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
-            let (name, digest) = NATIVE_HELPER?;
-            let path = self
-                .resources
-                .as_ref()?
-                .join(crate::guard::BUNDLE_DIR)
-                .join(name);
+            let (path, digest) = native_helper(self.resources.as_ref()?)?;
             tauminus_pty::verified_bundled_helper(path, digest).await
         })
     }

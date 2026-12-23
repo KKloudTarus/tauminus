@@ -288,6 +288,41 @@ describe("TerminalController with TerminalView", () => {
     await expect.poll(() => sessions.session.write.mock.calls).toEqual([["fresh"]]);
   });
 
+  it("leaves the program's questions to the keeper of its session, and still sends keys and focus", async () => {
+    const { sessions, controller } = setup();
+    await mount(controller);
+    sessions.events.onAnswered?.();
+    // A question from before the open returned must not wait in the queue.
+    sessions.events.onOutput(bytesOf("\u001b[c"));
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.outlivesApp).toBe(true);
+    sessions.events.onOutput(
+      bytesOf("\u001b[6n\u001b[>c\u001b]11;?\u0007\u001b[?2004$p\u001b[?1004h"),
+    );
+    controller.type("ls");
+    controller.terminal.focus();
+    await expect.poll(() => sessions.session.write.mock.calls.flat()).toContain("ls");
+    await expect
+      .poll(() => sessions.session.write.mock.calls.flat().join(""))
+      .toContain("\u001b[I");
+    const sent = sessions.session.write.mock.calls.flat().join("");
+    expect(sent.replaceAll("\u001b[I", "").replaceAll("\u001b[O", "")).toBe("ls");
+    sessions.events.onExit(null, true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    expect(controller.outlivesApp).toBe(false);
+  });
+
+  it("answers the program itself when nothing keeps the session", async () => {
+    const { sessions, controller } = setup();
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.outlivesApp).toBe(false);
+    sessions.events.onOutput(bytesOf("\u001b[c"));
+    await expect.poll(() => sessions.session.write.mock.calls.flat()).toContain("\u001b[?1;2c");
+  });
+
   it("finishes a recorded exit whose byte count includes output a screen gap discarded", async () => {
     const record = vi.fn<(entry: RecordedCommand) => void>();
     const { sessions, controller } = setup({ beginRecord: () => record });
@@ -1747,7 +1782,7 @@ describe("TerminalController with TerminalView", () => {
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     sessions.events.onExit(null, true);
-    expect(controller.status).toEqual({ kind: "exited", code: null });
+    expect(controller.status).toEqual({ kind: "exited", code: null, lost: true });
     controller.reconnectNow();
     expect(sessions.opened).toHaveLength(1);
   });
@@ -1937,6 +1972,15 @@ describe("TerminalController with TerminalView", () => {
         return last?.translateToString(true);
       })
       .toBe("afterrrr");
+  });
+
+  it("says when a session here was lost, not that its program ended", async () => {
+    const { sessions, controller } = setup();
+    const screen = await mount(controller);
+    sessions.resolveOpen();
+    sessions.events.onExit(null, true);
+    await expect.element(screen.getByText(/^This session was lost/)).toBeVisible();
+    expect(controller.status).toEqual({ kind: "exited", code: null, lost: true });
   });
 
   it("shows the exit code when the shell ends", async () => {

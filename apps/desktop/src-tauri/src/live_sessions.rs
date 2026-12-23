@@ -77,6 +77,8 @@ pub(crate) struct LiveSessionView {
     kind: SessionKindView,
     /// The saved host it was opened from.
     host_id: Option<String>,
+    /// It goes on when the app ends.
+    outlives: bool,
     /// It runs an agent CLI, whether or not the list still knows it.
     runs_agent: bool,
     agent: Option<LiveAgentView>,
@@ -202,12 +204,15 @@ fn agent_of(rows: &[AgentRow], id: SessionId) -> Option<LiveAgentView> {
 pub(crate) async fn session_list(
     sessions: State<'_, Arc<SessionManager>>,
     agents: State<'_, AgentsState>,
+    kept: State<'_, Arc<crate::held::Kept>>,
 ) -> Result<Vec<LiveSessionView>, CommandError> {
+    kept.known().await;
     let rows = agents.sessions.rows();
     let view = |one: SessionSummary| LiveSessionView {
         id: one.id.into(),
         kind: one.meta.kind.into(),
         host_id: one.meta.saved_host().map(|id| id.as_str().to_owned()),
+        outlives: one.outlives,
         runs_agent: one.meta.agent,
         agent: one.meta.agent.then(|| agent_of(&rows, one.id)).flatten(),
         end: one.end.map(Into::into),

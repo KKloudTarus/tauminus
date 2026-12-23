@@ -85,6 +85,12 @@ pub trait HolderDial: Send + Sync + 'static {
     /// of its own.
     fn nonce(&self) -> Result<Nonce, DialError>;
 
+    /// Clears what a holder that is gone left behind. Called once, after the
+    /// session has recorded that it was lost.
+    fn clear(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// What runs in front of the program `pid`, where that can be read.
     fn foreground(&self, _pid: u32) -> Foreground {
         Foreground::Idle
@@ -220,6 +226,10 @@ impl Terminator for HeldTerminator {
     fn terminate(&self) {
         // The holder kills a program that ignores the hang-up by itself.
         self.end.send_replace(true);
+    }
+
+    fn outlives(&self) -> bool {
+        true
     }
 
     fn foreground(&self) -> Foreground {
@@ -403,7 +413,7 @@ enum Turn {
 
 /// Why the loop over one connection stopped.
 enum Stop {
-    /// Connect again.
+    /// Connect again. As the last word: it does not answer any more.
     Broken,
     /// Nobody listens to the stream any more. The program goes on.
     Left,
@@ -475,7 +485,11 @@ impl Driver {
                         TerminalEvent::Lost
                     };
                     self.waiting.push_back(event);
-                    self.flush().await;
+                    if self.flush().await && matches!(last, Stop::Gone) {
+                        // If the app dies before that, its next start tells.
+                        self.events.closed().await;
+                        self.dial.clear().await;
+                    }
                 }
                 Stop::Left => debug!(id = %self.session.id, "left a kept session running"),
             }
@@ -724,16 +738,15 @@ impl Driver {
                     }
                     return Ok(());
                 }
-                Ok(Err(HeldError::Dial(DialError::Gone) | HeldError::Version)) => {
-                    return Err(Stop::Gone);
-                }
+                Ok(Err(HeldError::Dial(DialError::Gone))) => return Err(Stop::Gone),
+                Ok(Err(HeldError::Version)) => return Err(Stop::Broken),
                 // A refusal looks like a connection that broke again, and it
                 // was accepted before.
                 Ok(Err(error)) => debug!(id = %self.session.id, %error, "not connected yet"),
                 Err(_) => debug!(id = %self.session.id, "no answer yet"),
             }
             if Instant::now() + wait > until {
-                return Err(Stop::Gone);
+                return Err(Stop::Broken);
             }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(SLOWEST);

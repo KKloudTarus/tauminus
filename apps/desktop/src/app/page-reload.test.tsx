@@ -51,6 +51,7 @@ class Backend {
         id,
         kind: "local",
         hostId: null,
+        outlives: false,
         runsAgent: false,
         agent: null,
         end: null,

@@ -8,11 +8,14 @@ import {
   effectiveCloseBehavior,
   effectiveMinimizeBehavior,
 } from "@/features/settings-dialog/readers.ts";
+import { paneAgent } from "@/features/agents/pane-agent.ts";
 import {
+  type KeptTerminal,
   type QuitImpact,
   type QuitTransfersState,
   computeQuitImpact,
 } from "@/features/lifecycle/quit-impact.ts";
+import type { Tab } from "@/features/workspace/workspace.ts";
 import type { WindowState, WorkbenchOptions } from "@/app/window-state.ts";
 import type { Workbench } from "@/app/workbench.ts";
 
@@ -230,9 +233,10 @@ export class WindowLifecycle {
     });
   }
 
-  confirmQuit(): void {
+  /** `endKept` also ends the terminals that go on without the app. */
+  confirmQuit(endKept = false): void {
     this.#dismissQuitDialog();
-    void this.#app.lifecycle?.confirmQuit().catch((error: unknown) => {
+    void this.#app.lifecycle?.confirmQuit(endKept).catch((error: unknown) => {
       console.warn("quit confirm failed", error);
     });
   }
@@ -271,6 +275,17 @@ export class WindowLifecycle {
     }
   }
 
+  /** How the terminal in a pane goes on without the app, if it does. */
+  keptOf(paneId: string, tab: Tab): KeptTerminal | undefined {
+    const terminal = this.#app.workspace.terminal(paneId);
+    if (!terminal?.outlivesApp) return undefined;
+    return {
+      paneId,
+      title: tab.name ?? (terminal.title || terminal.defaultTitle),
+      fullAccess: paneAgent(this.#app, paneId, "last-known")?.launchMode === "yolo",
+    };
+  }
+
   /**
    * The current Quit impact without the editor's unsaved files, which this
    * controller cannot see. The Quit dialog and the restart confirmation use
@@ -287,6 +302,7 @@ export class WindowLifecycle {
       tabs: this.#app.workspace.getSnapshot().tabs,
       retained: this.#app.workspace.getRetainedTerminals(),
       specOf: (paneId) => this.#app.workspace.terminal(paneId)?.spec,
+      keptOf: (paneId, tab) => this.keptOf(paneId, tab),
       hosts: this.#app.hosts.getSnapshot().view.hosts,
       activeForwards,
       transfers: this.#state.quitTransfers,

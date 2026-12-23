@@ -23,10 +23,12 @@
 #[cfg(unix)]
 mod bundled_helper;
 mod foreground;
+#[cfg(unix)]
+pub mod held;
 mod integration;
 mod local_fs;
 #[cfg(unix)]
-pub use bundled_helper::verified_bundled_helper;
+pub use bundled_helper::{installed_helper, verified_bundled_helper};
 mod local_host;
 mod process;
 pub mod share_links;
@@ -103,6 +105,15 @@ impl IntegratedPtyLauncher {
             integration: Arc::new(integration),
         }
     }
+
+    /// What runs for `shell`, set up as it asks.
+    fn command(&self, shell: &LocalShell) -> CommandBuilder {
+        let integrated = shell
+            .integration
+            .then(|| self.integration.apply(shell))
+            .flatten();
+        command_for(integrated.as_ref().unwrap_or(shell))
+    }
 }
 
 impl PtyLauncher for IntegratedPtyLauncher {
@@ -111,15 +122,7 @@ impl PtyLauncher for IntegratedPtyLauncher {
         shell: &LocalShell,
         size: TerminalSize,
     ) -> Result<TerminalStream, LaunchError> {
-        let integrated = shell
-            .integration
-            .then(|| self.integration.apply(shell))
-            .flatten();
-        spawn(
-            command_for(integrated.as_ref().unwrap_or(shell)),
-            shell,
-            size,
-        )
+        spawn(self.command(shell), shell, size)
     }
 }
 

@@ -50,6 +50,8 @@ tempfile = "3"
 # binary does not link them.
 tauminus-agents.workspace = true
 tauminus-app.workspace = true
+# Starts and finds holders as the desktop does (ADR 0053).
+tauminus-pty.workspace = true
 tauminus-ssh.workspace = true
 tauminus-store.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }

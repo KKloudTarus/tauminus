@@ -1761,8 +1761,19 @@ pub(crate) fn app_quit_request<R: Runtime>(app: AppHandle<R>) {
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) fn app_quit_confirm<R: Runtime>(app: AppHandle<R>) {
-    flush_and_quit(app);
+pub(crate) fn app_quit_confirm<R: Runtime>(app: AppHandle<R>, end_kept: bool) {
+    quit_with(app, move |app| {
+        if !end_kept {
+            app.exit(0);
+            return;
+        }
+        // The window is gone by now, and the workspace is saved as it was.
+        tauri::async_runtime::spawn(async move {
+            let sessions = app.state::<std::sync::Arc<tauminus_app::SessionManager>>();
+            sessions.close_outliving().await;
+            app.exit(0);
+        });
+    });
 }
 
 #[cfg(test)]

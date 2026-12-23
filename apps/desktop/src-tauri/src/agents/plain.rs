@@ -8,8 +8,12 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
+use tauminus_app::ports::{HeldAgent, HeldNote};
 use tauminus_app::{LocalShells, PlainStaging, SessionManager};
-use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
+use tauminus_domain::agent_launch::AgentMode;
+use tauminus_domain::{
+    HostRef, LocalShell, OsFamily, SessionId, SessionKind, SessionMeta, TerminalSize,
+};
 use tauri::ipc::Channel;
 use tauri::{Manager as _, State};
 
@@ -120,6 +124,7 @@ fn start_of(
 }
 
 impl Start {
+    #[expect(clippy::too_many_arguments, reason = "each comes from another service")]
     async fn open(
         self,
         shells: &LocalShells,
@@ -128,6 +133,7 @@ impl Start {
         link: Option<&tauminus_app::ports::AgentLink>,
         checkout: Option<tauminus_app::ports::TaskAgentPin>,
         size: TerminalSize,
+        (id, note): (SessionId, HeldNote),
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
@@ -154,7 +160,7 @@ impl Start {
                     #[cfg(not(windows))]
                     let _ = checkout;
                     let stream = local
-                        .launch_agent(&process, size)
+                        .launch_agent(id, &process, size, &note)
                         .map_err(CommandError::from)?;
                     #[cfg(windows)]
                     if let Some((_guards, receipt, pin)) = admission {
@@ -284,8 +290,20 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     // launchers. The wrapper inherits the cwd opened under the registration handles.
     let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
+    let conversation = conversation.reference();
+    let note = HeldNote {
+        agent: Some(HeldAgent::new(
+            &token,
+            request.cli,
+            launch_mode,
+            request.project.as_ref(),
+            conversation.as_ref(),
+        )),
+        full_access: launch_mode == Some(AgentMode::Yolo),
+    };
+    let kept = (session_slot.id(), note);
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), pin, size)
+        .open(&shells, &preflight, &host, link.as_ref(), pin, size, kept)
         .await?;
     drop(selected);
     meta.agent = true;
@@ -294,7 +312,6 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .sink(ChannelSink::new(on_output, on_exit, page));
     let session = sessions.attach(session_slot.with_size(size), stream, sink, meta);
     handle.set(session).expect("new stream handle");
-    let conversation = conversation.reference();
     let opened = PlainAgentOpened {
         session: session.into(),
         key: (&key).into(),

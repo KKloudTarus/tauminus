@@ -329,6 +329,11 @@ function observeUserInput(terminal: Terminal, onInput: () => void): boolean {
   return true;
 }
 
+/** Only the view knows whether it has the focus, so it always says so itself. */
+function isFocusReport(data: string): boolean {
+  return data === "\u001b[I" || data === "\u001b[O";
+}
+
 function hasUserInputEvent(service: unknown): service is {
   onUserInput: (listener: () => void) => void;
 } {
@@ -567,6 +572,8 @@ export class TerminalController {
   #orderedGrid = false;
   #pendingGrids = 0;
   #screenGap = false;
+  /** The session's keeper answers the program; this terminal only shows it. */
+  #answered = false;
   #screenEpoch = 0;
   #checkpointUnavailable = false;
   #lastPhysicalGrid: GridSize | undefined;
@@ -1211,6 +1218,7 @@ export class TerminalController {
       // The program asked its question before the checkpoint: whatever the
       // terminal answers while it paints one is not an answer to anything.
       if (this.#checkpointWriting && !userInput) return;
+      if (this.#answered && tracksUserInput && !userInput && !isFocusReport(raw)) return;
       this.#lastInteractionAt = Date.now();
       const fromUser = userInput;
       userInput = false;
@@ -1487,6 +1495,11 @@ export class TerminalController {
     void this.#hostLinks
       .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
       .catch((error: unknown) => this.#linkFailed(error));
+  }
+
+  /** Its program goes on when the app ends, and the next start finds it. */
+  get outlivesApp(): boolean {
+    return this.#answered && this.#status.kind === "running";
   }
 
   /** What this terminal opens: the spec it was made with, or the key of the session it made. */
@@ -3952,6 +3965,7 @@ export class TerminalController {
     this.#orderedGrid = false;
     this.#pendingGrids = 0;
     this.#screenGap = false;
+    this.#answered = false;
     this.#checkpointPrefix = undefined;
     this.#screenReplay = undefined;
     this.#gridPending = [];
@@ -4013,6 +4027,9 @@ export class TerminalController {
         onScreenGap: () => {
           if (current() && !ended) this.#loseScreen();
         },
+        onAnswered: () => {
+          if (current()) this.#answered = true;
+        },
         onAttached: (state) => {
           if (current()) this.#receiveAttached(state);
         },
@@ -4070,16 +4087,20 @@ export class TerminalController {
               this.#lost();
             } else {
               this.#afterLoss = false;
+              // Lost on this computer: no process keeps it any more.
+              const here =
+                this.spec.kind === "local" ||
+                (this.#spec.kind === "plain-agent" && this.#spec.hostId === null);
               if (
-                !lost &&
+                (!lost || here) &&
                 this.#spec.kind === "plain-agent" &&
                 (this.#spec.hostId === null || code !== null)
               ) {
                 this.#setSpec({ ...this.#spec, exited: true });
                 this.#specChanged?.();
               }
-              const hostLinkLost = lost && this.spec.kind === "mosh";
-              this.#setStatus({ kind: "exited", code, ...(hostLinkLost ? { lost: true } : {}) });
+              const showsLoss = lost && (here || this.spec.kind === "mosh");
+              this.#setStatus({ kind: "exited", code, ...(showsLoss ? { lost: true } : {}) });
             }
           };
           const settle = () => {

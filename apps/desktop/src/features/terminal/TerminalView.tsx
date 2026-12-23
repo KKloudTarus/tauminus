@@ -203,7 +203,11 @@ export function TerminalView({
       {status.kind === "cached" && <CachedPane status={status} controller={controller} />}
       {status.kind === "exited" && (
         <output className="block border-t border-line px-3 py-1.5 text-xs text-muted">
-          {remote ? "Connection closed" : "Process exited"}
+          {remote
+            ? "Connection closed"
+            : status.lost
+              ? "This session was lost: what kept it running does not answer"
+              : "Process exited"}
           {status.code === null ? "" : ` with code ${status.code}`}
         </output>
       )}
