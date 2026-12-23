@@ -65,8 +65,9 @@ impl Home {
         if cfg!(target_os = "macos") {
             return top;
         }
-        let mut below = std::fs::read_dir(&top).unwrap();
-        below.next().unwrap().unwrap().path()
+        // Below it is one for this machine, once there was a holder.
+        let mut below = std::fs::read_dir(&top).into_iter().flatten().flatten();
+        below.next().map_or(top, |machine| machine.path())
     }
 
     fn holder(&self, id: SessionId) -> i32 {
@@ -557,7 +558,8 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
 
     let dial = Arc::new(Breaking {
         socket: home.folder().join(format!("{}.sock", id.hex())),
-        after: 60_000,
+        // Enough for the largest frame, or no connection brings anything.
+        after: 100_000,
         dials: AtomicU32::new(0),
     });
     let held = HeldId::from_bytes(id.get().to_be_bytes());
@@ -620,4 +622,38 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
         dial.dials.load(Ordering::Relaxed) > 3,
         "no connection broke"
     );
+}
+
+/// The link breaks before it carried the screen, each time.
+#[test]
+fn a_link_that_carries_nothing_whole_is_not_tried_without_a_pause() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("seq 1 20000; echo up; read a");
+    view.wait("up");
+    drop(app);
+    let dial = Arc::new(Breaking {
+        socket: home.folder().join(format!("{}.sock", id.hex())),
+        after: 20_000,
+        dials: AtomicU32::new(0),
+    });
+    let held = HeldId::from_bytes(id.get().to_be_bytes());
+    let session = HeldSession {
+        id: held,
+        secret: Secret::from_bytes(KEY).of_session(held),
+        size: None,
+        client: [9; 16],
+        profile: None,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let held = attach(dial.clone(), session).await.unwrap();
+        let mut events = held.stream.events;
+        let watch = async { while events.recv().await.is_some() {} };
+        let ended = tokio::time::timeout(Duration::from_secs(3), watch).await;
+        assert!(ended.is_err(), "it goes on trying");
+    });
+    // At 50, 100, 200, 400, 800 and 1600 ms.
+    let dials = dial.dials.load(Ordering::Relaxed);
+    assert!((3..=8).contains(&dials), "{dials} connections");
 }

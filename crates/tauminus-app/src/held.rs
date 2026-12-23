@@ -468,12 +468,25 @@ impl Driver {
     }
 
     async fn run(mut self) {
+        let (mut reached, mut pause) = (self.offset, Duration::ZERO);
         loop {
+            let began = Instant::now();
             let last = match self.serve().await {
-                Stop::Broken => match self.reconnect().await {
-                    Ok(()) => continue,
-                    Err(stop) => stop,
-                },
+                Stop::Broken => {
+                    // A link that breaks before it carries the screen would
+                    // otherwise start over at once, for ever.
+                    pause = if self.offset > reached || began.elapsed() >= GREETING {
+                        Duration::ZERO
+                    } else {
+                        (pause * 2).clamp(FIRST_WAIT, SLOWEST)
+                    };
+                    reached = reached.max(self.offset);
+                    tokio::time::sleep(pause).await;
+                    match self.reconnect().await {
+                        Ok(()) => continue,
+                        Err(stop) => stop,
+                    }
+                }
                 stop => stop,
             };
             match last {

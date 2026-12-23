@@ -163,6 +163,19 @@ fn orphaned(record: &Record, boot: &str) -> bool {
     place::same_boot(&record.boot, boot)
         && nix::sys::signal::kill(pid, None).is_ok()
         && nix::unistd::getsid(Some(pid)) == Ok(pid)
+        && !zombie(pid)
+}
+
+/// Whether it ended and nobody has collected it, as in a container whose
+/// first process is not an init.
+fn zombie(pid: Pid) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        // The name before the state may hold any character.
+        .is_ok_and(|stat| {
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+        })
 }
 
 /// Removes what a dead holder left.

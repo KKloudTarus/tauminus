@@ -49,6 +49,9 @@ const INPUT_COST: usize = 64;
 const GRACE: Duration = Duration::from_secs(1);
 /// How long the last screen waits for the user.
 const KEEP: Duration = Duration::from_hours(7 * 24);
+/// How long the output stays as it is once the program ended and nobody
+/// looks: a client whose connection broke comes back for the rest of it.
+const LINGER: Duration = Duration::from_secs(30);
 /// Frames a client can be owed besides output. One that asks and does not
 /// read is dropped.
 const OWED: usize = 64;
@@ -333,6 +336,10 @@ struct Holder {
     unwanted: bool,
     /// The listener is not looked at before this.
     full: Option<Instant>,
+    /// When nobody looks any more after the program ended.
+    unseen: Option<Instant>,
+    /// Only the last screen and its lines are kept.
+    retired: bool,
     /// Failed waits in a row.
     failures: u32,
     buffer: Vec<u8>,
@@ -375,6 +382,8 @@ pub(super) fn run(
         done: None,
         unwanted: false,
         full: None,
+        unseen: None,
+        retired: false,
         failures: 0,
         buffer: Vec::new(),
     };
@@ -426,7 +435,7 @@ impl Holder {
             // What the model just answered goes out without another wait.
             self.type_in();
             self.close();
-            self.settle();
+            self.settle(now);
         }
     }
 
@@ -461,6 +470,7 @@ impl Holder {
         };
         sooner(self.killing);
         sooner(self.full);
+        sooner(self.unseen.map(|since| since + LINGER));
         if let Reading::Until(at) = reading {
             sooner(Some(at));
         }
@@ -1078,12 +1088,16 @@ impl Holder {
 
     /// After the program: frees what nobody needs, and ends this when
     /// everyone knows and nothing is to be kept.
-    fn settle(&mut self) {
+    fn settle(&mut self, now: Instant) {
         let Program::Ended(_) = self.program else {
             return;
         };
-        if self.clients.iter().all(|c| c.view.is_none()) {
+        if self.retired || self.clients.iter().any(|c| c.view.is_some()) {
+            self.unseen = None;
+        } else if now >= *self.unseen.get_or_insert(now) + LINGER {
             self.output.retire();
+            self.retired = true;
+            self.unseen = None;
         }
         let knows = |c: &Client| c.view.is_none() || c.told_exit && c.out.is_empty();
         if self.waits.keep.is_zero() && self.clients.iter().all(knows) {
