@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tauminus_domain::agent_status::{Activity, InputKind, Source};
+use tauminus_domain::agent_status::{Activity, InputKind, Source, TurnResult};
+use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport, StatusState};
 use tauminus_domain::{HostId, HostRef, SessionId};
 
 use super::fake::{
@@ -149,7 +150,7 @@ fn the_switch_off_gives_every_pane_to_the_legacy_path() {
     }
     assert_eq!(hub.snapshot().rows, []);
     assert_eq!(hub.snapshot().watermark, 0);
-    assert_eq!(hub.sizes(), [0; 5], "nothing is kept with the switch off");
+    assert_eq!(hub.sizes(), [0; 6], "nothing is kept with the switch off");
 }
 
 #[test]
@@ -244,7 +245,7 @@ fn a_managed_launch_is_claimed_managed_before_any_read() {
     );
     assert_eq!(drain(&mut stream), [], "no row comes and goes");
     p.hub.release(sid(1));
-    assert_eq!(p.hub.sizes(), [0; 5]);
+    assert_eq!(p.hub.sizes(), [0; 6]);
 }
 
 #[test]
@@ -521,8 +522,10 @@ fn a_prompt_without_a_stopped_job_ends_the_run() {
     let id = p.found(1, g, "codex", 11).unwrap();
     let next = apply_read(&p, 1, g, &ForegroundRead::NoForeground);
     assert_eq!(p.hub.snapshot().rows, []);
-    // Starting the agent again is a new run, never the old one.
-    assert_ne!(p.found(1, next, "codex", 11), Ok(id));
+    // Starting the agent again is a new run, never the old one: the hub
+    // takes it, under a new id.
+    let again = p.found(1, next, "codex", 11).unwrap();
+    assert_ne!(again, id);
 }
 
 #[test]
@@ -790,6 +793,7 @@ fn the_mirror_ignores_duplicates_and_asks_for_a_snapshot_on_a_hole() {
     mirror.load(ObservationSnapshot {
         watermark: 0,
         rows: Vec::new(),
+        badges: Vec::new(),
     });
     assert_eq!(
         mirror.apply(StreamItem::Change(got[0].clone())),
@@ -819,6 +823,142 @@ fn the_mirror_ignores_duplicates_and_asks_for_a_snapshot_on_a_hole() {
     older.seq = 4;
     assert_eq!(mirror.apply(StreamItem::Change(older)), Applied::Ignored);
     assert_eq!(mirror.watermark(), Some(4));
+}
+
+/// A badge is a recognized product with no run: it takes no observation id,
+/// grants nothing, and a pane shows a run or a badge, never both. Every way a
+/// pane leaves its generation or ends drops it, and badges come after
+/// removals and before upserts in a batch.
+#[test]
+fn a_badge_shows_only_where_no_run_does() {
+    let p = FakeProducer::new();
+    let mut stream = p.hub.subscribe();
+    let g = p.attach(1);
+    let gemini = CliId::new("gemini-cli").unwrap();
+    p.recognize(1, g, Some("gemini-cli")).unwrap();
+    // The same badge again is no change.
+    p.recognize(1, g, Some("gemini-cli")).unwrap();
+    assert_eq!(
+        changes(&mut stream)
+            .into_iter()
+            .map(|c| (c.seq, c.kind))
+            .collect::<Vec<_>>(),
+        [(
+            1,
+            ChangeKind::Badge {
+                session: sid(1),
+                cli: Some(gemini.clone())
+            }
+        )]
+    );
+    assert_eq!(p.hub.snapshot().rows, []);
+    assert_eq!(
+        p.hub.snapshot().badges,
+        [PaneBadge {
+            session: sid(1),
+            cli: gemini.clone()
+        }]
+    );
+    // A verified run replaces the badge in one batch: the badge goes first.
+    let id = p.found(1, g, "claude-code", 7).unwrap();
+    let got = changes(&mut stream);
+    assert_eq!(
+        got[0].kind,
+        ChangeKind::Badge {
+            session: sid(1),
+            cli: None
+        }
+    );
+    assert!(matches!(&got[1].kind, ChangeKind::Upsert(row) if row.id == id));
+    assert_eq!(
+        p.recognize(1, g, Some("gemini-cli")),
+        Err(Rejected::HasRun),
+        "a badge never sits beside a run"
+    );
+    // Back at the prompt the run goes; a badge can follow.
+    let next = p.exited(1, g, 7).unwrap();
+    p.recognize(1, next, Some("opencode")).unwrap();
+    let got = changes(&mut stream);
+    assert_eq!(got[0].kind, ChangeKind::Removed(id));
+    assert!(
+        matches!(&got[1].kind, ChangeKind::Badge { cli: Some(cli), .. } if cli.as_str() == "opencode")
+    );
+    // A badge under an old generation is refused, as a report is.
+    assert_eq!(
+        p.recognize(1, g, Some("gemini-cli")),
+        Err(Rejected::StaleGeneration)
+    );
+    // A new generation, a managed takeover, a rebind and the end each drop it.
+    let third = p.hub.batch(|b| b.advance(sid(1), next)).unwrap();
+    assert_eq!(p.hub.snapshot().badges, []);
+    p.recognize(1, third, Some("pi")).unwrap();
+    p.managed(1);
+    assert_eq!(p.hub.snapshot().badges, []);
+    assert_eq!(p.recognize(1, third, Some("pi")), Err(Rejected::Managed));
+    let g2 = p.attach_as(in_pane(2, 9));
+    p.recognize(2, g2, Some("hermes")).unwrap();
+    let rebound = p.rebind_to(2, in_pane(3, 9)).unwrap();
+    assert_eq!(p.hub.snapshot().badges, []);
+    p.recognize(3, rebound, Some("hermes")).unwrap();
+    p.hub.release(sid(3));
+    p.hub.release(sid(1));
+    assert_eq!(p.hub.snapshot().badges, []);
+    assert_eq!(p.hub.sizes(), [0; 6]);
+}
+
+/// The mirror ignores an upsert whose generation its pane has left, also
+/// after the row's removal, and keeps one run per pane and the badges.
+#[test]
+fn the_mirror_ignores_older_generations_and_follows_badges() {
+    let p = FakeProducer::new();
+    let mut stream = p.hub.subscribe();
+    let mut mirror = ObservationMirror::default();
+    mirror.load(p.hub.snapshot());
+    let g = p.attach(1);
+    p.found(1, g, "claude-code", 7).unwrap();
+    let next = p.exited(1, g, 7).unwrap();
+    p.found(1, next, "codex", 8).unwrap();
+    let got = changes(&mut stream);
+    for change in &got {
+        assert_eq!(
+            mirror.apply(StreamItem::Change(change.clone())),
+            Applied::Applied
+        );
+    }
+    let ChangeKind::Upsert(old) = &got[0].kind else {
+        panic!("{got:?}")
+    };
+    // A late upsert of the run the pane left, under a fresh number and a higher
+    // revision, does not come back.
+    let late = ObservationChange {
+        seq: mirror.watermark().unwrap() + 1,
+        kind: ChangeKind::Upsert(Observation {
+            revision: 9,
+            ..old.clone()
+        }),
+    };
+    assert_eq!(mirror.apply(StreamItem::Change(late)), Applied::Ignored);
+    let rows: Vec<_> = mirror.rows().map(|row| row.status.cli.as_str()).collect();
+    assert_eq!(rows, ["codex"]);
+    // Badges follow the stream and the snapshot. The made-up change above took a
+    // number the hub has not used, so start again from a snapshot.
+    mirror.load(p.hub.snapshot());
+    let other = p.attach(2);
+    p.recognize(2, other, Some("cursor")).unwrap();
+    for item in drain(&mut stream) {
+        assert_eq!(mirror.apply(item), Applied::Applied);
+    }
+    let badges: Vec<_> = mirror.badges().map(|(s, cli)| (s, cli.as_str())).collect();
+    assert_eq!(badges, [(sid(2), "cursor")]);
+    let mut fresh = ObservationMirror::default();
+    fresh.load(p.hub.snapshot());
+    assert_eq!(
+        fresh
+            .badges()
+            .map(|(s, cli)| (s, cli.as_str()))
+            .collect::<Vec<_>>(),
+        badges
+    );
 }
 
 #[test]
@@ -982,6 +1122,46 @@ fn an_exit_between_the_read_and_the_registration_gives_gone() {
 }
 
 #[test]
+fn a_stopped_agent_still_gets_an_exit_wait_until_it_exits() {
+    let probe = FakeProbe::new(ObserverCapability::Supported);
+    let root = ProbeRoot::new(1);
+    let run = identity(11);
+    probe.set(
+        root,
+        ForegroundRead::Candidate(Candidate {
+            cli: CliId::new("codex").unwrap(),
+            process: run,
+        }),
+    );
+    // Ctrl+Z: no read holds the agent as a candidate any more, but it
+    // lives, so its wait is registered rather than reported `Gone`.
+    probe.set(root, ForegroundRead::Unavailable(Unavailable::Suspended));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let watch = {
+        let fired = Arc::clone(&fired);
+        probe.watch_exit(
+            run,
+            Box::new(move || {
+                fired.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    };
+    assert!(watch.is_ok(), "a stopped agent is not gone");
+    assert_eq!(probe.waits(), 1);
+    // Another process in front does not end it either.
+    probe.set(root, ForegroundRead::OtherProcess);
+    assert!(probe.watch_exit(run, Box::new(|| {})).is_ok());
+    // A real exit, stopped or not, fires the wait and ends it.
+    probe.exit(run);
+    assert_eq!(fired.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        probe.watch_exit(run, Box::new(|| {})),
+        Err(ExitWatchError::Gone)
+    ));
+    drop(watch);
+}
+
+#[test]
 fn dropping_a_watch_waits_for_its_running_callback() {
     let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
     let run = identity(11);
@@ -1039,7 +1219,7 @@ fn a_hundred_open_and_close_cycles_leave_nothing_behind() {
         }
         p.hub.release(sid(session));
     }
-    assert_eq!(p.hub.sizes(), [0; 5]);
+    assert_eq!(p.hub.sizes(), [0; 6]);
     assert_eq!(p.hub.snapshot().rows, []);
 }
 
@@ -1048,13 +1228,20 @@ fn the_fixture_scenarios_hold_the_contract_and_carry_no_process_id() {
     let all = scenarios();
     assert_eq!(
         all.iter().map(|s| s.name).collect::<Vec<_>>(),
-        ["replacement", "stale", "managed-takeover", "reconnect"]
+        [
+            "replacement",
+            "stale",
+            "managed-takeover",
+            "reconnect",
+            "badge"
+        ]
     );
     for scenario in &all {
         let mut mirror = ObservationMirror::default();
         mirror.load(ObservationSnapshot {
             watermark: 0,
             rows: Vec::new(),
+            badges: Vec::new(),
         });
         for change in &scenario.changes {
             assert_eq!(
@@ -1076,6 +1263,18 @@ fn the_fixture_scenarios_hold_the_contract_and_carry_no_process_id() {
             "{}",
             scenario.name
         );
+        assert_eq!(
+            mirror
+                .badges()
+                .map(|(session, cli)| PaneBadge {
+                    session,
+                    cli: cli.clone()
+                })
+                .collect::<Vec<_>>(),
+            scenario.end.badges,
+            "{}",
+            scenario.name
+        );
         let shown = format!("{scenario:?}");
         for pid in SCENARIO_PIDS {
             assert!(!shown.contains(&pid.to_string()), "{}", scenario.name);
@@ -1085,4 +1284,375 @@ fn the_fixture_scenarios_hold_the_contract_and_carry_no_process_id() {
     hub.attach(1);
     let shown = format!("{:?}", hub.hub);
     assert!(shown.starts_with("ObservationHub"), "{shown}");
+}
+
+/// WSL panes (#1053). This machine sees only `wsl.exe` or a distro
+/// launcher, so the local adapter mints no probe root for them: each claims
+/// the legacy path with `Remote`, holds no row, and never takes a run that a
+/// report, a reused id or another distro's equal pid names.
+#[test]
+fn wsl_panes_hold_no_rows_and_never_take_another_panes_run() {
+    let wsl = |session| PaneAttach {
+        root: None,
+        ..local(session)
+    };
+    let p = FakeProducer::new();
+    let mut stream = p.hub.subscribe();
+    // Two distros' panes and a Windows shell. Each kernel has its own pids,
+    // so the same number can name a process in all three.
+    let remote = DetectorClaim::Legacy(UnsupportedReason::Remote);
+    assert_eq!(p.hub.claim(wsl(1)), remote);
+    assert_eq!(p.hub.claim(wsl(2)), remote);
+    let windows = p.attach(3);
+    let run = p.found(3, windows, "codex", 42).unwrap();
+    for session in [1, 2] {
+        for generation in [RunGeneration::new(1), windows] {
+            assert_eq!(
+                p.found(session, generation, "codex", 42),
+                Err(Rejected::UnknownSession)
+            );
+            assert_eq!(p.stale(session, generation), Err(Rejected::UnknownSession));
+        }
+    }
+    let rows = p.hub.snapshot().rows;
+    assert_eq!(
+        rows.iter().map(|r| (r.id, r.session)).collect::<Vec<_>>(),
+        [(run, sid(3))]
+    );
+
+    // A restart reuses the session ids: still no root, still no row, and a
+    // report from before the restart is refused.
+    p.hub.release(sid(1));
+    p.hub.release(sid(2));
+    assert_eq!(p.hub.claim(wsl(1)), remote);
+    assert_eq!(p.hub.claim(wsl(2)), remote);
+    assert_eq!(
+        p.found(1, windows, "claude-code", 42),
+        Err(Rejected::UnknownSession)
+    );
+
+    // A managed launch into WSL keeps its managed controls.
+    let managed_wsl = PaneAttach {
+        managed: true,
+        ..wsl(4)
+    };
+    assert_eq!(p.hub.claim(managed_wsl), DetectorClaim::Managed);
+
+    // Only the Windows run ever changed a row.
+    let changed: Vec<_> = changes(&mut stream).iter().map(|c| c.seq).collect();
+    assert_eq!(changed, [1]);
+    assert_eq!(p.hub.snapshot().rows.len(), 1);
+}
+
+/// SSH panes (#1054). A shell channel carries no verified identity of what
+/// runs in it and no saved host registers a backend, so every SSH pane is
+/// legacy with `Remote`: equal pids on two hosts, two channels on one
+/// connection, a reconnect and a late report all leave zero rows, and
+/// nothing reaches the local pane that shares the pid.
+#[test]
+fn ssh_panes_hold_no_rows_and_focus_never_crosses_channels() {
+    let host_b = HostRef::Saved(HostId::parse("0190a8c4-1d2e-7f00-8000-000000000002").unwrap());
+    let channel = |session: u64, host: HostRef, instance: u64, pane: u64| PaneAttach {
+        binding: PaneBinding {
+            host,
+            instance: ConnectionInstance::new(instance),
+            session: sid(session),
+            pane: Some(StablePane::new(pane)),
+        },
+        root: None,
+        managed: false,
+    };
+    let p = FakeProducer::new();
+    let mut stream = p.hub.subscribe();
+    let remote_claim = DetectorClaim::Legacy(UnsupportedReason::Remote);
+    // Two channels on one connection to host A, one on host B.
+    assert_eq!(p.hub.claim(channel(1, remote(), 9, 1)), remote_claim);
+    assert_eq!(p.hub.claim(channel(2, remote(), 9, 2)), remote_claim);
+    assert_eq!(p.hub.claim(channel(3, host_b.clone(), 4, 1)), remote_claim);
+    // The local pane runs a verified agent under the same pid.
+    let local_run = p.attach(4);
+    let run = p.found(4, local_run, "claude-code", 42).unwrap();
+    for session in [1, 2, 3] {
+        assert_eq!(
+            p.found(session, local_run, "claude-code", 42),
+            Err(Rejected::UnknownSession)
+        );
+        assert_eq!(p.stale(session, local_run), Err(Rejected::UnknownSession));
+        assert_eq!(
+            p.exited(session, local_run, 42),
+            Err(Rejected::UnknownSession)
+        );
+    }
+    // No SSH pane can move onto the local pane, nor the local pane onto one.
+    assert_eq!(
+        p.rebind_to(1, channel(5, remote(), 10, 1)),
+        Err(Rejected::UnknownSession)
+    );
+    assert_eq!(
+        p.rebind_to(4, channel(6, remote(), 9, 1)),
+        Err(Rejected::OtherHost)
+    );
+    // A reconnect gives a new connection instance and session: still
+    // legacy, and a report from before it is refused.
+    p.hub.release(sid(1));
+    assert_eq!(p.hub.claim(channel(7, remote(), 10, 1)), remote_claim);
+    assert_eq!(
+        p.found(7, RunGeneration::new(1), "codex", 42),
+        Err(Rejected::UnknownSession)
+    );
+    // A managed agent launched over SSH keeps its managed controls.
+    let managed_ssh = PaneAttach {
+        managed: true,
+        ..channel(8, host_b, 4, 2)
+    };
+    assert_eq!(p.hub.claim(managed_ssh), DetectorClaim::Managed);
+    // The local run is the only row, untouched by any of it.
+    let rows = p.hub.snapshot().rows;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id, r.session, r.revision))
+            .collect::<Vec<_>>(),
+        [(run, sid(4), 1)]
+    );
+    assert_eq!(changes(&mut stream).len(), 1);
+}
+
+/// A root report naming `app`.
+fn report(app: &str, state: StatusState) -> StatusReport {
+    StatusReport {
+        state,
+        question: None,
+        app: Some(app.to_owned()),
+        id: None,
+    }
+}
+
+fn row(hub: &ObservationHub) -> RunStatus {
+    let rows = hub.snapshot().rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].status.clone()
+}
+
+/// A found run takes the pane's OSC 7501 reports through the status
+/// machine: activity, the kind of a request and how a turn ended, each
+/// from the report and kept apart (#1049).
+#[test]
+fn a_found_runs_status_reports_set_its_activity_kind_and_result() {
+    let producer = FakeProducer::new();
+    let generation = producer.attach(1);
+    producer.found(1, generation, "codex", 7).unwrap();
+    assert_eq!(row(&producer.hub).activity, Activity::Unknown);
+
+    let blocked = |kind| StatusState::Blocked(Some(kind));
+    let completed = Some(TurnResult::Completed);
+    let failed = Some(TurnResult::Failed);
+    let steps = [
+        (StatusState::Working, Activity::Working, None, None),
+        (
+            blocked(InputKind::Permission),
+            Activity::NeedsInput,
+            Some(InputKind::Permission),
+            None,
+        ),
+        (
+            blocked(InputKind::Question),
+            Activity::NeedsInput,
+            Some(InputKind::Question),
+            None,
+        ),
+        (
+            blocked(InputKind::SignIn),
+            Activity::NeedsInput,
+            Some(InputKind::SignIn),
+            None,
+        ),
+        (StatusState::Working, Activity::Working, None, None),
+        (StatusState::Done, Activity::Idle, None, completed),
+        (StatusState::Working, Activity::Working, None, completed),
+        (StatusState::Error, Activity::Idle, None, failed),
+        (StatusState::Clear, Activity::Unknown, None, failed),
+    ];
+    for (seq, (state, activity, kind, result)) in (1..).zip(steps) {
+        let changed = producer.status_report(1, generation, 7, &report("codex", state), seq);
+        assert_eq!(changed, Ok(true), "{state:?}");
+        let status = row(&producer.hub);
+        assert_eq!(
+            (status.activity, status.input_kind, status.result),
+            (activity, kind, result),
+            "after {state:?}"
+        );
+        assert_eq!(status.source, Some(Source::Osc7501), "after {state:?}");
+        assert_eq!(status.cli.as_str(), "codex");
+    }
+}
+
+/// A repeated or older report number changes nothing and publishes nothing.
+#[test]
+fn a_repeated_status_report_changes_nothing() {
+    let producer = FakeProducer::new();
+    let generation = producer.attach(1);
+    producer.found(1, generation, "claude-code", 7).unwrap();
+    let mut stream = producer.hub.subscribe();
+    let working = report("claude-code", StatusState::Working);
+    assert_eq!(
+        producer.status_report(1, generation, 7, &working, 5),
+        Ok(true)
+    );
+    assert_eq!(changes(&mut stream).len(), 1);
+    let idle = report("claude-code", StatusState::Idle);
+    for seq in [5, 4] {
+        assert_eq!(
+            producer.status_report(1, generation, 7, &idle, seq),
+            Ok(false)
+        );
+    }
+    assert_eq!(changes(&mut stream), []);
+    assert_eq!(row(&producer.hub).activity, Activity::Working);
+}
+
+/// The root record's release with no `app`, as Codex sends it on exit,
+/// releases the run's activity to Unknown; a release of a child record, or
+/// any other state with no `app`, does not (#1049).
+#[test]
+fn a_release_with_no_app_makes_the_activity_unknown() {
+    let producer = FakeProducer::new();
+    let generation = producer.attach(1);
+    producer.found(1, generation, "codex", 7).unwrap();
+    let working = report("codex", StatusState::Working);
+    assert_eq!(
+        producer.status_report(1, generation, 7, &working, 1),
+        Ok(true)
+    );
+    let bare = |state| StatusReport {
+        state,
+        question: None,
+        app: None,
+        id: None,
+    };
+    for (seq, other) in (2..).zip([
+        bare(StatusState::Idle),
+        StatusReport {
+            id: Some("startup/update".to_owned()),
+            ..bare(StatusState::Clear)
+        },
+    ]) {
+        assert_eq!(
+            producer.status_report(1, generation, 7, &other, seq),
+            Err(Rejected::Unbound),
+            "{other:?}"
+        );
+    }
+    assert_eq!(row(&producer.hub).activity, Activity::Working);
+    assert_eq!(
+        producer.status_report(1, generation, 7, &bare(StatusState::Clear), 4),
+        Ok(true)
+    );
+    assert_eq!(row(&producer.hub).activity, Activity::Unknown);
+}
+
+/// A report read before the run was found, under a generation the pane has
+/// left, for another process, in a managed pane, of a child record or
+/// naming another app or none binds nothing.
+#[test]
+fn an_unbound_status_report_is_rejected() {
+    let producer = FakeProducer::new();
+    let generation = producer.attach(1);
+    let working = report("codex", StatusState::Working);
+    assert_eq!(
+        producer.status_report(1, generation, 7, &working, 1),
+        Err(Rejected::NoRun)
+    );
+
+    producer.found(1, generation, "codex", 7).unwrap();
+    assert_eq!(
+        producer.status_report(1, generation, 8, &working, 1),
+        Err(Rejected::IdentityChanged)
+    );
+    let unbound = [
+        report("claude-code", StatusState::Working),
+        StatusReport {
+            app: None,
+            ..working.clone()
+        },
+        StatusReport {
+            id: Some("worker.1".to_owned()),
+            ..working.clone()
+        },
+    ];
+    for other in &unbound {
+        assert_eq!(
+            producer.status_report(1, generation, 7, other, 1),
+            Err(Rejected::Unbound),
+            "{other:?}"
+        );
+    }
+    assert_eq!(row(&producer.hub), status("codex"));
+
+    let next = producer.exited(1, generation, 7).unwrap();
+    let done = report("codex", StatusState::Done);
+    assert_eq!(
+        producer.status_report(1, generation, 7, &done, 2),
+        Err(Rejected::StaleGeneration)
+    );
+    producer.found(1, next, "codex", 9).unwrap();
+    assert_eq!(row(&producer.hub), status("codex"));
+
+    let other = producer.attach(2);
+    producer.managed(2);
+    assert_eq!(
+        producer.status_report(2, other, 7, &working, 1),
+        Err(Rejected::Managed)
+    );
+    assert_eq!(
+        producer.status_report(3, generation, 7, &working, 1),
+        Err(Rejected::UnknownSession)
+    );
+}
+
+/// From raw output, whole or split: a query, a child record, another app's
+/// report, a malformed one, a title, OSC 9, OSC 777 and a bell give the run
+/// nothing; the root report naming its product does.
+#[test]
+fn only_a_root_report_for_the_product_reaches_the_run_from_raw_output() {
+    let noise: &[&[u8]] = &[
+        b"\x1b]7501;?\x1b\\",
+        b"\x1b]7501;state=working:app=codex:id=worker.1\x1b\\",
+        b"\x1b]7501;state=working:app=claude-code\x1b\\",
+        b"\x1b]7501;state=working:app=codex:title=\x01\x1b\\",
+        b"\x1b]7501;state=busy:app=codex\x1b\\",
+        b"\x1b]0;codex is working\x07",
+        b"\x1b]9;Approve?\x07",
+        b"\x1b]777;notify;codex;Approve?\x07",
+        b"\x07",
+    ];
+    let genuine: &[u8] = b"\x1b]7501;state=blocked:kind=question:app=codex\x1b\\";
+    for chunk in [1, 2, 5, 4096] {
+        let producer = FakeProducer::new();
+        let generation = producer.attach(1);
+        producer.found(1, generation, "codex", 7).unwrap();
+        let mut scanner = OscScanner::new();
+        let mut seq = 0;
+        let mut outcomes = Vec::new();
+        for bytes in noise.iter().chain([&genuine]) {
+            for part in bytes.chunks(chunk) {
+                for signal in scanner.feed(part) {
+                    if let OscSignal::Status(status) = signal {
+                        seq += 1;
+                        outcomes.push(producer.status_report(1, generation, 7, &status, seq));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            outcomes,
+            [Err(Rejected::Unbound), Err(Rejected::Unbound), Ok(true)],
+            "{chunk}-byte chunks"
+        );
+        let status = row(&producer.hub);
+        assert_eq!(
+            (status.activity, status.input_kind),
+            (Activity::NeedsInput, Some(InputKind::Question)),
+            "{chunk}-byte chunks"
+        );
+    }
 }

@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use tauminus_domain::agent_status::{Activity, Source};
+use tauminus_domain::agent_status::{Activity, HostTime, Source, Stamp};
+use tauminus_domain::osc_status::StatusReport;
 use tauminus_domain::{HostRef, SessionId};
 
 use super::{
@@ -27,9 +28,16 @@ use crate::ports::{
 /// that one batch is one pass. Its exit waits behave as the port requires:
 /// dropping a watch waits for its callback when that is running, and a
 /// process that has exited gets `Gone`.
+///
+/// A process lives from the first read set to hold it as a candidate until
+/// [`FakeProbe::exit`]. A later read that no longer finds it, such as
+/// [`Unavailable::Suspended`] for a stopped agent or another process in
+/// front, does not end it: only an exit does, as for a real process.
 pub struct FakeProbe {
     capability: ObserverCapability,
     reads: Mutex<HashMap<ProbeRoot, ForegroundRead>>,
+    /// Every process a read was set to hold as a candidate.
+    started: Mutex<HashSet<ProcessIdentity>>,
     waits: Arc<Waits>,
     next_wait: AtomicU64,
     batches: AtomicUsize,
@@ -55,6 +63,7 @@ impl FakeProbe {
         Self {
             capability,
             reads: Mutex::new(HashMap::new()),
+            started: Mutex::new(HashSet::new()),
             waits: Arc::default(),
             next_wait: AtomicU64::new(0),
             batches: AtomicUsize::new(0),
@@ -62,8 +71,15 @@ impl FakeProbe {
     }
 
     /// What a read of `root` finds from now on. Unset roots read as
-    /// [`Unavailable::RootUnknown`].
+    /// [`Unavailable::RootUnknown`]. A candidate's process starts here, and
+    /// lives until [`Self::exit`] whatever the root reads later.
     pub fn set(&self, root: ProbeRoot, read: ForegroundRead) {
+        if let ForegroundRead::Candidate(candidate) = &read {
+            self.started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(candidate.process);
+        }
         self.reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -71,7 +87,8 @@ impl FakeProbe {
     }
 
     /// Ends `process`: records it, so a later [`ForegroundProbe::watch_exit`]
-    /// for it returns [`ExitWatchError::Gone`] whatever a read still finds,
+    /// for it returns [`ExitWatchError::Gone`] whatever a read still finds
+    /// (a process never set as a candidate gets `Gone` too),
     /// and runs every wait registered for it, outside the lock, as an
     /// adapter's wait thread does.
     pub fn exit(&self, process: ProcessIdentity) {
@@ -185,12 +202,13 @@ impl ForegroundProbe for FakeProbe {
         process: ProcessIdentity,
         exited: ExitCallback,
     ) -> Result<Box<dyn ExitWatch>, ExitWatchError> {
-        let alive = self
-            .reads
+        // Started, not "read as a candidate now": a stopped agent reads as
+        // `Suspended` and is still alive.
+        let started = self
+            .started
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .any(|read| matches!(read, ForegroundRead::Candidate(c) if c.process == process));
+            .contains(&process);
         let mut map = self
             .waits
             .map
@@ -202,7 +220,7 @@ impl ForegroundProbe for FakeProbe {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&process);
-        if !alive || gone {
+        if !started || gone {
             return Err(ExitWatchError::Gone);
         }
         let key = self.next_wait.fetch_add(1, Ordering::Relaxed);
@@ -260,7 +278,7 @@ impl FakeConsumer {
 /// process identities. Each method is one batch.
 #[derive(Debug)]
 pub struct FakeProducer {
-    pub hub: ObservationHub,
+    pub hub: Arc<ObservationHub>,
 }
 
 impl FakeProducer {
@@ -268,6 +286,12 @@ impl FakeProducer {
     pub fn new() -> Self {
         let hub = ObservationHub::new(ObserverMode::Passive);
         hub.register_backend(HostRef::Local, ObserverCapability::Supported);
+        Self { hub: Arc::new(hub) }
+    }
+
+    /// A producer over a hub another part shares, such as the desktop's
+    /// managed state in an IPC test.
+    pub const fn over(hub: Arc<ObservationHub>) -> Self {
         Self { hub }
     }
 
@@ -317,6 +341,53 @@ impl FakeProducer {
                 generation,
                 identity(pid),
                 status,
+            )
+        })
+    }
+
+    /// The probe recognized `cli`, a product whose adapter is not verified,
+    /// in the pane: a badge only. `None` clears it.
+    ///
+    /// # Errors
+    /// What the hub rejected.
+    ///
+    /// # Panics
+    /// When `cli` is not an id.
+    pub fn recognize(
+        &self,
+        session: u64,
+        generation: RunGeneration,
+        cli: Option<&str>,
+    ) -> Result<(), Rejected> {
+        let cli = cli.map(|cli| CliId::new(cli).expect("a catalog id"));
+        self.hub
+            .batch(|b| b.recognize(SessionId::new(session.into()), generation, cli))
+    }
+
+    /// An OSC 7501 report read from the pane's output for process `pid`,
+    /// numbered `seq`.
+    ///
+    /// # Errors
+    /// What the hub rejected.
+    pub fn status_report(
+        &self,
+        session: u64,
+        generation: RunGeneration,
+        pid: u32,
+        report: &StatusReport,
+        seq: u64,
+    ) -> Result<bool, Rejected> {
+        let stamp = Stamp {
+            seq,
+            at: HostTime(seq),
+        };
+        self.hub.batch(|b| {
+            b.status_report(
+                SessionId::new(session.into()),
+                generation,
+                identity(pid),
+                report,
+                stamp,
             )
         })
     }
@@ -417,7 +488,7 @@ pub struct Scenario {
 pub const SCENARIO_PIDS: [u32; 4] = [48_213, 48_377, 51_902, 52_640];
 
 /// The scenarios behind the desktop's sanitized fixtures: run replacement,
-/// stale state, managed takeover and reconnect. Each runs on a hub of its
+/// stale state, managed takeover, reconnect and a badge. Each runs on a hub of its
 /// own, so its changes are numbered from 1.
 ///
 /// # Panics
@@ -468,6 +539,20 @@ pub fn scenarios() -> Vec<Scenario> {
                 Err(Rejected::UnknownSession)
             );
             p.found(5, rebound, "claude-code", claude_pid).unwrap();
+        }),
+        record("badge", |p| {
+            // Gemini CLI, whose adapter is not verified, shows a badge only.
+            // Claude Code then runs in the same shell, exits, and OpenCode is
+            // recognized at the next read.
+            let generation = p.attach(6);
+            p.recognize(6, generation, Some("gemini-cli")).unwrap();
+            p.found(6, generation, "claude-code", claude_pid).unwrap();
+            assert_eq!(
+                p.recognize(6, generation, Some("gemini-cli")),
+                Err(Rejected::HasRun)
+            );
+            let next = p.exited(6, generation, claude_pid).unwrap();
+            p.recognize(6, next, Some("opencode")).unwrap();
         }),
     ]
 }

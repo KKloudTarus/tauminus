@@ -29,6 +29,7 @@ import { type Opened } from "@/features/workspace/workspace.ts";
 import { HostsStore } from "@/features/hosts/hosts-store.ts";
 import { CloudMachinesStore } from "@/features/hosts/cloud-machines-store.ts";
 import { AgentsStore } from "@/features/agents/agents-store.ts";
+import { ObservedAgentsStore } from "@/features/agents/observed-store.ts";
 import { AvatarStore } from "@/features/hosts/avatar-store.ts";
 import { HostSystems } from "@/features/hosts/host-systems.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
@@ -48,6 +49,8 @@ import { StartStore } from "@/features/start/start-store.ts";
 import type { PaletteScope, WindowState, LocalOs, WorkbenchOptions } from "@/app/window-state.ts";
 import { legacySidebar, WindowLayout } from "@/features/sidebar/window-layout.ts";
 import { TabController } from "@/features/workspace/tab-controller.ts";
+import { ObservedRuns } from "@/features/agents/observed-runs.ts";
+import { NO_OBSERVED_AGENTS } from "@/ipc/observed-agents.ts";
 import { PreviewController } from "@/features/preview/preview-controller.ts";
 import { SavedWorkspaces } from "@/features/workspace/saved-workspaces.ts";
 import { HostActions } from "@/features/hosts/host-actions.ts";
@@ -123,6 +126,10 @@ export class Workbench {
       ? new AgentsStore(options.agentSessions, options.initialLayoutClass)
       : undefined;
     this.agentSessions?.start();
+    this.observedAgents = options.observedSessions
+      ? new ObservedAgentsStore(options.observedSessions)
+      : undefined;
+    void this.observedAgents?.start();
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
     // Each list the backend sends drops the avatars of projects and paths
@@ -248,6 +255,10 @@ export class Workbench {
     }
     this.workspace = createWorkspace(this, options);
     this.#tellLooks(options);
+    this.observedRuns = new ObservedRuns(
+      options.observedAgents ?? this.observedAgents ?? NO_OBSERVED_AGENTS,
+      this.workspace,
+    );
     if (options.layout)
       this.workspace.usePaneRatios(
         options.layout,
@@ -290,6 +301,8 @@ export class Workbench {
 
   /** What each tab is called in the strip and the host tree. */
   readonly tabNames: TabNames<TerminalController, SessionSpec>;
+  /** Agent runs found in ordinary terminals, matched to this window's panes. */
+  readonly observedRuns: ObservedRuns;
 
   readonly hosts: HostsStore;
   readonly cloudMachines: CloudMachinesStore | undefined;
@@ -304,6 +317,12 @@ export class Workbench {
    * the tab strip reads a tab's live status through.
    */
   readonly agentSessions: AgentsStore | undefined;
+
+  /**
+   * Agent runs and badges the passive observer found in ordinary
+   * terminals (ADR 0051): desktop-local and ephemeral.
+   */
+  readonly observedAgents: ObservedAgentsStore | undefined;
 
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
@@ -475,7 +494,9 @@ export class Workbench {
     this.agentActivity.dispose();
     this.agentSleep.dispose();
     this.agentSessions?.dispose();
+    this.observedAgents?.stop();
     this.tabNames.dispose();
+    this.observedRuns.dispose();
     this.workspace.dispose();
     this.#listeners.clear();
   }

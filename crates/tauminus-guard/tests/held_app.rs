@@ -492,6 +492,58 @@ fn agent_note() -> HeldNote {
     }
 }
 
+/// The passive observer looks at a kept shell as at any other (ADR 0051), also
+/// after the app started again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_observer_can_look_at_a_kept_shell() {
+    use tauminus_app::ports::{ForegroundRead, Unavailable};
+    let home = Home::new();
+    let first = App::start(&home);
+    let probe = tauminus_pty::local_probe();
+    let keep = |id: u128, typed: bool, note: HeldNote| {
+        let launcher = Arc::clone(&first.launcher);
+        let shell = LocalShell {
+            typed,
+            ..sh("echo up; read a; sleep 60; read b")
+        };
+        let id = SessionId::new(id);
+        let start = move || launcher.launch_kept(id, &shell, TerminalSize::default(), &note);
+        first.blocking(start).unwrap()
+    };
+    let mut typed = keep(1, true, HeldNote::default());
+    let root = typed.terminator.probe_root().unwrap();
+    assert_eq!(typed.terminator.probe_root(), Some(root));
+    assert_eq!(probe.read(&[root]), [ForegroundRead::NoForeground]);
+    // One that the app started for something else, and an agent of its own.
+    let mut task = keep(2, false, HeldNote::default());
+    assert_eq!(task.terminator.probe_root(), None);
+    let mut agent = keep(3, false, agent_note());
+    assert_eq!(agent.terminator.probe_root(), None);
+    for stream in [&mut typed, &mut task, &mut agent] {
+        let come = first.runtime.block_on(stream.events.recv());
+        assert!(come.is_some());
+    }
+    drop((typed, task, agent, first));
+
+    let next = App::start(&home);
+    let again = |id: u128| {
+        let launcher = Arc::clone(&next.launcher);
+        let attach = move || launcher.attach(SessionId::new(id));
+        next.blocking(attach).unwrap().2
+    };
+    let typed = again(1);
+    let new = typed.terminator.probe_root().unwrap();
+    assert_eq!(probe.read(&[new]), [ForegroundRead::NoForeground]);
+    assert_eq!(again(3).terminator.probe_root(), None);
+    drop((typed, next));
+    // Nobody shows it any more.
+    eventually("the end of the root", || {
+        let gone = [ForegroundRead::Unavailable(Unavailable::RootUnknown)];
+        (probe.read(&[new]) == gone).then_some(())
+    });
+}
+
 #[test]
 fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
     let home = Home::new();

@@ -126,13 +126,25 @@ fn start_of(
             cwd: folder.map(Into::into),
             env,
             integration: false,
+            typed: false,
         },
         stop,
     ))
 }
 
+/// The refusal of a YOLO launch whose grant no longer holds.
+fn unverified_elevation() -> CommandError {
+    CommandError::new(
+        ErrorCode::AgentPolicyRejected,
+        tauminus_agents::LaunchError::UnverifiedElevation.to_string(),
+    )
+}
+
 impl Start {
-    #[expect(clippy::too_many_arguments, reason = "each comes from another service")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the open takes each check of the launch it starts"
+    )]
     async fn open(
         self,
         shells: &LocalShells,
@@ -141,6 +153,7 @@ impl Start {
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         checkout: Option<tauminus_app::ports::TaskAgentPin>,
+        yolo: Option<super::policy::Pinned>,
         size: TerminalSize,
         (id, note): (SessionId, HeldNote),
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
@@ -168,6 +181,12 @@ impl Start {
                     };
                     #[cfg(not(windows))]
                     let _ = checkout;
+                    // The files the YOLO grant bound, read once more on this
+                    // thread right before the spawn: one replaced or
+                    // rewritten since the launch check refuses it (#1136).
+                    if yolo.as_ref().is_some_and(|pinned| !pinned.holds()) {
+                        return Err(unverified_elevation());
+                    }
                     let stream = local
                         .launch_agent(id, &process, size, &note)
                         .map_err(CommandError::from)?;
@@ -274,11 +293,24 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     )
     .await
     .map_err(|error| match error {
-        tauminus_agents::LaunchError::UnverifiedElevation => {
-            CommandError::new(ErrorCode::AgentPolicyRejected, error.to_string())
-        }
+        tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
         other => launch_error(other),
     })?;
+    // A YOLO launch runs the path its grant is for, and the files that grant
+    // bound are checked once more right before the spawn (#1136).
+    let yolo = if request.mode == AgentMode::Yolo {
+        let pinned = match agents.state_store.as_ref() {
+            Some(store) => super::policy::pinned(store, request.cli).await,
+            None => None,
+        };
+        let pinned = pinned.ok_or_else(unverified_elevation)?;
+        if plan.argv.first().map(String::as_str) != Some(pinned.path()) {
+            return Err(unverified_elevation());
+        }
+        Some(pinned)
+    } else {
+        None
+    };
     // Every size limit is checked before a session slot is taken.
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
@@ -327,6 +359,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
             &host,
             link.as_ref(),
             pin,
+            yolo,
             size,
             kept,
         )

@@ -26,8 +26,8 @@ use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
 use crate::ports::{
-    BoxFuture, Foreground, InputDelivery, QueueFence, Repaint, TerminalEvent, TerminalInput,
-    TerminalStream, Terminator,
+    BoxFuture, Foreground, InputDelivery, ProbeRoot, QueueFence, Repaint, TerminalEvent,
+    TerminalInput, TerminalStream, Terminator,
 };
 
 /// How long a holder may take to answer a new connection.
@@ -225,6 +225,12 @@ pub trait HolderDial: Send + Sync + 'static {
     /// What runs in front of the program `pid`, where that can be read.
     fn foreground(&self, _pid: u32) -> Foreground {
         Foreground::Idle
+    }
+
+    /// The root the passive observer reads for the program `pid`, valid while
+    /// this lives. `None` where nobody may look, or can.
+    fn probe_root(&self, _pid: u32) -> Option<ProbeRoot> {
+        None
     }
 }
 
@@ -548,6 +554,13 @@ impl Terminator for HeldTerminator {
         match *self.pid.borrow() {
             0 => Foreground::Idle,
             pid => self.dial.foreground(pid),
+        }
+    }
+
+    fn probe_root(&self) -> Option<ProbeRoot> {
+        match *self.pid.borrow() {
+            0 => None,
+            pid => self.dial.probe_root(pid),
         }
     }
 

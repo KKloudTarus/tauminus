@@ -188,6 +188,11 @@ macro_rules! registered_commands {
             agents::policy::agent_set_host_mode,
             agents::plain::agent_open_plain::<tauri::Wry>,
             agents::agent_list,
+            observed_agents::observed_agents_watch,
+            observed_agents::observed_agents_snapshot,
+            observed_agents::observed_agents_release,
+            observed_agents::observed_agents_capability,
+            observed_agents::observed_agents_detector,
             agents::agent_cancel,
             agents::agent_answer,
             agents::agent_gate_input,
@@ -443,11 +448,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
     use tauri_specta::collect_commands;
     tauri_specta::Builder::<R>::new()
         .commands(registered_commands!(collect_commands))
-        // The observer's wire types (ADR 0051), ahead of the commands that carry them (#1047).
+        // The observer's change type, which the fixtures name apart from the events.
         .typ::<observed_agents::ObservedAgentChangeView>()
-        .typ::<observed_agents::ObservedAgentSnapshotView>()
-        .typ::<observed_agents::ObserverCapabilityView>()
-        .typ::<observed_agents::PaneDetectorView>()
 }
 
 /// Build the runtime dispatcher without materializing Specta's export-only type graph.
@@ -1014,6 +1016,15 @@ fn manage_agents<R: tauri::Runtime>(
             .with_consent(consent)
             .with_state_store(state_store),
     );
+    // A test may have managed a passive hub first; managing again keeps it,
+    // and the producer then stays off rather than feed a hub nobody reads.
+    // Both happen in setup, before any session attaches.
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+        observed_agents::OBSERVER_MODE,
+    ));
+    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
+        observed_agents::start_observer(sessions, &hub);
+    }
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
@@ -1496,6 +1507,7 @@ pub fn run() -> anyhow::Result<()> {
                     .state::<Arc<host_links::SavedLinks>>()
                     .clear_streams();
                 webview.state::<agents::AgentsState>().clear_streams();
+                observed_agents::page_reloaded(webview);
                 host_opens::page_reloaded(webview);
             }
         });

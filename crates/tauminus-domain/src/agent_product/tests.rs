@@ -229,18 +229,12 @@ fn unverified_entry_points_are_unknown_and_known_ones_are_never_empty() {
             assert!(!entries.is_empty(), "{product:?}: an empty list is Unknown");
         }
     }
+    // Every product's entry points are now verified on an install.
     let unknown: Vec<_> = AgentProduct::ALL
         .into_iter()
         .filter(|p| p.profile().entry_points == Fact::Unknown)
         .collect();
-    assert_eq!(
-        unknown,
-        [
-            AgentProduct::KiroCli,
-            AgentProduct::Goose,
-            AgentProduct::Aider,
-        ]
-    );
+    assert_eq!(unknown, []);
 }
 
 /// The native installer names each release's file after its version; only a
@@ -593,6 +587,46 @@ fn every_product_has_an_install_source_and_npm_names_are_valid() {
     }
 }
 
+/// The Linux installs the passive observer verified on 2026-12-23: each
+/// vendor installer's release and each x64 npm package's binary, and
+/// nothing beside them.
+#[test]
+fn linux_vendor_layouts_identify_their_product() {
+    let native = |path: &str| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
+    for (path, product) in [
+        (
+            "/home/me/.local/share/claude/versions/2.1.355",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/home/me/.codex/packages/standalone/releases/0.154.0-x86_64-unknown-linux-musl/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
+            "/usr/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
+            "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
+            AgentProduct::ClaudeCode,
+        ),
+    ] {
+        assert_eq!(native(path), [product], "{path}");
+    }
+    for path in [
+        "/home/me/.local/share/claude/versions/latest",
+        "/home/me/.local/share/claude/versions/2.1.355/claude",
+        "/home/me/.local/bin/claude",
+        "/home/me/.codex/packages/standalone/releases/.staging/bin/codex",
+        "/home/me/.codex/packages/standalone/releases/x/bin/codex-code-mode-host",
+        "/home/me/.codex/packages/standalone/current/bin/codex",
+        "/home/me/.codex/packages/standalone/releases/bin/codex",
+        "/usr/local/bin/codex",
+    ] {
+        assert_eq!(native(path).len(), 0, "{path}");
+    }
+}
+
 /// The Windows install scripts put each product in a folder of its own, as
 /// they were seen on 2026-12-23; the same file name in a shared folder, or a
 /// folder of another name, is only a command name.
@@ -641,4 +675,166 @@ fn windows_vendor_layouts_identify_their_product() {
     ] {
         assert_eq!(launcher(path).len(), 0, "{path}");
     }
+}
+
+mod evidence_slots {
+    use super::super::evidence::{
+        Check, Expect, Fixture, NodeRole, Route, Verdict, observed, of, results_table, route, slots,
+    };
+    use super::*;
+
+    #[test]
+    fn each_product_has_one_slot_named_by_its_stable_id() {
+        assert_eq!(slots().len(), AgentProduct::ALL.len());
+        for (id, evidence) in slots() {
+            assert_eq!(*id, evidence.product.id(), "{id}.rs holds another product");
+        }
+        for product in AgentProduct::ALL {
+            assert!(of(product).is_some(), "{} has no slot", product.id());
+        }
+        // One file per product: the build collects the directory, so no
+        // table lists them.
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent_product/evidence");
+        let files = std::fs::read_dir(dir).unwrap().count();
+        assert_eq!(files, slots().len());
+    }
+
+    #[test]
+    fn every_observed_product_covers_every_check_with_a_sound_fixture() {
+        for (product, presence) in observed() {
+            let id = product.id();
+            for check in Check::ALL {
+                assert!(
+                    presence.cases.iter().any(|case| case.check == check),
+                    "{id} has no case for {check:?}"
+                );
+            }
+            for case in presence.cases {
+                let Fixture::Tree { processes, expect } = case.fixture else {
+                    continue;
+                };
+                assert!(!processes.is_empty(), "{id} {:?}", case.check);
+                for (at, process) in processes.iter().enumerate() {
+                    // Below the shell or a process listed before it.
+                    assert!(process.parent <= at, "{id} {:?}: parent", case.check);
+                }
+                if let Expect::Run(at) | Expect::RunThenIdle(at) = expect {
+                    assert!((1..=processes.len()).contains(&at), "{id} {:?}", case.check);
+                }
+            }
+            if let Some(signer) = presence.signer {
+                assert_eq!(signer.image, signer.image.to_ascii_lowercase());
+            }
+            let has_script = product
+                .profile()
+                .entry_points
+                .known()
+                .is_some_and(|e| e.iter().any(|e| e.kind == EntryKind::Script));
+            assert_eq!(
+                presence.node != NodeRole::None,
+                has_script,
+                "{id}: node role"
+            );
+        }
+    }
+
+    #[test]
+    fn the_eight_foreground_ids_each_take_one_route() {
+        let foreground: Vec<_> = AgentProduct::ALL
+            .into_iter()
+            .filter(|p| p.key(Key::Foreground).is_some())
+            .collect();
+        assert_eq!(foreground.len(), 8);
+        for product in foreground {
+            assert_ne!(route(product), Route::None, "{}", product.id());
+        }
+        // Every product now has a verified slot (#1062 to #1077).
+        let observed: Vec<_> = observed().map(|(p, _)| p).collect();
+        assert_eq!(observed.len(), AgentProduct::ALL.len());
+        assert!(AgentProduct::ALL.iter().all(|p| observed.contains(p)));
+        for product in AgentProduct::ALL {
+            let expected = if observed.contains(&product) {
+                Route::Observed
+            } else if product.key(Key::Foreground).is_some() {
+                Route::Badge
+            } else {
+                Route::None
+            };
+            assert_eq!(route(product), expected, "{}", product.id());
+            // A slot's own words agree with its route.
+            for row in of(product).unwrap().results {
+                if let Verdict::Unsupported(why) = row.presence {
+                    assert_eq!(why.contains("badge"), expected == Route::Badge, "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_arguments_follow_the_help_text() {
+        let claude = of(AgentProduct::ClaudeCode)
+            .unwrap()
+            .presence
+            .unwrap()
+            .one_shot;
+        let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(claude.matches(&words("mcp serve")));
+        assert!(claude.matches(&words("--model sonnet -p hello")));
+        assert!(claude.matches(&words("--print=json")));
+        assert!(!claude.matches(&words("--model sonnet")));
+        // A command counts only first; a flag only before `--`.
+        assert!(!claude.matches(&words("--model mcp")));
+        assert!(!claude.matches(&words("-- --help")));
+        let codex = of(AgentProduct::Codex).unwrap().presence.unwrap().one_shot;
+        assert!(!codex.matches(&words("-p work")));
+        assert!(codex.matches(&words("exec fix it")));
+    }
+
+    #[test]
+    fn the_results_table_has_a_row_for_every_product() {
+        let table = results_table();
+        for product in AgentProduct::ALL {
+            assert!(
+                table.contains(&format!("| {} |", product.name())),
+                "{}",
+                product.id()
+            );
+        }
+        assert_eq!(
+            table
+                .lines()
+                .filter(|l| l.starts_with("| ")
+                    && !l.starts_with("| Product")
+                    && !l.starts_with("| ---"))
+                .count(),
+            slots()
+                .iter()
+                .map(|(_, e)| e.results.len().max(1))
+                .sum::<usize>()
+        );
+        assert!(slots().iter().all(|(_, e)| !e.results.is_empty()));
+    }
+}
+
+/// The inventory runs a version check only for a product with a probe group.
+/// Several later products print their version through a path that also
+/// looks for updates, or beside other programs' versions (`hermes --version`
+/// on 1.0.8 prints its Python and `OpenAI` SDK versions and "Up to date"),
+/// so none of them gets one: their versions come from files alone (#1130).
+#[test]
+fn only_the_first_four_products_have_a_version_check() {
+    let probed: Vec<AgentProduct> = AgentProduct::ALL
+        .into_iter()
+        .filter(|product| product.key(Key::ProbeGroup).is_some())
+        .collect();
+    assert_eq!(
+        probed,
+        [
+            AgentProduct::ClaudeCode,
+            AgentProduct::Codex,
+            AgentProduct::OpenCode,
+            AgentProduct::GeminiCli,
+        ]
+    );
 }

@@ -894,7 +894,8 @@ to a holder: a process of the helper, one per session, that outlives the app
   resumes from the last offset, numbers the keys, and gives the session the
   same `TerminalStream` that a plain terminal has. `held_host` does it on saved
   hosts and keeps a record of each session there.
-- `tauminus-pty`, `held`: starts holders on this computer and lists them.
+- `tauminus-pty`, `held`: starts holders on this computer and lists them. It
+  gives the passive observer a probe root for a kept shell as for any other.
 
 The driver connects again after any break and gives up only when the holder is
 surely gone (its lock is free, or its host lists the same folder without it),
@@ -1090,12 +1091,19 @@ them as `ObservedAgentView`, whose fields are an allowlist with no process
 detail. `ObserverMode` is the one switch between this path and the legacy
 `ForegroundWatch`, and each pane is claimed by one detector for its life.
 
-Only this contract exists so far: the port, the hub with its fakes, the
-wire views and their fixtures. Nothing drives the hub or reads it yet, and
-every pane still uses `ForegroundWatch`. The observer that schedules reads,
-follows session lifecycles and claims panes arrives with #1046; the
-commands and the store that carry the views to the webview, and retire
-`ForegroundWatch` for claimed panes, arrive with #1047.
+The port, the hub with its fakes, the wire views and their fixtures exist,
+and so do the five `observed_agents_*` commands and the desktop's
+ephemeral store that carry the views to the webview (#1047, described in
+ADR 0051). Production runs `ObserverMode::Passive` (#1046): the session
+manager's feed (`observer::feed`) sends each local pane's output marks,
+mode switches, OSC 7501 reports and submits to the observer task
+(`observer::driver`). The task follows session lifecycles and runs
+`RunTracker` (`observer::engine`, #1091), which decides when to read a
+root, what a read means for the pane's run, and when to stop. Only local
+panes ever have `ForegroundWatch`: one the observer or the managed path
+claims drops it, and a local pane the observer does not claim keeps it (a
+stream with no probe root, such as a WSL shell, and every pane on a host
+whose probe is unsupported, macOS until #1052). Remote panes have neither.
 
 ### Concurrency
 

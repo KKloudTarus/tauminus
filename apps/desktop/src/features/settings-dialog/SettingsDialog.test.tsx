@@ -946,6 +946,75 @@ describe("keyboard and screen reader", () => {
   });
 });
 
+it("says why found tools are left out of YOLO, with the master off and in review", async () => {
+  const agents = new FakeAgents();
+  agents.policy = {
+    ...agents.policy,
+    available: [],
+    excluded: [
+      { id: "codex", name: "Codex", version: "0.181.0", reason: "unverifiedVersion" },
+      { id: "opencode", name: "OpenCode", version: "2.6.3", reason: "noApprovalMode" },
+      { id: "claude-code", name: "Claude Code", version: "2.1.355", reason: "unknownTarget" },
+    ],
+  };
+  const preflight = new FakeInventory();
+  await preflight.run(null);
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      group="agents"
+      preflight={preflight}
+      agents={async () => agents}
+      onClose={() => {}}
+    />,
+  );
+  const master = view.getByRole("switch", { name: "YOLO", exact: true });
+  await expect.element(master).toBeDisabled();
+  const why = view.getByRole("list", { name: "Not available for YOLO" });
+  await expect.element(why.getByText("Codex: 0.181.0 not verified for YOLO")).toBeVisible();
+  await expect.element(why.getByText("OpenCode: No approval-free mode")).toBeVisible();
+  await expect.element(why.getByText("Claude Code: Its file could not be read")).toBeVisible();
+  await expect
+    .element(view.getByRole("switch", { name: "YOLO for Codex" }))
+    .not.toBeInTheDocument();
+
+  // One verified tool: the review lists it with its switch and the rest with why.
+  agents.policy = {
+    ...agents.policy,
+    available: [
+      {
+        id: "codex",
+        flags: ["--dangerously-bypass-approvals-and-sandbox"],
+        path: "/usr/bin/codex",
+        version: "codex 1.0",
+      },
+    ],
+    excluded: [{ id: "opencode", name: "OpenCode", version: "1.0", reason: "noApprovalMode" }],
+  };
+  await view.getByRole("button", { name: "Rescan" }).click();
+  await expect.element(master).toBeEnabled();
+  await master.click();
+  await expect.element(view.getByRole("switch", { name: "YOLO for Codex" })).toBeChecked();
+  await expect.element(view.getByText("No approval-free mode")).toBeVisible();
+  await expect
+    .element(view.getByRole("switch", { name: "YOLO for OpenCode" }))
+    .not.toBeInTheDocument();
+  // Each row's arguments or reason sit on their own line below its name.
+  for (const text of ["--dangerously-bypass-approvals-and-sandbox", "No approval-free mode"]) {
+    const below = view.getByText(text).element();
+    const label = below.closest(".tm-set-text")?.querySelector(".tm-set-label");
+    if (!label) throw new Error("no name beside " + text);
+    // Each tool is named with its icon, as the list above it.
+    expect(label.parentElement?.querySelector("svg, img")).toBeTruthy();
+    expect(below.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      label.getBoundingClientRect().bottom - 1,
+    );
+  }
+  await view.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(agents.policy.enabled).toBe(false);
+});
+
 it("reviews local tools before granting YOLO, and keeps cancellation safe", async () => {
   const agents = new FakeAgents();
   const preflight = new FakeInventory();

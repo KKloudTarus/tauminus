@@ -4,6 +4,7 @@
 import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import type { PathSource } from "@/features/complete/path-suggestions.ts";
 import type { CloudMachinesClient } from "@/ipc/cloud-machines.ts";
+import type { ObservedSessionsClient } from "@/ipc/sessions.ts";
 import type {
   AgentKeyView,
   AgentsClient,
@@ -46,6 +47,7 @@ import type { Keymap } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import type { LocalDeviceViewClient } from "@/ipc/device-view.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
+import type { ObservedAgentSource } from "@/ipc/observed-agents.ts";
 import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import type { CloseImpact } from "@/features/workspace/close-tab.ts";
@@ -241,6 +243,14 @@ export interface WorkbenchOptions {
   hostLinks?: HostLinkClient;
   /** The agent sessions store's client; without it the Agents region is hidden. */
   agentSessions?: AgentsClient;
+  /** The passive observer's client (ADR 0051); without it every pane keeps the legacy path. */
+  observedSessions?: ObservedSessionsClient;
+  /**
+   * The observed runs the views read, in place of the observer's store:
+   * tests and the `e2e` replay. Without it the views read the store, and
+   * nothing without that either.
+   */
+  observedAgents?: ObservedAgentSource;
   vault: VaultClient;
   links?: LinkOpener;
   userAgent: string;

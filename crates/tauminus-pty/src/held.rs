@@ -13,6 +13,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use tauminus_app::held::{
     attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
+#[cfg(target_os = "linux")]
+use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
     TerminalStream,
@@ -124,6 +127,9 @@ impl Holders {
         Arc::new(SocketDial {
             holders: self.clone(),
             id,
+            observed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            root: std::sync::OnceLock::new(),
         })
     }
 }
@@ -231,6 +237,8 @@ impl HeldPtyLauncher {
         let process = start(&helper, &launch).map_err(not)?;
         debug!(%id, process, "a holder waits for this shell");
         let dial = self.holders.dial(id);
+        dial.observed
+            .store(crate::observable(shell), Ordering::Relaxed);
         match tokio::runtime::Handle::current().block_on(attach(dial, session)) {
             Ok(held) => Ok(held.stream),
             Err(HeldError::Start(failure)) => Err(started(failure, command, shell)),
@@ -304,10 +312,13 @@ impl KeptShells for HeldPtyLauncher {
         let session = self.session(held, None)?;
         let dial = self.holders.dial(held);
         let HeldTerminal { stream, note, size } = tokio::runtime::Handle::current()
-            .block_on(attach(dial, session))
+            .block_on(attach(dial.clone(), session))
             .map_err(|error| error.to_string())?;
         // Only what this app wrote is there. An older one may say less.
-        let note = serde_json::from_slice(&note).unwrap_or_default();
+        let note: HeldNote = serde_json::from_slice(&note).unwrap_or_default();
+        // The app knows of an agent it started itself. A shell that is a way
+        // to another machine shows no agent here, so it needs no word.
+        dial.observed.store(note.agent.is_none(), Ordering::Relaxed);
         Ok((note, size, stream))
     }
 
@@ -459,6 +470,10 @@ fn start(helper: &Path, launch: &Launch) -> Result<u32, String> {
 struct SocketDial {
     holders: Holders,
     id: HeldId,
+    /// The passive observer may read what its program runs.
+    observed: AtomicBool,
+    #[cfg(target_os = "linux")]
+    root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
 impl SocketDial {
@@ -547,6 +562,16 @@ impl HolderDial for SocketDial {
             let ended = tokio::task::spawn_blocking(move || holders.end(id));
             ended.await.unwrap_or(false)
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_root(&self, pid: u32) -> Option<ProbeRoot> {
+        let register = || {
+            let observed = self.observed.load(Ordering::Relaxed);
+            observed.then(|| crate::register_root(pid)).flatten()
+        };
+        let root = self.root.get_or_init(register).as_ref();
+        root.map(foreground::roots::RootLease::root)
     }
 
     fn foreground(&self, pid: u32) -> Foreground {

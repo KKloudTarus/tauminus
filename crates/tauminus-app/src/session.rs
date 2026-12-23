@@ -199,6 +199,9 @@ pub struct SessionManager {
     device_authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
     /// Makes each session's [`TapKind::Outputs`] tap as it attaches.
     outputs: std::sync::OnceLock<Arc<dyn TapMaker>>,
+    /// Claims each local session's pane as it attaches, and feeds the
+    /// passive observer from the panes it owns (ADR 0051).
+    observer: std::sync::OnceLock<Arc<crate::observer::feed::Feed>>,
 }
 
 /// Makes a tap for each session as it attaches, so the tap hears the
@@ -225,6 +228,9 @@ struct SessionEntry {
 pub(crate) struct DesktopInputPermit {
     permit: mpsc::OwnedPermit<TerminalInput>,
     generation: Arc<()>,
+    /// The pane's observer feed, read with the permit so the text is
+    /// scanned outside the registry's lock.
+    observed: Option<Arc<crate::observer::feed::PaneFeed>>,
 }
 
 #[derive(Debug, Default)]
@@ -300,6 +306,8 @@ struct SessionControl {
     agent_tap_set: Notify,
     /// A recording and an agent screen model listening to the output.
     tap: TapSlot,
+    /// The passive observer's feed, when it owns the pane. Set at attach.
+    observed: Option<Arc<crate::observer::feed::PaneFeed>>,
     /// Bytes of output the session has shown.
     received: AtomicU64,
     /// The last of it: the prompt a password fill looks for.
@@ -513,6 +521,7 @@ impl SessionManager {
             transfers: std::sync::OnceLock::new(),
             device_authorizer: Arc::default(),
             outputs: std::sync::OnceLock::new(),
+            observer: std::sync::OnceLock::new(),
         }
     }
 
@@ -520,6 +529,13 @@ impl SessionManager {
     /// `maker` makes. Set once; sessions attached before have none.
     pub fn set_outputs_tap_maker(&self, maker: Arc<dyn TapMaker>) {
         let _ = self.outputs.set(maker);
+    }
+
+    /// Claims the pane of each session attached from now on, and feeds the
+    /// observer from those it owns. Set once; sessions attached before are
+    /// not claimed.
+    pub fn set_observer_feed(&self, feed: Arc<crate::observer::feed::Feed>) {
+        let _ = self.observer.set(feed);
     }
 
     /// Lets sessions that can carry one take file transfers (ADR 0025),
@@ -667,7 +683,14 @@ impl SessionManager {
             sink.send_answered();
         }
         let agent = meta.agent;
+        let feed = self.observer.get().cloned();
+        // Claimed before the pump starts, so the feed hears the first byte,
+        // and before the handle reaches the view.
+        let observed = feed
+            .as_ref()
+            .and_then(|feed| feed.attach(id, &meta, terminator.probe_root()));
         let control = Arc::new(SessionControl {
+            observed,
             screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
             desktop: Mutex::new(DesktopControl {
                 grid: slot.size,
@@ -740,6 +763,7 @@ impl SessionManager {
             ended: Arc::clone(&self.ended),
             authorizer: Arc::clone(&self.device_authorizer),
             follower,
+            feed,
             slot,
         };
         tokio::spawn(async move {
@@ -860,14 +884,22 @@ impl SessionManager {
         &self,
         id: SessionId,
     ) -> Result<Option<DesktopInputPermit>, SessionError> {
-        let (sender, generation) = {
+        let (sender, generation, observed) = {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
             entry.check_controller(InputSource::Desktop)?;
-            (entry.input.clone(), Arc::clone(&entry.local_generation))
+            (
+                entry.input.clone(),
+                Arc::clone(&entry.local_generation),
+                entry.control.observed.clone(),
+            )
         };
         match sender.try_reserve_owned() {
-            Ok(permit) => Ok(Some(DesktopInputPermit { permit, generation })),
+            Ok(permit) => Ok(Some(DesktopInputPermit {
+                permit,
+                generation,
+                observed,
+            })),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::NotFound(id)),
         }
@@ -883,6 +915,11 @@ impl SessionManager {
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         let line = text.bytes().any(|b| SUBMITS.contains(&b));
+        // Scanned before the lock; reported once the text is admitted.
+        let lines = permit
+            .observed
+            .as_ref()
+            .map_or(0, |feed| feed.submits(text.as_bytes()));
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
         entry.check_controller(InputSource::Desktop)?;
@@ -906,9 +943,15 @@ impl SessionManager {
             if line {
                 entry.control.line_sent.store(true, Ordering::Relaxed);
             }
+            let observed = permit.observed.filter(|_| lines > 0);
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
+            // Not under the registry's lock.
+            drop(sessions);
+            if let Some(observed) = observed {
+                observed.submitted_lines(lines);
+            }
         }
         Ok(true)
     }
@@ -1215,20 +1258,16 @@ impl SessionManager {
         message: TerminalInput,
     ) -> Result<(), SessionError> {
         // Keys typed together come in one write: a Ctrl+C among them counts.
-        let (interrupt, line) = match &message {
-            TerminalInput::Data(bytes) => (
-                bytes.contains(&0x03),
-                bytes.iter().any(|b| SUBMITS.contains(b)),
-            ),
-            TerminalInput::Text(text) => (
-                text.contains('\u{3}'),
-                text.bytes().any(|b| SUBMITS.contains(&b)),
-            ),
+        let typed = match &message {
+            TerminalInput::Data(bytes) => &bytes[..],
+            TerminalInput::Text(text) => text.as_bytes(),
             TerminalInput::Secret(_) | TerminalInput::SecretBytes(_) | TerminalInput::Resize(_) => {
-                (false, false)
+                &[]
             }
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
+        let interrupt = typed.contains(&0x03);
+        let line = typed.iter().any(|b| SUBMITS.contains(b));
         let prepare = || -> Result<_, SessionError> {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
@@ -1287,6 +1326,7 @@ impl SessionManager {
             Ok(Some((
                 entry.input.clone(),
                 InputDelivery::queued(&entry.control.pending_writes, check),
+                entry.control.observed.clone().filter(|_| !typed.is_empty()),
             )))
         };
         // An interrupt can cancel a transfer during admission, before a writer
@@ -1298,13 +1338,22 @@ impl SessionManager {
         } else {
             prepare()
         }?;
-        let Some((input, delivery)) = prepared else {
+        let Some((input, delivery, observed)) = prepared else {
             return Ok(());
         };
+        // Scanned outside the registry's lock, and only for an observed pane.
+        let observed = observed.and_then(|feed| {
+            let lines = feed.submits(typed);
+            (lines > 0).then_some((feed, lines))
+        });
         input
             .send(message.with_delivery(Some(delivery)))
             .await
-            .map_err(|_| SessionError::NotFound(id))
+            .map_err(|_| SessionError::NotFound(id))?;
+        if let Some((observed, lines)) = observed {
+            observed.submitted_lines(lines);
+        }
+        Ok(())
     }
 }
 
@@ -1401,6 +1450,7 @@ struct Close {
     ended: Arc<Mutex<EndedSessions>>,
     authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
     follower: Option<Arc<dyn crate::ports::StreamFollower>>,
+    feed: Option<Arc<crate::observer::feed::Feed>>,
     slot: SessionSlot,
 }
 
@@ -1425,6 +1475,9 @@ impl Close {
         };
         for tap in taps.into_iter().flatten() {
             tap.end();
+        }
+        if let Some(feed) = &self.feed {
+            feed.ended(id, pump.meta.kind);
         }
         let mut slot = Some(self.slot);
         {
@@ -1890,6 +1943,9 @@ impl Pump {
         let taps = lock(&self.control.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.output(batch);
+        }
+        if let Some(observed) = &self.control.observed {
+            observed.output(batch);
         }
     }
 

@@ -5,6 +5,7 @@
 // anywhere else, so every IPC call goes through a typed port here.
 import type { TerminalLooks } from "./bindings.ts";
 import type { AgentsClient } from "./agents.ts";
+import type { ObservedAgentSource } from "./observed-agents.ts";
 import type { GuardClient } from "./guard.ts";
 import type { InspectorClient } from "./inspector.ts";
 import type { HostLinkClient } from "./host-links.ts";
@@ -37,7 +38,7 @@ import type { LinkOpener } from "./links.ts";
 import type { ZmodemClient } from "./zmodem.ts";
 import type { RecordingsClient } from "./recordings.ts";
 import type { MigrationNoticeClient } from "./migration-notice.ts";
-import type { SessionClient } from "./sessions.ts";
+import type { ObservedSessionsClient, SessionClient } from "./sessions.ts";
 
 export async function cloudMachinesClient(): Promise<CloudMachinesClient | undefined> {
   if (import.meta.env.MODE === "e2e") return undefined;
@@ -216,6 +217,12 @@ export {
   type LocalShellView,
   type PromptHandler,
   type PromptKind,
+  type ForegroundAgentView,
+  type ForegroundView,
+  type ObservedAgentChangeView,
+  type ObservedAgentEventView,
+  type ObservedAgentSnapshotView,
+  type ObservedAgentView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -253,12 +260,35 @@ function wakeHostLinks(): void {
   void import("./bindings.ts").then(({ commands }) => commands.linkWake()).catch(() => undefined);
 }
 
+/**
+ * The passive observer's client for this build; the `e2e` build has an
+ * in-memory one, off as the shipped switch is.
+ */
+export async function observedSessionsClient(): Promise<ObservedSessionsClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return new (await import("./fake-observed-sessions.ts")).FakeObservedSessions();
+  }
+  return (await import("./sessions.ts")).tauriObservedSessions;
+}
+
 /** The agents client for this build; the `e2e` build keeps agent sessions in memory. */
 export async function agentsClient(): Promise<AgentsClient> {
   if (import.meta.env.MODE === "e2e") {
     return (await import("./fake-agents.ts")).fakeAgents;
   }
   return (await import("./agents.ts")).tauriAgents;
+}
+
+/**
+ * The observed agent runs (ADR 0051) the views read in place of the
+ * observer's store: the `e2e` build replays recorded streams. The app has
+ * none, so its views read the store (#1047).
+ */
+export async function observedAgentsSource(): Promise<ObservedAgentSource | undefined> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-observed-agents.ts")).fakeObservedAgents;
+  }
+  return undefined;
 }
 
 /** The guard client for this build; the `e2e` build keeps the guard in memory. */
