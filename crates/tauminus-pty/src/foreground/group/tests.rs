@@ -614,3 +614,22 @@ fn a_script_run_through_its_npm_link_is_its_product() {
     fake.front(320);
     assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
 }
+
+/// Pi replaces its arguments with its process title once started, so on
+/// Linux only its start-up shows the script: it is never a run there, also
+/// not in that first moment, so no row appears and goes (#1130).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_product_that_retitles_itself_is_never_a_run_on_linux() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    let pi =
+        "/home/me/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+    fake.job(300, SHELL, 300, NODE, &format!("node {pi}"));
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+    fake.remove(300);
+    fake.job(301, SHELL, 301, NODE, "pi");
+    fake.front(301);
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
