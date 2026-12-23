@@ -12,7 +12,7 @@
 //! no read reaches a network share.
 //!
 //! The observer binds a run on the mode switches a CLI writes, so it needs
-//! the system's ConPTY to pass them through to the session's output. Build
+//! the system's `ConPTY` to pass them through to the session's output. Build
 //! 26300 of Windows 11 does, as the observer lab measured there (#1050); an
 //! older build is reported unsupported, and its panes keep the legacy
 //! foreground path until it is measured.
@@ -55,7 +55,7 @@ const DRIVE_FIXED: u32 = 3;
 /// `STATUS_INFO_LENGTH_MISMATCH`: the buffer was too small.
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32.cast_signed();
 
-/// The first Windows build whose ConPTY was seen passing a CLI's mode
+/// The first Windows build whose `ConPTY` was seen passing a CLI's mode
 /// switches through.
 const PASSTHROUGH_BUILD: u32 = 26_300;
 

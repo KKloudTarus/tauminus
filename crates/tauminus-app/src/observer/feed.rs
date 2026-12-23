@@ -509,7 +509,7 @@ impl PaneFeed {
             return;
         }
         if let Some(held) = state.held.take() {
-            state.held = self.try_offer(held).err();
+            state.held = self.try_offer(held);
         }
     }
 
@@ -534,14 +534,14 @@ impl PaneFeed {
     /// Whether the item was queued, or needs no queue: an observer that is
     /// gone reads nothing.
     fn offer(&self, item: Observed) -> bool {
-        self.try_offer(item).is_ok()
+        self.try_offer(item).is_none()
     }
 
     /// Queues the item, or gives it back when there is no room.
-    fn try_offer(&self, item: Observed) -> Result<(), Observed> {
+    fn try_offer(&self, item: Observed) -> Option<Observed> {
         match self.evidence.try_send(item) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(item)) => Err(item),
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
+            Err(mpsc::error::TrySendError::Full(item)) => Some(item),
         }
     }
 
