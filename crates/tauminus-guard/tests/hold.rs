@@ -238,7 +238,7 @@ fn asks(device: u8) -> Attach {
     Attach {
         client: [device; 16],
         control: true,
-        size: size(80, 24),
+        size: Some(size(80, 24)),
         resume: None,
         window: 256 * 1024,
         screen_first: false,
@@ -443,7 +443,7 @@ fn the_program_has_its_own_terminal_and_only_the_given_environment() {
     let held = place.start(&launch).unwrap();
     let mut client = held.proven(Role::Control);
     client.send(&Frame::Attach(Attach {
-        size: size(91, 33),
+        size: Some(size(91, 33)),
         ..asks(1)
     }));
     client.until("ready");
@@ -1104,7 +1104,7 @@ fn a_watcher_changes_nothing() {
     owner.until("24 80");
     let mut watcher = held.proven(Role::Watch);
     watcher.send(&Frame::Attach(Attach {
-        size: size(10, 5),
+        size: Some(size(10, 5)),
         ..asks(2)
     }));
     assert!(!watcher.attached().control);
@@ -1137,7 +1137,7 @@ fn control_moves_to_whoever_takes_it() {
     let (mut first, _) = held.attach();
     let mut second = held.proven(Role::Control);
     second.send(&Frame::Attach(Attach {
-        size: size(100, 30),
+        size: Some(size(100, 30)),
         ..asks(2)
     }));
     assert!(second.attached().control);

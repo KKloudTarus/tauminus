@@ -191,7 +191,7 @@ impl HeldPtyLauncher {
         Ok(secret)
     }
 
-    fn session(&self, id: HeldId, size: TerminalSize) -> Result<HeldSession, String> {
+    fn session(&self, id: HeldId, size: Option<TerminalSize>) -> Result<HeldSession, String> {
         Ok(HeldSession {
             id,
             secret: self.secret(id)?,
@@ -213,7 +213,7 @@ impl HeldPtyLauncher {
         let helper =
             (self.holders.helper)().ok_or_else(|| not("this build has no helper".into()))?;
         let id = HeldId::from_bytes(id.get().to_be_bytes());
-        let session = self.session(id, size).map_err(not)?;
+        let session = self.session(id, Some(size)).map_err(not)?;
         let argv = argv_of(command, shell).map_err(Unheld::Failed)?;
         let launch = Launch {
             session: id,
@@ -289,13 +289,9 @@ impl KeptShells for HeldPtyLauncher {
         Ok(listed(&String::from_utf8_lossy(&out.stdout)))
     }
 
-    fn attach(
-        &self,
-        id: SessionId,
-        size: TerminalSize,
-    ) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
+    fn attach(&self, id: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
         let held = HeldId::from_bytes(id.get().to_be_bytes());
-        let session = self.session(held, size)?;
+        let session = self.session(held, None)?;
         let dial = self.holders.dial(held);
         let HeldTerminal { stream, note, size } = tokio::runtime::Handle::current()
             .block_on(attach(dial, session))

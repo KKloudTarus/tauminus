@@ -1169,7 +1169,6 @@ pub trait KeptShells: Send + Sync + 'static {
     fn attach(
         &self,
         id: tauminus_domain::SessionId,
-        size: TerminalSize,
     ) -> Result<(HeldNote, TerminalSize, TerminalStream), String>;
 
     /// Drops what is left of one that is over and known to be.

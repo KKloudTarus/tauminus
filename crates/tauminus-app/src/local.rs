@@ -137,36 +137,34 @@ impl LocalShells {
         };
         let meta = SessionMeta::local();
         let (words, code, lost) = match state {
-            KeptState::Here | KeptState::Unreachable => {
-                match kept.attach(id, TerminalSize::default()) {
-                    Ok((note, size, stream)) => {
-                        let meta = SessionMeta {
-                            agent: note.agent.is_some(),
-                            ..meta
-                        };
-                        let slot = slot.with_size(size);
-                        let back = note.agent.as_ref().zip(agents);
-                        let back = back.and_then(|(agent, (list, screens))| {
-                            let back = list.returning(agent);
-                            let back = back.inspect_err(|error| {
-                                tracing::warn!(%id, %error, "a kept agent is not in the list");
-                            });
-                            Some((back.ok()?, list, screens))
+            KeptState::Here | KeptState::Unreachable => match kept.attach(id) {
+                Ok((note, size, stream)) => {
+                    let meta = SessionMeta {
+                        agent: note.agent.is_some(),
+                        ..meta
+                    };
+                    let slot = slot.with_size(size);
+                    let back = note.agent.as_ref().zip(agents);
+                    let back = back.and_then(|(agent, (list, screens))| {
+                        let back = list.returning(agent);
+                        let back = back.inspect_err(|error| {
+                            tracing::warn!(%id, %error, "a kept agent is not in the list");
                         });
-                        let follower = back.as_ref().map(|(one, ..)| Arc::clone(&one.follower));
-                        self.sessions.attach_kept(slot, stream, meta, follower);
-                        if let Some((one, list, screens)) = back {
-                            list.returned(one, id, screens, size, &self.sessions);
-                        }
-                        return;
+                        Some((back.ok()?, list, screens))
+                    });
+                    let follower = back.as_ref().map(|(one, ..)| Arc::clone(&one.follower));
+                    self.sessions.attach_kept(slot, stream, meta, follower);
+                    if let Some((one, list, screens)) = back {
+                        list.returned(one, id, screens, size, &self.sessions);
                     }
-                    Err(why) => {
-                        tracing::warn!(%id, %why, "a kept session could not be reached");
-                        let words = "This session does not answer. It may still run.";
-                        (words, None, true)
-                    }
+                    return;
                 }
-            }
+                Err(why) => {
+                    tracing::warn!(%id, %why, "a kept session could not be reached");
+                    let words = "This session does not answer. It may still run.";
+                    (words, None, true)
+                }
+            },
             KeptState::Ended { code } => {
                 ("This session ended while Tauminus was closed.", code, false)
             }

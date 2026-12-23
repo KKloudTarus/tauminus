@@ -59,7 +59,7 @@ fn frames() -> Vec<Frame> {
         Frame::Attach(Attach {
             client: [9; 16],
             control: true,
-            size: size(80, 24),
+            size: Some(size(80, 24)),
             resume: Some(77),
             window: WINDOW,
             screen_first: true,

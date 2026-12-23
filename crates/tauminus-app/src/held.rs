@@ -102,7 +102,8 @@ pub trait HolderDial: Send + Sync + 'static {
 pub struct HeldSession {
     pub id: HeldId,
     pub secret: Secret,
-    pub size: TerminalSize,
+    /// `None` until a window says one.
+    pub size: Option<TerminalSize>,
     /// Random, one for each run of the app.
     pub client: [u8; 16],
     /// Sent once, when the terminal's looks are not those of the launch.
@@ -202,7 +203,7 @@ pub async fn attach(
 }
 
 impl HeldSession {
-    fn ask(&self, size: TerminalSize, resume: Option<u64>) -> Attach {
+    fn ask(&self, size: Option<TerminalSize>, resume: Option<u64>) -> Attach {
         Attach {
             client: self.client,
             control: true,
@@ -390,7 +391,7 @@ struct Driver {
     ending: watch::Receiver<bool>,
     program: watch::Sender<u32>,
     /// The size the session wants, and the one its screen has.
-    size: TerminalSize,
+    size: Option<TerminalSize>,
     shown: TerminalSize,
     /// The end of the output the session has. `None` until its screen is
     /// whole: before that a new connection must begin again.
@@ -658,7 +659,7 @@ impl Driver {
         };
         let bytes = match input {
             TerminalInput::Resize(size) => {
-                self.size = size;
+                self.size = Some(size);
                 self.link.queue(&Frame::Resize(size));
                 if let Some(delivery) = delivery {
                     delivery.finished();

@@ -905,7 +905,7 @@ impl Holder {
                     }
                 }
             }
-            self.size = Some(attach.size);
+            self.size = attach.size.or(self.size);
             self.resize();
             if let Err(failure) = self.start() {
                 let mut attached = self.attached(index, Resume::Exact, self.output.size());

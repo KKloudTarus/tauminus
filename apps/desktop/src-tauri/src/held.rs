@@ -101,11 +101,20 @@ fn launchers<R: tauri::Runtime>(
         return (Arc::new(plain), None);
     };
     let folder = local_data_dir.join("holder");
+    let key = folder.join("key");
     let held = tauminus_pty::held::HeldPtyLauncher::new(
         plain.clone(),
         home,
         Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder)),
-        Arc::new(own_key),
+        Arc::new(move || {
+            // The keychain asks about every new build that is not signed, and
+            // each terminal would wait for the answer.
+            if cfg!(debug_assertions) {
+                key_in_file(&key).map_err(|error| error.to_string())
+            } else {
+                key_in_keychain()
+            }
+        }),
     );
     match held {
         Ok(held) => {
@@ -133,7 +142,7 @@ fn launchers<R: tauri::Runtime>(
 /// The key from which every held session's secret comes, made on first use.
 /// It is on this device only, and not in what sync carries.
 #[cfg(all(unix, not(test)))]
-fn own_key() -> Result<tauminus_domain::hold::Secret, String> {
+fn key_in_keychain() -> Result<tauminus_domain::hold::Secret, String> {
     use tauminus_domain::hold::Secret;
     use tauminus_store::KeyStore as _;
     const NAME: &str = "held-sessions";
@@ -145,4 +154,51 @@ fn own_key() -> Result<tauminus_domain::hold::Secret, String> {
     let key = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
     keychain.set(NAME, &*key)?;
     Ok(Secret::from_bytes(*key))
+}
+
+/// The same for a debug build, in a file only this user reads.
+#[cfg(unix)]
+fn key_in_file(path: &Path) -> std::io::Result<tauminus_domain::hold::Secret> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut key = zeroize::Zeroizing::new([0; 32]);
+    match std::fs::File::open(path) {
+        Ok(mut file) => file.read_exact(&mut *key)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            *key = rand::random();
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            let mut file = options
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(&*key)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(tauminus_domain::hold::Secret::from_bytes(*key))
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::key_in_file;
+
+    #[test]
+    fn a_debug_build_keeps_one_key_that_only_its_user_reads() {
+        let folder = std::env::temp_dir().join(format!("tauminus-key-{}", std::process::id()));
+        let path = folder.join("holder/key");
+        key_in_file(&path).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        key_in_file(&path).unwrap();
+        let again = std::fs::read(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((first.len(), &first), (32, &again));
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }

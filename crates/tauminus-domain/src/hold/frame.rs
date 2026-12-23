@@ -65,7 +65,8 @@ pub struct Attach {
     pub client: [u8; 16],
     /// Ask to type and resize. Needs the control role.
     pub control: bool,
-    pub size: TerminalSize,
+    /// `None` leaves the terminal as it is, for a client with no window yet.
+    pub size: Option<TerminalSize>,
     /// The end of what the client has already shown.
     pub resume: Option<u64>,
     /// Bytes the client takes before it acknowledges any.
@@ -290,9 +291,11 @@ impl Frame {
                 fields
                     .put(1, &attach.client)
                     .put(2, &[u8::from(attach.control)])
-                    .put(3, &size_bytes(attach.size))
                     .put(5, &attach.window.to_be_bytes())
                     .put(6, &[u8::from(attach.screen_first)]);
+                if let Some(size) = attach.size {
+                    fields.put(3, &size_bytes(size));
+                }
                 if let Some(offset) = attach.resume {
                     fields.put(4, &offset.to_be_bytes());
                 }
@@ -647,7 +650,7 @@ fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
     Ok(Attach {
         client: client.ok_or(Malformed)?,
         control,
-        size: size.ok_or(Malformed)?,
+        size,
         resume,
         window: window.clamp(super::MIN_WINDOW, super::WINDOW),
         screen_first,

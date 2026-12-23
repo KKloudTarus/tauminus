@@ -197,12 +197,19 @@ impl App {
     }
 
     fn try_open(&self, shell: LocalShell) -> Result<(SessionId, View), LaunchError> {
-        let slot = self.sessions.reserve().unwrap();
+        self.try_open_at(shell, TerminalSize::default())
+    }
+
+    fn try_open_at(
+        &self,
+        shell: LocalShell,
+        size: TerminalSize,
+    ) -> Result<(SessionId, View), LaunchError> {
+        let slot = self.sessions.reserve().unwrap().with_size(size);
         let id = slot.id();
         let launcher = Arc::clone(&self.launcher);
-        let stream = self.blocking(move || {
-            launcher.launch_kept(id, &shell, TerminalSize::default(), &HeldNote::default())
-        })?;
+        let stream =
+            self.blocking(move || launcher.launch_kept(id, &shell, size, &HeldNote::default()))?;
         let view = View::default();
         let _in_runtime = self.runtime.enter();
         let opened = self.sessions.attach(
@@ -280,6 +287,32 @@ fn the_next_app_goes_on_with_a_shell() {
     let code = eventually("the exit", || view.0.lock().unwrap().exit);
     assert_eq!(code, Exit(Some(3)));
     eventually("nothing left", || second.kept().is_empty().then_some(()));
+}
+
+#[test]
+fn a_full_screen_program_comes_back_whole() {
+    let home = Home::new();
+    let app = App::start(&home);
+    // Not the size a session has before its window says one.
+    let size = TerminalSize::new(90, 38).unwrap();
+    let script = concat!(
+        "trap 'echo RESIZED' WINCH; printf '\\033[?1049h\\033[H\\033[2JTOP-ROW",
+        "\\033[37;1Hrow-37\\033[38;1HLAST-ROW\\033[5;5H'; while :; do sleep 0.05; done",
+    );
+    let (id, view) = app.try_open_at(sh(script), size).unwrap();
+    view.wait("LAST-ROW");
+    drop(app);
+    let app = App::start(&home);
+    app.restore();
+    let view = app.show(id);
+    view.wait("TOP-ROW");
+    std::thread::sleep(Duration::from_millis(300));
+    let text = view.0.lock().unwrap().text.clone();
+    assert!(
+        text.contains("row-37") && text.contains("LAST-ROW"),
+        "{text:?}"
+    );
+    assert!(!text.contains("RESIZED"), "{text:?}");
 }
 
 #[test]
@@ -531,7 +564,7 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
     let session = HeldSession {
         id: held,
         secret: Secret::from_bytes(KEY).of_session(held),
-        size: TerminalSize::default(),
+        size: Some(TerminalSize::default()),
         client: [9; 16],
         profile: None,
     };
