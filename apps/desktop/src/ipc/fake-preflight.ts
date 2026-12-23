@@ -102,13 +102,9 @@ function foundAgents(now: number): AgentsView {
         version: "1.0.0",
         versionFrom: "packageMetadata",
       }),
-      install({
-        product: "opencode",
-        evidence: "versionCommand",
-        paths: ["/usr/bin/opencode"],
-        version: "1.0",
-        versionFrom: "versionCommand",
-      }),
+      // OpenCode's bare version banner does not name it, so the backend
+      // leaves a copy outside its package layouts unconfirmed.
+      install({ candidates: ["opencode"], paths: ["/usr/bin/opencode"] }),
       install({
         product: "qwen-code",
         evidence: "entryPoint",
@@ -148,13 +144,15 @@ export class FakeInventory implements PreflightClient {
 
   #view(host: string | null): InventoryView {
     const stored = this.#hosts.get(host) ?? { probes: [], defaultShell: null };
-    const found = stored.probes.some((p) => p.group === "os" && p.status === "found");
+    // As the backend: a failed check keeps the system its last check named.
+    const os = stored.probes.find((p) => p.group === "os");
+    const known = (os?.status === "found" || os?.status === "failed") && os.data.length > 0;
     return {
       probes: stored.probes.map((p) => ({ ...p, data: p.data.map((d) => ({ ...d })) })),
       defaultShell: stored.defaultShell,
       agents: stored.agents ? structuredClone(stored.agents) : null,
       // The fake's hosts are all Linux.
-      products: fakeAgentProducts(found ? "linux" : null),
+      products: fakeAgentProducts(known ? "linux" : "notKnown"),
     };
   }
 
@@ -179,16 +177,17 @@ export class FakeInventory implements PreflightClient {
           data: old?.data ?? [],
         };
       });
-      // A failed read keeps the installs of the last one that concluded, stale.
-      const agents = before?.agents
-        ? {
-            ...before.agents,
-            status: "failed",
-            reason,
-            checkedMs: this.now,
-            installs: before.agents.installs.map((i) => ({ ...i, stale: true })),
-          }
-        : null;
+      // A failed read keeps the installs of the last one that concluded,
+      // stale; the first read that fails has none, as the backend's.
+      const installs = structuredClone(before?.agents?.installs ?? []);
+      for (const kept of installs) kept.stale = true;
+      const agents: AgentsView = {
+        status: "failed",
+        reason,
+        checkedMs: this.now,
+        observedMs: before?.agents?.observedMs ?? null,
+        installs,
+      };
       this.#hosts.set(host, { probes, defaultShell: before?.defaultShell ?? null, agents });
       return Promise.resolve(this.#view(host));
     }

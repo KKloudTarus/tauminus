@@ -1250,8 +1250,13 @@ export type AgentProductView = {
 	commands: string[],
 	/**  Native support on the host's system, as the vendor states it. */
 	platform: SupportView,
-	/**  The status sources read beyond the process; `null` when not measured. */
+	/**
+	 *  The status sources read beyond the process on this host; `null` when
+	 *  not measured. A source the capability matrix does not read on the
+	 *  host's family is left out.
+	 */
 	statusSources: StatusSourceView[] | null,
+	/**  What limits those sources on this host, or why none is measured. */
 	statusNote: string | null,
 	launch: SupportView,
 	launchId: string | null,

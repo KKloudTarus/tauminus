@@ -608,6 +608,19 @@ function Hop($dir, $text) {
   if (!(OnDrive $full)) { return $null }
   return [IO.Path]::GetFullPath($full)
 }
+# Whether a junction's whole text names the root of a local volume, as a volume mounted in a
+# folder (a second disk, a Dev Drive) does: that folder is the volume's root, on this machine.
+function MountedVolume($text) {
+  return [bool]($text -match '^(\\\\\?\\)?Volume\{[0-9A-Fa-f-]{36}\}\\$')
+}
+# Whether Real walks into the reparse point $dir as an ordinary directory: a volume mounted in
+# it, or a kind that is no link at all (a cloud-synced folder such as OneDrive's, deduplicated
+# data), whose contents are where they are spelled. Hop still refuses such text as a link target.
+function Passable($dir) {
+  try { $item = Get-Item -LiteralPath $dir -Force } catch { return $false }
+  if ($item.LinkType -ne 'SymbolicLink' -and $item.LinkType -ne 'Junction') { return $true }
+  return ($item.LinkType -eq 'Junction' -and (MountedVolume ([string]@($item.Target)[0])))
+}
 # The directory $path really is, every link on it followed one component at a time from the
 # drive (at most 40), each hop checked before anything under it is looked up; nothing when one
 # leaves the drives or cannot be read. From the first component that does not exist, the rest
@@ -624,7 +637,7 @@ function Real($path) {
     if ($part -eq '.') { continue }
     if ($part -eq '..') { $at = $c.LastIndexOf('\'); if ($at -ge 2) { $c = $c.Substring(0, $at) }; continue }
     $next = $c + '\' + $part
-    if (IsLink $next) {
+    if ((IsLink $next) -and !(Passable $next)) {
       if (++$hops -gt 40) { return $null }
       $text = LinkText $next
       $to = Hop ($c + '\') $text

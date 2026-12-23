@@ -343,8 +343,11 @@ struct AgentProductView {
     commands: Vec<String>,
     /// Native support on the host's system, as the vendor states it.
     platform: SupportView,
-    /// The status sources read beyond the process; `null` when not measured.
+    /// The status sources read beyond the process on this host; `null` when
+    /// not measured. A source the capability matrix does not read on the
+    /// host's family is left out.
     status_sources: Option<Vec<StatusSourceView>>,
+    /// What limits those sources on this host, or why none is measured.
     status_note: Option<String>,
     launch: SupportView,
     launch_id: Option<String>,
@@ -361,12 +364,12 @@ impl AgentProductView {
         let (status_sources, status_note) = match support.status {
             Ok(sources) => {
                 let mut views: Vec<StatusSourceView> = Vec::new();
-                for view in sources.iter().copied().map(StatusSourceView::from) {
+                for view in sources.into_iter().map(StatusSourceView::from) {
                     if !views.contains(&view) {
                         views.push(view);
                     }
                 }
-                (Some(views), None)
+                (Some(views), support.status_note.map(str::to_owned))
             }
             Err(reason) => (None, Some(reason.to_owned())),
         };
@@ -511,24 +514,36 @@ impl From<&tauminus_domain::agent_inventory::AgentInventory> for AgentsView {
         }
     }
 }
-/// The system the host check found, as the catalog's platform support goes:
-/// none for another system or before a check found one.
-fn host_platform(inventory: &HostInventory) -> Option<tauminus_domain::agent_product::Platform> {
+/// The system a host runs, as far as its checks know. A failed check keeps
+/// the system its last concluded check named, and a Windows host over SSH,
+/// which runs no check, is still a Windows host.
+fn host_system(inventory: &HostInventory) -> tauminus_agents::HostSystem {
+    use tauminus_agents::HostSystem;
     use tauminus_domain::agent_product::Platform;
-    let os = inventory
-        .probe("os")
-        .filter(|p| p.status == CheckStatus::Found)?
-        .data
-        .first()?;
-    let name = os.name.to_ascii_lowercase();
+    let Some(os) = inventory.probe("os") else {
+        return HostSystem::NotKnown;
+    };
+    if os.status == CheckStatus::Unsupported
+        && os.reason.as_deref() == Some(Reason::WindowsSsh.message())
+    {
+        return HostSystem::Known(Platform::Windows);
+    }
+    if !matches!(os.status, CheckStatus::Found | CheckStatus::Failed) {
+        return HostSystem::NotKnown;
+    }
+    let Some(name) = os.data.first().map(|d| d.name.to_ascii_lowercase()) else {
+        return HostSystem::NotKnown;
+    };
     if name.starts_with("windows") {
-        Some(Platform::Windows)
+        HostSystem::Known(Platform::Windows)
     } else if name == "darwin" {
-        Some(Platform::MacOs)
+        HostSystem::Known(Platform::MacOs)
     } else if name == "linux" {
-        Some(Platform::Linux)
+        HostSystem::Known(Platform::Linux)
+    } else if name.is_empty() {
+        HostSystem::NotKnown
     } else {
-        None
+        HostSystem::Other
     }
 }
 fn check_status(status: CheckStatus) -> &'static str {
@@ -567,7 +582,7 @@ impl From<HostInventory> for InventoryView {
     fn from(inventory: HostInventory) -> Self {
         Self {
             agents: inventory.agents.as_ref().map(AgentsView::from),
-            products: tauminus_agents::catalog_support(host_platform(&inventory))
+            products: tauminus_agents::catalog_support(host_system(&inventory))
                 .into_iter()
                 .map(AgentProductView::from_support)
                 .collect(),
@@ -1224,6 +1239,131 @@ mod tests {
             SupportView::Unavailable { reason } if reason.contains("WSL")
         ));
         assert_eq!(product("kilo").commands, ["kilo", "kilocode"]);
+    }
+
+    /// Writes the catalog support rows for each host system to the fakes'
+    /// fixture, so the in-memory client and its tests read what this build
+    /// sends instead of a copy by hand. `cargo xtask bindings` runs it and
+    /// fails when the committed file differs.
+    #[test]
+    fn export_agent_product_fixtures() {
+        use tauminus_agents::HostSystem;
+        use tauminus_domain::agent_product::Platform;
+        let systems = [
+            ("notKnown", HostSystem::NotKnown),
+            ("windows", HostSystem::Known(Platform::Windows)),
+            ("macos", HostSystem::Known(Platform::MacOs)),
+            ("linux", HostSystem::Known(Platform::Linux)),
+            ("other", HostSystem::Other),
+        ];
+        let table: serde_json::Map<String, serde_json::Value> = systems
+            .into_iter()
+            .map(|(key, system)| {
+                let rows: Vec<AgentProductView> = tauminus_agents::catalog_support(system)
+                    .into_iter()
+                    .map(AgentProductView::from_support)
+                    .collect();
+                (key.to_owned(), serde_json::to_value(rows).unwrap())
+            })
+            .collect();
+        let body = serde_json::to_string_pretty(&table).unwrap();
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/ipc/agent-products-fixture.ts");
+        // REUSE-IgnoreStart
+        let text = format!(
+            "// SPDX-FileCopyrightText: 2026 Tauminus contributors\n\
+             // SPDX-License-Identifier: GPL-3.0-or-later\n\
+             // Generated by `cargo test -p tauminus-desktop export_agent_product_fixtures`. Do not edit.\n\
+             \n\
+             import type {{ AgentProductView }} from \"./bindings.ts\";\n\
+             \n\
+             /** The catalog support rows the backend sends for each host system. */\n\
+             export const AGENT_PRODUCTS: Readonly<\n\
+             \x20 Record<\"notKnown\" | \"windows\" | \"macos\" | \"linux\" | \"other\", readonly AgentProductView[]>\n\
+             > = {body};\n"
+        );
+        // REUSE-IgnoreEnd
+        std::fs::write(&target, text).expect("write the fixture");
+    }
+
+    /// The products view never answers `available` without knowing the
+    /// system, and keeps "not known yet" apart from another system: a failed
+    /// check keeps the system its last check named, and a Windows host over
+    /// SSH is still Windows.
+    #[test]
+    fn the_products_view_tells_unknown_other_and_kept_systems_apart() {
+        let os = |status: CheckStatus, name: Option<&str>, reason: Option<String>| {
+            let mut stored = inventory(CheckStatus::Found, vec![shell("/bin/sh", true)], None);
+            stored.probes.push(ProbeResult {
+                group: "os".into(),
+                status,
+                reason,
+                checked_ms: 1,
+                observed_ms: Some(1),
+                data: name
+                    .map(|name| Discovery {
+                        name: name.into(),
+                        path: "x86_64".into(),
+                        version: None,
+                        distro_id: None,
+                        signed_in: SignIn::Unknown,
+                        login: false,
+                        args: Vec::new(),
+                        observed_ms: Some(1),
+                    })
+                    .into_iter()
+                    .collect(),
+            });
+            InventoryView::from(stored)
+        };
+        let product = |view: &InventoryView, id: &str| {
+            view.products
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .platform
+                .clone()
+        };
+        let freebsd = os(CheckStatus::Found, Some("FreeBSD"), None);
+        for row in &freebsd.products {
+            assert!(
+                matches!(&row.platform, SupportView::Unavailable { reason } if reason.ends_with("not this system")),
+                "{}",
+                row.id
+            );
+        }
+        let windows_ssh = os(
+            CheckStatus::Unsupported,
+            None,
+            Some(Reason::WindowsSsh.message().to_owned()),
+        );
+        assert!(matches!(
+            product(&windows_ssh, "auggie"),
+            SupportView::Unavailable { reason } if reason.contains("does not support Windows")
+        ));
+        let claude = windows_ssh
+            .products
+            .iter()
+            .find(|p| p.id == "claude-code")
+            .unwrap();
+        assert!(matches!(claude.platform, SupportView::Available));
+        assert!(
+            !claude
+                .status_sources
+                .as_ref()
+                .unwrap()
+                .contains(&StatusSourceView::Hook),
+            "hooks are not measured on Windows"
+        );
+        let kept = os(CheckStatus::Failed, Some("Linux"), Some("timed out".into()));
+        assert!(matches!(product(&kept, "cursor"), SupportView::Available));
+        let never = InventoryView::from(HostInventory::default());
+        assert!(
+            never
+                .products
+                .iter()
+                .all(|row| matches!(&row.platform, SupportView::Limited { reason } if reason.ends_with("not known yet")))
+        );
     }
 
     #[tokio::test]

@@ -1017,30 +1017,43 @@ it("lists one row per installed catalog product and folds the products not found
   // A detection-only product with an install gets its own row, by its catalog name.
   const qwen = clis.getByText("Qwen Code", { exact: true });
   await expect.element(qwen).toBeVisible();
-  expect(qwen.element().getAttribute("data-tip")).toBe(
-    "Status from process presence: not measured for this agent yet",
-  );
   await qwen.click();
+  // What Tauminus reads from it is text in the row, not only a tooltip.
+  await expect
+    .element(clis.getByText("Status from process presence. Not measured for this agent yet."))
+    .toBeVisible();
   // One installation reached by two PATH entries stays one row, with both.
   await expect.element(clis.getByText("/usr/bin/qwen", { exact: true })).toBeVisible();
   await expect.element(clis.getByText("/usr/local/bin/qwen", { exact: true })).toBeVisible();
   await expect
     .element(clis.getByText("Version 0.31.0 · npm @qwen-code/qwen-code", { exact: true }))
     .toBeVisible();
+  const qwenRow = clis.getByRole("listitem").filter({ hasText: "Qwen Code" });
+  await expect
+    .element(qwenRow.getByText("Identified by the file its package or installer puts in place."))
+    .toBeVisible();
+  await expect.element(qwenRow.getByText(/^Checked /u)).toBeVisible();
   await expect
     .element(clis.getByText("Detected only. Tauminus does not start or control it."))
     .toBeVisible();
   // Only a command name matched: no product is claimed.
   const goose = clis.getByText("goose", { exact: true });
   await expect.element(goose).toBeVisible();
-  expect(goose.element().getAttribute("data-tip")).toBe(
-    "Only its name matched. It could be Goose, or another program.",
-  );
   await expect.element(clis.getByText("Unconfirmed", { exact: true })).toBeVisible();
   // Two installs of one unconfirmed name are one row with both.
   expect(clis.getByText("goose", { exact: true }).all()).toHaveLength(1);
   await goose.click();
+  await expect
+    .element(clis.getByText("Matched by its name only. It could be Goose, or another program."))
+    .toBeVisible();
   await expect.element(clis.getByText("/home/dev/.local/bin/goose", { exact: true })).toBeVisible();
+  // An unconfirmed copy at the path OpenCode's own check runs is that row's,
+  // not a second row named by its command.
+  expect(clis.getByText("opencode", { exact: true }).query()).toBeNull();
+  await clis.getByText("OpenCode", { exact: true }).click();
+  await expect
+    .element(clis.getByText("Matched by its name only, at the path its version check runs."))
+    .toBeVisible();
   // The launchable products keep their rows; the others not found are folded.
   await expect.element(clis.getByText("Gemini CLI", { exact: true })).toBeVisible();
   expect(clis.getByText("Hermes Agent", { exact: true }).query()).toBeNull();
@@ -1060,12 +1073,170 @@ it("lists one row per installed catalog product and folds the products not found
   await fits(390);
   await fits(680);
   await fits(820);
-  // A failed rescan keeps the last installs, marked stale with the reason.
+  // A failed rescan keeps the last installs, marked stale, and says why.
   preflight.failChecksWith = "timed out";
   await view.getByRole("button", { name: "Rescan" }).click();
-  const stale = clis.getByText("Stale", { exact: true }).first();
-  await expect.element(stale).toBeVisible();
-  expect(stale.element().getAttribute("data-tip")).toBe("timed out");
+  await expect
+    .element(clis.getByText(/^Could not list the agent CLIs here: Timed out\. Showing what/u))
+    .toBeVisible();
+  // An unconfirmed row that the last check did not see is stale too.
+  await expect.element(clis.getByText("Stale", { exact: true }).first()).toBeVisible();
+  expect(clis.getByText("Unconfirmed", { exact: true }).query()).toBeNull();
+  await expect
+    .element(
+      clis
+        .getByRole("listitem")
+        .filter({ hasText: "/home/dev/.local/bin/goose" })
+        .getByText("Not seen by the last check, which failed: Timed out.")
+        .first(),
+    )
+    .toBeVisible();
+});
+
+/** Presses Tab until `target` has focus, at most `left` times. */
+async function tabTo(target: Element, left = 80): Promise<void> {
+  if (document.activeElement === target) return;
+  if (left === 0) throw new Error("never reached " + (target.textContent ?? ""));
+  await userEvent.keyboard("{Tab}");
+  await tabTo(target, left - 1);
+}
+
+it("opens unconfirmed, stale and failed rows from the keyboard alone", async () => {
+  const preflight = new FakeInventory();
+  await preflight.run("h1");
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={preflight}
+      onClose={() => {}}
+    />,
+  );
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  const summaryOf = (name: string) => {
+    const summary = clis.getByText(name, { exact: true }).element().closest("summary");
+    if (!summary) throw new Error("no summary for " + name);
+    return summary;
+  };
+  await tabTo(summaryOf("goose"));
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(clis.getByText("Matched by its name only. It could be Goose, or another program."))
+    .toBeVisible();
+  // A failed check keeps the rows, each with its reason and when it was last seen.
+  preflight.failChecksWith = "timed out";
+  await view.getByRole("button", { name: "Rescan" }).click();
+  await expect.element(clis.getByText("Check failed", { exact: true }).first()).toBeVisible();
+  const row = (name: string) => clis.getByRole("listitem").filter({ hasText: name });
+  await tabTo(summaryOf("Codex"));
+  await userEvent.keyboard("{Enter}");
+  await expect.element(row("Codex").getByText("Version check failed: Timed out.")).toBeVisible();
+  await expect.element(row("Codex").getByText(/^Checked .* · last seen /u)).toBeVisible();
+  await tabTo(summaryOf("Qwen Code"));
+  await userEvent.keyboard(" ");
+  await expect
+    .element(row("Qwen Code").getByText("Not seen by the last check, which failed: Timed out."))
+    .toBeVisible();
+});
+
+it("says why the first agent read failed or is not run", async () => {
+  const preflight = new FakeInventory();
+  preflight.failChecksWith = "permission denied";
+  await preflight.run("h1");
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={preflight}
+      onClose={() => {}}
+    />,
+  );
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  await expect
+    .element(clis.getByText("Could not list the agent CLIs here: Permission denied."))
+    .toBeVisible();
+  // Nothing is said to be missing when nothing could be read.
+  expect(clis.getByText(/more not found/u).query()).toBeNull();
+  // A row whose check failed opens on its reason even with no install.
+  await clis.getByText("Codex", { exact: true }).click();
+  await expect
+    .element(
+      clis
+        .getByRole("listitem")
+        .filter({ hasText: "Codex" })
+        .getByText("Version check failed: Permission denied."),
+    )
+    .toBeVisible();
+
+  const unsupported = {
+    probes: [],
+    defaultShell: null,
+    agents: {
+      status: "unsupported",
+      reason: "SSH execution on a Windows login shell is not supported",
+      checkedMs: 1,
+      observedMs: null,
+      installs: [],
+    },
+    products: fakeAgentProducts("windows"),
+  } satisfies Awaited<ReturnType<PreflightClient["get"]>>;
+  const other = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={{
+        get: async () => unsupported,
+        run: async () => unsupported,
+        setDefaultShell: async () => unsupported,
+      }}
+      onClose={() => {}}
+    />,
+  );
+  await expect
+    .element(
+      other.getByText(
+        "Agent CLIs are not listed on this host: SSH execution on a Windows login shell is not supported.",
+      ),
+    )
+    .toBeVisible();
+});
+
+it("shows a failed version check beside an install the inventory found", async () => {
+  const preflight = new FakeInventory();
+  await preflight.run("h1");
+  const found = await preflight.get("h1");
+  const codex = found.probes.find((probe) => probe.group === "codex");
+  if (!codex) throw new Error("no codex probe");
+  codex.status = "failed";
+  codex.reason = "codex --version exited with 1";
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={{
+        get: async () => found,
+        run: async () => found,
+        setDefaultShell: async () => found,
+      }}
+      onClose={() => {}}
+    />,
+  );
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  const row = clis.getByRole("listitem").filter({ hasText: "Codex" });
+  await expect.element(row.getByText("Check failed", { exact: true })).toBeVisible();
+  await row.getByText("Codex", { exact: true }).click();
+  await expect
+    .element(row.getByText("Version check failed: Codex --version exited with 1."))
+    .toBeVisible();
+  await expect.element(row.getByText("/usr/bin/codex", { exact: true })).toBeVisible();
 });
 
 it("keeps unchecked offline agents separate from local launch authority", async () => {
@@ -1120,7 +1291,7 @@ it("reads the host agent inventory and rescans only when requested", async () =>
     probes: [],
     defaultShell: null,
     agents: null,
-    products: fakeAgentProducts(null),
+    products: fakeAgentProducts("notKnown"),
   };
   const preflight = {
     get: vi.fn<PreflightClient["get"]>(async () => inventory),
@@ -1185,14 +1356,13 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await expect.element(screen.getByText(/^Not checked yet\./u)).toBeVisible();
   // A custom command has no check, so its status source shows before any.
   const clis = screen.getByRole("region", { name: "Agent CLIs" });
-  const tip = (name: string) =>
-    clis.getByText(name, { exact: true }).element().getAttribute("data-tip");
+  await clis.getByText("Custom command", { exact: true }).click();
   await expect
-    .poll(() => tip("Custom command"))
-    .toBe("Status from process presence. fixture status note");
-  expect(tip("Claude Code")).toBe("Status from hook events");
-  expect(tip("Codex")).toBe("Status from the terminal screen");
-  expect(clis.getByText(/^Status from/u).query()).toBeNull();
+    .element(clis.getByText("Status from process presence. Fixture status note."))
+    .toBeVisible();
+  // Each row says its own source when opened, and only then.
+  await expect.element(clis.getByText("Status from hook events.")).not.toBeVisible();
+  await expect.element(clis.getByText("Status from the terminal screen.")).not.toBeVisible();
   await expect.element(screen.getByRole("switch", { name: "YOLO" })).not.toBeInTheDocument();
   // Nothing to say about restore or hooks: no empty sections.
   expect(screen.getByRole("region", { name: "Attach and restore" }).query()).toBeNull();
@@ -1203,7 +1373,8 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
   await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
   // A scan that finds nothing leaves the source the agent is known to have.
-  expect(tip("Codex")).toBe("Status from the terminal screen");
+  await clis.getByText("Codex", { exact: true }).click();
+  await expect.element(clis.getByText("Status from the terminal screen.")).toBeVisible();
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {

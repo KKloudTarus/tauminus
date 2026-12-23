@@ -52,8 +52,14 @@ interface Row {
   name: string;
   product?: AgentProductView;
   probe?: ProbeView;
+  /** Installs evidence ties to the product. */
   installs: Install[];
-  /** Products an unconfirmed install's command name could be. */
+  /**
+   * Installs only their name ties to the product, at a path the product's own
+   * version check lists: the same copy, so it stays in this row.
+   */
+  byName: Install[];
+  /** For a row of unconfirmed installs: the products their name could be. */
   candidates?: string[];
 }
 
@@ -63,18 +69,25 @@ function commandOf(path: string): string {
   return file.replace(/\.(exe|com|cmd|bat|ps1)$/iu, "").toLowerCase() || path;
 }
 
+/** Whether two paths name one file: Windows paths compare without case. */
+function samePath(a: string, b: string): boolean {
+  return a === b || (/^[A-Za-z]:[\\/]/u.test(a) && a.toLowerCase() === b.toLowerCase());
+}
+
 /**
  * The rows of a host's agent CLIs, in catalog order: every product Tauminus
  * can launch, every other product with an install, then one row per command
  * name that only its name ties to a product, with every install of that name
- * (a `.cmd` and a `.ps1` beside it are two). A product is listed as not found
- * only when no install, confirmed or not, could be it.
+ * (a `.cmd` and a `.ps1` beside it are two). An unconfirmed install at a path
+ * a product's own version check lists is that product's row. A product is
+ * listed as not found only when no install, confirmed or not, could be it.
  */
 function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: string[] } {
   const products = inventory?.products ?? [];
   const installs = inventory?.agents?.installs ?? [];
   const unconfirmed = installs.filter((install) => install.product === null);
   const maybe = new Set(unconfirmed.flatMap((install) => install.candidates));
+  const claimed = new Set<Install>();
   const listed: Row[] = [];
   const absent: string[] = [];
   for (const product of products) {
@@ -82,19 +95,27 @@ function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: st
     const probe = product.probeGroup
       ? inventory?.probes.find((p) => p.group === product.probeGroup)
       : undefined;
-    if (product.launchId !== null || mine.length > 0) {
+    const checked = (probe?.data ?? []).map((entry) => entry.path).filter(Boolean);
+    const byName = unconfirmed.filter(
+      (install) =>
+        install.candidates.includes(product.id) &&
+        install.paths.some((path) => checked.some((other) => samePath(path, other))),
+    );
+    for (const install of byName) claimed.add(install);
+    if (product.launchId !== null || mine.length > 0 || byName.length > 0) {
       listed.push({
         key: product.id,
         name: product.name,
         product,
         ...(probe ? { probe } : {}),
         installs: mine,
+        byName,
       });
     } else if (!maybe.has(product.id)) absent.push(product.name);
   }
   const nameOf = (id: string) => products.find((p) => p.id === id)?.name ?? id;
   const byCommand = new Map<string, Install[]>();
-  for (const install of unconfirmed) {
+  for (const install of unconfirmed.filter((i) => !claimed.has(i))) {
     const command = commandOf(install.paths[0] ?? "");
     byCommand.set(command, [...(byCommand.get(command) ?? []), install]);
   }
@@ -103,11 +124,20 @@ function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: st
     listed.push({
       key: "unconfirmed:" + command,
       name: command,
-      installs: group,
+      installs: [],
+      byName: group,
       candidates: candidates.map(nameOf),
     });
   }
   return { listed, absent };
+}
+
+const at = (ms: number) => new Date(ms).toLocaleString();
+
+/** A reason the backend writes in lower case, as a sentence of its own. */
+function sentence(text: string): string {
+  const first = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/u.test(first) ? first : first + ".";
 }
 
 export function AgentInventory({
@@ -160,10 +190,11 @@ export function AgentInventory({
   // known without a check, so it is listed on its own.
   const adapters = new Set(listed.map((row) => row.product?.launchId).filter(Boolean));
   const unprobed = capabilities.filter((row) => !adapters.has(row.id));
-  const checked = launchable.length > 0 || Boolean(inventory?.agents);
+  const found = inventory?.agents ?? null;
+  const checked = launchable.length > 0 || Boolean(found);
   const needsConnection = !online && !checked;
-  const concluded =
-    inventory?.agents?.status === "found" || inventory?.agents?.status === "notFound";
+  const concluded = found?.status === "found" || found?.status === "notFound";
+  const unread = found && (found.status === "failed" || found.status === "unsupported");
   return (
     <>
       <section aria-label="Agent CLIs" className="tm-set-block">
@@ -193,6 +224,17 @@ export function AgentInventory({
         {online && !busy && !error && !checked && (
           <p className="tm-set-desc">Not checked yet. Rescan only reads; nothing is installed.</p>
         )}
+        {unread && (
+          <p className="tm-set-desc">
+            {found.status === "failed"
+              ? "Could not list the agent CLIs here"
+              : "Agent CLIs are not listed on this host"}
+            {found.reason ? ": " + sentence(found.reason) : "."}
+            {found.installs.length > 0 && found.observedMs !== null
+              ? ` Showing what was found ${at(found.observedMs)}.`
+              : ""}
+          </p>
+        )}
         {capabilityError && (
           <p role="alert" className="tm-set-error">
             Could not read agent status sources.
@@ -208,17 +250,22 @@ export function AgentInventory({
                   row={row}
                   local={local}
                   capability={capabilities.find((c) => c.id === row.product?.launchId)}
-                  agentsStatus={inventory?.agents ?? null}
+                  agentsStatus={found}
                 />
               ))}
             {(checked ? unprobed : capabilities).map((row) => (
               <li key={row.id}>
-                <div>
-                  <span className="tm-set-agent-name">
-                    <ProductIcon product={row.id} fallback={<AgentMark />} />
-                    <strong data-tip={sourceTip(row)}>{row.name}</strong>
-                  </span>
-                </div>
+                <details>
+                  <summary aria-label={row.name}>
+                    <span className="tm-set-agent-summary">
+                      <span className="tm-set-agent-name">
+                        <ProductIcon product={row.id} fallback={<AgentMark />} />
+                        <strong>{row.name}</strong>
+                      </span>
+                    </span>
+                  </summary>
+                  <p className="tm-set-desc">{sourceText(row)}</p>
+                </details>
               </li>
             ))}
           </ul>
@@ -257,86 +304,103 @@ function AgentRow({
   capability: Capability | undefined;
   agentsStatus: AgentsView | null;
 }) {
-  const { product, probe, installs } = row;
+  const { product, probe, installs, byName } = row;
   const item = probe?.data[0];
-  const state = rowState(row, agentsStatus);
+  const state = rowState(row);
+  // The copy a shell runs first gives the row its version.
+  const first = installs[0] ?? byName[0];
   const version =
-    installs.find((install) => install.version)?.version ??
-    item?.version?.replace(/^[A-Za-z-]+\s+/u, "") ??
-    null;
-  const tip = capability
-    ? sourceTip(capability)
+    (first ? first.version : null) ?? item?.version?.replace(/^[A-Za-z-]+\s+/u, "") ?? null;
+  const status = capability
+    ? sourceText(capability)
     : product
-      ? productTip(product)
+      ? productText(product)
       : row.candidates?.length
-        ? "Only its name matched. It could be " +
+        ? "Matched by its name only. It could be " +
           row.candidates.join(" or ") +
           ", or another program."
-        : undefined;
+        : null;
   const summary = (
     <span className="tm-set-agent-summary">
       <span className="tm-set-agent-name">
         <ProductIcon product={product?.id} fallback={<AgentMark />} />
-        <strong data-tip={tip}>{row.name}</strong>
+        <strong data-tip={status ?? undefined}>{row.name}</strong>
         {version ? <span className="tm-set-desc">{version}</span> : null}
       </span>
-      <span data-tone={state.tone} data-tip={state.tip}>
-        {state.text}
-      </span>
+      <span data-tone={state.tone}>{state.text}</span>
     </span>
   );
-  const paths = probe?.status === "found" ? probe.data.filter((entry) => entry.path) : [];
+  const paths =
+    installs.length + byName.length === 0 && probe?.status === "found"
+      ? probe.data.filter((entry) => entry.path)
+      : [];
   const platform =
     product && product.platform.state !== "available" ? product.platform.reason : null;
-  const open = installs.length > 0 || paths.length > 0;
+  const fresh = freshness(row, agentsStatus);
   return (
     <li>
-      {open ? (
-        <details>
-          <summary>{summary}</summary>
-          {installs.length > 0
-            ? installs.map((install) => (
-                <InstallDetails key={install.paths.join("\n")} install={install} />
-              ))
-            : paths.map((entry) => (
-                <code key={entry.path} className="wrap-anywhere">
-                  {entry.path}
-                </code>
-              ))}
-          {platform && <p className="tm-set-desc">Not supported here: {platform}.</p>}
-          {item && (
+      <details>
+        <summary>{summary}</summary>
+        {status && <p className="tm-set-desc">{status}</p>}
+        {probe && probeText(probe) && <p className="tm-set-desc">{probeText(probe)}</p>}
+        {installs.map((install) => (
+          <InstallDetails key={install.paths.join("\n")} install={install} agents={agentsStatus} />
+        ))}
+        {byName.map((install) => (
+          <InstallDetails
+            key={install.paths.join("\n")}
+            install={install}
+            agents={agentsStatus}
+            byName={product !== undefined}
+          />
+        ))}
+        {paths.map((entry) => (
+          <code key={entry.path} className="wrap-anywhere">
+            {entry.path}
+          </code>
+        ))}
+        {platform && <p className="tm-set-desc">{sentence(platform)}</p>}
+        {item && (
+          <p className="tm-set-desc">
+            {probe?.status === "found" ? "" : "At the last check that read it: "}
+            {item.signedIn === "signedIn"
+              ? "Signed in"
+              : item.signedIn === "signedOut"
+                ? "Signed out"
+                : "Sign-in unknown"}
+          </p>
+        )}
+        {product && product.launchId === null && (
+          <p className="tm-set-desc">Detected only. Tauminus does not start or control it.</p>
+        )}
+        {fresh && <p className="tm-set-desc">{fresh}</p>}
+        {local && probe?.group === "opencode" && item && (
+          <details>
+            <summary>Configure permissions</summary>
             <p className="tm-set-desc">
-              {item.signedIn === "signedIn"
-                ? "Signed in"
-                : item.signedIn === "signedOut"
-                  ? "Signed out"
-                  : "Sign-in unknown"}
+              Review the permission schema for OpenCode {item.version ?? "on this device"} before
+              editing opencode.json or opencode.jsonc in your project. Choose ask, allow or deny per
+              action where supported. Keep existing restrictions and restart OpenCode. Tauminus
+              leaves the configuration unchanged.
             </p>
-          )}
-          {product && product.launchId === null && (
-            <p className="tm-set-desc">Detected only. Tauminus does not start or control it.</p>
-          )}
-          {local && probe?.group === "opencode" && item && (
-            <details>
-              <summary>Configure permissions</summary>
-              <p className="tm-set-desc">
-                Review the permission schema for OpenCode {item.version ?? "on this device"} before
-                editing opencode.json or opencode.jsonc in your project. Choose ask, allow or deny
-                per action where supported. Keep existing restrictions and restart OpenCode.
-                Tauminus leaves the configuration unchanged.
-              </p>
-            </details>
-          )}
-        </details>
-      ) : (
-        summary
-      )}
+          </details>
+        )}
+      </details>
     </li>
   );
 }
 
 /** One installation: every `PATH` entry to it, the first the one a shell runs, and its facts. */
-function InstallDetails({ install }: { install: Install }) {
+function InstallDetails({
+  install,
+  agents,
+  byName = false,
+}: {
+  install: Install;
+  agents: AgentsView | null;
+  /** Shown in a product's row although only its name ties it to the product. */
+  byName?: boolean;
+}) {
   const facts = [
     install.version ? "Version " + install.version : "Version unknown",
     install.source
@@ -348,6 +412,11 @@ function InstallDetails({ install }: { install: Install }) {
       : "Source unknown",
   ];
   const note = TARGET[install.state];
+  const evidence = install.evidence
+    ? EVIDENCE[install.evidence]
+    : byName
+      ? "Matched by its name only, at the path its version check runs"
+      : null;
   return (
     <div className="tm-set-agent-install" data-stale={install.stale || undefined}>
       {install.paths.map((path) => (
@@ -355,57 +424,74 @@ function InstallDetails({ install }: { install: Install }) {
           {path}
         </code>
       ))}
-      <p
-        className="tm-set-desc"
-        data-tip={install.evidence ? EVIDENCE[install.evidence] : undefined}
-      >
+      <p className="tm-set-desc">
         {facts.join(" · ")}
         {note ? " · " + note : ""}
-        {install.stale ? " · Not seen by the last check" : ""}
       </p>
+      {evidence && <p className="tm-set-desc">{evidence}.</p>}
+      {install.stale && (
+        <p className="tm-set-desc">
+          Not seen by the last check
+          {agents?.reason ? ", which failed: " + sentence(agents.reason) : "."}
+        </p>
+      )}
     </div>
   );
 }
 
-function rowState(
-  row: Row,
-  agents: AgentsView | null,
-): { text: string; tone: "ok" | "off" | "bad" | "warn"; tip?: string } {
-  const { probe, installs } = row;
-  if (installs.length > 0) {
+/** When the row's facts were last checked, and when they were last seen if older. */
+function freshness(row: Row, agents: AgentsView | null): string | null {
+  const fromInventory = row.installs.length + row.byName.length > 0 ? agents : null;
+  const checked = Math.max(row.probe?.checkedMs ?? 0, fromInventory?.checkedMs ?? 0);
+  if (checked === 0) return null;
+  const stale =
+    row.probe?.status === "failed" ||
+    [...row.installs, ...row.byName].some((install) => install.stale);
+  const seen = stale ? (fromInventory?.observedMs ?? row.probe?.observedMs ?? null) : null;
+  return `Checked ${at(checked)}` + (seen !== null ? ` · last seen ${at(seen)}` : "");
+}
+
+/** What the product's own version check said, when there is more to say than its paths. */
+function probeText(probe: ProbeView): string | null {
+  const why = probe.reason ? ": " + sentence(probe.reason) : ".";
+  if (probe.status === "failed") return "Version check failed" + why;
+  if (probe.status === "unsupported") return "Version check not run here" + why;
+  if (probe.status === "notFound") return "Its version check found nothing" + why;
+  return null;
+}
+
+function rowState(row: Row): { text: string; tone: Tone } {
+  const { probe, installs, byName } = row;
+  // A failed version check is shown whatever the inventory holds.
+  if (probe?.status === "failed") return { text: "Check failed", tone: "bad" };
+  const all = [...installs, ...byName];
+  if (all.length > 0) {
+    if (all.every((install) => install.stale)) return { text: "Stale", tone: "warn" };
     if (row.candidates) return { text: "Unconfirmed", tone: "off" };
-    const why = agents?.reason ?? undefined;
-    if (installs.every((install) => install.stale)) {
-      return { text: "Stale", tone: "warn", ...(why ? { tip: why } : {}) };
-    }
-    if (installs.every((install) => install.state === "missing")) {
+    if (all.every((install) => install.state === "missing")) {
       return { text: "Target missing", tone: "bad" };
     }
-    return {
-      text: installs.length > 1 ? `${installs.length} installs` : "Found",
-      tone: "ok",
-    };
+    if (installs.length === 0 && probe?.status !== "found") {
+      return { text: "Unconfirmed", tone: "off" };
+    }
+    return { text: all.length > 1 ? `${all.length} installs` : "Found", tone: "ok" };
   }
-  const reason = probe?.reason ?? undefined;
-  const withReason = reason ? { tip: reason } : {};
   if (!probe) return { text: "Not checked", tone: "off" };
-  if (probe.status === "notFound") return { text: "Not installed", tone: "off", ...withReason };
-  if (probe.status === "failed") return { text: "Check failed", tone: "bad", ...withReason };
-  if (probe.status === "unsupported") return { text: "Unavailable", tone: "off", ...withReason };
+  if (probe.status === "notFound") return { text: "Not installed", tone: "off" };
+  if (probe.status === "unsupported") return { text: "Unavailable", tone: "off" };
   return probe.data[0] ? { text: "Found", tone: "ok" } : { text: "Not checked", tone: "off" };
 }
 
-function sourceTip(source: Capability) {
-  const label = "Status from " + SOURCE_LABEL[source.status];
-  return source.statusNote ? label + ". " + source.statusNote : label;
+type Tone = "ok" | "off" | "bad" | "warn";
+
+function sourceText(source: Capability) {
+  const label = "Status from " + SOURCE_LABEL[source.status] + ".";
+  return source.statusNote ? label + " " + sentence(source.statusNote) : label;
 }
 
-function productTip(product: AgentProductView) {
+function productText(product: AgentProductView) {
   const sources = product.statusSources;
-  if (!sources?.length) {
-    return (
-      "Status from " + SOURCE_LABEL.process + (product.statusNote ? ": " + product.statusNote : "")
-    );
-  }
-  return "Status from " + sources.map((s) => SOURCE_LABEL[s]).join(", ");
+  const note = product.statusNote ? " " + sentence(product.statusNote) : "";
+  if (!sources?.length) return "Status from " + SOURCE_LABEL.process + "." + note;
+  return "Status from " + sources.map((s) => SOURCE_LABEL[s]).join(", ") + "." + note;
 }

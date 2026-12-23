@@ -127,18 +127,34 @@ pub fn matrix(family: Option<OsFamily>) -> [Capabilities; AgentCli::ALL.len()] {
     AgentCli::ALL.map(|cli| capabilities(cli, family))
 }
 
+/// The system a host runs, as far as its checks know: the catalog states
+/// support for Windows, macOS and Linux only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSystem {
+    /// No check has named it yet.
+    NotKnown,
+    Known(Platform),
+    /// A system the catalog states nothing for, such as FreeBSD.
+    Other,
+}
+
 /// What Tauminus can tell and do about one catalog product on a host (#1059),
 /// each fact apart: whether its vendor supports the host's system, which
-/// status sources Tauminus reads from it, whether Tauminus can launch it and
-/// whether it compares a copy with its releases. Nothing here is a grant, and
-/// none of it comes from what a host has installed: that is the inventory's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// status sources Tauminus reads from it there, whether Tauminus can launch
+/// it and whether it compares a copy with its releases. Nothing here is a
+/// grant, and none of it comes from what a host has installed: that is the
+/// inventory's.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductSupport {
     pub product: AgentProduct,
     /// Native support on the host's system, as the vendor states it.
     pub platform: Support,
-    /// The status sources read beyond the process, or why none is known.
-    pub status: Result<&'static [Source], &'static str>,
+    /// The status sources read beyond the process on this host, or why none
+    /// is known. A source the capability matrix does not read on the host's
+    /// family (Claude Code's hooks on Windows) is left out.
+    pub status: Result<Vec<Source>, &'static str>,
+    /// What limits those sources on this host, as [`Capabilities::status_note`].
+    pub status_note: Option<&'static str>,
     /// Starting it in a terminal: only a product with a launch adapter.
     pub launch: Support,
     /// Comparing an installed copy with its release channel.
@@ -148,35 +164,44 @@ pub struct ProductSupport {
 const NO_ADAPTER: &str = "Tauminus recognizes this agent but cannot start it";
 const NO_RELEASE_CHECK: &str = "Tauminus does not compare this agent with its releases";
 
-/// What [`ProductSupport`] says of `product` on a host running `platform`,
-/// or on any host when the system is not known yet: then a fact that
-/// depends on it is [`Support::Limited`]. O(1).
+/// What [`ProductSupport`] says of `product` on a host running `system`. A
+/// launch adapter's status sources and launch follow [`capabilities`] for the
+/// host's family, so the two answers never disagree. O(n) in the product's
+/// status sources.
 #[must_use]
-pub fn product_support(product: AgentProduct, platform: Option<Platform>) -> ProductSupport {
+pub fn product_support(product: AgentProduct, system: HostSystem) -> ProductSupport {
     let profile = product.profile();
-    let family = platform.map(|p| match p {
-        Platform::Windows => OsFamily::Windows,
-        Platform::MacOs | Platform::Linux => OsFamily::Posix,
-    });
-    let launch = match profile.launch {
-        Some(cli) if profile.permits.launch == Permit::Supported => {
-            capabilities(cli, family).launch
-        }
-        _ => Support::Unavailable(NO_ADAPTER),
+    let family = match system {
+        HostSystem::Known(Platform::Windows) => Some(OsFamily::Windows),
+        HostSystem::Known(Platform::MacOs | Platform::Linux) => Some(OsFamily::Posix),
+        HostSystem::NotKnown | HostSystem::Other => None,
     };
+    let adapter = profile
+        .launch
+        .filter(|_| profile.permits.launch == Permit::Supported)
+        .map(|cli| capabilities(cli, family));
+    let launch = adapter.map_or(Support::Unavailable(NO_ADAPTER), |caps| caps.launch);
     let update =
         if profile.permits.update == Permit::Supported && profile.keys.release_package.is_some() {
             Support::Available
         } else {
             Support::Unavailable(NO_RELEASE_CHECK)
         };
+    let status = match profile.status {
+        Fact::Known(sources) => Ok(sources
+            .iter()
+            .copied()
+            .filter(|&source| {
+                source != Source::Hook || adapter.is_none_or(|caps| caps.status == Source::Hook)
+            })
+            .collect()),
+        Fact::Unknown => Err(NOT_MEASURED),
+    };
     ProductSupport {
         product,
-        platform: platform_support(product, platform),
-        status: match profile.status {
-            Fact::Known(sources) => Ok(sources),
-            Fact::Unknown => Err(NOT_MEASURED),
-        },
+        platform: platform_support(product, system),
+        status,
+        status_note: adapter.and_then(|caps| caps.status_note),
         launch,
         update,
     }
@@ -184,20 +209,32 @@ pub fn product_support(product: AgentProduct, platform: Option<Platform>) -> Pro
 
 /// Every catalog product's [`ProductSupport`], in catalog order.
 #[must_use]
-pub fn catalog_support(platform: Option<Platform>) -> [ProductSupport; AgentProduct::ALL.len()] {
-    AgentProduct::ALL.map(|product| product_support(product, platform))
+pub fn catalog_support(system: HostSystem) -> [ProductSupport; AgentProduct::ALL.len()] {
+    AgentProduct::ALL.map(|product| product_support(product, system))
 }
 
-fn platform_support(product: AgentProduct, platform: Option<Platform>) -> Support {
-    let Some(platform) = platform else {
-        return if Platform::ALL
-            .into_iter()
-            .all(|p| product.on(p) == Os::Supported)
-        {
-            Support::Available
-        } else {
-            Support::Limited("not on every system: it depends on the host")
-        };
+/// Each reason reads as a sentence on its own, so a view prints it without a
+/// prefix that would misstate it.
+fn platform_support(product: AgentProduct, system: HostSystem) -> Support {
+    let platform = match system {
+        HostSystem::Known(platform) => platform,
+        HostSystem::Other => {
+            return Support::Unavailable(
+                "its vendor states support for Windows, macOS and Linux only, not this system",
+            );
+        }
+        HostSystem::NotKnown => {
+            return Support::Limited(
+                if Platform::ALL
+                    .into_iter()
+                    .all(|p| product.on(p) == Os::Supported)
+                {
+                    "its vendor supports Windows, macOS and Linux; this host's system is not known yet"
+                } else {
+                    "its vendor supports some systems only; this host's system is not known yet"
+                },
+            );
+        }
     };
     match (product.on(platform), platform) {
         (Os::Supported, _) => Support::Available,
@@ -239,50 +276,109 @@ mod tests {
     #[test]
     fn product_support_keeps_platform_status_launch_and_update_apart() {
         let systems = [
-            None,
-            Some(Platform::Windows),
-            Some(Platform::MacOs),
-            Some(Platform::Linux),
+            HostSystem::NotKnown,
+            HostSystem::Other,
+            HostSystem::Known(Platform::Windows),
+            HostSystem::Known(Platform::MacOs),
+            HostSystem::Known(Platform::Linux),
         ];
-        for platform in systems {
-            let rows = catalog_support(platform);
+        for system in systems {
+            let rows = catalog_support(system);
             assert_eq!(rows.len(), AgentProduct::ALL.len());
             for (row, product) in rows.iter().zip(AgentProduct::ALL) {
                 assert_eq!(row.product, product);
                 let profile = product.profile();
                 if let Some(cli) = profile.launch {
-                    let family = platform.map(|p| {
-                        if p == Platform::Windows {
-                            OsFamily::Windows
-                        } else {
-                            OsFamily::Posix
-                        }
-                    });
-                    assert_eq!(row.launch, capabilities(cli, family).launch, "{product:?}");
+                    assert_eq!(
+                        row.launch,
+                        capabilities(cli, family_of(system)).launch,
+                        "{product:?}"
+                    );
                 } else {
                     assert_eq!(row.launch, Support::Unavailable(NO_ADAPTER), "{product:?}");
                     assert_eq!(row.update, Support::Unavailable(NO_RELEASE_CHECK));
                 }
                 assert_eq!(row.status.is_ok(), profile.status.known().is_some());
-                match (platform, row.platform) {
-                    (Some(p), Support::Available) => assert_eq!(product.on(p), Os::Supported),
-                    (Some(p), Support::Unavailable(reason)) => {
+                // Never an unexplained answer: Available only where the vendor
+                // supports the known system, and every other answer has a reason.
+                match (system, &row.platform) {
+                    (HostSystem::Known(p), Support::Available) => {
+                        assert_eq!(product.on(p), Os::Supported);
+                    }
+                    (HostSystem::Known(p), Support::Unavailable(reason)) => {
                         assert_ne!(product.on(p), Os::Supported);
                         assert!(reason.starts_with("its vendor"), "{reason}");
                     }
-                    (None, Support::Available | Support::Limited(_)) => {}
-                    (_, other) => panic!("{product:?} {platform:?}: {other:?}"),
+                    (HostSystem::NotKnown, Support::Limited(reason)) => {
+                        assert!(reason.ends_with("not known yet"), "{reason}");
+                    }
+                    (HostSystem::Other, Support::Unavailable(reason)) => {
+                        assert!(reason.ends_with("not this system"), "{reason}");
+                    }
+                    (_, other) => panic!("{product:?} {system:?}: {other:?}"),
                 }
             }
         }
-        let auggie = product_support(AgentProduct::Auggie, Some(Platform::Windows));
+        let auggie = product_support(AgentProduct::Auggie, HostSystem::Known(Platform::Windows));
         assert!(matches!(auggie.platform, Support::Unavailable(r) if r.contains("WSL")));
-        let claude = product_support(AgentProduct::ClaudeCode, None);
-        assert_eq!(claude.platform, Support::Available);
+        let claude = product_support(AgentProduct::ClaudeCode, HostSystem::Other);
+        assert!(matches!(claude.platform, Support::Unavailable(_)));
         assert_eq!(claude.update, Support::Available);
+        // A vendor that leaves a system unstated is not said to exclude it.
         assert_eq!(
-            product_support(AgentProduct::Cline, None).platform,
-            Support::Limited("not on every system: it depends on the host")
+            product_support(AgentProduct::Cline, HostSystem::Known(Platform::Windows)).platform,
+            Support::Unavailable("its vendor does not state native Windows support")
+        );
+    }
+
+    fn family_of(system: HostSystem) -> Option<OsFamily> {
+        match system {
+            HostSystem::Known(Platform::Windows) => Some(OsFamily::Windows),
+            HostSystem::Known(_) => Some(OsFamily::Posix),
+            HostSystem::NotKnown | HostSystem::Other => None,
+        }
+    }
+
+    /// The products view and the capability matrix answer one host the same
+    /// way: a source the matrix does not read on a family is never claimed
+    /// there, and the matrix's own source and note are carried.
+    #[test]
+    fn product_status_sources_follow_the_matrix_on_each_family() {
+        for system in [
+            HostSystem::NotKnown,
+            HostSystem::Known(Platform::Windows),
+            HostSystem::Known(Platform::Linux),
+        ] {
+            for product in AgentProduct::ALL {
+                let row = product_support(product, system);
+                let Some(cli) = product.profile().launch else {
+                    assert_eq!(row.status_note, None);
+                    continue;
+                };
+                let caps = capabilities(cli, family_of(system));
+                assert_eq!(row.status_note, caps.status_note, "{product:?} {system:?}");
+                let sources = row.status.clone().unwrap_or_default();
+                assert_eq!(
+                    sources.contains(&Source::Hook),
+                    caps.status == Source::Hook,
+                    "{product:?} {system:?}"
+                );
+                assert!(
+                    caps.status == Source::Process || sources.contains(&caps.status),
+                    "{product:?} {system:?}: {sources:?} lacks {:?}",
+                    caps.status
+                );
+            }
+        }
+        let windows = product_support(
+            AgentProduct::ClaudeCode,
+            HostSystem::Known(Platform::Windows),
+        );
+        assert_eq!(windows.status, Ok(vec![Source::Screen, Source::Osc7501]));
+        assert!(
+            windows
+                .status_note
+                .is_some_and(|n| n.contains("not measured"))
         );
     }
 

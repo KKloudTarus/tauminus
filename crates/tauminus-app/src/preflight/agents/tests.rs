@@ -1079,6 +1079,83 @@ async fn a_windows_link_hop_never_leaves_the_drives() {
     assert_eq!(got, want, "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// Windows only: a volume mounted in a folder (a junction whose whole text is the volume's
+/// root) and a reparse point that is no link at all, as the synced folders of `OneDrive`
+/// are, are walked as ordinary directories, so a `PATH` entry under one is still read. A link to a
+/// volume, a share or a device path is still refused as a hop.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_walk_enters_mounted_volumes_and_synced_folders() {
+    use std::fmt::Write as _;
+    const GUID: &str = "0123abcd-0000-4000-8000-00000000abcd";
+    let texts = [
+        (format!("Volume{{{GUID}}}\\"), true),
+        (format!(r"\\?\Volume{{{GUID}}}\"), true),
+        (format!("Volume{{{GUID}}}"), false),
+        (format!(r"Volume{{{GUID}}}\tools"), false),
+        (r"GLOBALROOT\Device\HarddiskVolume3\".to_owned(), false),
+        (r"UNC\server\share\".to_owned(), false),
+        (r"C:\tools\".to_owned(), false),
+    ];
+    let mut script = format!(
+        "{}\n{}\n",
+        scripts::windows_prelude(),
+        scripts::windows_agent_functions()
+    );
+    for (text, _) in &texts {
+        let _ = writeln!(
+            script,
+            "[Console]::WriteLine('<' + (MountedVolume '{text}') + '|' + (Hop 'C:\\x' '{text}') + '>')"
+        );
+    }
+    // A synced folder of this machine's OneDrive, read only, where there is one.
+    let synced = std::env::var("OneDrive")
+        .ok()
+        .map(|root| std::path::Path::new(&root).join("Documents"))
+        .filter(|dir| {
+            use std::os::windows::fs::MetadataExt as _;
+            const REPARSE_POINT: u32 = 0x400;
+            std::fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.file_attributes() & REPARSE_POINT != 0 && !m.is_symlink())
+        });
+    if let Some(dir) = &synced {
+        let _ = writeln!(
+            script,
+            "[Console]::WriteLine('real<' + (Real '{}') + '>')",
+            dir.display()
+        );
+    }
+    let output = tokio::process::Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let got: Vec<_> = text.lines().filter(|l| l.starts_with('<')).collect();
+    let want: Vec<_> = texts
+        .iter()
+        .map(|(text, mounted)| {
+            let hop = if text.starts_with("C:") {
+                text.as_str()
+            } else {
+                ""
+            };
+            format!("<{}|{hop}>", if *mounted { "True" } else { "False" })
+        })
+        .collect();
+    assert_eq!(got, want, "{}", String::from_utf8_lossy(&output.stderr));
+    if let Some(dir) = synced {
+        let real: Vec<_> = text.lines().filter(|l| l.starts_with("real<")).collect();
+        assert_eq!(real, [format!("real<{}>", dir.display())]);
+    }
+}
+
 /// Windows only: a package directory that is a junction is followed on the drive and its
 /// `package.json` read. Where the account may create symbolic links (an administrator, as on
 /// CI), a `.cmd` that is itself a link to a share is left unread, an `.exe` whose second hop is
