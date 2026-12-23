@@ -239,7 +239,7 @@ pub(super) mod pty {
             self.send(&format!("{line}\r")).await;
         }
 
-        fn read(&self) -> ForegroundRead {
+        pub(super) fn read(&self) -> ForegroundRead {
             self.probe.read(&[self.root]).remove(0)
         }
 
@@ -526,11 +526,27 @@ mod native {
         );
     }
 
+    /// Leaves whatever runs in the pane with Ctrl+C, then Escape and Ctrl+C,
+    /// until the prompt reads again.
+    async fn leave(pane: &Pane, cli: &str) {
+        let start = Instant::now();
+        let mut keys = ["\x03", "\x1b", "\x03", "\x03"].into_iter().cycle();
+        while pane.read() != ForegroundRead::NoForeground {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{cli} did not leave"
+            );
+            pane.send(keys.next().unwrap()).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// The sixteen expansion products (#1062 to #1077, #1130), each typed into
     /// a fresh pane at once and behind a one-second `sleep`, then left with
-    /// Ctrl+C; its `--help` must never be a run. Needs the CLIs on `PATH` and
-    /// `TAUMINUS_NATIVE_AGENTS=1`; `TAUMINUS_PRODUCTS` limits the ids. Sends
-    /// no prompt.
+    /// Ctrl+C; its `--help` must never be a run. A product whose Linux
+    /// process carries no evidence the catalog accepts must never be a run
+    /// either. Needs the CLIs on `PATH` and `TAUMINUS_NATIVE_AGENTS=1`;
+    /// `TAUMINUS_PRODUCTS` limits the ids. Sends no prompt.
     #[tokio::test]
     #[ignore = "runs the installed agent CLIs; set TAUMINUS_NATIVE_AGENTS=1"]
     #[expect(
@@ -538,37 +554,47 @@ mod native {
         reason = "the measurements are the output, read with --nocapture"
     )]
     async fn every_expansion_product_is_found_and_its_exit_seen() {
-        const PRODUCTS: [(&str, &str); 16] = [
-            ("hermes", "hermes"),
-            ("pi", "pi"),
-            ("omp", "omp"),
-            ("opencode", "opencode"),
-            ("gemini", "gemini-cli"),
-            ("cursor-agent", "cursor"),
-            ("copilot", "copilot-cli"),
-            ("qwen", "qwen-code"),
-            ("kiro-cli", "kiro-cli"),
-            ("goose", "goose"),
-            ("aider", "aider"),
-            ("amp", "amp"),
-            ("cline", "cline"),
-            ("kilo", "kilo"),
-            ("crush", "crush"),
-            ("auggie", "auggie"),
+        // (command, id, found on Linux)
+        const PRODUCTS: [(&str, &str, bool); 16] = [
+            ("hermes", "hermes", false),
+            ("pi", "pi", false),
+            ("omp", "omp", false),
+            ("opencode", "opencode", true),
+            ("gemini", "gemini-cli", true),
+            ("cursor-agent", "cursor", false),
+            ("copilot", "copilot-cli", true),
+            ("qwen", "qwen-code", true),
+            ("kiro-cli", "kiro-cli", false),
+            ("goose", "goose", false),
+            ("aider", "aider", false),
+            ("amp", "amp", true),
+            ("cline", "cline", true),
+            ("kilo", "kilo", true),
+            ("crush", "crush", true),
+            ("auggie", "auggie", true),
         ];
         if std::env::var_os("TAUMINUS_NATIVE_AGENTS").is_none() {
             return;
         }
         let only = std::env::var("TAUMINUS_PRODUCTS").ok();
         let home = tempfile::tempdir().unwrap();
-        for (command, cli) in PRODUCTS {
+        for (command, cli, found) in PRODUCTS {
             if only
                 .as_deref()
                 .is_some_and(|ids| !ids.split(',').any(|id| id == cli))
             {
                 continue;
             }
-            let mut found = Vec::new();
+            if !found {
+                let pane = Pane::open(home.path()).await;
+                pane.type_line(command).await;
+                pane.never_a_candidate(cli, Duration::from_secs(5)).await;
+                let read = pane.read();
+                leave(&pane, cli).await;
+                println!("PRODUCT {cli}: never a run; read {read:?} while it ran");
+                continue;
+            }
+            let mut times = Vec::new();
             for delayed in [false, true] {
                 let pane = Pane::open(home.path()).await;
                 let (line, delay) = if delayed {
@@ -576,21 +602,19 @@ mod native {
                 } else {
                     (command.to_owned(), Duration::ZERO)
                 };
-                let (detected, removed) = launch(&pane, &line, cli, delay).await;
-                found.push((detected, removed));
+                times.push(launch(&pane, &line, cli, delay).await);
+                leave(&pane, cli).await;
             }
             let pane = Pane::open(home.path()).await;
-            pane.type_line(&format!("{command} --help </dev/null")).await;
+            pane.type_line(&format!("{command} --help </dev/null"))
+                .await;
             pane.never_a_candidate("--help", Duration::from_secs(2))
                 .await;
-            pane.until("the prompt after --help", |r| {
-                *r == ForegroundRead::NoForeground
-            })
-            .await;
+            leave(&pane, cli).await;
             println!(
                 "PRODUCT {cli}: found in {:?} and {:?} after a delay; exit seen {:?} and {:?} \
                  after the last Ctrl+C; never for --help",
-                found[0].0, found[1].0, found[0].1, found[1].1
+                times[0].0, times[1].0, times[0].1, times[1].1
             );
         }
     }
