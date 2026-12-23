@@ -1940,6 +1940,27 @@ describe("the next start folder behind a link", () => {
   });
 });
 
+it("lists the shell's folder after a Refresh and Collapse all while it was listing", async () => {
+  const { client } = fixture();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  const plain = vi.mocked(client.list).getMockImplementation()!;
+  const held = deferred<FsListingView>();
+  vi.mocked(client.list).mockImplementationOnce(() => held.promise);
+  // The shell runs `cd src` on a slow host.
+  const first = tree.follow("src");
+  // Refresh leaves the folder stale, so the Inspector follows it again.
+  await tree.refresh();
+  expect(tree.getSnapshot().folders.get("src")?.state).toBe("stale");
+  const again = tree.follow("src");
+  // Collapse all before the first listing answers.
+  tree.collapse();
+  held.resolve(await plain("p", "src"));
+  await first;
+  expect(await again).toBe(true);
+  expect(tree.getSnapshot().folders.get("src")?.state).toBe("ready");
+});
+
 it("lists a linked start on Reconnect through its parent", async () => {
   const { tree, client, saved } = linked("a/current");
   saved.set("p", ["a"]);
@@ -2199,6 +2220,59 @@ describe("the error cards above the tree", () => {
         ["src/deep"],
       ),
     ).toEqual([["src/deep", "Reconnect", "Connection reset."]]);
+  });
+
+  it("offers Reconnect once when several folders failed offline", () => {
+    expect(
+      cardsFor(
+        {
+          "": readyFolder,
+          src: readyFolder,
+          "src/a": offlineFolder("A reset."),
+          "src/b": offlineFolder("B reset."),
+          "src/c": deniedFolder,
+        },
+        "src",
+        ["src/a", "src/b", "src/c"],
+      ),
+    ).toEqual([
+      ["src/a", "Reconnect", "A reset."],
+      ["src/c", "Retry", "Permission denied"],
+    ]);
+    // The folder shown keeps its Retry card ahead of the one Reconnect.
+    expect(
+      cardsFor(
+        {
+          "": offlineFolder("Root reset."),
+          src: deniedFolder,
+          "src/a": offlineFolder(),
+          "src/b": offlineFolder("B reset."),
+        },
+        "src",
+        ["src/a", "src/b"],
+      ),
+    ).toEqual([
+      ["src", "Retry", "Permission denied"],
+      ["src/a", "Reconnect", "Connection reset."],
+    ]);
+  });
+
+  it("shows one Reconnect after two folders fail with the host down", async () => {
+    const { client, rows } = fixture();
+    rows.set("src", [entry("a", "dir"), entry("b", "dir")]);
+    const tree = new ProjectTree({ ...project, host: "saved" }, client);
+    tree.setStart("src");
+    await tree.load();
+    vi.mocked(client.list).mockRejectedValue(
+      new SessionCommandError({ code: "connect_failed", message: "Connection reset." }),
+    );
+    await tree.toggle("src/a");
+    await tree.toggle("src/b");
+    const s = tree.getSnapshot();
+    const shown = flatten(s.folders, s.open, false, "", s.index, "src").map((r) => r.path);
+    expect(
+      folderCards(s.folders, "src", shown).filter(([, folder]) => folder.offline),
+    ).toHaveLength(1);
   });
 
   it("keeps Retry when nothing failed offline", () => {

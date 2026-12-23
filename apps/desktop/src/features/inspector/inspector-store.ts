@@ -136,10 +136,21 @@ export class ProjectTree {
    * or saving it. Until then it is kept as the start is: a listing above it
    * cannot mark it stale, so a link shows once the tree moves there.
    */
-  follow(path: string): Promise<boolean> {
-    if (!projectRelative(path)) return Promise.resolve(false);
+  async follow(path: string): Promise<boolean> {
+    if (!projectRelative(path)) return false;
     if (path !== this.#start) this.#next = path;
-    return this.list(path);
+    // The shell is in this folder whatever the person did since: a Refresh
+    // or Collapse all while an older listing was in flight must not drop
+    // the listing that replaces it, or the folder stays stale and the tree
+    // never moves there. So an older listing is waited out and the folder
+    // listed afresh, without the intent check a chained listing makes.
+    const activation = this.#activation;
+    for (;;) {
+      const pending = this.#pending.get(path);
+      if (!pending || pending.revision === this.#revision) return this.list(path);
+      await pending.task.catch(() => false);
+      if (this.#disposed || !this.#active || activation !== this.#activation) return false;
+    }
   }
   /**
    * Whether `child` is the start folder (or the next one) or below it while

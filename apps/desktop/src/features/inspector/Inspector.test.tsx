@@ -2894,7 +2894,7 @@ it("preserves a cached filter projection across Ports, offline Files activation,
   await view.unmount();
 });
 
-it("keeps a short Inspector sheet tree usable and the last overlapping disconnect Reconnect reachable", async () => {
+it("keeps a short Inspector sheet tree usable with one Reconnect for overlapping disconnects", async () => {
   const f = await fixture();
   const names = Array.from({ length: 8 }, (_, i) => `err${i}`);
   await Promise.all(
@@ -2927,26 +2927,22 @@ it("keeps a short Inspector sheet tree usable and the last overlapping disconnec
   for (const name of names) await userEvent.click(row(name));
   expect(releases.size).toBe(names.length);
   for (const release of releases.values()) release();
+  // The host being down is one cause: one card offers Reconnect.
   await vi.waitFor(() =>
-    expect(view.getByRole("button", { name: "Reconnect", exact: true }).elements()).toHaveLength(
-      names.length,
-    ),
+    expect(view.getByRole("button", { name: "Reconnect", exact: true }).elements()).toHaveLength(1),
   );
   const errors = document.querySelector<HTMLElement>(".inspector-errors")!;
   const tree = document.querySelector<HTMLElement>(".inspector-tree")!;
-  expect(errors.scrollHeight).toBeGreaterThan(errors.clientHeight);
   expect(errors.clientHeight).toBeGreaterThan(0);
   expect(tree.clientHeight).toBeGreaterThanOrEqual(56);
-  errors.scrollTop = errors.scrollHeight;
-  const last = [...errors.querySelectorAll<HTMLButtonElement>("button")].at(-1)!;
+  const reconnect = view.getByRole("button", { name: "Reconnect", exact: true }).element();
   const bounds = errors.getBoundingClientRect();
-  expect(last.getBoundingClientRect().top).toBeGreaterThanOrEqual(bounds.top);
-  expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(bounds.bottom + 1);
-  await userEvent.click(last);
-  await vi.waitFor(() => expect(row("err7").getAttribute("aria-expanded")).toBe("true"));
-  expect(row("err7/leaf.txt")).not.toBeNull();
+  expect(reconnect.getBoundingClientRect().top).toBeGreaterThanOrEqual(bounds.top);
+  expect(reconnect.getBoundingClientRect().bottom).toBeLessThanOrEqual(bounds.bottom + 1);
+  await userEvent.click(reconnect);
+  await vi.waitFor(() => expect(row("err0").getAttribute("aria-expanded")).toBe("true"));
+  expect(row("err0/leaf.txt")).not.toBeNull();
   expect(connect).toHaveBeenCalledOnce();
-  expect(document.querySelectorAll(".inspector-row").length).toBeGreaterThan(names.length);
   await view.unmount();
 });
 

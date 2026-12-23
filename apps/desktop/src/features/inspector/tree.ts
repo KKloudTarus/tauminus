@@ -24,6 +24,9 @@ export const traversable = (folder: Folder | undefined): boolean =>
  * `base` gets the card: offline, so it offers Reconnect, with the project
  * root's cause if that failed offline, else another offline folder's. It
  * replaces a Retry card for `base`.
+ *
+ * The host being down is one cause, so it shows once: only the first card
+ * that offers Reconnect stays. Other cards stay as they are.
  */
 export function folderCards(
   folders: ReadonlyMap<string, Folder>,
@@ -32,10 +35,12 @@ export function folderCards(
 ): (readonly [string, Folder])[] {
   const failed = [...folders].filter(([, folder]) => folder.state === "failed");
   if (failed.length === 0) return [];
-  const cards = [base, ...shown].flatMap((path) => {
-    const folder = folders.get(path);
-    return folder?.state === "failed" ? [[path, folder] as const] : [];
-  });
+  const cards = oneOffline(
+    [base, ...shown].flatMap((path) => {
+      const folder = folders.get(path);
+      return folder?.state === "failed" ? [[path, folder] as const] : [];
+    }),
+  );
   const down = failed.filter(([, folder]) => folder.offline);
   const start = folders.get(base);
   if (
@@ -57,7 +62,18 @@ export function folderCards(
     offline: true,
     ...(cause === undefined ? {} : { error: cause }),
   };
-  return [[base, card] as const, ...cards.filter(([path]) => path !== base)];
+  return oneOffline([[base, card] as const, ...cards.filter(([path]) => path !== base)]);
+}
+
+/** `cards` with only the first offline card of them. */
+function oneOffline(cards: readonly (readonly [string, Folder])[]): (readonly [string, Folder])[] {
+  let offline = false;
+  return cards.filter(([, folder]) => {
+    if (!folder.offline) return true;
+    if (offline) return false;
+    offline = true;
+    return true;
+  });
 }
 
 export interface Row {
