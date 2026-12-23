@@ -18,6 +18,11 @@ mod updater;
 const BINDINGS: &str = "apps/desktop/src/ipc/bindings.ts";
 /// The observer's sanitized fixtures, generated from the same wire types.
 const OBSERVED_FIXTURES: &str = "apps/desktop/src/ipc/observed-agent-fixtures.ts";
+/// The agent results table, assembled from the evidence slots (#1061).
+const AGENT_RESULTS: &str = "docs/agent-results.md";
+/// One evidence file per product. The build includes them, so `cargo fmt`
+/// does not reach them; `rust` checks their format itself.
+const EVIDENCE_SLOTS: &str = "crates/tauminus-domain/src/agent_product/evidence";
 
 const HELP: &str = "\
 Usage: cargo xtask <task>
@@ -111,6 +116,7 @@ const RUST_STEPS: &[&[&str]] = &[
 ];
 
 fn rust(root: &Path) -> Result<()> {
+    check_evidence_format(root)?;
     for step in RUST_STEPS {
         cargo(root, step)?;
     }
@@ -149,7 +155,35 @@ fn bindings(root: &Path) -> Result<()> {
             "export_typescript_bindings",
             "export_observed_agent_fixtures",
         ],
+    )?;
+    cargo(
+        root,
+        &[
+            "test",
+            "--package",
+            "tauminus-domain",
+            "--locked",
+            "--test",
+            "agent_results",
+        ],
     )
+}
+
+/// `rustfmt --check` on every evidence slot.
+fn check_evidence_format(root: &Path) -> Result<()> {
+    let mut files = std::fs::read_dir(root.join(EVIDENCE_SLOTS))
+        .with_context(|| format!("reading {EVIDENCE_SLOTS}"))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|path| path.extension().is_some_and(|e| e == "rs"));
+    files.sort();
+    run_command(
+        Command::new("rustfmt")
+            .args(["--check", "--edition", "2024"])
+            .args(&files)
+            .current_dir(root),
+    )
+    .context("an evidence slot is not formatted; run rustfmt --edition 2024 on it")
 }
 
 /// The test suite regenerates the bindings and the observer fixtures; a diff
@@ -157,12 +191,19 @@ fn bindings(root: &Path) -> Result<()> {
 fn check_bindings(root: &Path) -> Result<()> {
     run_command(
         Command::new("git")
-            .args(["diff", "--exit-code", "--", BINDINGS, OBSERVED_FIXTURES])
+            .args([
+                "diff",
+                "--exit-code",
+                "--",
+                BINDINGS,
+                OBSERVED_FIXTURES,
+                AGENT_RESULTS,
+            ])
             .current_dir(root),
     )
     .with_context(|| {
         format!(
-            "{BINDINGS} or {OBSERVED_FIXTURES} is out of date; run `cargo xtask bindings` and commit it"
+            "{BINDINGS}, {OBSERVED_FIXTURES} or {AGENT_RESULTS} is out of date; run `cargo xtask bindings` and commit it"
         )
     })
 }
