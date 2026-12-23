@@ -178,6 +178,9 @@ pub struct SessionManager {
     device_authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
     /// Makes each session's [`TapKind::Outputs`] tap as it attaches.
     outputs: std::sync::OnceLock<Arc<dyn TapMaker>>,
+    /// Claims each local session's pane as it attaches, and feeds the
+    /// passive observer from the panes it owns (ADR 0051).
+    observer: std::sync::OnceLock<Arc<crate::observer::feed::Feed>>,
 }
 
 /// Makes a tap for each session as it attaches, so the tap hears the
@@ -270,6 +273,8 @@ struct SessionControl {
     agent_tap_set: Notify,
     /// A recording and an agent screen model listening to the output.
     tap: TapSlot,
+    /// The passive observer's feed, when it owns the pane. Set at attach.
+    observed: Option<Arc<crate::observer::feed::PaneFeed>>,
     /// Bytes of output the session has shown.
     received: AtomicU64,
     /// The last of it: the prompt a password fill looks for.
@@ -473,6 +478,7 @@ impl SessionManager {
             transfers: std::sync::OnceLock::new(),
             device_authorizer: Arc::default(),
             outputs: std::sync::OnceLock::new(),
+            observer: std::sync::OnceLock::new(),
         }
     }
 
@@ -480,6 +486,13 @@ impl SessionManager {
     /// `maker` makes. Set once; sessions attached before have none.
     pub fn set_outputs_tap_maker(&self, maker: Arc<dyn TapMaker>) {
         let _ = self.outputs.set(maker);
+    }
+
+    /// Claims the pane of each session attached from now on, and feeds the
+    /// observer from those it owns. Set once; sessions attached before are
+    /// not claimed.
+    pub fn set_observer_feed(&self, feed: Arc<crate::observer::feed::Feed>) {
+        let _ = self.observer.set(feed);
     }
 
     /// Lets sessions that can carry one take file transfers (ADR 0025),
@@ -573,7 +586,15 @@ impl SessionManager {
         let id = SessionId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         let terminator: Arc<dyn Terminator> = Arc::from(terminator);
         let agent = meta.agent;
+        let kind = meta.kind;
+        let feed = self.observer.get().cloned();
+        // Claimed before the pump starts, so the feed hears the first byte,
+        // and before the handle reaches the view.
+        let observed = feed
+            .as_ref()
+            .and_then(|feed| feed.attach(id, &meta, terminator.probe_root()));
         let control = Arc::new(SessionControl {
+            observed,
             screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
             desktop: Mutex::new(DesktopControl {
                 grid: slot.size,
@@ -639,6 +660,9 @@ impl SessionManager {
             };
             for tap in taps.into_iter().flatten() {
                 tap.end();
+            }
+            if let Some(feed) = &feed {
+                feed.ended(id, kind);
             }
             lock(&registry).remove(&id);
             // Reported after the removal. An issuer that records a grant and
@@ -807,9 +831,19 @@ impl SessionManager {
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
             }
+            let observed = entry
+                .control
+                .observed
+                .clone()
+                .filter(|_| crate::observer::feed::submits(text.as_bytes()));
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
+            // Not under the registry's lock.
+            drop(sessions);
+            if let Some(observed) = observed {
+                observed.submitted();
+            }
         }
         Ok(true)
     }
@@ -1085,6 +1119,11 @@ impl SessionManager {
             }
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
+        let submit = match &message {
+            TerminalInput::Data(bytes) => crate::observer::feed::submits(bytes),
+            TerminalInput::Text(text) => crate::observer::feed::submits(text.as_bytes()),
+            _ => false,
+        };
         let prepare = || -> Result<_, SessionError> {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
@@ -1140,6 +1179,7 @@ impl SessionManager {
             Ok(Some((
                 entry.input.clone(),
                 InputDelivery::queued(&entry.control.pending_writes, check),
+                entry.control.observed.clone().filter(|_| submit),
             )))
         };
         // An interrupt can cancel a transfer during admission, before a writer
@@ -1151,13 +1191,17 @@ impl SessionManager {
         } else {
             prepare()
         }?;
-        let Some((input, delivery)) = prepared else {
+        let Some((input, delivery, observed)) = prepared else {
             return Ok(());
         };
         input
             .send(message.with_delivery(Some(delivery)))
             .await
-            .map_err(|_| SessionError::NotFound(id))
+            .map_err(|_| SessionError::NotFound(id))?;
+        if let Some(observed) = observed {
+            observed.submitted();
+        }
+        Ok(())
     }
 }
 
@@ -1587,6 +1631,9 @@ impl<S: OutputSink> Pump<S> {
         let taps = lock(&self.control.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.output(batch);
+        }
+        if let Some(observed) = &self.control.observed {
+            observed.output(batch);
         }
     }
 

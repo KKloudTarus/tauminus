@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::sync::Arc;
+
+use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
+
+use super::{Feed, FeedQueues, Lifecycle, Observed, PaneFeed, submits};
+use crate::observer::engine::Evidence;
+use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
+use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};
+
+const ROOT: ProbeRoot = ProbeRoot::new(7);
+
+fn hub(mode: ObserverMode) -> Arc<ObservationHub> {
+    let hub = Arc::new(ObservationHub::new(mode));
+    hub.register_backend(HostRef::Local, ObserverCapability::Supported);
+    hub
+}
+
+fn passive(capacity: usize) -> (Arc<ObservationHub>, Feed, FeedQueues) {
+    let hub = hub(ObserverMode::Passive);
+    let (feed, queues) = Feed::with_capacity(Arc::clone(&hub), capacity);
+    (hub, feed, queues)
+}
+
+fn session(raw: u64) -> SessionId {
+    SessionId::new(raw)
+}
+
+/// A pane the observer owns, its tracking taken off the queue.
+fn pane(feed: &Feed, queues: &mut FeedQueues, raw: u64) -> Arc<PaneFeed> {
+    let pane = feed
+        .attach(session(raw), &SessionMeta::local(), Some(ROOT))
+        .expect("the observer owns a local pane with a root");
+    assert!(matches!(
+        queues.lifecycle.try_recv(),
+        Ok(Lifecycle::Track { session: s, root: ROOT, .. }) if s == session(raw)
+    ));
+    pane
+}
+
+/// The evidence queued so far, without times; a resync as `None` with
+/// its interactive state.
+fn drain(queues: &mut FeedQueues) -> Vec<Result<Evidence, bool>> {
+    let mut out = Vec::new();
+    while let Ok(item) = queues.evidence.try_recv() {
+        out.push(match item {
+            Observed::Evidence { evidence, .. } => Ok(evidence),
+            Observed::Resync { interactive, .. } => Err(interactive),
+        });
+    }
+    out
+}
+
+const FRESH: Evidence = Evidence::ModeEdge { fresh: true };
+const INHERITED: Evidence = Evidence::ModeEdge { fresh: false };
+
+#[test]
+fn claims_only_a_local_pane_with_a_root() {
+    let (hub, feed, mut queues) = passive(8);
+    // Managed, with no root (a WSL shell), and another transport.
+    let managed = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    assert!(feed.attach(session(1), &managed, Some(ROOT)).is_none());
+    assert_eq!(hub.detector(session(1)), Some(DetectorClaim::Managed));
+    assert!(
+        feed.attach(session(2), &SessionMeta::local(), None)
+            .is_none()
+    );
+    assert_eq!(
+        hub.detector(session(2)),
+        Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
+    );
+    assert!(
+        feed.attach(session(3), &SessionMeta::of(SessionKind::Ssh), Some(ROOT))
+            .is_none()
+    );
+    assert_eq!(hub.detector(session(3)), None, "not claimed");
+    assert!(queues.lifecycle.try_recv().is_err(), "nothing to track");
+
+    pane(&feed, &mut queues, 4);
+    assert!(matches!(
+        hub.detector(session(4)),
+        Some(DetectorClaim::Observer { .. })
+    ));
+
+    // Every local session's end goes to the observer, which releases its
+    // claim whatever it was; another transport's has none.
+    for raw in 1..=4 {
+        feed.ended(session(raw), SessionKind::Local);
+    }
+    feed.ended(session(3), SessionKind::Ssh);
+    let mut ended = Vec::new();
+    while let Ok(item) = queues.lifecycle.try_recv() {
+        ended.push(item);
+    }
+    assert_eq!(
+        ended,
+        (1..=4)
+            .map(|raw| Lifecycle::Ended {
+                session: session(raw)
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn with_the_switch_off_no_pane_is_fed() {
+    let hub = hub(ObserverMode::Legacy);
+    let (feed, mut queues) = Feed::new(Arc::clone(&hub));
+    assert!(
+        feed.attach(session(1), &SessionMeta::local(), Some(ROOT))
+            .is_none()
+    );
+    assert!(queues.lifecycle.try_recv().is_err());
+}
+
+#[test]
+fn reads_a_command_and_its_modes_in_output_order() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    // The shell's line editor turns bracketed paste on before any command.
+    pane.output(b"\x1b]133;A\x07$ \x1b[?2004h");
+    assert_eq!(drain(&mut queues), [Ok(INHERITED)]);
+    pane.submitted();
+    // The line editor lets go, the command starts and its program turns
+    // its modes on; one chunk, in order.
+    pane.output(b"\x1b[?2004l\r\n\x1b]133;C\x07\x1b[?1049h\x1b[?2004h\x1b[>1u");
+    assert_eq!(
+        drain(&mut queues),
+        [
+            Ok(Evidence::Submit),
+            Ok(Evidence::CommandStart),
+            Ok(FRESH),
+            Ok(FRESH),
+            Ok(FRESH)
+        ]
+    );
+    // Turning a mode on that is on is no edge.
+    pane.output(b"\x1b[?1049h");
+    assert_eq!(drain(&mut queues), []);
+    // It ends: `D` and the `A` after it are one return, and the editor's
+    // switch at the prompt is inherited.
+    pane.output(b"\x1b[?1049l\x1b[?2004l\x1b[<u\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b[?2004h");
+    assert_eq!(
+        drain(&mut queues),
+        [Ok(Evidence::PromptReturn), Ok(INHERITED)]
+    );
+    // A continuation prompt is no return.
+    pane.submitted();
+    pane.output(b"\x1b]133;A;k=s\x07> ");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+}
+
+#[test]
+fn a_mark_split_across_chunks_is_read_once() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted();
+    for chunk in [&b"\x1b]13"[..], b"3;C\x07\x1b[?10", b"49h"] {
+        pane.output(chunk);
+    }
+    assert_eq!(
+        drain(&mut queues),
+        [Ok(Evidence::Submit), Ok(Evidence::CommandStart), Ok(FRESH)]
+    );
+}
+
+#[test]
+fn a_shell_without_marks_makes_every_switch_after_a_submit_fresh() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"PS> \x1b[?2004h");
+    pane.submitted();
+    pane.output(b"\x1b[?2004l\x1b[?2004h");
+    assert_eq!(
+        drain(&mut queues),
+        [Ok(INHERITED), Ok(Evidence::Submit), Ok(FRESH)]
+    );
+}
+
+#[test]
+fn a_full_queue_drops_the_evidence_and_resyncs() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted();
+    pane.output(b"\x1b]133;C\x07\x1b[?1049h");
+    // The edge did not fit; nor does anything after it.
+    pane.output(b"\x1b]133;D\x07");
+    assert_eq!(
+        drain(&mut queues),
+        [Ok(Evidence::Submit), Ok(Evidence::CommandStart)]
+    );
+    // With room again, a resync goes first. The command it lost the edge
+    // of has ended, so nothing interactive runs.
+    pane.submitted();
+    assert_eq!(drain(&mut queues), [Err(false), Ok(Evidence::Submit)]);
+
+    // A resync stands for a mode edge that was waiting for room.
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h\x1b[>1u");
+    pane.output(b"\x1b[?1049l");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::CommandStart), Ok(FRESH)]);
+    pane.output(b"\x1b[?1049h");
+    assert_eq!(drain(&mut queues), [Err(true)]);
+}
+
+#[test]
+fn a_gone_observer_costs_the_session_nothing() {
+    let (_hub, feed, mut queues) = passive(1);
+    let pane = pane(&feed, &mut queues, 1);
+    drop(queues);
+    pane.submitted();
+    pane.output(b"\x1b]133;C\x07\x1b[?1049h");
+    feed.ended(session(1), SessionKind::Local);
+}
+
+#[test]
+fn a_line_end_submits() {
+    assert!(submits(b"claude\r"));
+    assert!(submits(b"a\nb"));
+    assert!(submits(b"\x1b[200~one\rtwo\x1b[201~"));
+    assert!(!submits(b"claude"));
+    assert!(!submits(b"\x1b[13u"));
+    assert!(!submits(b""));
+}
+
+#[test]
+fn a_resync_never_counts_the_shells_own_modes() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]133;A\x07$ \x1b[?2004h");
+    pane.submitted();
+    // Full: a command runs and the prompt comes back, all lost.
+    pane.output(b"\x1b[?2004l\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b[?2004h");
+    assert_eq!(drain(&mut queues), [Ok(INHERITED), Ok(Evidence::Submit)]);
+    // Only the line editor's bracketed paste is on: not interactive.
+    pane.submitted();
+    assert_eq!(drain(&mut queues), [Err(false), Ok(Evidence::Submit)]);
+}
+
+#[test]
+fn a_mode_one_command_left_on_is_fresh_for_the_next() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted();
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h");
+    // Killed hard: bracketed paste stays on through the prompt.
+    pane.output(b"\x1b]133;D;137\x07\x1b]133;A\x07$ ");
+    assert_eq!(
+        drain(&mut queues),
+        [
+            Ok(Evidence::Submit),
+            Ok(Evidence::CommandStart),
+            Ok(FRESH),
+            Ok(Evidence::PromptReturn)
+        ]
+    );
+    pane.submitted();
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h");
+    // A TUI that switches it on again as it redraws gives no more.
+    pane.output(b"\x1b[?2004h\x1b[?2004h");
+    assert_eq!(
+        drain(&mut queues),
+        [Ok(Evidence::Submit), Ok(Evidence::CommandStart), Ok(FRESH)]
+    );
+}
+
+/// Real CLIs, recorded on Windows from the PowerShell prompt they were
+/// typed at: the prompt gives no evidence, and each CLI turns a mode on
+/// after the line that started it.
+#[test]
+fn recorded_clis_show_fresh_mode_edges() {
+    for (name, bytes) in [
+        (
+            "claude-code",
+            &include_bytes!(
+                "../../../../tauminus-agents/tests/fixtures/claude-code/prompts-2.1.355-windows.bin"
+            )[..],
+        ),
+        (
+            "codex",
+            include_bytes!(
+                "../../../../tauminus-agents/tests/fixtures/codex/prompts-0.180.0-windows.bin"
+            ),
+        ),
+    ] {
+        let (_hub, feed, mut queues) = passive(4096);
+        let pane = pane(&feed, &mut queues, 1);
+        // The prompt and the echoed line, up to its end.
+        let line = bytes
+            .windows(2)
+            .position(|pair| pair == b"\r\n")
+            .expect("the typed line")
+            + 2;
+        pane.output(&bytes[..line]);
+        assert_eq!(drain(&mut queues), [], "{name}: the prompt");
+        pane.submitted();
+        for chunk in bytes[line..].chunks(4096) {
+            pane.output(chunk);
+        }
+        let found = drain(&mut queues);
+        assert_eq!(found[0], Ok(Evidence::Submit), "{name}");
+        assert!(found.contains(&Ok(FRESH)), "{name}: {found:?}");
+        assert!(!found.contains(&Ok(INHERITED)), "{name}: {found:?}");
+        assert!(!found.iter().any(Result::is_err), "{name}: no resync");
+    }
+}

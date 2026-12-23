@@ -143,6 +143,7 @@ use crate::ports::{
 pub mod engine;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
+pub mod feed;
 #[cfg(test)]
 mod tests;
 
