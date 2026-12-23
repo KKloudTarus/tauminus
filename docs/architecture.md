@@ -173,16 +173,16 @@ The comparison starts at `0ac58f03`, the parent of the commit introducing the re
 
 The tray uses Tauri's `tray-icon` feature. The `tray-icon` driver remains behind `tauri`, the `rfd` dialog driver behind `tauri-plugin-dialog`, and agent screen parsing through `vte` behind `tauminus-agents`. The direct callers of banned drivers are checked by `cargo deny check bans`. Hugeicons supplies control and folder glyphs through the desktop icon registry. CodeMirror and Lezer supply editor state, views, language services, highlighting and merge views. The headless xterm parser replays saved terminal frames.
 
-Sizes measure the compressed Cargo archive or the unpacked npm release, including documentation and platform binaries. Maintenance was checked on 2026-12-08, with the GCE YAML, ECDSA, elliptic-curve, Serde and managed HTTP entries checked on 2026-12-10. The X11 entries were checked on 2026-12-15. Lefthook, its 11 platform binaries, react-resizable-panels, the Geist and JetBrains Mono fonts, oxfmt, oxlint and their platform binaries, Rolldown and its platform binaries, the Oxc AST types and Vite were checked on 2026-12-16. For upstream GitHub repositories, **Active** means a push within the preceding year, **Quiet** means an older last push, and **Archived** uses the repository flag. The **Last activity** date is the last upstream push, including monorepo activity. For other or unavailable repositories, **Listed** means an unyanked crate or undeprecated npm release; the date is the latest stable crate release or the pinned npm release. Existing advisory exceptions are documented in `deny.toml`.
+Sizes measure the compressed Cargo archive or the unpacked npm release, including documentation and platform binaries. Maintenance was checked on 2026-12-08, with the GCE YAML, ECDSA, elliptic-curve, Serde and managed HTTP entries checked on 2026-12-10. The X11 entries were checked on 2026-12-15. Lefthook, its 11 platform binaries, react-resizable-panels, the Geist and JetBrains Mono fonts, oxfmt, oxlint and their platform binaries, Rolldown and its platform binaries, the Oxc AST types and Vite were checked on 2026-12-16. The hyper, JavaScriptCore, rand, Tauri, WebKitGTK, crc32fast, getrandom, memchr, minisign-verify, mio, r-efi, socket2, Tokio and tracing entries were checked on 2026-12-23. For upstream GitHub repositories, **Active** means a push within the preceding year, **Quiet** means an older last push, and **Archived** uses the repository flag. The **Last activity** date is the last upstream push, including monorepo activity. For other or unavailable repositories, **Listed** means an unyanked crate or undeprecated npm release; the date is the latest stable crate release or the pinned npm release. Existing advisory exceptions are documented in `deny.toml`.
 
 Cargo licences follow the allowlist and scoped exceptions in `deny.toml`. The pnpm production graph uses MIT, the MIT option of Apache-2.0 OR MIT, and OFL-1.1 for bundled fonts. New tooling packages also use Apache-2.0. Run `cargo deny --locked check advisories bans licenses sources`, `pnpm audit --prod --audit-level high` and `reuse lint` to repeat the policy checks. Refresh the affected rows when a lockfile changes a package or version, or a manifest changes a direct dependency or feature. Use the same baseline, registry size units and maintenance sources, then rerun the policy checks.
 
-The managed HTTP inventory check on 2026-12-10 passed Cargo's bans, licences and sources checks, the pnpm production audit and REUSE lint. The Cargo advisory check reported RUSTSEC-2026-0662 for `p521@0.14.0`, also present in the base branch's lockfile. The X11 inventory check on 2026-12-15 passed all four Cargo checks, the pnpm production audit and REUSE lint. Cargo reported the second `x11rb` and `x11rb-protocol` versions as duplicate-version warnings, which `deny.toml` allows.
+The managed HTTP inventory check on 2026-12-10 passed Cargo's bans, licences and sources checks, the pnpm production audit and REUSE lint. The Cargo advisory check reported RUSTSEC-2026-0662 for `p521@0.14.0`, also present in the base branch's lockfile. The X11 inventory check on 2026-12-15 passed all four Cargo checks, the pnpm production audit and REUSE lint. Cargo reported the second `x11rb` and `x11rb-protocol` versions as duplicate-version warnings, which `deny.toml` allows. The grouped Cargo update check on 2026-12-23 passed all four Cargo checks, the pnpm production audit and REUSE lint.
 
 The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell widths for wrapping and editing. It still drops combining marks from the stored text. With the locked Cargo and desktop dependencies installed, run `node ci/agent-widths.mjs` to compare every Unicode scalar. After updating either width provider, regenerate the differing ranges with `node ci/agent-widths.mjs --write` and run the comparison again.
 
 <details>
-<summary>Rust packages (134)</summary>
+<summary>Rust packages (145)</summary>
 
 | Package and resolved version | Purpose | Declared SPDX licence | Maintenance | Last activity | Bytes |
 | --- | --- | --- | --- | --- | ---: |
@@ -202,6 +202,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `cargo-platform@0.3.3` | Cargo's representation of a target platform | MIT OR Apache-2.0 | Active | 2026-12-07 | 13,489 |
 | `cargo_metadata@0.23.1` | structured access to the output of `cargo metadata` | MIT | Active | 2026-04-10 | 30,497 |
 | `cfg-expr@0.20.11` | A parser and evaluator for Rust `cfg()` expressions | MIT OR Apache-2.0 | Active | 2026-11-13 | 45,860 |
+| `crc32fast@1.5.6` | Fast, SIMD-accelerated CRC32 (IEEE) checksum computation | MIT OR Apache-2.0 | Active | 2026-12-17 | 57,837 |
 | `cssparser@0.38.0` | Rust implementation of CSS Syntax Level 3 | MPL-2.0 | Active | 2026-11-23 | 57,272 |
 | `ctap-hid-fido2@3.6.1` | Rust FIDO2 CTAP library | MIT | Active | 2026-11-02 | 97,932 |
 | `dom_query@0.30.0` | HTML querying and manipulation with CSS selectors | MIT | Active | 2026-11-26 | 189,197 |
@@ -217,6 +218,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `gdkwayland-sys@0.19.0` | FFI bindings to libgdk-3-wayland | MIT | Active | 2026-12-01 | 5,153 |
 | `gdkx11@0.19.0` | Rust bindings for the GDK X11 library | MIT | Active | 2026-12-01 | 12,835 |
 | `gdkx11-sys@0.19.0` | FFI binding for libgdkx11 | MIT | Active | 2026-12-01 | 7,833 |
+| `getrandom@0.4.4` | A small cross-platform library for retrieving random data from system source | MIT OR Apache-2.0 | Active | 2026-12-07 | 50,582 |
 | `gio@0.22.11` | Rust bindings for the Gio library | MIT | Active | 2026-12-07 | 252,299 |
 | `gio-sys@0.22.11` | FFI bindings to libgio-2.0 | MIT | Active | 2026-12-07 | 83,117 |
 | `glib@0.22.11` | Rust bindings for the GLib library | MIT | Active | 2026-12-07 | 306,640 |
@@ -230,11 +232,11 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `html5ever@0.40.1` | High-performance browser-grade HTML5 parser | MIT OR Apache-2.0 | Active | 2026-11-17 | 86,221 |
 | `http-body-util@0.1.5` | Bounds and collects request bodies and constructs responses for the managed VM service | MIT | Active | 2026-11-13 | 18,574 |
 | `httpdate@1.0.3` | Formats HTTP response dates for Hyper's HTTP/1 server | MIT OR Apache-2.0 | Quiet | 2024-12-22 | 10,639 |
-| `hyper@1.12.0` | Serves HTTP/1 requests on the managed operator's loopback listener | MIT | Active | 2026-12-09 | 172,269 |
-| `hyper-util@0.1.21` | Adapts Tokio TCP streams to Hyper's connection interface | MIT | Active | 2026-12-09 | 126,820 |
+| `hyper@1.13.1` | Serves HTTP/1 requests on the managed operator's loopback listener | MIT | Active | 2026-12-21 | 177,145 |
+| `hyper-util@0.1.22` | Adapts Tokio TCP streams to Hyper's connection interface | MIT | Active | 2026-12-16 | 129,314 |
 | `image-webp@0.2.5` | WebP encoding and decoding in pure Rust | MIT OR Apache-2.0 | Active | 2026-12-02 | 82,670 |
-| `javascriptcore-rs@2.0.0` | Rust bindings for the JavaScriptCore library | MIT | Active | 2026-12-02 | 18,948 |
-| `javascriptcore-rs-sys@2.0.0` | Sys functions for the Rust bindings of the JavaScriptCore library | MIT | Active | 2026-12-02 | 12,620 |
+| `javascriptcore-rs@2.1.0` | Rust bindings for the JavaScriptCore library | MIT | Active | 2026-12-02 | 19,157 |
+| `javascriptcore-rs-sys@2.1.0` | Sys functions for the Rust bindings of the JavaScriptCore library | MIT | Active | 2026-12-02 | 12,780 |
 | `json-patch@5.0.0` | RFC 6902, JavaScript Object Notation (JSON) Patch | MIT OR Apache-2.0 | Active | 2026-12-07 | 18,210 |
 | `jsonptr@0.8.2` | Data structures and logic for resolving, assigning, and deleting by JSON Pointers (RFC 6901) | MIT OR Apache-2.0 | Active | 2026-08-20 | 62,981 |
 | `keyring-core@1.1.0` | Cross-platform library for managing passwords/secrets | MIT OR Apache-2.0 | Active | 2026-11-20 | 37,026 |
@@ -243,6 +245,9 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `libloading@0.9.1` | Bindings around the platform's dynamic library loading primitives with greatly improved memory safety | ISC | Active | 2026-11-13 | 31,795 |
 | `libyaml-rs@0.3.0` | Parses YAML into the events `yaml_serde` uses to decode GCE operation errors | MIT | Active | 2026-03-11 | 64,160 |
 | `markup5ever@0.40.0` | Common code for xml5ever and html5ever | MIT OR Apache-2.0 | Active | 2026-11-17 | 19,195 |
+| `memchr@2.8.4` | Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for 1, 2 or 3 byte search and single substring search | Unlicense OR MIT | Active | 2026-12-06 | 99,413 |
+| `minisign-verify@0.3.2` | Minisign signature verification for files and streams with SLH-DSA (post-quantum) and Ed25519. A small Rust library with no external dependencies | MIT | Active | 2026-12-17 | 72,822 |
+| `mio@1.2.6` | Lightweight non-blocking I/O | MIT | Active | 2026-12-11 | 113,319 |
 | `muda@0.22.0` | Menu Utilities for Desktop Applications | Apache-2.0 OR MIT | Active | 2026-12-05 | 142,713 |
 | `objc2-uniform-type-identifiers@0.3.2` | Bindings to the UniformTypeIdentifiers framework | Zlib OR Apache-2.0 OR MIT | Active | 2026-11-21 | 16,935 |
 | `open@5.4.5` | Open a path or URL using the program configured on the system | MIT | Active | 2026-10-30 | 43,425 |
@@ -256,7 +261,8 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `pin-project-lite@0.2.19` | A lightweight version of pin-project written with declarative macros | Apache-2.0 OR MIT | Active | 2026-12-02 | 33,860 |
 | `png@0.18.1` | PNG decoding and encoding library in pure Rust | MIT OR Apache-2.0 | Active | 2026-09-23 | 125,800 |
 | `quick-error@2.0.1` | A macro which makes error types pleasant to write | MIT OR Apache-2.0 | Quiet | 2024-04-21 | 14,265 |
-| `rand@0.10.4` | Random number generators and other randomness functionality | MIT OR Apache-2.0 | Active | 2026-12-06 | 107,579 |
+| `r-efi@7.2.0` | UEFI Reference Specification Protocol Constants and Definitions | MIT OR Apache-2.0 OR LGPL-2.1-or-later | Active | 2026-12-18 | 71,579 |
+| `rand@0.10.5` | Random number generators and other randomness functionality | MIT OR Apache-2.0 | Active | 2026-12-22 | 108,075 |
 | `regex@1.13.2` | Matches terminal highlight rules and GCE capacity messages for the requested VM type and zone | MIT OR Apache-2.0 | Active | 2026-11-18 | 162,594 |
 | `regex-automata@0.4.19` | Automata construction and matching using regular expressions | MIT OR Apache-2.0 | Active | 2026-11-18 | 630,798 |
 | `regex-syntax@0.8.12` | A regular expression parser | MIT OR Apache-2.0 | Active | 2026-11-18 | 359,630 |
@@ -269,6 +275,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `serde_derive@1.0.230` | Generates Rust implementations of Serialize and Deserialize at build time | MIT OR Apache-2.0 | Active | 2026-12-08 | 59,724 |
 | `serde_json@1.0.157` | A JSON serialization file format | MIT OR Apache-2.0 | Active | 2026-12-07 | 160,492 |
 | `servo_arc@0.5.0` | A fork of std::sync::Arc with some extra functionality and without weak references | MIT OR Apache-2.0 | Active | 2026-12-06 | 18,687 |
+| `socket2@0.6.7` | Utilities for handling networking sockets with a maximal amount of configuration possible intended | MIT OR Apache-2.0 | Active | 2026-12-14 | 61,162 |
 | `soup3@0.9.0` | Soup crate for Rust | MIT | Listed | 2026-03-08 | 3,597,080 |
 | `soup3-sys@0.9.0` | FFI bindings of Soup 3 | MIT | Listed | 2026-03-08 | 25,122 |
 | `string_cache@0.11.0` | A string interning library for Rust, developed as part of the Servo project | MIT OR Apache-2.0 | Active | 2026-11-03 | 18,195 |
@@ -277,28 +284,32 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `system-deps@9.0.1` | Discover and configure system dependencies from declarative dependencies in Cargo.toml | MIT OR Apache-2.0 | Active | 2026-12-04 | 67,081 |
 | `tao@0.38.0` | Cross-platform window manager library | Apache-2.0 | Active | 2026-12-05 | 315,842 |
 | `target-lexicon@0.13.5` | LLVM target triple types | Apache-2.0 WITH LLVM-exception | Active | 2026-11-13 | 26,928 |
-| `tauri@2.13.0` | Make tiny, secure apps for all desktop platforms with Tauri | Apache-2.0 OR MIT | Active | 2026-12-07 | 351,377 |
-| `tauri-build@2.8.0` | build time code to pair with https://crates.io/crates/tauri | Apache-2.0 OR MIT | Active | 2026-12-07 | 45,713 |
-| `tauri-codegen@2.8.0` | code generation meant to be consumed inside of `tauri` through `tauri-build` or `tauri-macros` | Apache-2.0 OR MIT | Active | 2026-12-07 | 39,643 |
-| `tauri-macros@2.8.0` | Macros for the tauri crate | Apache-2.0 OR MIT | Active | 2026-12-07 | 37,828 |
-| `tauri-plugin@2.8.0` | Build script and runtime Tauri plugin definitions | Apache-2.0 OR MIT | Active | 2026-12-07 | 22,875 |
+| `tauri@2.13.1` | Make tiny, secure apps for all desktop platforms with Tauri | Apache-2.0 OR MIT | Active | 2026-12-23 | 351,115 |
+| `tauri-build@2.8.1` | build time code to pair with https://crates.io/crates/tauri | Apache-2.0 OR MIT | Active | 2026-12-23 | 44,525 |
+| `tauri-codegen@2.8.1` | code generation meant to be consumed inside of `tauri` through `tauri-build` or `tauri-macros` | Apache-2.0 OR MIT | Active | 2026-12-23 | 38,303 |
+| `tauri-macros@2.8.1` | Macros for the tauri crate | Apache-2.0 OR MIT | Active | 2026-12-23 | 36,498 |
+| `tauri-plugin@2.8.1` | Build script and runtime Tauri plugin definitions | Apache-2.0 OR MIT | Active | 2026-12-23 | 21,604 |
 | `tauri-plugin-dialog@2.9.0` | Native system dialogs for opening and saving files along with message dialogs on your Tauri application | Apache-2.0 OR MIT | Active | 2026-12-08 | 66,993 |
 | `tauri-plugin-fs@2.8.0` | Access the file system | Apache-2.0 OR MIT | Active | 2026-12-08 | 96,517 |
 | `tauri-plugin-notification@2.8.1` | Send desktop and mobile notifications on your Tauri application | Apache-2.0 OR MIT | Active | 2026-12-08 | 91,594 |
 | `tauri-plugin-updater@2.14.1` | In-app updates for Tauri applications | Apache-2.0 OR MIT | Active | 2026-12-08 | 85,603 |
-| `tauri-runtime@2.13.0` | Runtime for Tauri applications | Apache-2.0 OR MIT | Active | 2026-12-07 | 48,185 |
-| `tauri-runtime-wry@2.13.0` | Wry bindings to the Tauri runtime | Apache-2.0 OR MIT | Active | 2026-12-07 | 79,954 |
-| `tauri-utils@2.11.0` | Utilities for Tauri | Apache-2.0 OR MIT | Active | 2026-12-07 | 171,970 |
+| `tauri-runtime@2.13.1` | Runtime for Tauri applications | Apache-2.0 OR MIT | Active | 2026-12-23 | 46,258 |
+| `tauri-runtime-wry@2.14.0` | Wry bindings to the Tauri runtime | Apache-2.0 OR MIT | Active | 2026-12-23 | 75,774 |
+| `tauri-utils@2.11.1` | Utilities for Tauri | Apache-2.0 OR MIT | Active | 2026-12-23 | 170,667 |
 | `tempfile@3.27.0` | A library for managing temporary files and directories | MIT OR Apache-2.0 | Active | 2026-12-04 | 44,780 |
 | `time@0.3.55` | Format the Google Cloud VM termination time as an RFC 3339 UTC timestamp | MIT OR Apache-2.0 | Active | 2026-10-16 | 279,955 |
+| `tokio@1.55.0` | An event-driven, non-blocking I/O platform for writing asynchronous I/O backed applications | MIT | Active | 2026-12-22 | 1,044,580 |
 | `toml@1.1.8+spec-1.1.0` | A native Rust encoder and decoder of TOML-formatted files and streams. Provides implementations of the standard Serialize/Deserialize traits for TOML data to facilitate deserializing and serializing Rust structures | MIT OR Apache-2.0 | Active | 2026-12-01 | 56,518 |
+| `tracing@0.1.45` | Application-level tracing for Rust | MIT | Active | 2026-12-22 | 91,697 |
+| `tracing-attributes@0.1.32` | Procedural macro attributes for automatically instrumenting functions | MIT | Active | 2026-12-22 | 39,532 |
+| `tracing-subscriber@0.3.24` | Utilities for implementing and composing `tracing` subscribers | MIT | Active | 2026-12-22 | 215,256 |
 | `tray-icon@0.27.0` | Create tray icons for desktop applications | MIT OR Apache-2.0 | Active | 2026-12-03 | 68,911 |
 | `unicode-width@0.1.14` | Determine displayed width of `char` and `str` types according to Unicode Standard Annex #11 rules | MIT OR Apache-2.0 | Active | 2026-10-28 | 271,615 |
 | `unicode-width@0.2.3` | Agent screen cell widths, adjusted to match the desktop's xterm Unicode 11 provider | MIT OR Apache-2.0 | Active | 2026-10-28 | 209,503 |
 | `vte@0.15.0` | Parser for implementing terminal emulators | Apache-2.0 OR MIT | Active | 2026-12-02 | 57,487 |
 | `web_atoms@0.3.0` | Atoms for xml5ever and html5ever | MIT OR Apache-2.0 | Active | 2026-11-17 | 27,901 |
-| `webkit2gtk@3.0.0` | Rust bindings for webkit-gtk library | MIT | Active | 2026-12-02 | 79,584 |
-| `webkit2gtk-sys@3.0.0` | Rust binding for webkit-gtk library | MIT | Active | 2026-12-02 | 29,167 |
+| `webkit2gtk@3.1.0` | Rust bindings for webkit-gtk library | MIT | Active | 2026-12-02 | 81,744 |
+| `webkit2gtk-sys@3.1.0` | Rust binding for webkit-gtk library | MIT | Active | 2026-12-02 | 30,549 |
 | `windows@0.101.0` | Rust for Windows | MIT OR Apache-2.0 | Active | 2026-12-08 | 9,484,221 |
 | `windows-collections@0.101.0` | Windows collection types | MIT OR Apache-2.0 | Active | 2026-12-08 | 27,536 |
 | `windows-core@0.101.0` | Core type support for COM and Windows | MIT OR Apache-2.0 | Active | 2026-12-08 | 51,610 |
