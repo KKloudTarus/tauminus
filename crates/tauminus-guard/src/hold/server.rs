@@ -18,7 +18,7 @@ use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Details, Exit, Frame, Greeting, HeldId, Hello, INPUT_QUEUE,
     Info, Launch, Nonce, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, Upgrade,
-    VERSIONS,
+    VERSIONS, feature,
 };
 
 use super::carry::{self, Core, InputState, Parts, Session, State};
@@ -1031,7 +1031,7 @@ impl Holder {
                 };
                 client.owe(Frame::Hello(Hello {
                     versions: VERSIONS,
-                    features: Vec::new(),
+                    features: vec![feature::UPGRADE.into()],
                     nonce: holder,
                 }));
             }

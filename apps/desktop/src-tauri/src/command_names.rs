@@ -33,6 +33,8 @@ const COMMANDS: &[&str] = &[
     "session_attach",
     "session_list",
     "host_terminals_outlive",
+    "kept_releases",
+    "kept_renew",
     "terminal_looks",
     "session_take_control",
     "session_acknowledge",

@@ -75,6 +75,8 @@ pub struct SessionSummary {
     pub meta: SessionMeta,
     /// It goes on when the app ends.
     pub outlives: bool,
+    /// The release of what keeps it, where that can become a newer one.
+    pub keeper: Option<String>,
     /// Set when its stream ended.
     pub end: Option<SessionEnd>,
     /// A view has shown that end. Its own tab may still ask for it; no other
@@ -320,15 +322,16 @@ impl SessionManager {
     pub fn list(&self) -> Vec<SessionSummary> {
         let mut list: Vec<_> = lock(&self.sessions)
             .iter()
-            .map(|(id, entry)| SessionSummary {
-                id: *id,
-                meta: entry.meta.clone(),
-                outlives: entry
-                    .terminator
-                    .upgrade()
-                    .is_some_and(|terminator| terminator.outlives()),
-                end: None,
-                seen: false,
+            .map(|(id, entry)| {
+                let terminator = entry.terminator.upgrade();
+                SessionSummary {
+                    id: *id,
+                    meta: entry.meta.clone(),
+                    outlives: terminator.as_ref().is_some_and(|one| one.outlives()),
+                    keeper: terminator.and_then(|one| one.keeper()),
+                    end: None,
+                    seen: false,
+                }
             })
             .collect();
         for (id, session) in &lock(&self.ended).kept {
@@ -338,6 +341,7 @@ impl SessionManager {
                     id: *id,
                     meta: session.meta.clone(),
                     outlives: false,
+                    keeper: None,
                     end: Some(session.end),
                     seen: session.unseen.is_none(),
                 });

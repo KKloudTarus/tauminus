@@ -5860,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-guard"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "avt",
  "embed-resource",

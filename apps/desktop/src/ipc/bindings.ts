@@ -111,6 +111,16 @@ export const commands = {
 	reason: string | null,
 } | null>("host_terminals_outlive", { host }),
 	/**
+	 *  The releases that keep the terminals of a saved host, `null` for this
+	 *  computer.
+	 */
+	keptReleases: (host: string | null) => typedError<KeptReleasesView, CommandError>(__TAURI_INVOKE("kept_releases", { host })),
+	/**
+	 *  Has the older of them go on with the release this app has, one after
+	 *  another. What runs in them does not notice.
+	 */
+	keptRenew: (host: string | null) => typedError<KeptRenewedView, CommandError>(__TAURI_INVOKE("kept_renew", { host })),
+	/**
 	 *  Tells the terminals their colours, which a program may ask for while the
 	 *  app is closed.
 	 */
@@ -3010,6 +3020,27 @@ export type InventoryView_Serialize = {
 	 *  that depends on it is `limited`.
 	 */
 	products: AgentProductView[],
+};
+
+/**  The terminals of one place that one release of the helper keeps. */
+export type KeptReleaseView = {
+	version: string,
+	terminals: number,
+	/**  They can go on with the one this app has. */
+	older: boolean,
+};
+
+export type KeptReleasesView = {
+	/**  What this app starts terminals with. */
+	current: string,
+	kept: KeptReleaseView[],
+};
+
+/**  How an update of kept terminals went. */
+export type KeptRenewedView = {
+	updated: number,
+	/**  Why each of the others stays as it is. */
+	failed: string[],
 };
 
 /**  A key Tauminus generates for an identity. */

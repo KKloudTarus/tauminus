@@ -4,17 +4,23 @@
 //! Terminals that go on when the app ends (ADR 0053): what starts them, and
 //! finding them again before the page asks which sessions there are.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use tauminus_app::agents::AgentSessions;
-use tauminus_app::held::Looks;
-use tauminus_app::held_host::HostShells;
+use tauminus_app::guard_broker::{HelperSource as _, Target};
+use tauminus_app::held::{Looks, Renewed, is_older, renew_older};
+use tauminus_app::held_host::{HostShells, NoHelper};
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
-use tauminus_app::{LocalShells, SessionManager};
-use tauminus_domain::hold::{Rgb, Secret};
+use tauminus_app::{LocalShells, SessionManager, SessionSummary};
+use tauminus_domain::HostId;
+use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::hold::{Rgb, Secret, Upgrade};
 use tauminus_pty::{IntegratedPtyLauncher, NativeShellFinder, ShellIntegration};
 use tokio::sync::watch;
+
+use crate::guard::BundledHelpers;
+use crate::ipc::{CommandError, ErrorCode};
 
 /// The sessions of the app before this one, and whether they were looked for.
 pub(crate) struct Kept {
@@ -22,6 +28,8 @@ pub(crate) struct Kept {
     /// The same on saved hosts.
     hosts: OnceLock<HostShells>,
     key: OwnKey,
+    /// Where this app has the helpers for hosts.
+    helpers: Option<PathBuf>,
     looked: watch::Sender<bool>,
 }
 
@@ -83,6 +91,140 @@ impl Kept {
             drop(looked);
         });
     }
+}
+
+/// The terminals of one place that one release of the helper keeps.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptReleaseView {
+    version: String,
+    terminals: u32,
+    /// They can go on with the one this app has.
+    older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptReleasesView {
+    /// What this app starts terminals with.
+    current: String,
+    kept: Vec<KeptReleaseView>,
+}
+
+/// How an update of kept terminals went.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptRenewedView {
+    updated: u32,
+    /// Why each of the others stays as it is.
+    failed: Vec<String>,
+}
+
+fn place(host: Option<String>) -> Result<Option<HostId>, CommandError> {
+    let invalid = |error| CommandError::new(ErrorCode::InvalidArgument, format!("{error}"));
+    host.map(|id| HostId::parse(&id).map_err(invalid))
+        .transpose()
+}
+
+fn releases(all: &[SessionSummary], host: Option<&HostId>) -> Vec<KeptReleaseView> {
+    let mut kept: Vec<KeptReleaseView> = Vec::new();
+    for one in all.iter().filter(|one| one.meta.saved_host() == host) {
+        let Some(version) = &one.keeper else {
+            continue;
+        };
+        if let Some(known) = kept.iter_mut().find(|known| known.version == *version) {
+            known.terminals += 1;
+        } else {
+            kept.push(KeptReleaseView {
+                version: version.clone(),
+                terminals: 1,
+                older: is_older(version, HELPER_VERSION),
+            });
+        }
+    }
+    // What can be updated first.
+    kept.sort_by(|a, b| (b.older, &a.version).cmp(&(a.older, &b.version)));
+    kept
+}
+
+/// The releases that keep the terminals of a saved host, `null` for this
+/// computer.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn kept_releases(
+    sessions: tauri::State<'_, Arc<SessionManager>>,
+    host: Option<String>,
+) -> Result<KeptReleasesView, CommandError> {
+    let host = place(host)?;
+    Ok(KeptReleasesView {
+        current: HELPER_VERSION.to_owned(),
+        kept: releases(&sessions.list(), host.as_ref()),
+    })
+}
+
+/// Has the older of them go on with the release this app has, one after
+/// another. What runs in them does not notice.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn kept_renew(
+    sessions: tauri::State<'_, Arc<SessionManager>>,
+    kept: tauri::State<'_, Arc<Kept>>,
+    host: Option<String>,
+) -> Result<KeptRenewedView, CommandError> {
+    let host = place(host)?;
+    let failed = |why: String| CommandError::new(ErrorCode::Internal, why);
+    let to = if let Some(host) = &host {
+        let shells = kept.on_hosts();
+        let shells = shells.ok_or_else(|| failed("terminals on hosts are not kept".into()))?;
+        shells.installed(host).await.map_err(|why| {
+            failed(match why {
+                NoHelper::Absent => {
+                    format!(
+                        "Install guard helper {HELPER_VERSION} on this host in Host tools first."
+                    )
+                }
+                why => format!("The new version cannot be used: {why}."),
+            })
+        })?;
+        let source = BundledHelpers::new(kept.helpers.clone());
+        let mut to = Vec::new();
+        // Which machine the host is does not matter: only one of them fits.
+        for target in Target::ALL {
+            let helper = source.helper(target).await;
+            to.extend(helper.and_then(|helper| release(helper.sha256())));
+        }
+        to
+    } else {
+        let shells = kept.shells.clone();
+        let shells = shells.ok_or_else(|| failed("terminals are not kept here".into()))?;
+        let release = tauri::async_runtime::spawn_blocking(move || shells.release()).await;
+        vec![
+            release
+                .map_err(|error| failed(error.to_string()))?
+                .map_err(failed)?,
+        ]
+    };
+    let Renewed { done, failed } = renew_older(&sessions, host.as_ref(), &to).await;
+    Ok(KeptRenewedView {
+        updated: u32::try_from(done).unwrap_or(u32::MAX),
+        failed,
+    })
+}
+
+/// This app's release, as the hash of one build of it.
+fn release(sha256: &str) -> Option<Upgrade> {
+    let mut bytes = [0; 32];
+    if sha256.len() != 64 || !sha256.is_ascii() {
+        return None;
+    }
+    for (n, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(sha256.get(2 * n..2 * n + 2)?, 16).ok()?;
+    }
+    Some(Upgrade {
+        version: HELPER_VERSION.to_owned(),
+        sha256: bytes,
+    })
 }
 
 /// The colours the page draws terminals with, each as `#rrggbb`.
@@ -147,7 +289,9 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     let (launcher, kept) = launchers(app, plain, local_data_dir, home, Arc::clone(&key));
     let shells =
         LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
+    let resources = tauri::Manager::path(app).resource_dir().ok();
     let kept = Arc::new(Kept {
+        helpers: resources.map(|dir| dir.join(crate::guard::BUNDLE_DIR)),
         shells: kept,
         hosts: OnceLock::new(),
         key,
@@ -317,10 +461,52 @@ fn key_in_file(path: &Path) -> std::io::Result<Secret> {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use tauminus_app::SessionSummary;
     use tauminus_app::held::Looks;
+    use tauminus_domain::agent_journal::HELPER_VERSION;
     use tauminus_domain::hold::Rgb;
+    use tauminus_domain::{SessionId, SessionMeta};
 
-    use super::{TerminalLooks, key_in_file};
+    use super::{TerminalLooks, key_in_file, release, releases};
+
+    #[test]
+    fn kept_terminals_are_counted_by_release_and_the_old_ones_come_first() {
+        let one = |id, keeper: Option<&str>| SessionSummary {
+            id: SessionId::new(id),
+            meta: SessionMeta::local(),
+            outlives: keeper.is_some(),
+            keeper: keeper.map(str::to_owned),
+            end: None,
+            seen: false,
+        };
+        let all = [
+            one(1, Some(HELPER_VERSION)),
+            one(2, Some("0.0.1")),
+            one(3, None),
+            one(4, Some("0.0.1")),
+            one(5, Some("99.0.0")),
+        ];
+        let got: Vec<_> = releases(&all, None)
+            .into_iter()
+            .map(|one| (one.version, one.terminals, one.older))
+            .collect();
+        let want = [
+            ("0.0.1", 2, true),
+            (HELPER_VERSION, 1, false),
+            ("99.0.0", 1, false),
+        ];
+        assert_eq!(got, want.map(|(v, n, older)| (v.to_owned(), n, older)));
+        let host = tauminus_domain::HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(releases(&all, Some(&host)), []);
+    }
+
+    #[test]
+    fn a_release_is_named_by_the_hash_of_its_file() {
+        let hash = "00ff".repeat(16);
+        assert_eq!(release(&hash).unwrap().sha256[..3], [0, 255, 0]);
+        assert_eq!(release("00ff"), None);
+        assert_eq!(release(&"zz".repeat(32)), None);
+    }
 
     #[test]
     fn colours_are_read_and_anything_else_is_left_out() {

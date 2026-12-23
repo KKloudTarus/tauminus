@@ -113,6 +113,8 @@ macro_rules! registered_commands {
             live_sessions::session_attach,
             live_sessions::session_list,
             live_sessions::host_terminals_outlive,
+            held::kept_releases,
+            held::kept_renew,
             held::terminal_looks,
             commands::session_take_control,
             commands::session_acknowledge,

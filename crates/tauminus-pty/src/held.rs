@@ -26,7 +26,7 @@ use tauminus_app::ports::{
     TerminalStream,
 };
 use tauminus_domain::hold::{
-    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure,
+    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, Upgrade,
 };
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 use tokio::net::UnixStream;
@@ -271,6 +271,16 @@ impl KeptShells for HeldPtyLauncher {
         // Only what this app wrote is there. An older one may say less.
         let note = serde_json::from_slice(&note).unwrap_or_default();
         Ok((note, size, stream))
+    }
+
+    fn release(&self) -> Result<Upgrade, String> {
+        use sha2::Digest as _;
+        let helper = (self.holders.helper)().ok_or("this build has no helper")?;
+        let program = std::fs::read(helper).map_err(|error| error.to_string())?;
+        Ok(Upgrade {
+            version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+            sha256: sha2::Sha256::digest(program).into(),
+        })
     }
 
     fn forget(&self, id: SessionId) {

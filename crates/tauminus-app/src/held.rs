@@ -17,11 +17,11 @@ use std::time::Duration;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Decoder, Details, Exit, Frame, FrameError, Greeting, HeldId, Hello,
-    INPUT_QUEUE, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure,
-    VERSIONS, WINDOW,
+    INPUT_QUEUE, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure, Upgrade,
+    VERSIONS, WINDOW, feature,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
@@ -48,6 +48,58 @@ const INPUTS: usize = 64;
 /// Input the holder has not written to the program yet. Below what it keeps,
 /// so a connection made again can send all of it once more.
 const UNWRITTEN: usize = INPUT_QUEUE / 2;
+/// How long a holder may take to become another release and be shown again.
+const RENEWAL: Duration = Duration::from_secs(30);
+
+/// The three numbers of a release.
+pub(crate) fn numbers(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.').map(|part| part.parse().ok());
+    let three = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(three)
+}
+
+/// Whether a session kept by `release` can go on with `newer`.
+#[must_use]
+pub fn is_older(release: &str, newer: &str) -> bool {
+    matches!((numbers(release), numbers(newer)), (Some(a), Some(b)) if a < b)
+}
+
+/// How an update of kept sessions went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Renewed {
+    pub done: usize,
+    /// Why each of the others stays as it is.
+    pub failed: Vec<String>,
+}
+
+/// Has the sessions of `host`, or of this computer, that an older release
+/// keeps go on with one of `to`. Each is tried in turn, for the same version
+/// built for other machines. One session at a time: when a release does not
+/// work somewhere, the others are still what they were.
+pub async fn renew_older(
+    sessions: &crate::SessionManager,
+    host: Option<&tauminus_domain::HostId>,
+    to: &[Upgrade],
+) -> Renewed {
+    let mut renewed = Renewed::default();
+    let Some(newer) = to.first().map(|to| to.version.as_str()) else {
+        return renewed;
+    };
+    for one in sessions.list() {
+        let old = one.keeper.is_some_and(|release| is_older(&release, newer));
+        if !old || one.meta.saved_host() != host {
+            continue;
+        }
+        match sessions.renew(one.id, to.to_vec()).await {
+            Ok(()) => renewed.done += 1,
+            Err(why) => {
+                warn!(id = %one.id, why, "a kept session stays on its release");
+                renewed.failed.push(why);
+            }
+        }
+    }
+    renewed
+}
 
 /// The colours a program may ask its terminal for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -281,6 +333,9 @@ struct Ends {
     inputs: mpsc::Receiver<TerminalInput>,
     ending: watch::Receiver<bool>,
     program: watch::Sender<u32>,
+    /// The release of the holder, where it can become another one.
+    release: watch::Sender<Option<String>>,
+    renewals: mpsc::Receiver<Renewal>,
     /// The session was told that its holder cannot be reached.
     away: bool,
 }
@@ -341,22 +396,49 @@ impl Ends {
     }
 }
 
+/// Asks a holder to become one of these releases.
+struct Renewal {
+    to: VecDeque<Upgrade>,
+    /// The one it was asked for last.
+    asked: Option<Upgrade>,
+    /// The connection it was asked on is gone.
+    moved: bool,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+impl Renewal {
+    fn end(self, result: Result<(), String>) {
+        // Whoever asked may have stopped waiting.
+        let _ = self.reply.send(result);
+    }
+}
+
 fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (events, received) = mpsc::channel(EVENTS);
     let (input, inputs) = mpsc::channel(INPUTS);
     let (end, ending) = watch::channel(false);
     let (program, pid) = watch::channel(0);
+    let (release, now) = watch::channel(None);
+    let (renew, renewals) = mpsc::channel(1);
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
         events: received,
-        terminator: Box::new(HeldTerminator { end, pid, dial }),
+        terminator: Box::new(HeldTerminator {
+            end,
+            pid,
+            dial,
+            release: now,
+            renew,
+        }),
     };
     let ends = Ends {
         events,
         inputs,
         ending,
         program,
+        release,
+        renewals,
         away: false,
     };
     (stream, ends)
@@ -382,6 +464,8 @@ struct HeldTerminator {
     end: watch::Sender<bool>,
     pid: watch::Receiver<u32>,
     dial: Arc<dyn HolderDial>,
+    release: watch::Receiver<Option<String>>,
+    renew: mpsc::Sender<Renewal>,
 }
 
 impl Terminator for HeldTerminator {
@@ -400,6 +484,30 @@ impl Terminator for HeldTerminator {
             pid => self.dial.foreground(pid),
         }
     }
+
+    fn keeper(&self) -> Option<String> {
+        self.release.borrow().clone()
+    }
+
+    fn renew(&self, to: Vec<Upgrade>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (reply, done) = oneshot::channel();
+            let renewal = Renewal {
+                to: to.into(),
+                asked: None,
+                moved: false,
+                reply,
+            };
+            if self.renew.try_send(renewal).is_err() {
+                return Err("it cannot be reached now".into());
+            }
+            match timeout(RENEWAL, done).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("the session ended".into()),
+                Err(_) => Err("it did not answer in time".into()),
+            }
+        })
+    }
 }
 
 /// One proven connection.
@@ -413,6 +521,9 @@ struct Link {
     /// The holder takes nothing more.
     deaf: bool,
     details: Option<Details>,
+    /// It can become another release.
+    renews: bool,
+    release: String,
 }
 
 impl Link {
@@ -428,6 +539,8 @@ impl Link {
             out_at: 0,
             deaf: false,
             details: None,
+            renews: false,
+            release: String::new(),
         };
         let ours = dial.nonce()?;
         link.queue(&Frame::Hello(Hello {
@@ -441,6 +554,7 @@ impl Link {
         if hello.versions.0 > VERSIONS.1 || hello.versions.1 < VERSIONS.0 {
             return Err(HeldError::Version);
         }
+        link.renews = hello.features.iter().any(|one| one == feature::UPGRADE);
         let key = session.secret.key(Role::Control);
         let greeting = Greeting {
             session: session.id,
@@ -511,7 +625,10 @@ impl Link {
         let io = |error: io::Error| HeldError::Dial(error.into());
         loop {
             match self.frames.next_frame() {
-                Ok(Some(Frame::Info(info))) => self.details = info.details,
+                Ok(Some(Frame::Info(info))) => {
+                    self.details = info.details;
+                    self.release = info.holder;
+                }
                 Ok(Some(frame)) => return Ok(frame),
                 Ok(None) => self.exchange(true).await.map_err(io)?,
                 Err(_) => return Err(HeldError::Refused),
@@ -561,6 +678,8 @@ struct Driver {
     replaying: bool,
     /// Output before this was there before the app was.
     live_from: u64,
+    /// What the user asked for and was not told about yet.
+    renewal: Option<Renewal>,
 }
 
 /// What a wait ended with.
@@ -568,6 +687,7 @@ enum Turn {
     Ending(bool),
     Input(Option<TerminalInput>),
     Profile(Option<Profile>),
+    Renew(Renewal),
     /// The session took an event.
     Given,
     Moved(bool),
@@ -609,6 +729,7 @@ impl Driver {
             bulk: 0,
             replaying: false,
             live_from: 0,
+            renewal: None,
         };
         driver.back();
         driver.begin(attached);
@@ -619,6 +740,8 @@ impl Driver {
     /// fell too far behind.
     fn begin(&mut self, attached: &Attached) {
         self.ends.program.send_replace(attached.pid);
+        let release = self.link.renews.then(|| self.link.release.clone());
+        self.ends.release.send_replace(release);
         self.replaying = match attached.resume {
             Resume::Exact => {
                 // A session just started has nothing before it.
@@ -738,6 +861,7 @@ impl Driver {
                     }
                 }
             }
+            self.renewed();
             let ended = self.ends.ended();
             if ended && !killed {
                 killed = true;
@@ -756,6 +880,7 @@ impl Driver {
                 changed = self.ends.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
                 input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
+                Some(renewal) = self.ends.renewals.recv(), if self.renewal.is_none() => Turn::Renew(renewal),
                 place = self.ends.events.reserve(), if !self.waiting.is_empty() => {
                     let Ok(place) = place else {
                         if self.ends.ended() {
@@ -778,11 +903,42 @@ impl Driver {
                 Turn::Input(None) => self.untyped = true,
                 Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
                 Turn::Profile(None) => self.session.profile = None,
+                Turn::Renew(renewal) => {
+                    self.renewal = Some(renewal);
+                    self.ask_to_renew("no release is known");
+                }
                 Turn::Given => self.acknowledge(),
                 Turn::Moved(true) => {}
                 Turn::Moved(false) => return Stop::Broken,
             }
         }
+    }
+
+    /// Asks for the next release there is, or says why it stays as it is.
+    fn ask_to_renew(&mut self, refused: &str) {
+        let Some(mut renewal) = self.renewal.take() else {
+            return;
+        };
+        let Some(next) = renewal.to.pop_front() else {
+            return renewal.end(Err(refused.to_owned()));
+        };
+        self.link.queue(&Frame::Upgrade(next.clone()));
+        renewal.asked = Some(next);
+        self.renewal = Some(renewal);
+    }
+
+    /// Says how an update went, once the session is whole again after it.
+    fn renewed(&mut self) {
+        let whole = self.offset.is_some() && !self.replaying && self.waiting.is_empty();
+        let Some(renewal) = self.renewal.take_if(|one| one.moved && whole) else {
+            return;
+        };
+        let is = renewal.asked.as_ref().map(|to| &to.version) == Some(&self.link.release);
+        renewal.end(if is {
+            Ok(())
+        } else {
+            Err("the connection broke before it could".into())
+        });
     }
 
     /// Tells the holder what the session took. With nothing waiting, that is
@@ -836,6 +992,10 @@ impl Driver {
             Frame::Attached(attached) => self.begin(&attached),
             Frame::InputAck { seq } => self.written(seq),
             Frame::Info(info) => self.link.details = info.details,
+            Frame::UpgradeFailed(reason) => {
+                warn!(id = %self.session.id, reason, "a holder stays as it is");
+                self.ask_to_renew(&reason);
+            }
             Frame::Exit(exit) => return Some(Stop::Exited(exit)),
             Frame::GoAway { retry: true, .. } => return Some(Stop::Broken),
             Frame::GoAway { retry: false, .. } => return Some(Stop::Gone),
@@ -926,6 +1086,9 @@ impl Driver {
         .await?;
         debug!(id = %self.session.id, resume = ?attached.resume, "connected again");
         self.link = link;
+        if let Some(renewal) = &mut self.renewal {
+            renewal.moved = true;
+        }
         self.bulk = 0;
         self.back();
         self.begin(&attached);

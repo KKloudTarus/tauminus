@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tauminus_domain::agent_journal::HELPER_VERSION;
 use tauminus_domain::hold::{HeldId, Launch, Nonce, Profile, Secret, StartFailure};
 use tauminus_domain::{
     Encoding, Endpoint, HostId, HostName, HostRef, IdentityId, OsFamily, SavedHost, SessionId,
@@ -24,7 +25,7 @@ use crate::SessionManager;
 use crate::agents::AgentSessions;
 use crate::held::{
     DialError, Dialled, HeldError, HeldSession, HolderDial, Looks, attach_later, attach_under,
-    profile,
+    numbers, profile,
 };
 use crate::ports::{
     AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
@@ -48,6 +49,10 @@ pub struct HostSession {
     /// Where its holder listens, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// The release of the helper that started it. This app may have a newer
+    /// one that is not on the host yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
     #[serde(default)]
     pub note: HeldNote,
     /// The user ended it while the host was away.
@@ -65,6 +70,7 @@ impl HostSession {
             address: host.login.host.as_str().to_owned(),
             port: host.login.port,
             socket: None,
+            helper: Some(HELPER_VERSION.to_owned()),
             note: note.clone(),
             ending: false,
         }
@@ -126,6 +132,15 @@ pub trait HostLinks: Send + Sync + 'static {
         &'a self,
         host: &'a HostId,
         own: Option<&'a Arc<dyn SshConnection>>,
+    ) -> BoxFuture<'a, Result<String, NoHelper>>;
+
+    /// The same for the release `version`, which an earlier version of this
+    /// app installed and which stays there after an update.
+    fn older_helper<'a>(
+        &'a self,
+        host: &'a HostId,
+        own: Option<&'a Arc<dyn SshConnection>>,
+        version: &'a str,
     ) -> BoxFuture<'a, Result<String, NoHelper>>;
 }
 
@@ -344,10 +359,23 @@ impl HostShells {
     }
 
     /// Whether terminals on `host` go on without the app, as far as the last
-    /// one showed: `Err` says why not. `None` before the first.
+    /// one showed: `Err` says why not. `None` while there was none, in this run
+    /// or kept from an earlier one.
     pub fn outlive(&self, host: &HostId) -> Option<Result<(), String>> {
-        let said = self.0.kept().get(host).cloned()?;
+        let Some(said) = self.0.kept().get(host).cloned() else {
+            let kept = self.known().iter().any(|one| one.host == host.as_str());
+            return kept.then_some(Ok(()));
+        };
         Some(said.map_or(Ok(()), Err))
+    }
+
+    /// Whether the release this app starts terminals with is on `host`, for
+    /// older ones there to become.
+    ///
+    /// # Errors
+    /// Why it is not.
+    pub async fn installed(&self, host: &HostId) -> Result<(), NoHelper> {
+        self.0.links.helper(host, None).await.map(|_| ())
     }
 
     /// Opens an agent the same way, if the decision of `fence` holds when its
@@ -397,7 +425,7 @@ impl HostShells {
             Err(_) => {}
         }
         seen.map_err(|why| plain(why.to_string()))?;
-        let way = self.way(&host.id, Some(connection));
+        let way = self.way(&host.id, Some(connection), None);
         let session = self.session(id, Some(size)).await.map_err(plain)?;
         launch.session = id;
         launch.secret = session.secret.clone();
@@ -509,7 +537,7 @@ impl HostShells {
                     continue;
                 }
             };
-            let holders = HostHolders::new(self.way(&host.id, None));
+            let holders = HostHolders::new(self.way(&host.id, None, record.helper.clone()));
             let dial = self.dial(&holders, id, record.socket);
             let agent = record.note.agent.as_ref();
             let at = HostRef::Saved(host.id.clone());
@@ -573,8 +601,17 @@ impl HostShells {
         })
     }
 
-    fn way(&self, host: &HostId, own: Option<Arc<dyn SshConnection>>) -> Arc<Way> {
+    /// `older` is the release that keeps what is to be reached.
+    fn way(
+        &self,
+        host: &HostId,
+        own: Option<Arc<dyn SshConnection>>,
+        older: Option<String>,
+    ) -> Arc<Way> {
+        // It becomes a part of a path.
+        let older = older.filter(|older| older != HELPER_VERSION && numbers(older).is_some());
         Arc::new(Way {
+            older,
             host: host.clone(),
             own: Mutex::new(own),
             links: Arc::clone(&self.0.links),
@@ -641,7 +678,10 @@ impl HostShells {
             ending.unwrap_or_else(PoisonError::into_inner).insert(id)
         };
         if new {
-            let holders = HostHolders::new(self.way(host, None));
+            let name = id.to_string();
+            let record = self.known().iter().find(|one| one.id == name).cloned();
+            let older = record.and_then(|record| record.helper);
+            let holders = HostHolders::new(self.way(host, None, older));
             tokio::spawn(end(Arc::downgrade(&self.0), holders, id));
         }
     }
@@ -717,6 +757,7 @@ impl HostHolders {
 /// the app keeps to the host.
 struct Way {
     host: HostId,
+    older: Option<String>,
     own: Mutex<Option<Arc<dyn SshConnection>>>,
     links: Arc<dyn HostLinks>,
     nonce: NewNonce,
@@ -743,7 +784,14 @@ impl HostWay for Way {
         Box::pin(async move {
             let connection = self.link().await?;
             // Only a host whose helper was seen has a session to reach.
-            let helper = self.links.helper(&self.host, Some(&connection)).await;
+            let mut helper = self.links.helper(&self.host, Some(&connection)).await;
+            if let (Err(why), Some(older)) = (&helper, &self.older) {
+                debug!(%why, older, "a session is reached with the helper that started it");
+                let links = &self.links;
+                helper = links
+                    .older_helper(&self.host, Some(&connection), older)
+                    .await;
+            }
             let helper = helper.map_err(|why| why.to_string())?;
             Ok(Reached { connection, helper })
         })

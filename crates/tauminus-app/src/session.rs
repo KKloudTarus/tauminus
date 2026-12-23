@@ -1065,6 +1065,23 @@ impl SessionManager {
             .unwrap_or_default())
     }
 
+    /// Has the keeper of the session become one of `to` while it runs (see
+    /// [`Terminator::renew`]).
+    ///
+    /// # Errors
+    /// The reason. The session goes on as it is.
+    pub async fn renew(
+        &self,
+        id: SessionId,
+        to: Vec<tauminus_domain::hold::Upgrade>,
+    ) -> Result<(), String> {
+        let terminator = lock(&self.sessions)
+            .get(&id)
+            .and_then(|entry| entry.terminator.upgrade())
+            .ok_or("the session ended")?;
+        terminator.renew(to).await
+    }
+
     /// Records that view `view` has processed `bytes` of output. One from a
     /// view that was replaced counts for nothing: its bytes are not the ones
     /// the current view has in flight.

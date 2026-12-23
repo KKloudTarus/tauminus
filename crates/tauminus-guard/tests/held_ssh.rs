@@ -113,6 +113,7 @@ impl Host {
             tries: Mutex::default(),
             unlinked: AtomicBool::new(false),
             looks: Mutex::default(),
+            older: Mutex::default(),
         })
     }
 
@@ -150,6 +151,8 @@ struct App {
     unlinked: AtomicBool,
     /// Each look for the helper: whether a terminal's connection was given.
     looks: Mutex<Vec<bool>>,
+    /// The only release on the host, when it is not this app's.
+    older: Mutex<Option<&'static str>>,
 }
 
 impl HostWay for App {
@@ -505,12 +508,25 @@ impl HostLinks for App {
         let unlinked = self.unlinked.load(Ordering::Relaxed);
         let seen = if own.is_none() && unlinked {
             Err(NoHelper::Unknown)
+        } else if self.older.lock().unwrap().is_some() {
+            Err(NoHelper::Absent)
         } else if std::path::Path::new(&self.helper).exists() {
             Ok(self.helper.clone())
         } else {
             Err(NoHelper::Absent)
         };
         Box::pin(std::future::ready(seen))
+    }
+
+    fn older_helper<'a>(
+        &'a self,
+        _: &'a HostId,
+        _: Option<&'a Arc<dyn SshConnection>>,
+        version: &'a str,
+    ) -> BoxFuture<'a, Result<String, NoHelper>> {
+        let there = *self.older.lock().unwrap() == Some(version);
+        let found = there.then(|| self.helper.clone());
+        Box::pin(std::future::ready(found.ok_or(NoHelper::Absent)))
     }
 }
 
@@ -611,7 +627,9 @@ fn the_app_finds_its_shells_on_a_host_again() {
         let run = host.run();
         run.app.down.store(true, Ordering::Relaxed);
         let sessions = SessionManager::new(SessionConfig::default());
+        assert_eq!(run.shells.outlive(&run.saved.id), None);
         run.shells.restore(&sessions, None).await;
+        assert_eq!(run.shells.outlive(&run.saved.id), Some(Ok(())));
         let shown = sessions.list();
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, SessionId::new(1));
@@ -634,6 +652,120 @@ fn the_app_finds_its_shells_on_a_host_again() {
         assert_eq!(sessions.list().len(), 0);
         eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+/// The app was updated, and the helper on the host was not.
+#[test]
+fn a_session_is_reached_with_the_release_that_started_it() {
+    let Some(host) = Host::start(&["AllowStreamLocalForwarding no"]) else {
+        return;
+    };
+    runtime().block_on(async {
+        let run = host.run();
+        let options = SessionOptions::default();
+        for id in [1, 2] {
+            let opened = run.open(SessionId::new(id), &options).await.unwrap();
+            let mut first = screen(opened);
+            first.type_in("kept=yes; echo up\n").await;
+            first.until("up").await;
+        }
+        let mut records = run.files.load().unwrap();
+        for record in &mut records {
+            let now = record.helper.replace("0.0.1".into());
+            assert_eq!(now.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            run.files.save(record).unwrap();
+        }
+        drop(run);
+
+        let run = host.run();
+        *run.app.older.lock().unwrap() = Some("0.0.1");
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        eventually("reaching both", || {
+            sessions
+                .list()
+                .iter()
+                .filter(|one| one.keeper.is_some())
+                .count()
+                == 2
+        })
+        .await;
+        // It is ended with that one too, by this run or by a later one.
+        sessions.close(SessionId::new(1)).unwrap();
+        run.app.down.store(true, Ordering::Relaxed);
+        host.sshd.kill_sessions();
+        sessions.close(SessionId::new(2)).unwrap();
+        eventually("writing down that it ends", || {
+            run.files.load().unwrap().iter().all(|one| one.ending)
+        })
+        .await;
+        drop((sessions, run));
+        let run = host.run();
+        *run.app.older.lock().unwrap() = Some("0.0.1");
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        eventually("ending both", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("forgetting both", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+/// The same process over an update, with a connection for each step.
+#[test]
+fn a_session_on_a_host_goes_on_with_a_new_release() {
+    let Some(mut host) = Host::start(&[]) else {
+        return;
+    };
+    let program = std::fs::read(GUARD).unwrap();
+    // An install makes a folder for each release.
+    let install = |folder: &str| {
+        let folder = host.home.join("r").join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("tauminus");
+        std::fs::write(&file, &program).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    };
+    let old = install("0.0.1");
+    install(env!("CARGO_PKG_VERSION"));
+    let script = format!(
+        "#!/bin/sh\nHOME={} SHELL=/bin/sh exec {} \"$@\"\n",
+        host.home.display(),
+        old.display()
+    );
+    host.helper = host.home.join("old");
+    std::fs::write(&host.helper, script).unwrap();
+    std::fs::set_permissions(&host.helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    runtime().block_on(async {
+        let run = host.run();
+        let options = SessionOptions::default();
+        let id = SessionId::new(1);
+        drop(run.open(id, &options).await.unwrap());
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        eventually("reaching it", || sessions.list()[0].keeper.is_some()).await;
+        let holder = || {
+            let list = host.helper(&["hold-list"]);
+            let line: serde_json::Value = serde_json::from_str(list.trim()).unwrap();
+            line["record"]["holder"].as_u64().unwrap()
+        };
+        let before = holder();
+        let digest = tauminus_app::project_files::sha256_hex(&program);
+        let mut sha256 = [0; 32];
+        for (n, byte) in sha256.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&digest[2 * n..2 * n + 2], 16).unwrap();
+        }
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        let release = tauminus_domain::hold::Upgrade { version, sha256 };
+        assert_eq!(sessions.renew(id, vec![release]).await, Ok(()));
+        assert_eq!(holder(), before);
+        sessions.write(id, b"exit 3\n".to_vec()).await.unwrap();
+        eventually("its end", || {
+            let end = sessions.list()[0].end;
+            end.is_some_and(|end| end.code == Some(3) && !end.lost)
+        })
+        .await;
     });
 }
 

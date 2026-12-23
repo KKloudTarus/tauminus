@@ -20,6 +20,8 @@ import {
   type ForegroundView,
   type GridSize,
   type HostTerminalsView,
+  type KeptReleasesView,
+  type KeptRenewedView,
   type LiveSessionView,
   type LocalShellView,
   type PaneLaunchSpec,
@@ -41,6 +43,8 @@ export type {
   ForegroundView,
   GridSize,
   HostTerminalsView,
+  KeptReleasesView,
+  KeptRenewedView,
   LiveSessionView,
   LocalShellView,
   PromptKind,
@@ -291,6 +295,10 @@ export interface SessionClient {
   list?(): Promise<LiveSessionView[]>;
   /** Whether terminals on a host go on without the app, `null` while that is not known. */
   hostTerminals?(host: string): Promise<HostTerminalsView | null>;
+  /** The helper releases that keep the terminals of a host, `null` for This computer. */
+  keptReleases?(host: string | null): Promise<KeptReleasesView>;
+  /** Has the older of them go on with this app's release while their programs run. */
+  keptRenew?(host: string | null): Promise<KeptRenewedView>;
   /** Ends a session no view shows. */
   end?(id: string): Promise<void>;
   /** The shells a terminal on This computer may start, the default first. */
@@ -613,6 +621,8 @@ export const tauriSessions: SessionClient = {
   },
   list: () => unwrap(commands.sessionList()),
   hostTerminals: (host) => commands.hostTerminalsOutlive(host),
+  keptReleases: (host) => unwrap(commands.keptReleases(host)),
+  keptRenew: (host) => unwrap(commands.keptRenew(host)),
   end: (id) => done(commands.sessionClose(id)),
   localShells: () => unwrap(commands.localShells()),
 };

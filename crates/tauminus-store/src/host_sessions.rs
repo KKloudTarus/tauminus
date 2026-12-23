@@ -130,6 +130,7 @@ mod tests {
             address: "web.example".into(),
             port: 22,
             socket: None,
+            helper: Some("0.0.6".into()),
             note: tauminus_app::ports::HeldNote::default(),
             ending: false,
         }
@@ -155,14 +156,18 @@ mod tests {
         // What an older app wrote says less.
         let old = r#"{"id":"f6","host":"web","user":"me","address":"web.example","port":22}"#;
         std::fs::write(folder.join("f6.json"), old).unwrap();
+        let f6 = HostSession {
+            helper: None,
+            ..session("f6")
+        };
 
         let files = HostSessionFiles::new(folder);
-        assert_eq!(files.load().unwrap(), [a, session("b2"), session("f6")]);
+        assert_eq!(files.load().unwrap(), [a, session("b2"), f6.clone()]);
         files.remove("a1").unwrap();
         assert_eq!(files.helped(), [] as [&str; 0]);
         files.set_helped(&["web".into(), "db".into()]).unwrap();
         assert_eq!(files.helped(), ["web", "db"]);
-        assert_eq!(files.load().unwrap(), [session("b2"), session("f6")]);
+        assert_eq!(files.load().unwrap(), [session("b2"), f6]);
     }
 
     #[test]

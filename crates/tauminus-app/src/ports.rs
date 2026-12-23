@@ -723,6 +723,20 @@ pub trait Terminator: Send + Sync + 'static {
         false
     }
 
+    /// The release of what keeps it, where that can become a newer one.
+    fn keeper(&self) -> Option<String> {
+        None
+    }
+
+    /// Has its keeper become one of `to`, tried in turn, while what runs goes
+    /// on. Returns once the session is shown by the new one.
+    ///
+    /// # Errors
+    /// The reason. What runs goes on with the release it had.
+    fn renew(&self, _to: Vec<tauminus_domain::hold::Upgrade>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Err("nothing keeps it".to_owned())))
+    }
+
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.
     /// `None` for streams whose adapter has no [`ForegroundProbe`], and for
@@ -1179,6 +1193,12 @@ pub trait KeptShells: Send + Sync + 'static {
 
     /// The colours of the terminals from now on, also of those that run.
     fn set_looks(&self, looks: &crate::held::Looks);
+
+    /// Installs the release new shells start with, for older ones to become.
+    ///
+    /// # Errors
+    /// The reason, for the user.
+    fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String>;
 }
 
 /// A shell This computer offers a new terminal.

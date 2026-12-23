@@ -246,7 +246,7 @@ export type { TerminalLooks };
 /** Tells the held terminals their colours; nothing to tell in the `e2e` build. */
 export async function terminalLooks(looks: TerminalLooks): Promise<void> {
   if (import.meta.env.MODE === "e2e") return;
-  await (await import("./bindings.ts")).commands.terminalLooks(looks);
+  await import("./bindings.ts").then(({ commands }) => commands.terminalLooks(looks));
 }
 
 function wakeHostLinks(): void {

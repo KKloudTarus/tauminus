@@ -624,6 +624,69 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
     );
 }
 
+/// Two copies of the helper, each in a folder of its own as an install makes
+/// them. The holders start from the first.
+fn installed(home: &Home) -> (HeldPtyLauncher, HeldPtyLauncher) {
+    let program = std::fs::read(GUARD).unwrap();
+    let digest = tauminus_app::project_files::sha256_hex(&program);
+    let [old, new] = ["old", &digest[..16]].map(|name| {
+        let folder = home.0.join("holder").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("tauminus-guard");
+        std::fs::copy(GUARD, &file).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&file, mode).unwrap();
+        let file: &'static str = Box::leak(file.to_str().unwrap().into());
+        launcher(&home.0, Some(file), KEY)
+    });
+    (old, new)
+}
+
+#[test]
+fn a_session_goes_on_with_a_new_release_and_the_view_sees_nothing_of_it() {
+    let home = Home::new();
+    let (old, new) = installed(&home);
+    let app = App::with(old);
+    let (id, view) =
+        app.open("stty -echo; echo ready; seq 1 30000; while read a; do echo \"<$a>\"; done");
+    view.wait("ready");
+    let holder = home.holder(id);
+    let kept = app.sessions.list().remove(0).keeper;
+    assert_eq!(kept.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
+    let release = new.release().unwrap();
+    let other = tauminus_domain::hold::Upgrade {
+        sha256: [1; 32],
+        ..release.clone()
+    };
+    let renew = |to| app.runtime.block_on(app.sessions.renew(id, to));
+    assert_eq!(renew(vec![]), Err("no release is known".to_owned()));
+    let missing = renew(vec![other.clone()]).unwrap_err();
+    assert_eq!(missing, "the new version is not installed");
+    // Built for several machines, and only one of them is this one.
+    assert_eq!(renew(vec![other, release.clone()]), Ok(()));
+    assert_eq!(renew(vec![release]), Ok(()));
+
+    app.write(id, "still here\n");
+    view.wait("<still here>");
+    assert_eq!(home.holder(id), holder);
+    let seen = view.0.lock().unwrap();
+    assert!(!seen.lost && seen.exit.is_none());
+    let numbers = seen
+        .text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok());
+    assert!(numbers.eq(1..=30_000));
+}
+
+#[test]
+fn an_older_release_is_told_by_its_numbers() {
+    use tauminus_app::held::is_older;
+    assert!(is_older("0.0.6", "0.0.7") && is_older("0.9.9", "0.10.0"));
+    assert!(!is_older("0.0.7", "0.0.7") && !is_older("0.1.0", "0.0.9"));
+    assert!(!is_older("", "0.0.7") && !is_older("0.0.6.1", "0.0.7"));
+}
+
 /// A program may ask while nobody looks, so the holder must know.
 #[test]
 fn a_program_asks_for_the_colours_the_app_has_now() {
