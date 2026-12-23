@@ -16,20 +16,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::*;
+use tauminus_app::agents::AgentSessions;
 use tauminus_app::held::{
     DialError, Dialled, HeldSession, HeldTerminal, HolderDial, attach, attach_later,
 };
 use tauminus_app::held_host::{
-    HostHolders, HostLinks, HostSessionStore as _, HostShells, HostWay, NoHelper, NotKept, Reached,
+    HostAgent, HostHolders, HostLinks, HostSessionStore as _, HostShells, HostWay, NoHelper,
+    NotKept, Reached,
 };
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, HeldNote, KeptState, Repaint, SshConnection, SshConnector as _,
-    TerminalEvent, TerminalInput, TerminalStream,
+    AdmissionFence, BoxFuture, ConnectError, HeldAgent, HeldNote, KeptState, Repaint,
+    SshConnection, SshConnector as _, TerminalEvent, TerminalInput, TerminalStream,
 };
 use tauminus_app::{SessionConfig, SessionManager};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce, Profile, Secret};
 use tauminus_domain::{
-    HostId, HostPath, OsFamily, Route, SavedHost, SessionId, SessionOptions, SshTarget,
+    HostId, HostPath, HostRef, OsFamily, Route, SavedHost, SessionId, SessionOptions, SshTarget,
     TerminalSize,
 };
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
@@ -607,7 +611,7 @@ fn the_app_finds_its_shells_on_a_host_again() {
         let run = host.run();
         run.app.down.store(true, Ordering::Relaxed);
         let sessions = SessionManager::new(SessionConfig::default());
-        run.shells.restore(&sessions).await;
+        run.shells.restore(&sessions, None).await;
         let shown = sessions.list();
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, SessionId::new(1));
@@ -626,9 +630,111 @@ fn the_app_finds_its_shells_on_a_host_again() {
         // Even by the next run of the app, which shows it no more.
         let run = host.run();
         let sessions = SessionManager::new(SessionConfig::default());
-        run.shells.restore(&sessions).await;
+        run.shells.restore(&sessions, None).await;
         assert_eq!(sessions.list().len(), 0);
         eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+#[test]
+fn an_agent_on_a_host_outlives_the_app() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let folder = host.home.join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let script =
+            r#"printf 'at %s as %s with [%s]\n' "$PWD" "$MINE" "$1"; read -r line; echo "heard $line"; read -r line; exit 6"#;
+        let agent = HostAgent {
+            argv: ["sh", "-c", script, "sh", "a 'b' $c"]
+                .map(str::to_owned)
+                .into(),
+            env: vec![("MINE".into(), "it's".into())],
+            folder: Some(folder.to_str().unwrap().into()),
+        };
+        let token = LaunchToken::from_bytes([7; 16]);
+        let note = HeldNote {
+            agent: Some(HeldAgent::new(&token, AgentCli::Codex, None, None, None)),
+            full_access: true,
+        };
+        let start = async |id, agent: &HostAgent, fence: &AdmissionFence| {
+            let connection = HostWay::link(&*run.app).await.unwrap();
+            let (id, size) = (SessionId::new(id), TerminalSize::default());
+            (run.shells)
+                .open_agent(id, &run.saved, connection, agent, size, &note, fence)
+                .await
+        };
+
+        // The saved hosts change after somebody decided to start it.
+        let revision = tokio::sync::watch::Sender::new(0);
+        let fence = AdmissionFence::new(revision.subscribe(), Arc::default());
+        revision.send_replace(1);
+        let refused = start(1, &agent, &fence).await;
+        assert!(
+            matches!(refused, Err(NotKept::Failed(_))),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(run.files.load().unwrap(), []);
+        let fence = AdmissionFence::new(revision.subscribe(), Arc::default());
+        let nowhere = HostAgent {
+            folder: Some("/no/such/folder".into()),
+            ..agent.clone()
+        };
+        let refused = start(2, &nowhere, &fence).await;
+        assert!(
+            matches!(refused, Err(NotKept::Failed(_))),
+            "{:?}",
+            refused.err()
+        );
+
+        let mut shown = screen(start(3, &agent, &fence).await.unwrap());
+        let place = folder.canonicalize().unwrap();
+        let words = format!("at {} as it's with [a 'b' $c]", place.display());
+        assert!(shown.until(&words).await.is_none(), "{}", shown.text);
+        drop((shown, run));
+
+        // The next run of the app has it in the list of agents again.
+        let run = host.run();
+        run.app.down.store(true, Ordering::Relaxed);
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let agents = Arc::new(AgentSessions::new(Arc::clone(&sessions), || HostTime(7)));
+        let screens = tauminus_agents::AgentScreens::new(
+            tauminus_agents::RuleBook::built_in(),
+            tokio::runtime::Handle::current(),
+        );
+        run.shells
+            .restore(&sessions, Some((&agents, &screens)))
+            .await;
+        let rows = agents.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.host, HostRef::Saved(run.saved.id.clone()));
+        assert_eq!(rows[0].attached, Some(SessionId::new(3)));
+        assert_eq!(rows[0].cli, Some(AgentCli::Codex));
+        let shown = sessions.list();
+        assert!(shown.len() == 1 && shown[0].outlives && shown[0].meta.agent);
+        run.app.down.store(false, Ordering::Relaxed);
+        let id = SessionId::new(3);
+        // Typed while its host is still on the way back.
+        sessions.write(id, b"go\r".to_vec()).await.unwrap();
+        eventually("its answer", || {
+            let (tail, _) = sessions.tail(id).unwrap();
+            String::from_utf8_lossy(&tail).contains("heard go")
+        })
+        .await;
+        sessions.write(id, b"\r".to_vec()).await.unwrap();
+        eventually("its end", || {
+            sessions
+                .list()
+                .iter()
+                .all(|one| one.end.is_some_and(|end| end.code == Some(6)))
+        })
+        .await;
+        eventually("leaving the list", || {
+            agents.rows().iter().all(|row| row.attached.is_none())
+        })
+        .await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
     });
 }
@@ -694,7 +800,7 @@ fn a_quit_right_after_the_network_went_still_ends_the_session() {
 
         let run = host.run();
         let sessions = SessionManager::new(SessionConfig::default());
-        run.shells.restore(&sessions).await;
+        run.shells.restore(&sessions, None).await;
         assert_eq!(sessions.list().len(), 0);
         eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;

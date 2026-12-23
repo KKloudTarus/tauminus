@@ -1477,8 +1477,16 @@ export class TerminalController {
     this.#notify();
   }
 
+  /** The saved host whose link the bar of a waiting terminal is about. */
+  get #waitingHost(): string | undefined {
+    if (this.#savedLinkHost !== undefined) return this.#savedLinkHost;
+    // An agent's tab follows the link only while its session waits for it.
+    if (this.#awaySince === undefined || this.#spec.kind !== "plain-agent") return undefined;
+    return this.#spec.hostId ?? undefined;
+  }
+
   #watchLink(): void {
-    const host = this.#savedLinkHost;
+    const host = this.#waitingHost;
     if (!host || this.#stopLink || !this.#hostLinks) return;
     this.#stopLink = this.#hostLinks.subscribe(
       host,
@@ -1509,9 +1517,10 @@ export class TerminalController {
 
   /** Reconnects the supervised host now. */
   reconnectNow(): void {
-    if (!this.#waitsForHost || !this.#savedLinkHost || !this.#hostLinks) return;
+    const host = this.#waitingHost;
+    if (!this.#waitsForHost || !host || !this.#hostLinks) return;
     void this.#hostLinks
-      .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
+      .reconnect(host, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
       .catch((error: unknown) => this.#linkFailed(error));
   }
 
@@ -1618,10 +1627,9 @@ export class TerminalController {
 
   /** Cancels the supervised host's current reconnect. */
   stopReconnecting(): void {
-    if (!this.#waitsForHost || !this.#savedLinkHost || !this.#hostLinks) return;
-    void this.#hostLinks
-      .cancel(this.#savedLinkHost)
-      .catch((error: unknown) => this.#linkFailed(error));
+    const host = this.#waitingHost;
+    if (!this.#waitsForHost || !host || !this.#hostLinks) return;
+    void this.#hostLinks.cancel(host).catch((error: unknown) => this.#linkFailed(error));
   }
 
   /** Whether the pane can accept user input now. */
@@ -4294,7 +4302,7 @@ export class TerminalController {
 
   /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
-    const what = this.#answered && this.#savedLinkHost ? "session" : "connection";
+    const what = this.#answered ? "session" : "connection";
     this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[${what} lost]\u001b[0m\r\n`);
     this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
@@ -4323,7 +4331,9 @@ export class TerminalController {
     if (this.#spec.kind === "plain-agent") {
       this.#setStatus({
         kind: "failed",
-        message: `The connection to ${this.#spec.hostLabel} was lost. The agent may still be running there; Tauminus cannot confirm that it ended.`,
+        message: this.#answered
+          ? `The agent's session can no longer be found on ${this.#spec.hostLabel}.`
+          : `The connection to ${this.#spec.hostLabel} was lost. The agent may still be running there; Tauminus cannot confirm that it ended.`,
         code: "connect_failed",
         afterLoss: true,
         agentLost: true,

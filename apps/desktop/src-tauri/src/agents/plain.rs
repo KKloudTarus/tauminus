@@ -8,8 +8,9 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
+use tauminus_app::held_host::{HostAgent, HostShells};
 use tauminus_app::ports::{HeldAgent, HeldNote};
-use tauminus_app::{LocalShells, PlainStaging, SessionManager};
+use tauminus_app::{KeptAgent, LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::agent_launch::AgentMode;
 use tauminus_domain::{
     HostRef, LocalShell, OsFamily, SessionId, SessionKind, SessionMeta, TerminalSize,
@@ -34,10 +35,10 @@ pub(crate) struct PlainAgentOpened {
 
 /// What starts the agent: a local process with the pipe its script takes a
 /// stop on, if any, or the exec request of a saved host with the launch data
-/// it reads, when that goes first.
+/// it reads, when that goes first, and the same launch for a holder there.
 enum Start {
     Local(LocalShell, Option<String>),
-    Remote(String, Option<PlainStaging>),
+    Remote(String, Option<PlainStaging>, Option<HostAgent>),
 }
 
 fn launch_error(error: impl std::fmt::Display) -> CommandError {
@@ -80,9 +81,16 @@ fn start_of(
         return Ok(if family == OsFamily::Windows {
             let (command, staging) =
                 windows::remote_launch(&plan, folder, &windows::launch_pipe())?;
-            Start::Remote(command, Some(staging))
+            Start::Remote(command, Some(staging), None)
         } else {
-            Start::Remote(posix_command(&plan, folder), None)
+            let command = posix_command(&plan, folder);
+            let env = plan.env.into_iter();
+            let agent = HostAgent {
+                argv: plan.argv,
+                env: env.map(|(name, value)| (name.to_owned(), value)).collect(),
+                folder: folder.map(ToOwned::to_owned),
+            };
+            Start::Remote(command, None, Some(agent))
         });
     };
     let mut env: Vec<_> = plan
@@ -128,6 +136,7 @@ impl Start {
     async fn open(
         self,
         shells: &LocalShells,
+        hosts: Option<&HostShells>,
         preflight: &crate::preflight::PreflightState,
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
@@ -177,13 +186,21 @@ impl Start {
                 }
                 (stream, SessionMeta::local())
             }
-            Self::Remote(command, staging) => {
+            Self::Remote(command, staging, agent) => {
                 let access = preflight
                     .1
                     .as_ref()
                     .ok_or_else(|| launch_error("saved host access is unavailable"))?;
+                let kept = hosts.zip(agent.as_ref());
+                let kept = kept.map(|(shells, agent)| KeptAgent {
+                    shells,
+                    id,
+                    note: &note,
+                    agent,
+                });
+                let how = (&*command, staging.as_ref());
                 let stream = access
-                    .open_plain_agent(host, link, size, &command, staging.as_ref())
+                    .open_agent_kept(host, link, size, how, kept)
                     .await
                     .map_err(AgentError::Runtime)?;
                 (stream, SessionMeta::of(SessionKind::Ssh))
@@ -303,7 +320,16 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     };
     let kept = (session_slot.id(), note);
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), pin, size, kept)
+        .open(
+            &shells,
+            app.state::<Arc<crate::held::Kept>>().on_hosts(),
+            &preflight,
+            &host,
+            link.as_ref(),
+            pin,
+            size,
+            kept,
+        )
         .await?;
     drop(selected);
     meta.agent = true;
@@ -390,7 +416,7 @@ mod tests {
         let host = HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap());
         let plan =
             tauminus_agents::launch::plan_supervised_codex(&found, &request, "/bin/echo").unwrap();
-        let Start::Remote(command, None) =
+        let Start::Remote(command, None, Some(agent)) =
             start_of(plan, &host, OsFamily::Posix, Some("/")).unwrap()
         else {
             panic!("expected a POSIX SSH exec request")
@@ -407,6 +433,11 @@ mod tests {
             String::from_utf8(terminal.stdout).unwrap().trim(),
             "codex-supervised --codex /vendor/codex -- resume --last"
         );
+        // A holder starts the same words, without a shell in between.
+        assert_eq!(agent.argv[0], "/bin/echo");
+        let words = "codex-supervised --codex /vendor/codex -- resume --last";
+        assert_eq!(agent.argv[1..].join(" "), words);
+        assert_eq!(agent.folder.as_deref(), Some("/"));
     }
 
     /// Exercise the foreground adapter with a child that prints the words it

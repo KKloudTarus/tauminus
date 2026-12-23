@@ -577,6 +577,45 @@ describe("a terminal that shows a session already running", () => {
     await vi.waitFor(() => expect(controller.status).toEqual({ kind: "exited", code: 4 }));
   });
 
+  it("waits with an agent for its host, and says when that has it no more", async () => {
+    const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+    const subscribe = vi.fn<HostLinkClient["subscribe"]>(() => () => {});
+    const hostLinks: HostLinkClient = {
+      subscribe,
+      reconnect,
+      cancel: async () => {},
+      async disable() {},
+    };
+    const spec: SessionSpec = {
+      kind: "plain-agent",
+      label: "Codex",
+      hostId: "db",
+      hostLabel: "Database",
+    };
+    const sessions = new LiveSession("> ");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      events.onAnswered?.();
+      begin(events);
+    };
+    const controller = adopt(sessions, { spec, hostLinks });
+    const view = await render(<TerminalView controller={controller} />);
+    await painted(controller);
+    expect(subscribe).not.toHaveBeenCalled();
+    sessions.events.onAway?.(true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("away"));
+    expect(subscribe.mock.calls[0]?.[0]).toBe("db");
+    controller.reconnectNow();
+    expect(reconnect.mock.calls[0]?.[0]).toBe("db");
+    expect(controller.outlivesApp).toBe(true);
+    sessions.events.onExit(null, true);
+    await vi.waitFor(() =>
+      expect(controller.status).toEqual({ kind: "exited", code: null, lost: true }),
+    );
+    expect(view.getByTestId("cached-terminal").query()).toBeNull();
+    await vi.waitFor(() => expect(screen(controller).at(-1)).toBe("[session lost]"));
+  });
+
   it("says that a kept session is gone, not that its connection ended it", async () => {
     const spec: SessionSpec = {
       kind: "host",

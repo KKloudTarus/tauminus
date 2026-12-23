@@ -152,7 +152,7 @@ impl LocalShells {
                     let slot = slot.with_size(size);
                     let back = note.agent.as_ref().zip(agents);
                     let back = back.and_then(|(agent, (list, screens))| {
-                        let back = list.returning(agent);
+                        let back = list.returning(agent, &tauminus_domain::HostRef::Local);
                         let back = back.inspect_err(|error| {
                             tracing::warn!(%id, %error, "a kept agent is not in the list");
                         });

@@ -13,18 +13,23 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauminus_domain::hold::{HeldId, Launch, Nonce, Profile, Secret, StartFailure};
 use tauminus_domain::{
-    Encoding, Endpoint, HostId, HostName, IdentityId, OsFamily, SavedHost, SessionId, SessionKind,
-    SessionMeta, SessionOptions, TerminalSize, UserName,
+    Encoding, Endpoint, HostId, HostName, HostRef, IdentityId, OsFamily, SavedHost, SessionId,
+    SessionKind, SessionMeta, SessionOptions, TerminalSize, UserName,
 };
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::{HostDial, HostHolders, HostWay, Reached};
 use crate::SessionManager;
+use crate::agents::AgentSessions;
 use crate::held::{
-    DialError, Dialled, HeldError, HeldSession, HolderDial, Looks, attach, attach_later, profile,
+    DialError, Dialled, HeldError, HeldSession, HolderDial, Looks, attach_later, attach_under,
+    profile,
 };
-use crate::ports::{BoxFuture, ConnectError, HeldNote, KeptState, SshConnection, TerminalStream};
+use crate::ports::{
+    AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
+    SshConnection, TerminalStream,
+};
 
 /// Between two tries to end a session whose host was away, at first and later.
 const SOONEST: Duration = Duration::from_secs(2);
@@ -177,6 +182,49 @@ impl std::fmt::Debug for HostShells {
     }
 }
 
+/// An agent CLI to start on a host that is no Windows machine. It gets the
+/// environment of the sign-in, and `env` on top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAgent {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// `None` for the home folder.
+    pub folder: Option<String>,
+}
+
+impl HostAgent {
+    fn launch(&self) -> Launch {
+        let bytes = |text: &String| text.as_bytes().to_vec();
+        let mut launch = blank();
+        launch.argv = self.argv.iter().map(bytes).collect();
+        launch.cwd = self.folder.as_ref().map(bytes).unwrap_or_default();
+        let env = self.env.iter();
+        launch
+            .env
+            .extend(env.map(|(name, value)| (bytes(name), bytes(value))));
+        launch
+    }
+}
+
+/// The launch of an account's shell, before it is anybody's session.
+fn blank() -> Launch {
+    Launch {
+        session: HeldId::from_bytes([0; 16]),
+        secret: Secret::from_bytes([0; 32]),
+        argv: Vec::new(),
+        arg0: None,
+        cwd: Vec::new(),
+        account: true,
+        env: vec![(b"TERM".to_vec(), b"xterm-256color".to_vec())],
+        size: TerminalSize::default(),
+        folder: Vec::new(),
+        profile: Profile::default(),
+        full_access: false,
+        history: Launch::HISTORY,
+        note: Vec::new(),
+    }
+}
+
 /// What starts `options`' shell on the host, or why only the app itself can
 /// give it what it asks for.
 fn launch_of(options: &SessionOptions) -> Result<Launch, &'static str> {
@@ -195,23 +243,14 @@ fn launch_of(options: &SessionOptions) -> Result<Launch, &'static str> {
     let argv = options.shell.iter().flat_map(|(program, args)| {
         std::iter::once(program.as_str()).chain(args.iter().map(String::as_str))
     });
-    let mut env = vec![(bytes("TERM"), bytes("xterm-256color"))];
-    env.extend((options.env.iter()).map(|one| (bytes(one.name()), bytes(one.value()))));
-    Ok(Launch {
-        session: HeldId::from_bytes([0; 16]),
-        secret: Secret::from_bytes([0; 32]),
-        argv: argv.map(bytes).collect(),
-        arg0: None,
-        cwd: folder.map_or_else(Vec::new, |folder| bytes(folder.as_str())),
-        account: true,
-        env,
-        size: TerminalSize::default(),
-        folder: Vec::new(),
-        profile: Profile::default(),
-        full_access: false,
-        history: Launch::HISTORY,
-        note: Vec::new(),
-    })
+    let mut launch = blank();
+    launch.argv = argv.map(bytes).collect();
+    launch.cwd = folder.map_or_else(Vec::new, |folder| bytes(folder.as_str()));
+    let env = options.env.iter();
+    launch
+        .env
+        .extend(env.map(|one| (bytes(one.name()), bytes(one.value()))));
+    Ok(launch)
 }
 
 fn held(id: SessionId) -> HeldId {
@@ -273,9 +312,54 @@ impl HostShells {
         size: TerminalSize,
         note: &HeldNote,
     ) -> Result<TerminalStream, NotKept> {
+        let launch = launch_of(options).map_err(|why| NotKept::Plain(why.into()))?;
+        self.start(id, host, connection, launch, size, note, None)
+            .await
+    }
+
+    /// Opens an agent the same way, if the decision of `fence` holds when its
+    /// program starts. It has no other terminal to fall back on once it may
+    /// have started: a second one could do its work twice.
+    ///
+    /// # Errors
+    /// [`NotKept`].
+    #[expect(clippy::too_many_arguments, reason = "each says another thing")]
+    pub async fn open_agent(
+        &self,
+        id: SessionId,
+        host: &SavedHost,
+        connection: Arc<dyn SshConnection>,
+        agent: &HostAgent,
+        size: TerminalSize,
+        note: &HeldNote,
+        fence: &AdmissionFence,
+    ) -> Result<TerminalStream, NotKept> {
+        self.start(
+            id,
+            host,
+            connection,
+            agent.launch(),
+            size,
+            note,
+            Some(fence),
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "each says another thing")]
+    async fn start(
+        &self,
+        id: SessionId,
+        host: &SavedHost,
+        connection: Arc<dyn SshConnection>,
+        mut launch: Launch,
+        size: TerminalSize,
+        note: &HeldNote,
+        fence: Option<&AdmissionFence>,
+    ) -> Result<TerminalStream, NotKept> {
         let plain = NotKept::Plain;
+        let failed = |why: String| NotKept::Failed(ConnectError::Protocol(why));
         let id = held(id);
-        let mut launch = launch_of(options).map_err(|why| plain(why.into()))?;
         // Most hosts have no helper. Some devices close a connection that asks
         // for more than a shell, and a look takes a dozen round trips, so a
         // terminal's own connection is only used where one was seen before.
@@ -324,7 +408,8 @@ impl HostShells {
             debug!(%id, why, "the socket of a session is asked for again later");
         }
         let dial = self.dial(&holders, id, record.socket);
-        let attached = attach(dial, session).await;
+        let fenced = fence.map(|fence| fence as &dyn QueueFence);
+        let attached = attach_under(dial, session, fenced).await;
         opening.over = true;
         match attached {
             Ok(held) => Ok(held.stream),
@@ -337,17 +422,29 @@ impl HostShells {
                     failure => plain(format!("the shell did not start: {failure:?}")),
                 })
             }
+            Err(HeldError::Withheld) => {
+                // Nobody attaches, so it ends with nothing run.
+                self.forget(id).await;
+                Err(failed("host policy changed: agent not started".into()))
+            }
             Err(error) => {
                 // It may run. The user gets another shell in its place.
                 self.end_later(id, &host.id).await;
-                Err(plain(error.to_string()))
+                Err(match fence {
+                    Some(_) => failed(format!("the agent was not started: {error}")),
+                    None => plain(error.to_string()),
+                })
             }
         }
     }
 
     /// Shows the sessions from before this run of the app again. Those whose
-    /// host is away wait for it.
-    pub async fn restore(&self, sessions: &SessionManager) {
+    /// host is away wait for it. The agents among them are in `agents` again.
+    pub async fn restore(
+        &self,
+        sessions: &SessionManager,
+        agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
+    ) {
         let store = Arc::clone(&self.0.store);
         let found = match blocking(move || store.load()).await {
             Ok(Ok(found)) => found,
@@ -388,15 +485,29 @@ impl HostShells {
             };
             let holders = HostHolders::new(self.way(&host.id, None));
             let dial = self.dial(&holders, id, record.socket);
+            let agent = record.note.agent.as_ref();
+            let at = HostRef::Saved(host.id.clone());
             let meta = SessionMeta {
                 kind: SessionKind::Ssh,
                 host: Some(host),
                 opened_from: None,
-                transfers: true,
-                agent: record.note.agent.is_some(),
+                transfers: agent.is_none(),
+                agent: agent.is_some(),
                 software_flow: false,
             };
-            sessions.attach_kept(slot, attach_later(dial, session), meta, None);
+            let back = agent.zip(agents).and_then(|(agent, (list, screens))| {
+                let back = list.returning(agent, &at);
+                let back = back.inspect_err(|error| {
+                    warn!(%id, %error, "a kept agent is not in the list");
+                });
+                Some((back.ok()?, list, screens))
+            });
+            let follower = back.as_ref().map(|(one, ..)| Arc::clone(&one.follower));
+            sessions.attach_kept(slot, attach_later(dial, session), meta, follower);
+            if let Some((one, list, screens)) = back {
+                // Its screen says its size when the host answers.
+                list.returned(one, shown, screens, TerminalSize::default(), sessions);
+            }
         }
     }
 

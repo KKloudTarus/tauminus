@@ -45,10 +45,14 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] for one this version cannot read, and as for
     /// a new one.
-    pub(crate) fn returning(self: &Arc<Self>, agent: &HeldAgent) -> Result<Returning, AgentError> {
+    pub(crate) fn returning(
+        self: &Arc<Self>,
+        agent: &HeldAgent,
+        host: &HostRef,
+    ) -> Result<Returning, AgentError> {
         let token = LaunchToken::parse(&agent.token).map_err(|_| AgentError::NotFound)?;
         let cli = AgentCli::from_id(&agent.cli).ok_or(AgentError::NotFound)?;
-        let (key, slot) = self.reserve_plain(&HostRef::Local, &token)?;
+        let (key, slot) = self.reserve_plain(host, &token)?;
         let project = agent.project.as_deref();
         let conversation = agent.conversation.as_deref();
         self.record(

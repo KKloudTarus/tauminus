@@ -36,7 +36,7 @@ const PATIENCE: Duration = Duration::from_hours(30 * 24);
 const WHOLE: &str = "tauminus-list-is-whole";
 
 pub use shells::{
-    HostLinks, HostSession, HostSessionStore, HostShells, NewNonce, NoHelper, NotKept,
+    HostAgent, HostLinks, HostSession, HostSessionStore, HostShells, NewNonce, NoHelper, NotKept,
     SessionSecret,
 };
 

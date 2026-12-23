@@ -26,8 +26,8 @@ use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
 use crate::ports::{
-    BoxFuture, Foreground, InputDelivery, Repaint, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    BoxFuture, Foreground, InputDelivery, QueueFence, Repaint, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator,
 };
 
 /// How long a holder may take to answer a new connection.
@@ -180,6 +180,9 @@ pub enum HeldError {
     /// The program did not start, and nothing is kept.
     #[error("the program could not be started")]
     Start(StartFailure),
+    /// The decision to start it no longer held. Nothing runs.
+    #[error("the saved hosts changed")]
+    Withheld,
 }
 
 /// A session the app has control of.
@@ -209,10 +212,29 @@ pub async fn attach(
     dial: Arc<dyn HolderDial>,
     session: HeldSession,
 ) -> Result<HeldTerminal, HeldError> {
+    attach_under(dial, session, None).await
+}
+
+/// As [`attach`], starting the program only while the decision of `fence`
+/// holds.
+///
+/// # Errors
+/// As there, and [`HeldError::Withheld`].
+pub async fn attach_under(
+    dial: Arc<dyn HolderDial>,
+    session: HeldSession,
+    fence: Option<&dyn QueueFence>,
+) -> Result<HeldTerminal, HeldError> {
     let mut link = timeout(GREETING, Link::open(&*dial, &session))
         .await
         .map_err(|_| HeldError::Silent)??;
-    link.queue(&Frame::Attach(session.ask(session.size, None)));
+    let start = Frame::Attach(session.ask(session.size, None));
+    match fence {
+        None => link.queue(&start),
+        Some(fence) => fence
+            .hold(&mut || link.queue(&start))
+            .map_err(|_| HeldError::Withheld)?,
+    }
     let attached = timeout(GREETING, link.attached())
         .await
         .map_err(|_| HeldError::Silent)??;

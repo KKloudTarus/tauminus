@@ -40,6 +40,11 @@ impl Kept {
         let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
     }
 
+    /// What keeps terminals on saved hosts.
+    pub(crate) fn on_hosts(&self) -> Option<&HostShells> {
+        self.hosts.get()
+    }
+
     fn set_looks(&self, looks: &Looks) {
         if let Some(shells) = &self.shells {
             shells.set_looks(looks);
@@ -68,7 +73,8 @@ impl Kept {
         tauri::async_runtime::spawn(async move {
             // Those on hosts first: none of them waits for an answer.
             if let Some(hosts) = hosts {
-                hosts.restore(shells.sessions()).await;
+                let agents = Some((&agents, &*screens));
+                hosts.restore(shells.sessions(), agents).await;
             }
             if let Some(local) = local {
                 let work = move || shells.restore(&*local, Some((&agents, &*screens)));
