@@ -23,6 +23,7 @@ const AGENT_RESULTS: &str = "docs/agent-results.md";
 /// One evidence file per product. The build includes them, so `cargo fmt`
 /// does not reach them; `rust` checks their format itself.
 const EVIDENCE_SLOTS: &str = "crates/tauminus-domain/src/agent_product/evidence";
+const PRODUCT_FIXTURES: &str = "apps/desktop/src/ipc/agent-products-fixture.ts";
 
 const HELP: &str = "\
 Usage: cargo xtask <task>
@@ -154,6 +155,7 @@ fn bindings(root: &Path) -> Result<()> {
             "--",
             "export_typescript_bindings",
             "export_observed_agent_fixtures",
+            "export_agent_product_fixtures",
         ],
     )?;
     cargo(
@@ -198,12 +200,13 @@ fn check_bindings(root: &Path) -> Result<()> {
                 BINDINGS,
                 OBSERVED_FIXTURES,
                 AGENT_RESULTS,
+                PRODUCT_FIXTURES,
             ])
             .current_dir(root),
     )
     .with_context(|| {
         format!(
-            "{BINDINGS}, {OBSERVED_FIXTURES} or {AGENT_RESULTS} is out of date; run `cargo xtask bindings` and commit it"
+            "{BINDINGS}, {OBSERVED_FIXTURES}, {PRODUCT_FIXTURES} or {AGENT_RESULTS} is out of date; run `cargo xtask bindings` and commit it"
         )
     })
 }
