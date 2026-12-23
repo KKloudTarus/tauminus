@@ -29,6 +29,8 @@
     "allow-session-resize",
     "allow-session-watch-control",
     "allow-session-recover-screen",
+    "allow-session-attach",
+    "allow-session-list",
     "allow-session-take-control",
     "allow-session-acknowledge",
     "allow-session-close",

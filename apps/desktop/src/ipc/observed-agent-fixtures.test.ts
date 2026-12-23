@@ -70,7 +70,7 @@ describe("observed agent fixtures (#1044)", () => {
         expect(Object.keys(row).toSorted()).toEqual(FIELDS);
         expect(row.observationId).toMatch(/^o\d+$/);
         expect(row.cliId).toMatch(/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/);
-        expect(Number.isSafeInteger(row.sessionId)).toBe(true);
+        expect(row.sessionId).toMatch(/^[0-9a-f]{32}$/);
         expect(Number.isSafeInteger(row.generation)).toBe(true);
         expect(Number.isSafeInteger(row.revision)).toBe(true);
       }
@@ -120,11 +120,13 @@ describe("observed agent fixtures (#1044)", () => {
   it("keep the run through a reconnect under the new session and generation", () => {
     const rows = rowsOf(fixture("reconnect").changes);
     expect(new Set(rows.map((r) => r.observationId)).size).toBe(1);
+    const [before, , after] = rows.map((r) => r.sessionId);
+    expect(after).not.toBe(before);
     expect(rows.map((r) => [r.sessionId, r.stale])).toEqual([
-      [4, false],
-      [4, true],
-      [5, true],
-      [5, false],
+      [before, false],
+      [before, true],
+      [after, true],
+      [after, false],
     ]);
     const generations = rows.map((r) => r.generation);
     expect(generations[2]).toBeGreaterThan(generations[1] ?? Infinity);

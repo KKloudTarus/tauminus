@@ -987,6 +987,7 @@ describe("Workbench restore outcome", () => {
         expect(store.saved?.tabs[0]?.tree).toEqual({
           kind: "pane",
           launch: { ...launch, ...(explicit ? { folder: "/fixed" } : {}) },
+          session: first.workspace.terminal(first.workspace.activeTab!.focused)!.keptSession,
         }),
       );
       first.dispose();

@@ -567,7 +567,7 @@ impl From<AgentMode> for LaunchModeView {
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentAnswersView {
-    session: String,
+    session: SessionHandle,
     revision: String,
     keys: Vec<(char, String)>,
 }
@@ -651,7 +651,7 @@ impl From<&AgentRow> for AgentRowView {
             answers: row.question.as_ref().and_then(|(_, q)| {
                 let session = row.attached?;
                 (!q.keys.is_empty()).then(|| AgentAnswersView {
-                    session: session.get().to_string(),
+                    session: session.into(),
                     revision: state.prompt_revision().to_string(),
                     keys: q.keys.clone(),
                 })

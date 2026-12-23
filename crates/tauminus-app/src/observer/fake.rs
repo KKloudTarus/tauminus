@@ -311,15 +311,21 @@ impl FakeProducer {
         pid: u32,
         status: RunStatus,
     ) -> Result<ObservationId, Rejected> {
-        self.hub
-            .batch(|b| b.report(SessionId::new(session), generation, identity(pid), status))
+        self.hub.batch(|b| {
+            b.report(
+                SessionId::new(session.into()),
+                generation,
+                identity(pid),
+                status,
+            )
+        })
     }
 
     /// # Errors
     /// What the hub rejected.
     pub fn stale(&self, session: u64, generation: RunGeneration) -> Result<(), Rejected> {
         self.hub
-            .batch(|b| b.mark_stale(SessionId::new(session), generation))
+            .batch(|b| b.mark_stale(SessionId::new(session.into()), generation))
     }
 
     /// # Errors
@@ -331,7 +337,7 @@ impl FakeProducer {
         pid: u32,
     ) -> Result<RunGeneration, Rejected> {
         self.hub
-            .batch(|b| b.exited(SessionId::new(session), generation, identity(pid)))
+            .batch(|b| b.exited(SessionId::new(session.into()), generation, identity(pid)))
     }
 
     /// A rebind onto a new local session with no stable pane.
@@ -346,12 +352,13 @@ impl FakeProducer {
     /// What the hub rejected.
     pub fn rebind_to(&self, session: u64, to: PaneAttach) -> Result<RunGeneration, Rejected> {
         self.hub
-            .batch(|b| b.rebind(SessionId::new(session), to))
+            .batch(|b| b.rebind(SessionId::new(session.into()), to))
             .map(|rebound| rebound.generation)
     }
 
     pub fn managed(&self, session: u64) {
-        self.hub.batch(|b| b.mark_managed(SessionId::new(session)));
+        self.hub
+            .batch(|b| b.mark_managed(SessionId::new(session.into())));
     }
 }
 
@@ -367,7 +374,7 @@ pub fn local(session: u64) -> PaneAttach {
         binding: PaneBinding {
             host: HostRef::Local,
             instance: ConnectionInstance::LOCAL,
-            session: SessionId::new(session),
+            session: SessionId::new(session.into()),
             pane: None,
         },
         root: Some(ProbeRoot::new(session)),

@@ -33,7 +33,7 @@ impl Terminator for Noop {
 }
 struct Sink(mpsc::UnboundedSender<Vec<u8>>);
 impl OutputSink for Sink {
-    fn send_output(&self, data: Vec<u8>) -> Result<(), SinkClosed> {
+    fn send_output(&self, _: u64, data: Vec<u8>) -> Result<(), SinkClosed> {
         self.0.send(data).map_err(|_| SinkClosed)
     }
     fn send_exit(&self, _: Option<u32>) {}

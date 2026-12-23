@@ -68,13 +68,13 @@ function makeHost(id: string, label: string): HostView {
 
 function makeFakeSessions() {
   let nextId = 1;
-  const closed: number[] = [];
+  const closed: string[] = [];
   const client: SessionClient = {
     async localShells() {
       return [];
     },
     async open(): Promise<TerminalSession> {
-      const id = nextId++;
+      const id = String(nextId++);
       return {
         id,
         async write() {},

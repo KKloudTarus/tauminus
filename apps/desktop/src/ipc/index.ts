@@ -211,6 +211,7 @@ export {
   type EndpointSpec,
   type ErrorCode,
   type GridSize,
+  type LiveSessionView,
   type LocalShellView,
   type PromptHandler,
   type PromptKind,

@@ -207,6 +207,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
+    let page = sessions.page();
     let shells = app.state::<LocalShells>();
     let selection = request.task_checkout.clone();
     let mut request: StartRequest = request.try_into()?;
@@ -288,12 +289,14 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .await?;
     drop(selected);
     meta.agent = true;
-    let (sink, handle) = agents.sessions.sink(ChannelSink::new(on_output, on_exit));
+    let (sink, handle) = agents
+        .sessions
+        .sink(ChannelSink::new(on_output, on_exit, page));
     let session = sessions.attach(session_slot.with_size(size), stream, sink, meta);
     handle.set(session).expect("new stream handle");
     let conversation = conversation.reference();
     let opened = PlainAgentOpened {
-        session: SessionHandle::try_from(session)?,
+        session: session.into(),
         key: (&key).into(),
         conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
     };

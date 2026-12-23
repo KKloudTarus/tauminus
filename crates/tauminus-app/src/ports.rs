@@ -1105,7 +1105,10 @@ pub struct SinkClosed;
 
 /// Where a session's output goes, usually an IPC channel to the terminal view.
 pub trait OutputSink: Send + Sync + 'static {
-    fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed>;
+    /// `at` is the offset of the batch's first byte in all the session's
+    /// output, so a view can tell what it has. Failing only says this view is
+    /// gone: the session goes on without one.
+    fn send_output(&self, at: u64, batch: Vec<u8>) -> Result<(), SinkClosed>;
     fn send_exit(&self, code: Option<u32>);
     /// The connection was lost; the view may connect again.
     fn send_lost(&self) {
@@ -1113,13 +1116,31 @@ pub trait OutputSink: Send + Sync + 'static {
     }
     /// Apply only after parsing preceding bytes, before the following bytes.
     fn send_grid(&self, _size: TerminalSize) {}
-    /// The view has missed screen changes. The underlying process is still live.
-    fn send_screen(&self, _snapshot: crate::ScreenSnapshot) -> bool {
+    /// The screen after the first `at` bytes of output, to draw in place of
+    /// what the view shows. The next batch starts at `at`.
+    fn send_screen(&self, _at: u64, _snapshot: crate::ScreenSnapshot) -> bool {
         false
     }
+    /// The view has missed screen changes. The underlying process is still live.
     fn send_gap(&self) {
         self.send_lost();
     }
+    /// The page this output goes to, as [`crate::SessionManager::page`]
+    /// counted it when the page asked. `None` for one that no page load ends.
+    fn page(&self) -> Option<u64> {
+        None
+    }
+    /// Who must hear that the stream ended, whichever view shows it by then.
+    /// Asked of a session's first sink only.
+    fn follower(&self) -> Option<Arc<dyn StreamFollower>> {
+        None
+    }
+}
+
+/// Hears once that a session's stream ended, watched or not.
+pub trait StreamFollower: Send + Sync + 'static {
+    /// `lost`: the connection went; what ran may still run on its host.
+    fn ended(&self, lost: bool);
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and
