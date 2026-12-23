@@ -45,6 +45,7 @@ import type { Keymap } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import type { LocalDeviceViewClient } from "@/ipc/device-view.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
+import type { ObservedAgentSource } from "@/ipc/observed-agents.ts";
 import type { MakeRunner } from "@/features/terminal/find-session.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import type { CloseImpact } from "@/features/workspace/close-tab.ts";
@@ -238,6 +239,8 @@ export interface WorkbenchOptions {
   hostLinks?: HostLinkClient;
   /** The agent sessions store's client; without it the Agents region is hidden. */
   agentSessions?: AgentsClient;
+  /** Agent runs found in ordinary terminals (ADR 0051); none without it. */
+  observedAgents?: ObservedAgentSource;
   vault: VaultClient;
   links?: LinkOpener;
   userAgent: string;
