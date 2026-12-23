@@ -19,7 +19,16 @@ pub(crate) struct Buffer {
     trim_needed: bool,
     // The first retained row continues the last evicted row's logical line.
     front_wrapped: bool,
+    // Evicted dense rows, reused by the next scroll instead of allocating.
+    spare: Vec<Line>,
+    // The last blank row used, copied over rows being cleared. Copying a row
+    // is several times faster than filling it cell by cell.
+    blank: Vec<Cell>,
 }
+
+// Ordinary output scrolls one row at a time. More would keep the memory of a
+// burst for the life of the terminal.
+const SPARE_ROWS: usize = 4;
 
 pub(crate) enum EraseMode {
     NextChars(usize),
@@ -36,6 +45,7 @@ type RelativePosition = (usize, isize);
 type VisualPosition = (usize, usize);
 
 impl Buffer {
+    #[cfg(test)]
     pub fn new(cols: usize, rows: usize, scrollback_limit: Option<usize>, pen: Pen) -> Self {
         Self::with_budget(cols, rows, scrollback_limit, pen, None)
     }
@@ -63,6 +73,8 @@ impl Buffer {
             scrollback_limit,
             trim_needed: false,
             front_wrapped: false,
+            spare: Vec::new(),
+            blank: Vec::new(),
         }
     }
 
@@ -254,11 +266,11 @@ impl Buffer {
             if range.end == self.rows {
                 self.extend(n, self.cols, pen);
             } else {
-                let line = self.blank_line(self.cols, *pen);
                 let index = self.lines.len() - self.rows + range.end;
 
                 for _ in 0..n {
-                    self.lines.insert(index, line.clone());
+                    let line = self.spare_line(pen);
+                    self.lines.insert(index, line);
                 }
             }
         } else {
@@ -426,6 +438,11 @@ impl Buffer {
             Ordering::Equal => (),
         }
 
+        for line in &mut self.lines {
+            line.mark_all_used();
+        }
+
+        self.spare.clear();
         self.cols = new_cols;
         self.rows = new_rows;
         self.trim_needed = true;
@@ -537,19 +554,57 @@ impl Buffer {
             return;
         }
         let offset = self.view_offset();
+        self.prepare_blank(pen);
 
         for line in self
             .lines
             .range_mut(offset + range.start..offset + range.end)
         {
-            line.reset(*pen);
+            line.reset(&self.blank);
         }
     }
 
+    fn prepare_blank(&mut self, pen: &Pen) {
+        let cell = Cell::blank(*pen);
+        if self.blank.len() != self.cols || self.blank.first() != Some(&cell) {
+            self.blank.clear();
+            self.blank.resize(self.cols, cell);
+        }
+    }
+
+    /// Takes back a row `pop_evicted` returned.
+    pub fn recycle(&mut self, mut line: Line) {
+        // An anchor in an evicted row is gone now, not when the row is reused.
+        line.marks.clear();
+        if self.budget.is_none() && self.spare.len() < SPARE_ROWS && line.len() == self.cols {
+            self.spare.push(line);
+        }
+    }
+
+    /// A blank row of the current width, from an evicted one if there is any.
+    fn spare_line(&mut self, pen: &Pen) -> Line {
+        while let Some(mut line) = self.spare.pop() {
+            if line.len() == self.cols && self.budget.is_none() {
+                self.prepare_blank(pen);
+                line.reset(&self.blank);
+                return line;
+            }
+        }
+        self.blank_line(self.cols, *pen)
+    }
+
+    /// Appends blank rows. `cols` can differ from the current width while
+    /// resizing, when no spare row fits.
     fn extend(&mut self, n: usize, cols: usize, pen: &Pen) {
-        let line = self.blank_line(cols, *pen);
-        let filler = std::iter::repeat_n(line, n);
-        self.lines.extend(filler);
+        if cols != self.cols || self.budget.is_some() {
+            let line = self.blank_line(cols, *pen);
+            self.lines.extend(std::iter::repeat_n(line, n));
+            return;
+        }
+        for _ in 0..n {
+            let line = self.spare_line(pen);
+            self.lines.push_back(line);
+        }
     }
 
     #[cfg(test)]

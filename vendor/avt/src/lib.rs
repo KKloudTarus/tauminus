@@ -243,6 +243,7 @@ impl Terminal {
     fn evict<O: Observer>(&mut self, observer: &mut O) {
         while let Some(line) = self.engine.pop_evicted() {
             observer.evicted(&mut Observation::new(self), &line);
+            self.engine.recycle(line);
         }
     }
 
@@ -801,6 +802,9 @@ mod tests {
                 restored = Terminal::new(cols, rows).unwrap();
                 restored.feed(original.dump());
                 assert_dump_equivalent(&original, &restored);
+                // A dump ends with modes, so a mark that arrives next has no
+                // glyph to join. The host reprints the last glyph for that.
+                restored.engine.preceding_print = original.engine.preceding_print;
             }
         }
     }

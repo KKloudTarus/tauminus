@@ -5,19 +5,29 @@
 
 The screen checkpoint uses the same Unicode 11 widths as the desktop.
 A printed cell retains up to 32 combining scalars alongside its base
-(`MAX_COMBINING_MARKS`). Eight fit in the cell. When a cluster grows past
-them, the last slot holds a plane 15 or 16 private use scalar that names a
-node in its terminal's own overflow store. Each node keeps one mark and its
-predecessor, so a terminal's equal clusters share nodes; cells with
-overflow compare and hash by the marks they name. Private use scalars have
-width 1 and are never stored as marks. A terminal claims one of 64 slots
-on its first overflow mark and holds at most 2048 nodes of 8 bytes. A reset
-or the end of the terminal frees the slot and its nodes, so one session
-cannot exhaust another's. Cells must not be read after their terminal is
-dropped. Editing, scrolling and resizing move the whole cell. Dumps emit the
-original scalars and leave untouched trailing cells empty. A mark beyond 32,
-or one that finds its terminal's store full or no slot free, is dropped
-and the host declines the checkpoint until RIS.
+(`MAX_COMBINING_MARKS`). One mark sits in the cell. A cluster of two or more
+is a reference to a node in its terminal's own store. Each node keeps one mark
+and its predecessor, so a terminal's equal clusters share nodes; cells with a
+reference compare and hash by the marks they name. A cell takes 20 bytes. A
+terminal claims a slot on its first such cluster and holds at most 4096 nodes.
+When its store fills, a dense terminal frees the nodes no visible cell names.
+A reset or the end of the terminal frees the slot and its nodes, so one
+session cannot exhaust another's. A cell copied out of its terminal must not
+be read after the terminal is dropped or has executed more input. Editing,
+scrolling and resizing move the whole cell. Dumps emit the original scalars
+and leave untouched trailing cells empty. A mark beyond 32, or one that finds
+the store full of visible clusters, is dropped and the host declines the
+checkpoint until RIS. Without autowrap, a mark after a glyph in the last
+column joins that glyph, as in xterm.
+
+REP prints at most one screen more than its count needs to place the cursor:
+printing one cell over a full screen again changes nothing, and `CSI 65535 b`
+is eight bytes that would cost 65,535 prints. The rest of a row is filled at
+once.
+
+A row knows how far it has been written, so clearing it touches only that
+part. Evicted rows are reused by the next scroll. The alternate buffer of a
+dense terminal is allocated on entry.
 
 Checkpoints restore xterm's bracketed paste, focus reporting, mouse tracking
 protocol, mouse encoding and reverse wrap (DEC private mode 45). Reverse

@@ -1,6 +1,6 @@
 use crate::Anchor;
 use crate::buffer::{Buffer, EraseMode};
-use crate::cell::{Cell, Occupancy, Overflow};
+use crate::cell::{Cell, Combined, Occupancy, Overflow};
 use crate::charset::Charset;
 use crate::line::{CellBudget, Line};
 use crate::parser::{
@@ -22,7 +22,10 @@ pub(crate) trait Effects {
 #[derive(Debug)]
 pub(crate) struct Engine {
     checkpoint_available: bool,
-    preceding_print: bool,
+    pub(crate) preceding_print: bool,
+    // Without autowrap the cursor stays on the last column after a print
+    // there, so the glyph a mark joins is under the cursor, not left of it.
+    printed_under_cursor: bool,
     cols: usize,
     rows: usize,
     primary_buffer: Buffer,
@@ -216,17 +219,16 @@ impl Engine {
 
         let primary_buffer =
             Buffer::with_budget(cols, rows, scrollback_limit, Pen::default(), budget.clone());
-        let alternate_buffer = budget
-            .is_none()
-            .then(|| Buffer::new(cols, rows, Some(0), Pen::default()));
-
         Engine {
             checkpoint_available: true,
             preceding_print: false,
+            printed_under_cursor: false,
             cols,
             rows,
             primary_buffer,
-            alternate_buffer,
+            // Created on each entry, so a shell that never leaves the primary
+            // screen holds one buffer.
+            alternate_buffer: None,
             budget,
             overflow: Overflow::default(),
             active: ScreenKind::Primary,
@@ -455,10 +457,17 @@ impl Engine {
 
     pub fn pop_evicted(&mut self) -> Option<Line> {
         if self.active == ScreenKind::Alternate {
-            while self.active_buffer_mut().pop_evicted().is_some() {}
+            let alternate = self.active_buffer_mut();
+            while let Some(line) = alternate.pop_evicted() {
+                alternate.recycle(line);
+            }
         }
 
         self.primary_buffer.pop_evicted()
+    }
+
+    pub fn recycle(&mut self, line: Line) {
+        self.primary_buffer.recycle(line);
     }
 
     // cursor
@@ -765,6 +774,8 @@ impl Engine {
             assert!(!buffer.lines().last().unwrap().wrapped);
 
             for line in buffer.lines() {
+                line.assert_unused_tail();
+
                 for i in 0..self.cols {
                     let occupancy = line[i].occupancy();
 
@@ -840,6 +851,13 @@ impl Engine {
         }
     }
 
+    fn dense_cells(&self) -> impl Iterator<Item = &Cell> {
+        self.primary_buffer
+            .lines()
+            .chain(self.alternate_buffer.iter().flat_map(Buffer::lines))
+            .flat_map(|line| line.dense_cells().iter())
+    }
+
     fn print(&mut self, mut ch: char, observer: &mut impl Effects) {
         if self
             .budget
@@ -853,20 +871,31 @@ impl Engine {
         let combining = crate::is_combining(ch);
         if combining && self.preceding_print && self.cursor.col > 0 {
             let row = self.cursor.row;
-            let mut col = self.cursor.col - 1;
+            let mut col = self.cursor.col - usize::from(!self.printed_under_cursor);
             if self.active_buffer()[row].cell_at(col).occupancy() == Occupancy::WideTail {
                 col -= 1;
             }
             let mut overflow = std::mem::take(&mut self.overflow);
-            let kept = self.active_buffer_mut()[row].cells[col].combine(ch, &mut overflow);
+            let mut combined = self.active_buffer_mut()[row].combine(col, ch, &mut overflow);
+            // Packed rows share spans, so only a dense terminal can list the
+            // clusters it still shows. A failed sweep declines the checkpoint,
+            // which also stops further sweeps until RIS.
+            if combined == Combined::StoreFull
+                && self.checkpoint_available
+                && self.budget.is_none()
+                && overflow.sweep(self.dense_cells())
+            {
+                combined = self.active_buffer_mut()[row].combine(col, ch, &mut overflow);
+            }
             self.overflow = overflow;
-            if !kept {
+            if combined != Combined::Kept {
                 self.checkpoint_available = false;
             }
             observer.dirty(row..row + 1);
             return;
         }
         self.preceding_print = !combining;
+        self.printed_under_cursor = false;
         match self.try_print(ch) {
             Some(width) => self.advance_cursor_after_print(width),
 
@@ -898,6 +927,7 @@ impl Engine {
 
         if self.cursor.col == self.cols && !self.auto_wrap_mode {
             self.cursor.col = self.cols - 1;
+            self.printed_under_cursor = true;
         }
     }
 
@@ -936,6 +966,7 @@ impl Engine {
     }
 
     fn print_at_line_end(&mut self, ch: char) {
+        self.printed_under_cursor = true;
         let row = self.cursor.row;
         let pen = self.pen;
 
@@ -1273,12 +1304,57 @@ impl Engine {
 
             let cell = self.active_buffer()[row].cell_at(col);
 
-            for _n in 0..n {
+            // Past a full screen, printing the same cell again only moves the
+            // cursor along its row. Drop whole rows of the count, so a short
+            // sequence cannot ask for 65,535 prints.
+            let per_row = (self.cols / usize::from(cell.width()).max(1)).max(1);
+            let screen = per_row * (self.rows + 1);
+            let mut n = if n > screen {
+                screen + (n - screen) % per_row
+            } else {
+                n
+            };
+
+            while n > 0 {
                 for ch in cell.chars() {
                     self.print(ch, observer);
                 }
+                if self.budget.as_ref().is_some_and(|b| !b.available()) {
+                    return;
+                }
+                n -= 1 + self.repeat_in_row(n - 1);
             }
         }
+    }
+
+    /// Fills the cursor's row with up to `n` copies of the cell just printed
+    /// left of the cursor, as printing them one by one would. Returns how
+    /// many it filled; the caller prints the rest.
+    fn repeat_in_row(&mut self, n: usize) -> usize {
+        let (col, row) = (self.cursor.col, self.cursor.row);
+        let n = n.min(self.cols.saturating_sub(col));
+
+        if n < 3 || col == 0 || self.insert_mode {
+            return 0;
+        }
+
+        let line = &mut self.active_buffer_mut()[row];
+        let Some(&cell) = line.dense_cells().get(col - 1) else {
+            return 0;
+        };
+
+        if cell.occupancy() != Occupancy::Single {
+            return 0;
+        }
+
+        // The ends go through `print`, which repairs a wide pair cut in half.
+        let glyph = cell.char();
+        for col in [col, col + n - 1] {
+            line.print(col, glyph, *cell.pen());
+        }
+        line.fill(col..col + n, cell);
+        self.advance_cursor_after_print(n);
+        n
     }
 
     fn vpa(&mut self, n: u16) {
@@ -2251,6 +2327,78 @@ mod tests {
         ]);
 
         assert_eq!(terminal.cursor().position(), Some((2, 1)));
+    }
+
+    /// REP as xterm runs it: one print after another.
+    fn printed_one_by_one(terminal: &mut Terminal, count: usize, glyph: &str) {
+        for _ in 0..count {
+            terminal.feed(glyph);
+        }
+    }
+
+    #[test]
+    fn a_long_repeat_leaves_the_screen_printing_would() {
+        for glyph in ["x", "漢", "e\u{302}\u{301}"] {
+            for setup in [
+                "",
+                "\x1b[2;4r\x1b[3;1H",
+                "\x1b[2;3r\x1b[5;1H",
+                "\x1b[?7l",
+                "\x1b[?1049h",
+                "\x1b[31;44m",
+                "ab漢漢漢漢漢漢\x1b[1;2H",
+                "漢漢漢\x1b[1;1H",
+            ] {
+                for (cols, count) in [(10, 3), (10, 7), (10, 9), (10, 61), (10, 65_535), (7, 1000)] {
+                    let mut repeated = Terminal::new(cols, 5).unwrap();
+                    let mut printed = Terminal::new(cols, 5).unwrap();
+                    repeated.feed([setup, glyph]);
+                    printed.feed([setup, glyph]);
+                    repeated.execute(Rep(u16::try_from(count).unwrap()));
+                    printed_one_by_one(&mut printed, count, glyph);
+                    repeated.engine.verify();
+                    // Only a printed glyph can take a later mark.
+                    repeated.engine.preceding_print = printed.engine.preceding_print;
+                    repeated.engine.assert_execution_equivalent(&printed.engine);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeat_costs_at_most_a_screen_of_history() {
+        struct Evicted(usize);
+        impl crate::Observer for Evicted {
+            type Output = usize;
+            fn evicted(&mut self, _: &mut crate::Observation<'_>, _: &Line) {
+                self.0 += 1;
+            }
+            fn end(&mut self, _: &mut crate::Observation<'_>) -> usize {
+                self.0
+            }
+        }
+        let mut terminal = Terminal::new(200, 50).unwrap();
+        let evicted = terminal.feed_with("x\x1b[65535b", Evicted(0));
+        assert!(evicted <= 52, "{evicted}");
+    }
+
+    #[test]
+    fn a_screen_with_changing_clusters_keeps_its_checkpoint() {
+        let mut terminal = Terminal::new(20, 4).unwrap();
+        for i in 0..20_000u32 {
+            let mark = |n: u32| char::from_u32(0x300 + n % 0x6F).unwrap();
+            terminal.feed(format!("a{}{}{}", mark(i), mark(i / 0x6F), mark(i / 7)).as_str());
+        }
+        assert!(terminal.checkpoint_available());
+        let mut restored = Terminal::new(20, 4).unwrap();
+        restored.feed(terminal.dump());
+        for (a, b) in terminal
+            .screen()
+            .visible_lines()
+            .zip(restored.screen().visible_lines())
+        {
+            assert_eq!(a, b);
+        }
     }
 
     #[test]

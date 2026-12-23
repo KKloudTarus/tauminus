@@ -12,10 +12,13 @@ use tokio::sync::broadcast;
 // Reserve space for both buffers, including the rows of a tall, narrow grid.
 // A resize may expand columns before discarding rows.
 const MODEL_BUDGET: usize = 8 * 1024 * 1024;
+// Above this a grid keeps packed rows, which for ordinary screens take far
+// less than a cell each.
+const DENSE_BUDGET: usize = 4 * 1024 * 1024;
 
 fn fits_dense(cols: u16, rows: u16) -> bool {
     let row = usize::from(cols) * size_of::<avt::Cell>() + size_of::<avt::Line>();
-    2 * usize::from(rows) * row <= MODEL_BUDGET
+    2 * usize::from(rows) * row <= DENSE_BUDGET
 }
 
 // Reserve space for the old/new row deques during streaming reflow and for
@@ -309,9 +312,9 @@ mod tests {
 
     #[test]
     fn a_session_that_fills_its_mark_store_leaves_other_sessions_recoverable() {
-        let mut busy = ScreenHistory::default();
-        // 112 distinct eighth marks by 64 distinct ninth marks need more
-        // overflow nodes than one terminal may hold.
+        // 112 distinct eighth marks by 64 distinct ninth marks, all on screen
+        // at once, need more nodes than one terminal may hold.
+        let mut busy = ScreenHistory::new(TerminalSize::new(80, 120).unwrap());
         for eighth in '\u{300}'..='\u{36f}' {
             let row: String = ('\u{300}'..='\u{33f}')
                 .map(|ninth| nine_marks('x', eighth, ninth))
@@ -322,6 +325,15 @@ mod tests {
             busy.snapshot(),
             Err(SessionError::ScreenCheckpointUnavailable)
         ));
+
+        // The same marks scrolling past a small screen leave no trace in it.
+        let mut scrolling = ScreenHistory::default();
+        for eighth in '\u{300}'..='\u{36f}' {
+            for ninth in '\u{300}'..='\u{33f}' {
+                scrolling.output(format!("{}\r\n", nine_marks('x', eighth, ninth)).as_bytes());
+            }
+        }
+        assert!(scrolling.snapshot().is_ok());
 
         // A second session, while the first is still open, keeps an unseen
         // nine-mark cluster and its checkpoint.

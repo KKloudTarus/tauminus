@@ -1,5 +1,5 @@
 use crate::anchor::{Anchor, Mark};
-use crate::cell::{Cell, Occupancy};
+use crate::cell::{Cell, Combined, Occupancy, Overflow};
 use crate::pen::Pen;
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
@@ -178,7 +178,11 @@ impl CharWidth {
 }
 
 pub struct Line {
-    pub(crate) cells: Vec<Cell>,
+    cells: Vec<Cell>,
+    // Every cell from here to the end is the same blank cell, so clearing the
+    // row again touches only what was written. A dense row never written
+    // past column 10 costs 10 cells to reuse, whatever its width.
+    used: usize,
     packed: Option<Arc<PackedCells>>,
     pub(crate) wrapped: bool,
     pub(crate) marks: Vec<Mark>,
@@ -189,6 +193,7 @@ impl Clone for Line {
     fn clone(&self) -> Self {
         Self {
             cells: self.cells.clone(),
+            used: self.used,
             packed: self.packed.clone(),
             wrapped: self.wrapped,
             marks: Vec::new(),
@@ -206,6 +211,7 @@ impl Line {
     pub(crate) fn blank(cols: usize, pen: Pen) -> Self {
         Line {
             cells: vec![Cell::blank(pen); cols],
+            used: 0,
             packed: None,
             wrapped: false,
             marks: Vec::new(),
@@ -263,6 +269,7 @@ impl Line {
     pub(crate) fn unpack(&mut self) {
         if let Some(packed) = self.packed.take() {
             self.cells = packed.expand();
+            self.used = self.cells.len();
         }
     }
 
@@ -276,9 +283,17 @@ impl Line {
         }
     }
 
-    pub(crate) fn reset(&mut self, pen: Pen) {
+    /// Makes the row a copy of `blank`, a row of the same width.
+    pub(crate) fn reset(&mut self, blank: &[Cell]) {
         self.marks.clear();
-        self.cells.fill(Cell::blank(pen));
+        let width = self.cells.len();
+        let end = if self.used < width && self.cells.last() == blank.last() {
+            self.used
+        } else {
+            width
+        };
+        self.cells[..end].copy_from_slice(&blank[..end]);
+        self.used = 0;
         self.wrapped = false;
     }
 
@@ -306,9 +321,46 @@ impl Line {
             .retain(|mark| mark.live() && !(start <= mark.col && (mark.col < end || end == width)));
 
         self.cells[start..end].fill(Cell::blank(*pen));
+        self.used = if end == width {
+            start
+        } else {
+            self.used.max(end)
+        };
+    }
+
+    /// Adds a combining mark to the cell at `col`.
+    pub(crate) fn combine(&mut self, col: usize, ch: char, overflow: &mut Overflow) -> Combined {
+        self.used = self.used.max(col + 1);
+        self.cells[col].combine(ch, overflow)
+    }
+
+    /// Overwrites whole cells. The caller keeps wide pairs intact.
+    pub(crate) fn fill(&mut self, range: Range<usize>, cell: Cell) {
+        self.used = self.used.max(range.end);
+        self.cells[range].fill(cell);
+    }
+
+    /// The cells of a dense row; none for a packed one.
+    pub(crate) fn dense_cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_unused_tail(&self) {
+        if let Some(last) = self.cells.last() {
+            assert!(self.used <= self.cells.len());
+            assert!(
+                self.cells[self.used..]
+                    .iter()
+                    .all(|cell| cell == last && cell.is_empty()),
+                "a cell past the used prefix was written"
+            );
+        }
     }
 
     pub(crate) fn print(&mut self, col: usize, ch: char, pen: Pen) -> Option<usize> {
+        // A wide glyph can also repair the cell after its tail.
+        self.used = self.used.max((col + 3).min(self.cells.len()));
         let cell_occupancy = self.cells[col].occupancy();
         let char_width = self.char_display_width(ch);
         let remaining_cols = self.len() as isize - 1 - col as isize;
@@ -398,6 +450,7 @@ impl Line {
     }
 
     pub(crate) fn shift_right(&mut self, col: usize, n: usize, pen: Pen) {
+        self.used = self.cells.len();
         let col = col.min(self.len() - 1);
         let width = self.len();
 
@@ -437,6 +490,7 @@ impl Line {
     }
 
     pub(crate) fn delete(&mut self, col: usize, n: usize, pen: &Pen) {
+        self.used = self.cells.len();
         self.marks.retain_mut(|mark| {
             if (col..col + n).contains(&mark.col) {
                 return false;
@@ -495,6 +549,7 @@ impl Line {
             cells.truncate(cells.len() - needed);
 
             return Some(Line {
+                used: cells.len(),
                 cells,
                 packed: None,
                 wrapped: other.wrapped,
@@ -526,6 +581,12 @@ impl Line {
         }
     }
 
+    /// Counts every cell as written, after an operation that moved cells
+    /// between rows.
+    pub(crate) fn mark_all_used(&mut self) {
+        self.used = self.cells.len();
+    }
+
     pub(crate) fn expand(&mut self, len: usize) {
         let filler = std::iter::repeat_n(Cell::blank(Pen::default()), len - self.len());
         self.cells.extend(filler);
@@ -550,8 +611,10 @@ impl Line {
                 len -= 1;
             }
 
+            let cells = self.cells.split_off(len);
             let rest = Line {
-                cells: self.cells.split_off(len),
+                used: cells.len(),
+                cells,
                 packed: None,
                 wrapped: self.wrapped,
                 marks: self.split_marks(len),
