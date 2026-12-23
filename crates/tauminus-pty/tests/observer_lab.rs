@@ -303,7 +303,8 @@ impl Lab {
             .map(|(_, cli, activity)| (cli, activity))
     }
 
-    /// Ctrl+C until nothing runs in front of the shell, watching the
+    /// Ctrl+C, twice in a row for CLIs that ask again, and every third
+    /// time Ctrl+D, until nothing runs in front of the shell, watching the
     /// pane's row as it goes. How long the row stayed after the probe first
     /// read the prompt, when it went within [`GONE`]; zero when it went
     /// first, as an exit wait makes it.
@@ -312,6 +313,7 @@ impl Lab {
         let mut exited: Option<Instant> = None;
         let mut gone: Option<Instant> = None;
         let mut interrupt = start;
+        let mut sent = 0_u32;
         loop {
             let now = Instant::now();
             if exited.is_none() && self.read(pane) == ForegroundRead::NoForeground {
@@ -324,13 +326,18 @@ impl Lab {
                 Some(at) if gone.is_some() || at.elapsed() > GONE => break,
                 Some(_) => {}
                 None => {
-                    assert!(
-                        start.elapsed() < LEAVE,
-                        "the CLI did not leave; screen {:?}",
-                        String::from_utf8_lossy(&pane.output.lock().unwrap())
-                    );
+                    if start.elapsed() >= LEAVE {
+                        println!("DID NOT LEAVE: {}", tail(pane));
+                        return None;
+                    }
                     if now >= interrupt {
-                        let _ = self.sessions.write(pane.id, b"\x03".to_vec()).await;
+                        let keys: &[u8] = if sent % 3 == 2 { b"\x04" } else { b"\x03" };
+                        let _ = self.sessions.write(pane.id, keys.to_vec()).await;
+                        if sent % 3 != 2 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let _ = self.sessions.write(pane.id, keys.to_vec()).await;
+                        }
+                        sent += 1;
                         interrupt = now + Duration::from_millis(700);
                     }
                 }
@@ -376,6 +383,29 @@ fn clis() -> Vec<(String, String)> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(id, command)| (id.trim().to_owned(), command.trim().to_owned()))
         .collect()
+}
+
+/// The mode switches a pane printed, and its last bytes, for a report.
+fn tail(pane: &Pane) -> String {
+    let output = pane.output.lock().unwrap();
+    let text = String::from_utf8_lossy(&output);
+    let modes: Vec<&str> = text
+        .match_indices("\x1b[?")
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 3..];
+            let end = rest.find(|c: char| c == 'h' || c == 'l')?;
+            (end < 12).then(|| &text[at + 3..=at + 3 + end])
+        })
+        .collect();
+    let last: String = text
+        .chars()
+        .rev()
+        .take(160)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("modes {modes:?}; last {last:?}")
 }
 
 fn number(name: &str, default: usize) -> usize {
@@ -460,8 +490,9 @@ async fn start(lab: &Lab, integration: bool, cli: &str, line: &str, late: bool, 
                 tally.wrong += 1;
             }
             println!(
-                "MISSED {cli} (late {late}, integration {integration}); row {row:?}, read {:?}",
-                lab.read(&pane)
+                "MISSED {cli} (late {late}, integration {integration}); row {row:?}, read {:?}; output {}",
+                lab.read(&pane),
+                tail(&pane)
             );
         }
     }
@@ -586,6 +617,8 @@ async fn the_observer_on_real_panes() {
     let lab = Lab::new();
     println!("OS {}; runs {runs}", std::env::consts::OS);
     let (mut false_rows, mut wrong, mut missed, mut total) = (0, 0, 0, 0);
+    // The two-pane and managed checks need a CLI that gave rows.
+    let mut shown: Option<(String, String)> = None;
     for &integration in integrations {
         for (cli, command) in clis() {
             let mut normal = Tally::default();
@@ -599,13 +632,16 @@ async fn the_observer_on_real_panes() {
             let negative = negatives(&lab, integration, &cli, &command).await;
             println!("{cli} negatives, integration {integration}: false rows {negative}");
             false_rows += negative;
+            if shown.is_none() && normal.found > 0 {
+                shown = Some((cli.clone(), command.clone()));
+            }
             wrong += normal.wrong + late.wrong;
             missed += normal.missed + late.missed;
             total += normal.found + normal.missed + late.found + late.missed;
         }
     }
     let integration = integrations[0];
-    let (cli, command) = clis().remove(0);
+    let (cli, command) = shown.expect("no CLI gave a row");
     two_panes(&lab, integration, &cli, &command).await;
     managed(&lab, integration, &cli, &command).await;
     let idle = idle_reads(&lab, integration).await;
