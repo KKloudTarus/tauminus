@@ -313,6 +313,16 @@ impl Lab {
             .collect()
     }
 
+    /// The badge the pane shows instead of a row.
+    fn badge(&self, pane: &Pane) -> Option<String> {
+        self.hub
+            .snapshot()
+            .badges
+            .into_iter()
+            .find(|badge| badge.session == pane.id)
+            .map(|badge| badge.cli.as_str().to_owned())
+    }
+
     fn row(&self, pane: &Pane) -> Option<(String, Activity)> {
         self.rows()
             .into_iter()
@@ -472,6 +482,8 @@ struct Tally {
     kept: usize,
     /// Rows in the idle neighbour pane, or under another CLI's id.
     wrong: usize,
+    /// Missed starts that showed the CLI's badge instead (#1145).
+    badged: usize,
     activity: Vec<Activity>,
 }
 
@@ -479,8 +491,9 @@ impl Tally {
     fn report(&self, what: &str) {
         let total = self.found + self.missed;
         println!(
-            "{what}: found {}/{total}; detection {}; removal {}; not removed {}; wrong {}; activity {:?}",
+            "{what}: found {}/{total}; badge only {}; detection {}; removal {}; not removed {}; wrong {}; activity {:?}",
             self.found,
+            self.badged,
             percentiles(&self.detect),
             percentiles(&self.removal),
             self.kept,
@@ -512,19 +525,28 @@ async fn start(lab: &Lab, integration: bool, cli: &str, line: &str, late: bool, 
             if row.is_some() {
                 tally.wrong += 1;
             }
+            let badge = lab.badge(&pane);
+            if badge.as_deref() == Some(cli) {
+                tally.badged += 1;
+            }
             println!(
-                "MISSED {cli} (late {late}, integration {integration}); row {row:?}, read {:?}; output {}",
+                "MISSED {cli} (late {late}, integration {integration}); row {row:?}, badge {badge:?}, read {:?}; output {}",
                 lab.read(&pane),
                 tail(&pane)
             );
         }
     }
-    if lab.row(&neighbour).is_some() {
+    if lab.row(&neighbour).is_some() || lab.badge(&neighbour).is_some() {
         tally.wrong += 1;
         println!("WRONG PANE {cli}: the idle neighbour got a row");
     }
     let had_row = lab.row(&pane).is_some();
+    let had_badge = lab.badge(&pane).is_some();
     let removed = lab.leave(&pane).await;
+    if had_badge && until(GONE, || lab.badge(&pane).is_none()).await.is_none() {
+        tally.kept += 1;
+        println!("BADGE KEPT {cli} after it left");
+    }
     if had_row {
         match removed {
             Some(took) => tally.removal.push(took),

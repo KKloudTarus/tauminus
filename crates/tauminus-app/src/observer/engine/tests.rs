@@ -18,6 +18,13 @@ fn sid(n: u64) -> SessionId {
     SessionId::new(n)
 }
 
+fn one_shot(cli: &str, pid: u32) -> ForegroundRead {
+    ForegroundRead::OneShot(Candidate {
+        cli: CliId::new(cli).unwrap(),
+        process: identity(pid),
+    })
+}
+
 fn agent(cli: &str, pid: u32) -> ForegroundRead {
     ForegroundRead::Candidate(Candidate {
         cli: CliId::new(cli).unwrap(),
@@ -1929,5 +1936,52 @@ fn a_badge_goes_when_the_prompt_comes_back_or_another_program_runs() {
     sim.run(3100);
     sim.evidence(1, Evidence::Submit);
     sim.run(5000);
+    assert_eq!(sim.badge(1), None);
+}
+
+/// `claude -p` marks its pane while it runs, with no run and no row, and
+/// a shell that sends no marks still loses the badge when it ends: a pane
+/// with a badge is read again until it is gone, and only then.
+#[test]
+fn a_one_shot_run_is_a_badge_read_again_until_it_ends() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if (100..7000).contains(&at) {
+            one_shot("claude-code", CLAUDE)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(400);
+    assert_eq!(sim.badge(1).as_deref(), Some("claude-code"));
+    assert_eq!(sim.agent(1), None);
+    sim.run(6900);
+    assert_eq!(sim.badge(1).as_deref(), Some("claude-code"));
+    // No evidence when it ends: the recheck finds the prompt.
+    sim.run(7000 + BADGE_RECHECK_MS + 100);
+    assert_eq!(sim.badge(1), None);
+    // Gone, nothing is read any more.
+    let reads = sim.reads.len();
+    sim.run(20_000);
+    assert_eq!(sim.reads.len(), reads);
+}
+
+#[test]
+fn a_one_shot_below_a_run_changes_nothing() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if (1000..3000).contains(&at) {
+            one_shot("codex", CODEX)
+        } else {
+            agent("claude-code", CLAUDE)
+        }
+    }));
+    sim.attach(local(1), true);
+    sim.run(900);
+    assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(4000);
+    assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
     assert_eq!(sim.badge(1), None);
 }

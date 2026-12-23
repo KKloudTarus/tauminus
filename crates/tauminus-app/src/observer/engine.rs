@@ -113,6 +113,8 @@ use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
 };
 
+/// How often a pane with a badge is read again, in milliseconds.
+pub const BADGE_RECHECK_MS: u64 = 2000;
 /// Probes after evidence, in milliseconds.
 pub const PROBES_MS: [u64; 4] = [150, 550, 1300, 2000];
 /// A confirming read after a first sample, when the window has none sooner.
@@ -544,6 +546,11 @@ impl Pane {
         self.interactive = None;
         self.last_edge = None;
         self.seen = None;
+        if self.badge.is_some() {
+            // A badge has no exit wait, and a shell without marks says
+            // nothing when its program ends: read again until it is gone.
+            self.at(now + BADGE_RECHECK_MS);
+        }
     }
 }
 
@@ -840,13 +847,20 @@ impl RunTracker {
                 }
                 // Otherwise the first idle is inconclusive: the window goes on.
             }
-            ForegroundRead::OtherProcess => {
+            ForegroundRead::OtherProcess | ForegroundRead::OneShot(_) => {
                 pane.seen = Some(probe.issued);
+                let badge = match read {
+                    ForegroundRead::OneShot(one_shot) => Some(one_shot.cli),
+                    _ => None,
+                };
                 if pane.bound.is_none()
-                    && pane.badge.take().is_some()
-                    && let Err(rejected) = batch.recognize(session, pane.generation, None)
+                    && pane.badge != badge
+                    && let Err(rejected) = batch.recognize(session, pane.generation, badge.clone())
                 {
                     return self.lost(session, rejected);
+                }
+                if pane.bound.is_none() {
+                    pane.badge = badge;
                 }
                 if pane.stale_run() {
                     // Perhaps the run's own tool in front: keep retrying.
