@@ -83,6 +83,7 @@ import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
 import { useKeymap } from "./use-keymap.ts";
 import { useFrame } from "./Frame.tsx";
+import { type FollowInput, nextFollows } from "./followed-folder.ts";
 import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
 import type { PhoneTab } from "./PhoneFrame.tsx";
 import { ResponsiveFrame } from "./ResponsiveFrame.tsx";
@@ -215,12 +216,26 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     subscribeFocused,
     () => focusedController?.hasShell === true,
   );
-  const followFolder = useFollowedFolder(
-    project?.id,
-    focusedShell,
-    project !== undefined && place?.project === project.id,
-    terminalFolder,
+  // Whether the project shown still has a shell pane, in any tab.
+  const projectShells = useSyncExternalStore(
+    workspace.subscribe,
+    () =>
+      project !== undefined &&
+      workspace
+        .getSnapshot()
+        .tabs.some(
+          (tab) =>
+            shell.tabs.tabPlace(tab).project === project.id &&
+            paneIds(tab.root).some((id) => workspace.terminal(id)?.hasShell === true),
+        ),
   );
+  const followFolder = useFollowedFolder({
+    projectId: project?.id,
+    focusedShell,
+    ownShell: project !== undefined && place?.project === project.id,
+    shellFolder: terminalFolder,
+    projectShells,
+  });
   const editing = useSyncExternalStore(
     editor?.subscribe ?? noSubscribe,
     () => project !== undefined && editor?.getSnapshot().docs.has(project.id) === true,
@@ -1372,18 +1387,14 @@ function UnmountedPanePrompts({
  * The folder the Files tree follows for the project shown: the focused
  * shell's, while that shell belongs to the project. A pane without a shell
  * (a diff, a preview, an agent) keeps the project's last followed folder, so
- * the tree and its Project root choice stay put.
+ * the tree and its Project root choice stay put, until the project has no
+ * shell pane left.
  */
-function useFollowedFolder(
-  projectId: string | undefined,
-  focusedShell: boolean,
-  ownShell: boolean,
-  shellFolder: string | undefined,
-): string | undefined {
+function useFollowedFolder(input: FollowInput): string | undefined {
   const [follows, setFollows] = useState<ReadonlyMap<string, string | undefined>>(() => new Map());
-  const own = focusedShell && ownShell && projectId !== undefined;
-  if (own && (!follows.has(projectId) || follows.get(projectId) !== shellFolder))
-    setFollows(new Map(follows).set(projectId, shellFolder));
-  if (focusedShell) return own ? shellFolder : undefined;
-  return projectId === undefined ? undefined : follows.get(projectId);
+  const next = nextFollows(follows, input);
+  if (next !== follows) setFollows(next);
+  const { projectId, focusedShell, ownShell, shellFolder } = input;
+  if (focusedShell) return ownShell && projectId !== undefined ? shellFolder : undefined;
+  return projectId === undefined ? undefined : next.get(projectId);
 }
