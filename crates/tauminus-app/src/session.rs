@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::ports::{
-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
     TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
@@ -1474,6 +1474,7 @@ impl<S: OutputSink> Pump<S> {
                 }
                 // In order with the output: the screen before it goes first.
                 Some(TerminalEvent::Resized(size)) => self.screen_boundary(size),
+                Some(TerminalEvent::Repaint(paint)) => self.repaint(paint),
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
                 Some(TerminalEvent::Closed) | None => {
@@ -1489,6 +1490,36 @@ impl<S: OutputSink> Pump<S> {
                 Err(TryRecvError::Empty) => return Step::Continue,
                 Err(TryRecvError::Disconnected) => None,
             };
+        }
+    }
+
+    /// Paints the screen model alone, and then the view from it. What a held
+    /// session showed before is not new output: nothing that reacts to
+    /// output, records it or counts it may see it.
+    fn repaint(&mut self, paint: Repaint) -> Step {
+        match paint {
+            Repaint::Start { fresh } => {
+                let step = self.flush();
+                // The view waits for the whole picture.
+                self.desktop_gapped = true;
+                if fresh {
+                    // Everything, the scrollback too.
+                    lock(&self.control.screen).output(b"\x1bc\x1b[3J");
+                }
+                step
+            }
+            Repaint::Bytes(bytes) => {
+                let mut screen = lock(&self.control.screen);
+                for bytes in bytes.chunks(RECENT_OUTPUT) {
+                    screen.output(bytes);
+                }
+                Step::Continue
+            }
+            Repaint::End => {
+                // Without a view the next one asks for the picture itself.
+                let _ = self.recover_desktop();
+                Step::Continue
+            }
         }
     }
 

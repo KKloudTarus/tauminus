@@ -680,7 +680,11 @@ impl JournalStream for SshJournal {
                         Some(TerminalEvent::Output(bytes)) if !bytes.is_empty() => {
                             return Ok(Some(bytes));
                         }
-                        Some(TerminalEvent::Output(_) | TerminalEvent::Resized(_)) => {}
+                        Some(
+                            TerminalEvent::Output(_)
+                            | TerminalEvent::Resized(_)
+                            | TerminalEvent::Repaint(_),
+                        ) => {}
                         // The link dropped, or the helper ended cleanly: the
                         // stream is over, and a reader opens another from its
                         // position.

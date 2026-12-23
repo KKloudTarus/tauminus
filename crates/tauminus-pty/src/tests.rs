@@ -123,7 +123,7 @@ async fn collect_until_exit(events: &mut mpsc::Receiver<TerminalEvent>) -> (Vec<
                 Some(TerminalEvent::Exited { code }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
-                Some(TerminalEvent::Resized(_)) => {}
+                Some(TerminalEvent::Resized(_) | TerminalEvent::Repaint(_)) => {}
                 None => panic!("event channel closed before exit"),
             }
         }
@@ -1107,7 +1107,7 @@ mod windows {
                     Some(TerminalEvent::Exited { code }) => return code,
                     Some(TerminalEvent::Closed) => return None,
                     Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
-                    Some(TerminalEvent::Resized(_)) => {}
+                    Some(TerminalEvent::Resized(_) | TerminalEvent::Repaint(_)) => {}
                     None => panic!("event channel closed before exit"),
                 }
             }

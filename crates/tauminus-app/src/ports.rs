@@ -608,6 +608,9 @@ pub enum TerminalEvent {
     /// with output from the same stream.
     Resized(TerminalSize),
     Output(Vec<u8>),
+    /// What a held session showed before, for the screen alone: no recording,
+    /// trigger or password prompt may see it as new (ADR 0053).
+    Repaint(Repaint),
     /// The remote side reported that the program ended. `code` is `None` when the platform
     /// reports no exit status, for example after a signal. A stream that carries a remote
     /// exit report (an SSH channel) sends this only for a report the server made.
@@ -621,6 +624,19 @@ pub enum TerminalEvent {
     /// The connection was lost before the remote side ended: the shell
     /// may still be running there, and a new connection can reach it.
     Lost,
+}
+
+/// Paints a screen the app does not have. Between `Start` and `End` only
+/// `Bytes` and `Resized` come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repaint {
+    /// `fresh`: the bytes make the whole screen and its scrollback. Otherwise
+    /// they continue the scrollback and replace the screen.
+    Start {
+        fresh: bool,
+    },
+    Bytes(Vec<u8>),
+    End,
 }
 
 /// What the view needs to show an agent badge and decide whether to poll again.
@@ -1586,7 +1602,7 @@ impl ExecChannelStream {
                     TerminalEvent::Exited { code } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
-                    TerminalEvent::Resized(_) => continue,
+                    TerminalEvent::Resized(_) | TerminalEvent::Repaint(_) => continue,
                 };
                 ended |= matches!(event, ExecEvent::Exited { .. } | ExecEvent::Lost);
                 let _ = tx.send(event).await;
