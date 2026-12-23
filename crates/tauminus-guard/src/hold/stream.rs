@@ -146,8 +146,11 @@ impl Output {
     }
 
     /// The program ended: only its last screen and lines are still needed.
+    /// Nothing happens before the model has all of it.
     pub(super) fn retire(&mut self) {
-        self.ring.shrink();
+        if self.read.offset == self.end() && self.whole() {
+            self.ring.shrink();
+        }
     }
 
     #[cfg(test)]

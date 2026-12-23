@@ -713,10 +713,13 @@ impl Driver {
                     self.link = link;
                     self.bulk = 0;
                     self.begin(&attached);
-                    self.written(attached.input);
                     self.sent = self.sent.max(attached.input);
+                    // What it has already counts until it says that the
+                    // program took it.
                     for sent in std::mem::take(&mut self.unwritten) {
-                        self.send_input(&sent);
+                        if sent.seq > attached.input {
+                            self.send_input(&sent);
+                        }
                         self.unwritten.push_back(sent);
                     }
                     return Ok(());

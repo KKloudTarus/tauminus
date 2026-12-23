@@ -576,6 +576,124 @@ fn what_was_typed_last_arrives_also_when_the_app_dies() {
 }
 
 #[test]
+fn the_last_wish_of_an_app_counts() {
+    let place = Place::new();
+    for n in 0..20 {
+        let script = if n % 2 == 0 { "sleep 100" } else { "yes" };
+        let held = place.start(&place.sh(script)).unwrap();
+        let (mut client, _) = held.attach();
+        client.send(&Frame::Kill);
+        drop(client);
+        held.gone();
+        assert_eq!(place.state(&held), None);
+    }
+}
+
+#[test]
+fn who_ends_a_program_hears_how_it_ended() {
+    let place = Place::new();
+    let held = place
+        .start(&place.sh("trap 'exit 3' HUP; echo ready; while :; do sleep 0.05; done"))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("ready");
+    client.send(&Frame::Kill);
+    assert_eq!(client.exit().code, Some(3));
+    client.closed();
+    clean(&place, &held);
+}
+
+#[test]
+fn all_lines_stay_when_a_program_ends_alone() {
+    let place = Place::new();
+    for _ in 0..5 {
+        let held = place.start(&place.sh("read a; seq 1 30000")).unwrap();
+        let (mut client, _) = held.attach();
+        client.type_in("\n");
+        drop(client);
+        eventually("the end", || {
+            (place.state(&held)? == "exited").then_some(())
+        });
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.resume, Resume::Fresh);
+        client.exit();
+        for line in ["25000", "29999", "30000"] {
+            assert!(client.sees(line), "{line}");
+        }
+        client.send(&Frame::ExitAck);
+        client.closed();
+    }
+}
+
+#[test]
+fn every_device_numbers_its_own_keys() {
+    let place = Place::new();
+    let held = place
+        .start(&place.sh("stty -echo; echo ready; cat"))
+        .unwrap();
+    let (mut first, _) = held.attach();
+    first.until("ready");
+    for text in ["one\n", "two\n", "three\n"] {
+        first.type_in(text);
+    }
+    first.until("three");
+    assert!(first.input_done > 0);
+    let mut second = held.proven(Role::Control);
+    second.send(&Frame::Attach(asks(2)));
+    assert_eq!(second.attached().input, 0);
+    second.type_in("four\n");
+    second.until("four");
+    // The first comes back and goes on where it was, whatever the other did.
+    drop(first);
+    let (mut first, attached) = held.attach();
+    assert_eq!(attached.input, 3);
+    first.seq = 3;
+    first.type_in("five\n");
+    first.until("five");
+    first.send(&Frame::Kill);
+    held.gone();
+}
+
+#[test]
+fn keys_that_nobody_reads_do_not_cost_the_connection() {
+    let place = Place::new();
+    let held = place
+        .start(&place.sh("stty raw -echo; echo ready; sleep 100"))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("ready");
+    let half = "x".repeat(60_000);
+    for _ in 0..15 {
+        client.type_in(&half);
+    }
+    client.send(&Frame::InfoRequest);
+    drop(client);
+    // Another one's first key has a place.
+    let mut other = held.proven(Role::Control);
+    other.send(&Frame::Attach(asks(2)));
+    other.attached();
+    other.type_in("y");
+    other.send(&Frame::InfoRequest);
+    while !matches!(other.next(), Some(Frame::Info(_))) {}
+    other.send(&Frame::Kill);
+    held.gone();
+}
+
+#[test]
+fn a_stopped_holder_is_not_a_lost_one() {
+    let place = Place::new();
+    let held = place.start(&place.sh("sleep 100")).unwrap();
+    let (mut client, _) = held.attach();
+    signal(held.pid, nix::sys::signal::Signal::SIGSTOP);
+    let state = place.state(&held);
+    signal(held.pid, nix::sys::signal::Signal::SIGCONT);
+    assert_eq!(state.as_deref(), Some("unreachable"));
+    assert_eq!(place.state(&held).as_deref(), Some("running"));
+    client.send(&Frame::Kill);
+    held.gone();
+}
+
+#[test]
 fn a_shutdown_leaves_word_of_the_session() {
     let place = Place::new();
     let held = place.start(&place.sh("sleep 100")).unwrap();
@@ -985,7 +1103,6 @@ fn control_moves_to_whoever_takes_it() {
     first.wait_for(&Frame::Control(Control::Yours));
     second.wait_for(&Frame::Control(Control::NotYours));
     first.send(&Frame::Resize(size(70, 20)));
-    first.seq = 1;
     first.type_in("one\n");
     first.until("<one>");
     first.until("20 70");
@@ -1124,7 +1241,8 @@ fn a_question_is_answered_once_also_with_nobody_there() {
             &place.sh("stty raw -echo; read -r x </dev/null; touch asked; \
              while [ ! -e alone ]; do sleep 0.02; done; \
              printf '\\033[c'; dd bs=1 count=9 2>/dev/null | od -An -c | tr -d ' '; \
-             stty min 0 time 5; dd bs=1 count=20 2>/dev/null | wc -c; touch answered; \
+             stty min 0 time 5; dd bs=1 count=20 2>/dev/null | wc -c | tr -d ' ' | sed 's/^/left /'; \
+             touch answered; \
              stty sane; read a"),
         )
         .unwrap();
@@ -1137,6 +1255,7 @@ fn a_question_is_answered_once_also_with_nobody_there() {
     eventually("the answer", || answered.exists().then_some(()));
     let (mut client, _) = held.attach();
     client.until("033[?62;22c");
+    client.until("left 0");
 }
 
 #[test]

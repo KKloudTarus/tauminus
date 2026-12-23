@@ -142,47 +142,104 @@ impl Client {
     }
 }
 
+/// The input of one device. Each numbers its own, so one that takes control
+/// need not know what another sent.
+#[derive(Debug)]
+struct Sender {
+    device: [u8; 16],
+    /// The last number taken into the queue.
+    taken: u64,
+    /// The last one the program's terminal took.
+    done: u64,
+    queued: usize,
+}
+
 /// Keys for the program, in the order they came.
 #[derive(Debug, Default)]
 struct Input {
     /// What is being written now, without anything between its parts.
     current: Vec<u8>,
     at: usize,
-    /// The number `current` completes, if it came from a client.
-    number: Option<u64>,
+    /// The input `current` completes, if it came from a client.
+    number: Option<([u8; 16], u64)>,
     /// Replies to the program's own questions go before keys.
     replies: String,
-    queue: VecDeque<(u64, Vec<u8>)>,
-    queued: usize,
-    /// The last number taken into the queue.
-    taken: u64,
+    queue: VecDeque<([u8; 16], u64, Vec<u8>)>,
+    /// The newest last.
+    senders: Vec<Sender>,
 }
 
 impl Input {
+    /// The devices remembered. An older one starts again from 0.
+    const SENDERS: usize = 16;
+
     fn is_empty(&self) -> bool {
         self.at == self.current.len() && self.replies.is_empty() && self.queue.is_empty()
     }
 
-    fn push(&mut self, number: u64, bytes: Vec<u8>) {
-        self.taken = number;
-        self.queued += bytes.len() + INPUT_COST;
-        self.queue.push_back((number, bytes));
+    fn sender(&self, device: [u8; 16]) -> Option<&Sender> {
+        self.senders.iter().find(|sender| sender.device == device)
     }
 
-    /// Writes to the program until it stops reading. Returns the number of
-    /// the last input it took whole.
-    fn write(&mut self, pty: &Pty) -> Option<u64> {
-        let mut done = None;
+    fn taken(&self, device: Option<[u8; 16]>) -> u64 {
+        device
+            .and_then(|device| self.sender(device))
+            .map_or(0, |sender| sender.taken)
+    }
+
+    /// False when this device sent more than it may before the program took
+    /// it.
+    fn push(&mut self, device: [u8; 16], number: u64, bytes: Vec<u8>) -> bool {
+        let known = self.senders.iter().position(|s| s.device == device);
+        let index = known.unwrap_or_else(|| {
+            if self.senders.len() >= Self::SENDERS {
+                let idle = self.senders.iter().position(|s| s.queued == 0);
+                self.senders.remove(idle.unwrap_or(0));
+            }
+            self.senders.push(Sender {
+                device,
+                taken: 0,
+                done: 0,
+                queued: 0,
+            });
+            self.senders.len() - 1
+        });
+        let sender = &mut self.senders[index];
+        // One it sends again after a lost connection was taken.
+        if number <= sender.taken {
+            return true;
+        }
+        let cost = bytes.len() + INPUT_COST;
+        if sender.queued + cost > INPUT_QUEUE {
+            return false;
+        }
+        sender.taken = number;
+        sender.queued += cost;
+        self.queue.push_back((device, number, bytes));
+        true
+    }
+
+    /// Writes to the program until it stops reading. Returns whether it took
+    /// an input whole.
+    fn write(&mut self, pty: &Pty) -> bool {
+        let mut done = false;
         loop {
             if self.at == self.current.len() {
-                done = self.number.take().or(done);
+                if let Some((device, number)) = self.number.take()
+                    && let Some(sender) = self.senders.iter_mut().find(|s| s.device == device)
+                {
+                    sender.done = number;
+                    sender.queued = sender
+                        .queued
+                        .saturating_sub(self.current.len() + INPUT_COST);
+                    done = true;
+                }
                 self.at = 0;
                 if !self.replies.is_empty() {
                     self.current = std::mem::take(&mut self.replies).into_bytes();
-                } else if let Some((number, bytes)) = self.queue.pop_front() {
-                    self.queued -= bytes.len() + INPUT_COST;
+                } else if let Some((device, number, bytes)) = self.queue.pop_front() {
                     self.current = bytes;
-                    self.number = Some(number);
+                    self.number = Some((device, number));
                 } else {
                     self.current = Vec::new();
                     return done;
@@ -197,6 +254,17 @@ impl Input {
                     self.at = self.current.len();
                 }
             }
+        }
+    }
+
+    /// Nobody will read what is left.
+    fn clear(&mut self) {
+        *self = Self {
+            senders: std::mem::take(&mut self.senders),
+            ..Self::default()
+        };
+        for sender in &mut self.senders {
+            sender.queued = 0;
         }
     }
 }
@@ -315,7 +383,7 @@ pub(super) fn run(
     for client in &mut holder.clients {
         client.owe(Frame::GoAway {
             retry: false,
-            input: holder.input.taken,
+            input: holder.input.taken(client.device),
         });
         let _ = client.flush();
         while let Some(frame) = client.owed.pop_front() {
@@ -358,6 +426,7 @@ impl Holder {
             // What the model just answered goes out without another wait.
             self.type_in();
             self.close();
+            self.settle();
         }
     }
 
@@ -752,16 +821,12 @@ impl Holder {
                 }
             }
             Frame::Input { seq, bytes } if self.controls(index) => {
-                // One it sends again after a lost connection was taken.
-                if seq <= self.input.taken {
-                    return;
-                }
-                if self.input.queued + bytes.len() + INPUT_COST > INPUT_QUEUE {
+                if let Some(device) = self.clients[index].device
+                    && !self.input.push(device, seq, bytes)
+                {
                     // It was told what the program took, and sent more.
                     self.clients[index].gone = true;
-                    return;
                 }
-                self.input.push(seq, bytes);
             }
             Frame::Resize(size) if self.controls(index) => self.size = Some(size),
             Frame::Profile(profile) if self.controls(index) => self.output.set_profile(profile),
@@ -872,7 +937,7 @@ impl Holder {
             control: self.controls(index),
             size,
             pid,
-            input: self.input.taken,
+            input: self.input.taken(self.clients[index].device),
             failure: None,
         }
     }
@@ -917,25 +982,31 @@ impl Holder {
         }
         let Program::Running(pty) = &self.program else {
             if !matches!(self.program, Program::Waiting(_)) {
-                let taken = self.input.taken;
-                self.input = Input {
-                    taken,
-                    ..Input::default()
-                };
+                self.input.clear();
             }
             return;
         };
-        if let Some(seq) = self.input.write(pty) {
-            let controller = self.controller;
-            for client in &mut self.clients {
-                if controller.is_some() && client.device == controller {
-                    // Only the newest says something.
-                    client
-                        .owed
-                        .retain(|frame| !matches!(frame, Frame::InputAck { .. }));
-                    client.owe(Frame::InputAck { seq });
-                }
+        if self.input.write(pty) {
+            for index in 0..self.clients.len() {
+                self.owe_input(index);
             }
+            // Also when the sockets had their turn already.
+            self.more = true;
+        }
+    }
+
+    /// Tells a client how much of its input the program's terminal took.
+    fn owe_input(&mut self, index: usize) {
+        let client = &mut self.clients[index];
+        let sender = client.device.and_then(|device| self.input.sender(device));
+        if let Some(&Sender { done: seq, .. }) = sender
+            && seq > 0
+        {
+            // Only the newest says something.
+            client
+                .owed
+                .retain(|frame| !matches!(frame, Frame::InputAck { .. }));
+            client.owe(Frame::InputAck { seq });
         }
     }
 
@@ -980,10 +1051,8 @@ impl Holder {
         self.killing = None;
         // The clients are told without waiting for one of them.
         self.more = true;
-        if self.waits.keep.is_zero() {
-            self.done = Some(self.after());
-        }
-        self.deadline = Some(Instant::now() + self.waits.keep);
+        // Also one nobody wants: whoever is there hears how it ended.
+        self.deadline = Some(Instant::now() + self.waits.keep.max(GRACE));
     }
 
     fn send(&mut self) {
@@ -1005,10 +1074,20 @@ impl Holder {
                 frame.encode_into(&mut client.out);
             }
         }
-        if let Program::Ended(_) = self.program
-            && self.clients.iter().all(|c| c.view.is_none())
-        {
+    }
+
+    /// After the program: frees what nobody needs, and ends this when
+    /// everyone knows and nothing is to be kept.
+    fn settle(&mut self) {
+        let Program::Ended(_) = self.program else {
+            return;
+        };
+        if self.clients.iter().all(|c| c.view.is_none()) {
             self.output.retire();
+        }
+        let knows = |c: &Client| c.view.is_none() || c.told_exit && c.out.is_empty();
+        if self.waits.keep.is_zero() && self.clients.iter().all(knows) {
+            self.done = Some(self.after());
         }
     }
 
@@ -1032,6 +1111,8 @@ impl Holder {
         match next {
             Some(Sent::Frame(frame)) => return Some(frame),
             Some(Sent::Announced(resume, size)) => {
+                // What it sent before and did not hear of.
+                self.owe_input(index);
                 return Some(Frame::Attached(self.attached(index, resume, size)));
             }
             None => {}
