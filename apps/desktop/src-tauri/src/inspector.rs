@@ -15,6 +15,7 @@ use std::sync::Arc;
 use tauminus_app::{ProjectFiles, project_git::ProjectGit};
 use tauri::{Manager, State, ipc::Channel};
 
+pub(crate) mod folder;
 pub(crate) mod pager;
 pub(crate) mod ports;
 
@@ -650,8 +651,8 @@ pub(crate) async fn inspector_read<R: tauri::Runtime>(
 #[derive(Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InspectorRange {
-    offset: f64,
-    length: f64,
+    pub(super) offset: f64,
+    pub(super) length: f64,
 }
 
 #[tauri::command]
