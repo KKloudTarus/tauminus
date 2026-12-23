@@ -128,17 +128,11 @@ fn reads_a_command_and_its_modes_in_output_order() {
     assert_eq!(drain(&mut queues), [Ok(INHERITED)]);
     pane.submitted();
     // The line editor lets go, the command starts and its program turns
-    // its modes on; one chunk, in order.
+    // its modes on; one chunk, in order, each kind once.
     pane.output(b"\x1b[?2004l\r\n\x1b]133;C\x07\x1b[?1049h\x1b[?2004h\x1b[>1u");
     assert_eq!(
         drain(&mut queues),
-        [
-            Ok(Evidence::Submit),
-            Ok(Evidence::CommandStart),
-            Ok(FRESH),
-            Ok(FRESH),
-            Ok(FRESH)
-        ]
+        [Ok(Evidence::Submit), Ok(Evidence::CommandStart), Ok(FRESH)]
     );
     // Turning a mode on that is on is no edge.
     pane.output(b"\x1b[?1049h");
@@ -201,10 +195,10 @@ fn a_full_queue_drops_the_evidence_and_resyncs() {
     assert_eq!(drain(&mut queues), [Err(false), Ok(Evidence::Submit)]);
 
     // A resync stands for a mode edge that was waiting for room.
-    pane.output(b"\x1b]133;C\x07\x1b[?2004h\x1b[>1u");
-    pane.output(b"\x1b[?1049l");
-    assert_eq!(drain(&mut queues), [Ok(Evidence::CommandStart), Ok(FRESH)]);
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h");
     pane.output(b"\x1b[?1049h");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::CommandStart), Ok(FRESH)]);
+    pane.output(b"\x1b[>1u");
     assert_eq!(drain(&mut queues), [Err(true)]);
 }
 
