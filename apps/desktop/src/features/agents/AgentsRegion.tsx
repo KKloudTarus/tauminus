@@ -58,7 +58,8 @@ import {
   waitingForInput,
 } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
-import { type ObservedRun, observedGroup } from "./live-runs.ts";
+import { type ObservedRun, type RunTarget, observedGroup } from "./live-runs.ts";
+import { activateRun } from "./run-activation.ts";
 import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
 import { cancelAgentAction, cancelReason } from "./cancel-action.tsx";
@@ -170,6 +171,19 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       shell.tabs.showTab(held.tab.id);
       shell.workspace.focusPane(held.pane);
       dismiss();
+    },
+    [dismiss, shell],
+  );
+}
+
+/**
+ * Focuses an observed run's pane when the user picks its row, and puts the
+ * surface away as {@link useOpenRow} does, but only when the focus happened.
+ */
+export function useOpenRun(shell: Workbench, dismiss: () => void) {
+  return useCallback(
+    (target: RunTarget) => {
+      if (activateRun(shell, target)) dismiss();
     },
     [dismiss, shell],
   );
@@ -490,6 +504,8 @@ interface AgentsListProps {
   store: AgentsStore;
   shell: Workbench;
   open: (row: AgentRowView) => void;
+  /** Focuses an observed run's pane; see {@link useOpenRun}. */
+  openRun?: (target: RunTarget) => void;
   /** The flyout's menu id, so a row menu's portal does not read as outside it. */
   menuId?: string;
 }
@@ -505,6 +521,7 @@ export function AgentsList({
   store,
   shell,
   open,
+  openRun,
   menuId,
   phone = false,
 }: AgentsListProps) {
@@ -534,33 +551,34 @@ export function AgentsList({
   }, []);
   const at = Math.max(now, snapshot.at);
 
-  if (snapshot.error !== undefined)
-    // One line, as the reference: a small icon, the dim cause, a text Retry;
-    // the whole message in the tooltip.
-    return (
-      <div
-        role="alert"
-        className="flex min-w-0 items-center gap-2 px-3.5 py-1.5 text-[12px] text-muted"
-        data-tip={`Could not load agent sessions: ${snapshot.error}`}
+  // One line, as the reference: a small icon, the dim cause, a text Retry;
+  // the whole message in the tooltip. Observed runs still show under it.
+  const failed = snapshot.error !== undefined && (
+    <div
+      role="alert"
+      className="flex min-w-0 items-center gap-2 px-3.5 py-1.5 text-[12px] text-muted"
+      data-tip={`Could not load agent sessions: ${snapshot.error}`}
+    >
+      <Warning size={12} aria-hidden className="shrink-0 text-error" />
+      <span className="min-w-0 truncate">{snapshot.error}</span>
+      <button
+        type="button"
+        onClick={() => store.retry()}
+        className="h-5 shrink-0 rounded-sm px-1 text-[12px] font-medium text-accent hover:bg-hover hover:text-foreground"
       >
-        <Warning size={12} aria-hidden className="shrink-0 text-error" />
-        <span className="min-w-0 truncate">{snapshot.error}</span>
-        <button
-          type="button"
-          onClick={() => store.retry()}
-          className="h-5 shrink-0 rounded-sm px-1 text-[12px] font-medium text-accent hover:bg-hover hover:text-foreground"
-        >
-          Retry
-        </button>
-      </div>
-    );
+        Retry
+      </button>
+    </div>
+  );
+  if (failed && observed.length === 0) return failed;
   if (!snapshot.loaded && observed.length === 0) return null;
   if (snapshot.groups.length === 0 && observed.length === 0)
     return <p className="px-3.5 py-1.5 text-[12px] text-muted">No agent sessions</p>;
   // Sibling keys keep session controls mounted when a row changes group.
   // Phone groups keep their own surface and never switch to host ordering.
   const groups = withObserved(
-    byHost ? groupByHost(snapshot.rows, labels.host) : snapshot.groups,
+    // A failed stream shows its error line in place of the managed rows, as before.
+    failed ? [] : byHost ? groupByHost(snapshot.rows, labels.host) : snapshot.groups,
     observed,
     byHost
       ? (run) => {
@@ -625,6 +643,7 @@ export function AgentsList({
           run={run}
           shell={shell}
           phone={phone}
+          {...(openRun ? { openRun } : {})}
         />,
       );
     }
@@ -647,11 +666,17 @@ export function AgentsList({
     return rows;
   });
   return phone ? (
-    <>{items}</>
-  ) : (
-    <ul ref={listRef} aria-label="Agent sessions" className="m-0 list-none p-0">
+    <>
+      {failed}
       {items}
-    </ul>
+    </>
+  ) : (
+    <>
+      {failed}
+      <ul ref={listRef} aria-label="Agent sessions" className="m-0 list-none p-0">
+        {items}
+      </ul>
+    </>
   );
 }
 
@@ -679,6 +704,7 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
   // The sheet's dismiss, so a successful open puts an open sheet away.
   const { dismiss } = useFrame();
   const open = useOpenRow(shell, dismiss);
+  const openRun = useOpenRun(shell, dismiss);
 
   const heading = (
     <RegionHead
@@ -721,7 +747,7 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
     <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]">
       {heading}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <AgentsList byHost={byHost} store={store} shell={shell} open={open} />
+        <AgentsList byHost={byHost} store={store} shell={shell} open={open} openRun={openRun} />
       </div>
     </section>
   );

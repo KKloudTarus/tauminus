@@ -15,7 +15,7 @@ import { AgentMark, Offline } from "@/design/icons.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { cliName, statusLabel } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
-import { type ObservedRun, observedDetail, refOf } from "./live-runs.ts";
+import { type ObservedRun, type RunTarget, observedDetail, refOf } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
 
 /**
@@ -37,11 +37,14 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
   rowId,
   shell,
   phone,
+  openRun,
 }: {
   run: ObservedRun;
   rowId: string;
   shell: Workbench;
   phone: boolean;
+  /** Focuses the run's pane and puts the surface away; a plain focus by default. */
+  openRun?: (target: RunTarget) => void;
 }) {
   const descriptionId = useId();
   const subscribeNames = useCallback(
@@ -59,7 +62,7 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
   const { row } = run;
   const cli = cliName(row.cliId);
   const detail = observedDetail(row);
-  const nameParts = [session, `${cli}, found in a terminal`, statusLabel(row)];
+  const nameParts = [session, `${cli}, found in terminal`, statusLabel(row)];
   if (row.stale) nameParts.push("Last known");
   const button = (
     <button
@@ -70,7 +73,11 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
       data-tip={phone ? undefined : detail}
       aria-label={nameParts.join(". ")}
       aria-describedby={descriptionId}
-      onClick={() => activateRun(shell, { kind: "observed", ref: refOf(row) })}
+      onClick={() => {
+        const target: RunTarget = { kind: "observed", ref: refOf(row) };
+        if (openRun) openRun(target);
+        else activateRun(shell, target);
+      }}
       className={cx(
         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
         !phone && "min-h-[42px] items-center rounded-(--tm-row-radius) px-2 leading-[15px]",
