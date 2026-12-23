@@ -22,8 +22,8 @@ use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher,
     SinkClosed, TerminalEvent, TerminalInput,
 };
-use tauminus_app::{LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
-use tauminus_domain::hold::{HeldId, Nonce, Secret};
+use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
+use tauminus_domain::hold::{HeldId, Launch, Nonce, Secret};
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
@@ -140,7 +140,14 @@ impl OutputSink for View {
     }
 
     fn send_screen(&self, _at: u64, snapshot: ScreenSnapshot) -> bool {
-        self.0.lock().unwrap().text.push_str(&snapshot.contents);
+        let mut seen = self.0.lock().unwrap();
+        if let Some(above) = snapshot.above {
+            if above.fresh {
+                seen.text.clear();
+            }
+            seen.text.push_str(&above.rows);
+        }
+        seen.text.push_str(&snapshot.contents);
         true
     }
 
@@ -160,11 +167,21 @@ struct App {
 const KEY: [u8; 32] = [7; 32];
 
 fn launcher(home: &Path, helper: Option<&'static str>, key: [u8; 32]) -> HeldPtyLauncher {
+    launcher_with(home, helper, key, Launch::HISTORY)
+}
+
+fn launcher_with(
+    home: &Path,
+    helper: Option<&'static str>,
+    key: [u8; 32],
+    history: u32,
+) -> HeldPtyLauncher {
     HeldPtyLauncher::new(
         IntegratedPtyLauncher::new(ShellIntegration::new(home.join("integration"))),
         home,
         Arc::new(move || helper.map(PathBuf::from)),
         Arc::new(move || Ok(Secret::from_bytes(key))),
+        Arc::new(move |_| history),
     )
     .unwrap()
 }
@@ -245,6 +262,21 @@ impl App {
         view
     }
 
+    /// Waits for `words` in a view that says what it showed, as the page does:
+    /// the program waits for a view that does not.
+    fn read_until(&self, id: SessionId, view: &View, number: u32, words: &str) -> String {
+        let mut shown = 0;
+        eventually(words, || {
+            let text = view.0.lock().unwrap().text.clone();
+            let new = text.len() - shown;
+            if new > 0 {
+                self.sessions.acknowledge(id, number, new).unwrap();
+                shown = text.len();
+            }
+            text.contains(words).then_some(text)
+        })
+    }
+
     fn write(&self, id: SessionId, words: &str) {
         self.runtime
             .block_on(self.sessions.write(id, words.as_bytes().to_vec()))
@@ -288,6 +320,58 @@ fn the_next_app_goes_on_with_a_shell() {
     let code = eventually("the exit", || view.0.lock().unwrap().exit);
     assert_eq!(code, Exit(Some(3)));
     eventually("nothing left", || second.kept().is_empty().then_some(()));
+}
+
+/// 40,000 lines and 3 MiB: more than the default keeps, in lines and in bytes.
+/// The numbered lines of `view` go up to `last` without a gap or a double.
+/// `whole`: from the first one. It may get more than its holder keeps, as the
+/// holder can still be reading what the program wrote.
+fn shows_the_last(last: usize, whole: bool, view: &View) {
+    let text = eventually("the scrollback", || {
+        let text = view.0.lock().unwrap().text.clone();
+        let lines = text.matches("-abcdefghij").count();
+        (lines > 100 && text.contains("all out")).then_some(text)
+    });
+    let numbers: Vec<usize> = text
+        .match_indices("-abcdefghij")
+        .map(|(at, _)| text[at - 5..at].parse().unwrap())
+        .collect();
+    let first = numbers[0];
+    assert!(
+        numbers.iter().copied().eq(first..=last),
+        "{} lines from {first}",
+        numbers.len()
+    );
+    assert_eq!(first == 1, whole);
+    assert!(numbers.len() > 9_000, "{} lines", numbers.len());
+    assert_eq!(text.contains("earlier lines were not kept"), !whole);
+}
+
+#[test]
+fn the_next_app_shows_as_much_history_as_was_set() {
+    const LINES: usize = 40_000;
+    let script = format!(
+        "awk 'BEGIN {{ for (n = 1; n <= {LINES}; n++) \
+         printf \"n%05d-{}\\n\", n }}'; echo all out; exec sleep 1000",
+        "abcdefghij".repeat(7)
+    );
+    for (history, whole) in [(Launch::HISTORY, false), (Launch::MAX_HISTORY, true)] {
+        let home = Home::new();
+        let app = App::with(launcher_with(&home.0, Some(GUARD), KEY, history));
+        let size = TerminalSize::new(100, 30).unwrap();
+        let (id, view) = app.try_open_at(sh(&script), size).unwrap();
+        app.read_until(id, &view, FIRST_VIEW, "all out");
+        drop((app, view));
+        let app = App::start(&home);
+        app.restore();
+        let view = app.show(id);
+        // The screen comes first, then all of it.
+        shows_the_last(LINES, whole, &view);
+        // A page that loads again has nothing, and gets all of it once more.
+        shows_the_last(LINES, whole, &app.show(id));
+        app.sessions.close(id).unwrap();
+        eventually("nothing left", || app.kept().is_empty().then_some(()));
+    }
 }
 
 #[test]

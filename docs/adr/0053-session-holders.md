@@ -75,6 +75,12 @@ The app says how much output it has shown.
    paints the screen.
 3. Otherwise it sends the scrollback and paints the screen.
 
+The app's own model of a session has no scrollback. It hands these lines to the
+view, and a view that comes later, such as a page that loaded again, has the
+holder send them once more. The user sets how much a new session keeps: 1 MiB
+and 10,000 lines by default, up to eight times that. Where older lines are gone,
+a line in the terminal says how many.
+
 Keys are numbered by each device. The app sends again what the holder did not
 confirm, and the holder drops what it already has.
 

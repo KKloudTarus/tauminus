@@ -630,7 +630,7 @@ pub enum TerminalEvent {
 }
 
 /// Paints a screen the app does not have. Between `Start` and `End` only
-/// `Bytes` and `Resized` come.
+/// `Rows`, `Bytes` and `Resized` come.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repaint {
     /// `fresh`: the bytes make the whole screen and its scrollback. Otherwise
@@ -638,6 +638,8 @@ pub enum Repaint {
     Start {
         fresh: bool,
     },
+    /// Rows that scrolled off the screen: only a view keeps them.
+    Rows(Vec<u8>),
     Bytes(Vec<u8>),
     End,
 }
@@ -736,6 +738,10 @@ pub trait Terminator: Send + Sync + 'static {
     fn renew(&self, _to: Vec<tauminus_domain::hold::Upgrade>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Err("nothing keeps it".to_owned())))
     }
+
+    /// Has its keeper paint the session again from the start, scrollback
+    /// included, for a view that has none of it.
+    fn replay(&self) {}
 
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.

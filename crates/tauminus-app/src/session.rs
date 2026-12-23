@@ -1771,9 +1771,12 @@ impl Pump {
                 self.flush();
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
-                if fresh {
-                    // Everything, the scrollback too.
-                    lock(&self.control.screen).output(b"\x1bc\x1b[3J");
+                lock(&self.control.screen).start_repaint(fresh);
+            }
+            Repaint::Rows(bytes) => {
+                let mut screen = lock(&self.control.screen);
+                for bytes in bytes.chunks(RECENT_OUTPUT) {
+                    screen.paint_row(bytes);
                 }
             }
             Repaint::Bytes(bytes) => {
@@ -1783,8 +1786,9 @@ impl Pump {
                 }
             }
             Repaint::End => {
+                let snapshot = lock(&self.control.screen).end_repaint();
                 // Without a view the next one asks for the picture itself.
-                let _ = self.recover_desktop();
+                let _ = self.show_checkpoint(snapshot);
             }
         }
     }
@@ -1961,7 +1965,15 @@ impl Pump {
     }
 
     fn recover_desktop(&mut self) -> Result<(), SessionError> {
-        let Ok(snapshot) = lock(&self.control.screen).snapshot() else {
+        let snapshot = lock(&self.control.screen).snapshot();
+        self.show_checkpoint(snapshot)
+    }
+
+    fn show_checkpoint(
+        &mut self,
+        snapshot: Result<ScreenSnapshot, SessionError>,
+    ) -> Result<(), SessionError> {
+        let Ok(snapshot) = snapshot else {
             // A local view can explicitly resume with future output after a
             // refused checkpoint. A healthy desktop keeps its pending bytes.
             self.desktop_gapped = false;
@@ -2046,7 +2058,7 @@ impl Pump {
 }
 
 mod screen;
-pub use screen::{ScreenFrame, ScreenSnapshot};
+pub use screen::{ScreenAbove, ScreenFrame, ScreenSnapshot};
 mod shell;
 pub use shell::{ShellMark, ShellState};
 mod view;

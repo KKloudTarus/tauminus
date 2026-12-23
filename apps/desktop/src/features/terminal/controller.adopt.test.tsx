@@ -140,6 +140,13 @@ const mark = (
   folder: string | null = null,
 ): ShellMarkView => ({ data, at, ageMs, folder });
 
+const read = (controller: TerminalController) => ({
+  // Every reading of the marks counts its blocks on.
+  target: { ...controller.copyTarget, id: undefined },
+  folder: controller.folder,
+  jump: controller.canJump,
+});
+
 /** `$ make` ran for two seconds and failed; `$ gi` is being typed. */
 const SHELL_SCREEN = "$ make\r\nno rule\r\n$ gi";
 const SHELL: Partial<ShellStateView> = {
@@ -176,6 +183,35 @@ describe("a terminal that shows a session already running", () => {
     expect(controller.inputEpoch).toBeGreaterThanOrEqual(3);
     // Its size is the session's until a view measures its own.
     expect(sessions.session.resize).not.toHaveBeenCalled();
+  });
+
+  it("keeps the shell's marks when its scrollback comes after its screen", async () => {
+    const above = { rows: `\x18\x1bcolder\r\n${"\n".repeat(SIZE.rows - 1)}\x1b[H`, fresh: true };
+    const first = adopt(new LiveSession(SHELL_SCREEN, SHELL));
+    await painted(first);
+    const recorded: RecordedCommand[] = [];
+    const sessions = new LiveSession(SHELL_SCREEN, SHELL);
+    const controller = adopt(sessions, {
+      beginRecord: () => (entry) => {
+        recorded.push(entry);
+      },
+    });
+    await painted(controller);
+    sessions.events.onScreenSnapshot?.(SIZE, SHELL_SCREEN, [], sessions.at, above);
+    await vi.waitFor(() => expect(screen(controller)[0]).toBe("older"));
+    expect(screen(controller).slice(1)).toEqual(screen(first));
+    expect(read(controller)).toEqual(read(first));
+    // And numbers the next command as the backend does.
+    await print(controller, sessions, "t status");
+    controller.type("\r");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalled());
+    await print(
+      controller,
+      sessions,
+      "\r\n\x1b]133;C\x07clean\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    );
+    await vi.waitFor(() => expect(recorded).toHaveLength(1));
+    expect(recorded[0]).toMatchObject({ command: "git status", mark: { ordinal: 9, exit: 0 } });
   });
 
   it("goes on with live output from the checkpoint, acknowledging only that", async () => {

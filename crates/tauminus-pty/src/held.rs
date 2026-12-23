@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use portable_pty::CommandBuilder;
 use tauminus_app::held::{
-    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, Looks, attach, profile,
+    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HistoryLimit, HolderDial, Looks,
+    attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
 use tauminus_app::ports::{
@@ -100,6 +101,7 @@ pub struct HeldPtyLauncher {
     plain: IntegratedPtyLauncher,
     holders: Holders,
     key: OwnKey,
+    history: HistoryLimit,
     known: Mutex<Option<Secret>>,
     /// This run of the app, as holders know it.
     client: [u8; 16],
@@ -125,6 +127,7 @@ impl HeldPtyLauncher {
         home: &Path,
         helper: HelperPath,
         key: OwnKey,
+        history: HistoryLimit,
     ) -> io::Result<Self> {
         // The helper adds the machine's name except on macOS.
         #[cfg(target_os = "macos")]
@@ -135,6 +138,7 @@ impl HeldPtyLauncher {
             plain,
             holders: Holders { helper, folder },
             key,
+            history,
             known: Mutex::default(),
             client: random()?,
             profile: watch::Sender::new(None),
@@ -189,7 +193,7 @@ impl HeldPtyLauncher {
             folder: self.holders.folder.as_os_str().as_bytes().to_vec(),
             profile: (self.profile.borrow().clone()).unwrap_or_else(|| profile(&Looks::default())),
             full_access: note.full_access,
-            history: Launch::HISTORY,
+            history: (self.history)(None),
             note: serde_json::to_vec(note).map_err(|error| not(error.to_string()))?,
         };
         let process = start(&helper, &launch).map_err(not)?;

@@ -849,3 +849,85 @@ async fn a_telnet_session_is_listed_with_the_host_it_was_opened_from() {
     assert_eq!((listed.len(), listed[0].id), (1, id));
     assert_eq!(listed[0].meta.saved_host(), Some(&host));
 }
+
+const CLEAR: &str = "\x18\x1bc";
+
+/// What a view gets for `rows`: it draws nothing before the last of them.
+fn held(rows: &str) -> String {
+    format!("{CLEAR}\x1b[?2026h{rows}\x1b[?2026l")
+}
+
+/// What the keeper of a session sends to paint it: rows, then the screen.
+async fn repaint(remote: &Remote, fresh: bool, rows: &[&str], screen: &str) {
+    let paint = |paint| remote.events.send(TerminalEvent::Repaint(paint));
+    paint(Repaint::Start { fresh }).await.unwrap();
+    paint(Repaint::Rows(CLEAR.into())).await.unwrap();
+    for row in rows {
+        // In pieces that may end inside a character.
+        for piece in row.as_bytes().chunks(3) {
+            paint(Repaint::Rows(piece.to_vec())).await.unwrap();
+        }
+    }
+    paint(Repaint::Bytes(screen.into())).await.unwrap();
+    paint(Repaint::End).await.unwrap();
+    flushed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_view_gets_the_rows_above_the_screen() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let replays = || remote.replays.load(Ordering::Relaxed);
+    let above = |sink: &RecordingSink| lock(&sink.screens).last().unwrap().above.clone();
+    lock(&h.sessions.sessions)[&id]
+        .control
+        .views_gone
+        .store(FIRST_VIEW, Ordering::Relaxed);
+    repaint(&remote, true, &["m\u{1ed9}t\r\n", "hai\r\n"], "$ ").await;
+
+    // Nobody was there. The first to come needs no second paint, nor does a
+    // page that loads again.
+    for _ in 0..2 {
+        let view = RecordingSink::default();
+        h.sessions.attach_view(id, view.clone()).await.unwrap();
+        let all = above(&view).unwrap();
+        assert_eq!((all.rows, all.fresh), (held("m\u{1ed9}t\r\nhai\r\n"), true));
+        assert_eq!((lock(&view.screens).len(), replays()), (1, 0));
+    }
+
+    // With newer output those rows are not all: they are asked for.
+    output(&remote, b"ba").await;
+    flushed().await;
+    let view = RecordingSink::default();
+    h.sessions.attach_view(id, view.clone()).await.unwrap();
+    assert_eq!((above(&view), replays()), (None, 1));
+    repaint(&remote, true, &["ba\r\n"], "$ ").await;
+    assert_eq!(above(&view).unwrap().rows, held("ba\r\n"));
+
+    // After a loss the view has the rest, and a later one does not.
+    repaint(&remote, false, &["b\u{1ed1}n\r\n"], "$ ").await;
+    let more = above(&view).unwrap();
+    assert!(!more.fresh && more.rows.starts_with(&held("b\u{1ed1}n\r\n")));
+    assert_eq!(replays(), 1);
+    let view = RecordingSink::default();
+    h.sessions.attach_view(id, view.clone()).await.unwrap();
+    assert_eq!((above(&view), replays()), (None, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ended_while_away_still_has_its_rows() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    repaint(&remote, true, &["one\r\n"], "last words").await;
+    remote
+        .events
+        .send(TerminalEvent::Exited { code: Some(3) })
+        .await
+        .unwrap();
+    flushed().await;
+    let view = RecordingSink::default();
+    let attached = h.sessions.attach_view(id, view.clone()).await.unwrap();
+    assert_eq!(attached.end.unwrap().code, Some(3));
+    let screens = lock(&view.screens);
+    assert_eq!(screens[0].above.as_ref().unwrap().rows, held("one\r\n"));
+}

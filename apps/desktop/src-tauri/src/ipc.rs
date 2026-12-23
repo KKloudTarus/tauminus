@@ -69,6 +69,10 @@ impl IpcResponse for TerminalFrame {
                 "at": at,
                 "size": {"cols": snapshot.size.cols(), "rows": snapshot.size.rows()},
                 "utf8Prefix": snapshot.utf8_prefix,
+                "above": snapshot.above.map(|above| serde_json::json!({
+                    "rows": above.rows,
+                    "fresh": above.fresh,
+                })),
             })
             .body(),
             Self::Answered => Ok(InvokeResponseBody::Json(r#"{"answered":true}"#.into())),
@@ -81,7 +85,7 @@ impl IpcResponse for TerminalFrame {
 impl Type for TerminalFrame {
     fn definition(_: &mut specta::Types) -> DataType {
         DataType::Reference(specta_typescript::define(
-            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[] }",
+            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean } | null }",
         ))
     }
 }

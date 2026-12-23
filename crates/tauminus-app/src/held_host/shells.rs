@@ -24,8 +24,8 @@ use super::{HostDial, HostHolders, HostWay, Reached};
 use crate::SessionManager;
 use crate::agents::AgentSessions;
 use crate::held::{
-    DialError, Dialled, HeldError, HeldSession, HolderDial, Looks, attach_later, attach_under,
-    numbers, profile,
+    DialError, Dialled, HeldError, HeldSession, HistoryLimit, HolderDial, Looks, attach_later,
+    attach_under, numbers, profile,
 };
 use crate::ports::{
     AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
@@ -180,6 +180,7 @@ struct Shared {
     store: Arc<dyn HostSessionStore>,
     secret: SessionSecret,
     nonce: NewNonce,
+    history: HistoryLimit,
     client: [u8; 16],
     /// `None` until the page said its colours.
     profile: watch::Sender<Option<Profile>>,
@@ -296,6 +297,7 @@ impl HostShells {
         store: Arc<dyn HostSessionStore>,
         secret: SessionSecret,
         nonce: NewNonce,
+        history: HistoryLimit,
     ) -> io::Result<Self> {
         let mut client = [0; 16];
         client.copy_from_slice(&nonce()?[..16]);
@@ -304,6 +306,7 @@ impl HostShells {
             store,
             secret,
             nonce,
+            history,
             client,
             profile: watch::Sender::new(None),
             known: Mutex::default(),
@@ -431,6 +434,7 @@ impl HostShells {
         launch.secret = session.secret.clone();
         launch.size = size;
         launch.full_access = note.full_access;
+        launch.history = (self.0.history)(Some(&host.id));
         launch.note = serde_json::to_vec(note).map_err(|error| plain(error.to_string()))?;
         let looks = self.0.profile.borrow().clone();
         launch.profile = looks.unwrap_or_else(|| profile(&Looks::default()));

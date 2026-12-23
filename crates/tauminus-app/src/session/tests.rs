@@ -19,6 +19,7 @@ struct Remote {
     input: mpsc::Receiver<TerminalInput>,
     terminated: Arc<AtomicUsize>,
     killed: Arc<AtomicUsize>,
+    replays: Arc<AtomicUsize>,
 }
 
 impl Remote {
@@ -45,9 +46,11 @@ impl Remote {
     }
 }
 
+#[derive(Default)]
 struct CountingTerminator {
     terminated: Arc<AtomicUsize>,
     killed: Arc<AtomicUsize>,
+    replays: Arc<AtomicUsize>,
 }
 
 impl Terminator for CountingTerminator {
@@ -57,6 +60,10 @@ impl Terminator for CountingTerminator {
 
     fn kill(&self) {
         self.killed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn replay(&self) {
+        self.replays.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -103,16 +110,22 @@ impl PtyLauncher for FakeLauncher {
         let (input_tx, input_rx) = mpsc::channel(64);
         let terminated = Arc::new(AtomicUsize::new(0));
         let killed = Arc::new(AtomicUsize::new(0));
+        let replays = Arc::new(AtomicUsize::new(0));
         lock(&self.remotes).push_back(Remote {
             events: events_tx,
             input: input_rx,
             terminated: Arc::clone(&terminated),
             killed: Arc::clone(&killed),
+            replays: Arc::clone(&replays),
         });
         Ok(TerminalStream {
             input: input_tx,
             events: events_rx,
-            terminator: Box::new(CountingTerminator { terminated, killed }),
+            terminator: Box::new(CountingTerminator {
+                terminated,
+                killed,
+                replays,
+            }),
         })
     }
 }
@@ -1947,10 +1960,7 @@ async fn a_made_tap_hears_the_first_byte() {
         TerminalStream {
             input,
             events,
-            terminator: Box::new(CountingTerminator {
-                terminated: Arc::default(),
-                killed: Arc::default(),
-            }),
+            terminator: Box::new(CountingTerminator::default()),
         },
         h.sink.clone(),
         SessionMeta::local(),
@@ -2244,10 +2254,7 @@ mod transfers {
             TerminalStream {
                 input: input_tx,
                 events,
-                terminator: Box::new(CountingTerminator {
-                    terminated: Arc::default(),
-                    killed: Arc::default(),
-                }),
+                terminator: Box::new(CountingTerminator::default()),
             },
             sink.clone(),
             SessionMeta {
@@ -3919,12 +3926,14 @@ fn open_agent(h: &Harness) -> (SessionId, Remote) {
     let (input_tx, input) = mpsc::channel(64);
     let terminated = Arc::new(AtomicUsize::new(0));
     let killed = Arc::new(AtomicUsize::new(0));
+    let replays = Arc::new(AtomicUsize::new(0));
     let stream = TerminalStream {
         input: input_tx,
         events,
         terminator: Box::new(CountingTerminator {
             terminated: Arc::clone(&terminated),
             killed: Arc::clone(&killed),
+            replays: Arc::clone(&replays),
         }),
     };
     let id = h.sessions.attach(
@@ -3943,6 +3952,7 @@ fn open_agent(h: &Harness) -> (SessionId, Remote) {
             input,
             terminated,
             killed,
+            replays,
         },
     )
 }

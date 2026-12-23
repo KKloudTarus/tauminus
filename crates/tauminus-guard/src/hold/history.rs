@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-/// Lines kept, whatever their length.
+/// Lines kept for each [`BYTES`] of the limit, whatever their length.
 pub(super) const LINES: usize = 10_000;
 /// Bytes kept, unless a setting raises it.
 pub(super) const BYTES: usize = 1024 * 1024;
@@ -54,6 +54,11 @@ pub(super) struct History {
     added: u64,
     /// The `left` of the newest line this forgot.
     forgot: Option<u64>,
+}
+
+/// The most lines a history of `limit` bytes has.
+fn most_lines(limit: usize) -> usize {
+    LINES * limit.div_ceil(BYTES).max(1)
 }
 
 impl History {
@@ -105,7 +110,7 @@ impl History {
         let whole = rest.is_empty()
             && total == text.len()
             && text.len() <= state.limit
-            && lines.len() <= LINES
+            && lines.len() <= most_lines(state.limit)
             && lines.len() as u64 <= state.added;
         whole.then(|| Self {
             text: text.into(),
@@ -136,7 +141,8 @@ impl History {
             self.forget_all(left);
             return;
         }
-        while self.lines.len() >= LINES || self.text.len() + line.len() > self.limit {
+        let most = most_lines(self.limit);
+        while self.lines.len() >= most || self.text.len() + line.len() > self.limit {
             let Some(old) = self.lines.pop_front() else {
                 break;
             };
@@ -149,7 +155,7 @@ impl History {
             self.text.reserve_exact(target - self.text.len());
         }
         if self.lines.len() == self.lines.capacity() {
-            let target = (2 * self.lines.len()).clamp(16, LINES);
+            let target = (2 * self.lines.len()).clamp(16, most);
             self.lines.reserve_exact(target - self.lines.len());
         }
         self.text.extend(line.as_bytes());
@@ -185,7 +191,7 @@ impl History {
     /// The lines from number `from`, until `max` bytes of text are full.
     /// A caller that asks for a forgotten line starts at the oldest.
     pub(super) fn read(&self, from: u64, max: usize) -> Vec<Kept> {
-        #[expect(clippy::cast_possible_truncation, reason = "at most LINES")]
+        #[expect(clippy::cast_possible_truncation, reason = "at most `most_lines`")]
         let skip = from.saturating_sub(self.start()) as usize;
         let mut at: usize = self.lines.iter().take(skip).map(|l| l.len as usize).sum();
         let mut out = Vec::new();
@@ -289,5 +295,17 @@ mod tests {
             history.push("", false, false, n);
         }
         assert_eq!(history.start(), 5);
+    }
+
+    #[test]
+    fn a_higher_limit_keeps_more_short_lines_also_in_the_next_release() {
+        let mut history = History::new(3 * BYTES);
+        for n in 0..3 * LINES as u64 + 5 {
+            history.push("", false, false, n);
+        }
+        assert_eq!(history.start(), 5);
+        let (state, text, lines) = history.save();
+        let next = History::load(&state, text, &lines).unwrap();
+        assert_eq!((next.start(), next.end()), (5, 3 * LINES as u64 + 5));
     }
 }

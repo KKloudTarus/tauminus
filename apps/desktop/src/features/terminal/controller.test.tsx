@@ -131,6 +131,20 @@ afterEach(() => {
   }
 });
 
+async function openWithLines() {
+  const { sessions, controller } = setup();
+  await mount(controller);
+  sessions.resolveOpen();
+  await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+  const lines = () => {
+    const { normal } = controller.terminal.buffer;
+    return Array.from({ length: normal.length }, (_, row) =>
+      normal.getLine(row)?.translateToString(true),
+    );
+  };
+  return { events: sessions.events, controller, lines };
+}
+
 describe("TerminalController with TerminalView", () => {
   it("keeps a watching terminal read-only until the host confirms Take control", async () => {
     const { sessions, controller } = setup();
@@ -431,6 +445,37 @@ describe("TerminalController with TerminalView", () => {
       expect(controller.terminal.buffer.active.cursorX).toBe(5);
     },
   );
+
+  describe("the scrollback of a session that was kept", () => {
+    const grid = { cols: 24, rows: 3 };
+    const settle = "\n".repeat(grid.rows - 1);
+
+    it("is what the keeper has when the app starts again", async () => {
+      const { events, controller, lines } = await openWithLines();
+      events.onScreenSnapshot?.(grid, "$ ", []);
+      await expect.poll(lines).toEqual(["$ ", "", ""]);
+      const rows = `\x18\x1bcone\r\ntwo\r\n${settle}`;
+      events.onScreenSnapshot?.(grid, "\x1b[1;1Hthree\r\n$ ", [], 9, { rows, fresh: true });
+      events.onOutput(new TextEncoder().encode("ls"));
+      await expect.poll(lines).toEqual(["one", "two", "three", "$ ls", ""]);
+      expect(controller.terminal.buffer.active.baseY).toBe(2);
+    });
+
+    it("stays, with the lines that were missed, after a network loss", async () => {
+      const { events, controller, lines } = await openWithLines();
+      events.onOutput(new TextEncoder().encode("a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[?2004hvim"));
+      await expect.poll(() => controller.terminal.buffer.active.type).toBe("alternate");
+      // The rows of two that came before the first was painted.
+      const start = "\x18\x1b[?1049l\x1b[!p\x1b[H\x1b[2J";
+      const more = (text: string) => ({ rows: `${start}${text}\r\n${settle}`, fresh: false });
+      const screen = "\x1b[1;1H$ ";
+      events.onScreenSnapshot?.(grid, screen, [], 20, more("e"));
+      events.onScreenSnapshot?.(grid, screen, [], 30, more("f"));
+      events.onScreenSnapshot?.(grid, screen, [], 40, more("g"));
+      await expect.poll(lines).toEqual(["a", "e", "f", "g", "$ ", "", ""]);
+      expect(controller.terminal.buffer.active.type).toBe("normal");
+    });
+  });
 
   it("discards a checkpoint scalar when a replacement screen or session starts", async () => {
     const { sessions, controller } = setup({ spec: { kind: "telnet", hostId: "a", label: "a" } });

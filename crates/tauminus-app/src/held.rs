@@ -51,6 +51,10 @@ const UNWRITTEN: usize = INPUT_QUEUE / 2;
 /// How long a holder may take to become another release and be shown again.
 const RENEWAL: Duration = Duration::from_secs(30);
 
+/// Bytes of scrollback a new session keeps for the app's next start: on a
+/// saved host, or `None` for this computer.
+pub type HistoryLimit = Arc<dyn Fn(Option<&tauminus_domain::HostId>) -> u32 + Send + Sync>;
+
 /// The three numbers of a release.
 pub(crate) fn numbers(version: &str) -> Option<[u32; 3]> {
     let mut parts = version.split('.').map(|part| part.parse().ok());
@@ -336,6 +340,8 @@ struct Ends {
     /// The release of the holder, where it can become another one.
     release: watch::Sender<Option<String>>,
     renewals: mpsc::Receiver<Renewal>,
+    /// Counts the views that lack the scrollback.
+    replays: watch::Receiver<u64>,
     /// The session was told that its holder cannot be reached.
     away: bool,
 }
@@ -420,6 +426,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (program, pid) = watch::channel(0);
     let (release, now) = watch::channel(None);
     let (renew, renewals) = mpsc::channel(1);
+    let (replay, replays) = watch::channel(0);
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
@@ -430,6 +437,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             dial,
             release: now,
             renew,
+            replay,
         }),
     };
     let ends = Ends {
@@ -439,6 +447,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         program,
         release,
         renewals,
+        replays,
         away: false,
     };
     (stream, ends)
@@ -466,6 +475,7 @@ struct HeldTerminator {
     dial: Arc<dyn HolderDial>,
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
+    replay: watch::Sender<u64>,
 }
 
 impl Terminator for HeldTerminator {
@@ -483,6 +493,10 @@ impl Terminator for HeldTerminator {
             0 => Foreground::Idle,
             pid => self.dial.foreground(pid),
         }
+    }
+
+    fn replay(&self) {
+        self.replay.send_modify(|views| *views += 1);
     }
 
     fn keeper(&self) -> Option<String> {
@@ -680,6 +694,9 @@ struct Driver {
     live_from: u64,
     /// What the user asked for and was not told about yet.
     renewal: Option<Renewal>,
+    /// The last frame of rows ended in the middle of one. `None` before the
+    /// first, which only clears the terminal.
+    row_open: Option<bool>,
 }
 
 /// What a wait ended with.
@@ -688,6 +705,7 @@ enum Turn {
     Input(Option<TerminalInput>),
     Profile(Option<Profile>),
     Renew(Renewal),
+    Replay,
     /// The session took an event.
     Given,
     Moved(bool),
@@ -697,6 +715,8 @@ enum Turn {
 enum Stop {
     /// Connect again. As the last word: it does not answer any more.
     Broken,
+    /// Connect again, for all there is.
+    Replay,
     /// The user ended it, and its holder will be told when it can be reached.
     Later,
     /// Nobody listens to the stream any more. The program goes on.
@@ -730,7 +750,10 @@ impl Driver {
             replaying: false,
             live_from: 0,
             renewal: None,
+            row_open: None,
         };
+        // It is painted from the start now, for whoever asked.
+        driver.ends.replays.borrow_and_update();
         driver.back();
         driver.begin(attached);
         driver
@@ -742,6 +765,7 @@ impl Driver {
         self.ends.program.send_replace(attached.pid);
         let release = self.link.renews.then(|| self.link.release.clone());
         self.ends.release.send_replace(release);
+        self.row_open = None;
         self.replaying = match attached.resume {
             Resume::Exact => {
                 // A session just started has nothing before it.
@@ -794,6 +818,10 @@ impl Driver {
         loop {
             let began = Instant::now();
             let last = match self.serve().await {
+                Stop::Replay => match self.reconnect().await {
+                    Ok(()) => continue,
+                    Err(stop) => stop,
+                },
                 Stop::Broken => {
                     // A link that breaks before it carries the screen would
                     // otherwise start over at once, for ever.
@@ -813,7 +841,7 @@ impl Driver {
             };
             match last {
                 Stop::Exited(exit) => self.finish(exit).await,
-                Stop::Gone | Stop::Broken | Stop::Later => {
+                Stop::Gone | Stop::Broken | Stop::Replay | Stop::Later => {
                     self.ends.leave(&*self.dial, self.waiting, &last).await;
                 }
                 Stop::Left => debug!(id = %self.session.id, "left a kept session running"),
@@ -881,6 +909,8 @@ impl Driver {
                 input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
                 Some(renewal) = self.ends.renewals.recv(), if self.renewal.is_none() => Turn::Renew(renewal),
+                // An update ends with a new connection of its own.
+                Ok(()) = self.ends.replays.changed(), if self.renewal.is_none() && !killed => Turn::Replay,
                 place = self.ends.events.reserve(), if !self.waiting.is_empty() => {
                     let Ok(place) = place else {
                         if self.ends.ended() {
@@ -906,6 +936,10 @@ impl Driver {
                 Turn::Renew(renewal) => {
                     self.renewal = Some(renewal);
                     self.ask_to_renew("no release is known");
+                }
+                Turn::Replay => {
+                    self.ends.replays.mark_changed();
+                    return Stop::Replay;
                 }
                 Turn::Given => self.acknowledge(),
                 Turn::Moved(true) => {}
@@ -968,9 +1002,20 @@ impl Driver {
                 self.offset = Some(end);
             }
             Frame::Resized { size, .. } => self.resized(size),
-            Frame::History { bytes, .. } => {
+            Frame::History { bytes, skipped, .. } => {
                 self.bulk += bytes.len() as u64;
-                self.repaint(Repaint::Bytes(bytes));
+                if skipped > 0 {
+                    let end = if self.row_open == Some(true) {
+                        "\r\n"
+                    } else {
+                        ""
+                    };
+                    let say =
+                        format!("{end}\x1b[0;2m{skipped} earlier lines were not kept\x1b[0m\r\n");
+                    self.repaint(Repaint::Rows(say.into_bytes()));
+                }
+                self.row_open = Some(self.row_open.is_some() && !bytes.ends_with(b"\n"));
+                self.repaint(Repaint::Rows(bytes));
             }
             Frame::Snapshot {
                 last,
@@ -1075,7 +1120,9 @@ impl Driver {
     /// Connects again after a break, and goes on where the output stopped.
     async fn reconnect(&mut self) -> Result<(), Stop> {
         // What the session was not given yet stays in order before the rest.
-        let resume = self.offset.filter(|_| !self.replaying);
+        let all = self.replaying || self.ends.replays.has_changed().unwrap_or(false);
+        self.ends.replays.mark_unchanged();
+        let resume = self.offset.filter(|_| !all);
         let (link, attached) = connect(
             &*self.dial,
             &self.session,

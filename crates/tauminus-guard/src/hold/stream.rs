@@ -12,7 +12,6 @@ use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Frame, MAX_CHUNK, MIN_WINDOW, Profile, RING, Resume, WINDOW};
 
 use super::carry::Parts;
-use super::history;
 use super::model::{Model, ModelState, Saved};
 use super::pace::Pace;
 use super::ring::{Next, Position, Ring, RingState};
@@ -23,9 +22,6 @@ pub(super) const READ: usize = 64 * 1024;
 const SLICE: usize = 4 * 1024;
 /// How long a client may leave the program waiting without showing more.
 pub(super) const STALL: Duration = Duration::from_secs(2);
-/// Scrollback sent to one client in one go, before it skips to the newest.
-const BULK: u64 = 2 * history::BYTES as u64;
-
 // A client that takes its whole window never falls out of the ring while the
 // program waits for it.
 const _: () = assert!(RING >= WINDOW as usize + 2 * READ);
@@ -229,6 +225,12 @@ impl Output {
         self.replace(self.size);
     }
 
+    /// Scrollback sent to one client in one go, before it skips to the newest:
+    /// all there is, and as much that comes meanwhile.
+    fn bulk(&self) -> u64 {
+        2 * self.history as u64
+    }
+
     /// The program ended: only its last screen and lines are still needed.
     /// Nothing happens before the model has all of it.
     pub(super) fn retire(&mut self) {
@@ -286,7 +288,7 @@ impl Rows {
         if self.at == self.bytes.len() && !self.done {
             self.at = 0;
             let end = output.model.rows_end();
-            if self.next < end && self.sent < BULK {
+            if self.next < end && self.sent < output.bulk() {
                 let rows = output.model.rows(self.next, self.open, max);
                 (self.next, self.open, self.wrote) = (rows.next, rows.open, true);
                 self.skipped += rows.skipped;
@@ -669,6 +671,7 @@ pub(super) enum Sent {
 mod tests {
     use std::collections::VecDeque;
 
+    use super::super::history;
     use super::super::testing::{Random, User, blank, size};
     use super::*;
 
@@ -999,6 +1002,28 @@ mod tests {
     }
 
     #[test]
+    fn a_long_history_is_shown_whole() {
+        let now = Instant::now();
+        let mut output = Output::new(size(80, 24), Profile::default(), 8 * history::BYTES);
+        let line = format!("{}\r\n", "x".repeat(78));
+        for _ in 0..70_000 {
+            output.push(line.as_bytes());
+            if !output.has_room() {
+                drain(&mut output);
+            }
+        }
+        drain(&mut output);
+        let mut client = Client::new(User(blank(80, 24)), None, false, now);
+        while !client.painted {
+            client.send(&output, now);
+            client.take();
+            client.acknowledge(now);
+        }
+        assert_eq!(client.skipped, 0);
+        assert!(client.bulk > 5 * history::BYTES as u64);
+    }
+
+    #[test]
     fn a_reader_much_slower_than_the_program_skips_lines_and_ends() {
         let now = Instant::now();
         let mut output = output(80, 24);
@@ -1020,7 +1045,7 @@ mod tests {
             assert!(rounds < 1000, "never ends");
         }
         assert!(client.skipped > 0);
-        assert!(client.bulk < 2 * BULK);
+        assert!(client.bulk < 2 * output.bulk());
     }
 
     #[test]

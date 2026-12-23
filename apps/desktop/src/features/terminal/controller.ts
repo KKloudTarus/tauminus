@@ -37,7 +37,7 @@ import {
   type TerminalSession,
   type TerminalLooks,
 } from "@/ipc/index.ts";
-import type { AttachedState, SessionEvents, ShellStateView } from "@/ipc/sessions.ts";
+import type { AttachedState, ScreenAbove, SessionEvents, ShellStateView } from "@/ipc/sessions.ts";
 
 import { ACK_THRESHOLD_BYTES, AckBatcher } from "./ack-batcher.ts";
 import {
@@ -450,6 +450,15 @@ function plainModes(terminal: Terminal): string {
   return `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l`;
 }
 
+/** The rows for a checkpoint that takes the place of `last`, painted or not. */
+function joinAbove(
+  last: { above: ScreenAbove | undefined; writing: boolean } | undefined,
+  next: ScreenAbove | undefined,
+): ScreenAbove | undefined {
+  if (!next || next.fresh || !last?.above || last.writing) return next;
+  return { fresh: last.above.fresh, rows: last.above.rows + next.rows };
+}
+
 export class TerminalController {
   readonly terminal: Terminal;
   /** Set only on the quiet pane while the terminal benchmark measures a probe. */
@@ -595,6 +604,9 @@ export class TerminalController {
     | {
         size: GridSize;
         contents: string;
+        /** Scrollback that comes before it. */
+        above: ScreenAbove | undefined;
+        writing: boolean;
         prefix: Uint8Array;
         /** Output the checkpoint includes: the session's bytes up to here. */
         at: number;
@@ -613,6 +625,8 @@ export class TerminalController {
    * leave: xterm marks no line of a screen that is not shown.
    */
   #lateMarks: { shell: ShellStateView; placed: boolean } | undefined;
+  /** What this view started from, and the last command number then. */
+  #startedFrom: { state: AttachedState; ordinal: number } | undefined;
   /** The session that ended here. The backend keeps its screen until this closes it. */
   #ended: TerminalSession | undefined;
   /** The offset after the last output received, in all the session printed. */
@@ -3073,7 +3087,13 @@ export class TerminalController {
     }
   }
 
-  #receiveCheckpoint(size: GridSize, contents: string, prefix: number[], at: number): void {
+  #receiveCheckpoint(
+    size: GridSize,
+    contents: string,
+    prefix: number[],
+    at: number,
+    above?: ScreenAbove,
+  ): void {
     this.#checkpointUnavailable = false;
     this.#lastPhysicalGrid = size;
     // A newly attached view receives its checkpoint before its first live byte.
@@ -3082,6 +3102,8 @@ export class TerminalController {
     this.#screenReplay = {
       size,
       contents,
+      above: joinAbove(this.#screenReplay, above),
+      writing: false,
       prefix: Uint8Array.from(prefix),
       at,
       following: [],
@@ -3094,12 +3116,23 @@ export class TerminalController {
     const replay = this.#screenReplay;
     if (!replay || this.#checkpointWriting || this.#outputEpochs.length) return;
     this.#checkpointWriting = true;
-    // The marks before it are on lines the checkpoint replaces. The shell's
-    // own say where they are now, if they came with it.
-    for (const { data } of this.#lateMarks?.shell.marks ?? []) this.#outputCounter.handle(data);
+    replay.writing = true;
+    const started = this.#startedFrom;
+    this.#startedFrom = undefined;
+    if (replay.above?.fresh && started?.ordinal === this.#outputCounter.ordinal) {
+      // The first screen once more, now with its scrollback: its marks too.
+      this.#outputCounter = new MarkCounter(started.state.shell.numbered);
+      this.#directoryReportsAllowed = true;
+      this.#attached ??= started.state;
+    } else {
+      // The marks before it are on lines the checkpoint replaces. The shell's
+      // own say where they are now, if they came with it.
+      for (const { data } of this.#lateMarks?.shell.marks ?? []) this.#outputCounter.handle(data);
+    }
     this.#lateMarks = undefined;
     this.#forgetBlocks();
-    this.terminal.reset();
+    // Rows that go on from what is here leave the scrollback as it is.
+    if (replay.above?.fresh !== false) this.terminal.reset();
     this.terminal.resize(replay.size.cols, replay.size.rows);
     this.#watchSize = replay.size;
     this.#orderedGrid = true;
@@ -3107,6 +3140,7 @@ export class TerminalController {
     // an escape sequence restored by this checkpoint.
     this.#lastSubmittedEpoch = this.#openEpoch;
     this.terminal.write(Uint8Array.of(0x18));
+    if (replay.above) this.terminal.write(replay.above.rows);
     this.terminal.write(replay.contents, () => {
       this.#checkpointWriting = false;
       if (this.#disposed) return;
@@ -3161,6 +3195,7 @@ export class TerminalController {
     if (!attached) return;
     this.#lateMarks = { shell: attached.shell, placed: replay.at === attached.at };
     if (this.terminal.buffer.active.type === "normal") this.#readLateMarks();
+    this.#startedFrom = { state: attached, ordinal: this.#outputCounter.ordinal };
   }
 
   /** What the session said before this view came, apart from its screen. */
@@ -4068,10 +4103,10 @@ export class TerminalController {
         onAttached: (state) => {
           if (current()) this.#receiveAttached(state);
         },
-        onScreenSnapshot: (size, contents, prefix, at) => {
+        onScreenSnapshot: (size, contents, prefix, at, above) => {
           if (!current() || ended) return;
           if (at !== undefined) this.#receivedEnd = at;
-          this.#receiveCheckpoint(size, contents, prefix, this.#receivedEnd);
+          this.#receiveCheckpoint(size, contents, prefix, this.#receivedEnd, above);
         },
         onGrid: (size) => {
           if (!current() || ended) return;

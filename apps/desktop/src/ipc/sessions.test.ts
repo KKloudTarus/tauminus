@@ -94,7 +94,7 @@ it("delivers committed grids on the same channel as the surrounding terminal byt
   channel.onmessage(size);
   channel.onmessage(outputFrame(0, "C"));
   channel.onmessage({ screenGap: true });
-  channel.onmessage({ screenSnapshot: "checkpoint", at: 3, size, utf8Prefix: [0xe2] });
+  channel.onmessage({ screenSnapshot: "checkpoint", at: 3, size, utf8Prefix: [0xe2], above: null });
   expect(frames).toEqual([
     size,
     "A",
@@ -146,7 +146,13 @@ describe("a session that runs already", () => {
     let answer: (() => void) | undefined;
     commands.sessionAttach.mockImplementationOnce((id, output, exit) => {
       expect(id).toBe(ID);
-      output.onmessage({ screenSnapshot: "$ ", at: attached.at, size, utf8Prefix: [] });
+      output.onmessage({
+        screenSnapshot: "$ ",
+        at: attached.at,
+        size,
+        utf8Prefix: [],
+        above: null,
+      });
       output.onmessage(outputFrame(attached.at, "ls"));
       exit.onmessage({ exitCode: 3, lost: false, outputBytes: 2, checkpoints: 1 });
       return new Promise((resolve) => {
@@ -181,7 +187,7 @@ describe("a session that runs already", () => {
     const { heard, events } = listener();
     await tauriSessions.attach!(ID, events);
     expect(heard).toEqual([size, ["attached", attached.at, 7, "vim"]]);
-    output!({ screenSnapshot: "last", at: attached.at, size, utf8Prefix: [] });
+    output!({ screenSnapshot: "last", at: attached.at, size, utf8Prefix: [], above: null });
     expect(heard.slice(2)).toEqual([
       [size, "last", [], attached.at],
       ["exit", 1, false, 0],
@@ -220,7 +226,7 @@ describe("a session that runs already", () => {
 
   it("is not found once it ended, and starts nothing in its place", async () => {
     commands.sessionAttach.mockImplementationOnce(async (_id, output) => {
-      output.onmessage({ screenSnapshot: "$ ", at: 0, size, utf8Prefix: [] });
+      output.onmessage({ screenSnapshot: "$ ", at: 0, size, utf8Prefix: [], above: null });
       return { status: "error", error: { code: "not_found", message: "no such session" } };
     });
     const opens = shells.length;

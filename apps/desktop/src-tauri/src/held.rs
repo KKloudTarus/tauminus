@@ -9,13 +9,14 @@ use std::sync::{Arc, OnceLock};
 
 use tauminus_app::agents::AgentSessions;
 use tauminus_app::guard_broker::{HelperSource as _, Target};
-use tauminus_app::held::{Looks, Renewed, is_older, renew_older};
+use tauminus_app::held::{HistoryLimit, Looks, Renewed, is_older, renew_older};
 use tauminus_app::held_host::{HostShells, NoHelper};
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager, SessionSummary};
 use tauminus_domain::HostId;
 use tauminus_domain::agent_journal::HELPER_VERSION;
-use tauminus_domain::hold::{Rgb, Secret, Upgrade};
+use tauminus_domain::hold::{Launch, Rgb, Secret, Upgrade};
+use tauminus_domain::settings::Value;
 use tauminus_pty::{IntegratedPtyLauncher, NativeShellFinder, ShellIntegration};
 use tokio::sync::watch;
 
@@ -352,6 +353,7 @@ pub(crate) fn keep_on_hosts<R: tauri::Runtime>(
         Arc::new(tauminus_store::HostSessionFiles::new(folder)),
         Arc::new(move |id| Ok(key()?.of_session(id))),
         Arc::new(|| Ok(rand::random())),
+        history_limit(app),
     );
     match shells {
         Ok(shells) => {
@@ -360,6 +362,35 @@ pub(crate) fn keep_on_hosts<R: tauri::Runtime>(
             let _ = kept.hosts.set(shells);
         }
         Err(error) => tracing::warn!(%error, "terminals on hosts end with the app"),
+    }
+}
+
+/// What the settings say when a terminal starts.
+fn history_limit<R: tauri::Runtime>(app: &tauri::App<R>) -> HistoryLimit {
+    use tauri::Manager as _;
+    let app = app.handle().clone();
+    Arc::new(move |host| {
+        let settings = app.try_state::<crate::settings::Settings>();
+        let set = settings.and_then(|settings| {
+            let book = settings.book().ok()?;
+            Some(book.get(HISTORY_SETTING, host).ok()?.0)
+        });
+        history_bytes(set.as_ref())
+    })
+}
+
+const HISTORY_SETTING: &str = "terminal.keptHistoryMiB";
+
+/// The default for settings that cannot be read.
+fn history_bytes(set: Option<&Value>) -> u32 {
+    match set {
+        Some(Value::Int(mib)) => u32::try_from(*mib)
+            .ok()
+            .and_then(|mib| mib.checked_mul(1024 * 1024))
+            .map_or(Launch::HISTORY, |bytes| {
+                bytes.clamp(Launch::HISTORY, Launch::MAX_HISTORY)
+            }),
+        _ => Launch::HISTORY,
     }
 }
 
@@ -390,6 +421,7 @@ fn launchers<R: tauri::Runtime>(
         home,
         Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder)),
         key,
+        history_limit(app),
     );
     match held {
         Ok(held) => {
@@ -506,6 +538,29 @@ mod tests {
         assert_eq!(release(&hash).unwrap().sha256[..3], [0, 255, 0]);
         assert_eq!(release("00ff"), None);
         assert_eq!(release(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn the_history_setting_is_what_a_holder_may_keep() {
+        use tauminus_domain::hold::Launch;
+        use tauminus_domain::settings::{DefaultValue, Kind, Registry, Value};
+        let registry = Registry::builtin();
+        let def = registry.get(super::HISTORY_SETTING).unwrap();
+        let bytes = |mib| super::history_bytes(Some(&Value::Int(mib)));
+        let Kind::Int { min, max } = def.kind else {
+            panic!("a number of MiB");
+        };
+        assert_eq!(def.default, DefaultValue::Int(1));
+        assert_eq!(
+            (bytes(min), bytes(max)),
+            (Launch::HISTORY, Launch::MAX_HISTORY)
+        );
+        assert_eq!(bytes(3), 3 << 20);
+        assert_eq!(super::history_bytes(None), Launch::HISTORY);
+        assert_eq!(
+            (bytes(-1), bytes(i64::MAX)),
+            (Launch::HISTORY, Launch::HISTORY)
+        );
     }
 
     #[test]

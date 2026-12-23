@@ -199,7 +199,7 @@ impl EndedSessions {
         }
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
-        let drawn = match ended.screen.snapshot() {
+        let drawn = match ended.screen.snapshot_with_above() {
             Ok(snapshot) => view.sink.send_screen(ended.at, snapshot),
             // Too much for the model to draw. How it ended still counts.
             Err(_) => true,
@@ -393,9 +393,10 @@ impl Pump {
         // The model has every byte received, a batch not yet sent included.
         // With no view the batch goes to the taps alone, once.
         self.flush();
-        let (size, snapshot, shell) = {
+        let (size, snapshot, shell, lacks_rows) = {
             let mut screen = lock(&self.control.screen);
-            (screen.size(), screen.snapshot(), screen.shell())
+            let snapshot = screen.snapshot_with_above();
+            (screen.size(), snapshot, screen.shell(), screen.lacks_rows())
         };
         if self.terminator.outlives() {
             view.sink.send_answered();
@@ -419,6 +420,10 @@ impl Pump {
         };
         let number = view.number;
         self.view = Some(view);
+        if lacks_rows {
+            // The view has the screen by now, and gets it again with them.
+            self.terminator.replay();
+        }
         if let Some(transfer) = &self.transfer {
             transfer.restate();
         }

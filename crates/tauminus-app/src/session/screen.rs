@@ -36,7 +36,25 @@ pub struct ScreenSnapshot {
     pub contents: String,
     /// A Unicode scalar split between this checkpoint and the live stream.
     pub utf8_prefix: Vec<u8>,
+    /// What scrolled off above it, where that is known.
+    pub above: Option<ScreenAbove>,
 }
+
+/// Scrollback, as what a terminal reads before the screen itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenAbove {
+    /// It is all there is. Otherwise it goes on from what the view has.
+    pub fresh: bool,
+    pub rows: String,
+}
+
+/// The modes a checkpoint only ever sets, for a terminal that was not reset
+/// before it. What writes the rows resets the others.
+const PLAIN: &str = "\x1b[?45;1004;2004l\x1b>\x1b[0 q";
+/// Has a view keep what it draws until the screen is there: thousands of rows
+/// would run through it otherwise.
+const HOLD: &[u8] = b"\x1b[?2026h";
+const DRAW: &str = "\x1b[?2026l";
 
 impl ScreenSnapshot {
     /// Maximum serialized paint accepted by the watch transport.
@@ -64,6 +82,11 @@ pub(super) struct ScreenHistory {
     // The next live scalar may combine with this glyph. Replay it after the
     // dump's cursor and mode restoration so xterm retains its join state.
     last_glyph: String,
+    /// The rows of the last repaint, until there is newer output.
+    above: Option<(bool, Vec<u8>)>,
+    painting: bool,
+    /// Something was shown that a later view has not seen.
+    begun: bool,
     live: Option<broadcast::Sender<ScreenFrame>>,
 }
 
@@ -93,6 +116,9 @@ impl ScreenHistory {
             emulator: None,
             prefix: Vec::new(),
             last_glyph: String::new(),
+            above: None,
+            painting: false,
+            begun: false,
             live: None,
         }
     }
@@ -137,6 +163,10 @@ impl ScreenHistory {
     }
 
     pub(super) fn output(&mut self, bytes: &[u8]) {
+        self.begun = true;
+        if !self.painting {
+            self.above = None;
+        }
         if self.bytes.saturating_add(bytes.len()) > 64 * 1024 || self.journal.len() >= 256 {
             self.materialize();
         }
@@ -164,6 +194,10 @@ impl ScreenHistory {
     }
 
     pub(super) fn resize(&mut self, size: TerminalSize) {
+        if !self.painting && size != self.size {
+            // Those rows are cut for the old width.
+            self.above = None;
+        }
         // Apply every prior byte and grid before converting the existing
         // buffers. This also preserves an escape sequence split by the resize.
         if !self.fits_both_buffers(size) {
@@ -240,7 +274,62 @@ impl ScreenHistory {
             size: self.size,
             contents,
             utf8_prefix: self.prefix.clone(),
+            above: None,
         })
+    }
+
+    /// The next bytes paint what was there before.
+    pub(super) fn start_repaint(&mut self, fresh: bool) {
+        if fresh {
+            // Everything, the scrollback too.
+            self.output(b"\x1bc\x1b[3J");
+        }
+        self.painting = true;
+        self.above = Some((fresh, Vec::new()));
+    }
+
+    pub(super) fn paint_row(&mut self, bytes: &[u8]) {
+        if let Some((_, rows)) = &mut self.above {
+            // The first piece resets the terminal, and that mode with it.
+            let first = rows.is_empty();
+            rows.extend_from_slice(bytes);
+            if first {
+                rows.extend_from_slice(HOLD);
+            }
+        }
+        self.output(bytes);
+    }
+
+    /// The snapshot with the rows of the repaint that ends here.
+    pub(super) fn end_repaint(&mut self) -> Result<ScreenSnapshot, SessionError> {
+        self.painting = false;
+        let snapshot = self.snapshot_with_above();
+        // For a later view these rows alone would not be everything.
+        self.above.take_if(|(fresh, _)| !*fresh);
+        snapshot
+    }
+
+    pub(super) fn snapshot_with_above(&mut self) -> Result<ScreenSnapshot, SessionError> {
+        let mut snapshot = self.snapshot()?;
+        if let Some((fresh, rows)) = self.above.as_ref().filter(|_| !self.painting) {
+            let mut rows = String::from_utf8_lossy(rows).into_owned();
+            if !rows.is_empty() {
+                rows.push_str(DRAW);
+            }
+            if !fresh {
+                rows.push_str(PLAIN);
+            }
+            snapshot.above = Some(ScreenAbove {
+                fresh: *fresh,
+                rows,
+            });
+        }
+        Ok(snapshot)
+    }
+
+    /// A view that starts now misses rows nothing here has.
+    pub(super) fn lacks_rows(&self) -> bool {
+        self.begun && self.above.is_none()
     }
 
     /// The history of a session that ended, taken from its last owner. Those

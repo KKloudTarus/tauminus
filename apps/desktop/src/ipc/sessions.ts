@@ -177,6 +177,13 @@ export class SessionCommandError extends Error {
   }
 }
 
+/** Scrollback, written before the screen it belongs to. */
+export interface ScreenAbove {
+  readonly rows: string;
+  /** It is all there is. Otherwise it goes on from what the terminal has. */
+  readonly fresh: boolean;
+}
+
 /** What a view that attaches to a running or ended session starts from. */
 export interface AttachedState {
   readonly size: GridSize;
@@ -212,7 +219,13 @@ export interface SessionEvents {
   /** The host of a session that goes on there cannot be reached, or can be again. */
   onAway?: (away: boolean) => void;
   /** A checkpoint: the screen as `at` bytes of output left it. */
-  onScreenSnapshot?: (size: GridSize, contents: string, utf8Prefix: number[], at?: number) => void;
+  onScreenSnapshot?: (
+    size: GridSize,
+    contents: string,
+    utf8Prefix: number[],
+    at?: number,
+    above?: ScreenAbove,
+  ) => void;
   onControl?: (local: boolean, revision: number, size?: GridSize) => void;
   /** Called for each question an SSH connect raises. Without it, every prompt is declined. */
   onPrompt?: PromptHandler;
@@ -317,7 +330,13 @@ type OutputFrame =
   | { screenGap: true }
   | { answered: true }
   | { away: boolean }
-  | { screenSnapshot: string; at: number; size: GridSize; utf8Prefix: number[] };
+  | {
+      screenSnapshot: string;
+      at: number;
+      size: GridSize;
+      utf8Prefix: number[];
+      above?: ScreenAbove | null;
+    };
 
 /** Bytes before the output in a frame: the offset of its first byte, little-endian. */
 const FRAME_HEADER = 8;
@@ -415,7 +434,13 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
       events.onOutput(data, benchmark ? sequence : undefined, at);
     } else if ("screenSnapshot" in frame) {
       checkpoints += 1;
-      events.onScreenSnapshot?.(frame.size, frame.screenSnapshot, frame.utf8Prefix, frame.at);
+      events.onScreenSnapshot?.(
+        frame.size,
+        frame.screenSnapshot,
+        frame.utf8Prefix,
+        frame.at,
+        frame.above ?? undefined,
+      );
       if (owed) report(owed);
     } else if ("screenGap" in frame) events.onScreenGap?.();
     else if ("answered" in frame) events.onAnswered?.();
