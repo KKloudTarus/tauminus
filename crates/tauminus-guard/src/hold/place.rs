@@ -128,20 +128,14 @@ pub(super) fn default_folder(home: &Path) -> PathBuf {
     folder
 }
 
-/// Tells machines that share a home folder apart. The machine's own id is
-/// private, so this is a digest of it.
+/// Tells machines that share a home folder apart.
 #[cfg(not(target_os = "macos"))]
 fn machine() -> String {
-    use sha2::{Digest, Sha256};
     let id = fs::read("/etc/machine-id")
         .or_else(|_| fs::read("/var/lib/dbus/machine-id"))
         .or_else(|_| fs::read("/proc/sys/kernel/hostname"))
         .unwrap_or_default();
-    let digest = Sha256::new()
-        .chain_update(b"tauminus hold ")
-        .chain_update(id.trim_ascii())
-        .finalize();
-    sys::hex(&digest[..4])
+    tauminus_domain::hold::machine_folder(&id)
 }
 
 /// A name for this start of the machine.

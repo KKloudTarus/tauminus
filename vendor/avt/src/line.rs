@@ -712,7 +712,11 @@ impl Line {
             out.extend(cell.chars());
         }
 
-        let erased = &line.cells[end..];
+        let mut erased = &line.cells[end..];
+        // A default tail paints nothing.
+        if line.used >= end && line.cells.get(line.used).is_some_and(Cell::is_default) {
+            erased = &line.cells[end..line.used];
+        }
         if erased.is_empty() {
             return;
         }
@@ -750,7 +754,11 @@ impl Line {
             last.map_or(0, |last| last + 1)
         };
         match &self.packed {
-            None => width(&self.cells),
+            // From `used` on every cell is the same.
+            None => match self.cells.get(self.used) {
+                Some(cell) if cell.is_empty() => width(&self.cells[..self.used]),
+                _ => width(&self.cells),
+            },
             // `cells` would keep the unpacked copy.
             Some(packed) => match packed.inspection.get() {
                 Some(cells) => width(cells),

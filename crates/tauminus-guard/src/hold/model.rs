@@ -19,7 +19,7 @@ use super::modes::{Facts, Modes};
 
 /// Rows kept above the screen, so a taller window shows them again as the
 /// user's terminal does.
-const ABOVE: usize = 256;
+const ABOVE: usize = 64;
 const ABOVE_BYTES: usize = 1024 * 1024;
 /// Above this a grid keeps packed rows, as the app's model does.
 const DENSE_BYTES: usize = 4 * 1024 * 1024;
@@ -50,6 +50,7 @@ struct State {
     clears: u64,
     margins: (usize, usize),
     alternate: bool,
+    row: String,
 }
 
 struct Watch<'a> {
@@ -124,9 +125,16 @@ impl Observer for Watch<'_> {
 
     fn evicted(&mut self, _: &mut Observation<'_>, line: &Line) {
         let left = self.state.left.pop_front().unwrap_or(self.at.get());
-        self.state
+        let state = &mut *self.state;
+        state.row.clear();
+        let mut pen = Pen::default();
+        line.dump_into(&mut state.row, &mut pen);
+        if pen != Pen::default() {
+            state.row.push_str("\x1b[m");
+        }
+        state
             .history
-            .push(&paint(line), line.is_wrapped(), bare(line), left);
+            .push(&state.row, line.is_wrapped(), bare(line), left);
     }
 
     fn end(&mut self, _: &mut Observation<'_>) {}
@@ -236,6 +244,7 @@ impl Model {
                 clears: 0,
                 margins: (0, rows - 1),
                 alternate: false,
+                row: String::new(),
             },
             fed,
             prefix: Vec::new(),
@@ -326,8 +335,9 @@ impl Model {
                         self.release();
                         self.sequence_at = at;
                         self.acted = false;
-                        self.put(&rest[..first.len_utf8()], at);
-                        first.len_utf8()
+                        let len = whole(rest).unwrap_or(first.len_utf8());
+                        self.put(&rest[..len], at);
+                        len
                     }
                     plain => {
                         let len = plain.unwrap_or(rest.len());
@@ -588,6 +598,13 @@ impl Model {
     pub(super) fn poison(&mut self) {
         self.poisoned = true;
     }
+}
+
+/// The length of the complete `CSI` sequence `text` starts with.
+fn whole(text: &str) -> Option<usize> {
+    let body = text.as_bytes().strip_prefix(b"\x1b[")?;
+    let end = body.iter().position(|b| !(0x20..0x40).contains(b))?;
+    (0x40..0x7f).contains(&body[end]).then_some(end + 3)
 }
 
 /// Whether `ch` starts a control sequence.

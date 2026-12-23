@@ -6,14 +6,16 @@
 //! leaves the caller's session, reads its [`Launch`] and says on standard
 //! output whether it listens.
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use nix::sys::signal::{SigSet, Signal};
 use tauminus_domain::hold::{Launch, Launched};
 
 use super::place::{self, Record};
@@ -27,14 +29,39 @@ pub(super) const RUN: &str = "hold-run";
 /// Starts the holder with this process's standard streams.
 pub(crate) fn launch() -> ExitCode {
     close_inherited();
-    let started = own_program().and_then(|program| Command::new(program).arg(RUN).spawn());
+    let started = own_program().and_then(|program| start_clean(&program));
     match started {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             answer(&Launched::Refused(format!("the holder: {error}")));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Starts `hold-run` with every signal as the system has it at first. What a
+/// caller ignores stays ignored across an exec: Ctrl+C would do nothing in
+/// the terminal, and the holder would not hear that its program ended.
+fn start_clean(program: &Path) -> io::Result<()> {
+    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawn};
+    let text = |bytes: &[u8]| CString::new(bytes).map_err(io::Error::other);
+    let signals: SigSet = Signal::iterator()
+        .filter(|signal| !matches!(signal, Signal::SIGKILL | Signal::SIGSTOP))
+        .collect();
+    let mut attributes = PosixSpawnAttr::init()?;
+    attributes.set_sigdefault(&signals)?;
+    attributes.set_sigmask(&SigSet::empty())?;
+    attributes.set_flags(
+        PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF | PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK,
+    )?;
+    let env = std::env::vars_os()
+        .map(|(name, value)| text(&[name.as_bytes(), b"=", value.as_bytes()].concat()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let program = text(program.as_os_str().as_bytes())?;
+    let args = [program.clone(), text(RUN.as_bytes())?];
+    let actions = PosixSpawnFileActions::init()?;
+    posix_spawn(program.as_c_str(), &actions, &attributes, &args, &env)?;
+    Ok(())
 }
 
 /// Closes what the caller left open. The holder would keep it for as long as

@@ -79,6 +79,15 @@ impl History {
             self.text.drain(..old.len as usize);
             self.forgot = Some(old.left);
         }
+        let need = self.text.len() + line.len();
+        if need > self.text.capacity() {
+            let target = need.next_power_of_two().min(self.limit);
+            self.text.reserve_exact(target - self.text.len());
+        }
+        if self.lines.len() == self.lines.capacity() {
+            let target = (2 * self.lines.len()).clamp(16, LINES);
+            self.lines.reserve_exact(target - self.lines.len());
+        }
         self.text.extend(line.as_bytes());
         self.lines.push_back(Entry {
             len,

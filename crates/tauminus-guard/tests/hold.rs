@@ -464,6 +464,53 @@ fn the_program_has_its_own_terminal_and_only_the_given_environment() {
     assert_eq!(client.exit().code, Some(3));
 }
 
+/// As a background job of a script, or below a launcher that ignores them.
+#[test]
+fn what_the_caller_ignores_still_works_in_the_terminal() {
+    let place = Place::new();
+    let launch =
+        place.sh("trap 'echo interrupted; exit 3' INT; echo ready; while :; do sleep 0.05; done");
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' INT QUIT TERM HUP CHLD PIPE TSTP; exec \"$0\" hold",
+            GUARD,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&launch.encode())
+        .unwrap();
+    let mut answer = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut answer)
+        .unwrap();
+    child.wait().unwrap();
+    let Launched::Ready { pid, socket } = Launched::decode(&answer[4..]).unwrap() else {
+        panic!("no holder");
+    };
+    place.pids.borrow_mut().push(pid);
+    let held = Held {
+        pid,
+        socket: PathBuf::from(std::ffi::OsStr::from_bytes(&socket)),
+        session: launch.session,
+        secret: launch.secret.clone(),
+    };
+    let (mut client, _) = held.attach();
+    client.until("ready");
+    client.type_in("\x03");
+    client.until("interrupted");
+    assert_eq!(client.exit().code, Some(3));
+}
+
 #[test]
 fn a_login_shell_gets_its_name() {
     let place = Place::new();

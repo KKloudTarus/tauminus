@@ -362,10 +362,11 @@ impl View {
     }
 
     /// Whether the program must wait for this client, which controls it, and
-    /// until when.
+    /// until when. It waits once a little is unsent: all that waits here is
+    /// in front of the echo of a key.
     pub(super) fn holds(&mut self, output: &Output, now: Instant) -> Option<Instant> {
         let behind =
-            matches!(self.step, Step::Live) && output.lag(self.at) + READ > RING && !self.stalled;
+            matches!(self.step, Step::Live) && output.lag(self.at) >= READ && !self.stalled;
         if !behind {
             self.waited = false;
             return None;
@@ -842,6 +843,8 @@ mod tests {
         assert_eq!(view.holds(&output, later), Some(start + STALL));
         // It moves, so the program waits for it again.
         view.next(&output);
+        drain(&mut output);
+        output.push(&vec![b'x'; READ]);
         view.acknowledge(10, 0, later);
         assert_eq!(view.holds(&output, later), Some(later + STALL));
         assert_eq!(view.holds(&output, later + STALL), None);
@@ -851,7 +854,7 @@ mod tests {
             "once is enough"
         );
         // It is left behind, then catches up without the part in between.
-        for _ in 0..3 {
+        for _ in 0..=RING / READ {
             drain(&mut output);
             output.push(&vec![b'x'; READ]);
         }
