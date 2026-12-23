@@ -7,9 +7,7 @@
 // `useSyncExternalStore`.
 
 import type { ObservedAgentSource } from "@/ipc/observed-agents.ts";
-import { paneIds, type PaneId } from "@/features/workspace/layout.ts";
-import type { Workspace } from "@/features/workspace/workspace.ts";
-import type { TerminalController } from "@/features/terminal/controller.ts";
+import { type LayoutNode, paneIds, type PaneId } from "@/features/workspace/layout.ts";
 import {
   type ObservedRun,
   type ObservedRunRef,
@@ -25,18 +23,50 @@ export interface ObservedRunsSnapshot {
 
 const EMPTY: ObservedRunsSnapshot = { runs: [], byPane: new Map() };
 
-type Terminals = Pick<Workspace<TerminalController, unknown>, "getSnapshot" | "terminal">;
+/** What the runs read of a pane's terminal. */
+interface RunTerminal {
+  readonly sessionId: number | undefined;
+  readonly spec: { readonly kind: string };
+  getStatus(): { readonly kind: string };
+  subscribe(listener: () => void): () => void;
+  subscribeSpec(listener: () => void): () => void;
+}
 
-/** The panes of every tab, in tab order then pane order, as the selector reads them. */
-export function paneBindings(workspace: Terminals): PaneBinding[] {
+/** What the runs read of the workspace: its tabs and their panes' terminals. */
+interface RunWorkspace {
+  getSnapshot(): { readonly tabs: readonly { readonly id: string; readonly root: LayoutNode }[] };
+  terminal(pane: PaneId): RunTerminal | undefined;
+  subscribe(listener: () => void): () => void;
+}
+
+/** A pane's status while its session may come back under a new id. */
+const RECONNECTING = new Set(["cached", "starting"]);
+
+/**
+ * The panes of every tab, in tab order then pane order, as the selector
+ * reads them. `last` remembers each terminal's last running session, so a
+ * pane that reconnects keeps its stale run in view.
+ */
+export function paneBindings(
+  workspace: RunWorkspace,
+  last: WeakMap<RunTerminal, number> = new WeakMap(),
+): PaneBinding[] {
   return workspace.getSnapshot().tabs.flatMap((tab) =>
     paneIds(tab.root).map((pane) => {
       const terminal = workspace.terminal(pane);
+      const status = terminal?.getStatus().kind;
+      const live = status === "running";
+      const sessionId = terminal?.sessionId;
+      if (terminal && live && sessionId !== undefined) last.set(terminal, sessionId);
       return {
         tabId: tab.id,
         pane,
-        sessionId: terminal?.sessionId,
-        live: terminal?.getStatus().kind === "running",
+        sessionId,
+        live,
+        lastSessionId:
+          terminal && status !== undefined && RECONNECTING.has(status)
+            ? last.get(terminal)
+            : undefined,
         managed: terminal?.spec.kind === "plain-agent",
       };
     }),
@@ -45,16 +75,16 @@ export function paneBindings(workspace: Terminals): PaneBinding[] {
 
 export class ObservedRuns {
   readonly #source: ObservedAgentSource;
-  readonly #workspace: Terminals & Pick<Workspace<TerminalController, unknown>, "subscribe">;
+  readonly #workspace: RunWorkspace;
   readonly #listeners = new Set<() => void>();
   #snapshot = EMPTY;
+  /** The snapshot the listeners were last told of; a read alone never moves it. */
+  #published = EMPTY;
+  readonly #lastSession = new WeakMap<RunTerminal, number>();
   #stops: (() => void)[] = [];
-  #terminals = new Map<TerminalController, () => void>();
+  #terminals = new Map<RunTerminal, () => void>();
 
-  constructor(
-    source: ObservedAgentSource,
-    workspace: Terminals & Pick<Workspace<TerminalController, unknown>, "subscribe">,
-  ) {
+  constructor(source: ObservedAgentSource, workspace: RunWorkspace) {
     this.#source = source;
     this.#workspace = workspace;
   }
@@ -77,7 +107,10 @@ export class ObservedRuns {
    * snapshot returned while nothing a view shows changed.
    */
   getSnapshot = (): ObservedRunsSnapshot => {
-    const runs = observedRuns(this.#source.getRows(), paneBindings(this.#workspace));
+    const runs = observedRuns(
+      this.#source.getRows(),
+      paneBindings(this.#workspace, this.#lastSession),
+    );
     const before = this.#snapshot.runs;
     if (
       runs.length === before.length &&
@@ -85,7 +118,8 @@ export class ObservedRuns {
         (run, i) =>
           run.row === before[i]!.row &&
           run.pane === before[i]!.pane &&
-          run.tabId === before[i]!.tabId,
+          run.tabId === before[i]!.tabId &&
+          run.live === before[i]!.live,
       )
     )
       return this.#snapshot;
@@ -105,6 +139,7 @@ export class ObservedRuns {
   }
 
   #attach(): void {
+    this.#published = this.getSnapshot();
     this.#stops = [
       this.#source.subscribe(() => this.#changed()),
       this.#workspace.subscribe(() => {
@@ -124,7 +159,7 @@ export class ObservedRuns {
 
   /** Follows each pane's session: a session starts, ends or is replaced. O(p). */
   #watchTerminals(): void {
-    const open = new Set<TerminalController>();
+    const open = new Set<RunTerminal>();
     for (const tab of this.#workspace.getSnapshot().tabs) {
       for (const pane of paneIds(tab.root)) {
         const terminal = this.#workspace.terminal(pane);
@@ -147,9 +182,15 @@ export class ObservedRuns {
     }
   }
 
+  /**
+   * Tells the listeners when the runs differ from what they were last told.
+   * A view may read a new snapshot first, from another store's event, so the
+   * comparison is with the published one, not the last one read.
+   */
   #changed(): void {
-    const before = this.#snapshot;
-    if (this.getSnapshot() === before) return;
+    const next = this.getSnapshot();
+    if (next === this.#published) return;
+    this.#published = next;
     for (const listener of this.#listeners) listener();
   }
 }

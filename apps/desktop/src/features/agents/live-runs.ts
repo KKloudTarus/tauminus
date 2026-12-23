@@ -25,6 +25,11 @@ export interface PaneBinding {
   readonly sessionId: number | undefined;
   /** The session is running: only a running session is a target. */
   readonly live: boolean;
+  /**
+   * While the pane reconnects, the session it ran last: a stale run there
+   * stays on screen, last known, until the observer rebinds it.
+   */
+  readonly lastSessionId?: number | undefined;
   /** The managed agent path owns the pane (`plain-agent`): no observed run shows in it. */
   readonly managed: boolean;
 }
@@ -34,6 +39,8 @@ export interface ObservedRun {
   readonly row: ObservedAgentView;
   readonly tabId: string;
   readonly pane: PaneId;
+  /** Its pane runs its session now; `false` while the pane reconnects. */
+  readonly live: boolean;
 }
 
 /**
@@ -55,22 +62,27 @@ export function refOf(row: ObservedAgentView): ObservedRunRef {
 }
 
 /**
- * The observed runs that belong to a live pane of this window, one per
- * pane, in pane order. A row for a session no live pane holds, or for a pane
- * the managed path owns, is left out. Should two rows name one session, the
- * newer generation wins, then the newer revision. O(p + r).
+ * The observed runs that belong to a pane of this window, one per pane, in
+ * pane order: a live pane that runs the row's session, or a reconnecting
+ * pane that ran it last when the row is stale. A row for a session no pane
+ * holds, or for a pane the managed path owns, is left out. Should two rows
+ * name one pane, the newer generation wins, then the newer revision. O(p + r).
  */
 export function observedRuns(
   rows: readonly ObservedAgentView[],
   panes: readonly PaneBinding[],
 ): ObservedRun[] {
   const bySession = new Map<number, PaneBinding>();
+  const reconnecting = new Map<number, PaneBinding>();
   for (const pane of panes) {
     if (pane.live && pane.sessionId !== undefined) bySession.set(pane.sessionId, pane);
+    else if (!pane.live && pane.lastSessionId !== undefined)
+      reconnecting.set(pane.lastSessionId, pane);
   }
   const byPane = new Map<PaneId, ObservedAgentView>();
   for (const row of rows) {
-    const pane = bySession.get(row.sessionId);
+    const pane =
+      bySession.get(row.sessionId) ?? (row.stale ? reconnecting.get(row.sessionId) : undefined);
     if (!pane || pane.managed) continue;
     const held = byPane.get(pane.pane);
     if (held && !newer(row, held)) continue;
@@ -78,7 +90,7 @@ export function observedRuns(
   }
   return panes.flatMap((pane) => {
     const row = byPane.get(pane.pane);
-    return row ? [{ row, tabId: pane.tabId, pane: pane.pane }] : [];
+    return row ? [{ row, tabId: pane.tabId, pane: pane.pane, live: pane.live }] : [];
   });
 }
 
@@ -88,10 +100,10 @@ function newer(a: ObservedAgentView, b: ObservedAgentView): boolean {
 }
 
 /**
- * Revalidates `ref` against the current rows and panes: the same run, under
- * its generation or a later one (a reconnect rebinds it), in the live pane
- * that holds its session now. `undefined` when it ended, was replaced, or
- * its pane closed or moved to the managed path. O(p + r).
+ * Revalidates `ref` against the current runs: the same run, under its
+ * generation or a later one (a reconnect rebinds it), in the pane that
+ * holds it now. `undefined` when it ended, was replaced, or its pane closed
+ * or moved to the managed path. Only a `live` run is a target to focus. O(r).
  */
 export function resolveObserved(
   ref: ObservedRunRef,
