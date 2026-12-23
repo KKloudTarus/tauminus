@@ -26,6 +26,7 @@ use super::place::{self, Record};
 use super::pty::own_program;
 use super::server::{self, Waits};
 use super::signals::Signals;
+use super::stay::{self, Stay};
 
 /// The argument that selects [`run`].
 pub(super) const RUN: &str = "hold-run";
@@ -34,8 +35,20 @@ pub(super) const RUN: &str = "hold-run";
 /// says about itself.
 pub(crate) fn launch() -> ExitCode {
     close_inherited();
-    let answered = own_program()
-        .and_then(|program| start_clean(&program))
+    let stay = stay::look();
+    if stay == Stay::Nowhere {
+        answer(&Launched::Refused(stay::NOWHERE.into()));
+        return ExitCode::FAILURE;
+    }
+    let scope = stay == Stay::Scope;
+    // A link to the program that follows it would be `systemd-run`'s own.
+    let program = if scope {
+        std::env::current_exe()
+    } else {
+        own_program()
+    };
+    let answered = program
+        .and_then(|program| start_clean(&program, scope))
         .and_then(|mut said| {
             let mut answer = Vec::new();
             // Ends once the holder leaves its streams, or is gone.
@@ -61,9 +74,10 @@ pub(crate) fn launch() -> ExitCode {
 /// Starts `hold-run` with every signal as the system has it at first. What a
 /// caller ignores stays ignored across an exec: Ctrl+C would do nothing in
 /// the terminal, and the holder would not hear that its program ended. Gives
-/// what it writes to its standard output.
-fn start_clean(program: &Path) -> io::Result<io::PipeReader> {
-    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawn};
+/// what it writes to its standard output. With `scope`, the user's service
+/// manager looks after it, and not the sign-in.
+fn start_clean(program: &Path, scope: bool) -> io::Result<io::PipeReader> {
+    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawnp};
     let text = |bytes: &[u8]| CString::new(bytes).map_err(io::Error::other);
     let signals: SigSet = Signal::iterator()
         .filter(|signal| !matches!(signal, Signal::SIGKILL | Signal::SIGSTOP))
@@ -74,15 +88,33 @@ fn start_clean(program: &Path) -> io::Result<io::PipeReader> {
     attributes.set_flags(
         PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF | PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK,
     )?;
-    let env = std::env::vars_os()
+    let mut env = std::env::vars_os()
         .map(|(name, value)| text(&[name.as_bytes(), b"=", value.as_bytes()].concat()))
         .collect::<io::Result<Vec<_>>>()?;
-    let program = text(program.as_os_str().as_bytes())?;
-    let args = [program.clone(), text(RUN.as_bytes())?];
+    let mut args = Vec::new();
+    if scope {
+        // It becomes the holder once it has made the scope.
+        for word in [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--",
+        ] {
+            args.push(text(word.as_bytes())?);
+        }
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            let folder = format!("XDG_RUNTIME_DIR=/run/user/{}", nix::unistd::getuid());
+            env.push(text(folder.as_bytes())?);
+        }
+    }
+    args.push(text(program.as_os_str().as_bytes())?);
+    args.push(text(RUN.as_bytes())?);
     let (said, says) = io::pipe()?;
     let mut actions = PosixSpawnFileActions::init()?;
     actions.add_dup2(says.as_raw_fd(), io::stdout().as_raw_fd())?;
-    posix_spawn(program.as_c_str(), &actions, &attributes, &args, &env)?;
+    posix_spawnp(&args[0], &actions, &attributes, &args, &env)?;
     Ok(said)
 }
 

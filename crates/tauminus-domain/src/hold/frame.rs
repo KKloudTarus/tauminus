@@ -73,6 +73,9 @@ pub struct Attach {
     pub window: u32,
     /// Paint the screen before the scrollback, for a slow link.
     pub screen_first: bool,
+    /// The link carries other sessions too: keep little on its way, so that
+    /// their keys do not wait behind this one's output.
+    pub shared: bool,
     pub profile: Option<Profile>,
 }
 
@@ -292,7 +295,8 @@ impl Frame {
                     .put(1, &attach.client)
                     .put(2, &[u8::from(attach.control)])
                     .put(5, &attach.window.to_be_bytes())
-                    .put(6, &[u8::from(attach.screen_first)]);
+                    .put(6, &[u8::from(attach.screen_first)])
+                    .put(8, &[u8::from(attach.shared)]);
                 if let Some(size) = attach.size {
                     fields.put(3, &size_bytes(size));
                 }
@@ -634,7 +638,8 @@ fn info(payload: &[u8]) -> Result<Info, Malformed> {
 
 fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
     let (mut client, mut size, mut window) = (None, None, super::WINDOW);
-    let (mut control, mut screen_first, mut resume, mut profile) = (false, false, None, None);
+    let (mut control, mut screen_first, mut shared) = (false, false, false);
+    let (mut resume, mut profile) = (None, None);
     for field in Reader(payload) {
         match field? {
             (1, value) => client = Some(array(value)?),
@@ -644,6 +649,7 @@ fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
             (5, value) => window = u32_of(value)?,
             (6, value) => screen_first = bool_of(value)?,
             (7, value) => profile = Some(Profile::decode(value)?),
+            (8, value) => shared = bool_of(value)?,
             _ => {}
         }
     }
@@ -654,6 +660,7 @@ fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
         resume,
         window: window.clamp(super::MIN_WINDOW, super::WINDOW),
         screen_first,
+        shared,
         profile,
     })
 }

@@ -749,6 +749,10 @@ impl HolderDial for Kept {
         self.dial.patience()
     }
 
+    fn shared(&self) -> bool {
+        self.dial.shared()
+    }
+
     fn nonce(&self) -> Result<Nonce, DialError> {
         self.dial.nonce()
     }

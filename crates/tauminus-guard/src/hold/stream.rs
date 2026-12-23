@@ -12,6 +12,7 @@ use tauminus_domain::hold::{Frame, MAX_CHUNK, MIN_WINDOW, Profile, RING, Resume,
 
 use super::history;
 use super::model::Model;
+use super::pace::Pace;
 use super::ring::{Next, Position, Ring};
 
 /// The most read from the program at once.
@@ -259,6 +260,8 @@ enum Step {
 )]
 pub(super) struct View {
     window: u64,
+    /// For a client whose link carries other sessions too.
+    pace: Option<Pace>,
     screen_first: bool,
     step: Step,
     /// Scrollback that follows a first screen while output goes on.
@@ -280,6 +283,7 @@ impl View {
     pub(super) fn new(resume: Option<u64>, window: u32, screen_first: bool, now: Instant) -> Self {
         Self {
             window: u64::from(window.clamp(MIN_WINDOW, WINDOW)),
+            pace: None,
             screen_first,
             step: Step::Start(resume),
             later: None,
@@ -293,6 +297,20 @@ impl View {
         }
     }
 
+    /// Keeps little on its way, for a link that carries other sessions too.
+    pub(super) fn shared(self) -> Self {
+        let pace = Some(Pace::new(self.window));
+        Self { pace, ..self }
+    }
+
+    /// Of what was sent before, only scrollback and screens are still
+    /// answered.
+    fn restart_pace(&mut self) {
+        if let Some(pace) = &mut self.pace {
+            pace.restart(self.bulk.0 - self.bulk.1);
+        }
+    }
+
     /// Chooses the shortest way for a client that has shown the output up to
     /// `resume`, and takes the first step.
     fn start(&mut self, output: &Output, resume: Option<u64>) -> Resume {
@@ -301,6 +319,7 @@ impl View {
             self.at = position;
             self.shown = position.offset;
             self.step = Step::Live;
+            self.restart_pace();
             return Resume::Exact;
         }
         if !output.whole() {
@@ -335,6 +354,7 @@ impl View {
         self.at = output.ring.head();
         self.shown = self.at.offset;
         self.step = Step::Live;
+        self.restart_pace();
         Resume::Raw
     }
 
@@ -346,8 +366,12 @@ impl View {
             self.moved = now;
             self.stalled = false;
         }
+        let taken = offset.saturating_sub(self.shown) + bulk.saturating_sub(self.bulk.1);
         self.shown = self.shown.max(offset);
         self.bulk.1 = self.bulk.1.max(bulk);
+        if let Some(pace) = &mut self.pace {
+            pace.taken(taken, now);
+        }
     }
 
     fn room(&self) -> usize {
@@ -358,7 +382,8 @@ impl View {
             // `at` is where the client was, not what it was sent.
             self.bulk.0 - self.bulk.1
         };
-        usize::try_from(self.window.saturating_sub(waiting)).unwrap_or(0)
+        let window = self.pace.as_ref().map_or(self.window, Pace::window);
+        usize::try_from(window.saturating_sub(waiting)).unwrap_or(0)
     }
 
     /// Whether the program must wait for this client, which controls it, and
@@ -391,11 +416,26 @@ impl View {
 
     /// The next frame, or `None` until there is more output or an
     /// acknowledgement. The caller completes an [`Announced`](Sent::Announced).
-    pub(super) fn next(&mut self, output: &Output) -> Option<Sent> {
+    pub(super) fn next(&mut self, output: &Output, now: Instant) -> Option<Sent> {
+        let sent = self.choose(output);
+        if let Some(pace) = &mut self.pace
+            && let Some(Sent::Frame(
+                Frame::Data { bytes, .. }
+                | Frame::History { bytes, .. }
+                | Frame::Snapshot { bytes, .. },
+            )) = &sent
+        {
+            pace.sent(bytes.len(), now);
+        }
+        sent
+    }
+
+    fn choose(&mut self, output: &Output) -> Option<Sent> {
         if matches!(self.step, Step::Rows(_) | Step::Paint(_)) && !output.whole() {
             self.step = Step::Raw;
         }
-        let room = self.room().min(MAX_CHUNK);
+        let most = self.pace.as_ref().map_or(MAX_CHUNK, Pace::frame);
+        let room = self.room().min(most).min(MAX_CHUNK);
         match &mut self.step {
             Step::Start(resume) => {
                 let resume = *resume;
@@ -406,11 +446,19 @@ impl View {
                 let resume = self.raw(output);
                 Some(self.announced(output, resume))
             }
-            _ if room == 0 => None,
+            _ if room == 0 => {
+                // With nothing left to send, the window is not what waits.
+                if (self.at != output.ring.tail() || !matches!(self.step, Step::Live))
+                    && let Some(pace) = &mut self.pace
+                {
+                    pace.full();
+                }
+                None
+            }
             Step::Rows(rows) => {
                 if rows.clears != output.model.clears() {
                     self.step = Step::Start(None);
-                    return self.next(output);
+                    return self.choose(output);
                 }
                 let frame = rows.take(output, room);
                 let fresh = rows.fresh;
@@ -469,7 +517,7 @@ impl View {
                 // it cannot just go on.
                 let resume = self.later.is_none().then_some(self.at.offset);
                 self.step = Step::Start(resume);
-                self.next(output)
+                self.choose(output)
             }
         }
     }
@@ -480,7 +528,7 @@ impl View {
         if rows.clears != output.model.clears() || !output.whole() {
             self.later = None;
             self.step = Step::Start(None);
-            return self.next(output);
+            return self.choose(output);
         }
         let frame = rows.take(output, room);
         self.count(&frame);
@@ -515,6 +563,7 @@ impl View {
             mark: output.read.mark,
         };
         self.shown = screen.offset;
+        self.restart_pace();
         self.step = Step::Paint(Paint {
             restart,
             offset: screen.offset,
@@ -576,8 +625,8 @@ mod tests {
             }
         }
 
-        fn send(&mut self, output: &Output) -> bool {
-            let sent = self.view.next(output);
+        fn send(&mut self, output: &Output, now: Instant) -> bool {
+            let sent = self.view.next(output, now);
             let some = sent.is_some();
             self.wire.extend(sent);
             some
@@ -659,7 +708,7 @@ mod tests {
         /// Everything there is, to the end.
         fn settle(&mut self, output: &Output, now: Instant) {
             for _ in 0..100_000 {
-                while self.send(output) {}
+                while self.send(output, now) {}
                 while !self.wire.is_empty() {
                     self.take();
                 }
@@ -751,7 +800,7 @@ mod tests {
                         let client = &mut clients[index];
                         match n {
                             61..=75 => {
-                                client.send(&output);
+                                client.send(&output, now);
                             }
                             76..=90 => client.take(),
                             _ => client.acknowledge(now),
@@ -806,7 +855,7 @@ mod tests {
         output.push(&vec![b'a'; 100_000]);
         let mut client = Client::new(User(blank(80, 24)), Some(0), false, now);
         let mut bytes = 0;
-        while let Some(sent) = client.view.next(&output) {
+        while let Some(sent) = client.view.next(&output, now) {
             if let Sent::Frame(Frame::Data { bytes: data, .. }) = sent {
                 bytes += data.len();
             }
@@ -814,7 +863,7 @@ mod tests {
         assert_eq!(bytes, MIN_WINDOW as usize);
         client.view.acknowledge(1000, 0, now);
         assert!(matches!(
-            client.view.next(&output),
+            client.view.next(&output, now),
             Some(Sent::Frame(Frame::Data { offset: 16_384, bytes })) if bytes.len() == 1000
         ));
         // Nonsense from a client changes nothing it was not sent.
@@ -828,7 +877,7 @@ mod tests {
         let mut output = output(80, 24);
         let mut view = View::new(Some(0), WINDOW, false, start);
         assert_eq!(
-            view.next(&output),
+            view.next(&output, start),
             Some(Sent::Announced(Resume::Exact, size(80, 24)))
         );
         assert_eq!(view.holds(&output, start), None);
@@ -842,7 +891,7 @@ mod tests {
         let later = start + Duration::from_millis(1900);
         assert_eq!(view.holds(&output, later), Some(start + STALL));
         // It moves, so the program waits for it again.
-        view.next(&output);
+        view.next(&output, later);
         drain(&mut output);
         output.push(&vec![b'x'; READ]);
         view.acknowledge(10, 0, later);
@@ -861,7 +910,7 @@ mod tests {
         drain(&mut output);
         view.acknowledge(view.at.offset, 0, later);
         assert_eq!(
-            view.next(&output),
+            view.next(&output, later),
             Some(Sent::Announced(Resume::CatchUp, size(80, 24)))
         );
     }
@@ -881,7 +930,7 @@ mod tests {
                 }
             }
             drain(&mut output);
-            client.send(&output);
+            client.send(&output, now);
             client.take();
             client.acknowledge(now);
             rounds += 1;

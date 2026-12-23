@@ -116,6 +116,11 @@ pub trait HolderDial: Send + Sync + 'static {
     /// How long to keep trying after a connection broke.
     fn patience(&self) -> Duration;
 
+    /// Whether other sessions of the user share the way there.
+    fn shared(&self) -> bool {
+        false
+    }
+
     /// Bytes nobody can guess, new at every call. This crate has no source
     /// of its own.
     fn nonce(&self) -> Result<Nonce, DialError>;
@@ -228,7 +233,7 @@ pub async fn attach_under(
     let mut link = timeout(GREETING, Link::open(&*dial, &session))
         .await
         .map_err(|_| HeldError::Silent)??;
-    let start = Frame::Attach(session.ask(session.size, None));
+    let start = Frame::Attach(session.ask(session.size, None, dial.shared()));
     match fence {
         None => link.queue(&start),
         Some(fence) => fence
@@ -358,7 +363,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
 }
 
 impl HeldSession {
-    fn ask(&self, size: Option<TerminalSize>, resume: Option<u64>) -> Attach {
+    fn ask(&self, size: Option<TerminalSize>, resume: Option<u64>, shared: bool) -> Attach {
         Attach {
             client: self.client,
             control: true,
@@ -366,6 +371,7 @@ impl HeldSession {
             resume,
             window: WINDOW,
             screen_first: false,
+            shared,
             profile: self.profile.as_ref().and_then(|now| now.borrow().clone()),
         }
     }
@@ -954,7 +960,7 @@ async fn connect(
         }
         let opened = timeout(GREETING, async {
             let mut link = Link::open(dial, session).await?;
-            link.queue(&Frame::Attach(session.ask(size, resume)));
+            link.queue(&Frame::Attach(session.ask(size, resume, dial.shared())));
             let attached = link.attached().await?;
             Ok::<_, HeldError>((link, attached))
         })

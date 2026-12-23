@@ -253,6 +253,7 @@ fn asks(device: u8) -> Attach {
         resume: None,
         window: 256 * 1024,
         screen_first: false,
+        shared: false,
         profile: None,
     }
 }

@@ -298,6 +298,10 @@ impl HolderDial for HostDial {
         PATIENCE
     }
 
+    fn shared(&self) -> bool {
+        true
+    }
+
     fn nonce(&self) -> Result<Nonce, DialError> {
         Ok(self.holders.way.nonce()?)
     }

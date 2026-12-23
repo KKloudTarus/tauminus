@@ -10,12 +10,14 @@ mod history;
 mod list;
 mod model;
 mod modes;
+mod pace;
 mod place;
 mod pty;
 mod ring;
 mod server;
 mod signals;
 mod start;
+mod stay;
 mod stream;
 #[cfg(test)]
 mod testing;

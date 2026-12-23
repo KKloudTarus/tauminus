@@ -63,6 +63,7 @@ fn frames() -> Vec<Frame> {
             resume: Some(77),
             window: WINDOW,
             screen_first: true,
+            shared: true,
             profile: Some(profile()),
         }),
         Frame::Attached(Attached {

@@ -739,6 +739,93 @@ fn an_agent_on_a_host_outlives_the_app() {
     });
 }
 
+/// A link to `port` that carries `speed` bytes in a second to this side.
+async fn slow_link(port: u16, speed: u32) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+            let far = far.unwrap();
+            // As one router would: it holds nothing back.
+            near.set_nodelay(true).unwrap();
+            far.set_nodelay(true).unwrap();
+            let (mut from, mut to) = far.into_split();
+            let (mut typed, mut shown) = near.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut typed, &mut to).await });
+            tokio::spawn(async move {
+                let mut bytes = [0; 2048];
+                let mut free = tokio::time::Instant::now();
+                while let Ok(n @ 1..) = from.read(&mut bytes).await {
+                    let takes = Duration::from_secs(1) * u32::try_from(n).unwrap() / speed;
+                    free = free.max(tokio::time::Instant::now()) + takes;
+                    tokio::time::sleep_until(free).await;
+                    if shown.write_all(&bytes[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    here
+}
+
+#[test]
+fn a_flood_in_one_session_does_not_hold_up_the_keys_of_another() {
+    const SPEED: u32 = 1_000_000;
+    let Some(mut host) = Host::start(&[]) else {
+        return;
+    };
+    runtime().block_on(async {
+        let mut endpoint = host.sshd.endpoint();
+        endpoint.port = slow_link(endpoint.port, SPEED).await;
+        let auth = key_auth(&[host.client.path("id")]);
+        host.target = target(endpoint, vec![], Route::Direct, auth);
+        let app = host.app();
+        let (_, flood) = open(&app).await;
+        let (_, typed) = open(&app).await;
+        let mut flood = Screen::new(flood);
+        let mut typed = Screen::new(typed);
+        typed
+            .type_in("stty -icanon -echo; echo rea''dy; cat\n")
+            .await;
+        typed.until("ready").await;
+        flood
+            .type_in("yes 0123456789012345678901234567890123456789\n")
+            .await;
+        flood.until("0123456789\r\n0123").await;
+        let shown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&shown);
+        tokio::spawn(async move {
+            while let Some(event) = flood.stream.events.recv().await {
+                if let TerminalEvent::Output(bytes) = event {
+                    count.fetch_add(bytes.len(), Ordering::Relaxed);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (began, before) = (std::time::Instant::now(), shown.load(Ordering::Relaxed));
+        let mut waits = Vec::new();
+        for _ in 0..100 {
+            typed.text.clear();
+            let at = std::time::Instant::now();
+            typed.type_in("k").await;
+            typed.until("k").await;
+            waits.push(at.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let bytes = shown.load(Ordering::Relaxed) - before;
+        let speed = f64::from(u32::try_from(bytes).unwrap()) / began.elapsed().as_secs_f64();
+        waits.sort_unstable();
+        assert!(
+            waits[98] <= Duration::from_millis(50),
+            "{waits:?}, {speed} B/s"
+        );
+        // The timer of a test's link is too coarse to fill it.
+        assert!(speed > 0.4 * f64::from(SPEED), "{speed} B/s");
+    });
+}
+
 /// A server closes the input of a command as soon as that ends, and on a slow
 /// network the launch comes later than the command.
 #[test]

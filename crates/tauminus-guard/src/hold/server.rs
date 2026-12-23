@@ -929,12 +929,8 @@ impl Holder {
         }
         let client = &mut self.clients[index];
         client.told_exit = false;
-        client.view = Some(View::new(
-            attach.resume,
-            attach.window,
-            attach.screen_first,
-            now,
-        ));
+        let view = View::new(attach.resume, attach.window, attach.screen_first, now);
+        client.view = Some(if attach.shared { view.shared() } else { view });
     }
 
     fn attached(&self, index: usize, resume: Resume, size: TerminalSize) -> Attached {
@@ -1113,7 +1109,7 @@ impl Holder {
         let view = client.view.as_mut()?;
         // A fault in what paints the screen must not end the program.
         let output = &self.output;
-        let next = catch_unwind(AssertUnwindSafe(|| view.next(output)));
+        let next = catch_unwind(AssertUnwindSafe(|| view.next(output, Instant::now())));
         let Ok(next) = next else {
             self.output.renew();
             self.record.fault = last_fault();
