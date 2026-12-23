@@ -19,17 +19,18 @@ use std::time::Duration;
 use portable_pty::CommandBuilder;
 use serde::Deserialize;
 use tauminus_app::held::{
-    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, attach,
+    DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, Looks, attach,
 };
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
     TerminalStream,
 };
 use tauminus_domain::hold::{
-    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Rgb, Secret, StartFailure,
+    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure,
 };
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::{IntegratedPtyLauncher, foreground};
@@ -64,15 +65,6 @@ pub fn terminal_profile(looks: &Looks) -> Profile {
         cell: None,
         keyboard: false,
     }
-}
-
-/// The colours a program may ask for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Looks {
-    pub foreground: Option<Rgb>,
-    pub background: Option<Rgb>,
-    pub cursor: Option<Rgb>,
-    pub palette: Vec<Rgb>,
 }
 
 /// The folder of the holders, and the helper that keeps it.
@@ -133,7 +125,8 @@ pub struct HeldPtyLauncher {
     known: Mutex<Option<Secret>>,
     /// This run of the app, as holders know it.
     client: [u8; 16],
-    looks: Mutex<Looks>,
+    /// `None` until the page said its colours.
+    profile: watch::Sender<Option<Profile>>,
 }
 
 impl std::fmt::Debug for HeldPtyLauncher {
@@ -166,17 +159,8 @@ impl HeldPtyLauncher {
             key,
             known: Mutex::default(),
             client: random()?,
-            looks: Mutex::default(),
+            profile: watch::Sender::new(None),
         })
-    }
-
-    /// The colours of the terminals from now on.
-    pub fn set_looks(&self, looks: Looks) {
-        *self.looks.lock().unwrap_or_else(PoisonError::into_inner) = looks;
-    }
-
-    fn profile(&self) -> Profile {
-        terminal_profile(&self.looks.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The own key, read once: the system may ask the user each time.
@@ -197,7 +181,7 @@ impl HeldPtyLauncher {
             secret: self.secret(id)?,
             size,
             client: self.client,
-            profile: Some(self.profile()),
+            profile: Some(self.profile.subscribe()),
         })
     }
 
@@ -224,7 +208,8 @@ impl HeldPtyLauncher {
             env: argv.env,
             size,
             folder: self.holders.folder.as_os_str().as_bytes().to_vec(),
-            profile: self.profile(),
+            profile: (self.profile.borrow().clone())
+                .unwrap_or_else(|| terminal_profile(&Looks::default())),
             full_access: note.full_access,
             history: Launch::HISTORY,
             note: serde_json::to_vec(note).map_err(|error| not(error.to_string()))?,
@@ -270,6 +255,15 @@ impl PtyLauncher for HeldPtyLauncher {
 }
 
 impl KeptShells for HeldPtyLauncher {
+    fn set_looks(&self, looks: &Looks) {
+        let profile = Some(terminal_profile(looks));
+        self.profile.send_if_modified(|now| {
+            let new = *now != profile;
+            *now = profile;
+            new
+        });
+    }
+
     fn list(&self) -> Result<Vec<KeptSession>, String> {
         if !self.holders.folder.exists() {
             return Ok(Vec::new());

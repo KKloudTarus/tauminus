@@ -8,8 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tauminus_app::agents::AgentSessions;
+use tauminus_app::held::Looks;
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager};
+use tauminus_domain::hold::Rgb;
 use tauminus_pty::{IntegratedPtyLauncher, NativeShellFinder, ShellIntegration};
 use tokio::sync::watch;
 
@@ -32,6 +34,12 @@ impl Kept {
     /// asked before would open new shells in place of those.
     pub(crate) async fn known(&self) {
         let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
+    }
+
+    fn set_looks(&self, looks: &Looks) {
+        if let Some(shells) = &self.shells {
+            shells.set_looks(looks);
+        }
     }
 
     /// Looks for them, off the async workers.
@@ -58,6 +66,54 @@ impl Kept {
             drop(looked);
         });
     }
+}
+
+/// The colours the page draws terminals with, each as `#rrggbb`.
+#[derive(Debug, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalLooks {
+    foreground: Option<String>,
+    background: Option<String>,
+    cursor: Option<String>,
+    /// From black to bright white.
+    palette: Vec<String>,
+}
+
+fn colour(text: &str) -> Option<Rgb> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some(Rgb(r, g, b))
+}
+
+impl From<TerminalLooks> for Looks {
+    /// What is no colour is left out. A palette ends there, since the place
+    /// of a colour is its number.
+    fn from(looks: TerminalLooks) -> Self {
+        let one = |text: Option<String>| text.as_deref().and_then(colour);
+        Self {
+            foreground: one(looks.foreground),
+            background: one(looks.background),
+            cursor: one(looks.cursor),
+            palette: looks
+                .palette
+                .iter()
+                .take(16)
+                .map_while(|text| colour(text))
+                .collect(),
+        }
+    }
+}
+
+/// Tells the terminals their colours, which a program may ask for while the
+/// app is closed.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn terminal_looks(kept: tauri::State<'_, Arc<Kept>>, looks: TerminalLooks) {
+    kept.set_looks(&looks.into());
 }
 
 /// The local terminals, held where this build and system can.
@@ -186,7 +242,30 @@ fn key_in_file(path: &Path) -> std::io::Result<tauminus_domain::hold::Secret> {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::key_in_file;
+    use tauminus_app::held::Looks;
+    use tauminus_domain::hold::Rgb;
+
+    use super::{TerminalLooks, key_in_file};
+
+    #[test]
+    fn colours_are_read_and_anything_else_is_left_out() {
+        let text = |text: &str| Some(text.to_owned());
+        let looks = Looks::from(TerminalLooks {
+            foreground: text("#e8E8e8"),
+            background: text("#121"),
+            cursor: text("#+12345"),
+            palette: ["#000000", "#010203", "red", "#ffffff"]
+                .map(Into::into)
+                .into(),
+        });
+        let expected = Looks {
+            foreground: Some(Rgb(0xe8, 0xe8, 0xe8)),
+            background: None,
+            cursor: None,
+            palette: vec![Rgb(0, 0, 0), Rgb(1, 2, 3)],
+        };
+        assert_eq!(looks, expected);
+    }
 
     #[test]
     fn a_debug_build_keeps_one_key_that_only_its_user_reads() {

@@ -624,6 +624,36 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
     );
 }
 
+/// A program may ask while nobody looks, so the holder must know.
+#[test]
+fn a_program_asks_for_the_colours_the_app_has_now() {
+    use tauminus_app::held::Looks;
+    use tauminus_domain::hold::Rgb;
+    let looks = |shade| Looks {
+        background: Some(Rgb(shade, shade, shade)),
+        ..Looks::default()
+    };
+    let home = Home::new();
+    let app = App::start(&home);
+    app.launcher.set_looks(&looks(0x12));
+    // Shows the reply without its escape characters.
+    let ask = r"printf '\033]11;?\033\\'; dd bs=1 count=24 2>/dev/null | tr -d '\033\\'; echo";
+    let (id, view) = app.open(&format!(
+        "stty raw -echo; echo in $TAUMINUS_SESSION; {ask}; n=0; while :; do {ask}; echo \"#$((n+=1))#\"; sleep 0.02; done"
+    ));
+    view.wait(&format!("in {}", id.hex()));
+    view.wait("rgb:1212/1212/1212");
+    app.launcher.set_looks(&looks(0xfa));
+    view.wait("rgb:fafa/fafa/fafa");
+
+    // The next app does not know its colours yet, and takes none away.
+    drop(app);
+    let next = App::start(&home);
+    assert_eq!(next.restore(), [id]);
+    let view = next.show(id);
+    view.wait("#100#");
+}
+
 /// The link breaks before it carried the screen, each time.
 #[test]
 fn a_link_that_carries_nothing_whole_is_not_tried_without_a_pause() {

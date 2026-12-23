@@ -1173,6 +1173,9 @@ pub trait KeptShells: Send + Sync + 'static {
 
     /// Drops what is left of one that is over and known to be.
     fn forget(&self, id: tauminus_domain::SessionId);
+
+    /// The colours of the terminals from now on, also of those that run.
+    fn set_looks(&self, looks: &crate::held::Looks);
 }
 
 /// A shell This computer offers a new terminal.

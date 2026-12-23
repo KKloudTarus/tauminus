@@ -39,6 +39,7 @@ import type {
   TextClipboard,
   VaultClient,
   SettingsClient,
+  TerminalLooks,
 } from "@/ipc/index.ts";
 import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import type { Keymap } from "@/features/keymap/keymap.ts";
@@ -234,6 +235,8 @@ export interface WorkbenchOptions {
   preflight?: PreflightClient | undefined;
   dependencies?: HostDependenciesClient | undefined;
   sessions: SessionClient;
+  /** Hears the terminals' colours, at the start and at every change. */
+  terminalLooks?: ((looks: TerminalLooks) => Promise<void>) | undefined;
   hosts: HostsClient;
   hostLinks?: HostLinkClient;
   /** The agent sessions store's client; without it the Agents region is hidden. */

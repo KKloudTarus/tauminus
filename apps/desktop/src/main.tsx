@@ -39,6 +39,7 @@ import {
   recordingsClient,
   serialClient,
   sessionClient,
+  terminalLooks,
   settingsClient,
   snippetsClient,
   syncClient,
@@ -81,6 +82,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 const inspector = new InspectorStore(await inspectorClient(), await gitClient());
 const shell: Workbench = new Workbench({
   sessions: await sessionClient(),
+  terminalLooks,
   listCompletionDirectory: inspector.client.list,
   gateInput: (await agentsClient()).gateInput,
   diffNotes: await diffNotesClient(),

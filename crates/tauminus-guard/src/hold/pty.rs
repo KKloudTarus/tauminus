@@ -62,6 +62,9 @@ pub(super) fn nonblocking(fd: impl AsFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Tells the program which session it is in.
+const SESSION: &str = "TAUMINUS_SESSION";
+
 impl Pty {
     pub(super) fn start(
         launch: &Launch,
@@ -88,6 +91,9 @@ impl Pty {
             ))
             .args(launch.argv.iter().map(|arg| OsStr::from_bytes(arg)))
             .env_clear()
+            // A name anyone may know, unlike the secret. An agent's launch
+            // brings its own.
+            .env(SESSION, launch.session.to_string())
             .envs(
                 launch
                     .env

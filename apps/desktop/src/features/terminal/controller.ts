@@ -35,6 +35,7 @@ import {
   type SessionSpec,
   type SettingView,
   type TerminalSession,
+  type TerminalLooks,
 } from "@/ipc/index.ts";
 import type { AttachedState, SessionEvents, ShellStateView } from "@/ipc/sessions.ts";
 
@@ -4856,6 +4857,17 @@ export function themeFrom(element: HTMLElement): ITheme {
     if (color) theme[key] = color;
   }
   return theme;
+}
+
+/** The same colours for a program that asks for them. */
+export function looksFrom(element: HTMLElement): TerminalLooks {
+  const theme = themeFrom(element);
+  return {
+    foreground: theme.foreground ?? null,
+    background: theme.background ?? null,
+    cursor: theme.cursor ?? null,
+    palette: ANSI_KEYS.map((key) => theme[key] ?? ""),
+  };
 }
 
 /** The 16 ANSI colors, each read from --terminal-<name> (brightRed is --terminal-bright-red). */

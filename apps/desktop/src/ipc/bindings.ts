@@ -101,6 +101,11 @@ export const commands = {
 	 *  them and find those no tab knows.
 	 */
 	sessionList: () => typedError<LiveSessionView[], CommandError>(__TAURI_INVOKE("session_list")),
+	/**
+	 *  Tells the terminals their colours, which a program may ask for while the
+	 *  app is closed.
+	 */
+	terminalLooks: (looks: TerminalLooks) => __TAURI_INVOKE<void>("terminal_looks", { looks }),
 	/**  Takes local control of the session if the displayed grant is still current. */
 	sessionTakeControl: (id: SessionHandle, revision: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_take_control", { id, revision })),
 	/**
@@ -4369,6 +4374,15 @@ export type TaskWorktreeView_Serialize = {
 	branch: string,
 	path: string,
 	identity?: string | null,
+};
+
+/**  The colours the page draws terminals with, each as `#rrggbb`. */
+export type TerminalLooks = {
+	foreground: string | null,
+	background: string | null,
+	cursor: string | null,
+	/**  From black to bright white. */
+	palette: string[],
 };
 
 export type TransferAccess = "read" | "write";

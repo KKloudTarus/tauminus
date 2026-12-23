@@ -17,8 +17,8 @@ use std::time::Duration;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Decoder, Details, Exit, Frame, FrameError, Greeting, HeldId, Hello,
-    INPUT_QUEUE, MAX_CHUNK, Nonce, Profile, Resume, Role, Secret, Side, StartFailure, VERSIONS,
-    WINDOW,
+    INPUT_QUEUE, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure,
+    VERSIONS, WINDOW,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, watch};
@@ -44,6 +44,15 @@ const INPUTS: usize = 64;
 /// Input the holder has not written to the program yet. Below what it keeps,
 /// so a connection made again can send all of it once more.
 const UNWRITTEN: usize = INPUT_QUEUE / 2;
+
+/// The colours a program may ask its terminal for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Looks {
+    pub foreground: Option<Rgb>,
+    pub background: Option<Rgb>,
+    pub cursor: Option<Rgb>,
+    pub palette: Vec<Rgb>,
+}
 
 /// A connection to a holder, however it is reached.
 pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
@@ -106,8 +115,10 @@ pub struct HeldSession {
     pub size: Option<TerminalSize>,
     /// Random, one for each run of the app.
     pub client: [u8; 16],
-    /// Sent once, when the terminal's looks are not those of the launch.
-    pub profile: Option<Profile>,
+    /// What the app's terminals say of themselves, `None` while that is not
+    /// known: the holder then goes on with what it was told before. A change
+    /// reaches it at once.
+    pub profile: Option<watch::Receiver<Option<Profile>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,7 +222,7 @@ impl HeldSession {
             resume,
             window: WINDOW,
             screen_first: false,
-            profile: self.profile.clone(),
+            profile: self.profile.as_ref().and_then(|now| now.borrow().clone()),
         }
     }
 }
@@ -407,6 +418,7 @@ struct Driver {
 enum Turn {
     Ending(bool),
     Input(Option<TerminalInput>),
+    Profile(Option<Profile>),
     /// The session took an event.
     Given,
     Moved(bool),
@@ -569,6 +581,7 @@ impl Driver {
                 biased;
                 changed = self.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
                 input = next_input(&mut self.inputs), if typing => Turn::Input(input),
+                profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
                 place = self.events.reserve(), if !self.waiting.is_empty() => {
                     let Ok(place) = place else { return Stop::Left };
                     if let Some(event) = self.waiting.pop_front() {
@@ -584,6 +597,8 @@ impl Driver {
                 Turn::Ending(asked) => killed |= !asked,
                 Turn::Input(Some(input)) => self.type_in(input),
                 Turn::Input(None) => self.inputs = None,
+                Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
+                Turn::Profile(None) => self.session.profile = None,
                 Turn::Given => self.acknowledge(),
                 Turn::Moved(true) => {}
                 Turn::Moved(false) => return Stop::Broken,
@@ -764,6 +779,19 @@ impl Driver {
             }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(SLOWEST);
+        }
+    }
+}
+
+/// The next change of the profile, `None` once there will be none.
+async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) -> Option<Profile> {
+    let Some(now) = profile else {
+        return std::future::pending().await;
+    };
+    loop {
+        now.changed().await.ok()?;
+        if let Some(profile) = &*now.borrow_and_update() {
+            return Some(profile.clone());
         }
     }
 }
