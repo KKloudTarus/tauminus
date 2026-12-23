@@ -109,6 +109,11 @@ pub enum EntryKind {
     /// matches, so a match is a candidate, not a verified run, and the host
     /// inventory never confirms a product by it alone.
     Python,
+    /// A Windows batch or `PowerShell` launcher that the vendor's installer
+    /// puts in a folder of its own, and that starts the product by a route
+    /// the host check does not follow (a release it picks at run time). Its
+    /// own path is the evidence, so an entry of this kind names that folder.
+    Launcher,
 }
 
 /// A file a product's install places, as a trailing path with `/`
@@ -535,6 +540,13 @@ const fn native(path: &'static str) -> EntryPoint {
     }
 }
 
+const fn launcher(path: &'static str) -> EntryPoint {
+    EntryPoint {
+        kind: EntryKind::Launcher,
+        path,
+    }
+}
+
 const fn python(path: &'static str) -> EntryPoint {
     EntryPoint {
         kind: EntryKind::Python,
@@ -857,7 +869,11 @@ static CATALOG: [Profile; 18] = [
     // Homebrew cask `cursor-cli` installs `cursor-agent`; https://cursor.com/cli
     // shows `agent`. Its documentation now redirects to
     // https://docs.grok.com/build/overview: macOS and Linux (glibc 2.28+);
-    // Windows is not stated plainly.
+    // Windows is not stated plainly. Its Windows installer puts
+    // `cursor-agent` and `agent` launchers, each a `.cmd` and a `.ps1`, in its
+    // own `%LOCALAPPDATA%\cursor-agent`, and runs the newest release under
+    // `versions\` with the node.exe shipped there (seen installing it,
+    // 2026-12-23).
     detected(
         AgentProduct::CursorCli,
         "cursor",
@@ -870,7 +886,12 @@ static CATALOG: [Profile; 18] = [
                 "a generic name other programs use",
             ),
         ],
-        Fact::Unknown,
+        Fact::Known(&[
+            launcher("AppData/Local/cursor-agent/cursor-agent.cmd"),
+            launcher("AppData/Local/cursor-agent/cursor-agent.ps1"),
+            launcher("AppData/Local/cursor-agent/agent.cmd"),
+            launcher("AppData/Local/cursor-agent/agent.ps1"),
+        ]),
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
         badge("cursor"),

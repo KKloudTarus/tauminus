@@ -23,7 +23,9 @@
 //!   with evidence beyond the name ([`Evidence`]); otherwise it stays
 //!   [`Identity::Inconclusive`] with the candidates. A shim whose target was
 //!   not followed, or a file the catalog has no entry point for, is never
-//!   proof of a product by itself.
+//!   proof of a product by itself, with one exception: a launcher the
+//!   catalog lists at the vendor installer's own folder
+//!   ([`EntryKind::Launcher`]) is that product, by its own path.
 //! - The install source is known only where the metadata names a catalog
 //!   install source of that product ([`InstallSource`]); otherwise unknown.
 //!   The version says where it came from ([`VersionFrom`]), or is unknown.
@@ -44,7 +46,9 @@
 //! elsewhere, or a Nix store copy, has an unknown source and is never `Npm`
 //! ([`store_managed`]). Node's own keg (`node`, `node@22`) holds npm's global
 //! packages, which stay `Npm`. A Python console script matching an entry
-//! point confirms no product on its own. A stale install
+//! point confirms no product on its own; one in a uv tool environment
+//! (`uv/tools/<package>/`) is that `PyPI` package's, as the environment's
+//! folder names it. A stale install
 //! (its `observed_ms` older than the inventory's `checked_ms`) is the last
 //! known state of a check that did not conclude. An inconclusive install
 //! names no product and grants nothing.
@@ -138,8 +142,9 @@ pub enum Evidence {
     /// The target is one of the product's catalog entry points, run the way
     /// the catalog says.
     EntryPoint,
-    /// The target lies in a Homebrew keg or cask, or a `WinGet` package, that
-    /// the catalog lists for the product.
+    /// The target lies in a Homebrew keg or cask, a `WinGet` package, or a
+    /// uv tool environment of a `PyPI` package, that the catalog lists for the
+    /// product.
     InstallPath,
     /// A Windows version resource names the product.
     FileMetadata,
@@ -364,6 +369,24 @@ fn identify<'a>(
     ran: &dyn Fn(AgentProduct) -> Option<&'a ExplicitCheck<'a>>,
 ) -> (Identity, Fact<InstallSource>, Option<Versioned>) {
     let confirmed = |product, by| Identity::Confirmed { product, by };
+    // A vendor launcher the check did not follow is named by its own path: the folder is
+    // the vendor installer's, and nothing else of that product's lies there.
+    if target.is_none()
+        && best.state == TargetState::Unknown
+        && let [product] = launchers(&best.path, names)[..]
+    {
+        let vendor = product
+            .profile()
+            .installs
+            .iter()
+            .any(|install| install.source == InstallSource::Vendor);
+        let source = if vendor {
+            Fact::Known(InstallSource::Vendor)
+        } else {
+            Fact::Unknown
+        };
+        return (confirmed(product, Evidence::EntryPoint), source, None);
+    }
     // A Python console script names no package: any one of that name in a virtual
     // environment matches it. Such a match stays a candidate, never proof.
     if let (Some(target), Some(runner)) = (target, best.runner)
@@ -599,6 +622,7 @@ fn install_path(
                         keg_version(brew(target, "Caskroom", name)?)
                     }
                     InstallSource::WinGet(id) => winget(target, id).then_some(None)?,
+                    InstallSource::PyPi(name) => uv_tool(target, name).then_some(None)?,
                     _ => return None,
                 };
                 let version = version.map(|version| Versioned {
@@ -638,6 +662,44 @@ fn keg_version(directory: &str) -> Option<String> {
     plain_version(directory).then(|| directory.to_owned())
 }
 
+/// The candidate products with a launcher at the end of `path`
+/// ([`EntryKind::Launcher`]), in catalog order.
+fn launchers(path: &str, names: &[AgentProduct]) -> Vec<AgentProduct> {
+    crate::agent_product::by_entry_point(path, EntryKind::Launcher)
+        .filter(|product| names.contains(product))
+        .collect()
+}
+
+/// Whether `target` lies in the uv tool environment of the `PyPI` package
+/// `name`: `.../uv/tools/<name>/...`, the folder named as `PyPI` normalizes
+/// the package's name. uv puts it under `%APPDATA%\uv\tools` on Windows
+/// and `~/.local/share/uv/tools` elsewhere.
+fn uv_tool(target: &str, name: &str) -> bool {
+    let parts: Vec<&str> = target.split(['/', '\\']).collect();
+    parts.windows(4).any(|w| {
+        w[0].eq_ignore_ascii_case("uv")
+            && w[1].eq_ignore_ascii_case("tools")
+            && pypi_normal(w[2]) == pypi_normal(name)
+            && !w[3].is_empty()
+    })
+}
+
+/// A `PyPI` project name as the index compares it: lower case, with every
+/// run of `-`, `_` and `.` one `-`.
+fn pypi_normal(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// Whether `target` lies in a `WinGet` package directory of `id`:
 /// `...\Microsoft\WinGet\Packages\<id>_<source>\`.
 fn winget(target: &str, id: &str) -> bool {
@@ -673,7 +735,17 @@ fn plain_version(text: &str) -> bool {
 /// when the target is unknown, the path itself.
 fn install_key(found: &PathMatch, family: OsFamily) -> String {
     let Some(target) = found.target.as_deref() else {
-        return normal(&found.path, family);
+        // A vendor's launchers in its own folder (`cursor-agent` and `agent`, each a `.cmd`
+        // and a `.ps1`) start one installation.
+        let path = normal(&found.path, family);
+        let launcher = found.state == TargetState::Unknown
+            && crate::agent_product::by_entry_point(&found.path, EntryKind::Launcher)
+                .next()
+                .is_some();
+        return match path.rsplit_once('/') {
+            Some((folder, _)) if launcher => format!("{folder}/<launchers>"),
+            _ => path,
+        };
     };
     let normal_target = normal(target, family);
     let parts: Vec<&str> = normal_target.split('/').collect();
@@ -696,6 +768,12 @@ fn install_key(found: &PathMatch, family: OsFamily) -> String {
     {
         // `WinGet/Packages/<id>_<source>`.
         root(at + 1, 2)
+    } else if let Some(at) = parts
+        .windows(2)
+        .position(|w| w[0].eq_ignore_ascii_case("uv") && w[1].eq_ignore_ascii_case("tools"))
+    {
+        // `uv/tools/<package>`.
+        root(at, 3)
     } else {
         None
     };

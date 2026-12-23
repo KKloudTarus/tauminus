@@ -459,6 +459,135 @@ async fn the_windows_script_resolves_npm_shims_without_running_them() {
     fixture.assert_nothing_ran();
 }
 
+/// A uv console-script trampoline: a program, then the interpreter path, its length as a
+/// little-endian u32, and `UVSC`, as uv writes them.
+#[cfg(windows)]
+fn trampoline(file: &std::path::Path, python: &str, magic: [u8; 4]) {
+    let mut bytes = b"MZ not a real program, then a zip of __main__.py".to_vec();
+    bytes.extend_from_slice(python.as_bytes());
+    bytes.extend_from_slice(&u32::try_from(python.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&magic);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// Windows only: Cursor's launchers in its own folder are one Cursor CLI install, and a uv
+/// trampoline is followed to its tool environment's interpreter, which names Aider's `PyPI`
+/// package, all without running either. A trampoline whose interpreter is gone is missing and
+/// names nothing, and one that names a share, or is not a trampoline, stays a program of that
+/// name.
+#[cfg(windows)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture host, one listing and the table of what it must show"
+)]
+async fn the_windows_script_reads_vendor_launchers_and_uv_trampolines() {
+    let fixture = WindowsFixture::new("vendor");
+    let root = fixture.root.clone();
+    let cursor = root.join(r"AppData\Local\cursor-agent");
+    std::fs::create_dir_all(&cursor).unwrap();
+    let mark = fixture.mark().display().to_string();
+    for name in ["cursor-agent", "agent"] {
+        // As Cursor's own: the `.cmd` starts PowerShell on the `.ps1`, which picks a release.
+        std::fs::write(
+            cursor.join(format!("{name}.cmd")),
+            format!(
+                "@echo off\r\necho ran> \"{mark}\"\r\nset \"SCRIPT_DIR=%~dp0\"\r\n\
+                 %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile \
+                 -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\r\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            cursor.join(format!("{name}.ps1")),
+            format!(
+                "Set-Content -LiteralPath '{mark}' ran\r\n$scriptPath = Split-Path -parent \
+                 $MyInvocation.MyCommand.Definition\r\n& \"$scriptPath\\versions\\x\\node.exe\" \
+                 \"$scriptPath\\versions\\x\\index.js\" $args\r\n"
+            ),
+        )
+        .unwrap();
+    }
+    let python = root.join(r"AppData\Roaming\uv\tools\aider-chat\Scripts\python.exe");
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::write(&python, b"MZ not a real interpreter").unwrap();
+    let bin = root.join("bin");
+    trampoline(
+        &bin.join("aider.exe"),
+        &python.display().to_string(),
+        *b"UVSC",
+    );
+    let gone = root.join("gone");
+    trampoline(
+        &gone.join("aider.exe"),
+        &root
+            .join(r"removed\uv\tools\aider-chat\Scripts\python.exe")
+            .display()
+            .to_string(),
+        *b"UVSC",
+    );
+    let share = root.join("share");
+    trampoline(
+        &share.join("aider.exe"),
+        r"\\share.invalid\s\uv\tools\aider-chat\Scripts\python.exe",
+        *b"UVSC",
+    );
+    let other = root.join("other");
+    trampoline(
+        &other.join("aider.exe"),
+        &python.display().to_string(),
+        *b"UVPX",
+    );
+    let path = [&cursor, &bin, &gone, &share, &other]
+        .map(|d| d.display().to_string())
+        .join(";");
+    let output = fixture.run(&path).await;
+    let found = parse(&output, OsFamily::Windows).unwrap();
+    let installs = agent_inventory::resolve(&found, &[], OsFamily::Windows);
+    let summary: Vec<_> = installs
+        .iter()
+        .map(|i| (i.identity.clone(), i.state, i.paths.len(), i.source))
+        .collect();
+    let aider = Identity::Confirmed {
+        product: AgentProduct::Aider,
+        by: Evidence::InstallPath,
+    };
+    let name_only = Identity::Inconclusive {
+        candidates: vec![AgentProduct::Aider],
+    };
+    assert_eq!(
+        summary,
+        [
+            (
+                Identity::Confirmed {
+                    product: AgentProduct::CursorCli,
+                    by: Evidence::EntryPoint
+                },
+                TargetState::Unknown,
+                4,
+                Fact::Known(InstallSource::Vendor)
+            ),
+            (
+                aider,
+                TargetState::Resolved,
+                1,
+                Fact::Known(InstallSource::PyPi("aider-chat"))
+            ),
+            // A target that is gone proves nothing, as a removed npm package's does.
+            (name_only.clone(), TargetState::Missing, 1, Fact::Unknown),
+            (name_only.clone(), TargetState::Itself, 1, Fact::Unknown),
+            (name_only, TargetState::Itself, 1, Fact::Unknown),
+        ],
+        "{installs:#?}"
+    );
+    assert_eq!(
+        installs[1].target.as_deref(),
+        Some(python.display().to_string().as_str())
+    );
+    fixture.assert_nothing_ran();
+}
+
 /// Windows only: a `PATH` with more directories than the scan reads fails the scan rather
 /// than listing part of it as if it were all.
 #[cfg(windows)]

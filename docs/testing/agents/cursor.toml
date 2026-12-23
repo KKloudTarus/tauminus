@@ -8,6 +8,6 @@ os = "Windows 11 Pro 10.0.26300"
 date = "2026-12-23"
 version = "2026.12.15-99da7c2"
 source = "install.ps1 from cursor.com, %LOCALAPPDATA%\\cursor-agent"
-inventory = { outcome = "fail", detail = "found as cursor-agent and agent but unconfirmed: the .cmd and .ps1 launchers run node on versions\\<release>\\index.js, which the check does not follow" }
+inventory = { outcome = "pass", detail = "Cursor CLI, one install with cursor-agent and agent (.cmd and .ps1 each) by the launchers in its installer's own folder; source vendor installer; version unknown: the launchers pick a release at run time, which the check does not follow" }
 presence = { outcome = "blocked", detail = "needs the passive observer (#1046) and its catalog wiring (#1050), not merged" }
 activity = { outcome = "blocked", detail = "no activity source has passed the shared checks yet (#1047, #1050); shown as Unknown" }

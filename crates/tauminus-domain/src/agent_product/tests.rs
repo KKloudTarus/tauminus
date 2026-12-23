@@ -236,7 +236,6 @@ fn unverified_entry_points_are_unknown_and_known_ones_are_never_empty() {
     assert_eq!(
         unknown,
         [
-            AgentProduct::CursorCli,
             AgentProduct::KiroCli,
             AgentProduct::Goose,
             AgentProduct::Aider,
@@ -599,7 +598,7 @@ fn every_product_has_an_install_source_and_npm_names_are_valid() {
 /// folder of another name, is only a command name.
 #[test]
 fn windows_vendor_layouts_identify_their_product() {
-    let native = |path| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
+    let native = |path: &str| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
     for (path, product) in [
         (
             r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
@@ -621,5 +620,25 @@ fn windows_vendor_layouts_identify_their_product() {
         r"C:\Users\dev\.local\bin\aider.exe",
     ] {
         assert_eq!(native(path).len(), 0, "{path}");
+    }
+    // Cursor's launchers are evidence only as launchers, and only in its own folder.
+    let launcher = |path: &str| by_entry_point(path, EntryKind::Launcher).collect::<Vec<_>>();
+    for file in [
+        "cursor-agent.cmd",
+        "cursor-agent.ps1",
+        "agent.cmd",
+        "agent.ps1",
+    ] {
+        let path = format!(r"C:\Users\dev\AppData\Local\cursor-agent\{file}");
+        assert_eq!(launcher(&path), [AgentProduct::CursorCli], "{path}");
+        assert_eq!(native(&path).len(), 0, "{path}");
+    }
+    for path in [
+        r"C:\Users\dev\AppData\Local\cursor-agent\versions\agent.cmd",
+        r"C:\Users\dev\AppData\Local\cursor\agent.cmd",
+        r"C:\Users\dev\AppData\Local\cursor-agent\cursor-agent.exe",
+        r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
+    ] {
+        assert_eq!(launcher(path).len(), 0, "{path}");
     }
 }

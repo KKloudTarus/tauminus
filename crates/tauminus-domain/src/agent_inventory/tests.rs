@@ -720,6 +720,159 @@ fn windows_vendor_folders_confirm_their_product() {
     );
 }
 
+/// A launcher whose target the check did not follow.
+fn launcher(command: &str, path: &str) -> PathMatch {
+    PathMatch {
+        target: None,
+        state: TargetState::Unknown,
+        ..program(command, path, None)
+    }
+}
+
+/// Cursor's Windows installer puts `cursor-agent` and `agent` launchers, a
+/// `.cmd` and a `.ps1` each, in its own folder: they are one Cursor CLI
+/// install from its installer, in `PATH` order. The same names anywhere else
+/// stay candidates, as does a launcher the check could read but not trust.
+#[test]
+fn a_vendor_launcher_folder_confirms_one_install() {
+    const DIR: &str = r"C:\Users\dev\AppData\Local\cursor-agent";
+    let installs = resolve(
+        &[
+            launcher("cursor-agent", &format!(r"{DIR}\cursor-agent.cmd")),
+            launcher("cursor-agent", &format!(r"{DIR}\cursor-agent.ps1")),
+            launcher("agent", &format!(r"{DIR}\agent.cmd")),
+            launcher("agent", &format!(r"{DIR}\agent.ps1")),
+            launcher("agent", r"C:\tools\agent.cmd"),
+        ],
+        &[],
+        OsFamily::Windows,
+    );
+    assert_eq!(installs.len(), 2, "{installs:#?}");
+    let cursor = &installs[0];
+    assert_eq!(
+        cursor.identity,
+        confirmed(AgentProduct::CursorCli, Evidence::EntryPoint)
+    );
+    assert_eq!(cursor.source, Fact::Known(InstallSource::Vendor));
+    assert_eq!(cursor.version, None);
+    assert_eq!(cursor.state, TargetState::Unknown);
+    assert_eq!(
+        cursor.paths,
+        [
+            format!(r"{DIR}\cursor-agent.cmd"),
+            format!(r"{DIR}\cursor-agent.ps1"),
+            format!(r"{DIR}\agent.cmd"),
+            format!(r"{DIR}\agent.ps1"),
+        ]
+    );
+    assert_eq!(
+        installs[1].identity,
+        Identity::Inconclusive {
+            candidates: vec![AgentProduct::CursorCli]
+        }
+    );
+    // Its path is the evidence only for a launcher the check did not follow: one it
+    // could not read at all, or one in another folder, names nothing.
+    let mut denied = launcher(
+        "cursor-agent",
+        r"C:\Users\dev\AppData\Local\cursor-agent\cursor-agent.cmd",
+    );
+    denied.state = TargetState::Denied;
+    let nested = launcher(
+        "cursor-agent",
+        r"C:\Users\dev\AppData\Local\other\cursor-agent\bin\cursor-agent.cmd",
+    );
+    for found in [denied, nested] {
+        assert_eq!(
+            resolve(&[found], &[], OsFamily::Windows)[0]
+                .identity
+                .product(),
+            None
+        );
+    }
+}
+
+/// A console script in a uv tool environment is the `PyPI` package that
+/// environment is named after: on Windows through the interpreter its
+/// trampoline names, elsewhere through the link uv puts on `PATH`. Any other
+/// virtual environment, or a uv tool of another package, stays a candidate.
+#[test]
+fn a_uv_tool_environment_names_its_pypi_package() {
+    let windows = link(
+        "aider",
+        r"C:\Users\dev\.local\bin\aider.exe",
+        r"C:\Users\dev\AppData\Roaming\uv\tools\aider-chat\Scripts\python.exe",
+        EntryKind::Python,
+    );
+    let posix = link(
+        "aider",
+        "/home/dev/.local/bin/aider",
+        "/home/dev/.local/share/uv/tools/aider-chat/bin/aider",
+        EntryKind::Python,
+    );
+    for (found, family) in [(windows, OsFamily::Windows), (posix, OsFamily::Posix)] {
+        let install = &resolve(&[found], &[], family)[0];
+        assert_eq!(
+            install.identity,
+            confirmed(AgentProduct::Aider, Evidence::InstallPath)
+        );
+        assert_eq!(
+            install.source,
+            Fact::Known(InstallSource::PyPi("aider-chat"))
+        );
+        assert_eq!(install.version, None);
+    }
+    // PyPI compares names normalized: `Aider_Chat` is `aider-chat`.
+    let spelled = link(
+        "aider",
+        "/home/dev/.local/bin/aider",
+        "/home/dev/.local/share/uv/tools/Aider_Chat/bin/aider",
+        EntryKind::Python,
+    );
+    assert_eq!(
+        resolve(&[spelled], &[], OsFamily::Posix)[0]
+            .identity
+            .product(),
+        Some(AgentProduct::Aider)
+    );
+    for target in [
+        "/home/dev/venv/bin/aider",
+        "/home/dev/.local/share/uv/tools/aider-fork/bin/aider",
+        "/home/dev/.local/share/uv/tools/aider-chat",
+        "/home/dev/.local/share/pipx/venvs/aider-chat/bin/aider",
+    ] {
+        let found = link(
+            "aider",
+            "/home/dev/.local/bin/aider",
+            target,
+            EntryKind::Python,
+        );
+        assert_eq!(
+            resolve(&[found], &[], OsFamily::Posix)[0]
+                .identity
+                .product(),
+            None,
+            "{target}"
+        );
+    }
+    // Two console scripts of one tool environment are one install.
+    let first = link(
+        "aider",
+        r"C:\Users\dev\.local\bin\aider.exe",
+        r"C:\Users\dev\AppData\Roaming\uv\tools\aider-chat\Scripts\python.exe",
+        EntryKind::Python,
+    );
+    let second = link(
+        "aider",
+        r"C:\other\bin\aider.exe",
+        r"C:\Users\dev\AppData\Roaming\uv\tools\aider-chat\Scripts\python.exe",
+        EntryKind::Python,
+    );
+    let installs = resolve(&[first, second], &[], OsFamily::Windows);
+    assert_eq!(installs.len(), 1);
+    assert_eq!(installs[0].paths.len(), 2);
+}
+
 #[test]
 fn an_inventory_reads_its_products_and_stale_installs() {
     let installs = resolve(

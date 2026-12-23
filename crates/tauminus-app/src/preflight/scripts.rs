@@ -578,7 +578,9 @@ done
 /// reparse point leaves that file unread, with state unknown or no package. A `PATH` entry that
 /// leads off the drives is skipped. A target is spelled from the `PATH` directory with its links
 /// followed, so two spellings of one folder give one installation. A shim that is itself a link
-/// is not read at all. A native target's version resource gives the last two fields. A run past
+/// is not read at all. A program that is a uv trampoline is followed to the interpreter its
+/// last bytes name, run as `python`; its tool environment names the package. A native target's
+/// version resource gives the last two fields. A run past
 /// the shared deadline prints `late` instead of a partial list.
 const WINDOWS_AGENTS: &str = r#"$script:left = 524288
 # Whether a followed path is on a drive. A UNC share or a device path is never opened.
@@ -693,6 +695,31 @@ function State($target) {
     return 'unknown'
   }
 }
+# The interpreter a uv trampoline names, or nothing. uv's console-script `.exe` ends with the
+# interpreter's path, its length as a little-endian u32, then `UVSC`; only those last bytes
+# are read, never the program run.
+function UvPython($file) {
+  if ($script:left -lt 1032) { return $null }
+  try {
+    $stream = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+    try {
+      if ($stream.Length -lt 16) { return $null }
+      $tail = New-Object byte[] 8
+      $null = $stream.Seek(-8, 'End')
+      if ($stream.Read($tail, 0, 8) -ne 8) { return $null }
+      if ([Text.Encoding]::ASCII.GetString($tail, 4, 4) -ne 'UVSC') { return $null }
+      $length = [BitConverter]::ToUInt32($tail, 0)
+      if ($length -lt 1 -or $length -gt 1024 -or $length + 8 -gt $stream.Length) { return $null }
+      $bytes = New-Object byte[] $length
+      $null = $stream.Seek(-8 - [long]$length, 'End')
+      if ($stream.Read($bytes, 0, $length) -ne $length) { return $null }
+      $script:left -= $length + 8
+      $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes)
+      if ($text -notmatch '(^|\\)pythonw?\.exe$' -or $text -match '[\x00-\x1f]') { return $null }
+      return $text
+    } finally { $stream.Dispose() }
+  } catch { return $null }
+}
 function RootOf($target) {
   $at = $target.ToLowerInvariant().LastIndexOf('\node_modules\')
   if ($at -lt 0) { return $null }
@@ -722,7 +749,16 @@ function Item($name, $path, $real) {
         if ($target) { $state = State $target } else { $target = ''; $state = 'unknown' }
       } else {
         $state = State $path
-        if ($state -eq 'ok') { $state = 'self' }
+        if ($state -eq 'ok') {
+          $state = 'self'
+          # A uv trampoline starts the interpreter of its tool environment, which names it.
+          $python = UvPython $path
+          if ($python) {
+            $first = Hop $dir $python
+            if ($first) { $first = Resolve $first }
+            if ($first) { $target = $first; $state = State $first; $runner = 'python' }
+          }
+        }
       }
     } else {
       $state = 'unknown'; $target = ''
