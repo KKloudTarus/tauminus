@@ -507,9 +507,9 @@ either.
   the observer. Replaying `foreground-traces.ts` needs the probe schedule,
   which lives in Rust, so its checkpoints are met there: the tracker's
   tests replay each scenario (slow start, read failure, late read after a
-  reset, attach, replacement, reconnect, out-of-order read), the task's
-  tests drive them through the hub the store mirrors, and a lab test runs
-  real panes (#1050). The characterization tests in `foreground.test.ts`
+  reset, attach, replacement, reconnect, out-of-order read) against the
+  hub the store mirrors, the task's tests run a start, an exit and a
+  session end through it, and a lab test runs real panes (#1050). The characterization tests in `foreground.test.ts`
   keep the legacy watch for panes it still owns.
 - Evidence reaches the producer from the pump and the input writer as a
   non-blocking per-session signal; neither ever takes the hub's lock or

@@ -290,18 +290,6 @@ impl Lab {
             .map(|(_, cli, activity)| (cli, activity))
     }
 
-    /// Waits up to `limit` for `done`; how long it took.
-    async fn until(&self, limit: Duration, done: impl Fn() -> bool) -> Option<Duration> {
-        let start = Instant::now();
-        while start.elapsed() < limit {
-            if done() {
-                return Some(start.elapsed());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        None
-    }
-
     /// Ctrl+C until nothing runs in front of the shell, watching the
     /// pane's row as it goes. How long the row stayed after the probe first
     /// read the prompt, when it went within [`GONE`]; zero when it went
@@ -343,13 +331,24 @@ impl Lab {
     async fn close(&self, pane: Pane) {
         let _ = self.sessions.close(pane.id);
         let id = pane.id;
-        let gone = self
-            .until(Duration::from_secs(10), || {
+        let gone = until(Duration::from_secs(10), || {
                 self.hub.detector(id).is_none() && self.row(&pane).is_none()
             })
             .await;
         assert!(gone.is_some(), "the session's claim stayed");
     }
+}
+
+/// Waits up to `limit` for `done`; how long it took.
+async fn until(limit: Duration, done: impl Fn() -> bool) -> Option<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return Some(start.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
 }
 
 fn clis() -> Vec<(String, String)> {
@@ -426,7 +425,7 @@ async fn start(lab: &Lab, integration: bool, cli: &str, line: &str, late: bool, 
     let neighbour = lab.open(integration, false).await;
     let pane = lab.open(integration, false).await;
     lab.type_line(&pane, line).await;
-    let found = lab.until(FIND, || lab.row(&pane).is_some()).await;
+    let found = until(FIND, || lab.row(&pane).is_some()).await;
     match (found, lab.row(&pane)) {
         (Some(took), Some((id, activity))) if id == cli => {
             tally.found += 1;
@@ -474,7 +473,7 @@ async fn negatives(lab: &Lab, integration: bool, cli: &str, command: &str) -> us
     ] {
         let pane = lab.open(integration, false).await;
         lab.type_line(&pane, &line).await;
-        if lab.until(WATCH, || lab.row(&pane).is_some()).await.is_some() {
+        if until(WATCH, || lab.row(&pane).is_some()).await.is_some() {
             false_rows += 1;
             println!("FALSE ROW {cli}: {line:?}");
         }
@@ -490,8 +489,7 @@ async fn two_panes(lab: &Lab, integration: bool, cli: &str, command: &str) {
     let second = lab.open(integration, false).await;
     lab.type_line(&first, command).await;
     lab.type_line(&second, command).await;
-    let both = lab
-        .until(FIND, || {
+    let both = until(FIND, || {
             lab.row(&first).is_some_and(|(id, _)| id == cli)
                 && lab.row(&second).is_some_and(|(id, _)| id == cli)
         })
@@ -510,7 +508,7 @@ async fn managed(lab: &Lab, integration: bool, cli: &str, command: &str) {
     let pane = lab.open(integration, true).await;
     assert_eq!(lab.hub.detector(pane.id), Some(DetectorClaim::Managed));
     lab.type_line(&pane, command).await;
-    let shown = lab.until(WATCH, || lab.row(&pane).is_some()).await;
+    let shown = until(WATCH, || lab.row(&pane).is_some()).await;
     println!("managed pane, {cli}: row {shown:?}");
     assert!(shown.is_none(), "a managed pane got an observed row");
     lab.leave(&pane).await;

@@ -271,3 +271,19 @@ async fn a_bound_runs_status_reports_set_its_activity() {
     wait(10).await;
     assert_eq!(world.activity(1), Some(Activity::Unknown));
 }
+
+/// A report is the bound run's only from when it was found: one seen
+/// before then is not, even once the read that found it was applied.
+#[test]
+fn a_report_from_before_the_run_was_found_is_not_its() {
+    use super::report_target;
+    use crate::ports::{ProcessIdentity, RunGeneration};
+
+    let process = ProcessIdentity::new(10, 1);
+    let generation = RunGeneration::new(1);
+    let bound = Some((generation, process, 3400));
+    assert_eq!(report_target(None, 5000), None);
+    assert_eq!(report_target(bound, 3399), None);
+    assert_eq!(report_target(bound, 3400), Some((generation, process)));
+    assert_eq!(report_target(bound, 9000), Some((generation, process)));
+}

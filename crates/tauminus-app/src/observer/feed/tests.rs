@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 
-use super::{Feed, FeedQueues, Lifecycle, Observed, PaneFeed, submits};
+use super::{Feed, FeedQueues, Lifecycle, Observed, Paste, PaneFeed};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
 use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};
@@ -220,6 +220,7 @@ fn a_gone_observer_costs_the_session_nothing() {
 
 #[test]
 fn a_line_end_submits() {
+    let submits = |bytes: &[u8]| Paste::default().submits(bytes);
     assert!(submits(b"claude\r"));
     assert!(submits(b"a\nb"));
     // A pasted line end is inserted, not run; Enter after the paste runs it.
@@ -231,6 +232,28 @@ fn a_line_end_submits() {
     assert!(!submits(b"claude"));
     assert!(!submits(b"\x1b[13u"));
     assert!(!submits(b""));
+}
+
+/// A large paste reaches the PTY in several writes, and its brackets may
+/// be cut anywhere: only the Enter after it submits.
+#[test]
+fn a_paste_over_several_writes_submits_only_after_it() {
+    let bytes: &[u8] = b"\x1b[200~one\ntwo\rthree\n\x1b[201~\r";
+    for cut in 0..=bytes.len() {
+        for second in cut..=bytes.len() {
+            let mut paste = Paste::default();
+            let parts = [&bytes[..cut], &bytes[cut..second], &bytes[second..]];
+            let submitted: Vec<bool> = parts.iter().map(|part| paste.submits(part)).collect();
+            let last = parts.iter().rposition(|part| !part.is_empty());
+            for (at, submitted) in submitted.iter().enumerate() {
+                assert_eq!(
+                    *submitted,
+                    Some(at) == last,
+                    "cuts {cut} and {second}, part {at}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -324,7 +347,7 @@ fn only_root_status_reports_go_on_and_without_their_text() {
     let bytes: &[u8] = b"\x1b]7501;?\x07\
         \x1b]7501;state=working:app=codex:id=worker.1\x1b\\\
         \x1b]9;Approve?\x07\x07\
-        \x1b]7501;state=blocked:kind=question:app=codex\x1b\\";
+        \x1b]7501;state=blocked:kind=question:app=codex:title=SGk=:msg=Q2FuIEkgcnVuIGxzPw\x1b\\";
     // Whole and a byte at a time.
     for chunk in [bytes.len(), 1] {
         for part in bytes.chunks(chunk) {
@@ -337,7 +360,10 @@ fn only_root_status_reports_go_on_and_without_their_text() {
             }
         }
         assert_eq!(reports.len(), 1, "{chunk}-byte chunks");
-        assert_eq!(reports[0].state, StatusState::Blocked);
+        assert_eq!(
+            reports[0].state,
+            StatusState::Blocked(Some(tauminus_domain::agent_status::InputKind::Question))
+        );
         assert_eq!(reports[0].app.as_deref(), Some("codex"));
         assert_eq!(reports[0].id, None);
         assert_eq!(reports[0].question, None, "no text is kept");
@@ -370,7 +396,7 @@ fn a_report_with_no_room_waits_without_a_resync() {
     };
     assert_eq!(
         report.state,
-        tauminus_domain::osc_status::StatusState::Blocked
+        tauminus_domain::osc_status::StatusState::Blocked(None)
     );
     assert!(queues.evidence.try_recv().is_err(), "no resync");
 }

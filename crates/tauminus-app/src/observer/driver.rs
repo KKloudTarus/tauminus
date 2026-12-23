@@ -67,6 +67,19 @@ pub struct Driver {
     reports: u64,
 }
 
+/// The run a status report seen at `at` belongs to: the pane's bound run,
+/// unless the report came before the run was found. Such a report is not
+/// the run's (ADR 0051), even when the read that found the run was
+/// applied before the report was taken off the queue.
+fn report_target(
+    bound: Option<(RunGeneration, ProcessIdentity, u64)>,
+    at: u64,
+) -> Option<(RunGeneration, ProcessIdentity)> {
+    bound
+        .filter(|&(_, _, found)| at >= found)
+        .map(|(generation, process, _)| (generation, process))
+}
+
 impl std::fmt::Debug for Driver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Driver")
@@ -210,11 +223,17 @@ impl Driver {
                 interactive,
                 at,
             } => {
-                let actions = {
-                    let tracker = &mut self.tracker;
-                    self.hub.batch(|batch| tracker.reset(batch, session))
-                };
-                self.perform(actions);
+                // A bound run is checked by a read, as at attach: the same
+                // process keeps it, the prompt or another process ends it.
+                // Without one, what was lost may have left the tracker's
+                // own state wrong, so it starts over.
+                if self.tracker.bound(session).is_none() {
+                    let actions = {
+                        let tracker = &mut self.tracker;
+                        self.hub.batch(|batch| tracker.reset(batch, session))
+                    };
+                    self.perform(actions);
+                }
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive }, at);
@@ -225,13 +244,7 @@ impl Driver {
                 at,
             } => {
                 let at = self.ms(at);
-                // Before the run was found, it is not the run's: the hub
-                // would refuse it with no run bound, and a read applied
-                // ahead of it in this task must not change that.
-                let Some((generation, process, _)) = self
-                    .tracker
-                    .bound(session)
-                    .filter(|&(_, _, found)| at >= found)
+                let Some((generation, process)) = report_target(self.tracker.bound(session), at)
                 else {
                     return;
                 };

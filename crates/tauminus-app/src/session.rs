@@ -207,6 +207,9 @@ struct SessionEntry {
 pub(crate) struct DesktopInputPermit {
     permit: mpsc::OwnedPermit<TerminalInput>,
     generation: Arc<()>,
+    /// The pane's observer feed, read with the permit so the text is
+    /// scanned outside the registry's lock.
+    observed: Option<Arc<crate::observer::feed::PaneFeed>>,
 }
 
 #[derive(Debug, Default)]
@@ -789,14 +792,22 @@ impl SessionManager {
         &self,
         id: SessionId,
     ) -> Result<Option<DesktopInputPermit>, SessionError> {
-        let (sender, generation) = {
+        let (sender, generation, observed) = {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
             entry.check_controller(InputSource::Desktop)?;
-            (entry.input.clone(), Arc::clone(&entry.local_generation))
+            (
+                entry.input.clone(),
+                Arc::clone(&entry.local_generation),
+                entry.control.observed.clone(),
+            )
         };
         match sender.try_reserve_owned() {
-            Ok(permit) => Ok(Some(DesktopInputPermit { permit, generation })),
+            Ok(permit) => Ok(Some(DesktopInputPermit {
+                permit,
+                generation,
+                observed,
+            })),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::NotFound(id)),
         }
@@ -811,6 +822,11 @@ impl SessionManager {
         complete: Option<crate::ports::ReportComplete>,
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
+        // Scanned before the lock; reported once the text is admitted.
+        let submit = permit
+            .observed
+            .as_ref()
+            .is_some_and(|feed| feed.submits(text.as_bytes()));
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
         entry.check_controller(InputSource::Desktop)?;
@@ -831,11 +847,7 @@ impl SessionManager {
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
             }
-            let observed = entry
-                .control
-                .observed
-                .clone()
-                .filter(|_| crate::observer::feed::submits(text.as_bytes()));
+            let observed = permit.observed.filter(|_| submit);
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
@@ -1119,11 +1131,7 @@ impl SessionManager {
             }
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
-        let submit = match &message {
-            TerminalInput::Data(bytes) => crate::observer::feed::submits(bytes),
-            TerminalInput::Text(text) => crate::observer::feed::submits(text.as_bytes()),
-            _ => false,
-        };
+        let typed = matches!(message, TerminalInput::Data(_) | TerminalInput::Text(_));
         let prepare = || -> Result<_, SessionError> {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
@@ -1179,7 +1187,7 @@ impl SessionManager {
             Ok(Some((
                 entry.input.clone(),
                 InputDelivery::queued(&entry.control.pending_writes, check),
-                entry.control.observed.clone().filter(|_| submit),
+                entry.control.observed.clone().filter(|_| typed),
             )))
         };
         // An interrupt can cancel a transfer during admission, before a writer
@@ -1194,6 +1202,12 @@ impl SessionManager {
         let Some((input, delivery, observed)) = prepared else {
             return Ok(());
         };
+        // Scanned outside the registry's lock, and only for an observed pane.
+        let observed = observed.filter(|feed| match &message {
+            TerminalInput::Data(bytes) => feed.submits(bytes),
+            TerminalInput::Text(text) => feed.submits(text.as_bytes()),
+            _ => false,
+        });
         input
             .send(message.with_delivery(Some(delivery)))
             .await

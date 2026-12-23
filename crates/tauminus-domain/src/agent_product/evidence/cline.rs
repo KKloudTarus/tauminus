@@ -156,6 +156,14 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 Expect::Run(2),
             ),
             case(
+                Check::InteractiveEntry,
+                &[
+                    other(0, NODE, r"C:\Users\me\AppData\Roaming\npm/node_modules/cline/bin/cline"),
+                    other(1, CLINE, r#""summarize the diff" --tui"#),
+                ],
+                Expect::Run(2),
+            ),
+            case(
                 Check::LongOneShot,
                 &[
                     other(0, NODE, r"C:\Users\me\AppData\Roaming\npm/node_modules/cline/bin/cline"),

@@ -113,6 +113,18 @@ enum Intermediate {
     Other,
 }
 
+/// Where a byte's switches go: the scan's output, at the byte's end.
+struct Found<'a> {
+    out: &'a mut Vec<(usize, Switch)>,
+    end: usize,
+}
+
+impl Found<'_> {
+    fn push(&mut self, switch: Switch) {
+        self.out.push((self.end, switch));
+    }
+}
+
 /// Finds mode switches in terminal output, across chunk boundaries.
 #[derive(Debug, Clone)]
 pub struct ModeScanner {
@@ -198,7 +210,7 @@ impl ModeScanner {
     /// One byte that is not part of a C1 control.
     /// `end` is the offset after the byte.
     fn byte(&mut self, byte: u8, end: usize, out: &mut Vec<(usize, Switch)>) {
-        let mut found = Vec::new();
+        let mut found = Found { out, end };
         match self.state {
             State::Ground => {
                 if byte == ESC {
@@ -209,7 +221,6 @@ impl ModeScanner {
             State::Escape => self.escape(byte, &mut found),
             State::Csi { .. } => self.csi_byte(byte, &mut found),
         }
-        out.extend(found.into_iter().map(|switch| (end, switch)));
     }
 
     /// A C1 control: a CSI starts; any other ends what was being read.
@@ -221,7 +232,7 @@ impl ModeScanner {
         }
     }
 
-    fn escape(&mut self, byte: u8, out: &mut Vec<Switch>) {
+    fn escape(&mut self, byte: u8, out: &mut Found<'_>) {
         self.state = State::Ground;
         match byte {
             b'[' => self.start_csi(),
@@ -251,7 +262,7 @@ impl ModeScanner {
         self.params_ignored = false;
     }
 
-    fn csi_byte(&mut self, byte: u8, out: &mut Vec<Switch>) {
+    fn csi_byte(&mut self, byte: u8, out: &mut Found<'_>) {
         let State::Csi {
             prefix,
             intermediate,
@@ -346,7 +357,7 @@ impl ModeScanner {
         &self.params[..self.count.min(MAX_PARAMS)]
     }
 
-    fn dispatch(&self, prefix: Option<u8>, last: u8, out: &mut Vec<Switch>) {
+    fn dispatch(&self, prefix: Option<u8>, last: u8, out: &mut Found<'_>) {
         let params = self.read_params();
         let first = params.first().copied().unwrap_or(0);
         match (prefix, last) {

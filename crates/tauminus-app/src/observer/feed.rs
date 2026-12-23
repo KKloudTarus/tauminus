@@ -193,6 +193,7 @@ impl Feed {
             session,
             evidence: self.evidence.clone(),
             state: Mutex::new(PaneState::default()),
+            paste: Mutex::new(Paste::default()),
         }))
     }
 
@@ -204,31 +205,110 @@ impl Feed {
     }
 }
 
-/// Whether a write submits a line: it has a CR or an LF outside a
-/// bracketed paste. The terminal brackets a paste only when the line
-/// editor turned bracketed paste on, and that editor inserts a pasted line
-/// end rather than running the line. A secret never counts, and is not
-/// passed here.
-pub fn submits(bytes: &[u8]) -> bool {
-    const START: &[u8] = b"\x1b[200~";
-    const END: &[u8] = b"\x1b[201~";
-    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
-    let mut rest = bytes;
-    loop {
-        let start = find(rest, START);
-        let plain = start.map_or(rest, |at| &rest[..at]);
-        if plain.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
-            return true;
+/// Where the input stands in a bracketed paste, across writes: the
+/// terminal brackets a paste only when the line editor turned bracketed
+/// paste on, and that editor inserts a pasted line end rather than running
+/// the line. A large paste reaches the PTY in several writes.
+#[derive(Debug, Default)]
+struct Paste {
+    /// Inside `ESC [ 200 ~` ... `ESC [ 201 ~`.
+    inside: bool,
+    /// How much of a bracket the last write ended in.
+    matched: usize,
+}
+
+impl Paste {
+    /// `ESC [ 2 0`, then `0` or `1`, then `~`.
+    const PREFIX: &'static [u8] = b"\x1b[20";
+
+    /// Whether `bytes` hold a CR or an LF outside a paste.
+    fn submits(&mut self, bytes: &[u8]) -> bool {
+        let mut submit = false;
+        for &byte in bytes {
+            self.bracket(byte);
+            if !self.inside && matches!(byte, b'\r' | b'\n') {
+                submit = true;
+            }
         }
-        let Some(at) = start else {
-            return false;
+        submit
+    }
+
+    fn bracket(&mut self, byte: u8) {
+        let prefix = Self::PREFIX.len();
+        self.matched = match (self.matched, byte) {
+            (at, _) if at < prefix && byte == Self::PREFIX[at] => at + 1,
+            (at, b'0' | b'1') if at == prefix => {
+                // The digit picks the bracket; `~` confirms it below.
+                prefix + 1 + usize::from(byte == b'1')
+            }
+            (at, b'~') if at > prefix => {
+                self.inside = at == prefix + 1;
+                0
+            }
+            (_, 0x1b) => 1,
+            _ => 0,
         };
-        let pasted = &rest[at + START.len()..];
-        // A paste cut off in this write ends with it.
-        let Some(end) = find(pasted, END) else {
-            return false;
-        };
-        rest = &pasted[end + END.len()..];
+    }
+}
+
+/// What one scanner found in a batch, before it is merged in output order.
+enum Found {
+    Mark(Mark),
+    Switch(Switch),
+    Report(StatusReport),
+}
+
+/// What a batch gives the observer, before each kind is collapsed to its
+/// last.
+enum Pending {
+    Evidence(Evidence),
+    Report(StatusReport),
+}
+
+impl Pending {
+    fn same_kind(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Evidence(a), Self::Evidence(b)) => a == b,
+            (Self::Report(_), Self::Report(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A shell integration mark's evidence, as it moves the pane between its
+/// prompt and a command.
+fn mark_evidence(state: &mut PaneState, mark: Mark, batch: &mut Vec<Pending>) {
+    match mark {
+        Mark::Output => {
+            state.at_prompt = false;
+            state.fresh = Modes::default();
+            batch.push(Pending::Evidence(Evidence::CommandStart));
+        }
+        Mark::Done { .. } | Mark::Prompt { secondary: false } => {
+            // `D` and the `A` after it are one return.
+            if !state.at_prompt {
+                state.at_prompt = true;
+                state.fresh = Modes::default();
+                batch.push(Pending::Evidence(Evidence::PromptReturn));
+            }
+        }
+        Mark::Prompt { secondary: true } | Mark::Input | Mark::Unreadable => {}
+    }
+}
+
+/// A mode switch's evidence: an edge the running command made fresh, or
+/// one at the prompt.
+fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pending>) {
+    let turned_on = state.modes.apply(switch);
+    if !switch.on {
+        state.fresh.apply(switch);
+    } else if !state.at_prompt {
+        // The first time the running command switches it on.
+        if state.fresh.apply(switch) {
+            batch.push(Pending::Evidence(Evidence::ModeEdge { fresh: true }));
+        }
+    } else if turned_on {
+        batch.push(Pending::Evidence(Evidence::ModeEdge { fresh: false }));
     }
 }
 
@@ -238,6 +318,8 @@ pub struct PaneFeed {
     session: SessionId,
     evidence: mpsc::Sender<Observed>,
     state: Mutex<PaneState>,
+    /// Kept apart from `state`: input never waits for an output scan.
+    paste: Mutex<Paste>,
 }
 
 #[derive(Debug)]
@@ -261,6 +343,7 @@ struct PaneState {
     held: Option<Observed>,
     found_marks: Vec<ScanEvent>,
     found_switches: Vec<(usize, Switch)>,
+    found_reports: Vec<(usize, OscSignal)>,
 }
 
 impl Default for PaneState {
@@ -276,7 +359,23 @@ impl Default for PaneState {
             lost: false,
             found_marks: Vec::new(),
             found_switches: Vec::new(),
+            found_reports: Vec::new(),
         }
+    }
+}
+
+/// The most a scan buffer keeps between batches: a batch dense with
+/// escapes may grow one far past what ordinary output needs.
+const KEPT_CAPACITY: usize = 256;
+
+impl PaneState {
+    fn shrink(&mut self) {
+        self.found_marks.clear();
+        self.found_switches.clear();
+        self.found_reports.clear();
+        self.found_marks.shrink_to(KEPT_CAPACITY);
+        self.found_switches.shrink_to(KEPT_CAPACITY);
+        self.found_reports.shrink_to(KEPT_CAPACITY);
     }
 }
 
@@ -291,97 +390,92 @@ impl PaneFeed {
         state.found_switches.clear();
         let _ = state.marks.scan(bytes, &mut state.found_marks);
         state.switches.scan(bytes, &mut state.found_switches);
-        let reports = state.reports.feed(bytes);
-        if state.found_marks.is_empty() && state.found_switches.is_empty() && reports.is_empty() {
+        state.reports.scan(bytes, &mut state.found_reports);
+        if state.found_marks.is_empty()
+            && state.found_switches.is_empty()
+            && state.found_reports.is_empty()
+        {
             return;
         }
         let at = Instant::now();
-        let marks = std::mem::take(&mut state.found_marks);
-        let switches = std::mem::take(&mut state.found_switches);
-        // In output order: a mark and a switch never end at the same byte.
-        let mut marks_iter = marks.iter().filter_map(|event| match *event {
-            ScanEvent::Mark { mark, end, .. } => Some((end, mark)),
+        // In output order: no two of them end at the same byte.
+        let mut found: Vec<(usize, Found)> = Vec::new();
+        found.extend(state.found_marks.iter().filter_map(|event| match *event {
+            ScanEvent::Mark { mark, end, .. } => Some((end, Found::Mark(mark))),
             // The mode scanner is the one that reads modes: it also knows
             // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
             ScanEvent::AltScreen { .. } => None,
-        });
-        let mut switches_iter = switches.iter().copied();
-        let mut next_mark = marks_iter.next();
-        let mut next_switch = switches_iter.next();
-        loop {
-            match (next_mark, next_switch) {
-                (Some((mark_end, mark)), Some((switch_end, _))) if mark_end <= switch_end => {
-                    self.mark(state, mark, at);
-                    next_mark = marks_iter.next();
+        }));
+        found.extend(
+            state
+                .found_switches
+                .iter()
+                .map(|&(end, switch)| (end, Found::Switch(switch))),
+        );
+        found.extend(
+            state
+                .found_reports
+                .drain(..)
+                .filter_map(|(end, signal)| match signal {
+                    OscSignal::Status(report) if report.id.is_none() => {
+                        Some((end, Found::Report(report)))
+                    }
+                    _ => None,
+                }),
+        );
+        found.sort_by_key(|&(end, _)| end);
+        let mut batch = Vec::new();
+        for (_, item) in found {
+            match item {
+                Found::Mark(mark) => mark_evidence(state, mark, &mut batch),
+                Found::Switch(switch) => switch_evidence(state, switch, &mut batch),
+                Found::Report(mut report) => {
+                    // No text is kept.
+                    report.question = None;
+                    batch.push(Pending::Report(report));
                 }
-                (_, Some((_, switch))) => {
-                    self.switch(state, switch, at);
-                    next_switch = switches_iter.next();
-                }
-                (Some((_, mark)), None) => {
-                    self.mark(state, mark, at);
-                    next_mark = marks_iter.next();
-                }
-                (None, None) => break,
             }
         }
-        state.found_marks = marks;
-        state.found_switches = switches;
-        for signal in reports {
-            if let OscSignal::Status(mut report) = signal
-                && report.id.is_none()
-            {
-                // No text is kept.
-                report.question = None;
-                let item = Observed::Status {
-                    session: self.session,
-                    report,
-                    at,
-                };
-                self.queue(state, item, at);
+        // Of each kind only the last counts: a flood of marks or reports
+        // in one batch is one item each, so no pane fills the shared queue.
+        let mut kept: Vec<Pending> = Vec::new();
+        for item in batch.into_iter().rev() {
+            if !kept.iter().any(|k| k.same_kind(&item)) {
+                kept.push(item);
             }
         }
+        for item in kept.into_iter().rev() {
+            match item {
+                Pending::Evidence(evidence) => self.send(state, evidence, at),
+                Pending::Report(report) => {
+                    let item = Observed::Status {
+                        session: self.session,
+                        report,
+                        at,
+                    };
+                    self.queue(state, item, at);
+                }
+            }
+        }
+        state.shrink();
     }
 
     /// The session accepted a write that [`submits`]: typed, sent as bytes
     /// or pasted.
+    /// Whether input the session is about to write submits a line: a CR
+    /// or an LF outside a bracketed paste. A secret is never passed here.
+    /// Called with the input, before [`Self::submitted`].
+    pub fn submits(&self, bytes: &[u8]) -> bool {
+        self.paste
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .submits(bytes)
+    }
+
     pub fn submitted(&self) {
         let mut state = self.lock();
         state.at_prompt = false;
         self.send(&mut state, Evidence::Submit, Instant::now());
-    }
-
-    fn mark(&self, state: &mut PaneState, mark: Mark, at: Instant) {
-        match mark {
-            Mark::Output => {
-                state.at_prompt = false;
-                state.fresh = Modes::default();
-                self.send(state, Evidence::CommandStart, at);
-            }
-            Mark::Done { .. } | Mark::Prompt { secondary: false } => {
-                // `D` and the `A` after it are one return.
-                if !state.at_prompt {
-                    state.at_prompt = true;
-                    state.fresh = Modes::default();
-                    self.send(state, Evidence::PromptReturn, at);
-                }
-            }
-            Mark::Prompt { secondary: true } | Mark::Input | Mark::Unreadable => {}
-        }
-    }
-
-    fn switch(&self, state: &mut PaneState, switch: Switch, at: Instant) {
-        let turned_on = state.modes.apply(switch);
-        if !switch.on {
-            state.fresh.apply(switch);
-        } else if !state.at_prompt {
-            // The first time the running command switches it on.
-            if state.fresh.apply(switch) {
-                self.send(state, Evidence::ModeEdge { fresh: true }, at);
-            }
-        } else if turned_on {
-            self.send(state, Evidence::ModeEdge { fresh: false }, at);
-        }
     }
 
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {
@@ -414,10 +508,8 @@ impl PaneFeed {
         if state.lost {
             return;
         }
-        if let Some(held) = state.held.take()
-            && !self.offer(held.clone())
-        {
-            state.held = Some(held);
+        if let Some(held) = state.held.take() {
+            state.held = self.try_offer(held).err();
         }
     }
 
@@ -442,9 +534,14 @@ impl PaneFeed {
     /// Whether the item was queued, or needs no queue: an observer that is
     /// gone reads nothing.
     fn offer(&self, item: Observed) -> bool {
+        self.try_offer(item).is_ok()
+    }
+
+    /// Queues the item, or gives it back when there is no room.
+    fn try_offer(&self, item: Observed) -> Result<(), Observed> {
         match self.evidence.try_send(item) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => false,
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(item)) => Err(item),
         }
     }
 
