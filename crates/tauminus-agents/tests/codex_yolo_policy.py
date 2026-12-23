@@ -104,9 +104,9 @@ def observe(codex, args, env, work):
         text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", captured[start:])
         return text.decode(errors="replace")
 
-    def wait_for(pattern):
+    def wait_for(pattern, wait=40):
         nonlocal ended
-        deadline = time.monotonic() + 40
+        deadline = time.monotonic() + wait
         start = len(captured)
         while time.monotonic() < deadline and not ended:
             if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
@@ -133,7 +133,9 @@ def observe(codex, args, env, work):
         raise AssertionError(f"Codex did not display {pattern!r}: {captured[-1200:]!r}")
 
     try:
-        if wait_for(SESSION) is None:
+        # Offline, the app-server daemon the TUI starts took 5 to 69 s
+        # before the session id showed (0.179.0 and 0.180.0).
+        if wait_for(SESSION, 150) is None:
             lines = [l.strip() for l in plain().splitlines() if "rror" in l]
             return "refused", lines[:2]
         os.write(fd, b"/status")
