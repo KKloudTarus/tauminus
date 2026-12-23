@@ -24,6 +24,15 @@ export type ObservedPane =
  */
 export const MAX_BUFFERED = 1024;
 
+/**
+ * How far the store's copy can be trusted, apart from the capability (which
+ * says whether runs can be observed at all) and from the rows themselves:
+ * `live` follows the backend; `loading` waits for a snapshot; `failed` is a
+ * transient read error, with the last rows kept until a read succeeds;
+ * `off` is stopped, with nothing kept.
+ */
+export type ObservedReadState = "off" | "loading" | "live" | "failed";
+
 const LEGACY_OFF: PaneDetectorView = { detector: "legacy", reason: "disabled" };
 
 /**
@@ -46,6 +55,8 @@ export class ObservedAgentsStore {
   #again = false;
   #local: Promise<ObserverCapabilityView | undefined> | undefined;
   #stopped = true;
+  /** The last subscription or snapshot read failed. */
+  #failed = false;
   #version = 0;
 
   constructor(client: ObservedSessionsClient) {
@@ -76,6 +87,7 @@ export class ObservedAgentsStore {
   stop(): void {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#failed = false;
     this.#release();
     this.#local = undefined;
     this.#mirror.clear();
@@ -85,6 +97,12 @@ export class ObservedAgentsStore {
   /** Started and not stopped. */
   get active(): boolean {
     return !this.#stopped;
+  }
+
+  get readState(): ObservedReadState {
+    if (this.#stopped) return "off";
+    if (this.#mirror.watermark !== undefined) return "live";
+    return this.#failed ? "failed" : "loading";
   }
 
   subscribe(listener: () => void): () => void {
@@ -143,7 +161,13 @@ export class ObservedAgentsStore {
       .catch(() => undefined);
     this.#subscription = subscription;
     // Subscribed first, so the snapshot misses nothing the stream will not send.
-    if ((await subscription) === undefined || this.#subscription !== subscription) return;
+    const id = await subscription;
+    if (this.#subscription !== subscription) return;
+    if (id === undefined) {
+      // Nothing will arrive on a failed subscription: the next reconnect retries.
+      this.#fail();
+      return;
+    }
     await this.#resnapshot();
   }
 
@@ -172,6 +196,10 @@ export class ObservedAgentsStore {
         if (this.#buffer.length > MAX_BUFFERED) {
           // Far behind: a snapshot taken from now on covers what was dropped.
           this.#buffer = [];
+          void this.#resnapshot();
+        } else if (this.#failed) {
+          // The backend sent something after a failed read: read again now,
+          // driven by the stream and never by a timer.
           void this.#resnapshot();
         }
         continue;
@@ -203,10 +231,12 @@ export class ObservedAgentsStore {
           // oxlint-disable-next-line no-await-in-loop -- one snapshot at a time, by design
           snapshot = await this.#client.snapshot();
         } catch {
-          // The next gap or reconnect loads again; nothing polls.
+          // The next change, gap or reconnect loads again; nothing polls.
+          if (!this.#stopped && subscription === this.#subscription) this.#fail();
           return;
         }
         if (this.#stopped || subscription !== this.#subscription) return;
+        this.#failed = false;
         this.#mirror.load(snapshot);
         const buffered = this.#buffer;
         this.#buffer = [];
@@ -221,6 +251,11 @@ export class ObservedAgentsStore {
     } finally {
       this.#loading = false;
     }
+  }
+
+  #fail(): void {
+    this.#failed = true;
+    this.#changed();
   }
 
   #changed(): void {

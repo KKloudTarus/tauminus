@@ -261,17 +261,48 @@ describe("ObservedAgentsStore (#1047)", () => {
     expect(store.rows()).toEqual([row("o1", 1, 1, last)]);
   });
 
-  it("keeps nothing and loads again at the next gap when a snapshot fails", async () => {
+  it("tells a failed read from no runs, and reads again on the next change", async () => {
     const fake = new FakeObservedSessions().passive();
     fake.failSnapshot = true;
     const { store } = await started(fake);
-    fake.send(upsert(1, row("o1", 1, 1, 1)));
+    expect(store.readState).toBe("failed");
     expect(store.rows()).toEqual([]);
+    // The backend sends again: the store reads again, with no gap and no timer.
     fake.failSnapshot = false;
     fake.current = { watermark: 1, rows: [row("o1", 1, 1, 1)], badges: [] };
+    fake.send(upsert(2, row("o2", 2, 1, 1)));
+    await settle();
+    expect(store.readState).toBe("live");
+    expect(store.rows()).toEqual([row("o1", 1, 1, 1), row("o2", 2, 1, 1)]);
+    expect(fake.calls.snapshot).toBe(2);
+  });
+
+  it("keeps the last rows through a failed read and loads again at a gap", async () => {
+    const { fake, store } = await started();
+    fake.send(upsert(1, row("o1", 1, 1, 1)));
+    fake.failSnapshot = true;
     fake.emit({ kind: "gap" });
     await settle();
+    expect(store.readState).toBe("failed");
     expect(store.rows()).toEqual([row("o1", 1, 1, 1)]);
+    fake.failSnapshot = false;
+    fake.current = { watermark: 3, rows: [], badges: [] };
+    fake.emit({ kind: "gap" });
+    await settle();
+    expect([store.readState, store.rows()]).toEqual(["live", []]);
+  });
+
+  it("says a subscription that failed is not loading", async () => {
+    const fake = new FakeObservedSessions().passive();
+    vi.spyOn(fake, "watch").mockRejectedValueOnce(new Error("limit"));
+    const store = new ObservedAgentsStore(fake);
+    expect(store.readState).toBe("off");
+    await store.start();
+    expect(store.readState).toBe("failed");
+    await store.reconnect();
+    expect(store.readState).toBe("live");
+    store.stop();
+    expect(store.readState).toBe("off");
   });
 
   it("sets no timer and writes no storage", async () => {
