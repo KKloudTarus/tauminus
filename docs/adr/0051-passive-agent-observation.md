@@ -301,6 +301,28 @@ rule on evidence, including the interactive evidence it asks for and what an
 attach may use; a change that does so moves the slow windows and those
 checkpoints in the same pull request, with the reason.
 
+### WSL
+
+A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
+process this machine can read for it is the launcher: `wsl.exe`, the
+`bash.exe` Windows ships (in a system folder, as an app execution alias, or
+found by `PATH` under its bare name), or a distro's launcher such as
+`ubuntu.exe`. A Linux run's identity lives in the distro's own process
+tree. Reading it would need a reader inside the distro, and the observer
+never invokes WSL, wakes or lists a distro, or deploys a helper. A Windows
+pid, a distro's name or the launcher's arguments are never evidence for a
+Linux run.
+
+So the local adapter mints no probe root for a shell that starts WSL, and
+the hub claims its pane for the legacy path with `Remote`. Typed inside a
+PowerShell or cmd pane, `wsl` is another process in front: the walk checks
+only that it is alive and never opens its arguments or anything below it,
+including a Windows binary started through interop. A managed launch into
+WSL keeps its managed claim. Supporting WSL needs a backend that holds an
+authenticated distro instance with a Linux PTY and a verified foreground
+identity there, scoped by host, distro instance, session, pane and
+generation. That backend would declare its own capability.
+
 ## Consequences
 
 - #1045 and the other native adapters implement `ForegroundProbe` and
