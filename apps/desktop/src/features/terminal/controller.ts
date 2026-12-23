@@ -2967,8 +2967,11 @@ export class TerminalController {
   getStatus = (): TerminalStatus => this.#status;
 
   getDesktopControl = () => this.#desktopControl;
-  /** The first checkpoint of a session shown again closes no gap. */
-  getScreenGap = () => this.#screenGap && !this.#attached;
+  /**
+   * The first checkpoint of a session shown again closes no gap, but without
+   * one the person must be able to go on from a blank screen.
+   */
+  getScreenGap = () => this.#screenGap && (!this.#attached || this.#checkpointUnavailable);
   getCheckpointUnavailable = () => this.#checkpointUnavailable;
 
   resumeLiveOutput(): void {

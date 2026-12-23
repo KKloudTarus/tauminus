@@ -673,6 +673,36 @@ async fn an_exit_told_to_a_page_that_just_went_counts_as_unseen() {
     assert_eq!((listed.len(), listed[0].seen), (1, false));
 }
 
+/// A page asked for the session as its stream ended, and went before the
+/// answer: the next page still has to hear how it ended.
+#[tokio::test(start_paused = true)]
+async fn a_request_of_a_page_that_went_leaves_the_end_unseen() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    h.sessions.page_gone();
+    settle().await;
+    let asked = h.sessions.page();
+    let ended = TerminalEvent::Exited { code: Some(7) };
+    remote.events.send(ended).await.unwrap();
+    settle().await;
+    h.sessions.page_gone();
+    let sink = RecordingSink::default();
+    let (reply, attached) = tokio::sync::oneshot::channel();
+    let view = AppView {
+        number: 2,
+        sink: Box::new(PageSink(sink.clone(), asked)),
+    };
+    ViewRequest::Attach { view, reply }.answer_ended(id, &h.sessions.ended);
+    let refused = attached.await.unwrap();
+    assert!(matches!(refused, Err(SessionError::ViewReplaced)));
+    assert_eq!(sink.exits(), Vec::<Option<u32>>::new());
+    assert!(!h.sessions.list()[0].seen);
+    let now = PageSink(RecordingSink::default(), h.sessions.page());
+    let shown = h.sessions.attach_view(id, now).await.unwrap();
+    assert_eq!(shown.end.unwrap().code, Some(7));
+    assert!(h.sessions.list()[0].seen);
+}
+
 /// A program that prints faster than the pump reads: with no view nothing
 /// pauses it, and the pump must still answer views and the close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

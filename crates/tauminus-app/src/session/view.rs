@@ -122,6 +122,8 @@ pub(super) struct EndedSessions {
     kept: HashMap<SessionId, Ended>,
     max_seen: usize,
     order: u64,
+    /// The page now loaded, as [`SessionManager::page`] counts them.
+    page: u64,
 }
 
 impl std::fmt::Debug for EndedSessions {
@@ -138,6 +140,7 @@ impl EndedSessions {
             kept: HashMap::new(),
             max_seen,
             order: 0,
+            page: 0,
         }
     }
 
@@ -183,8 +186,13 @@ impl EndedSessions {
         self.kept.remove(&id).is_some()
     }
 
-    /// Gives `view` the last screen of `id` and how it ended.
+    /// Gives `view` the last screen of `id` and how it ended. A page that
+    /// went may have asked before it did. Its channel need not fail, and it
+    /// must not count as having seen the end.
     fn show(&mut self, id: SessionId, view: &View) -> Result<AttachedView, SessionError> {
+        if view.sink.page().is_some_and(|page| page != self.page) {
+            return Err(SessionError::ViewReplaced);
+        }
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
         let drawn = match ended.screen.snapshot() {
@@ -292,7 +300,8 @@ impl SessionManager {
     /// Returns how many sessions run on.
     pub fn page_gone(&self) -> usize {
         let sessions = lock(&self.sessions);
-        self.page.fetch_add(1, Ordering::Relaxed);
+        let page = self.page.fetch_add(1, Ordering::Relaxed) + 1;
+        lock(&self.ended).page = page;
         for entry in sessions.values() {
             // A dead page's channel need not fail, so the pump is told.
             let control = &entry.control;

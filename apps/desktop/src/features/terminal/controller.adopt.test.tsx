@@ -423,6 +423,26 @@ describe("a terminal that shows a session already running", () => {
     expect(screen(controller)[0]).toBe("$ vim");
   });
 
+  it("may go on from a blank screen when the backend cannot draw its own", async () => {
+    const sessions = new LiveSession("unused", SHELL);
+    const { begin } = sessions;
+    sessions.begin = (events) =>
+      begin({ ...events, onScreenSnapshot: () => events.onScreenGap?.() });
+    sessions.extra = {
+      recoverScreen: async () => {
+        throw new SessionCommandError({ code: "unavailable", message: "too much to draw" });
+      },
+    };
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.getCheckpointUnavailable()).toBe(true));
+    expect(controller.getScreenGap()).toBe(true);
+    controller.resumeLiveOutput();
+    await painted(controller);
+    expect(controller.getScreenGap()).toBe(false);
+    await print(controller, sessions, "on it goes");
+    expect(screen(controller)[0]).toBe("on it goes");
+  });
+
   it("offers no new agent it cannot start when a remote agent's connection goes", async () => {
     const sessions = new LiveSession("working");
     const controller = adopt(sessions, {
