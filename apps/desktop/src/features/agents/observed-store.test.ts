@@ -292,22 +292,35 @@ describe("ObservedAgentsStore (#1047)", () => {
     expect([store.readState, store.rows()]).toEqual(["live", []]);
   });
 
-  it("says a subscription that failed is not loading", async () => {
+  it("says a subscription that failed is not loading, and claims no pane", async () => {
     const fake = new FakeObservedSessions().passive();
+    fake.detectors.set(1, { detector: "observer" });
     vi.spyOn(fake, "watch").mockRejectedValueOnce(new Error("limit"));
     const store = new ObservedAgentsStore(fake);
     expect(store.readState).toBe("off");
     await store.start();
     expect(store.readState).toBe("failed");
+    // No stream would mark the pane: it keeps the legacy path.
+    expect(await store.detector(1)).toEqual({ detector: "legacy", reason: "disabled" });
     await store.reconnect();
     expect(store.readState).toBe("live");
+    expect(await store.detector(1)).toEqual({ detector: "observer" });
     store.stop();
     expect(store.readState).toBe("off");
   });
 
   it("sets no timer and writes no storage", async () => {
     vi.useFakeTimers();
-    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    // The Node project has no Web Storage: a stub records any write.
+    const setItem = vi.fn<(key: string, value: string) => void>();
+    const storage = {
+      setItem,
+      getItem: () => null,
+      removeItem: vi.fn<(key: string) => void>(),
+      clear: vi.fn<() => void>(),
+    };
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("sessionStorage", storage);
     const fake = new FakeObservedSessions().passive();
     const store = new ObservedAgentsStore(fake);
     await store.start();
@@ -316,6 +329,74 @@ describe("ObservedAgentsStore (#1047)", () => {
     await vi.runAllTimersAsync();
     expect(vi.getTimerCount()).toBe(0);
     expect(setItem).not.toHaveBeenCalled();
+    store.stop();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["a reconnect", (store: ObservedAgentsStore) => store.reconnect()],
+    [
+      "a stop and a start",
+      (store: ObservedAgentsStore) => {
+        store.stop();
+        return store.start();
+      },
+    ],
+  ])("loads again after %s while a snapshot loads", async (_, again) => {
+    const fake = new FakeObservedSessions().passive();
+    fake.holdSnapshots = true;
+    const store = new ObservedAgentsStore(fake);
+    void store.start();
+    await settle();
+    expect(fake.calls.snapshot).toBe(1);
+    void again(store);
+    await settle();
+    fake.holdSnapshots = false;
+    fake.releaseSnapshot();
+    await settle();
+    fake.send(upsert(1, row("o1", 1, 1, 1)));
+    await settle();
+    expect(store.readState).toBe("live");
+    expect(fake.calls.snapshot).toBe(2);
+    expect(store.rows()).toHaveLength(1);
+    store.stop();
+  });
+
+  it("reads again for a gap that came while a failing snapshot loaded", async () => {
+    const fake = new FakeObservedSessions().passive();
+    fake.holdSnapshots = true;
+    const store = new ObservedAgentsStore(fake);
+    void store.start();
+    await settle();
+    fake.emit({ kind: "gap" });
+    fake.failSnapshot = true;
+    fake.releaseSnapshot();
+    await settle();
+    // The failed read gave way to the one the gap queued.
+    expect(fake.calls.snapshot).toBe(2);
+    fake.failSnapshot = false;
+    fake.current = { watermark: 4, rows: [row("o1", 1, 1, 1)], badges: [] };
+    fake.releaseSnapshot();
+    await settle();
+    expect(store.readState).toBe("live");
+    expect(store.rows().map((r) => r.observationId)).toEqual(["o1"]);
+    store.stop();
+  });
+
+  it("drops a load queued for a subscription a failed reconnect replaced", async () => {
+    const fake = new FakeObservedSessions().passive();
+    fake.holdSnapshots = true;
+    const store = new ObservedAgentsStore(fake);
+    void store.start();
+    await settle();
+    fake.emit({ kind: "gap" });
+    vi.spyOn(fake, "watch").mockRejectedValueOnce(new Error("limit"));
+    await store.reconnect();
+    fake.holdSnapshots = false;
+    fake.releaseSnapshot();
+    await settle();
+    expect(fake.calls.snapshot).toBe(1);
+    expect(store.readState).toBe("failed");
     store.stop();
   });
 

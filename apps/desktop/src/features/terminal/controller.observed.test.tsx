@@ -286,6 +286,27 @@ describe("the detector that owns a pane (ADR 0051, #1047)", () => {
     expect(sessions.reads).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the legacy path when the observer stops while the claim is read", async () => {
+    const fake = new FakeObservedSessions().passive();
+    let answer!: (claim: { detector: "observer" }) => void;
+    vi.spyOn(fake, "detector").mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { sessions, controller, store } = await pane(fake);
+    await expect.poll(() => controller.detector).toBe("pending");
+    sessions.agent = "pi";
+    await enter(controller);
+    // A rollback while the answer is held: the stopped store sends nothing.
+    store?.stop();
+    answer({ detector: "observer" });
+    await expect.poll(() => controller.detector).toBe("legacy");
+    // The held Enter is looked at once, by the legacy watch.
+    await expect.poll(() => controller.foregroundAgent, { timeout: 3000 }).toBe("Pi");
+    expect(sessions.reads).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores a claim that comes after its session ended", async () => {
     const fake = new FakeObservedSessions().passive();
     let answer!: (claim: { detector: "observer" }) => void;

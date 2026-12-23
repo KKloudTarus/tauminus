@@ -31,7 +31,7 @@ export const MAX_BUFFERED = 1024;
  * transient read error, with the last rows kept until a read succeeds;
  * `off` is stopped, with nothing kept.
  */
-export type ObservedReadState = "off" | "loading" | "live" | "failed";
+type ObservedReadState = "off" | "loading" | "live" | "failed";
 
 const LEGACY_OFF: PaneDetectorView = { detector: "legacy", reason: "disabled" };
 
@@ -57,6 +57,8 @@ export class ObservedAgentsStore {
   #stopped = true;
   /** The last subscription or snapshot read failed. */
   #failed = false;
+  /** The current subscription failed: nothing will arrive until a reconnect. */
+  #watchFailed = false;
   #version = 0;
 
   constructor(client: ObservedSessionsClient) {
@@ -88,6 +90,7 @@ export class ObservedAgentsStore {
     if (this.#stopped) return;
     this.#stopped = true;
     this.#failed = false;
+    this.#watchFailed = false;
     this.#release();
     this.#local = undefined;
     this.#mirror.clear();
@@ -135,6 +138,9 @@ export class ObservedAgentsStore {
    */
   async detector(sessionId: number): Promise<PaneDetectorView | null> {
     if (this.#stopped) return LEGACY_OFF;
+    // With no stream behind the store, an observer claim would leave the
+    // pane with no mark: the pane keeps the legacy path instead.
+    if (this.#watchFailed) return LEGACY_OFF;
     const capability = await this.capability();
     // The switch is the one reason that holds for every host alike.
     if (capability?.status === "unsupported" && capability.reason === "disabled") return LEGACY_OFF;
@@ -156,6 +162,7 @@ export class ObservedAgentsStore {
   async #connect(): Promise<void> {
     this.#mirror.lost();
     this.#buffer = [];
+    this.#watchFailed = false;
     const subscription = this.#client
       .watch((event) => this.#receive(subscription, event))
       .catch(() => undefined);
@@ -165,6 +172,7 @@ export class ObservedAgentsStore {
     if (this.#subscription !== subscription) return;
     if (id === undefined) {
       // Nothing will arrive on a failed subscription: the next reconnect retries.
+      this.#watchFailed = true;
       this.#fail();
       return;
     }
@@ -175,6 +183,8 @@ export class ObservedAgentsStore {
     const subscription = this.#subscription;
     this.#subscription = undefined;
     this.#buffer = [];
+    // A load queued for the old subscription must not load one for the next.
+    this.#again = false;
     void subscription
       ?.then((id) => (id === undefined ? undefined : this.#client.release(id)))
       .catch(() => undefined);
@@ -214,28 +224,39 @@ export class ObservedAgentsStore {
     if (changed) this.#changed();
   }
 
-  /** Loads a snapshot, one at a time; a request during a load runs once after it. */
+  /**
+   * Loads a snapshot, one at a time; a request during a load runs once after
+   * it. Each pass is for the subscription current when it starts: a pass
+   * that ends after a reconnect, or that failed, gives way to the one queued
+   * meanwhile, and fails the store only when none is.
+   */
   async #resnapshot(): Promise<void> {
     if (this.#loading) {
       this.#again = true;
       return;
     }
     this.#loading = true;
-    const subscription = this.#subscription;
     try {
       do {
         this.#again = false;
+        if (this.#stopped) return;
+        const subscription = this.#subscription;
         this.#mirror.lost();
         let snapshot;
         try {
           // oxlint-disable-next-line no-await-in-loop -- one snapshot at a time, by design
           snapshot = await this.#client.snapshot();
         } catch {
-          // The next change, gap or reconnect loads again; nothing polls.
+          // A pass queued meanwhile reads again. Otherwise the next change,
+          // gap or reconnect does; nothing polls.
+          if (this.#again) continue;
           if (!this.#stopped && subscription === this.#subscription) this.#fail();
           return;
         }
-        if (this.#stopped || subscription !== this.#subscription) return;
+        if (this.#stopped) return;
+        // Loaded for a subscription since replaced: the pass its connect
+        // queued, if any, loads for the current one.
+        if (subscription !== this.#subscription) continue;
         this.#failed = false;
         this.#mirror.load(snapshot);
         const buffered = this.#buffer;

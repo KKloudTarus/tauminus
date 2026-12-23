@@ -284,11 +284,14 @@ a submit meanwhile is held and pokes it only if the answer is `legacy`, so
 no two detectors read one pane. `observer` disposes the pane's `ForegroundWatch` and reads the store's run
 or badge; `managed` stops both; `legacy` keeps the watch. When the store
 stops (a rollback), every observer-owned pane drops its observed state and
-starts one legacy watch again.
+starts one legacy watch again; a claim answered after the store stopped
+counts as `legacy`, so a submit held meanwhile pokes that watch once. While
+the store's subscription has failed it answers `legacy` for every pane, as
+no stream would mark one.
 
 `apps/desktop/src/ipc/observed-agent-fixtures.ts` is generated from the fake
 producer's scenarios through these views (run replacement, stale state,
-managed takeover, reconnect). `cargo xtask bindings` regenerates it with the
+managed takeover, reconnect, and a badge). `cargo xtask bindings` regenerates it with the
 bindings, and CI fails when either is stale.
 
 ### One switch and one detector per pane
@@ -296,7 +299,8 @@ bindings, and CI fails when either is stale.
 `ObserverMode` is the one internal composition switch: a constant in the
 desktop's composition root, never a user setting. The backend claims each
 pane in the session's attach path (`ObservationHub::claim`), before the
-session's handle reaches the view, and returns the claim with the handle.
+session's handle reaches the view; the view reads the claim with
+`observed_agents_detector`.
 The claim takes the pane's binding, the stream's probe root and whether
 the session is managed (`PaneAttach`):
 

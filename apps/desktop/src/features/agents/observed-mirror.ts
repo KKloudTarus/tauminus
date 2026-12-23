@@ -8,7 +8,7 @@ import type {
 } from "@/ipc/index.ts";
 
 /** What {@link ObservedMirror.apply} did with a change. */
-export type Applied = "applied" | "ignored" | "needsSnapshot";
+type Applied = "applied" | "ignored" | "needsSnapshot";
 
 /**
  * Observed runs and badges rebuilt from a snapshot and the numbered

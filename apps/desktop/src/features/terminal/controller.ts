@@ -424,7 +424,7 @@ function plainModes(terminal: Terminal): string {
  * `ObservedAgentsStore` gives it: which detector owns a session's pane, and
  * the run or badge the pane shows. Read only.
  */
-export interface PaneObserver {
+interface PaneObserver {
   /** False once stopped: a rollback to the legacy path. */
   readonly active: boolean;
   detector(sessionId: number): Promise<PaneDetectorView | null>;
@@ -3563,7 +3563,10 @@ export class TerminalController {
    * legacy watch back, once.
    */
   #own(claim: PaneDetectorView | null): void {
-    const owner = claim?.detector ?? "legacy";
+    // A claim answered after the store stopped (a rollback while it was
+    // pending) is stale: the stopped store sends nothing more, so the pane
+    // keeps the legacy watch and replays a held submit once.
+    const owner = this.#paneObserver?.active ? (claim?.detector ?? "legacy") : "legacy";
     const poked = this.#pokedWhilePending;
     this.#pokedWhilePending = false;
     if (owner === "legacy") {
