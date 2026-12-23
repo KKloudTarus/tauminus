@@ -95,7 +95,7 @@ export function AgentSessionInfo({ shell, tab }: { shell: Workbench; tab: Tab })
   if (!status) return null;
   const row = status.kind === "row" ? status.row : undefined;
   const evidence = row?.explanation;
-  const kind = inputKindText(row?.inputKind ?? null);
+  const kind = inputKindText(status.kind === "placeholder" ? null : status.row.inputKind);
   const activity =
     status.kind === "placeholder"
       ? status.word

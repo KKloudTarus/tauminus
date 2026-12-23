@@ -67,7 +67,14 @@ export function AgentStatusIcon({ status, id }: { status: AgentStatus; id?: stri
       style={{ color: `var(--tm-status-${group})` }}
       className="inline-flex shrink-0 items-center gap-1"
     >
-      <span className="inline-flex size-3 items-center justify-center">{STATUS_ICON[word]}</span>
+      <span className="inline-flex size-3 items-center justify-center">
+        {
+          // An observed run on stale evidence may have ended: no spinner claims it works.
+          status.kind === "observed" && status.row.stale && word === "Working"
+            ? STATUS_ICON.Starting
+            : STATUS_ICON[word]
+        }
+      </span>
       <span
         aria-hidden="true"
         className={

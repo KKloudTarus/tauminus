@@ -1,42 +1,35 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
 import type { Workbench } from "@/app/workbench.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { AsksInput, TerminalMark } from "@/design/icons.tsx";
 import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
 import { activateRun } from "@/features/agents/run-activation.ts";
-import { tabAttention } from "./AgentTabStatus.tsx";
+import { type AttentionTarget, tabAttention } from "./AgentTabStatus.tsx";
 import { paneIds } from "./layout.ts";
 import type { Tab } from "./workspace.ts";
+
+const NO_ATTENTION = "No agent in another pane needs input now";
 
 /** The words of the button for `count` runs in other panes that need input. */
 export function attentionLabel(count: number, only: string | undefined): string {
   return count === 1 && only ? `Go to ${only}` : `${count} agents in other panes need input`;
 }
 
+/** What a tab's description says of the runs in its other panes that need input. */
+export function attentionDescription(targets: readonly AttentionTarget[]): string | undefined {
+  if (targets.length === 0) return undefined;
+  return targets.length === 1 ? targets[0]!.label : attentionLabel(targets.length, undefined);
+}
+
 /**
- * A tab's way to the runs in its other panes that need input: one goes
- * straight to its pane; several open a chooser. Each pick checks its run
- * again, so a run that ended or was replaced while the chooser was open
- * moves no focus. Shown only while there is one, or while its chooser is open.
+ * The runs in the tab's other panes that need input, kept current as the
+ * panes, their sessions, the agents list and the observed runs change.
  */
-export function TabAttention({
-  shell,
-  tab,
-  tabName,
-  tabIndex,
-  className,
-}: {
-  shell: Workbench;
-  tab: Tab;
-  tabName: string;
-  tabIndex: number;
-  className?: string;
-}) {
-  const menu = useMenu();
+export function useTabAttention(shell: Workbench, tab: Tab): AttentionTarget[] {
   const subscribe = useCallback(
     (listener: () => void) => {
       const stops = paneIds(tab.root).flatMap((id) => {
@@ -58,12 +51,41 @@ export function TabAttention({
       .map((target) => `${target.id}\u0000${target.label}`)
       .join("\u0001"),
   );
-  const targets = key === "" ? [] : tabAttention(shell, tab);
-  if (targets.length === 0 && !menu.at) return null;
-  const label = attentionLabel(targets.length, targets[0]?.label);
+  return useMemo(() => (key === "" ? [] : tabAttention(shell, tab)), [key, shell, tab]);
+}
+
+/**
+ * A tab's way to the runs in its other panes that need input: one goes
+ * straight to its pane; several open a chooser. Each pick checks its run
+ * again, so a run that ended or was replaced while the chooser was open
+ * moves no focus. Shown while there is one, while its chooser is open, and
+ * while it holds focus.
+ */
+export function TabAttention({
+  shell,
+  tab,
+  targets,
+  tabName,
+  tabIndex,
+  className,
+}: {
+  shell: Workbench;
+  tab: Tab;
+  /** {@link useTabAttention} for this tab. */
+  targets: readonly AttentionTarget[];
+  tabName: string;
+  tabIndex: number;
+  className?: string;
+}) {
+  const menu = useMenu();
+  const [focused, setFocused] = useState(false);
+  // Kept while it holds focus, so focus never drops to the page when the last run stops waiting.
+  if (targets.length === 0 && !menu.at && !focused) return null;
+  const label =
+    targets.length === 0 ? NO_ATTENTION : attentionLabel(targets.length, targets[0]?.label);
   const items: MenuEntry[] =
     targets.length === 0
-      ? [{ label: "Go to agent", icon: <TerminalMark />, reason: "No agent needs input now" }]
+      ? [{ label: "Go to agent", icon: <TerminalMark />, reason: NO_ATTENTION }]
       : targets.map((target) => ({
           label: target.label,
           icon: <TerminalMark />,
@@ -76,8 +98,16 @@ export function TabAttention({
         tabIndex={tabIndex}
         className={className}
         label={label}
-        icon={<AsksInput weight="fill" className="text-status-attention" />}
+        icon={
+          <AsksInput
+            weight="fill"
+            className={targets.length > 0 ? "text-status-attention" : "text-faint"}
+          />
+        }
         data-tab-attention={targets.length}
+        disabled={targets.length === 0 && !menu.at}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         aria-haspopup={targets.length > 1 || menu.at ? "menu" : undefined}
         aria-expanded={targets.length > 1 || menu.at ? menu.at !== null : undefined}
         onClick={(event) => {
