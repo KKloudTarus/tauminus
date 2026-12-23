@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use portable_pty::CommandBuilder;
-use serde::Deserialize;
 use tauminus_app::held::{
     DialError, Dialled, HeldError, HeldSession, HeldTerminal, HolderDial, Looks, attach,
 };
+use tauminus_app::held_host::kept_sessions;
 use tauminus_app::ports::{
-    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
+    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, LaunchError, PtyLauncher,
     TerminalStream,
 };
 use tauminus_domain::hold::{
@@ -205,6 +205,7 @@ impl HeldPtyLauncher {
             argv: argv.argv,
             arg0: argv.arg0,
             cwd: argv.cwd,
+            account: false,
             env: argv.env,
             size,
             folder: self.holders.folder.as_os_str().as_bytes().to_vec(),
@@ -280,7 +281,7 @@ impl KeptShells for HeldPtyLauncher {
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        Ok(listed(&String::from_utf8_lossy(&out.stdout)))
+        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn attach(&self, id: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
@@ -427,51 +428,6 @@ fn start(helper: &Path, launch: &Launch) -> Result<u32, String> {
         Ok(Launched::Refused(why)) => Err(why),
         Err(_) => Err("the helper gave an answer this version does not know".into()),
     }
-}
-
-#[derive(Deserialize)]
-struct Line {
-    id: Option<String>,
-    state: Option<String>,
-    #[serde(default)]
-    restarted: bool,
-    record: Option<Record>,
-}
-
-#[derive(Deserialize)]
-struct Record {
-    exit: Option<Ending>,
-}
-
-#[derive(Deserialize)]
-struct Ending {
-    code: Option<i32>,
-}
-
-/// Reads what `hold-list` prints. A line this version does not know is left
-/// out.
-fn listed(text: &str) -> Vec<KeptSession> {
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Line>(line).ok())
-        .filter_map(|line| {
-            let id: HeldId = line.id?.parse().ok()?;
-            let exit = line.record.and_then(|record| record.exit);
-            let code = exit.and_then(|exit| exit.code).map(i32::cast_unsigned);
-            Some(KeptSession {
-                id: SessionId::new(u128::from_be_bytes(*id.as_bytes())),
-                state: match line.state?.as_str() {
-                    // The app that started it died before the program ran.
-                    "waiting" => return None,
-                    "running" | "exited" => KeptState::Here,
-                    "ended" => KeptState::Ended { code },
-                    "lost" | "orphaned" => KeptState::Lost {
-                        restarted: line.restarted,
-                    },
-                    _ => KeptState::Unreachable,
-                },
-            })
-        })
-        .collect()
 }
 
 /// A holder on this machine.

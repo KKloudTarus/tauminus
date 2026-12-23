@@ -255,6 +255,7 @@ fn a_launch_round_trips_with_bytes_that_are_not_text() {
         argv: vec![b"/bin/zsh".to_vec(), b"-l".to_vec(), vec![0xff, b'=']],
         arg0: Some(b"-zsh".to_vec()),
         cwd: b"/tmp/\xfe".to_vec(),
+        account: false,
         env: vec![
             (b"A".to_vec(), b"b=c".to_vec()),
             (b"EMPTY".to_vec(), Vec::new()),
@@ -278,11 +279,24 @@ fn a_launch_round_trips_with_bytes_that_are_not_text() {
         ..launch.clone()
     };
     assert!(Launch::decode(&nul.encode()[4..]).is_err());
+    // Only an account has a shell and a folder to fall back to.
     let empty = Launch {
         argv: Vec::new(),
-        ..launch
+        cwd: Vec::new(),
+        ..launch.clone()
     };
     assert!(Launch::decode(&empty.encode()[4..]).is_err());
+    let account = Launch {
+        account: true,
+        ..empty
+    };
+    let read = Launch::decode(&account.encode()[4..]).unwrap();
+    assert!(read.account && read.argv.is_empty() && read.cwd.is_empty());
+    let nameless = Launch {
+        argv: vec![Vec::new()],
+        ..account
+    };
+    assert!(Launch::decode(&nameless.encode()[4..]).is_err());
 }
 
 #[test]

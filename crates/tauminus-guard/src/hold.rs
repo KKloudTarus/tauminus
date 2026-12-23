@@ -5,6 +5,7 @@
 //! so the program keeps running while the app is closed or the network is
 //! gone (ADR 0053).
 
+mod account;
 mod history;
 mod list;
 mod model;

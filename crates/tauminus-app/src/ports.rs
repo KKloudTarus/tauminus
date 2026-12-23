@@ -1766,11 +1766,42 @@ pub trait SshLink: Send + Sync {
     fn disconnect(&self);
 }
 
+/// Why a socket on a host could not be reached.
+#[derive(Debug, Error)]
+pub enum SocketError {
+    /// Nobody listens there, or the server connects to no sockets: OpenSSH
+    /// gives the same answer for both.
+    #[error("the server did not connect to that socket")]
+    Refused,
+    #[error(transparent)]
+    Failed(#[from] ConnectError),
+}
+
 /// One login to a host, shared by the shell, SFTP, and forwards that use
 /// it. It closes when the last of them drops it.
 pub trait SshConnection: Send + Sync + 'static {
     fn link(&self) -> Option<&dyn SshLink> {
         None
+    }
+
+    /// Connects to a Unix socket on the host.
+    fn open_socket<'a>(
+        &'a self,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn crate::held::Duplex>, SocketError>> {
+        Box::pin(async { Err(SocketError::Refused) })
+    }
+
+    /// Runs `command` with its standard input and output as one stream.
+    fn open_pipe<'a>(
+        &'a self,
+        _command: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn crate::held::Duplex>, ConnectError>> {
+        Box::pin(async {
+            Err(ConnectError::Protocol(
+                "this connection runs no commands".into(),
+            ))
+        })
     }
 
     /// Opens a shell with a PTY. Agent forwarding is decided when the

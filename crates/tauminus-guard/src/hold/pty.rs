@@ -26,6 +26,7 @@ use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
 
+use super::account;
 use super::start::set_core_limit;
 
 /// The argument that selects [`child`].
@@ -79,27 +80,21 @@ impl Pty {
         set_size(&pair.master, size).map_err(|_| StartFailure::Other)?;
         nonblocking(&pair.master).map_err(|_| StartFailure::Other)?;
 
-        let folder = Path::new(OsStr::from_bytes(&launch.cwd));
+        let ready = account::ready(launch, std::env::vars_os());
+        let folder = Path::new(OsStr::from_bytes(&ready.cwd));
         let (mut status, report) = io::pipe().map_err(|_| StartFailure::Other)?;
         let slave = || pair.slave.try_clone().map_err(|_| StartFailure::Other);
         let mut command = Command::new(own_program().map_err(|_| StartFailure::Other)?);
         command
             .arg(CHILD)
             .arg(core.to_string())
-            .arg(OsStr::from_bytes(
-                launch.arg0.as_deref().unwrap_or(&launch.argv[0]),
-            ))
-            .args(launch.argv.iter().map(|arg| OsStr::from_bytes(arg)))
+            .arg(OsStr::from_bytes(&ready.name))
+            .args(ready.argv.iter().map(|arg| OsStr::from_bytes(arg)))
             .env_clear()
             // A name anyone may know, unlike the secret. An agent's launch
             // brings its own.
             .env(SESSION, launch.session.to_string())
-            .envs(
-                launch
-                    .env
-                    .iter()
-                    .map(|(name, value)| (OsStr::from_bytes(name), OsStr::from_bytes(value))),
-            )
+            .envs(&ready.env)
             .current_dir(folder)
             .stdin(slave()?)
             .stdout(slave()?)

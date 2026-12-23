@@ -51,6 +51,8 @@ pub(super) struct Entry {
     pub(super) state: State,
     /// The machine started again since.
     pub(super) restarted: bool,
+    /// Where its holder listens, for an app on another machine.
+    pub(super) socket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) record: Option<Record>,
 }
@@ -90,6 +92,7 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     let made = |state, record: Option<Record>| Entry {
         id: id.to_string(),
         state,
+        socket: files.socket().to_string_lossy().into_owned(),
         restarted: record
             .as_ref()
             .is_some_and(|record| !place::same_boot(&record.boot, boot)),

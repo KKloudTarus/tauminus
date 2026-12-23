@@ -93,6 +93,7 @@ impl Place {
             argv: argv.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
             arg0: None,
             cwd: self.root.as_os_str().as_bytes().to_vec(),
+            account: false,
             env: vec![
                 env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
                 env("TERM", "xterm-256color"),
@@ -114,8 +115,13 @@ impl Place {
     }
 
     fn start(&self, launch: &Launch) -> Result<Held, String> {
+        self.start_in(launch, &[])
+    }
+
+    fn start_in(&self, launch: &Launch, env: &[(&str, &str)]) -> Result<Held, String> {
         let mut child = Command::new(GUARD)
             .arg("hold")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -197,6 +203,11 @@ impl Drop for Place {
                     nix::sys::signal::Signal::SIGTERM,
                 );
             }
+        }
+        // A holder that ends still writes its record there.
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.pids.borrow().iter().any(|&pid| alive(pid)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -969,6 +980,33 @@ fn a_program_that_cannot_start_leaves_nothing() {
         client.closed();
         clean(&place, &held);
     }
+}
+
+/// As on a host, where the app knows neither the shell nor its environment.
+#[test]
+fn a_launch_may_leave_the_shell_to_the_account() {
+    let place = Place::new();
+    let home = place.root.to_str().unwrap();
+    let mut launch = place.launch(&[]);
+    launch.account = true;
+    launch.cwd.clear();
+    launch.env.retain(|(name, _)| name == b"TERM");
+    let env = [
+        ("HOME", home),
+        ("SHELL", "/bin/sh"),
+        ("LANG", "C"),
+        ("SSH_CONNECTION", "over"),
+        ("SSH_AUTH_SOCK", "/gone"),
+    ];
+    let held = place.start_in(&launch, &env).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    client.type_in("echo \"[$0] [$(pwd -P)] [$LANG$TERM] [$SSH_CONNECTION$SSH_AUTH_SOCK]\"\n");
+    let home = place.root.canonicalize().unwrap();
+    client.until(&format!(
+        "[-sh] [{}] [Cxterm-256color] []",
+        home.to_str().unwrap()
+    ));
 }
 
 #[test]
