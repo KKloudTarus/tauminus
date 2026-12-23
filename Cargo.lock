@@ -5862,6 +5862,7 @@ dependencies = [
 name = "tauminus-guard"
 version = "0.0.6"
 dependencies = [
+ "avt",
  "embed-resource",
  "getrandom 0.4.3",
  "nix 0.31.3",

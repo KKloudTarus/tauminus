@@ -24,7 +24,7 @@ pub use frame::{
     MAX_PAYLOAD, Resume, SessionState, Signal, StartFailure, Upgrade,
 };
 pub use launch::{Launch, Launched, Profile, Rgb};
-pub use proof::{Nonce, Role, Secret, Side};
+pub use proof::{Greeting, Nonce, Role, Secret, Side};
 
 use std::fmt;
 use std::str::FromStr;
@@ -43,11 +43,11 @@ pub mod feature {
 pub const MAX_HOLDERS: usize = 128;
 /// The longest socket path every supported system accepts.
 pub const MAX_SOCKET_PATH: usize = 100;
-/// The folder of a Linux user's holders, after the home folder. A folder per
-/// machine follows, since several machines can share one home folder.
-pub const LINUX_FOLDER: &str = ".local/state/tauminus/hold";
-/// The folder of a macOS user's holders, after the home folder.
-pub const MACOS_FOLDER: &str = "Library/Application Support/Tauminus/hold";
+/// The folder of a user's holders, after the home folder. A socket's path is
+/// limited to about 100 bytes, so this is short where a longer one would be
+/// more usual. A folder per machine follows on Linux, for homes that several
+/// share.
+pub const FOLDER: &str = ".tauminus/hold";
 
 /// Bytes a client may have received without acknowledging them.
 pub const WINDOW: u32 = 256 * 1024;

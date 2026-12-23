@@ -45,7 +45,7 @@ pub struct Info {
     pub details: Option<Details>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Details {
     pub pid: u32,
     pub size: TerminalSize,
@@ -54,6 +54,8 @@ pub struct Details {
     pub full_access: bool,
     /// Where the output ends.
     pub offset: u64,
+    /// What the app that started it said about it.
+    pub note: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +75,8 @@ pub struct Attach {
     pub profile: Option<Profile>,
 }
 
-/// How the client continues after `ATTACHED`.
+/// How the client continues after `ATTACHED`. A client that fell too far
+/// behind gets another one on the same connection and starts over from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resume {
     /// Nothing was missed that is not coming as `DATA` from `resume`.
@@ -92,6 +95,8 @@ pub enum StartFailure {
     NotFound,
     PermissionDenied,
     Folder,
+    /// Nothing could be written down, so it could run twice later.
+    Storage,
     Other,
 }
 
@@ -99,10 +104,12 @@ pub enum StartFailure {
 pub struct Attached {
     pub resume: Resume,
     pub control: bool,
+    /// The terminal's size where the output goes on.
     pub size: TerminalSize,
     pub pid: u32,
-    /// The last input the program's terminal took. The controller resends
-    /// what follows it and numbers new input from there.
+    /// The last input the holder has. The controller resends what follows it
+    /// and numbers new input from there. `INPUT_ACK` says when the program's
+    /// terminal took one.
     pub input: u64,
     /// Why the program did not start. The holder ends after this.
     pub failure: Option<StartFailure>,
@@ -182,7 +189,7 @@ pub enum Frame {
         size: TerminalSize,
     },
     /// `offset` is the end of the output shown; `bulk` counts the `HISTORY`
-    /// and `SNAPSHOT` bytes taken since `ATTACHED`.
+    /// and `SNAPSHOT` bytes taken since the connection began.
     Ack {
         offset: u64,
         bulk: u64,
@@ -274,6 +281,7 @@ impl Frame {
                         .put(5, &size_bytes(details.size))
                         .put(6, &details.started.to_be_bytes())
                         .put(7, &[u8::from(details.full_access)])
+                        .put(9, &details.note)
                         .put(8, &details.offset.to_be_bytes());
                 }
                 (3, fields.finish(), &[])
@@ -311,6 +319,7 @@ impl Frame {
                         StartFailure::NotFound => 1,
                         StartFailure::PermissionDenied => 2,
                         StartFailure::Folder => 3,
+                        StartFailure::Storage => 4,
                         StartFailure::Other => 0,
                     };
                     fields.put(6, &[failure]);
@@ -579,7 +588,7 @@ fn hello(payload: &[u8]) -> Result<Hello, Malformed> {
 fn info(payload: &[u8]) -> Result<Info, Malformed> {
     let (mut session, mut state, mut holder) = (None, None, String::new());
     let (mut pid, mut size, mut started) = (None, None, None);
-    let (mut full_access, mut offset) = (false, 0);
+    let (mut full_access, mut offset, mut note) = (false, 0, Vec::new());
     for field in Reader(payload) {
         match field? {
             (1, value) => session = Some(HeldId::from_bytes(array(value)?)),
@@ -596,6 +605,7 @@ fn info(payload: &[u8]) -> Result<Info, Malformed> {
             (5, value) => size = Some(size_of(value)?),
             (6, value) => started = Some(u64_of(value)?),
             (7, value) => full_access = bool_of(value)?,
+            (9, value) => note = value.to_vec(),
             (8, value) => offset = u64_of(value)?,
             _ => {}
         }
@@ -607,6 +617,7 @@ fn info(payload: &[u8]) -> Result<Info, Malformed> {
             started,
             full_access,
             offset,
+            note,
         }),
         _ => None,
     };
@@ -668,6 +679,7 @@ fn attached(payload: &[u8]) -> Result<Attached, Malformed> {
                     [1] => StartFailure::NotFound,
                     [2] => StartFailure::PermissionDenied,
                     [3] => StartFailure::Folder,
+                    [4] => StartFailure::Storage,
                     _ => StartFailure::Other,
                 });
             }

@@ -139,9 +139,21 @@ pub struct Launch {
     pub profile: Profile,
     /// Shown when the app lists sessions it did not start in this run.
     pub full_access: bool,
+    /// Bytes of scrollback to keep, at most [`MAX_HISTORY`](Self::MAX_HISTORY).
+    pub history: u32,
+    /// The app's own words about the session, at most
+    /// [`MAX_NOTE`](Self::MAX_NOTE). The holder tells them to whoever proved
+    /// the secret, and writes them nowhere.
+    pub note: Vec<u8>,
 }
 
 impl Launch {
+    /// What a holder keeps unless a setting says otherwise.
+    pub const HISTORY: u32 = 1024 * 1024;
+    pub const MAX_HISTORY: u32 = 8 * 1024 * 1024;
+
+    pub const MAX_NOTE: usize = 4096;
+
     /// The largest launch a holder reads, mostly environment.
     pub const MAX: usize = 1024 * 1024;
 
@@ -155,6 +167,8 @@ impl Launch {
             .put(7, &self.folder)
             .put(8, &self.profile.encode())
             .put(9, &[u8::from(self.full_access)])
+            .put(11, &self.history.to_be_bytes())
+            .put(12, &self.note)
             .put_some(10, self.arg0.as_deref());
         for arg in &self.argv {
             out.put(3, arg);
@@ -179,6 +193,7 @@ impl Launch {
         let (mut session, mut secret, mut cwd, mut size) = (None, None, None, None);
         let (mut argv, mut env, mut folder) = (Vec::new(), Vec::new(), Vec::new());
         let (mut profile, mut full_access, mut own_name) = (Profile::default(), false, None);
+        let (mut history, mut note) = (Self::HISTORY, Vec::new());
         // The system would cut a string at a NUL and run something else.
         let string = |value: &[u8]| {
             if value.contains(&0) {
@@ -207,6 +222,9 @@ impl Launch {
                 8 => profile = Profile::decode(value)?,
                 9 => full_access = bool_of(value)?,
                 10 => own_name = Some(string(value)?),
+                11 => history = u32_of(value)?.min(Self::MAX_HISTORY),
+                12 if value.len() > Self::MAX_NOTE => return Err(Malformed),
+                12 => note = value.to_vec(),
                 _ => {}
             }
         }
@@ -224,6 +242,8 @@ impl Launch {
             folder,
             profile,
             full_access,
+            history,
+            note,
         })
     }
 }

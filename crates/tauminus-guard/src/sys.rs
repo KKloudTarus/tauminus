@@ -108,6 +108,17 @@ pub(crate) fn lock_shared_until(file: File, deadline: Instant) -> Result<Lock, F
     lock_with(file, deadline, FlockArg::LockSharedNonblock)
 }
 
+/// Takes `flock(2)` exclusive on `file` without waiting. `Ok(None)` when
+/// another process has it; an error when this file system has no locks.
+pub(crate) fn try_lock(file: File) -> io::Result<Option<Lock>> {
+    use nix::errno::Errno;
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(Some(lock)),
+        Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, error)) => Err(error.into()),
+    }
+}
+
 fn lock_with(mut file: File, deadline: Instant, how: FlockArg) -> Result<Lock, File> {
     loop {
         match Flock::lock(file, how) {

@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Starting a holder. The app runs `hold`, which starts `hold-run` and ends,
+//! so the holder is nobody's child that would need collecting. `hold-run`
+//! leaves the caller's session, reads its [`Launch`] and says on standard
+//! output whether it listens.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::{Mutex, PoisonError};
+
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use tauminus_domain::hold::{Launch, Launched};
+
+use super::place::{self, Record};
+use super::pty::own_program;
+use super::server::{self, Waits};
+use super::signals::Signals;
+
+/// The argument that selects [`run`].
+pub(super) const RUN: &str = "hold-run";
+
+/// Starts the holder with this process's standard streams.
+pub(crate) fn launch() -> ExitCode {
+    close_inherited();
+    let started = own_program().and_then(|program| Command::new(program).arg(RUN).spawn());
+    match started {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            answer(&Launched::Refused(format!("the holder: {error}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Closes what the caller left open. The holder would keep it for as long as
+/// the session lives, such as the lock of an app that wants to start again.
+fn close_inherited() {
+    let Ok(open) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let open: Vec<i32> = open
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd > 2)
+        .collect();
+    // The folder's own is among them and closed by now.
+    for fd in open {
+        let _ = nix::unistd::close(fd);
+    }
+}
+
+fn answer(launched: &Launched) {
+    // Nobody reads it when the app has gone. The holder then ends by itself.
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(&launched.encode()).and_then(|()| out.flush());
+}
+
+/// Holds one session until it is over.
+pub(crate) fn run() -> ExitCode {
+    match prepare() {
+        Ok((launch, place, signals, record, core)) => {
+            answer(&Launched::Ready {
+                pid: std::process::id(),
+                socket: place.files.socket().as_os_str().as_bytes().to_vec(),
+            });
+            // The app waits for the end of these, and a closed terminal
+            // would fail every write.
+            if leave_streams().is_err() {
+                place.files.remove(place.lock, false);
+                return ExitCode::FAILURE;
+            }
+            note_faults();
+            let files = place.files.clone();
+            let held = || server::run(launch, place, signals, record, core, Waits::default());
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(held)).is_ok() {
+                return ExitCode::SUCCESS;
+            }
+            // The program ended with its terminal. Say where this failed.
+            if let Some(mut record) = files.known().record() {
+                record.fault = last_fault();
+                let _ = files.write_record(&record);
+            }
+            ExitCode::FAILURE
+        }
+        Err(reason) => {
+            answer(&Launched::Refused(reason));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+static FAULT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps the place of a panic. Its message may quote what the terminal shows.
+fn note_faults() {
+    std::panic::set_hook(Box::new(|panic| {
+        let place = panic.location().map(ToString::to_string);
+        *FAULT.lock().unwrap_or_else(PoisonError::into_inner) = place;
+    }));
+}
+
+pub(super) fn last_fault() -> Option<String> {
+    FAULT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+type Prepared = (Launch, place::Place, Signals, Record, u64);
+
+fn prepare() -> Result<Prepared, String> {
+    let failed = |what: &'static str| move |error: io::Error| format!("{what}: {error}");
+    nix::unistd::setsid().map_err(|error| format!("a new session: {error}"))?;
+    let core = core_limit();
+    protect();
+    let launch = read_launch().ok_or("the launch could not be read")?;
+    // A mounted folder must not stay busy because of this process.
+    std::env::set_current_dir("/").map_err(failed("the root folder"))?;
+    let signals = Signals::new().map_err(failed("signals"))?;
+    let folder = if launch.folder.is_empty() {
+        own_folder().ok_or("HOME is not set")?
+    } else {
+        PathBuf::from(std::ffi::OsStr::from_bytes(&launch.folder))
+    };
+    let place = place::claim(&folder, launch.session).map_err(|refusal| refusal.to_string())?;
+    let record = Record {
+        holder: std::process::id(),
+        pid: None,
+        started: place::now_ms(),
+        boot: place::boot(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        full_access: launch.full_access,
+        exit: None,
+        stopped: false,
+        fault: None,
+        lost: None,
+    };
+    Ok((launch, place, signals, record, core))
+}
+
+/// The folder a holder uses unless it is told another.
+pub(super) fn own_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())?;
+    Some(place::default_folder(Path::new(&home)))
+}
+
+fn read_launch() -> Option<Launch> {
+    let mut input = io::stdin().lock();
+    let mut len = [0; 4];
+    input.read_exact(&mut len).ok()?;
+    let len = usize::try_from(u32::from_be_bytes(len)).ok()?;
+    if len > Launch::MAX {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes).ok()?;
+    let launch = Launch::decode(&bytes).ok();
+    // It held the secret and the program's environment.
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    launch
+}
+
+/// Keeps what the terminal showed out of core files and other processes.
+fn protect() {
+    // Best effort: a system that refuses this still runs the session.
+    if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_CORE) {
+        let _ = setrlimit(Resource::RLIMIT_CORE, 0, hard);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = nix::sys::prctl::set_dumpable(false);
+        // Processes the program leaves behind come to the holder, so they
+        // are collected also where init does not do it.
+        let _ = nix::sys::prctl::set_child_subreaper(true);
+    }
+}
+
+/// The caller's limit for core files, for the program.
+fn core_limit() -> u64 {
+    getrlimit(Resource::RLIMIT_CORE).map_or(0, |(soft, _)| soft)
+}
+
+pub(super) fn set_core_limit(soft: u64) {
+    if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_CORE) {
+        let _ = setrlimit(Resource::RLIMIT_CORE, soft.min(hard), hard);
+    }
+}
+
+fn leave_streams() -> io::Result<()> {
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    nix::unistd::dup2_stdin(&null)?;
+    nix::unistd::dup2_stdout(&null)?;
+    nix::unistd::dup2_stderr(&null)?;
+    Ok(())
+}

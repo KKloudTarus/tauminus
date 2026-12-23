@@ -53,6 +53,7 @@ fn frames() -> Vec<Frame> {
                 started: 1_700_000_000_000,
                 full_access: true,
                 offset: 1 << 40,
+                note: vec![7; Launch::MAX_NOTE],
             }),
         }),
         Frame::Attach(Attach {
@@ -262,6 +263,8 @@ fn a_launch_round_trips_with_bytes_that_are_not_text() {
         folder: Vec::new(),
         profile: profile(),
         full_access: true,
+        history: 77,
+        note: vec![0, 0xff],
     };
     let bytes = launch.encode();
     let len = u32::from_be_bytes(bytes[..4].try_into().unwrap());
