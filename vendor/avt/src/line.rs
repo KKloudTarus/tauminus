@@ -745,10 +745,18 @@ impl Line {
     /// The width up to the last cell with a glyph. Erased cells do not
     /// count, whatever their background.
     pub fn text_len(&self) -> usize {
-        self.cells()
-            .iter()
-            .rposition(|cell| !cell.is_empty())
-            .map_or(0, |last| last + 1)
+        let width = |cells: &[Cell]| {
+            let last = cells.iter().rposition(|cell| !cell.is_empty());
+            last.map_or(0, |last| last + 1)
+        };
+        match &self.packed {
+            None => width(&self.cells),
+            // `cells` would keep the unpacked copy.
+            Some(packed) => match packed.inspection.get() {
+                Some(cells) => width(cells),
+                None => width(&packed.expand()),
+            },
+        }
     }
 
     fn trailers(&self) -> usize {

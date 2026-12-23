@@ -37,7 +37,10 @@
       {"size":[10,8],"ops":["\u001b[1;3r\u001b[?6h\u001b[3;1H\u001b[2eX"],"cursor":[1,2],"history":0,"rows":["","","X"]},
       {"size":[10,8],"ops":["\u001b[3;4r\u001b[1;1H\u001b[9eX"],"cursor":[1,7],"history":0,"rows":["","","","","","","","X"]},
       {"size":[10,4],"ops":["\u001b[20h\u001bcab\nX"],"cursor":[1,1],"history":0,"rows":["ab","X"]},
-      {"size":[10,4],"ops":["abcdefghijkl\u001b[1K",[20,4]],"cursor":[2,1],"history":0,"rows":["abcdefghij\\"]}
+      {"size":[10,4],"ops":["abcdefghijkl\u001b[1K",[20,4]],"cursor":[2,1],"history":0,"rows":["abcdefghij\\"]},
+      {"size":[4,8],"ops":["abcdefghijklm",[10,8],"\b\u001b[P\r\n$ ",[12,8],"X"],"cursor":[3,2],"history":0,"rows":["abcd      ef\\","gh      ijkl","$ X"]},
+      {"size":[4,8],"ops":["abcdefghijklm",[10,8],"\r\u001b[X\r\n$ ",[12,8],"X"],"cursor":[3,2],"history":0,"rows":["abcd      ef\\","gh      ijkl","$ X"]},
+      {"size":[4,8],"ops":["abcdefghijklmnopqrst",[10,8],"\u001b[2K\u001b[A\u001b[2K\u001b[3B$ ",[15,8],"X"],"cursor":[7,5],"history":0,"rows":["abcd      efgh\\","     ijkl","","","","    $ X"]}
     ],
     "plain output": [
       {"size":[14,8],"ops":["\rzzzzzzzvvv\r\nlllllllllllllllssssssssssssssssssssss",[23,4],[16,8],"éssss",[18,9]],"cursor":[14,3],"history":0,"rows":["zzzzzzzvvv","llllllllllllll\\","lsssssssssssss\\","ssssssssséssss"]},

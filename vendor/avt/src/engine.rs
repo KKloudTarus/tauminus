@@ -328,7 +328,8 @@ impl Engine {
             .budget
             .as_ref()
             .is_some_and(|budget| !budget.available())
-            && !matches!(function, Ris)
+            // New-line mode outlives RIS.
+            && !matches!(function, Ris | Sm(_) | Rm(_))
         {
             return;
         }
@@ -672,12 +673,16 @@ impl Engine {
         {
             // Preserve the parser until RIS. No geometry change can make the
             // discarded cells recoverable.
-            let keep_erased = self.keep_erased;
+            let (keep_erased, new_line_mode) = (self.keep_erased, self.new_line_mode);
+            let resized = (cols, rows) != self.size();
             *self =
                 Self::with_buffer_limit((cols, rows), self.scrollback_limit, self.budget.clone());
             self.keep_erased = keep_erased;
-            observer.resized(cols, rows);
-            observer.dirty(0..rows);
+            self.new_line_mode = new_line_mode;
+            if resized {
+                observer.resized(cols, rows);
+                observer.dirty(0..rows);
+            }
             return;
         }
         if (cols, rows) == self.size() {

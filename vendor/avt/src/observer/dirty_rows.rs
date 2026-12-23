@@ -62,6 +62,7 @@ mod tests {
         let mut dirty = DirtyRows::new();
         terminal.feed_with("text", &mut dirty);
         assert_eq!(terminal.resize_with(8, 4, &mut dirty), [0, 1, 2, 3]);
+        assert!(terminal.resize_with(8, 4, &mut dirty).is_empty());
         assert_eq!(terminal.feed_with("\x1bc", &mut dirty), [0, 1, 2, 3]);
     }
 

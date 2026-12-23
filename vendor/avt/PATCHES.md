@@ -51,7 +51,7 @@ at occupied runs. Exhausting the budget invalidates recovery until RIS.
 
 The backend answers cursor queries from this model while the user looks at
 xterm.js 6, so both must have the cursor on the same cell, also after a resize.
-`tests/xterm/vectors.json` holds 288 screens of xterm.js.
+`tests/xterm/vectors.json` holds 291 screens of xterm.js.
 `crates/tauminus-app/tests/xterm_parity.rs` checks the model against them and
 the desktop's `model-parity.test.ts` checks them against xterm.js, so an
 upgrade that changes one is noticed. That file says how to rewrite them.
@@ -66,7 +66,8 @@ Resizing:
   program redraws it. Reflow (`line/reflow.rs`) joins the rows of a line,
   leaves out the empty end of its last row and the cell a wide glyph left empty
   when it wrapped early, and cuts the rest at the new width. Rows it adds push
-  the bottom ones off the screen where xterm.js drops them.
+  the bottom ones off the screen where xterm.js drops them. A wider screen
+  loses the rows without text at the end of a line.
 - Any resize resets the margins of both screens. New columns continue the
   default tab stops from the last one.
 - The saved cursor counts its row from the top of the scrollback, so leaving
@@ -115,6 +116,8 @@ Known differences, left out of the vectors:
 - Half a wide glyph at a cut edge: xterm.js shows it, this model has an empty
   cell. Without autowrap, xterm.js also keeps half of a wide glyph that a
   narrow one overwrote.
+- The cell left empty next to a wide glyph, where it did not fit or was
+  overwritten, has only the pen's background here. xterm.js keeps the whole pen.
 - A mark that stands alone: xterm.js drops it at the end of a line that
   reflows, and counts a column past the edge when it comes after a full row.
 - An alternate screen that got narrower and wider again shows the cells it hid

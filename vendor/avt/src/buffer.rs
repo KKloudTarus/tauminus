@@ -115,7 +115,7 @@ impl Buffer {
         let mut text = Vec::new();
         let mut current = String::new();
 
-        for line in &self.lines {
+        for line in self.lines() {
             current.extend(line.chars());
 
             if !line.wrapped {
@@ -160,8 +160,11 @@ impl Buffer {
     }
 
     pub fn anchor_at(&mut self, col: usize, row: isize) -> Option<Anchor> {
-        let index = self.view_offset().checked_add_signed(row)?;
-        let line = self.lines.get_mut(index)?;
+        let index = self.scrollback_len().checked_add_signed(row)?;
+        let line = match index.checked_sub(self.trimmed.len()) {
+            Some(index) => self.lines.get_mut(index)?,
+            None => &mut self.trimmed[index],
+        };
 
         if col > line.len() {
             return None;
@@ -520,6 +523,10 @@ impl Buffer {
                     line
                 })
             } else {
+                // A wider screen loses the rows without text at the end.
+                while !narrower && group.len() > 1 && group.back().unwrap().text_len() == 0 {
+                    group.pop_back();
+                }
                 &mut Reflow::new(group, cols)
             };
             for (i, mut line) in rows_of_group.enumerate() {

@@ -2550,6 +2550,44 @@ mod tests {
     }
 
     #[test]
+    fn a_new_limit_leaves_the_views_in_step() {
+        let mut terminal = Terminal::with_scrollback(6, 2, Some(10)).unwrap();
+        terminal.feed("abcdefghij\r\n2\r\n3\r\n4");
+        terminal.set_scrollback_limit(1);
+        assert_eq!(terminal.scrollback_len(), 3);
+        assert_eq!(terminal.primary_screen().all_lines().count(), 5);
+        assert_eq!(
+            terminal.primary_screen().text(),
+            ["abcdefghij", "2", "3", "4"]
+        );
+        let first = crate::Position {
+            screen: ScreenKind::Primary,
+            row: -3,
+            col: 2,
+        };
+        let anchor = terminal.anchor_at(first).unwrap();
+        assert_eq!(terminal.resolve(&anchor), Some(first));
+    }
+
+    #[test]
+    fn new_line_mode_survives_a_reset_without_cells_left() {
+        for (before, after) in [("\x1b[20h", ""), ("", "\x1b[20h")] {
+            let mut terminal = Terminal::new(20, 4).unwrap();
+            terminal.limit_cells(1400);
+            terminal.feed(before);
+            for i in 0..80 {
+                terminal.feed(format!("\x1b[38;2;{i};1;2m{}", char::from(b'0' + i)));
+            }
+            assert!(!terminal.checkpoint_available());
+            terminal.feed(after);
+            terminal.resize(20, 5);
+            terminal.feed("\x1bcab\nX");
+            assert!(terminal.checkpoint_available());
+            assert_eq!(terminal.cursor().col, 1, "{before:?} {after:?}");
+        }
+    }
+
+    #[test]
     fn packed_rows_join_like_dense_ones() {
         let mut terminal = Terminal::new(10, 2).unwrap();
         terminal.limit_cells(1 << 20);
