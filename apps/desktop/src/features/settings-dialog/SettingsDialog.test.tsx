@@ -1018,9 +1018,10 @@ it("lists one row per installed catalog product and folds the products not found
   const qwen = clis.getByText("Qwen Code", { exact: true });
   await expect.element(qwen).toBeVisible();
   await qwen.click();
+  const qwenRow = clis.getByRole("listitem").filter({ hasText: "Qwen Code" });
   // What Tauminus reads from it is text in the row, not only a tooltip.
   await expect
-    .element(clis.getByText("Status from process presence. Not measured for this agent yet."))
+    .element(qwenRow.getByText("Status from process presence. Not measured for this agent yet."))
     .toBeVisible();
   // One installation reached by two PATH entries stays one row, with both.
   await expect.element(clis.getByText("/usr/bin/qwen", { exact: true })).toBeVisible();
@@ -1028,7 +1029,6 @@ it("lists one row per installed catalog product and folds the products not found
   await expect
     .element(clis.getByText("Version 0.31.0 · npm @qwen-code/qwen-code", { exact: true }))
     .toBeVisible();
-  const qwenRow = clis.getByRole("listitem").filter({ hasText: "Qwen Code" });
   await expect
     .element(qwenRow.getByText("Identified by the file its package or installer puts in place."))
     .toBeVisible();
@@ -1207,6 +1207,200 @@ it("says why the first agent read failed or is not run", async () => {
     .toBeVisible();
 });
 
+type Inventory = Awaited<ReturnType<PreflightClient["get"]>>;
+type Install = NonNullable<Inventory["agents"]>["installs"][number];
+
+/** An install only its command name ties to `candidate`. */
+const byNameOnly = (path: string, candidate = "opencode"): Install => ({
+  product: null,
+  evidence: null,
+  candidates: [candidate],
+  paths: [path],
+  target: path,
+  state: "itself",
+  source: null,
+  version: null,
+  versionFrom: null,
+  stale: false,
+});
+
+/** A host whose OpenCode check found `checked`, and the inventory's `installs` and a goose. */
+const spelled = (system: "linux" | "windows", checked: string, installs: Install[]): Inventory => ({
+  probes: [
+    {
+      group: "opencode",
+      status: "found",
+      reason: null,
+      checkedMs: 1,
+      observedMs: 1,
+      data: [
+        {
+          name: "opencode",
+          path: checked,
+          version: "1.0",
+          signedIn: "unknown",
+          login: false,
+          args: [],
+          observedMs: 1,
+        },
+      ],
+    },
+  ],
+  defaultShell: null,
+  // An unconfirmed name of no product's check keeps its own row.
+  agents: {
+    status: "found",
+    reason: null,
+    checkedMs: 1,
+    observedMs: 1,
+    installs: [...installs, byNameOnly("/usr/local/bin/goose", "goose")],
+  },
+  products: fakeAgentProducts(system),
+});
+
+const fixed = (inventory: Inventory): PreflightClient => ({
+  get: async () => inventory,
+  run: async () => inventory,
+  setDefaultShell: async () => inventory,
+});
+
+it.each([
+  // A POSIX shell joins a PATH entry that ends in `/` with the name.
+  [
+    "a repeated separator",
+    spelled("linux", "/usr/bin//opencode", [byNameOnly("/usr/bin/opencode")]),
+    false,
+  ],
+  // A drive path with `/` in its PATH entry, and in either case.
+  [
+    "mixed separators",
+    spelled("windows", "C:/tools\\opencode.cmd", [byNameOnly("c:\\TOOLS\\opencode.cmd")]),
+    false,
+  ],
+  // POSIX names that differ only in case are two files.
+  [
+    "a POSIX case difference",
+    spelled("linux", "/usr/bin/OpenCode", [byNameOnly("/usr/bin/opencode")]),
+    true,
+  ],
+] as const)("keeps one row for one copy its checks spell with %s", async (_name, read, two) => {
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={fixed(read)}
+      onClose={() => {}}
+    />,
+  );
+  const clis = view.getByRole("region", { name: "Agent CLIs" });
+  await expect.element(clis.getByText("OpenCode", { exact: true })).toBeVisible();
+  await expect.element(clis.getByText("goose", { exact: true })).toBeVisible();
+  expect(clis.getByText("opencode", { exact: true }).query() !== null).toBe(two);
+});
+
+const WINDOWS_SSH = "SSH execution on a Windows login shell is not supported";
+const GROUPS = ["os", "access", "shells", "claude", "codex", "opencode", "gemini"];
+
+/** A probe as a check stores it; a failed `os` check keeps the Windows name it read. */
+const stored = (group: string, status: string, reason: string) => ({
+  group,
+  status,
+  reason,
+  checkedMs: 2,
+  observedMs: null,
+  data:
+    group === "os" && status === "failed"
+      ? [
+          {
+            name: "Windows",
+            path: "AMD64",
+            version: "10.0.26100",
+            signedIn: "unknown",
+            login: false,
+            args: [],
+            observedMs: 1,
+          },
+        ]
+      : [],
+});
+
+const listed = (status: string, reason: string) => ({
+  status,
+  reason,
+  checkedMs: 2,
+  observedMs: null,
+  installs: [],
+});
+
+it.each([
+  // A Windows SSH host as a check records it: every group unsupported.
+  [
+    "a Windows SSH host",
+    GROUPS.map((group) => stored(group, "unsupported", WINDOWS_SSH)),
+    listed("unsupported", WINDOWS_SSH),
+  ],
+  // The same host after a check that could not reach it keeps its system.
+  [
+    "a Windows SSH host after a failed check",
+    GROUPS.map((group) =>
+      group === "os"
+        ? stored(group, "unsupported", WINDOWS_SSH)
+        : stored(group, "failed", "connect failed"),
+    ),
+    listed("failed", "connect failed"),
+  ],
+  // This computer on Windows, whose last OS check failed with the name kept.
+  [
+    "a Windows computer after a failed OS check",
+    GROUPS.map((group) => stored(group, "failed", "probe exceeded 15 s")),
+    listed("failed", "probe exceeded 15 s"),
+  ],
+])("names no hook source for Claude Code on %s", async (_name, probes, agentsView) => {
+  const agents = new FakeAgents();
+  const unavailable = { state: "unavailable" as const, reason: "fixture" };
+  // The capability list for an unknown system names hooks; the host's products do not.
+  agents.capabilityRows = [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      launch: { state: "available" },
+      status: "hook",
+      statusNote: null,
+      structured: unavailable,
+      resume: unavailable,
+      preToolHook: unavailable,
+    },
+  ];
+  const inventory = {
+    probes,
+    defaultShell: null,
+    agents: agentsView,
+    products: fakeAgentProducts("windows"),
+  } satisfies Inventory;
+  const view = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      host="h1"
+      group="agents"
+      preflight={fixed(inventory)}
+      agents={async () => agents}
+      onClose={() => {}}
+    />,
+  );
+  const row = view
+    .getByRole("region", { name: "Agent CLIs" })
+    .getByRole("listitem")
+    .filter({ hasText: "Claude Code" });
+  await row.getByText("Claude Code", { exact: true }).click();
+  await expect
+    .element(row.getByText(/hooks on a Windows host are not measured yet/iu))
+    .toBeVisible();
+  expect(row.getByText(/hook events/u).query()).toBeNull();
+});
+
 it("shows a failed version check beside an install the inventory found", async () => {
   const preflight = new FakeInventory();
   await preflight.run("h1");
@@ -1374,7 +1568,17 @@ it("reads the host agent inventory and rescans only when requested", async () =>
   await expect.element(clis.getByText("Not installed", { exact: true }).nth(1)).toBeVisible();
   // A scan that finds nothing leaves the source the agent is known to have.
   await clis.getByText("Codex", { exact: true }).click();
-  await expect.element(clis.getByText("Status from the terminal screen.")).toBeVisible();
+  // The row's product names the sources this host's system allows.
+  await expect
+    .element(
+      clis
+        .getByRole("listitem")
+        .filter({ hasText: "Codex" })
+        .getByText(
+          "Status from the terminal screen, OSC 7501 marks. Codex runs per-run hooks only with a flag that needs your yes for this host and folder.",
+        ),
+    )
+    .toBeVisible();
 });
 
 it("requires a separate confirmation to remove the selected host's recorded hook", async () => {

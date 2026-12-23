@@ -59,6 +59,8 @@ interface Row {
    * version check lists: the same copy, so it stays in this row.
    */
   byName: Install[];
+  /** Both, in the order the inventory lists them: the first is the one a shell runs. */
+  copies: Install[];
   /** For a row of unconfirmed installs: the products their name could be. */
   candidates?: string[];
 }
@@ -70,8 +72,19 @@ function commandOf(path: string): string {
 }
 
 /** Whether two paths name one file: Windows paths compare without case. */
+/**
+ * A path as the inventory compares it (`normal` in the domain): on a drive
+ * with `/` and in lower case, as Windows compares names, and on any system
+ * with repeated separators collapsed, as a shell joins a `PATH` entry that
+ * ends in `/` with a name (`/usr/bin//opencode`).
+ */
+function normalPath(path: string): string {
+  const spelled = /^[A-Za-z]:[\\/]/u.test(path) ? path.replaceAll("\\", "/").toLowerCase() : path;
+  return spelled.replaceAll(/\/{2,}/gu, "/");
+}
+
 function samePath(a: string, b: string): boolean {
-  return a === b || (/^[A-Za-z]:[\\/]/u.test(a) && a.toLowerCase() === b.toLowerCase());
+  return normalPath(a) === normalPath(b);
 }
 
 /**
@@ -110,6 +123,7 @@ function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: st
         ...(probe ? { probe } : {}),
         installs: mine,
         byName,
+        copies: installs.filter((install) => mine.includes(install) || byName.includes(install)),
       });
     } else if (!maybe.has(product.id)) absent.push(product.name);
   }
@@ -126,6 +140,7 @@ function rows(inventory: InventoryView | undefined): { listed: Row[]; absent: st
       name: command,
       installs: [],
       byName: group,
+      copies: group,
       candidates: candidates.map(nameOf),
     });
   }
@@ -304,17 +319,19 @@ function AgentRow({
   capability: Capability | undefined;
   agentsStatus: AgentsView | null;
 }) {
-  const { product, probe, installs, byName } = row;
+  const { product, probe, installs, byName, copies } = row;
   const item = probe?.data[0];
   const state = rowState(row);
   // The copy a shell runs first gives the row its version.
-  const first = installs[0] ?? byName[0];
+  const first = copies[0];
   const version =
     (first ? first.version : null) ?? item?.version?.replace(/^[A-Za-z-]+\s+/u, "") ?? null;
-  const status = capability
-    ? sourceText(capability)
-    : product
-      ? productText(product)
+  // A product's status follows this host's system; the capability list is only for rows
+  // without one.
+  const status = product
+    ? productText(product)
+    : capability
+      ? sourceText(capability)
       : row.candidates?.length
         ? "Matched by its name only. It could be " +
           row.candidates.join(" or ") +
@@ -343,15 +360,12 @@ function AgentRow({
         <summary>{summary}</summary>
         {status && <p className="tm-set-desc">{status}</p>}
         {probe && probeText(probe) && <p className="tm-set-desc">{probeText(probe)}</p>}
-        {installs.map((install) => (
-          <InstallDetails key={install.paths.join("\n")} install={install} agents={agentsStatus} />
-        ))}
-        {byName.map((install) => (
+        {copies.map((install) => (
           <InstallDetails
             key={install.paths.join("\n")}
             install={install}
             agents={agentsStatus}
-            byName={product !== undefined}
+            byName={product !== undefined && byName.includes(install)}
           />
         ))}
         {paths.map((entry) => (

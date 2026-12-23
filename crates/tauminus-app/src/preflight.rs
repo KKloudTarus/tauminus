@@ -293,8 +293,16 @@ impl Preflight {
         };
         for group in scripts::GROUPS {
             if let Some(probe) = inventory.probes.iter_mut().find(|p| p.group == group) {
-                probe.status = CheckStatus::Failed;
-                probe.reason = Some(reason.message().to_owned());
+                // A Windows login shell over SSH stays one when the host cannot be reached:
+                // its reason is what the next check would give, and the only record of the
+                // host's system, which the agent products read.
+                let windows_ssh = probe.group == "os"
+                    && probe.status == CheckStatus::Unsupported
+                    && probe.reason.as_deref() == Some(Reason::WindowsSsh.message());
+                if !windows_ssh {
+                    probe.status = CheckStatus::Failed;
+                    probe.reason = Some(reason.message().to_owned());
+                }
                 probe.checked_ms = checked_ms;
             } else {
                 inventory.probes.push(ProbeResult {

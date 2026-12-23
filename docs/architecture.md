@@ -981,8 +981,15 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   resource, or this check's own explicit version banner for that path when
   the banner names the product. A Python console script matching a catalog
   entry point is not such evidence on its own: any script of that name in a
-  virtual environment matches it. The rest stay inconclusive with their
-  candidates. Each install records its source when the metadata proves a
+  virtual environment matches it. Two narrow exceptions: a vendor launcher
+  in its product's own folder (Cursor CLI's `cursor-agent` and `agent`
+  `.cmd` and `.ps1` in `AppData/Local/cursor-agent`), whose target the
+  check does not follow, confirms that product with no version; and on
+  Windows a uv console-script program (a trampoline) is followed by its
+  last bytes, read and never run, to the interpreter of its tool
+  environment, whose `uv/tools/<package>` folder names the PyPI package
+  (Aider's `aider-chat`) and groups every path into that environment as one
+  install. The rest stay inconclusive with their candidates. Each install records its source when the metadata proves a
   catalog one, and its version with where it came from. A copy in the Nix
   store, a Homebrew Cellar keg or a Caskroom (`store_managed`), at any
   prefix, is never an npm source, even with an npm package inside it; only

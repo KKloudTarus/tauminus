@@ -495,6 +495,29 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
     let agents = inventory.agents.unwrap();
     assert_eq!(agents.status, CheckStatus::Unsupported);
     assert_eq!(agents.reason.as_deref(), Some(Reason::WindowsSsh.message()));
+
+    // A later check that cannot reach the host keeps it a Windows login shell, with the
+    // new check time; every other group says the check failed.
+    let failed = preflight
+        .failed(&host, Reason::ConnectFailed, 50, Ok(None))
+        .await
+        .unwrap();
+    let os = failed.probe("os").unwrap();
+    assert_eq!(
+        (os.status, os.reason.as_deref(), os.checked_ms),
+        (
+            CheckStatus::Unsupported,
+            Some(Reason::WindowsSsh.message()),
+            50
+        )
+    );
+    for probe in failed.probes.iter().filter(|p| p.group != "os") {
+        assert_eq!(probe.status, CheckStatus::Failed, "{}", probe.group);
+        assert_eq!(
+            probe.reason.as_deref(),
+            Some(Reason::ConnectFailed.message())
+        );
+    }
 }
 
 /// The version a recognized banner gives for a tool, by the test's own table of banner

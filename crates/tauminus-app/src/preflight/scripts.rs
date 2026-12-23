@@ -376,7 +376,9 @@ function Discover($name, $flag) {
     if ($command) { break }
   }
   if (!$command) { return }
-  $path = $command.Source
+  # The full path, as the inventory spells it: a `PATH` entry with `/`, `..` or a short name
+  # gives the same file one spelling in both checks.
+  $path = [IO.Path]::GetFullPath($command.Source)
   Emit $name $path @($flag)
   if ($name -in @('claude','codex')) {
     [Console]::Write("auth`t$name`t")
@@ -577,7 +579,9 @@ done
 /// a UNC share, in either spelling Windows `PowerShell` gives, a device path or another kind of
 /// reparse point leaves that file unread, with state unknown or no package. A `PATH` entry that
 /// leads off the drives is skipped. A target is spelled from the `PATH` directory with its links
-/// followed, so two spellings of one folder give one installation. A shim that is itself a link
+/// followed, so two spellings of one folder give one installation; a short name (`PROGRA~1`)
+/// is expanded only once every folder above it is checked, and a link whose kind cannot be
+/// read is not walked through. A shim that is itself a link
 /// is not read at all. A program that is a uv trampoline is followed to the interpreter its
 /// last bytes name, run as `python`; its tool environment names the package. A native target's
 /// version resource gives the last two fields. A run past
@@ -602,13 +606,21 @@ function LinkText($file) {
   if (!$text -or $text -match '^(\\\\|\\\?\?\\|\\\\\?\\|UNC\\|GLOBALROOT\\|Volume\{)') { return $null }
   return $text
 }
+# The full path of $path by its text alone: `.`, `..` and repeated separators fold, and a
+# short name such as `PROGRA~1` stays as written. GetFullPath expands a short name by looking
+# it up, through every folder above it, so with `~` hidden it looks nothing up. A short name
+# is expanded only on a path the walk has checked.
+function Lexical($path) {
+  $mark = [string][char]0xE000
+  return [IO.Path]::GetFullPath($path.Replace('~', $mark)).Replace($mark, '~')
+}
 # The full path a link in $dir names by $text, or nothing when that is not on a drive. The
-# check comes first: GetFullPath itself can query the file system.
+# check comes first, and the path is folded by its text alone: nothing under it is looked up.
 function Hop($dir, $text) {
   if (!$text -or $text -match '^(UNC\\|GLOBALROOT\\|Volume\{)') { return $null }
   if ([IO.Path]::IsPathRooted($text)) { $full = $text } else { $full = [IO.Path]::Combine($dir, $text) }
   if (!(OnDrive $full)) { return $null }
-  return [IO.Path]::GetFullPath($full)
+  return Lexical $full
 }
 # Whether a junction's whole text names the root of a local volume, as a volume mounted in a
 # folder (a second disk, a Dev Drive) does: that folder is the volume's root, on this machine.
@@ -618,18 +630,24 @@ function MountedVolume($text) {
 # Whether Real walks into the reparse point $dir as an ordinary directory: a volume mounted in
 # it, or a kind that is no link at all (a cloud-synced folder such as OneDrive's, deduplicated
 # data), whose contents are where they are spelled. Hop still refuses such text as a link target.
+# A link whose kind cannot be read is not passable: `LinkType` reads empty when the read fails
+# (a link that denies it, such as `C:\Users\All Users`), so the kind is read directly.
 function Passable($dir) {
-  try { $item = Get-Item -LiteralPath $dir -Force } catch { return $false }
-  if ($item.LinkType -ne 'SymbolicLink' -and $item.LinkType -ne 'Junction') { return $true }
-  return ($item.LinkType -eq 'Junction' -and (MountedVolume ([string]@($item.Target)[0])))
+  try {
+    $item = Get-Item -LiteralPath $dir -Force
+    $type = [Microsoft.PowerShell.Commands.InternalSymbolicLinkLinkCodeMethods]::GetLinkType([psobject]$item)
+  } catch { return $false }
+  if ($type -ne 'SymbolicLink' -and $type -ne 'Junction') { return $true }
+  return ($type -eq 'Junction' -and (MountedVolume ([string]@($item.Target)[0])))
 }
 # The directory $path really is, every link on it followed one component at a time from the
 # drive (at most 40), each hop checked before anything under it is looked up; nothing when one
 # leaves the drives or cannot be read. From the first component that does not exist, the rest
-# is kept as written.
+# is kept as written. Short names are expanded only on the checked result, so a short and a
+# long spelling of one folder give one directory.
 function Real($path) {
   if (!$path -or !(OnDrive $path)) { return $null }
-  $full = [IO.Path]::GetFullPath($path)
+  $full = Lexical $path
   $c = $full.Substring(0, 2)
   $rest = New-Object Collections.Generic.List[string]
   $rest.AddRange([string[]]@($full.Substring(3).Split('\') | Where-Object { $_ }))
@@ -650,7 +668,7 @@ function Real($path) {
     } else { $c = $next }
   }
   if ($c.Length -eq 2) { return $c + '\' }
-  return $c
+  return [IO.Path]::GetFullPath($c)
 }
 # Where $path leads once every link on it is followed, at most 8: before each file is looked
 # up, every directory above it is walked by Real, so a directory link off the drives is never
@@ -661,7 +679,8 @@ function Resolve($path) {
   for ($i = 0; $i -lt 8; $i++) {
     $parent = Real ([IO.Path]::GetDirectoryName($p))
     if (!$parent) { return $null }
-    if (!(IsLink $p)) { return $p }
+    # Every folder above $p is checked: its short names may be expanded now.
+    if (!(IsLink $p)) { return [IO.Path]::GetFullPath($p) }
     $p = Hop $parent (LinkText $p)
     if (!$p) { return $null }
   }
@@ -810,10 +829,12 @@ foreach ($dir in $entries) {
   if ([DateTime]::UtcNow -gt $deadline) { [Console]::WriteLine('late'); break }
   $dir = $dir.Trim().Trim([char]34)
   if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
-  try { $full = [IO.Path]::GetFullPath($dir) } catch { continue }
+  try { $full = Lexical $dir } catch { continue }
   # An entry that is, or passes through, a link off the drives is skipped like a UNC entry.
   try { $real = Real $full } catch { $real = $null }
   if (!$real) { continue }
+  # Checked: a short name in the entry may be expanded now, so its spellings share one key.
+  try { $full = [IO.Path]::GetFullPath($full) } catch { continue }
   $key = $full.TrimEnd('\')
   if ($seen.ContainsKey($key)) { continue }
   $seen[$key] = 1

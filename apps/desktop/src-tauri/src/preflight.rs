@@ -1244,7 +1244,8 @@ mod tests {
     /// Writes the catalog support rows for each host system to the fakes'
     /// fixture, so the in-memory client and its tests read what this build
     /// sends instead of a copy by hand. `cargo xtask bindings` runs it and
-    /// fails when the committed file differs.
+    /// rewrites the file; `cargo xtask ci` and the CI bindings step fail when
+    /// the committed file differs.
     #[test]
     fn export_agent_product_fixtures() {
         use tauminus_agents::HostSystem;

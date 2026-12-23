@@ -1212,8 +1212,102 @@ async fn a_windows_link_hop_never_leaves_the_drives() {
 /// root) and a reparse point that is no link at all, as the synced folders of `OneDrive`
 /// are, are walked as ordinary directories, so a `PATH` entry under one is still read. A link to a
 /// volume, a share or a device path is still refused as a hop.
+/// Windows only, with no administrator right: a link whose kind cannot be read stops the
+/// walk before anything under it is looked up, a short name in a link's text is not expanded
+/// before the walk checks the folders above it, and a short and a long spelling of one folder
+/// give one directory. `C:\Users\All Users` is such a link on every Windows install: it
+/// denies reading what it is, yet Windows follows it.
 #[cfg(windows)]
 #[tokio::test]
+#[expect(clippy::print_stderr, reason = "says why the test checked nothing")]
+async fn the_windows_walk_stops_at_a_link_it_cannot_read() {
+    let all_users = std::path::Path::new(r"C:\Users\All Users");
+    if std::fs::symlink_metadata(all_users).is_err() {
+        eprintln!("no C:\\Users\\All Users here: the unreadable link is not checked");
+        return;
+    }
+    let short = std::path::Path::new(r"C:\PROGRA~1").exists();
+    let script = format!(
+        "{}\n{}\n{}",
+        scripts::windows_prelude(),
+        scripts::windows_agent_functions(),
+        r"[Console]::WriteLine('passable<' + (Passable 'C:\Users\All Users') + '>')
+[Console]::WriteLine('real<' + (Real 'C:\Users\All Users\Microsoft') + '>')
+[Console]::WriteLine('hop<' + (Hop 'C:\x' 'C:\Users\All Users\MICROS~1\x') + '>')
+[Console]::WriteLine('short<' + (Real 'C:\PROGRA~1') + '|' + (Real 'C:\Program Files') + '>')"
+    );
+    let output = tokio::process::Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = |tag: &str| {
+        text.lines()
+            .find(|l| l.starts_with(tag))
+            .unwrap_or_else(|| panic!("{tag}: {text}{}", String::from_utf8_lossy(&output.stderr)))
+            .to_owned()
+    };
+    assert_eq!(line("passable<"), "passable<False>");
+    assert_eq!(line("real<"), "real<>");
+    assert_eq!(line("hop<"), r"hop<C:\Users\All Users\MICROS~1\x>");
+    if short {
+        assert_eq!(line("short<"), r"short<C:\Program Files|C:\Program Files>");
+    }
+}
+
+/// Windows only: a `PATH` entry spelled with `/` gives the version check and the inventory
+/// one spelling of the same file, so the Settings list shows it in one row.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_checks_spell_a_forward_slash_entry_alike() {
+    let fixture = WindowsFixture::new("slash");
+    let dir = fixture.root.join("tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gemini.cmd"), "@echo off\r\necho gemini 9.9\r\n").unwrap();
+    let entry = dir.display().to_string().replace('\\', "/");
+    let listing = String::from_utf8(fixture.run(&entry).await).unwrap();
+    let listed = listing
+        .lines()
+        .find_map(|l| l.strip_prefix("agent\tgemini\t"))
+        .and_then(|rest| rest.split('\t').next())
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_owned();
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let system32 = format!("{root}\\System32");
+    let powershell = format!("{system32}\\WindowsPowerShell\\v1.0");
+    let argv = scripts::argv(OsFamily::Windows, "gemini");
+    let output = tokio::process::Command::new(format!("{powershell}\\powershell.exe"))
+        .args(&argv[1..])
+        .env_clear()
+        .env("SystemRoot", &root)
+        .env("ComSpec", format!("{system32}\\cmd.exe"))
+        .env("PATH", format!("{entry};{system32};{root};{powershell}"))
+        .output()
+        .await
+        .unwrap();
+    let probe = String::from_utf8_lossy(&output.stdout);
+    let checked = probe
+        .lines()
+        .find_map(|l| l.strip_prefix("found\tgemini\t"))
+        .and_then(|rest| rest.split('\t').next())
+        .unwrap_or_else(|| panic!("{probe}"));
+    assert_eq!(checked, listed);
+    assert_eq!(listed, dir.join("gemini.cmd").display().to_string());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "says why part of the test checked nothing"
+)]
 async fn the_windows_walk_enters_mounted_volumes_and_synced_folders() {
     use std::fmt::Write as _;
     const GUID: &str = "0123abcd-0000-4000-8000-00000000abcd";
@@ -1248,11 +1342,14 @@ async fn the_windows_walk_enters_mounted_volumes_and_synced_folders() {
                 .is_ok_and(|m| m.file_attributes() & REPARSE_POINT != 0 && !m.is_symlink())
         });
     if let Some(dir) = &synced {
+        // A single-quoted PowerShell string doubles a quote, as in a folder named O'Brien.
         let _ = writeln!(
             script,
             "[Console]::WriteLine('real<' + (Real '{}') + '>')",
-            dir.display()
+            dir.display().to_string().replace('\'', "''")
         );
+    } else {
+        eprintln!("no synced Documents folder here: its walk is not checked");
     }
     let output = tokio::process::Command::new("powershell.exe")
         .args([
