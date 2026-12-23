@@ -20,6 +20,13 @@
 //! - `TAUMINUS_OBSERVER_INTEGRATION`: `on`, `off` or `both` (`both`).
 //! - `TAUMINUS_OBSERVER_CYCLES`: open and close cycles (100).
 //!
+//! A second test, `the_observer_costs_little`, measures what the switch
+//! costs (#1050): the same panes with the observer off (`Legacy`) and on,
+//! with 1, 10 and 50 idle panes, each settled and then watched for
+//! `TAUMINUS_OBSERVER_SETTLE` seconds (60), three runs each. It reports this
+//! process's CPU time, memory and handles, the observer's reads, and the
+//! echo latency of a typed key. Run it with `TAUMINUS_OBSERVER_OVERHEAD=1`.
+//!
 //! It prints one line per measurement and asserts the release targets: at
 //! least 95% of starts found, no row for a negative, none in the wrong pane
 //! or in a managed pane, no read at idle prompts, and nothing left after
@@ -135,6 +142,7 @@ impl OutputSink for Sink {
 }
 
 struct Lab {
+    mode: ObserverMode,
     sessions: Arc<SessionManager>,
     hub: Arc<ObservationHub>,
     probe: Arc<Counting>,
@@ -152,30 +160,39 @@ struct Pane {
 
 impl Lab {
     fn new() -> Self {
+        Self::with_mode(ObserverMode::Passive)
+    }
+
+    /// With `Legacy`, as the desktop with the switch off: no feed and no
+    /// observer task.
+    fn with_mode(mode: ObserverMode) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tauminus-observer-lab-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("integration")).unwrap();
         let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
-        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let hub = Arc::new(ObservationHub::new(mode));
         let raw = tauminus_pty::local_probe();
         let probe = Arc::new(Counting {
             inner: Arc::clone(&raw),
             batches: AtomicUsize::new(0),
             waits: Arc::new(AtomicIsize::new(0)),
         });
-        assert_eq!(probe.capability(), ObserverCapability::Supported);
-        hub.register_backend(HostRef::Local, probe.capability());
-        let (feed, queues) = Feed::new(Arc::clone(&hub));
-        sessions.set_observer_feed(Arc::new(feed));
-        tokio::spawn(
-            Driver::new(
-                Arc::clone(&hub),
-                Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
-                queues,
-            )
-            .run(),
-        );
+        if mode == ObserverMode::Passive {
+            assert_eq!(probe.capability(), ObserverCapability::Supported);
+            hub.register_backend(HostRef::Local, probe.capability());
+            let (feed, queues) = Feed::new(Arc::clone(&hub));
+            sessions.set_observer_feed(Arc::new(feed));
+            tokio::spawn(
+                Driver::new(
+                    Arc::clone(&hub),
+                    Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+                    queues,
+                )
+                .run(),
+            );
+        }
         Self {
+            mode,
             sessions,
             hub,
             probe,
@@ -351,6 +368,12 @@ impl Lab {
     async fn close(&self, pane: Pane) {
         let _ = self.sessions.close(pane.id);
         let id = pane.id;
+        if self.mode == ObserverMode::Legacy {
+            let open = || self.sessions.open_count();
+            let before = open();
+            let _ = until(Duration::from_secs(10), || open() < before).await;
+            return;
+        }
         let gone = until(Duration::from_secs(10), || {
             self.hub.detector(id).is_none() && self.row(&pane).is_none()
         })
@@ -660,4 +683,160 @@ async fn the_observer_on_real_panes() {
         "found {} of {total}",
         total - missed
     );
+}
+
+/// This process's CPU time, memory and open handles (file descriptors on
+/// Linux).
+#[derive(Clone, Copy)]
+struct Usage {
+    cpu: Duration,
+    memory: u64,
+    handles: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn usage() -> Usage {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    // The fields after the command name, which ends at the last `)`.
+    let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+    // utime and stime, fields 14 and 15, in clock ticks of 100 Hz.
+    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse().ok())
+        .unwrap_or(0);
+    let handles = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+    Usage {
+        cpu: Duration::from_millis(ticks * 10),
+        memory: rss_kib * 1024,
+        handles,
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "reads this process's own times, memory and handle count"
+)]
+fn usage() -> Usage {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessHandleCount, GetProcessTimes,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap(),
+        PageFaultCount: 0,
+        PeakWorkingSetSize: 0,
+        WorkingSetSize: 0,
+        QuotaPeakPagedPoolUsage: 0,
+        QuotaPagedPoolUsage: 0,
+        QuotaPeakNonPagedPoolUsage: 0,
+        QuotaNonPagedPoolUsage: 0,
+        PagefileUsage: 0,
+        PeakPagefileUsage: 0,
+    };
+    let mut handles = 0_u32;
+    // SAFETY: the pseudo handle of this process needs no closing, and every
+    // pointer is to a local of the type the call writes.
+    unsafe {
+        let me = GetCurrentProcess();
+        assert_ne!(
+            GetProcessTimes(
+                me,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user
+            ),
+            0
+        );
+        assert_ne!(
+            K32GetProcessMemoryInfo(me, &raw mut counters, counters.cb),
+            0
+        );
+        assert_ne!(GetProcessHandleCount(me, &raw mut handles), 0);
+    }
+    let hundreds = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Usage {
+        cpu: Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100),
+        memory: counters.WorkingSetSize as u64,
+        handles: u64::from(handles),
+    }
+}
+
+/// How long a typed key takes to come back as the shell's echo.
+async fn echo(lab: &Lab, pane: &Pane, keys: usize) -> Vec<Duration> {
+    let mut took = Vec::new();
+    for _ in 0..keys {
+        let before = pane.output.lock().unwrap().len();
+        let start = Instant::now();
+        lab.sessions.write(pane.id, b"a".to_vec()).await.unwrap();
+        if until(Duration::from_secs(5), || {
+            pane.output.lock().unwrap().len() > before
+        })
+        .await
+        .is_some()
+        {
+            took.push(start.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        lab.sessions.write(pane.id, b"\x7f".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    took
+}
+
+#[tokio::test]
+#[ignore = "opens up to 50 shells for minutes; set TAUMINUS_OBSERVER_OVERHEAD=1 and run with --ignored"]
+async fn the_observer_costs_little() {
+    if std::env::var_os("TAUMINUS_OBSERVER_OVERHEAD").is_none() {
+        return;
+    }
+    let settle = Duration::from_secs(number("TAUMINUS_OBSERVER_SETTLE", 60) as u64);
+    println!("OS {}; settled {settle:?} per run", std::env::consts::OS);
+    for count in [1, 10, 50] {
+        for run in 1..=3 {
+            for mode in [ObserverMode::Legacy, ObserverMode::Passive] {
+                let lab = Lab::with_mode(mode);
+                let empty = usage();
+                let mut panes = Vec::new();
+                for _ in 0..count {
+                    panes.push(lab.open(true, false).await);
+                }
+                // The attach windows and their retries are over by then.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                let (before, reads) = (usage(), lab.probe.batches.load(Ordering::Relaxed));
+                tokio::time::sleep(settle).await;
+                let after = usage();
+                let reads = lab.probe.batches.load(Ordering::Relaxed) - reads;
+                let keys = echo(&lab, &panes[0], 20).await;
+                println!(
+                    "{mode:?} {count} panes run {run}: cpu {} ms over {settle:?}; memory {} MiB ({:+} MiB for the panes); handles {} ({:+}); observer reads {reads}; echo {}",
+                    after.cpu.saturating_sub(before.cpu).as_millis(),
+                    after.memory / (1 << 20),
+                    (i128::from(after.memory) - i128::from(empty.memory)) / (1 << 20),
+                    after.handles,
+                    i128::from(after.handles) - i128::from(empty.handles),
+                    percentiles(&keys),
+                );
+                if mode == ObserverMode::Passive {
+                    assert_eq!(reads, 0, "the observer read idle panes");
+                }
+                for pane in panes {
+                    lab.close(pane).await;
+                }
+            }
+        }
+    }
 }

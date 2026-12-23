@@ -237,9 +237,11 @@ desktop-local: not synced, not sent to a paired phone, not stored.
 
 ### Badges
 
-A product whose adapter is not verified yet (Gemini CLI, OpenCode, Hermes,
-Pi, OMP and Cursor today) is recognized by name only. The producer records
-it with `Batch::recognize(session, generation, cli)`; `None` clears it. A
+A badge marks a pane where a verified product runs without a row. The
+passive observer records one when two reads confirm a candidate but the run
+has no interactive evidence (see Limits), with
+`Batch::recognize(session, generation, cli)`; a later read of the prompt or
+another program clears it with `None`. A
 badge is not a run: it has no observation id, activity, revision or row,
 so it reaches no list, control, grant or notification, and nothing can
 start an observed session from it. A pane shows a run or a badge, never
@@ -355,12 +357,14 @@ within 2 s of its evidence and must show within 3 s.
 
 A row also needs the run's own interactive evidence: a mode the program
 turns on after the submit. A CLI that opens with a plain line prompt, as a
-first-run question or a sign-in start, turns on none, so the probe names it
-but no row shows until its own screen starts and turns a mode on. The
-observer lab met this on Windows with Hermes, Goose, Cline, Amp, Cursor CLI
-and Kiro CLI on a machine where they were not set up; the products that
-started their screen at once showed in every start
-(`docs/testing/agents/`).
+first-run question or a sign-in start, turns on none. The observer lab met
+this on Windows with Hermes, Goose, Cline, Amp, Cursor CLI and Kiro CLI on
+a machine where they were not set up (`docs/testing/agents/`). Such a run,
+confirmed by two reads, gets the product's badge (#1145): the tab shows
+the product, the Agents list shows nothing, and nothing is granted. When
+its own screen starts and turns a mode on, the run is found and replaces
+the badge; a read that finds the prompt or another program in front takes
+the badge away. A one-shot run is not a candidate at all and gets neither.
 
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's

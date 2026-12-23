@@ -167,6 +167,16 @@ impl Sim {
     fn agent(&self, session: u64) -> Option<String> {
         self.shown(session).map(|(cli, _)| cli)
     }
+
+    /// The badge the pane shows instead of a run.
+    fn badge(&self, session: u64) -> Option<String> {
+        self.hub
+            .snapshot()
+            .badges
+            .into_iter()
+            .find(|badge| badge.session == sid(session))
+            .map(|badge| badge.cli.as_str().to_owned())
+    }
 }
 
 /// A shell that runs `cli` as `pid` from `from` on, idle before.
@@ -1854,4 +1864,70 @@ fn a_first_command_read_as_no_process_keeps_the_typed_line_waiting() {
         );
         assert_eq!(sim.agent(1).as_deref(), Some("codex"), "{label}");
     }
+}
+
+/// A verified product in front with no interactive evidence, as a CLI at a
+/// first-run question or sign-in: a badge, never a run. A fresh mode edge
+/// when its own screen starts finds the run, which replaces the badge, and
+/// the prompt's return takes it away.
+#[test]
+fn a_product_in_front_without_interactive_evidence_is_a_badge_until_its_run() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 9000 {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(3000);
+    assert_eq!(sim.agent(1), None);
+    assert_eq!(sim.badge(1).as_deref(), Some("codex"));
+    assert!(sim.watches.is_empty(), "a badge has no exit wait");
+    // Its screen starts after the user answers.
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(6000);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+    assert_eq!(sim.badge(1), None);
+}
+
+#[test]
+fn a_badge_goes_when_the_prompt_comes_back_or_another_program_runs() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 3000 {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::NoForeground
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(2900);
+    assert_eq!(sim.badge(1).as_deref(), Some("codex"));
+    sim.run(3100);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(5000);
+    assert_eq!(sim.badge(1), None);
+    assert_eq!(sim.agent(1), None);
+
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 3000 {
+            agent("codex", CODEX)
+        } else {
+            ForegroundRead::OtherProcess
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(2900);
+    assert_eq!(sim.badge(1).as_deref(), Some("codex"));
+    sim.run(3100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(5000);
+    assert_eq!(sim.badge(1), None);
 }

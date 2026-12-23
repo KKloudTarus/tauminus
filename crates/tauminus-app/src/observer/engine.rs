@@ -110,7 +110,7 @@ use tauminus_domain::SessionId;
 
 use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::ports::{
-    Candidate, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
+    Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
 };
 
 /// Probes after evidence, in milliseconds.
@@ -204,6 +204,10 @@ pub enum Action {
 struct Pane {
     root: ProbeRoot,
     generation: RunGeneration,
+    /// The product recognized in front with no interactive evidence: the
+    /// pane shows its badge, not a run, until a read finds it gone or its
+    /// run is found.
+    badge: Option<CliId>,
     /// When reads fall due, earliest first.
     due: Vec<u64>,
     /// The ticket of the read in flight, if any.
@@ -272,6 +276,7 @@ impl Pane {
         Self {
             root,
             generation,
+            badge: None,
             due: Vec::new(),
             in_flight: None,
             window: None,
@@ -483,6 +488,8 @@ impl Pane {
     /// A new generation: everything looked for under the old one goes.
     fn advance(&mut self, generation: RunGeneration) {
         self.generation = generation;
+        // The hub drops the badge with the generation.
+        self.badge = None;
         self.due.clear();
         self.in_flight = None;
         self.window = None;
@@ -814,6 +821,11 @@ impl RunTracker {
             ForegroundRead::NoForeground => {
                 pane.failures = 0;
                 pane.pending = None;
+                if pane.badge.take().is_some()
+                    && let Err(rejected) = batch.recognize(session, pane.generation, None)
+                {
+                    return self.lost(session, rejected);
+                }
                 if pane.bound.is_some() {
                     // A verified prompt return ends the run.
                     match batch.advance(session, pane.generation) {
@@ -830,6 +842,12 @@ impl RunTracker {
             }
             ForegroundRead::OtherProcess => {
                 pane.seen = Some(probe.issued);
+                if pane.bound.is_none()
+                    && pane.badge.take().is_some()
+                    && let Err(rejected) = batch.recognize(session, pane.generation, None)
+                {
+                    return self.lost(session, rejected);
+                }
                 if pane.stale_run() {
                     // Perhaps the run's own tool in front: keep retrying.
                     let watch = pane.watch_missing;
@@ -913,6 +931,8 @@ impl RunTracker {
         if confirmed && pane.interactive.is_some() {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status)?;
+            // The run replaces the badge in the hub.
+            pane.badge = None;
             pane.bound = Some((candidate.process, false));
             pane.found = now;
             pane.pending = None;
@@ -924,6 +944,14 @@ impl RunTracker {
                 process: candidate.process,
             });
             return Ok(actions);
+        }
+        if confirmed && pane.badge.as_ref() != Some(&candidate.cli) {
+            // A verified product in front with no interactive evidence: a
+            // one-shot, or a first screen (a question, sign-in) that turns
+            // no mode on. Its badge marks the pane and grants nothing; a
+            // fresh mode edge later still finds the run, which replaces it.
+            batch.recognize(session, pane.generation, Some(candidate.cli.clone()))?;
+            pane.badge = Some(candidate.cli.clone());
         }
         let same = pane
             .pending
