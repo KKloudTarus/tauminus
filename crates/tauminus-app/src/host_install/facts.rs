@@ -733,7 +733,8 @@ mod tests {
             // So is a package nested in another package's `node_modules`.
             (
                 GeminiCli,
-                format!("/usr/lib/node_modules/wrapper/{node}"),
+                "/usr/lib/node_modules/wrapper/node_modules/@google/gemini-cli/dist/index.js"
+                    .to_owned(),
                 None,
             ),
         ] {
