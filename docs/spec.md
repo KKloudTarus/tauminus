@@ -814,13 +814,21 @@ rebound.
 
 ## 10 Session and app lifecycle
 
-- A local shell and an SSH session live as long as their process or connection.
-  No SSH terminal or remote agent that Tauminus opens outlives its connection.
-  A remote process that stays behind is unverified and cannot be attached
-  again ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
-- After a lost link a terminal pane keeps its screen, says that the connection
-  was lost, and connects to a new shell when the host is back. An agent is
-  never started again by itself.
+- A terminal is **kept** when a small process of its own holds it
+  ([ADR 0053](adr/0053-session-holders.md)). A kept terminal, and an agent in
+  one, goes on when the app quits, crashes or updates, and on a saved host also
+  when the connection is lost. Terminals are kept on macOS and Linux, and on
+  saved hosts with the guard helper. The host's page says why one is not kept.
+- Any other terminal lives as long as its process or connection. A remote
+  process that stays behind is unverified and cannot be attached again.
+- After a lost link a pane with a kept terminal says since when its host is out
+  of reach, locks input, and goes on with the same session when the host is
+  back, with what was printed meanwhile. Another pane keeps its screen, says
+  that the connection was lost, and connects to a new shell. An agent is never
+  started again by itself.
+- A kept terminal shows its screen, its colours and its scrollback again.
+  **History after a restart** sets how much scrollback a new one keeps, and a
+  line says how many older lines are gone.
 - A session can continue from another device, as rights and the runtime's
   multi-client support allow. Restoring a layout is separate from checking,
   attaching or starting processes. Deferred to #810.
@@ -833,20 +841,21 @@ rebound.
 
 What a session survives (the expected defaults):
 
-| Event | Local terminal or agent | SSH terminal or agent |
-|---|---|---|
-| Close the tab | Process ends | Connection closed; remote process ends |
-| Network lost | Unaffected | Connection lost; remote process unverified |
-| Quit the app | Process lost | Connection closed; remote process unverified |
-| Host reboot | Process lost | Process lost |
+| Event | Kept, on this computer or a host | Other local terminal or agent | Other SSH terminal or agent |
+|---|---|---|---|
+| Close the tab | Process ends; on a host out of reach, once it is back | Process ends | Connection closed; remote process ends |
+| Network lost | Goes on | Unaffected | Connection lost; remote process unverified |
+| Quit the app | Goes on, unless the user ends it in the dialog | Process lost | Connection closed; remote process unverified |
+| App crash or update | Goes on | Process lost | Connection closed; remote process unverified |
+| Host reboot | Process lost | Process lost | Process lost |
 
 - Every "lost" case keeps the layout, tabs and metadata. The tab shows that
   the connection or session was lost and why, and offers a new session or
   **Resume conversation** when a reference exists. The process is shown as
   Unverifiable until its host confirms what happened.
-- The exception is a plain local terminal restored after a quit. The table
-  says its process always ends there, so the tab opens a new shell in the
-  same folder and shows no notice.
+- The exception is a plain local terminal that is not kept, restored after a
+  quit. The table says its process always ends there, so the tab opens a new
+  shell in the same folder and shows no notice.
 - A tab whose folder no longer exists when restored stays in place with an
   error; it never moves to the home folder by itself.
 - **Agent sleep** (optional, off by default): stops an agent session that
@@ -870,10 +879,12 @@ What a session survives (the expected defaults):
   locked. It opens no window, says Tauminus is open in another session, and
   exits.
 - **Quit** lists what it affects: local terminals and agents, forwarding,
-  transfers, and SSH sessions and agents per host. It never says that a session
-  on a host keeps running. On the next launch, local shells and SSH terminals
-  start new shells, a disconnected host shows its last known state, and agents
-  must be started again by the user.
+  transfers, and SSH sessions and agents per host. It names the kept terminals
+  apart, says that they go on, and offers to end them too. It says so of no
+  other session. On the next launch, kept terminals and agents are in their tabs
+  again. Other local shells and SSH terminals start new shells, a disconnected
+  host shows its last known state, and other agents must be started again by the
+  user.
 
 ## 11 Files and the light editor
 

@@ -877,8 +877,28 @@ not been reaped, and reaping happens only under that lock, so a pid that the
 kernel has released and reused is never signalled. Dropping a terminator
 terminates as well, so no shell outlives its session.
 
-Closing a tab ends its session, and quitting ends them all. Nothing the page
-does by accident ends one: see the next section.
+Closing a tab ends its session. Quitting ends those that are not kept (see
+"Kept sessions"). Nothing the page does by accident ends one: see the next
+section.
+
+### Kept sessions
+
+On macOS and Linux, and on saved hosts with the guard helper, a terminal belongs
+to a holder: a process of the helper, one per session, that outlives the app
+([ADR 0053](adr/0053-session-holders.md)). The parts are:
+
+- `tauminus-domain`, `hold`: the frames, the launch and the proofs both sides
+  share. No I/O.
+- `tauminus-guard`, `hold`: the holder. One loop over `poll`, no async runtime.
+- `tauminus-app`, `held`: the driver of one session in the app. It connects,
+  resumes from the last offset, numbers the keys, and gives the session the
+  same `TerminalStream` that a plain terminal has. `held_host` does it on saved
+  hosts and keeps a record of each session there.
+- `tauminus-pty`, `held`: starts holders on this computer and lists them.
+
+The driver connects again after any break and gives up only when the holder is
+surely gone. The session never sees the connection: it gets output, a repaint,
+or word that the holder is out of reach.
 
 ### Views and sessions
 

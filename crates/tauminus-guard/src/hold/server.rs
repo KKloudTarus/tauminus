@@ -1447,3 +1447,6 @@ struct Ready {
     clients: Vec<usize>,
     program: bool,
 }
+
+#[cfg(test)]
+mod tests;

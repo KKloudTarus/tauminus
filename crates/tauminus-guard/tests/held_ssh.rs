@@ -1029,6 +1029,35 @@ fn a_quit_right_after_the_network_went_still_ends_the_session() {
     });
 }
 
+/// The user closes the tab while it still opens.
+#[test]
+fn an_open_that_is_given_up_leaves_nothing_on_the_host() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let options = SessionOptions::default();
+        let mut given_up = 0;
+        for (n, after) in [0, 2, 5, 10, 20, 35, 50, 80, 120, 200, 400]
+            .into_iter()
+            .enumerate()
+        {
+            let id = SessionId::new(100 + n as u128);
+            let open = run.open(id, &options);
+            let opened = tokio::time::timeout(Duration::from_millis(after), open).await;
+            match opened {
+                Err(_) => given_up += 1,
+                Ok(stream) => stream.unwrap().terminator.terminate(),
+            }
+        }
+        assert!(given_up > 2, "{given_up}");
+        eventually("ending all of them", || {
+            host.helper(&["hold-list"]).is_empty()
+        })
+        .await;
+        eventually("forgetting them", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
 #[test]
 fn what_a_holder_cannot_give_is_left_to_the_app() {
     let Some(host) = Host::start(&[]) else { return };

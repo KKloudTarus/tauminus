@@ -856,6 +856,58 @@ mod tests {
         assert!(resized > 100, "{resized}");
     }
 
+    /// More rounds with `TAUMINUS_ROUNDS`.
+    #[test]
+    fn nothing_a_program_writes_stops_the_model() {
+        let rounds = std::env::var("TAUMINUS_ROUNDS").map_or(400, |n| n.parse().unwrap());
+        for seed in 1..=rounds {
+            let mut random = Random::new(seed);
+            let mut model = blank(20, 8);
+            let mut all = Vec::new();
+            for _ in 0..random.below(120) {
+                match random.below(8) {
+                    0 => {
+                        let (cols, rows) = (random.below(90) + 1, random.below(40) + 1);
+                        let side = |n| u16::try_from(n).unwrap();
+                        model.resize(size(side(cols), side(rows)));
+                    }
+                    kind => {
+                        let bytes = match kind {
+                            1..=3 => random.piece().into_bytes(),
+                            _ => random.rubbish(),
+                        };
+                        model.feed(&bytes);
+                        all.extend_from_slice(&bytes);
+                    }
+                }
+            }
+            assert!(model.sees(), "seed {seed}");
+            let mut replies = model.replies();
+            replies.retain(|c| c == '\n');
+            assert_eq!(replies, "", "seed {seed}: a reply that is a command");
+            // A new terminal and the next release can both have it.
+            let mut fresh = User(blank(20, 8));
+            fresh.resize(model.size());
+            fresh.write(model.prepare(true));
+            let rows = model.rows(0, false, usize::MAX);
+            fresh.write(&rows.bytes);
+            if rows.next > 0 {
+                fresh.write(model.settle(rows.open));
+            }
+            let screen = model.screen(0).unwrap();
+            fresh.write(&screen.bytes);
+            fresh.write(&all[usize::try_from(screen.offset).unwrap()..]);
+            let mut next = User(handed_over(&model, &all, 0));
+            // Out of every sequence, and the same from there on.
+            let mut model = User(model);
+            for user in [&mut next, &mut model, &mut fresh] {
+                user.write("\x18\x1b[m\x1b[4;1Hafter\r\n");
+            }
+            assert_eq!(next.screen(), model.screen(), "seed {seed}, next");
+            assert_eq!(fresh.screen().1, model.screen().1, "seed {seed}, fresh");
+        }
+    }
+
     #[test]
     fn a_model_that_was_cut_is_not_taken() {
         let mut model = blank(20, 8);

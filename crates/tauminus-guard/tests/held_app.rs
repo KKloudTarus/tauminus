@@ -17,14 +17,17 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use tauminus_app::agents::AgentSessions;
 use tauminus_app::held::{DialError, Dialled, HeldSession, HolderDial, attach};
 use tauminus_app::ports::{
-    BoxFuture, Foreground, HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher,
-    SinkClosed, TerminalEvent, TerminalInput,
+    BoxFuture, Foreground, HeldAgent, HeldNote, KeptShells, KeptState, LaunchError, OutputSink,
+    PtyLauncher, SinkClosed, TerminalEvent, TerminalInput,
 };
 use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::hold::{HeldId, Launch, Nonce, Secret};
-use tauminus_domain::{LocalShell, SessionId, TerminalSize};
+use tauminus_domain::{HostRef, LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -322,7 +325,6 @@ fn the_next_app_goes_on_with_a_shell() {
     eventually("nothing left", || second.kept().is_empty().then_some(()));
 }
 
-/// 40,000 lines and 3 MiB: more than the default keeps, in lines and in bytes.
 /// The numbered lines of `view` go up to `last` without a gap or a double.
 /// `whole`: from the first one. It may get more than its holder keeps, as the
 /// holder can still be reading what the program wrote.
@@ -347,6 +349,7 @@ fn shows_the_last(last: usize, whole: bool, view: &View) {
     assert_eq!(text.contains("earlier lines were not kept"), !whole);
 }
 
+/// 40,000 lines and 3 MiB: more than the default keeps, in lines and in bytes.
 #[test]
 fn the_next_app_shows_as_much_history_as_was_set() {
     const LINES: usize = 40_000;
@@ -428,6 +431,99 @@ fn closing_a_tab_ends_its_program() {
     view.wait("up");
     app.sessions.close(id).unwrap();
     eventually("nothing left", || app.kept().is_empty().then_some(()));
+}
+
+#[test]
+fn quitting_for_good_ends_everything_that_was_kept() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let views: Vec<_> = [
+        "echo up; exec sleep 1000",
+        "trap '' HUP TERM; echo up; while :; do sleep 0.1; done",
+        "echo up; read a",
+    ]
+    .into_iter()
+    .map(|script| app.open(script))
+    .collect();
+    for (_, view) in &views {
+        view.wait("up");
+    }
+    // One nobody looks at, from the app before.
+    drop((views, app));
+    let app = App::start(&home);
+    assert_eq!(app.restore().len(), 3);
+    let began = Instant::now();
+    app.runtime.block_on(app.sessions.close_outliving());
+    // The app exits right after this.
+    assert!(began.elapsed() < Duration::from_secs(4));
+    drop(app);
+    let app = App::start(&home);
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
+    assert_eq!(app.restore(), []);
+}
+
+#[test]
+fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (shell, view) = first.open("echo up; read a");
+    view.wait("up");
+    let agent = SessionId::new(77);
+    let note = HeldNote {
+        agent: Some(HeldAgent::new(
+            &LaunchToken::from_bytes([7; 16]),
+            AgentCli::Codex,
+            None,
+            None,
+            None,
+        )),
+        full_access: false,
+    };
+    let launcher = Arc::clone(&first.launcher);
+    let script = sh("echo ready; read a; echo heard $a; read b; exit 6");
+    let size = TerminalSize::default();
+    let mut stream = first
+        .blocking(move || launcher.launch_kept(agent, &script, size, &note))
+        .unwrap();
+    // Its program runs from here on.
+    let come = first.runtime.block_on(stream.events.recv());
+    assert!(come.is_some());
+    drop((stream, view, first));
+
+    let next = App::start(&home);
+    let agents = Arc::new(AgentSessions::new(Arc::clone(&next.sessions), || {
+        HostTime(7)
+    }));
+    let screens = tauminus_agents::AgentScreens::new(
+        tauminus_agents::RuleBook::built_in(),
+        next.runtime.handle().clone(),
+    );
+    let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
+    let list = Arc::clone(&agents);
+    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    let rows = agents.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attached, Some(agent));
+    assert_eq!(
+        (&rows[0].key.host, rows[0].cli),
+        (&HostRef::Local, Some(AgentCli::Codex))
+    );
+    let marked = |id| {
+        let all = next.sessions.list();
+        all.iter().find(|one| one.id == id).unwrap().meta.agent
+    };
+    assert!(marked(agent) && !marked(shell));
+    let view = next.show(agent);
+    view.wait("ready");
+    next.write(agent, "go\n");
+    view.wait("heard go");
+    next.write(agent, "\n");
+    let end = eventually("the exit", || view.0.lock().unwrap().exit);
+    assert_eq!(end, Exit(Some(6)));
+    eventually("leaving the list", || {
+        let there = agents.rows().iter().any(|row| row.attached.is_some());
+        (!there).then_some(())
+    });
 }
 
 #[test]

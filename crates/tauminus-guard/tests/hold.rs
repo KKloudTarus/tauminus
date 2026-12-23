@@ -798,7 +798,8 @@ fn the_end_of_the_output_waits_for_a_slow_app() {
         // Longer than a holder waits for a terminal nobody writes to.
         std::thread::sleep(Duration::from_millis(400));
         client.until("the last line");
-        assert_eq!(client.exit().code, Some(0));
+        let exit = client.exit();
+        assert_eq!((exit.code, exit.offset), (Some(0), client.offset));
         client.send(&Frame::ExitAck);
         client.closed();
     }
@@ -1316,6 +1317,29 @@ fn viewers_never_slow_the_program_and_a_stuck_app_only_for_a_moment() {
     // The one that fell behind gets the newest lines and the screen.
     stuck.until("END");
     assert!(stuck.seen.len() < 8 * 1024 * 1024);
+
+    // Whoever only watches and reads nothing does not hold it up at all.
+    let script = "read a; sleep 0.3; yes 'some words to fill a line with' | head -n 30000; \
+                  touch free; read b";
+    let held = place.start(&place.sh(script)).unwrap();
+    let (mut client, _) = held.attach();
+    let mut stuck = held.proven(Role::Watch);
+    stuck.acknowledges = false;
+    stuck.send(&Frame::Attach(Attach {
+        control: false,
+        ..asks(2)
+    }));
+    stuck.attached();
+    client.type_in("\n");
+    while client.input_done == 0 {
+        client.next();
+    }
+    drop(client);
+    let start = Instant::now();
+    let free = place.root.join("free");
+    eventually("the program running", || free.exists().then_some(()));
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(1800), "{took:?}");
 
     // The app is there and reads nothing: the program waits, then goes on.
     let held =

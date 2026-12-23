@@ -27,6 +27,31 @@ impl Random {
         usize::try_from(self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33).unwrap() % n
     }
 
+    /// Anything a program can write, with much of what starts a sequence.
+    pub(super) fn rubbish(&mut self) -> Vec<u8> {
+        const STARTS: [&[u8]; 10] = [
+            b"\x1b[",
+            b"\x1b]",
+            b"\x1bP",
+            b"\x1b",
+            b"\x9b",
+            b"\x1b[?",
+            b"\x1b[99999;",
+            b"\xe4\xb8",
+            b"\xf0\x9f\x98\x80",
+            b"\x1b\\",
+        ];
+        let mut out = STARTS[self.below(STARTS.len())].to_vec();
+        for _ in 0..self.below(12) {
+            out.push(match self.below(4) {
+                0 => u8::try_from(self.below(256)).unwrap(),
+                1 => b"0123456789;:"[self.below(12)],
+                _ => u8::try_from(0x20 + self.below(0x5f)).unwrap(),
+            });
+        }
+        out
+    }
+
     /// One piece of what programs write.
     pub(super) fn piece(&mut self) -> String {
         let n = self.below(12) + 1;

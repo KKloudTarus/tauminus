@@ -89,7 +89,9 @@ confirm, and the holder drops what it already has.
 The holder runs on the host, so a session goes on without a network and with the
 device asleep. The app reaches its socket through a forwarded stream
 (`direct-streamlocal`). Where a host forbids that, `hold-connect` carries the
-same bytes over a command.
+same bytes over a command. Each of those takes one of the sessions that
+`MaxSessions` allows a connection (10 by default in OpenSSH), as an ordinary
+terminal does. A forwarded stream takes none.
 
 A host that ends a user's processes at sign-out (`KillUserProcesses` in logind)
 is recognised. With lingering on, the holder starts in a scope of the user's
@@ -143,7 +145,8 @@ names what a reader must know, and one that does not refuses the update.
 
 - A local terminal, a terminal on a saved host and an agent in either go on when
   the app quits, crashes or updates. Quitting asks what to do with them.
-- These still end with the app: terminals on Windows and on Windows hosts, on a
+- These still end with the app: terminals on Windows and on Windows hosts
+  ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)), on a
   host with agent forwarding or another charset, on a host without the helper,
   and the first one on a host that was never connected before.
 - A kept shell on a host shows no message of the day and no "Last login" line,
