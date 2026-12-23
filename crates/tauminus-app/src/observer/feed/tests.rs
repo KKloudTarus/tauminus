@@ -222,7 +222,12 @@ fn a_gone_observer_costs_the_session_nothing() {
 fn a_line_end_submits() {
     assert!(submits(b"claude\r"));
     assert!(submits(b"a\nb"));
-    assert!(submits(b"\x1b[200~one\rtwo\x1b[201~"));
+    // A pasted line end is inserted, not run; Enter after the paste runs it.
+    assert!(!submits(b"\x1b[200~one\rtwo\x1b[201~"));
+    assert!(!submits(b"\x1b[200~one\ntwo"));
+    assert!(submits(b"\x1b[200~one\rtwo\x1b[201~\r"));
+    assert!(submits(b"ls\r\x1b[200~one\x1b[201~"));
+    assert!(!submits(b"\x1b[200~a\n\x1b[201~\x1b[200~b\r\x1b[201~"));
     assert!(!submits(b"claude"));
     assert!(!submits(b"\x1b[13u"));
     assert!(!submits(b""));
@@ -336,5 +341,68 @@ fn only_root_status_reports_go_on_and_without_their_text() {
         assert_eq!(reports[0].app.as_deref(), Some("codex"));
         assert_eq!(reports[0].id, None);
         assert_eq!(reports[0].question, None, "no text is kept");
+    }
+}
+
+/// A report with no room is held, the newest replacing older ones, and
+/// sent at the next output with room. It owes no resync: the tracker does
+/// not count it.
+#[test]
+fn a_report_with_no_room_waits_without_a_resync() {
+    let (_hub, feed, mut queues) = passive(1);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted();
+    // Full with the submit.
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    pane.output(b"\x1b]7501;state=blocked:app=codex\x1b\\");
+    assert!(matches!(
+        queues.evidence.try_recv(),
+        Ok(Observed::Evidence {
+            evidence: Evidence::Submit,
+            ..
+        })
+    ));
+    assert!(queues.evidence.try_recv().is_err());
+    // Room again: the newest report goes with the next output, alone.
+    pane.output(b"text");
+    let Ok(Observed::Status { report, .. }) = queues.evidence.try_recv() else {
+        panic!("the held report");
+    };
+    assert_eq!(
+        report.state,
+        tauminus_domain::osc_status::StatusState::Blocked
+    );
+    assert!(queues.evidence.try_recv().is_err(), "no resync");
+}
+
+/// Marks, switches and reports in one chunk come out in the same order
+/// however the chunk is split.
+#[test]
+fn one_chunk_of_every_kind_reads_the_same_split_anywhere() {
+    let bytes: &[u8] = b"\x1b]133;C\x1b\\\x1b[?1049h\x1b]7501;state=working:app=codex\x07\
+        \x1b]133;D;0\x07\x1b]133;A\x07";
+    let read = |cuts: &[usize]| {
+        let (_hub, feed, mut queues) = passive(64);
+        let pane = pane(&feed, &mut queues, 1);
+        pane.submitted();
+        let mut from = 0;
+        for &cut in cuts.iter().chain([bytes.len()].iter()) {
+            pane.output(&bytes[from..cut]);
+            from = cut;
+        }
+        let mut out = Vec::new();
+        while let Ok(item) = queues.evidence.try_recv() {
+            out.push(match item {
+                Observed::Evidence { evidence, .. } => format!("{evidence:?}"),
+                Observed::Resync { interactive, .. } => format!("resync {interactive}"),
+                Observed::Status { report, .. } => format!("{:?}", report.state),
+            });
+        }
+        out
+    };
+    let whole = read(&[]);
+    assert_eq!(whole.len(), 5, "{whole:?}");
+    for cut in 1..bytes.len() {
+        assert_eq!(read(&[cut]), whole, "cut at {cut}");
     }
 }

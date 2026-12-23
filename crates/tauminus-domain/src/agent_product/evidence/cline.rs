@@ -34,7 +34,9 @@ pub(super) static EVIDENCE: Evidence = Evidence {
         one_shot: OneShot {
             // `-p` is plan mode and `-v` verbose. A positional prompt runs in
             // yolo mode without the TUI, which only `-i` (`--tui`) opens
-            // (`cline --help` on 3.0.77).
+            // (`cline --help` on 3.0.77). Only a first argument is read as
+            // the prompt: after flags, some of which take values, a prompt
+            // cannot be told from a value, and reads as interactive.
             source: "`cline --help` on 3.0.77",
             flags: &["-h", "--help", "-V", "--version", "--update", "--kanban", "--acp"],
             commands: &[

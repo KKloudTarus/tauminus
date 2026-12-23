@@ -189,6 +189,20 @@ fn without_a_pidfd_a_dropped_wait_never_fires_and_a_live_one_waits() {
     assert!(!eventually(|| fired.load(Ordering::SeqCst) != 0));
 }
 
+/// What a look without a pidfd reads as an end: another start time on the
+/// pid, or no entry. The process itself, running, is no end.
+#[test]
+fn a_look_ends_on_another_start_time_or_no_entry() {
+    let mut child = sleeper();
+    let identity = identity_of(&child);
+    assert!(!ended(identity));
+    let reused = ProcessIdentity::new(identity.pid(), identity.started() + 1);
+    assert!(ended(reused));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ended(identity));
+}
+
 #[test]
 fn a_gone_or_reused_process_cannot_be_watched() {
     let mut child = sleeper();

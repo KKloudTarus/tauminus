@@ -159,6 +159,13 @@ fn drops_parameters_past_the_limit() {
     }
     bytes.extend_from_slice(b"2004h");
     assert_eq!(scan_split(&bytes), []);
+    // The last parameter that fits is still read.
+    let mut bytes = b"\x1b[?".to_vec();
+    for _ in 1..super::MAX_PARAMS {
+        bytes.extend_from_slice(b"1;");
+    }
+    bytes.extend_from_slice(b"2004h");
+    assert_eq!(scan_split(&bytes), [on(PASTE)]);
     // A huge parameter saturates and is no mode.
     assert_eq!(scan_split(b"\x1b[?99999999999999h"), []);
 }

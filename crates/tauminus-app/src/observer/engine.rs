@@ -185,6 +185,9 @@ struct Pane {
     /// The bound run's process, and whether it is stale. Its status lives
     /// in the hub alone: another producer may have changed it since.
     bound: Option<(ProcessIdentity, bool)>,
+    /// When the bound run was found, or rebound to this pane: a status
+    /// report from before then is not the run's.
+    found: u64,
     /// Failed reads in a row.
     failures: usize,
     /// The bound run has no exit wait: its registration failed.
@@ -241,6 +244,7 @@ impl Pane {
             interactive: None,
             pending: None,
             bound: None,
+            found: 0,
             failures: 0,
             watch_missing: false,
             watch_failures: 0,
@@ -542,6 +546,7 @@ impl RunTracker {
         let mut actions = vec![Action::DropWatch { session: from }];
         if kept && let Some((process, _)) = old.and_then(|p| p.bound) {
             pane.bound = Some((process, true));
+            pane.found = now;
             actions.push(Action::WatchExit {
                 session: to,
                 generation,
@@ -702,12 +707,14 @@ impl RunTracker {
         }
     }
 
-    /// The pane's bound run, stale or not, and the generation it is bound
-    /// under: what a status report from the pane's output is checked
-    /// against.
-    pub fn bound(&self, session: SessionId) -> Option<(RunGeneration, ProcessIdentity)> {
+    /// The pane's bound run, stale or not, the generation it is bound
+    /// under, and when it was found: what a status report from the pane's
+    /// output is checked against. A report from before it was found is
+    /// not the run's (ADR 0051).
+    pub fn bound(&self, session: SessionId) -> Option<(RunGeneration, ProcessIdentity, u64)> {
         let pane = self.panes.get(&session)?;
-        pane.bound.map(|(process, _)| (pane.generation, process))
+        pane.bound
+            .map(|(process, _)| (pane.generation, process, pane.found))
     }
 
     /// When the next read falls due, for the caller's timer.
@@ -872,6 +879,7 @@ impl RunTracker {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status)?;
             pane.bound = Some((candidate.process, false));
+            pane.found = now;
             pane.pending = None;
             pane.due.clear();
             pane.restart = None;

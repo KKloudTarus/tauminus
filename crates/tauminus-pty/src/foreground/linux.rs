@@ -209,10 +209,14 @@ fn look(process: ProcessIdentity, cancelled: &OwnedFd, exited: ExitCallback) {
 }
 
 /// Whether `process` is gone: no entry, another start time on its pid, or
-/// a zombie waiting to be reaped. A refused look is not an end.
+/// a zombie waiting to be reaped. A refused look is not an end. A thread
+/// group leader that exits before its other threads also shows as a
+/// zombie; agent CLIs do not do that, and the run then ends early rather
+/// than stay.
 fn ended(process: ProcessIdentity) -> bool {
-    let Ok(line) = fs::read_to_string(format!("/proc/{}/stat", process.pid())) else {
-        return fs::metadata(format!("/proc/{}", process.pid())).is_err();
+    let line = match fs::read_to_string(format!("/proc/{}/stat", process.pid())) {
+        Ok(line) => line,
+        Err(error) => return refused(&error) == Refused::Gone,
     };
     let line = line.trim_end();
     let Some(stat) = Stat::parse(line) else {

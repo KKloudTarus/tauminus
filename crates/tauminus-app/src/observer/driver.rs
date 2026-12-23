@@ -25,16 +25,17 @@
 //!
 //! An OSC 7501 report goes to the pane's bound run, under the generation
 //! and process the tracker bound it with, numbered in the order the task
-//! takes them. A report with no bound run is dropped, as the hub would
-//! refuse it: a run's activity starts from the first report after it was
-//! found (ADR 0051).
+//! takes them and stamped on the host's clock. A report with no bound run,
+//! or from before the run was found, is dropped: a run's activity starts
+//! from the first report after it was found (ADR 0051), even when the read
+//! that found it was applied first.
 //!
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::SessionId;
 use tauminus_domain::agent_status::{HostTime, Stamp};
@@ -57,6 +58,9 @@ pub struct Driver {
     queues: FeedQueues,
     tracker: RunTracker,
     epoch: Instant,
+    /// The host's clock at `epoch`, in milliseconds since the Unix epoch:
+    /// a report's stamp is on the host's clock, as [`HostTime`] is.
+    wall_epoch: u64,
     watches: HashMap<SessionId, Watch>,
     exits: Arc<Notify>,
     /// The last status report's number.
@@ -95,6 +99,11 @@ impl Driver {
             queues,
             tracker: RunTracker::new(),
             epoch: Instant::now(),
+            wall_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|since| u64::try_from(since.as_millis()).ok())
+                .unwrap_or(0),
             watches: HashMap::new(),
             exits: Arc::new(Notify::new()),
             reports: 0,
@@ -135,13 +144,16 @@ impl Driver {
                         self.applied(probes, reads.ok());
                     }
                 }
+                // Before evidence: a busy queue must not hold reads back.
+                // The timer is off while a read is in flight, so it cannot
+                // starve the queue in turn.
+                () = &mut timer, if due.is_some() => {
+                    reading = self.issue();
+                }
                 item = self.queues.evidence.recv(), if evidence_open => match item {
                     Some(item) => self.observed(item),
                     None => evidence_open = false,
                 },
-                () = &mut timer, if due.is_some() => {
-                    reading = self.issue();
-                }
             }
         }
         self.shutdown();
@@ -149,6 +161,11 @@ impl Driver {
 
     fn now(&self) -> u64 {
         self.ms(Instant::now())
+    }
+
+    /// `ms`, milliseconds since the task started, on the host's clock.
+    fn wall(&self, ms: u64) -> u64 {
+        self.wall_epoch.saturating_add(ms)
     }
 
     fn ms(&self, at: Instant) -> u64 {
@@ -207,13 +224,21 @@ impl Driver {
                 report,
                 at,
             } => {
-                let Some((generation, process)) = self.tracker.bound(session) else {
+                let at = self.ms(at);
+                // Before the run was found, it is not the run's: the hub
+                // would refuse it with no run bound, and a read applied
+                // ahead of it in this task must not change that.
+                let Some((generation, process, _)) = self
+                    .tracker
+                    .bound(session)
+                    .filter(|&(_, _, found)| at >= found)
+                else {
                     return;
                 };
                 self.reports += 1;
                 let stamp = Stamp {
                     seq: self.reports,
-                    at: HostTime(self.ms(at)),
+                    at: HostTime(self.wall(at)),
                 };
                 // A refused report changes nothing.
                 let _ = self.hub.batch(|batch| {
@@ -339,10 +364,22 @@ impl Driver {
         }
     }
 
+    /// The feed is gone: every wait goes, and every pane it tracked is
+    /// released, so no claim outlives the task.
     fn shutdown(&mut self) {
         let actions = self.tracker.shutdown();
+        let sessions: Vec<SessionId> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::DropWatch { session } => Some(*session),
+                Action::WatchExit { .. } => None,
+            })
+            .collect();
         self.perform(actions);
         self.watches.clear();
+        for session in sessions {
+            self.hub.release(session);
+        }
     }
 }
 

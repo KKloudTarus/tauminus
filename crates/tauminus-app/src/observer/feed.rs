@@ -204,10 +204,32 @@ impl Feed {
     }
 }
 
-/// Whether a write submits a line: it has a CR or an LF. A secret never
-/// counts, and is not passed here.
+/// Whether a write submits a line: it has a CR or an LF outside a
+/// bracketed paste. The terminal brackets a paste only when the line
+/// editor turned bracketed paste on, and that editor inserts a pasted line
+/// end rather than running the line. A secret never counts, and is not
+/// passed here.
 pub fn submits(bytes: &[u8]) -> bool {
-    bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let mut rest = bytes;
+    loop {
+        let start = find(rest, START);
+        let plain = start.map_or(rest, |at| &rest[..at]);
+        if plain.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            return true;
+        }
+        let Some(at) = start else {
+            return false;
+        };
+        let pasted = &rest[at + START.len()..];
+        // A paste cut off in this write ends with it.
+        let Some(end) = find(pasted, END) else {
+            return false;
+        };
+        rest = &pasted[end + END.len()..];
+    }
 }
 
 /// One observed session's scanners and its end of the evidence queue.
@@ -233,6 +255,10 @@ struct PaneState {
     at_prompt: bool,
     /// An item was lost; a resync goes before the next.
     lost: bool,
+    /// The latest status report that found no room. It is not evidence
+    /// the tracker counts, so losing it owes no resync: it is sent again
+    /// once there is room, unless a newer one replaced it.
+    held: Option<Observed>,
     found_marks: Vec<ScanEvent>,
     found_switches: Vec<(usize, Switch)>,
 }
@@ -246,6 +272,7 @@ impl Default for PaneState {
             modes: Modes::default(),
             fresh: Modes::default(),
             at_prompt: true,
+            held: None,
             lost: false,
             found_marks: Vec::new(),
             found_switches: Vec::new(),
@@ -258,6 +285,8 @@ impl PaneFeed {
     pub fn output(&self, bytes: &[u8]) {
         let mut state = self.lock();
         let state = &mut *state;
+        // A report held for room goes first: it is older than this chunk.
+        self.flush(state);
         state.found_marks.clear();
         state.found_switches.clear();
         let _ = state.marks.scan(bytes, &mut state.found_marks);
@@ -272,6 +301,8 @@ impl PaneFeed {
         // In output order: a mark and a switch never end at the same byte.
         let mut marks_iter = marks.iter().filter_map(|event| match *event {
             ScanEvent::Mark { mark, end, .. } => Some((end, mark)),
+            // The mode scanner is the one that reads modes: it also knows
+            // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
             ScanEvent::AltScreen { .. } => None,
         });
         let mut switches_iter = switches.iter().copied();
@@ -370,10 +401,23 @@ impl PaneFeed {
         }
     }
 
+    /// A status report: the latest one waits for room, the others are
+    /// replaced by it.
     fn queue(&self, state: &mut PaneState, item: Observed, at: Instant) {
         self.resynced(state, at);
-        if !state.lost && !self.offer(item) {
-            state.lost = true;
+        state.held = Some(item);
+        self.flush(state);
+    }
+
+    /// Sends the held report, after any resync owed, when there is room.
+    fn flush(&self, state: &mut PaneState) {
+        if state.lost {
+            return;
+        }
+        if let Some(held) = state.held.take()
+            && !self.offer(held.clone())
+        {
+            state.held = Some(held);
         }
     }
 

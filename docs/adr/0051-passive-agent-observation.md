@@ -263,8 +263,10 @@ nothing the channel will not send. Each wake of the forwarding task sends
 what waits, up to the stream's capacity, as one `changes` event; a lagged
 stream or a change that cannot be converted sends `gap`. A window holds at
 most eight subscriptions, and a page reload ends them all. The production
-build composes the hub with `ObserverMode::Legacy`, so until #1046 every
-snapshot is empty and every claim reads `legacy` with `disabled`.
+build composes the hub with `ObserverMode::Passive` (#1046): local panes on
+Windows and Linux are claimed by the observer, and a host whose probe is
+unsupported, as macOS is until #1052, claims its panes `legacy` with
+`platform`. With `Legacy` every claim reads `legacy` with `disabled`.
 
 ### Desktop store and pane ownership
 
@@ -498,12 +500,17 @@ either.
   lifecycle: the 250, 1000 and 3000 ms retries, the two-sample confirmation
   rule, read merging, and claim, rebind and release in the attach and end
   paths. It tests the same scenarios as `foreground-traces.ts` in Rust.
+  It claims local panes only: a remote session keeps the legacy path, so
+  `rebind` and the reconnect window wait for the remote producer.
 - #1047 adds the commands that carry these views, a store that follows
   `ObservationMirror`, and retires `ForegroundWatch` for panes claimed by
   the observer. Replaying `foreground-traces.ts` needs the probe schedule,
-  so the test that meets every checkpoint through the desktop store lands
-  with #1046; until then the characterization tests in
-  `foreground.test.ts` keep the legacy watch.
+  which lives in Rust, so its checkpoints are met there: the tracker's
+  tests replay each scenario (slow start, read failure, late read after a
+  reset, attach, replacement, reconnect, out-of-order read), the task's
+  tests drive them through the hub the store mirrors, and a lab test runs
+  real panes (#1050). The characterization tests in `foreground.test.ts`
+  keep the legacy watch for panes it still owns.
 - Evidence reaches the producer from the pump and the input writer as a
   non-blocking per-session signal; neither ever takes the hub's lock or
   waits for the producer, so observation adds nothing measurable to input

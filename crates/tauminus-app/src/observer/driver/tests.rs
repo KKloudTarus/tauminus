@@ -250,12 +250,14 @@ async fn a_bound_runs_status_reports_set_its_activity() {
     let pane = world.attach(1);
     wait(3000).await;
     starts(&world, &pane, 1, "codex", CODEX);
-    // Before the run is found: refused, as the hub would.
+    // Before the run is found: not the run's, even once the reads that
+    // find it are applied ahead of it.
     pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
     wait(3000).await;
     assert_eq!(world.shown(1).as_deref(), Some("codex"));
     assert_eq!(world.activity(1), Some(Activity::Unknown));
-    // Another product's report, or a child's, changes nothing.
+    // Another product's report changes nothing; a child's never leaves
+    // the feed.
     pane.output(b"\x1b]7501;state=working:app=claude-code\x1b\\");
     pane.output(b"\x1b]7501;state=working:app=codex:id=w\x1b\\");
     wait(10).await;
@@ -263,7 +265,8 @@ async fn a_bound_runs_status_reports_set_its_activity() {
     pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
     wait(10).await;
     assert_eq!(world.activity(1), Some(Activity::Working));
-    // The release at its exit makes it unknown again.
+    // A root `clear`, as a CLI sends on its way out, makes it unknown
+    // again.
     pane.output(b"\x1b]7501;state=clear\x1b\\");
     wait(10).await;
     assert_eq!(world.activity(1), Some(Activity::Unknown));

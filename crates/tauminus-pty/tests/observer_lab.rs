@@ -41,11 +41,11 @@ use tauminus_app::observer::feed::Feed;
 use tauminus_app::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
 use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
-    OutputSink, ProbeRoot, ProcessIdentity, PtyLauncher, SinkClosed, TerminalSize,
+    OutputSink, ProbeRoot, ProcessIdentity, PtyLauncher, SinkClosed,
 };
 use tauminus_app::{SessionConfig, SessionManager};
 use tauminus_domain::agent_status::Activity;
-use tauminus_domain::{HostRef, LocalShell, SessionId, SessionMeta};
+use tauminus_domain::{HostRef, LocalShell, SessionId, SessionMeta, TerminalSize};
 use tauminus_pty::{IntegratedPtyLauncher, NativePtyLauncher, ShellIntegration};
 use tokio::sync::mpsc;
 
@@ -55,6 +55,8 @@ const FIND: Duration = Duration::from_secs(15);
 const WATCH: Duration = Duration::from_secs(6);
 /// How long a CLI is given to leave after Ctrl+C.
 const LEAVE: Duration = Duration::from_secs(20);
+/// How long a row may stay after its CLI left before it counts as kept.
+const GONE: Duration = Duration::from_secs(10);
 /// The delay of a delayed start, after the shell accepted the line.
 const DELAY: Duration = Duration::from_millis(2500);
 
@@ -300,26 +302,42 @@ impl Lab {
         None
     }
 
-    /// Ctrl+C until nothing runs in front of the shell; when it left.
-    async fn leave(&self, pane: &Pane) -> Instant {
+    /// Ctrl+C until nothing runs in front of the shell, watching the
+    /// pane's row as it goes. How long the row stayed after the probe first
+    /// read the prompt, when it went within [`GONE`]; zero when it went
+    /// first, as an exit wait makes it.
+    async fn leave(&self, pane: &Pane) -> Option<Duration> {
         let start = Instant::now();
+        let mut exited: Option<Instant> = None;
+        let mut gone: Option<Instant> = None;
+        let mut interrupt = start;
         loop {
-            if self.read(pane) == ForegroundRead::NoForeground {
-                return Instant::now();
+            let now = Instant::now();
+            if exited.is_none() && self.read(pane) == ForegroundRead::NoForeground {
+                exited = Some(now);
             }
-            assert!(
-                start.elapsed() < LEAVE,
-                "the CLI did not leave; screen {:?}",
-                String::from_utf8_lossy(&pane.output.lock().unwrap())
-            );
-            let _ = self.sessions.write(pane.id, b"\x03".to_vec()).await;
-            for _ in 0..14 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if self.read(pane) == ForegroundRead::NoForeground {
-                    return Instant::now();
+            if gone.is_none() && self.row(pane).is_none() {
+                gone = Some(now);
+            }
+            match exited {
+                Some(at) if gone.is_some() || at.elapsed() > GONE => break,
+                Some(_) => {}
+                None => {
+                    assert!(
+                        start.elapsed() < LEAVE,
+                        "the CLI did not leave; screen {:?}",
+                        String::from_utf8_lossy(&pane.output.lock().unwrap())
+                    );
+                    if now >= interrupt {
+                        let _ = self.sessions.write(pane.id, b"\x03".to_vec()).await;
+                        interrupt = now + Duration::from_millis(700);
+                    }
                 }
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let exited = exited?;
+        gone.map(|gone| gone.saturating_duration_since(exited))
     }
 
     async fn close(&self, pane: Pane) {
@@ -382,6 +400,7 @@ struct Tally {
     detect: Vec<Duration>,
     removal: Vec<Duration>,
     kept: usize,
+    /// Rows in the idle neighbour pane, or under another CLI's id.
     wrong: usize,
     activity: Vec<Activity>,
 }
@@ -390,7 +409,7 @@ impl Tally {
     fn report(&self, what: &str) {
         let total = self.found + self.missed;
         println!(
-            "{what}: found {}/{total}; detection {}; removal {}; not removed {}; wrong pane {}; activity {:?}",
+            "{what}: found {}/{total}; detection {}; removal {}; not removed {}; wrong {}; activity {:?}",
             self.found,
             percentiles(&self.detect),
             percentiles(&self.removal),
@@ -401,49 +420,48 @@ impl Tally {
     }
 }
 
-/// One start: type, find, leave, see it removed.
+/// One start, beside an idle neighbour pane: type, find, leave, see it
+/// removed. The neighbour must never get a row.
 async fn start(lab: &Lab, integration: bool, cli: &str, line: &str, late: bool, tally: &mut Tally) {
+    let neighbour = lab.open(integration, false).await;
     let pane = lab.open(integration, false).await;
     lab.type_line(&pane, line).await;
-    let found = lab
-        .until(FIND, || lab.row(&pane).is_some_and(|(id, _)| id == cli))
-        .await;
-    // No row anywhere but this pane.
-    tally.wrong += lab
-        .rows()
-        .iter()
-        .filter(|(session, _, _)| *session != pane.id)
-        .count();
-    match found {
-        Some(took) => {
+    let found = lab.until(FIND, || lab.row(&pane).is_some()).await;
+    match (found, lab.row(&pane)) {
+        (Some(took), Some((id, activity))) if id == cli => {
             tally.found += 1;
             tally.detect.push(if late {
                 took.saturating_sub(DELAY)
             } else {
                 took
             });
-            if let Some((_, activity)) = lab.row(&pane) {
-                tally.activity.push(activity);
-            }
+            tally.activity.push(activity);
         }
-        None => {
+        (_, row) => {
             tally.missed += 1;
+            if row.is_some() {
+                tally.wrong += 1;
+            }
             println!(
-                "MISSED {cli} (late {late}, integration {integration}); read {:?}",
+                "MISSED {cli} (late {late}, integration {integration}); row {row:?}, read {:?}",
                 lab.read(&pane)
             );
         }
     }
-    let left = lab.leave(&pane).await;
-    let removed = lab
-        .until(Duration::from_secs(10), || lab.row(&pane).is_none())
-        .await;
-    match removed {
-        // From the moment the lab saw the shell at its prompt again.
-        Some(_) => tally.removal.push(left.elapsed()),
-        None => tally.kept += 1,
+    if lab.row(&neighbour).is_some() {
+        tally.wrong += 1;
+        println!("WRONG PANE {cli}: the idle neighbour got a row");
+    }
+    let had_row = lab.row(&pane).is_some();
+    let removed = lab.leave(&pane).await;
+    if had_row {
+        match removed {
+            Some(took) => tally.removal.push(took),
+            None => tally.kept += 1,
+        }
     }
     lab.close(pane).await;
+    lab.close(neighbour).await;
 }
 
 /// Lines that must never give a row.
@@ -466,6 +484,77 @@ async fn negatives(lab: &Lab, integration: bool, cli: &str, command: &str) -> us
     false_rows
 }
 
+/// Two panes running the same CLI at once: one run in each.
+async fn two_panes(lab: &Lab, integration: bool, cli: &str, command: &str) {
+    let first = lab.open(integration, false).await;
+    let second = lab.open(integration, false).await;
+    lab.type_line(&first, command).await;
+    lab.type_line(&second, command).await;
+    let both = lab
+        .until(FIND, || {
+            lab.row(&first).is_some_and(|(id, _)| id == cli)
+                && lab.row(&second).is_some_and(|(id, _)| id == cli)
+        })
+        .await;
+    println!("two panes, {cli}: {both:?}; rows {}", lab.rows().len());
+    assert!(both.is_some(), "two panes of one CLI");
+    assert_eq!(lab.rows().len(), 2);
+    lab.leave(&first).await;
+    lab.leave(&second).await;
+    lab.close(first).await;
+    lab.close(second).await;
+}
+
+/// A managed pane running the CLI is the managed path's: no row.
+async fn managed(lab: &Lab, integration: bool, cli: &str, command: &str) {
+    let pane = lab.open(integration, true).await;
+    assert_eq!(lab.hub.detector(pane.id), Some(DetectorClaim::Managed));
+    lab.type_line(&pane, command).await;
+    let shown = lab.until(WATCH, || lab.row(&pane).is_some()).await;
+    println!("managed pane, {cli}: row {shown:?}");
+    assert!(shown.is_none(), "a managed pane got an observed row");
+    lab.leave(&pane).await;
+    lab.close(pane).await;
+}
+
+/// Reads of idle prompts once their attach windows, retries included,
+/// have closed.
+async fn idle_reads(lab: &Lab, integration: bool) -> usize {
+    let mut panes = Vec::new();
+    for _ in 0..3 {
+        panes.push(lab.open(integration, false).await);
+    }
+    // The last retry of a failed attach read is due 4.25 s after it.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let before = lab.probe.batches.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let reads = lab.probe.batches.load(Ordering::Relaxed) - before;
+    println!("idle: 3 panes, 30 s, reads {reads}");
+    for pane in panes {
+        lab.close(pane).await;
+    }
+    reads
+}
+
+/// Open and close cycles: what they leave behind.
+async fn cycles(lab: &Lab, integration: bool, cycles: usize) -> (usize, usize, isize) {
+    let start = Instant::now();
+    for _ in 0..cycles {
+        let pane = lab.open(integration, false).await;
+        lab.close(pane).await;
+    }
+    let left = (
+        lab.sessions.open_count(),
+        lab.rows().len(),
+        lab.probe.waits.load(Ordering::Relaxed),
+    );
+    println!(
+        "cycles: {cycles} in {:?}; sessions, rows and waits left {left:?}",
+        start.elapsed()
+    );
+    left
+}
+
 #[tokio::test]
 #[ignore = "needs the agent CLIs installed; set TAUMINUS_OBSERVER_LAB=1 and run with --ignored"]
 async fn the_observer_on_real_panes() {
@@ -473,18 +562,14 @@ async fn the_observer_on_real_panes() {
         return;
     }
     let runs = number("TAUMINUS_OBSERVER_RUNS", 10);
-    let cycles = number("TAUMINUS_OBSERVER_CYCLES", 100);
     let integrations: &[bool] = match std::env::var("TAUMINUS_OBSERVER_INTEGRATION").as_deref() {
         Ok("on") => &[true],
         Ok("off") => &[false],
         _ => &[true, false],
     };
     let lab = Lab::new();
-    println!("OS {}; runs {runs}; cycles {cycles}", std::env::consts::OS);
-    let mut false_rows = 0;
-    let mut wrong = 0;
-    let mut missed = 0;
-    let mut total = 0;
+    println!("OS {}; runs {runs}", std::env::consts::OS);
+    let (mut false_rows, mut wrong, mut missed, mut total) = (0, 0, 0, 0);
     for &integration in integrations {
         for (cli, command) in clis() {
             let mut normal = Tally::default();
@@ -503,77 +588,20 @@ async fn the_observer_on_real_panes() {
             total += normal.found + normal.missed + late.found + late.missed;
         }
     }
-
-    // Two panes running the same CLI: two runs, each in its own pane.
+    let integration = integrations[0];
     let (cli, command) = clis().remove(0);
-    let first = lab.open(true, false).await;
-    let second = lab.open(true, false).await;
-    lab.type_line(&first, &command).await;
-    lab.type_line(&second, &command).await;
-    let both = lab
-        .until(FIND, || {
-            lab.row(&first).is_some_and(|(id, _)| id == cli)
-                && lab.row(&second).is_some_and(|(id, _)| id == cli)
-        })
-        .await;
-    println!("two panes, {cli}: {both:?}; rows {}", lab.rows().len());
-    assert!(both.is_some(), "two panes of one CLI");
-    assert_eq!(lab.rows().len(), 2);
-    lab.leave(&first).await;
-    lab.leave(&second).await;
-    lab.close(first).await;
-    lab.close(second).await;
-
-    // A managed pane running the CLI is the managed path's: no row.
-    let managed = lab.open(true, true).await;
-    assert_eq!(lab.hub.detector(managed.id), Some(DetectorClaim::Managed));
-    lab.type_line(&managed, &command).await;
-    let shown = lab.until(WATCH, || lab.row(&managed).is_some()).await;
-    println!("managed pane, {cli}: row {shown:?}");
-    assert!(shown.is_none(), "a managed pane got an observed row");
-    lab.leave(&managed).await;
-    lab.close(managed).await;
-
-    // Idle prompts are never read once their attach windows close.
-    let idle: Vec<Pane> = {
-        let mut panes = Vec::new();
-        for _ in 0..3 {
-            panes.push(lab.open(true, false).await);
-        }
-        panes
-    };
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let before = lab.probe.batches.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    let idle_reads = lab.probe.batches.load(Ordering::Relaxed) - before;
-    println!("idle: 3 panes, 30 s, reads {idle_reads}");
-    for pane in idle {
-        lab.close(pane).await;
-    }
-
-    // Open and close cycles leave nothing behind.
-    let start = Instant::now();
-    for _ in 0..cycles {
-        let pane = lab.open(false, false).await;
-        lab.close(pane).await;
-    }
-    let left = (
-        lab.sessions.open_count(),
-        lab.rows().len(),
-        lab.probe.waits.load(Ordering::Relaxed),
-    );
-    println!(
-        "cycles: {cycles} in {:?}; sessions, rows and waits left {left:?}",
-        start.elapsed()
-    );
+    two_panes(&lab, integration, &cli, &command).await;
+    managed(&lab, integration, &cli, &command).await;
+    let idle = idle_reads(&lab, integration).await;
+    let left = cycles(&lab, integration, number("TAUMINUS_OBSERVER_CYCLES", 100)).await;
 
     println!(
-        "TOTAL: found {}/{total}; false rows {false_rows}; wrong pane {wrong}; idle reads {idle_reads}",
+        "TOTAL: found {}/{total}; false rows {false_rows}; wrong {wrong}; idle reads {idle}",
         total - missed
     );
     assert_eq!(false_rows, 0, "a negative gave a row");
-    assert_eq!(wrong, 0, "a row in another pane");
-    assert_eq!(idle_reads, 0, "an idle prompt was read");
+    assert_eq!(wrong, 0, "a row in the wrong pane or under the wrong id");
+    assert_eq!(idle, 0, "an idle prompt was read");
     assert_eq!(left, (0, 0, 0), "the cycles left something");
     assert!(
         (total - missed) * 100 >= total * 95,
